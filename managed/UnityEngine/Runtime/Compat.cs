@@ -807,8 +807,16 @@ namespace Unbound.Runtime
         internal static bool DestroyPhasesMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Scene objects read from files use positive instance IDs, independently of asset
-        /// persistence, measured by instanceids on 6000.0.71f1. Other releases are unmeasured.</summary>
+        /// persistence, measured by instanceids on 6000.0.71f1; in Play mode a scene's prefab
+        /// instances' objects are copies with negative IDs made after the file's own
+        /// (activationcontrols). Other releases are unmeasured.</summary>
         internal static bool SceneFileInstanceIdsMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>The order of activation callbacks: OnDisable in hierarchy post-order, scripts
+        /// activated in execution order then by descending instance ID, a loaded scene's by ascending
+        /// instance ID, measured by activationcontrols on 6000.0.71f1. Other releases keep the
+        /// hierarchy pre-order (execution order, then the hierarchy), unmeasured.</summary>
+        internal static bool ActivationOrderMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Automatic rendering follows the public player loop and precedes end-of-frame
         /// completion. Opening a saved scene alone and entering Play in the same Editor update delays

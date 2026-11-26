@@ -42,6 +42,9 @@ namespace Unbound.Runtime
         /// <summary>Constructing loaded file objects with positive IDs; asset persistence is separate.</summary>
         internal static AssetIdScope AsAssets() => new AssetIdScope(true);
 
+        /// <summary>Constructing objects with negative (runtime) IDs inside an <see cref="AsAssets"/> scope.</summary>
+        internal static AssetIdScope AsRuntime() => new AssetIdScope(false);
+
         internal readonly struct AssetIdScope : IDisposable
         {
             readonly bool previous;

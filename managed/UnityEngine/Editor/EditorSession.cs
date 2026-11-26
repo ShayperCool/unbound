@@ -251,15 +251,11 @@ namespace Unbound.Runtime
             s_EditModeStartRoots = null;
             DisabledModules.PruneOpenScenes();
             var components = OpenSceneComponents();
-            // As a loaded scene (SceneLoader.ActivateRoots): the prefab instances' scripts first.
-            HashSet<Component> instanceContents = null;
-            foreach (var c in components)
-                if (c is MonoBehaviour && PrefabLinks.Of(c) != null)
-                    (instanceContents ??= new HashSet<Component>(ReferenceEqualityComparer.Instance)).Add(c);
             foreach (var scene in SceneRegistry.Loaded.ToArray())
                 foreach (var root in scene.Roots.ToArray())
                     if (root != null) Unlink(root.m_Transform);
-            Lifecycle.Activate(components, Lifecycle.ScriptOrder.SceneLoad, instanceContents);
+            // As a loaded scene (SceneLoader.ActivateRoots), by ascending instance id.
+            Lifecycle.Activate(components, Lifecycle.ScriptOrder.InstanceIdAscending);
             if (reloaded)
                 foreach (var scene in SceneRegistry.Loaded.ToArray()) SceneLoader.LogMissingPrefabs(scene);
             foreach (var scene in SceneRegistry.Loaded.ToArray())
