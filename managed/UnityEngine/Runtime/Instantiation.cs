@@ -586,7 +586,7 @@ namespace Unbound.Runtime
             if (root.activeInHierarchy)
             {
                 var active = new List<Component>();
-                if (Compat.DestroyPhasesMeasured) CollectActivePostOrder(root.m_Transform, active);
+                if (Compat.DestroyPhasesMeasured) Lifecycle.CollectActivePostOrder(root.m_Transform, active, includeRoot: true);
                 else
                     foreach (var go in all)
                         if (go.activeInHierarchy)
@@ -624,14 +624,6 @@ namespace Unbound.Runtime
 
         // Children deactivate before their parent; OnDestroy below still walks parent first.
         // Measured for deferred/immediate destruction and scene unload in destroyphases.
-        static void CollectActivePostOrder(Transform t, List<Component> into)
-        {
-            if (!t.m_GameObject.activeInHierarchy) return;
-            foreach (var child in t.m_Children) CollectActivePostOrder(child, into);
-            foreach (var c in t.m_GameObject.m_Components)
-                if (!c.m_Destroyed) into.Add(c);
-        }
-
         static void Collect(Transform t, List<GameObject> into)
         {
             into.Add(t.m_GameObject);

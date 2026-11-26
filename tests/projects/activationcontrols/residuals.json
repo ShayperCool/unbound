@@ -1,0 +1,5 @@
+{
+  "Order only: the Editor made prefab instance J's copies before K's (both instances of ActivationPrefab, J a scene root with the larger PrefabInstance fileID, K a child of SP), so K's scripts wake first; Unbound makes the instances of one prefab in PrefabInstance fileID order (K first), so J's wake first. Each instance's own order and the scene's own objects match; the rule for the order among the instances of one prefab is not known (tests/projects/editorcallbacks Main shows another order)": [
+    "scene.load"
+  ]
+}

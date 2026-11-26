@@ -22,9 +22,6 @@ namespace Unbound.Runtime
         // Scene hierarchy queries use the serialized root list; activation orders the scripts itself
         // (SceneLoader.ActivateRoots).
         internal IReadOnlyList<GameObject> SceneRoots;
-        /// <summary>A scene's components that come from its prefab instances (null: none), for the
-        /// order its scripts wake in (<see cref="Lifecycle.ScriptOrder.SceneLoad"/>).</summary>
-        internal HashSet<Component> InstanceContents;
         internal Object MainObject;
         /// <summary>A ScriptedImporter's objects: their file ids are derived (ScriptedImports.Import),
         /// no document of the file holds them; a reference no object answers to is empty.</summary>
@@ -151,19 +148,25 @@ namespace Unbound.Runtime
             // objects are plain objects (measured: tests/projects/editorcallbacks).
             var instances = kind == Kind.Bundle || kind == Kind.Scene && EditorSession.IsPlaying ? null : PrefabLinks.Instances(documents, isAsset);
 
+            // Play mode copies a scene's prefab instances (runtime ids, made after the file's own
+            // objects); the lists below keep document order whatever the order objects are made in.
+            HashSet<YDocument> copies = null;
+            var creation = kind == Kind.Scene && EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured
+                ? CreationOrder(documents, out copies) : documents;
             using (isAsset || Compat.SceneFileInstanceIdsMeasured ? ObjectRegistry.AsAssets() : default)
             {
                 // GameObjects first: components attach to them.
-                foreach (var doc in documents)
+                foreach (var doc in creation)
                 {
                     if (doc.Stripped || doc.ClassId != EngineTypes.GameObjectId) continue;
                     var body = doc.Body;
+                    using var ids = copies != null && copies.Contains(doc) ? ObjectRegistry.AsRuntime() : (ObjectRegistry.AssetIdScope?)null;
                     var go = ReadGameObject(body, kind, scene, instances);
                     gameObjects[doc.FileId] = (go, doc);
                     file.Objects[doc.FileId] = go;
                 }
 
-                foreach (var doc in documents)
+                foreach (var doc in creation)
                 {
                     if (doc.Stripped || doc.ClassId == EngineTypes.GameObjectId) continue;
                     ClassCoverage.Note(doc, path);
@@ -196,6 +199,7 @@ namespace Unbound.Runtime
                         Component c;
                         try
                         {
+                            using var ids = copies != null && copies.Contains(doc) ? ObjectRegistry.AsRuntime() : (ObjectRegistry.AssetIdScope?)null;
                             c = ComponentFactory.Create(type, entry.Go, deserializing: true);
                         }
                         catch (Exception e)
@@ -205,8 +209,6 @@ namespace Unbound.Runtime
                         }
                         c.IsPersistentAsset = isAsset;
                         if (header.Link != null) PrefabLinks.Set(c, header.Link);
-                        if (kind == Kind.Scene && c is MonoBehaviour && !body.Ref("m_PrefabInstance").IsNull)
-                            (file.InstanceContents ??= new HashSet<Component>(ReferenceEqualityComparer.Instance)).Add(c);
                         if (c is Transform t) entry.Go.m_Transform = t;
                         file.Objects[doc.FileId] = c;
                         components.Add((c, doc));
@@ -219,6 +221,7 @@ namespace Unbound.Runtime
                     assets.Add((asset, doc));
                 }
             }
+            if (copies != null) RestoreDocumentOrder(documents, gameObjects, components);
 
             // Components of disabled modules, reported in the order each GameObject lists them.
             if (deleted.Count != 0)
@@ -351,6 +354,105 @@ namespace Unbound.Runtime
         }
 
         // The attachment header is shared with field coverage, including prefab links.
+        /// <summary>The documents in the order a Play-mode scene load makes their objects: the file's
+        /// own first, in document order, then its prefab instances' objects (<paramref name="copies"/>,
+        /// made with runtime ids) instance by instance, each in hierarchy pre-order: a GameObject,
+        /// its components in their order, then its children (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/activationcontrols scene K and J, ids.txt; editorcallbacks' nested
+        /// instance). Build makes every GameObject before any component, so the ids keep that order
+        /// among GameObjects and among components, not between them as the Editor's do. The
+        /// instances go by source prefab (guid), then PrefabInstance fileID: the Editor's order of
+        /// the instances of one prefab is not explained (activationcontrols scene.load,
+        /// editorcallbacks Main).</summary>
+        static List<YDocument> CreationOrder(List<YDocument> documents, out HashSet<YDocument> copies)
+        {
+            copies = null;
+            var sources = new Dictionary<long, string>();
+            foreach (var doc in documents)
+                if (!doc.Stripped && doc.ClassId == EngineTypes.PrefabInstanceId)
+                    sources[doc.FileId] = doc.Body.Ref("m_SourcePrefab").Guid ?? "";
+            if (sources.Count == 0) return documents;
+
+            var byId = new Dictionary<long, YDocument>();
+            var instanceOf = new Dictionary<YDocument, long>(ReferenceEqualityComparer.Instance);
+            foreach (var doc in documents)
+            {
+                if (doc.Stripped) continue;
+                byId[doc.FileId] = doc;
+                long instance = doc.Body.Ref("m_PrefabInstance").FileId;
+                if (instance != 0 && sources.ContainsKey(instance)) instanceOf[doc] = instance;
+            }
+            if (instanceOf.Count == 0) return documents;
+
+            long InstanceOf(long fileId) => byId.TryGetValue(fileId, out var d) && instanceOf.TryGetValue(d, out long i) ? i : 0;
+            YDocument TransformOf(YDocument go)
+            {
+                foreach (var reference in ComponentReferences(go.Body))
+                    if (byId.TryGetValue(reference.FileId, out var c) && (c.ClassId == 4 || c.ClassId == 224)) return c;
+                return null;
+            }
+
+            // Each instance's root GameObjects: a parent outside the instance (or none).
+            var roots = new List<(string Source, long Instance, int Index, YDocument Go)>();
+            for (int i = 0; i < documents.Count; i++)
+            {
+                var doc = documents[i];
+                if (doc.Stripped || doc.ClassId != EngineTypes.GameObjectId || !instanceOf.TryGetValue(doc, out long instance)) continue;
+                var transform = TransformOf(doc);
+                long father = transform == null ? 0 : ParentOf(transform.Body).FileId;
+                long fatherGo = father != 0 && byId.TryGetValue(father, out var f) ? OwnerOf(f.Body).FileId : 0;
+                if (InstanceOf(fatherGo) != instance) roots.Add((sources[instance], instance, i, doc));
+            }
+            roots.Sort((a, b) =>
+            {
+                int c = string.CompareOrdinal(a.Source, b.Source);
+                if (c == 0) c = a.Instance.CompareTo(b.Instance);
+                return c != 0 ? c : a.Index.CompareTo(b.Index);
+            });
+
+            var copied = new HashSet<YDocument>(ReferenceEqualityComparer.Instance);
+            var made = new List<YDocument>(instanceOf.Count);
+            void Visit(YDocument go, long instance)
+            {
+                if (!copied.Add(go)) return;
+                made.Add(go);
+                foreach (var reference in ComponentReferences(go.Body))
+                    if (byId.TryGetValue(reference.FileId, out var c) && instanceOf.TryGetValue(c, out long i) && i == instance && copied.Add(c))
+                        made.Add(c);
+                var transform = TransformOf(go);
+                if (transform == null) return;
+                foreach (var child in ChildReferences(transform.Body))
+                    if (byId.TryGetValue(child.FileId, out var ct) && byId.TryGetValue(OwnerOf(ct.Body).FileId, out var childGo)
+                        && instanceOf.TryGetValue(childGo, out long i) && i == instance)
+                        Visit(childGo, instance);
+            }
+            foreach (var root in roots) Visit(root.Go, root.Instance);
+            // An instance's objects the walk did not reach keep document order after it.
+            foreach (var doc in documents)
+                if (instanceOf.ContainsKey(doc) && copied.Add(doc)) made.Add(doc);
+
+            var order = new List<YDocument>(documents.Count);
+            foreach (var doc in documents)
+                if (!copied.Contains(doc)) order.Add(doc);
+            order.AddRange(made);
+            copies = copied;
+            return order;
+        }
+
+        /// <summary>Puts the GameObjects and components made in <see cref="CreationOrder"/> back in
+        /// document order, which everything after their creation reads them in.</summary>
+        static void RestoreDocumentOrder(List<YDocument> documents, Dictionary<long, (GameObject Go, YDocument Doc)> gameObjects,
+            List<(Component Component, YDocument Doc)> components)
+        {
+            var index = new Dictionary<YDocument, int>(documents.Count, ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < documents.Count; i++) index[documents[i]] = i;
+            components.Sort((a, b) => index[a.Doc].CompareTo(index[b.Doc]));
+            var entries = new List<KeyValuePair<long, (GameObject Go, YDocument Doc)>>(gameObjects);
+            entries.Sort((a, b) => index[a.Value.Doc].CompareTo(index[b.Value.Doc]));
+            gameObjects.Clear();
+            foreach (var entry in entries) gameObjects.Add(entry.Key, entry.Value);
+        }
+
         internal static (ObjectRef Owner, PrefabLink Link) ReadComponentHeader(YNode body, Dictionary<long, PrefabInstanceData> instances)
         {
             var owner = OwnerOf(body);
@@ -719,8 +821,7 @@ namespace Unbound.Runtime
             // BeforeSceneLoad, but its scripts have not awakened. Runtime-created objects
             // now belong to that scene rather than an outgoing bootstrap scene.
             scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
-            ActivateRoots(file.Roots, beforeAwake, file.InstanceContents);
-            file.InstanceContents = null;
+            ActivateRoots(file.Roots, beforeAwake);
             // The Editor reports the scene's missing prefabs once its objects have awoken.
             LogMissingPrefabs(scene);
         }
@@ -768,12 +869,12 @@ namespace Unbound.Runtime
             foreach (var error in scene.MissingPrefabErrors) Debug.LogError(error);
         }
 
-        /// <summary>A loaded scene wakes in execution order; within one order its prefab instances'
-        /// objects first, in hierarchy order, then its own objects in the order they were read
-        /// (ascending instance id: fileID order) (matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/activationcontrols scene.load and initial.load, tests/projects/editorcallbacks;
-        /// the order among a scene's prefab instances is this traversal's, matching that probe).</summary>
-        internal static void ActivateRoots(IReadOnlyList<GameObject> roots, Action beforeAwake = null, HashSet<Component> instanceContents = null)
+        /// <summary>A loaded scene wakes in execution order, then by ascending instance id: its prefab
+        /// instances' copies (runtime ids) last made first, then its own objects in the order they
+        /// were read (fileID order in the files Unity writes) (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/activationcontrols scene.load and initial.load,
+        /// tests/projects/editorcallbacks).</summary>
+        internal static void ActivateRoots(IReadOnlyList<GameObject> roots, Action beforeAwake = null)
         {
             if (beforeAwake != null)
             {
@@ -783,7 +884,7 @@ namespace Unbound.Runtime
             }
             var active = new List<Component>();
             foreach (var root in roots) CollectActive(root.m_Transform, active);
-            Lifecycle.Activate(active, Lifecycle.ScriptOrder.SceneLoad, instanceContents);
+            Lifecycle.Activate(active, Lifecycle.ScriptOrder.InstanceIdAscending);
         }
 
         static void CollectActive(Transform t, List<Component> into)

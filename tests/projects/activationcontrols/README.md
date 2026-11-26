@@ -42,8 +42,9 @@ The other activation paths (`<case>.wake` is a first activation's Awake `A` and 
   (`initial.load`), then toggled.
 * `scene`: `Loaded.unity` loaded additively (`scene.load`): tree S (fileIDs ranked C2 < P < G < C1;
   a second recorder on SC2 with a fileID above the first one's and on SG with one below its
-  GameObject's, each listed second), tree Q with an inactive root (ranked G < C2 < C1 < P,
-  `sceneSleeping`: activated, then toggled) and a lone root X.
+  GameObject's, each listed second; a prefab instance K of `ActivationPrefab` as SP's last child),
+  tree Q with an inactive root (ranked G < C2 < C1 < P, `sceneSleeping`: activated, then toggled),
+  a lone root X and a second instance J as a root (`sceneInstance`: toggled).
 * `mixed`: X moved under a runtime tree made before the load, then that tree toggled.
 
 The scene and the prefab are written in fileID order, as Unity writes its files (an unsorted copy
@@ -65,7 +66,11 @@ What it shows, in these cases:
   activating its GameObject again moves it; GameObject creation order does not count); objects
   read from a scene have positive ids in fileID order, so they come before runtime ones (`mixed`)
   and the one last in fileID order comes first.
-* A loaded scene (`initial.load`, `scene.load`) wakes in ascending instance id: fileID order.
+* A loaded scene (`initial.load`, `scene.load`) wakes in ascending instance id: its own objects
+  have positive ids in fileID order; its prefab instances' objects are copies with negative ids
+  (`ids.txt`), made instance by instance in hierarchy pre-order, so they wake first (the last made
+  first) and, in a later toggle, after the scene's own and in pre-order. J's objects were made
+  before K's; why is not known.
 * An instantiated copy wakes in hierarchy pre-order, which is also the order its objects are made
   (descending ids), so its later toggles go in pre-order too.
 * `SetGameObjectsActive` handles its ids one after the other, each one's callbacks before the next.
@@ -79,9 +84,8 @@ should never rely on this behavior").
 
 Limits: one tree shape, the macOS Editor in batch mode; an instantiation of several copies at once
 (`InstantiateAsync` with a count, `InstantiateGameObjects`) keeps its own order (tests/projects/
-instantiateasync); a scene's prefab instances (tests/projects/editorcallbacks: their scripts wake
-before the scene's own, in an order among the instances not explained yet), scenes loaded together,
-destruction and other releases are not measured here.
+instantiateasync); scenes loaded together, the order of the instances of one prefab, destruction
+(tests/projects/destroyphases) and other releases are not measured here.
 
 Record and gate:
 

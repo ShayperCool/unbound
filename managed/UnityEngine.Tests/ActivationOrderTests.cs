@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Unbound.Runtime;
+using Unbound.Tests;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -30,8 +31,12 @@ namespace UnityEngine.Tests
 
     /// <summary>The order of a hierarchy's callbacks when it is activated or deactivated (Unity 6000.0.71f1,
     /// tests/projects/activationcontrols).</summary>
-    public class ActivationOrderTests
+    public class ActivationOrderTests : System.IDisposable
     {
+        readonly System.IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
+
+        public void Dispose() => m_Release.Dispose();
+
         static Dictionary<string, GameObject> Tree(bool active = true)
         {
             var nodes = new Dictionary<string, GameObject>();
@@ -146,23 +151,103 @@ namespace UnityEngine.Tests
             }
         }
 
+        // A Play-mode scene with its prefab instance expanded: instance 100's root IP (written after
+        // its child IC) and the scene's own GameObject Own.
+        const string InstanceScene = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &10
+GameObject:
+  m_Component:
+  - component: {fileID: 11}
+  m_Name: Own
+  m_IsActive: 1
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!1 &40
+GameObject:
+  m_PrefabInstance: {fileID: 100}
+  m_Component:
+  - component: {fileID: 41}
+  m_Name: IC
+  m_IsActive: 1
+--- !u!4 &41
+Transform:
+  m_PrefabInstance: {fileID: 100}
+  m_GameObject: {fileID: 40}
+  m_Children: []
+  m_Father: {fileID: 31}
+--- !u!1 &30
+GameObject:
+  m_PrefabInstance: {fileID: 100}
+  m_Component:
+  - component: {fileID: 31}
+  m_Name: IP
+  m_IsActive: 1
+--- !u!4 &31
+Transform:
+  m_PrefabInstance: {fileID: 100}
+  m_GameObject: {fileID: 30}
+  m_Children:
+  - {fileID: 41}
+  m_Father: {fileID: 0}
+--- !u!1001 &100
+PrefabInstance:
+  m_SourcePrefab: {fileID: 100100000, guid: 0123456789abcdef0123456789abcdef, type: 3}
+";
+
         [Fact]
-        public void ASceneWakesItsPrefabInstancesScriptsFirstInTheListedOrder()
+        public void APlayModeScenesPrefabInstanceIsCopiedWithRuntimeIdsInHierarchyOrder()
         {
-            var t = Tree(active: false);
+            bool playing = EditorSession.IsPlaying;
+            EditorSession.IsPlaying = true;
+            LoadedFile file = null;
             try
             {
-                var p = Add<ActivationOrderRecorder>(t, "P", "P");
+                file = ObjectGraphBuilder.Build(UnityYaml.Parse(InstanceScene), "instance.unity", null, ObjectGraphBuilder.Kind.Scene, null);
+            }
+            finally
+            {
+                EditorSession.IsPlaying = playing;
+            }
+            var own = (GameObject)file.Objects[10];
+            var ip = (GameObject)file.Objects[30];
+            var ic = (GameObject)file.Objects[40];
+            try
+            {
+                Assert.True(own.GetInstanceID() > 0);
+                Assert.True(file.Objects[11].GetInstanceID() > 0);
+                // The copy's objects are made after the file's own in hierarchy order, the root
+                // before its child (GameObjects, then components).
+                Assert.True(ip.GetInstanceID() < 0);
+                Assert.True(ip.GetInstanceID() > ic.GetInstanceID());
+                Assert.True(file.Objects[31].GetInstanceID() < 0);
+                Assert.True(file.Objects[31].GetInstanceID() > file.Objects[41].GetInstanceID());
+                // The hierarchy and the component lists are as written.
+                Assert.Same(ip.transform, ic.transform.parent);
+                Assert.Same(file.Objects[41], ic.transform);
+            }
+            finally
+            {
+                foreach (var go in new[] { own, ip }) Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void AnUnmeasuredReleaseKeepsTheHierarchyOrder()
+        {
+            using var release = TestRelease.Pin(TestRelease.Unmeasured);
+            var t = Tree();
+            try
+            {
                 Add<ActivationOrderRecorder>(t, "C2", "C2");
-                var c1 = Add<ActivationOrderRecorder>(t, "C1", "C1");
                 Add<ActivationOrderRecorder>(t, "G", "G");
-                t["P"].m_IsActive = true;
-                var listed = new List<Component> { c1, t["C2"].GetComponent<ActivationOrderRecorder>(), t["G"].GetComponent<ActivationOrderRecorder>(), p };
-                var instances = new HashSet<Component> { p, c1 };
-                // The instances' scripts keep the list's order (P after C1), then the others go by
-                // ascending instance id (G, the newest, before C2).
-                Assert.Equal(new[] { "C1:A", "C1:E", "P:A", "P:E", "G:A", "G:E", "C2:A", "C2:E" },
-                    Logged(() => Lifecycle.Activate(listed, Lifecycle.ScriptOrder.SceneLoad, instances)));
+                Add<ActivationOrderRecorder>(t, "P", "P");
+                Add<ActivationOrderRecorder>(t, "C1", "C1");
+                Assert.Equal(new[] { "P:D", "C1:D", "G:D", "C2:D" }, Logged(() => t["P"].SetActive(false)));
+                Assert.Equal(new[] { "P:E", "C1:E", "G:E", "C2:E" }, Logged(() => t["P"].SetActive(true)));
             }
             finally
             {
