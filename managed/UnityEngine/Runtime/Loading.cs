@@ -19,9 +19,12 @@ namespace Unbound.Runtime
         /// <summary>A managed plug-in the game domain did not load: which scripts it has is not known.</summary>
         internal bool ScriptsUnknown;
         internal readonly List<GameObject> Roots = new List<GameObject>();
-        // Scene hierarchy queries use the serialized root list. Activation retains the
-        // construction traversal: Unity does not specify relative callbacks across objects.
+        // Scene hierarchy queries use the serialized root list; activation orders the scripts itself
+        // (SceneLoader.ActivateRoots).
         internal IReadOnlyList<GameObject> SceneRoots;
+        /// <summary>A scene's components that come from its prefab instances (null: none), for the
+        /// order its scripts wake in (<see cref="Lifecycle.ScriptOrder.SceneLoad"/>).</summary>
+        internal HashSet<Component> InstanceContents;
         internal Object MainObject;
         /// <summary>A ScriptedImporter's objects: their file ids are derived (ScriptedImports.Import),
         /// no document of the file holds them; a reference no object answers to is empty.</summary>
@@ -202,6 +205,8 @@ namespace Unbound.Runtime
                         }
                         c.IsPersistentAsset = isAsset;
                         if (header.Link != null) PrefabLinks.Set(c, header.Link);
+                        if (kind == Kind.Scene && c is MonoBehaviour && !body.Ref("m_PrefabInstance").IsNull)
+                            (file.InstanceContents ??= new HashSet<Component>(ReferenceEqualityComparer.Instance)).Add(c);
                         if (c is Transform t) entry.Go.m_Transform = t;
                         file.Objects[doc.FileId] = c;
                         components.Add((c, doc));
@@ -714,7 +719,8 @@ namespace Unbound.Runtime
             // BeforeSceneLoad, but its scripts have not awakened. Runtime-created objects
             // now belong to that scene rather than an outgoing bootstrap scene.
             scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
-            ActivateRoots(file.Roots, beforeAwake);
+            ActivateRoots(file.Roots, beforeAwake, file.InstanceContents);
+            file.InstanceContents = null;
             // The Editor reports the scene's missing prefabs once its objects have awoken.
             LogMissingPrefabs(scene);
         }
@@ -762,7 +768,12 @@ namespace Unbound.Runtime
             foreach (var error in scene.MissingPrefabErrors) Debug.LogError(error);
         }
 
-        internal static void ActivateRoots(IReadOnlyList<GameObject> roots, Action beforeAwake = null)
+        /// <summary>A loaded scene wakes in execution order; within one order its prefab instances'
+        /// objects first, in hierarchy order, then its own objects in the order they were read
+        /// (ascending instance id: fileID order) (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/activationcontrols scene.load and initial.load, tests/projects/editorcallbacks;
+        /// the order among a scene's prefab instances is this traversal's, matching that probe).</summary>
+        internal static void ActivateRoots(IReadOnlyList<GameObject> roots, Action beforeAwake = null, HashSet<Component> instanceContents = null)
         {
             if (beforeAwake != null)
             {
@@ -772,7 +783,7 @@ namespace Unbound.Runtime
             }
             var active = new List<Component>();
             foreach (var root in roots) CollectActive(root.m_Transform, active);
-            Lifecycle.Activate(active);
+            Lifecycle.Activate(active, Lifecycle.ScriptOrder.SceneLoad, instanceContents);
         }
 
         static void CollectActive(Transform t, List<Component> into)

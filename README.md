@@ -52,7 +52,7 @@ are still open. **[ ]** means it has not started or is only a stub. The open det
   - [x] Unity.Properties
   - [x] Android, iOS and platform APIs, answered as the Linux Editor answers them
   - [ ] 🚧 Playables and Timeline (generic animation done; experimental playables: graph API done, drawing left)
-  - [ ] 🚧 Destroy timing, batch activation order, `LazyLoadReference`
+  - [ ] 🚧 `LazyLoadReference` (destroy timing and activation order done; order among a scene's prefab instances left)
 - [ ] 🚧 **Input**
   - [x] Legacy Input Manager
   - [x] Input System: keyboard, mouse, PlayerInput, uGUI module

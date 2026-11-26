@@ -122,12 +122,27 @@ namespace Unbound.Runtime
             Activate(new List<Component> { c });
         }
 
+        /// <summary>A GameObject became active or inactive in the hierarchy (SetActive, a new parent,
+        /// SetGameObjectsActive). Deactivation goes through the subtree in post-order (each child's
+        /// subtree before the next child, children before their parent, a GameObject's components in
+        /// their order) whatever the execution order; activation runs the scripts in execution order,
+        /// then by descending instance id (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/activationcontrols; the Manual leaves the order within one execution order
+        /// undefined). Runtime objects have negative ids, so among them the oldest comes first;
+        /// among objects read from a file, the one last in fileID order.</summary>
         internal static void OnHierarchyActiveChanged(GameObject go, bool active)
         {
-            var components = new List<Component>();
-            CollectActive(go.m_Transform, components, includeRoot: true);
-            if (active) Activate(components);
-            else Deactivate(components);
+            using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var components);
+            if (active)
+            {
+                CollectActive(go.m_Transform, components, includeRoot: true);
+                Activate(components, ScriptOrder.InstanceIdDescending);
+            }
+            else
+            {
+                CollectActivePostOrder(go.m_Transform, components, includeRoot: true);
+                Deactivate(components);
+            }
         }
 
         internal static void OnSceneOwnershipDetached(GameObject go)
@@ -144,7 +159,8 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>Components of the subtree whose GameObjects are active themselves (activeSelf).</summary>
+        /// <summary>Components of the subtree whose GameObjects are active themselves (activeSelf), in
+        /// hierarchy pre-order.</summary>
         static void CollectActive(Transform t, List<Component> into, bool includeRoot)
         {
             var go = t.m_GameObject;
@@ -154,6 +170,17 @@ namespace Unbound.Runtime
                 if (!c.m_Destroyed) into.Add(c);
             foreach (var child in t.m_Children)
                 CollectActive(child, into, includeRoot: false);
+        }
+
+        /// <summary>The components <see cref="CollectActive"/> finds, in hierarchy post-order.</summary>
+        static void CollectActivePostOrder(Transform t, List<Component> into, bool includeRoot)
+        {
+            var go = t.m_GameObject;
+            if (go.m_Destroyed || (!go.m_IsActive && !includeRoot)) return;
+            foreach (var child in t.m_Children)
+                CollectActivePostOrder(child, into, includeRoot: false);
+            foreach (var c in go.m_Components)
+                if (!c.m_Destroyed) into.Add(c);
         }
 
         internal static void OnBehaviourEnabledChanged(Behaviour b, bool enabled)
@@ -185,9 +212,24 @@ namespace Unbound.Runtime
 
         // ------------------------------------------------------------------ activation
 
+        /// <summary>The order of scripts of one execution order when they wake or are enabled together.</summary>
+        internal enum ScriptOrder
+        {
+            /// <summary>The order of the list (an instantiation's copies, object by object).</summary>
+            Listed,
+            /// <summary>A scene as it loads: the objects of its prefab instances first, in the order of
+            /// the list, then its own objects by ascending instance id (fileID order).</summary>
+            SceneLoad,
+            /// <summary>Descending instance id: a hierarchy activated.</summary>
+            InstanceIdDescending,
+        }
+
         /// <summary>Awake and OnEnable for components that just became active in the hierarchy.
-        /// Scripts go in script execution order (stable), each one's Awake right before its OnEnable.</summary>
-        internal static void Activate(List<Component> components)
+        /// Scripts go in script execution order, then <paramref name="order"/>, each one's Awake
+        /// right before its OnEnable.</summary>
+        /// <param name="instanceContents">For <see cref="ScriptOrder.SceneLoad"/>: the components that
+        /// come from the scene's prefab instances (none when null).</param>
+        internal static void Activate(List<Component> components, ScriptOrder order = ScriptOrder.Listed, HashSet<Component> instanceContents = null)
         {
             using var lease = UnityEngine.Pool.ListPool<MonoBehaviour>.Get(out var scripts);
             bool physics = false;
@@ -205,7 +247,7 @@ namespace Unbound.Runtime
             // Native Instantiate/activation realizes the physics components before script
             // Awake and before returning, including a clone destroyed before any simulation.
             if (physics) PhysicsWorld.Flush();
-            StableSortByOrder(scripts);
+            SortByOrder(scripts, order, instanceContents);
             foreach (var mb in scripts)
             {
                 if (mb.m_Destroyed || !mb.m_GameObject.activeInHierarchy || !EditorSession.Runs(mb)) continue;
@@ -222,12 +264,31 @@ namespace Unbound.Runtime
             catch (Exception e) { Debug.LogException(e, c); }
         }
 
-        static void StableSortByOrder(List<MonoBehaviour> scripts)
+        /// <summary>Above any list index and any instance id offset from it stays above them.</summary>
+        const long SceneOwnKey = 1L << 40;
+
+        static readonly Comparison<(int Order, long Key, MonoBehaviour B)> s_ByOrderThenKey =
+            (a, b) => a.Order != b.Order ? a.Order.CompareTo(b.Order) : a.Key.CompareTo(b.Key);
+
+        /// <summary>Sorts by execution order, then by <paramref name="order"/>'s key (the list index
+        /// keeps the sort stable where the list decides; instance ids are unique).</summary>
+        static void SortByOrder(List<MonoBehaviour> scripts, ScriptOrder order, HashSet<Component> instanceContents = null)
         {
-            using var lease = UnityEngine.Pool.ListPool<(int Order, int Index, MonoBehaviour B)>.Get(out var keyed);
+            if (scripts.Count < 2) return;
+            using var lease = UnityEngine.Pool.ListPool<(int Order, long Key, MonoBehaviour B)>.Get(out var keyed);
             for (int i = 0; i < scripts.Count; i++)
-                keyed.Add((ScriptMessages.For(scripts[i].GetType()).ExecutionOrder, i, scripts[i]));
-            keyed.Sort((a, b) => a.Order != b.Order ? a.Order.CompareTo(b.Order) : a.Index.CompareTo(b.Index));
+            {
+                var b = scripts[i];
+                long key = order switch
+                {
+                    // Past every list index: the scene's own objects after its instances' objects.
+                    ScriptOrder.SceneLoad => instanceContents != null && instanceContents.Contains(b) ? i : SceneOwnKey + b.m_InstanceID,
+                    ScriptOrder.InstanceIdDescending => -(long)b.m_InstanceID,
+                    _ => i,
+                };
+                keyed.Add((ScriptMessages.For(b.GetType()).ExecutionOrder, key, b));
+            }
+            keyed.Sort(s_ByOrderThenKey);
             for (int i = 0; i < keyed.Count; i++) scripts[i] = keyed[i].B;
         }
 
@@ -431,7 +492,7 @@ namespace Unbound.Runtime
             {
                 var batch = new List<MonoBehaviour>(s_PendingStart);
                 s_PendingStart.Clear();
-                StableSortByOrder(batch);
+                SortByOrder(batch, ScriptOrder.Listed);
                 foreach (var mb in batch)
                 {
                     if (mb.m_DidStart || mb.m_Destroyed) continue;
