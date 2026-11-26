@@ -273,6 +273,12 @@ public class ActivationControlsProbe : MonoBehaviour
             if (root.name == "X") x = root;
             if (root.name == "J") j = root;
         }
+        // The sign of each recorder's instance id: the scene's own objects and its instances' copies.
+        var signs = new List<string>();
+        foreach (var root in loaded.GetRootGameObjects())
+            foreach (var r in root.GetComponentsInChildren<ActivationControlsProbe>(true))
+                signs.Add(r.Label + (r.GetInstanceID() < 0 ? "-" : "+"));
+        Row("scene.idSigns", string.Join(" ", signs.OrderBy(x => x, StringComparer.Ordinal).ToArray()));
         yield return Cycle("scene", sp, null);
         Ids("sceneSleeping", qp);
         Traced("sceneSleeping.wake", () => qp.SetActive(true));
