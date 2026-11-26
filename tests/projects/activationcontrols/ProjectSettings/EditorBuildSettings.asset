@@ -8,4 +8,7 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/Scenes/Probe.unity
     guid: da8e45c58a5c4b1caee9502a384c5bf6
+  - enabled: 1
+    path: Assets/Scenes/Loaded.unity
+    guid: 83860d944bd64054a8afa9e64922774e
   m_configObjects: {}

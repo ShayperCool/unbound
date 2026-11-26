@@ -5,6 +5,8 @@
   "summary": "activationcontrols: .*",
   "engine_paths": [
     "managed/UnityEngine/Runtime/Lifecycle.cs",
-    "managed/UnityEngine/Core/GameObject.cs"
+    "managed/UnityEngine/Core/GameObject.cs",
+    "managed/UnityEngine/Runtime/Loading.cs",
+    "managed/UnityEngine/Editor/EditorSession.cs"
   ]
 }
