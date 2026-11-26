@@ -34,4 +34,84 @@
 {"k":"created.offStates","v":"C1:D+- C2:D+- G:D+- P:D--"}
 {"k":"created.on","v":"P:E++ C1:E++ G:E++ C2:E++"}
 {"k":"created.onStates","v":"C1:E++ C2:E++ G:E++ P:E++"}
+{"k":"initial.load","v":"IG:A++ IG:E++ IP:A++ IP:E++ IC2:A++ IC2:E++ IC1:A++ IC1:E++"}
+{"k":"initial.loadStates","v":"IC1:A++ IC1:E++ IC2:A++ IC2:E++ IG:A++ IG:E++ IP:A++ IP:E++"}
+{"k":"initial.off","v":"IG:D+- IC1:D+- IC2:D+- IP:D--"}
+{"k":"initial.offStates","v":"IC1:D+- IC2:D+- IG:D+- IP:D--"}
+{"k":"initial.on","v":"IC1:E++ IC2:E++ IP:E++ IG:E++"}
+{"k":"initial.onStates","v":"IC1:E++ IC2:E++ IG:E++ IP:E++"}
+{"k":"firstActivation.wake","v":"C2:A++ C2:E++ C1:A++ C1:E++ P:A++ P:E++ G:A++ G:E++"}
+{"k":"firstActivation.wakeStates","v":"C1:A++ C1:E++ C2:A++ C2:E++ G:A++ G:E++ P:A++ P:E++"}
+{"k":"firstActivation.off","v":"G:D+- C1:D+- C2:D+- P:D--"}
+{"k":"firstActivation.offStates","v":"C1:D+- C2:D+- G:D+- P:D--"}
+{"k":"firstActivation.on","v":"C2:E++ C1:E++ P:E++ G:E++"}
+{"k":"firstActivation.onStates","v":"C1:E++ C2:E++ G:E++ P:E++"}
+{"k":"classes.wake","v":"C2.other:A++ C2.other:E++ C1:A++ C1:E++ P.other:A++ P.other:E++ G:A++ G:E++"}
+{"k":"classes.wakeStates","v":"C1:A++ C1:E++ C2.other:A++ C2.other:E++ G:A++ G:E++ P.other:A++ P.other:E++"}
+{"k":"classes.off","v":"G:D+- C1:D+- C2.other:D+- P.other:D--"}
+{"k":"classes.offStates","v":"C1:D+- C2.other:D+- G:D+- P.other:D--"}
+{"k":"classes.on","v":"C2.other:E++ C1:E++ P.other:E++ G:E++"}
+{"k":"classes.onStates","v":"C1:E++ C2.other:E++ G:E++ P.other:E++"}
+{"k":"ordersWake.wake","v":"P.early:A++ P.early:E++ C2:A++ C2:E++ C1:A++ C1:E++ G.late:A++ G.late:E++"}
+{"k":"ordersWake.wakeStates","v":"C1:A++ C1:E++ C2:A++ C2:E++ G.late:A++ G.late:E++ P.early:A++ P.early:E++"}
+{"k":"ordersWake.off","v":"G.late:D+- C1:D+- C2:D+- P.early:D--"}
+{"k":"ordersWake.offStates","v":"C1:D+- C2:D+- G.late:D+- P.early:D--"}
+{"k":"ordersWake.on","v":"P.early:E++ C2:E++ C1:E++ G.late:E++"}
+{"k":"ordersWake.onStates","v":"C1:E++ C2:E++ G.late:E++ P.early:E++"}
+{"k":"inactiveChild.off","v":"G:D+- C1:D+- P:D--"}
+{"k":"inactiveChild.offStates","v":"C1:D+- G:D+- P:D--"}
+{"k":"inactiveChild.on","v":"C1:E++ P:E++ G:E++"}
+{"k":"inactiveChild.onStates","v":"C1:E++ G:E++ P:E++"}
+{"k":"subtree.off","v":"G:D+- C1:D--"}
+{"k":"subtree.offStates","v":"C1:D-- G:D+-"}
+{"k":"subtree.on","v":"C1:E++ G:E++"}
+{"k":"subtree.onStates","v":"C1:E++ G:E++"}
+{"k":"reparent.detach","v":"G:D+- C1:D+-"}
+{"k":"reparent.detachStates","v":"C1:D+- G:D+-"}
+{"k":"reparent.attach","v":"C1:E++ G:E++"}
+{"k":"reparent.attachStates","v":"C1:E++ G:E++"}
+{"k":"batch.off","v":"2G:D+- 2C1:D+- 2C2:D+- 2P:D-- 1G:D+- 1C1:D+- 1C2:D+- 1P:D--"}
+{"k":"batch.offStates","v":"1C1:D+- 1C2:D+- 1G:D+- 1P:D-- 2C1:D+- 2C2:D+- 2G:D+- 2P:D--"}
+{"k":"batch.on","v":"2C2:E++ 2C1:E++ 2P:E++ 2G:E++ 1C2:E++ 1C1:E++ 1P:E++ 1G:E++"}
+{"k":"batch.onStates","v":"1C1:E++ 1C2:E++ 1G:E++ 1P:E++ 2C1:E++ 2C2:E++ 2G:E++ 2P:E++"}
+{"k":"batchNested.off","v":"1G:D+- 1C1:D-- 1C2:D+- 1P:D--"}
+{"k":"batchNested.offStates","v":"1C1:D-- 1C2:D+- 1G:D+- 1P:D--"}
+{"k":"batchNested.on","v":"1C2:E++ 1C1:E++ 1P:E++ 1G:E++"}
+{"k":"batchNested.onStates","v":"1C1:E++ 1C2:E++ 1G:E++ 1P:E++"}
+{"k":"cloneRuntime.wake","v":"P:A++ P:E++ C1:A++ C1:E++ G:A++ G:E++ C2:A++ C2:E++"}
+{"k":"cloneRuntime.wakeStates","v":"C1:A++ C1:E++ C2:A++ C2:E++ G:A++ G:E++ P:A++ P:E++"}
+{"k":"cloneRuntime.off","v":"G:D+- C1:D+- C2:D+- P:D--"}
+{"k":"cloneRuntime.offStates","v":"C1:D+- C2:D+- G:D+- P:D--"}
+{"k":"cloneRuntime.on","v":"P:E++ C1:E++ G:E++ C2:E++"}
+{"k":"cloneRuntime.onStates","v":"C1:E++ C2:E++ G:E++ P:E++"}
+{"k":"cloneSleeping.instantiate","v":""}
+{"k":"cloneSleeping.instantiateStates","v":""}
+{"k":"cloneSleeping.wake","v":"P:A++ P:E++ C1:A++ C1:E++ G:A++ G:E++ C2:A++ C2:E++"}
+{"k":"cloneSleeping.wakeStates","v":"C1:A++ C1:E++ C2:A++ C2:E++ G:A++ G:E++ P:A++ P:E++"}
+{"k":"cloneSleeping.off","v":"G:D+- C1:D+- C2:D+- P:D--"}
+{"k":"cloneSleeping.offStates","v":"C1:D+- C2:D+- G:D+- P:D--"}
+{"k":"cloneSleeping.on","v":"P:E++ C1:E++ G:E++ C2:E++"}
+{"k":"cloneSleeping.onStates","v":"C1:E++ C2:E++ G:E++ P:E++"}
+{"k":"prefab.wake","v":"FP:A++ FP:E++ FC1:A++ FC1:E++ FG:A++ FG:E++ FC2:A++ FC2:E++"}
+{"k":"prefab.wakeStates","v":"FC1:A++ FC1:E++ FC2:A++ FC2:E++ FG:A++ FG:E++ FP:A++ FP:E++"}
+{"k":"prefab.off","v":"FG:D+- FC1:D+- FC2:D+- FP:D--"}
+{"k":"prefab.offStates","v":"FC1:D+- FC2:D+- FG:D+- FP:D--"}
+{"k":"prefab.on","v":"FP:E++ FC1:E++ FG:E++ FC2:E++"}
+{"k":"prefab.onStates","v":"FC1:E++ FC2:E++ FG:E++ FP:E++"}
+{"k":"scene.load","v":"SC2:A++ SC2:E++ SC2.b:A++ SC2.b:E++ SP:A++ SP:E++ SG.b:A++ SG.b:E++ SG:A++ SG:E++ SC1:A++ SC1:E++ X:A++ X:E++"}
+{"k":"scene.loadStates","v":"SC1:A++ SC1:E++ SC2.b:A++ SC2.b:E++ SC2:A++ SC2:E++ SG.b:A++ SG.b:E++ SG:A++ SG:E++ SP:A++ SP:E++ X:A++ X:E++"}
+{"k":"scene.off","v":"SG:D+- SG.b:D+- SC1:D+- SC2:D+- SC2.b:D+- SP:D--"}
+{"k":"scene.offStates","v":"SC1:D+- SC2.b:D+- SC2:D+- SG.b:D+- SG:D+- SP:D--"}
+{"k":"scene.on","v":"SC1:E++ SG:E++ SG.b:E++ SP:E++ SC2.b:E++ SC2:E++"}
+{"k":"scene.onStates","v":"SC1:E++ SC2.b:E++ SC2:E++ SG.b:E++ SG:E++ SP:E++"}
+{"k":"sceneSleeping.wake","v":"QP:A++ QP:E++ QC1:A++ QC1:E++ QC2:A++ QC2:E++ QG:A++ QG:E++"}
+{"k":"sceneSleeping.wakeStates","v":"QC1:A++ QC1:E++ QC2:A++ QC2:E++ QG:A++ QG:E++ QP:A++ QP:E++"}
+{"k":"sceneSleeping.off","v":"QG:D+- QC1:D+- QC2:D+- QP:D--"}
+{"k":"sceneSleeping.offStates","v":"QC1:D+- QC2:D+- QG:D+- QP:D--"}
+{"k":"sceneSleeping.on","v":"QP:E++ QC1:E++ QC2:E++ QG:E++"}
+{"k":"sceneSleeping.onStates","v":"QC1:E++ QC2:E++ QG:E++ QP:E++"}
+{"k":"mixed.off","v":"MG:D+- X:D+- MC1:D+- MC2:D+- MP:D--"}
+{"k":"mixed.offStates","v":"MC1:D+- MC2:D+- MG:D+- MP:D-- X:D+-"}
+{"k":"mixed.on","v":"X:E++ MC2:E++ MC1:E++ MP:E++ MG:E++"}
+{"k":"mixed.onStates","v":"MC1:E++ MC2:E++ MG:E++ MP:E++ X:E++"}
 {"k":"complete","v":true}
