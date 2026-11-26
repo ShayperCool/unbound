@@ -252,7 +252,8 @@ public class ActivationControlsProbe : MonoBehaviour
 
         // scene: Loaded.unity additively (written in fileID order, as Unity writes it); S active
         // (fileIDs ranked C2 < P < G < C1), Q's root inactive (ranked G < C2 < C1 < P), and a
-        // lone root X. A runtime tree M (added C2, C1, P, G) is made before the load.
+        // lone root X; a prefab instance K of ActivationPrefab is SP's last child and another, J,
+        // a scene root. A runtime tree M (added C2, C1, P, G) is made before the load.
         var mixed = Tree();
         foreach (var n in new[] { "C2", "C1", "P", "G" }) Add(mixed, n, "M" + n);
         s_Trace.Clear();
@@ -264,17 +265,19 @@ public class ActivationControlsProbe : MonoBehaviour
         Row("scene.loadStates", States());
         s_Trace.Clear();
         var loaded = SceneManager.GetSceneByName("Loaded");
-        GameObject sp = null, qp = null, x = null;
+        GameObject sp = null, qp = null, x = null, j = null;
         foreach (var root in loaded.GetRootGameObjects())
         {
             if (root.name == "SP") sp = root;
             if (root.name == "QP") qp = root;
             if (root.name == "X") x = root;
+            if (root.name == "J") j = root;
         }
         yield return Cycle("scene", sp, null);
         Ids("sceneSleeping", qp);
         Traced("sceneSleeping.wake", () => qp.SetActive(true));
         yield return Cycle("sceneSleeping", qp, null);
+        yield return Cycle("sceneInstance", j, null);
 
         // mixed: the scene's X moved under the runtime tree's C1 (made before the load), then the
         // runtime tree toggled.
