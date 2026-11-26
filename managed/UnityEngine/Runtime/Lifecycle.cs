@@ -145,18 +145,13 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>A root left its scene for the detached one: its hierarchy is deactivated and
+        /// activated again, in the orders of <see cref="OnHierarchyActiveChanged"/>.</summary>
         internal static void OnSceneOwnershipDetached(GameObject go)
         {
             if (!go.ActiveInHierarchyNoThrow) return;
-            using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var components);
-            CollectActive(go.m_Transform, components, includeRoot: true);
-            Deactivate(components);
-            if (!go.m_Destroyed && go.ActiveInHierarchyNoThrow)
-            {
-                components.Clear();
-                CollectActive(go.m_Transform, components, includeRoot: true);
-                Activate(components);
-            }
+            OnHierarchyActiveChanged(go, false);
+            if (!go.m_Destroyed && go.ActiveInHierarchyNoThrow) OnHierarchyActiveChanged(go, true);
         }
 
         /// <summary>Components of the subtree whose GameObjects are active themselves (activeSelf), in
