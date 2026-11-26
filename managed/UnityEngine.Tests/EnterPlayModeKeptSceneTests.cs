@@ -57,9 +57,14 @@ namespace UnityEngine.Tests
                 KeptSceneCounter.Calls.Clear();
                 m_Scenes.Loaded("Main");
                 EditorSession.IsPlaying = false;
-                Roots.Add(Make<KeptSceneAlways>("Always", enabled: true));
-                Roots.Add(Make<KeptScenePlain>("Plain", enabled: true));
-                Roots.Add(Make<KeptSceneAlways>("AlwaysDisabled", enabled: false));
+                // Read from the scene's file: positive ids in the order they were read, which
+                // decides the order the kept scene's scripts wake in.
+                using (ObjectRegistry.AsAssets())
+                {
+                    Roots.Add(Make<KeptSceneAlways>("Always", enabled: true));
+                    Roots.Add(Make<KeptScenePlain>("Plain", enabled: true));
+                    Roots.Add(Make<KeptSceneAlways>("AlwaysDisabled", enabled: false));
+                }
                 m_Loaded = (scene, mode) => Loaded.Add(scene.name + ":" + (int)mode);
                 SceneManager.sceneLoaded += m_Loaded;
                 // As the Edit-mode open of the start scene leaves it (EditorSession.OpenStartSceneInEditMode).
