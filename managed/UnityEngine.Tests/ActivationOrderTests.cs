@@ -29,6 +29,16 @@ namespace UnityEngine.Tests
     {
     }
 
+    [ExecuteAlways]
+    public class EditActivationOrderRecorder : ActivationOrderRecorder
+    {
+    }
+
+    [ExecuteAlways, DefaultExecutionOrder(-10)]
+    public class EarlyEditActivationOrderRecorder : ActivationOrderRecorder
+    {
+    }
+
     /// <summary>The order of a hierarchy's callbacks when it is activated or deactivated (Unity 6000.0.71f1,
     /// tests/projects/activationcontrols).</summary>
     public class ActivationOrderTests : System.IDisposable
@@ -256,24 +266,40 @@ PrefabInstance:
         }
 
         [Fact]
-        public void ALoadedSceneWakesInAscendingInstanceIdOrder()
+        public void APlayModeSceneLoadWakesInAscendingInstanceIdOrder()
         {
-            // A scene's objects are read in fileID order with ascending ids; runtime objects stand in
-            // for them here, so the newest (lowest id) wakes first.
+            // A scene's own objects are read in fileID order with ascending ids; runtime objects stand
+            // in for them here, so the newest (lowest id) wakes first.
+            Assert.Equal(new[] { "G.early:A", "G.early:E", "C1:A", "C1:E", "C2:A", "C2:E", "P:A", "P:E" },
+                SceneWake<ActivationOrderRecorder>(playing: true));
+        }
+
+        [Fact]
+        public void AnEditModeSceneOpenWakesInHierarchyOrder()
+        {
+            // Unmeasured: an Edit-mode open keeps its prefab instances linked; the hierarchy order.
+            Assert.Equal(new[] { "G.early:A", "G.early:E", "P:A", "P:E", "C1:A", "C1:E", "C2:A", "C2:E" },
+                SceneWake<EditActivationOrderRecorder>(playing: false));
+        }
+
+        static string[] SceneWake<T>(bool playing) where T : ActivationOrderRecorder
+        {
+            bool wasPlaying = EditorSession.IsPlaying;
             var t = Tree(active: false);
             try
             {
-                Add<ActivationOrderRecorder>(t, "P", "P");
-                Add<ActivationOrderRecorder>(t, "C2", "C2");
-                Add<ActivationOrderRecorder>(t, "C1", "C1");
-                Add<EarlyActivationOrderRecorder>(t, "G", "G.early");
+                Add<T>(t, "P", "P");
+                Add<T>(t, "C2", "C2");
+                Add<T>(t, "C1", "C1");
+                Add<EarlyEditActivationOrderRecorder>(t, "G", "G.early");
                 var root = t["P"];
                 root.m_IsActive = true;
-                Assert.Equal(new[] { "G.early:A", "G.early:E", "C1:A", "C1:E", "C2:A", "C2:E", "P:A", "P:E" },
-                    Logged(() => SceneLoader.ActivateRoots(new[] { root })));
+                EditorSession.IsPlaying = playing;
+                return Logged(() => SceneLoader.ActivateRoots(new[] { root }));
             }
             finally
             {
+                EditorSession.IsPlaying = wasPlaying;
                 Object.DestroyImmediate(t["P"]);
             }
         }

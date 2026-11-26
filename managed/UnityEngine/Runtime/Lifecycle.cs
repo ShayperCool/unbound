@@ -128,8 +128,9 @@ namespace Unbound.Runtime
         /// their order) whatever the execution order; activation runs the scripts in execution order,
         /// then by descending instance id (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/activationcontrols; the Manual leaves the order within one execution order
-        /// undefined). Runtime objects have negative ids, so among them the oldest comes first;
-        /// among objects read from a file, the one last in fileID order.</summary>
+        /// undefined). Objects read from a file have positive ids in the order they were read, so
+        /// they come first, the last read first; then runtime objects (a Play-mode scene's prefab
+        /// instance copies among them), oldest first.</summary>
         internal static void OnHierarchyActiveChanged(GameObject go, bool active)
         {
             using var lease = UnityEngine.Pool.ListPool<Component>.Get(out var components);

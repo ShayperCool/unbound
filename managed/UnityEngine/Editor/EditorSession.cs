@@ -254,8 +254,9 @@ namespace Unbound.Runtime
             foreach (var scene in SceneRegistry.Loaded.ToArray())
                 foreach (var root in scene.Roots.ToArray())
                     if (root != null) Unlink(root.m_Transform);
-            // As a loaded scene (SceneLoader.ActivateRoots), by ascending instance id.
-            Lifecycle.Activate(components, Lifecycle.ScriptOrder.InstanceIdAscending);
+            // The open scenes keep their Edit-mode objects and ids (their prefab instances linked, not
+            // copied as a Play-mode load copies them): the hierarchy order, unmeasured.
+            Lifecycle.Activate(components);
             if (reloaded)
                 foreach (var scene in SceneRegistry.Loaded.ToArray()) SceneLoader.LogMissingPrefabs(scene);
             foreach (var scene in SceneRegistry.Loaded.ToArray())

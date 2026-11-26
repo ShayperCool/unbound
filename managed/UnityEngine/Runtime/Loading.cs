@@ -884,7 +884,10 @@ namespace Unbound.Runtime
             }
             var active = new List<Component>();
             foreach (var root in roots) CollectActive(root.m_Transform, active);
-            Lifecycle.Activate(active, Lifecycle.ScriptOrder.InstanceIdAscending);
+            // Measured for Play-mode loads, whose prefab instances are copies (CreationOrder); an
+            // Edit-mode open keeps its instances linked, with ids after the file's own, and keeps
+            // the hierarchy order (unmeasured).
+            Lifecycle.Activate(active, EditorSession.IsPlaying ? Lifecycle.ScriptOrder.InstanceIdAscending : Lifecycle.ScriptOrder.Listed);
         }
 
         static void CollectActive(Transform t, List<Component> into)
