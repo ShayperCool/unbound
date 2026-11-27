@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using Unbound.Runtime;
 using Unbound.Tests;
@@ -1117,6 +1118,7 @@ Transform:
         sealed class ExecuteAlwaysInitializer : MonoBehaviour
         {
             public int InitializedOnOpen;
+            [NonSerialized] public int RuntimeTick;
             void OnEnable() => InitializedOnOpen = 42;
         }
 
@@ -1269,10 +1271,12 @@ MonoBehaviour:
                 var init = oldGo.GetComponent<ExecuteAlwaysInitializer>();
                 Assert.Equal(42, init.InitializedOnOpen);
 
-                // Read-only getters that populate lazy internal caches must NOT look like scene edits.
+                // Read-only getters that populate lazy internal caches and [NonSerialized] runtime
+                // counters must NOT look like scene edits.
                 _ = oldGo.transform.position;
                 _ = oldGo.GetComponent<RectTransform>().rect;
                 _ = init.destroyCancellationToken;
+                init.RuntimeTick = 77;
 
                 bool reloadCalled = false;
                 SceneLoader.ReloadDocuments = s => { reloadCalled = true; return UnityYaml.Parse(sceneYaml); };
@@ -1295,8 +1299,479 @@ MonoBehaviour:
         }
 
         [Fact]
-        public void SetDirtyFollowedBySceneSaveRefreshAllowsCleanReload()
+        public void SaveSceneAfterDestroyImmediatePrunesFileIdsAndAllowsCleanReload()
         {
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: Keep
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!1 &200
+GameObject:
+  m_Component:
+  - component: {fileID: 201}
+  m_Name: RemoveMe
+  m_IsActive: 1
+--- !u!4 &201
+Transform:
+  m_GameObject: {fileID: 200}
+  m_Children: []
+  m_Father: {fileID: 0}
+";
+            string tempProject = Path.Combine(Path.GetTempPath(), "unbound-q844-save-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempProject, "Assets", "Scenes"));
+            string sceneRel = "Assets/Scenes/SaveReload.unity";
+            string sceneFull = Path.Combine(tempProject, sceneRel);
+            File.WriteAllText(sceneFull, SceneYaml);
+            string prevProject = ProjectInfo.ProjectPath;
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                ProjectInfo.ProjectPath = tempProject;
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                var scene = scenes.Loaded("SaveReload", sceneRel);
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+
+                var keep = scene.Roots.Find(r => r.name == "Keep");
+                var removeMe = scene.Roots.Find(r => r.name == "RemoveMe");
+                EditorUtility.SetDirty(keep);
+                Object.DestroyImmediate(removeMe);
+                Assert.True(scene.IsDirty);
+                Assert.True(EditorUtility.IsDirty(keep));
+                Assert.True(scene.FileIds.ContainsKey(removeMe));
+
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(scene.Handle)));
+                Assert.False(scene.IsDirty);
+                Assert.False(scene.FileIds.ContainsKey(removeMe));
+
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s =>
+                {
+                    reloadCalled = true;
+                    return UnityYaml.Parse(File.ReadAllText(sceneFull));
+                };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.True(reloadCalled);
+                Assert.True(keep == null);
+                Assert.Single(scene.Roots);
+                Assert.Equal("Keep", scene.Roots[0].name);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+                ProjectInfo.ProjectPath = prevProject;
+                try { Directory.Delete(tempProject, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void MultiScenePhysics2DQueriesAndCanvasDepthStillReloadCleanly()
+        {
+            const string SceneAYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  - component: {fileID: 103}
+  - component: {fileID: 104}
+  - component: {fileID: 105}
+  - component: {fileID: 106}
+  - component: {fileID: 107}
+  m_Name: SceneAObj
+  m_IsActive: 1
+--- !u!224 &101
+RectTransform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!65 &102
+BoxCollider:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_Size: {x: 1, y: 1, z: 1}
+--- !u!54 &103
+Rigidbody:
+  m_GameObject: {fileID: 100}
+  m_Mass: 1
+--- !u!61 &104
+BoxCollider2D:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_Size: {x: 2, y: 2}
+--- !u!50 &105
+Rigidbody2D:
+  m_GameObject: {fileID: 100}
+  m_Mass: 1
+--- !u!223 &106
+Canvas:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+--- !u!222 &107
+CanvasRenderer:
+  m_GameObject: {fileID: 100}
+--- !u!1 &200
+GameObject:
+  m_Component:
+  - component: {fileID: 201}
+  - component: {fileID: 202}
+  - component: {fileID: 203}
+  m_Name: CamRend
+  m_IsActive: 1
+--- !u!4 &201
+Transform:
+  m_GameObject: {fileID: 200}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!23 &202
+MeshRenderer:
+  m_GameObject: {fileID: 200}
+  m_Enabled: 1
+--- !u!20 &203
+Camera:
+  m_GameObject: {fileID: 200}
+  m_Enabled: 1
+";
+            const string SceneBYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &300
+GameObject:
+  m_Component:
+  - component: {fileID: 301}
+  - component: {fileID: 302}
+  - component: {fileID: 303}
+  m_Name: SceneBObj
+  m_IsActive: 1
+--- !u!4 &301
+Transform:
+  m_GameObject: {fileID: 300}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!65 &302
+BoxCollider:
+  m_GameObject: {fileID: 300}
+  m_Enabled: 1
+  m_Size: {x: 1, y: 1, z: 1}
+--- !u!61 &303
+BoxCollider2D:
+  m_GameObject: {fileID: 300}
+  m_Enabled: 1
+  m_Size: {x: 1, y: 1}
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+
+                var sceneA = scenes.Loaded("PhysA", "Assets/Scenes/PhysA.unity");
+                SceneLoader.LoadPrepared(sceneA, UnityYaml.Parse(SceneAYaml));
+                var oldA = sceneA.Roots[0];
+                var camRend = sceneA.Roots[1];
+
+                // Additive load mutates shared PhysicsWorld.Space and Physics2DWorld.Space lists.
+                var sceneB = scenes.Loaded("PhysB", "Assets/Scenes/PhysB.unity");
+                SceneLoader.LoadPrepared(sceneB, UnityYaml.Parse(SceneBYaml));
+                var oldB = sceneB.Roots[0];
+
+                // Read-only 2D physics queries flush Box2D world, populating Body/Fixtures/ShapeMatrix.
+                _ = oldA.GetComponent<BoxCollider2D>().bounds;
+                _ = oldA.GetComponent<Rigidbody2D>().Body;
+                // Canvas depth update and runtime render counters must not look like scene edits.
+                Canvas.ForceUpdateCanvases();
+                camRend.GetComponent<MeshRenderer>().m_RenderedFrame = 42;
+                camRend.GetComponent<Camera>().m_EmittedUI = 3;
+
+                int reloads = 0;
+                SceneLoader.ReloadDocuments = s =>
+                {
+                    reloads++;
+                    return UnityYaml.Parse(s == sceneA ? SceneAYaml : SceneBYaml);
+                };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.Equal(2, reloads);
+                Assert.True(oldA == null);
+                Assert.True(oldB == null);
+                Assert.Equal(2, sceneA.Roots.Count);
+                Assert.Single(sceneB.Roots);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Theory]
+        [InlineData("BoxCollider2D")]
+        [InlineData("Rigidbody2D")]
+        [InlineData("Canvas")]
+        public void UnmarkedEditModeMutationsOn2DPhysicsAndCanvasSkipReload(string kind)
+        {
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  - component: {fileID: 103}
+  - component: {fileID: 104}
+  m_Name: PhysCanvasObj
+  m_IsActive: 1
+--- !u!224 &101
+RectTransform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!61 &102
+BoxCollider2D:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_Size: {x: 1, y: 1}
+--- !u!50 &103
+Rigidbody2D:
+  m_GameObject: {fileID: 100}
+  m_GravityScale: 1
+--- !u!223 &104
+Canvas:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_SortingOrder: 0
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                var scene = scenes.Loaded("Edit2D", "Assets/Scenes/Edit2D.unity");
+                SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+                var go = scene.Roots[0];
+                switch (kind)
+                {
+                    case "BoxCollider2D": go.GetComponent<BoxCollider2D>().size = new Vector2(5f, 6f); break;
+                    case "Rigidbody2D": go.GetComponent<Rigidbody2D>().gravityScale = 3.5f; break;
+                    case "Canvas": go.GetComponent<Canvas>().sortingOrder = 7; break;
+                }
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return UnityYaml.Parse(SceneYaml); };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.False(reloadCalled);
+                Assert.Same(go, scene.Roots[0]);
+                switch (kind)
+                {
+                    case "BoxCollider2D": Assert.Equal(new Vector2(5f, 6f), go.GetComponent<BoxCollider2D>().size); break;
+                    case "Rigidbody2D": Assert.Equal(3.5f, go.GetComponent<Rigidbody2D>().gravityScale); break;
+                    case "Canvas": Assert.Equal(7, go.GetComponent<Canvas>().sortingOrder); break;
+                }
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Fact]
+        public void RenderSettingsMutationSkipsReloadWhileSunReadReloadsCleanly()
+        {
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+  m_Sun: {fileID: 102}
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  m_Name: SunObj
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!108 &102
+Light:
+  m_GameObject: {fileID: 100}
+  m_Type: 1
+  m_Intensity: 1
+";
+            bool prevFog = RenderSettings.fog;
+            var prevSun = RenderSettings.sun;
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+
+            // 1) Read-only RenderSettings.sun resolution must not block clean reload.
+            using (var assets = AssetDatabase.ListForTests("[]"))
+            using (var scenes = new Unbound.Tests.LightProbesTests.Scenes())
+            {
+                try
+                {
+                    EditorSettings.enterPlayModeOptionsEnabled = false;
+                    EditorSession.StartedInEditMode = true;
+                    EditorSession.IsPlaying = false;
+                    var scene = scenes.Loaded("SunRead", "Assets/Scenes/SunRead.unity");
+                    SceneRegistry.Active = scene;
+                    SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+                    var oldGo = scene.Roots[0];
+                    Assert.Same(oldGo.GetComponent<Light>(), RenderSettings.sun);
+
+                    bool reloadCalled = false;
+                    SceneLoader.ReloadDocuments = s => { reloadCalled = true; return UnityYaml.Parse(SceneYaml); };
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+
+                    Assert.True(reloadCalled);
+                    Assert.True(oldGo == null);
+                }
+                finally
+                {
+                    SceneLoader.ReloadDocuments = prevReload;
+                    if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                    RenderSettings.fog = prevFog;
+                    RenderSettings.sun = prevSun;
+                    EditorSession.IsPlaying = wasPlaying;
+                    EditorSession.StartedInEditMode = wasStartedInEdit;
+                    EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+                }
+            }
+
+            // 2) Unmarked Edit-mode RenderSettings.fog edit skips reload and preserves the edit.
+            using (var assets = AssetDatabase.ListForTests("[]"))
+            using (var scenes = new Unbound.Tests.LightProbesTests.Scenes())
+            {
+                try
+                {
+                    EditorSettings.enterPlayModeOptionsEnabled = false;
+                    EditorSession.StartedInEditMode = true;
+                    EditorSession.IsPlaying = false;
+                    var scene = scenes.Loaded("FogEdit", "Assets/Scenes/FogEdit.unity");
+                    SceneRegistry.Active = scene;
+                    SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+                    var oldGo = scene.Roots[0];
+                    RenderSettings.fog = true;
+
+                    bool reloadCalled = false;
+                    SceneLoader.ReloadDocuments = s => { reloadCalled = true; return UnityYaml.Parse(SceneYaml); };
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+
+                    Assert.False(reloadCalled);
+                    Assert.Same(oldGo, scene.Roots[0]);
+                    Assert.True(RenderSettings.fog);
+                }
+                finally
+                {
+                    SceneLoader.ReloadDocuments = prevReload;
+                    if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                    RenderSettings.fog = prevFog;
+                    RenderSettings.sun = prevSun;
+                    EditorSession.IsPlaying = wasPlaying;
+                    EditorSession.StartedInEditMode = wasStartedInEdit;
+                    EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+                }
+            }
+
+            // 3) Multi-scene: editing RenderSettings on SceneA then switching active scene to SceneB still skips reload.
+            using (var assets = AssetDatabase.ListForTests("[]"))
+            using (var scenes = new Unbound.Tests.LightProbesTests.Scenes())
+            {
+                try
+                {
+                    EditorSettings.enterPlayModeOptionsEnabled = false;
+                    EditorSession.StartedInEditMode = true;
+                    EditorSession.IsPlaying = false;
+                    var sceneA = scenes.Loaded("FogA", "Assets/Scenes/FogA.unity");
+                    SceneRegistry.Active = sceneA;
+                    SceneLoader.LoadPrepared(sceneA, UnityYaml.Parse(SceneYaml));
+                    var sceneB = scenes.Loaded("FogB", "Assets/Scenes/FogB.unity");
+                    SceneLoader.LoadPrepared(sceneB, UnityYaml.Parse(SceneYaml));
+                    var oldA = sceneA.Roots[0];
+                    RenderSettings.fog = true;
+                    Assert.True(SceneManager.SetActiveScene(new Scene(sceneB.Handle)));
+
+                    bool reloadCalled = false;
+                    SceneLoader.ReloadDocuments = s => { reloadCalled = true; return UnityYaml.Parse(SceneYaml); };
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+
+                    Assert.False(reloadCalled);
+                    Assert.Same(oldA, sceneA.Roots[0]);
+                }
+                finally
+                {
+                    SceneLoader.ReloadDocuments = prevReload;
+                    if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                    RenderSettings.fog = prevFog;
+                    RenderSettings.sun = prevSun;
+                    EditorSession.IsPlaying = wasPlaying;
+                    EditorSession.StartedInEditMode = wasStartedInEdit;
+                    EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+                }
+            }
+        }
+
+        [Fact]
+        public void EmptyFileBackedSceneAlongsideGameplaySceneReloadsCleanly()
+        {
+            const string EmptyLightingYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+--- !u!157 &3
+LightmapSettings:
+  m_LightingDataAsset: {fileID: 0}
+";
             using var assets = AssetDatabase.ListForTests("[]");
             using var scripts = RegisterRecorderScripts();
             using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
@@ -1307,28 +1782,34 @@ MonoBehaviour:
             try
             {
                 EditorSettings.enterPlayModeOptionsEnabled = false;
-                var scene = scenes.Loaded("SavedDirty", "Assets/Scenes/SavedDirty.unity");
                 EditorSession.StartedInEditMode = true;
                 EditorSession.IsPlaying = false;
-                SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
 
-                var ownHigh = scene.Roots.Find(r => r.name == "OwnHigh");
-                EditorUtility.SetDirty(ownHigh);
-                Assert.True(scene.IsDirty);
-                Assert.True(EditorUtility.IsDirty(ownHigh));
+                var lighting = scenes.Loaded("LightingOnly", "Assets/Scenes/LightingOnly.unity");
+                SceneLoader.LoadPrepared(lighting, UnityYaml.Parse(EmptyLightingYaml));
+                Assert.Empty(lighting.FileIds);
+                Assert.Empty(lighting.Roots);
 
-                // Saving clears scene.IsDirty and refreshes EditModeSnapshot (while EditorUtility.IsDirty
-                // stays set on the object id); Play entry must then cleanly reload the saved scene.
-                scene.IsDirty = false;
-                scene.EditModeSnapshot = EditorSession.CaptureEditModeSnapshot(scene);
+                var gameplay = scenes.Loaded("Gameplay", "Assets/Scenes/Gameplay.unity");
+                SceneLoader.LoadPrepared(gameplay, BuildReloadFixtureDocuments());
+                var oldKp = gameplay.Roots.Find(r => r.name == "OwnHigh").transform.Find("KP").gameObject;
+                Assert.True(oldKp.GetInstanceID() > 0);
 
-                bool reloadCalled = false;
-                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return BuildReloadFixtureDocuments(); };
+                int reloads = 0;
+                SceneLoader.ReloadDocuments = s =>
+                {
+                    reloads++;
+                    return s == lighting ? UnityYaml.Parse(EmptyLightingYaml) : BuildReloadFixtureDocuments();
+                };
                 EditorSession.Request(true);
                 EditorSession.ApplyRequest();
 
-                Assert.True(reloadCalled);
-                Assert.True(ownHigh == null);
+                Assert.Equal(2, reloads);
+                Assert.Empty(lighting.Roots);
+                Assert.True(oldKp == null);
+                var newKp = gameplay.Roots.Find(r => r.name == "OwnHigh").transform.Find("KP").gameObject;
+                Assert.NotNull(newKp);
+                Assert.True(newKp.GetInstanceID() < 0);
             }
             finally
             {

@@ -863,9 +863,15 @@ namespace Unbound.Runtime
             ActivateRoots(file.Roots, beforeAwake);
             // Capture the post-activation Edit-mode state so [ExecuteAlways]/[ExecuteInEditMode]
             // scripts that initialize fields in Awake/OnEnable on open do not look like user edits.
-            scene.EditModeSnapshot = !EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured
-                ? EditorSession.CaptureEditModeSnapshot(scene)
-                : null;
+            if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
+            {
+                RenderSettings.RefreshBaseline(scene);
+                scene.EditModeSnapshot = EditorSession.CaptureEditModeSnapshot(scene);
+            }
+            else
+            {
+                scene.EditModeSnapshot = null;
+            }
             // The Editor reports the scene's missing prefabs once its objects have awoken.
             LogMissingPrefabs(scene);
         }

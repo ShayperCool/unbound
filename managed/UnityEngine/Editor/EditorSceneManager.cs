@@ -305,17 +305,37 @@ namespace UnityEditor.SceneManagement
                 if (!SceneFiles.Save(p.Data, p.Path)) { all = false; continue; }
                 if (!saveAsCopy)
                 {
+                    PruneDestroyedFileIds(p.Data);
                     p.Data.Path = p.Path;
                     p.Data.Name = System.IO.Path.GetFileNameWithoutExtension(p.Path);
                     p.Data.IsDirty = false;
-                    p.Data.EditModeSnapshot = !EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured
-                        ? EditorSession.CaptureEditModeSnapshot(p.Data)
-                        : null;
+                    if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
+                    {
+                        RenderSettings.MarkSaved(p.Data);
+                        p.Data.EditModeSnapshot = EditorSession.CaptureEditModeSnapshot(p.Data);
+                    }
+                    else
+                    {
+                        p.Data.EditModeSnapshot = null;
+                    }
                 }
                 saved.Add(p.Scene);
             }
             foreach (var scene in saved) sceneSaved?.Invoke(scene);
             return all;
+        }
+
+        /// <summary>Removes destroyed non-missing objects from <see cref="SceneData.FileIds"/> once
+        /// a non-copy save has written the scene without them, so subsequent clean-reload checks do
+        /// not treat already-saved deletions as unsaved edits.</summary>
+        static void PruneDestroyedFileIds(SceneData data)
+        {
+            List<Object> dead = null;
+            foreach (var pair in data.FileIds)
+                if (pair.Key is null || (pair.Key.m_Destroyed && !MissingScripts.IsMissing(pair.Key)))
+                    (dead ??= new List<Object>()).Add(pair.Key);
+            if (dead != null)
+                foreach (var obj in dead) data.FileIds.Remove(obj);
         }
 
         public static bool SaveOpenScenes() => SaveScenes(SceneRegistry.Loaded.Where(s => s.IsLoaded).Select(s => new Scene(s.Handle)).ToArray());

@@ -352,6 +352,11 @@ namespace UnityEngine
             /// this scene's settings are.</summary>
             internal SphericalHarmonicsL2? BakedProbe;
             internal Cubemap BakedReflection;
+            /// <summary>Edit-mode baselines captured on load/first-activation (and refreshed on
+            /// save for <see cref="BaselineSerialized"/>) so unmarked Edit-mode RenderSettings
+            /// mutations prevent discarding edits on Play-mode scene reload.</summary>
+            internal byte[] BaselineSerialized;
+            internal byte[] BaselineExtra;
         }
 
         /// <summary>The scene whose RenderSettings are the ones in effect (null when they were read
@@ -418,11 +423,152 @@ namespace UnityEngine
                 s_BakedProbe = next.BakedProbe;
                 s_BakedReflection = next.BakedReflection;
                 s_EnvironmentProbe = null;
+                (next.BaselineSerialized, next.BaselineExtra) = SnapshotDigests();
             }
             s_SettingsOwner = next;
             foreach (var stale in new System.Collections.Generic.List<SceneData>(s_SceneSettings.Keys))
                 if (stale != scene && !stale.IsLoaded && stale.LoadingState != UnityEngine.SceneManagement.Scene.LoadingState.Loading)
                     s_SceneSettings.Remove(stale);
+        }
+
+        static int StateIndex(string name) => Array.FindIndex(s_StateFields, f => f.Name == name);
+        static readonly int s_IdxFog = StateIndex(nameof(s_Fog));
+        static readonly int s_IdxFogColor = StateIndex(nameof(s_FogColor));
+        static readonly int s_IdxFogMode = StateIndex(nameof(s_FogMode));
+        static readonly int s_IdxFogDensity = StateIndex(nameof(s_FogDensity));
+        static readonly int s_IdxFogStart = StateIndex(nameof(s_FogStart));
+        static readonly int s_IdxFogEnd = StateIndex(nameof(s_FogEnd));
+        static readonly int s_IdxAmbientSky = StateIndex(nameof(s_AmbientSky));
+        static readonly int s_IdxAmbientEquator = StateIndex(nameof(s_AmbientEquator));
+        static readonly int s_IdxAmbientGround = StateIndex(nameof(s_AmbientGround));
+        static readonly int s_IdxAmbientIntensity = StateIndex(nameof(s_AmbientIntensity));
+        static readonly int s_IdxAmbientMode = StateIndex(nameof(s_AmbientMode));
+        static readonly int s_IdxCustomProbe = StateIndex(nameof(s_CustomProbe));
+        static readonly int s_IdxSubtractiveShadowColor = StateIndex(nameof(s_SubtractiveShadowColor));
+        static readonly int s_IdxReflectionIntensity = StateIndex(nameof(s_ReflectionIntensity));
+        static readonly int s_IdxReflectionBounces = StateIndex(nameof(s_ReflectionBounces));
+        static readonly int s_IdxDefaultReflectionMode = StateIndex(nameof(s_DefaultReflectionMode));
+        static readonly int s_IdxDefaultReflectionResolution = StateIndex(nameof(s_DefaultReflectionResolution));
+        static readonly int s_IdxCustomReflection = StateIndex(nameof(s_CustomReflection));
+        static readonly int s_IdxHaloStrength = StateIndex(nameof(s_HaloStrength));
+        static readonly int s_IdxFlareStrength = StateIndex(nameof(s_FlareStrength));
+        static readonly int s_IdxFlareFadeSpeed = StateIndex(nameof(s_FlareFadeSpeed));
+        static readonly int s_IdxHaloTexture = StateIndex(nameof(s_HaloTexture));
+        static readonly int s_IdxSkybox = StateIndex(nameof(s_Skybox));
+        static readonly int s_IdxSun = StateIndex(nameof(s_Sun));
+        static readonly int s_IdxPendingSun = StateIndex(nameof(s_PendingSun));
+
+        static Light PeekNamedSun(Light sun, (ObjectRef Ref, IReferenceResolver Resolver)? pending)
+        {
+            if (pending is { } p)
+            {
+                if (p.Ref.IsNull) return null;
+                if (p.Resolver is LoadedFile lf && (p.Ref.IsLocal || string.Equals(p.Ref.Guid, lf.Guid, StringComparison.OrdinalIgnoreCase)))
+                    return lf.Objects.TryGetValue(p.Ref.FileId, out var obj) && obj is Light l && !l.m_Destroyed ? l : null;
+                return null;
+            }
+            return sun != null && !sun.m_Destroyed ? sun : null;
+        }
+
+        static (byte[] Serialized, byte[] Extra) SnapshotDigests(object[] saved = null)
+        {
+            static void FeedInt(System.Security.Cryptography.IncrementalHash h, int v) => h.AppendData(BitConverter.GetBytes(v));
+            static void FeedFloat(System.Security.Cryptography.IncrementalHash h, float v) => FeedInt(h, BitConverter.SingleToInt32Bits(v));
+            static void FeedColor(System.Security.Cryptography.IncrementalHash h, Color c)
+            {
+                FeedFloat(h, c.r); FeedFloat(h, c.g); FeedFloat(h, c.b); FeedFloat(h, c.a);
+            }
+            static void FeedObj(System.Security.Cryptography.IncrementalHash h, Object o)
+            {
+                if (o is null) { FeedInt(h, 0); return; }
+                FeedInt(h, o.m_Destroyed ? 1 : 2);
+                FeedInt(h, o.m_InstanceID);
+            }
+
+            bool fog = saved != null ? (bool)saved[s_IdxFog] : s_Fog;
+            Color fogColor = saved != null ? (Color)saved[s_IdxFogColor] : s_FogColor;
+            FogMode fogMode = saved != null ? (FogMode)saved[s_IdxFogMode] : s_FogMode;
+            float fogDensity = saved != null ? (float)saved[s_IdxFogDensity] : s_FogDensity;
+            float fogStart = saved != null ? (float)saved[s_IdxFogStart] : s_FogStart;
+            float fogEnd = saved != null ? (float)saved[s_IdxFogEnd] : s_FogEnd;
+            Color ambientSky = saved != null ? (Color)saved[s_IdxAmbientSky] : s_AmbientSky;
+            Color ambientEquator = saved != null ? (Color)saved[s_IdxAmbientEquator] : s_AmbientEquator;
+            Color ambientGround = saved != null ? (Color)saved[s_IdxAmbientGround] : s_AmbientGround;
+            float ambientIntensity = saved != null ? (float)saved[s_IdxAmbientIntensity] : s_AmbientIntensity;
+            AmbientMode ambientMode = saved != null ? (AmbientMode)saved[s_IdxAmbientMode] : s_AmbientMode;
+            Color subtractive = saved != null ? (Color)saved[s_IdxSubtractiveShadowColor] : s_SubtractiveShadowColor;
+            Material skybox = saved != null ? (Material)saved[s_IdxSkybox] : s_Skybox;
+            float haloStrength = saved != null ? (float)saved[s_IdxHaloStrength] : s_HaloStrength;
+            float flareStrength = saved != null ? (float)saved[s_IdxFlareStrength] : s_FlareStrength;
+            float flareFadeSpeed = saved != null ? (float)saved[s_IdxFlareFadeSpeed] : s_FlareFadeSpeed;
+            Texture haloTexture = saved != null ? (Texture)saved[s_IdxHaloTexture] : s_HaloTexture;
+            DefaultReflectionMode defReflMode = saved != null ? (DefaultReflectionMode)saved[s_IdxDefaultReflectionMode] : s_DefaultReflectionMode;
+            int defReflRes = saved != null ? (int)saved[s_IdxDefaultReflectionResolution] : s_DefaultReflectionResolution;
+            int reflBounces = saved != null ? (int)saved[s_IdxReflectionBounces] : s_ReflectionBounces;
+            float reflIntensity = saved != null ? (float)saved[s_IdxReflectionIntensity] : s_ReflectionIntensity;
+            Texture customRefl = saved != null ? (Texture)saved[s_IdxCustomReflection] : s_CustomReflection;
+
+            using var ser = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            FeedInt(ser, fog ? 1 : 0);
+            FeedColor(ser, fogColor);
+            FeedInt(ser, (int)fogMode);
+            FeedFloat(ser, fogDensity);
+            FeedFloat(ser, fogStart);
+            FeedFloat(ser, fogEnd);
+            FeedColor(ser, ambientSky);
+            FeedColor(ser, ambientEquator);
+            FeedColor(ser, ambientGround);
+            FeedFloat(ser, ambientIntensity);
+            FeedInt(ser, (int)ambientMode);
+            FeedColor(ser, subtractive);
+            FeedObj(ser, skybox);
+            FeedFloat(ser, haloStrength);
+            FeedFloat(ser, flareStrength);
+            FeedFloat(ser, flareFadeSpeed);
+            FeedObj(ser, haloTexture);
+            FeedInt(ser, (int)defReflMode);
+            FeedInt(ser, defReflRes);
+            FeedInt(ser, reflBounces);
+            FeedFloat(ser, reflIntensity);
+            FeedObj(ser, customRefl);
+
+            var customProbe = saved != null ? (SphericalHarmonicsL2?)saved[s_IdxCustomProbe] : s_CustomProbe;
+            var sun = PeekNamedSun(
+                saved != null ? (Light)saved[s_IdxSun] : s_Sun,
+                saved != null ? ((ObjectRef, IReferenceResolver)?)saved[s_IdxPendingSun] : s_PendingSun);
+
+            using var extra = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            FeedInt(extra, customProbe.HasValue ? 1 : 0);
+            if (customProbe is { } sh)
+                for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++) FeedFloat(extra, sh[k / 9, k % 9]);
+            FeedObj(extra, sun);
+
+            return (ser.GetHashAndReset(), extra.GetHashAndReset());
+        }
+
+        internal static void RefreshBaseline(SceneData scene)
+        {
+            if (scene == null || !s_SceneSettings.TryGetValue(scene, out var entry)) return;
+            if (s_SettingsScene == scene) (entry.BaselineSerialized, entry.BaselineExtra) = SnapshotDigests();
+            else if (entry.Saved != null) (entry.BaselineSerialized, entry.BaselineExtra) = SnapshotDigests(entry.Saved);
+        }
+
+        internal static void MarkSaved(SceneData scene)
+        {
+            if (scene != null && s_SettingsScene == scene && s_SceneSettings.TryGetValue(scene, out var entry))
+                entry.BaselineSerialized = SnapshotDigests().Serialized;
+        }
+
+        internal static bool IsModified(SceneData scene)
+        {
+            if (scene == null || !s_SceneSettings.TryGetValue(scene, out var entry)) return false;
+            if (entry.BaselineSerialized == null) return false;
+            (byte[] ser, byte[] extra) current;
+            if (s_SettingsScene == scene) current = SnapshotDigests();
+            else if (entry.Saved != null) current = SnapshotDigests(entry.Saved);
+            else return false;
+            return !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(entry.BaselineSerialized, current.ser)
+                || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(entry.BaselineExtra, current.extra);
         }
 
         /// <summary>Whether the settings in effect are the scene's (its RenderSettings document then
