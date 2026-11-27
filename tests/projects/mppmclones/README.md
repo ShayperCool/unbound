@@ -21,3 +21,17 @@ Linux only until macOS launch interposition (Q831) is implemented.
 ```sh
 python3 tests/projects/mppmclones/run.py check
 ```
+
+## Editor play-state controls
+
+`Assets/Editor/PlayControlProbe.cs` records Edit and Play mode controls in the
+Unity 6000.0.71f1 Linux GPU Editor. Two independent captures agree byte for
+byte. Changing pause in Edit mode sends the pause event, repeating the same
+value sends no event, and Step in Edit mode leaves pause off. From a settled,
+paused Play mode, Step advances one frame before returning and stays paused.
+Stopping clears pause before `EnteredEditMode` and returns to the open scene.
+
+```sh
+python3 tests/projects/mppmclones/playstate.py record --label controls-a
+python3 tests/projects/mppmclones/playstate.py record --label controls-b
+```
