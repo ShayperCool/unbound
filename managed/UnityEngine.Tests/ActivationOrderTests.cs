@@ -631,6 +631,7 @@ MonoBehaviour:
                 SceneLoader.ReloadDocuments = prevReload;
                 SceneManager.sceneLoaded -= onLoaded;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 if (helper != null) Object.DestroyImmediate(helper);
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
@@ -688,6 +689,7 @@ MonoBehaviour:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -735,6 +737,7 @@ MonoBehaviour:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -791,6 +794,7 @@ MonoBehaviour:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -838,6 +842,7 @@ MonoBehaviour:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -893,6 +898,7 @@ MonoBehaviour:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -949,6 +955,7 @@ MonoBehaviour:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -1056,6 +1063,7 @@ Transform:
                 LightProbes.needsRetetrahedralization -= OnRetet;
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 LightmapSettings.Reset();
                 LightmapSettings.lightmaps = prevLightmaps;
                 LightmapSettings.SetLightProbes(prevProbes);
@@ -1096,6 +1104,7 @@ Transform:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 LightmapSettings.Reset();
                 LightmapSettings.lightmaps = prevLightmaps;
                 LightmapSettings.SetLightProbes(prevProbes);
@@ -1220,6 +1229,7 @@ MonoBehaviour:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -1292,6 +1302,7 @@ MonoBehaviour:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -1377,6 +1388,7 @@ Transform:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -1529,6 +1541,7 @@ BoxCollider2D:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -1610,6 +1623,7 @@ Canvas:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -1677,6 +1691,7 @@ Light:
                 {
                     SceneLoader.ReloadDocuments = prevReload;
                     if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                     RenderSettings.fog = prevFog;
                     RenderSettings.sun = prevSun;
                     EditorSession.IsPlaying = wasPlaying;
@@ -1713,6 +1728,7 @@ Light:
                 {
                     SceneLoader.ReloadDocuments = prevReload;
                     if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                     RenderSettings.fog = prevFog;
                     RenderSettings.sun = prevSun;
                     EditorSession.IsPlaying = wasPlaying;
@@ -1751,6 +1767,7 @@ Light:
                 {
                     SceneLoader.ReloadDocuments = prevReload;
                     if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                     RenderSettings.fog = prevFog;
                     RenderSettings.sun = prevSun;
                     EditorSession.IsPlaying = wasPlaying;
@@ -1815,6 +1832,7 @@ LightmapSettings:
             {
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
@@ -1934,6 +1952,7 @@ Transform:
                 ActivationOrderRecorder.s_RecordPlayMode = false;
                 SceneLoader.ReloadDocuments = prevReload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
