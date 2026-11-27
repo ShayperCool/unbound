@@ -40,13 +40,19 @@ namespace Unbound.Runtime
         internal static bool Contains(Type type) => type.Assembly == typeof(UnityEngine.Component).Assembly
             && s_Types.Count != 0 && type.FullName != null && s_Types.Contains(type.FullName);
 
+        /// <summary>Removes disabled engine components from one open Edit-mode scene.</summary>
+        internal static void PruneScene(SceneData scene)
+        {
+            if (s_Types.Count == 0 || scene == null) return;
+            foreach (var root in scene.Roots.ToArray())
+                if (root != null) Prune(root.transform);
+        }
+
         /// <summary>Removes disabled engine components before open Edit-mode scenes activate.</summary>
         internal static void PruneOpenScenes()
         {
             if (s_Types.Count == 0) return;
-            foreach (var scene in SceneRegistry.Loaded.ToArray())
-                foreach (var root in scene.Roots.ToArray())
-                    if (root != null) Prune(root.transform);
+            foreach (var scene in SceneRegistry.Loaded.ToArray()) PruneScene(scene);
         }
 
         internal static void Prune(UnityEngine.Transform transform)

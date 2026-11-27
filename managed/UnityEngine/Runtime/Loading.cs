@@ -214,14 +214,16 @@ namespace Unbound.Runtime
                         components.Add((c, doc));
                         continue;
                     }
-                    var asset = CreateAsset(doc, guid, kind);
+                    Object asset;
+                    using (copies != null && copies.Contains(doc) ? ObjectRegistry.AsRuntime() : (ObjectRegistry.AssetIdScope?)null)
+                        asset = CreateAsset(doc, guid, kind);
                     if ((object)asset == null) continue;
                     asset.IsPersistentAsset = isAsset;
                     file.Objects[doc.FileId] = asset;
                     assets.Add((asset, doc));
                 }
             }
-            if (copies != null) RestoreDocumentOrder(documents, gameObjects, components);
+            if (!ReferenceEquals(creation, documents)) RestoreDocumentOrder(documents, gameObjects, components);
 
             // Components of disabled modules, reported in the order each GameObject lists them.
             if (deleted.Count != 0)
@@ -353,17 +355,49 @@ namespace Unbound.Runtime
             return go;
         }
 
+        /// <summary>Deterministic order of a scene's prefab instances when making Play-mode copies:
+        /// source prefab guid, then PrefabInstance fileID, then traversal order. Cross-prefab GUID
+        /// order and same-prefab fileID order are unmeasured/inferred choices (activationcontrols
+        /// scene.load has one source prefab and its two instances wake in the other order;
+        /// editorcallbacks Main's prefabs are confounded with dependency order).</summary>
+        static int ComparePrefabInstance(string sourceA, long instanceA, int orderA, string sourceB, long instanceB, int orderB)
+        {
+            int c = string.CompareOrdinal(sourceA ?? "", sourceB ?? "");
+            if (c == 0) c = instanceA.CompareTo(instanceB);
+            return c != 0 ? c : orderA.CompareTo(orderB);
+        }
+
+        static List<YDocument> SortByFileId(List<YDocument> documents, HashSet<YDocument> exclude)
+        {
+            var items = new List<(long FileId, int Index, YDocument Doc)>(documents.Count);
+            bool sorted = true;
+            long previous = long.MinValue;
+            for (int i = 0; i < documents.Count; i++)
+            {
+                var doc = documents[i];
+                if (exclude != null && exclude.Contains(doc)) continue;
+                if (doc.FileId < previous) sorted = false;
+                previous = doc.FileId;
+                items.Add((doc.FileId, i, doc));
+            }
+            if (exclude == null && sorted) return documents;
+            if (!sorted)
+                items.Sort((a, b) => { int c = a.FileId.CompareTo(b.FileId); return c != 0 ? c : a.Index.CompareTo(b.Index); });
+            var result = new List<YDocument>(documents.Count);
+            foreach (var item in items) result.Add(item.Doc);
+            return result;
+        }
+
         // The attachment header is shared with field coverage, including prefab links.
         /// <summary>The documents in the order a Play-mode scene load makes their objects: the file's
-        /// own first, in document order, then its prefab instances' objects (<paramref name="copies"/>,
+        /// own first, in ascending fileID order, then its prefab instances' objects (<paramref name="copies"/>,
         /// made with runtime ids) instance by instance, each in hierarchy pre-order: a GameObject,
         /// its components in their order, then its children (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/activationcontrols scene K and J, ids.txt; editorcallbacks' nested
         /// instance). Build makes every GameObject before any component, so the ids keep that order
-        /// among GameObjects and among components, not between them as the Editor's do. The
-        /// instances go by source prefab (guid), then PrefabInstance fileID: the Editor's order of
-        /// the instances of one prefab is not explained (activationcontrols scene.load,
-        /// editorcallbacks Main).</summary>
+        /// among GameObjects and among components, not between them as the Editor's do. Cross-prefab
+        /// and same-prefab instance ordering uses <see cref="ComparePrefabInstance"/> (unmeasured/
+        /// inferred; activationcontrols scene.load, editorcallbacks Main).</summary>
         static List<YDocument> CreationOrder(List<YDocument> documents, out HashSet<YDocument> copies)
         {
             copies = null;
@@ -371,7 +405,7 @@ namespace Unbound.Runtime
             foreach (var doc in documents)
                 if (!doc.Stripped && doc.ClassId == EngineTypes.PrefabInstanceId)
                     sources[doc.FileId] = doc.Body.Ref("m_SourcePrefab").Guid ?? "";
-            if (sources.Count == 0) return documents;
+            if (sources.Count == 0) return SortByFileId(documents, null);
 
             var byId = new Dictionary<long, YDocument>();
             var instanceOf = new Dictionary<YDocument, long>(ReferenceEqualityComparer.Instance);
@@ -382,7 +416,7 @@ namespace Unbound.Runtime
                 long instance = doc.Body.Ref("m_PrefabInstance").FileId;
                 if (instance != 0 && sources.ContainsKey(instance)) instanceOf[doc] = instance;
             }
-            if (instanceOf.Count == 0) return documents;
+            if (instanceOf.Count == 0) return SortByFileId(documents, null);
 
             long InstanceOf(long fileId) => byId.TryGetValue(fileId, out var d) && instanceOf.TryGetValue(d, out long i) ? i : 0;
             YDocument TransformOf(YDocument go)
@@ -403,12 +437,7 @@ namespace Unbound.Runtime
                 long fatherGo = father != 0 && byId.TryGetValue(father, out var f) ? OwnerOf(f.Body).FileId : 0;
                 if (InstanceOf(fatherGo) != instance) roots.Add((sources[instance], instance, i, doc));
             }
-            roots.Sort((a, b) =>
-            {
-                int c = string.CompareOrdinal(a.Source, b.Source);
-                if (c == 0) c = a.Instance.CompareTo(b.Instance);
-                return c != 0 ? c : a.Index.CompareTo(b.Index);
-            });
+            roots.Sort((a, b) => ComparePrefabInstance(a.Source, a.Instance, a.Index, b.Source, b.Instance, b.Index));
 
             var copied = new HashSet<YDocument>(ReferenceEqualityComparer.Instance);
             var made = new List<YDocument>(instanceOf.Count);
@@ -431,9 +460,7 @@ namespace Unbound.Runtime
             foreach (var doc in documents)
                 if (instanceOf.ContainsKey(doc) && copied.Add(doc)) made.Add(doc);
 
-            var order = new List<YDocument>(documents.Count);
-            foreach (var doc in documents)
-                if (!copied.Contains(doc)) order.Add(doc);
+            var order = SortByFileId(documents, copied);
             order.AddRange(made);
             copies = copied;
             return order;
@@ -805,22 +832,33 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static Func<SceneData, List<YDocument>> ReloadDocuments =
+            scene => Native.IsReady ? ReadDocuments(scene) : null;
+
+        internal static List<YDocument> ReadDocumentsForReload(SceneData scene) => ReloadDocuments(scene);
+
+        internal static LoadedFile BuildPrepared(SceneData scene, List<YDocument> documents)
+        {
+            var file = ObjectGraphBuilder.Build(documents, scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
+            foreach (var doc in documents)
+                if (!doc.Stripped) SceneSettings.Apply(doc, file, scene);
+            foreach (var root in file.SceneRoots ?? file.Roots) scene.Roots.Add(root);
+            foreach (var pair in file.Objects) scene.FileIds[pair.Value] = pair.Key;
+            scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
+            return file;
+        }
+
         internal static void LoadInto(SceneData scene, Action beforeAwake = null) =>
             LoadPrepared(scene, ReadDocuments(scene), beforeAwake);
 
         internal static void LoadPrepared(SceneData scene, List<YDocument> documents, Action beforeAwake = null)
         {
             if (documents == null) return;
-            var file = ObjectGraphBuilder.Build(documents, scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
-            foreach (var doc in documents)
-                if (!doc.Stripped) SceneSettings.Apply(doc, file, scene);
-            foreach (var root in file.SceneRoots ?? file.Roots) scene.Roots.Add(root);
-            foreach (var pair in file.Objects) scene.FileIds[pair.Value] = pair.Key;
+            var file = BuildPrepared(scene, documents);
 
             // 6000.0 RuntimeInitializeOnLoadMethod: the initial scene is loaded before
             // BeforeSceneLoad, but its scripts have not awakened. Runtime-created objects
             // now belong to that scene rather than an outgoing bootstrap scene.
-            scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
             ActivateRoots(file.Roots, beforeAwake);
             // The Editor reports the scene's missing prefabs once its objects have awoken.
             LogMissingPrefabs(scene);
