@@ -1,6 +1,10 @@
+using System;
 using System.Collections.Generic;
+using System.Reflection;
 using Unbound.Runtime;
 using Unbound.Tests;
+using UnityEditor;
+using UnityEngine.SceneManagement;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -8,15 +12,21 @@ namespace UnityEngine.Tests
     public class ActivationOrderRecorder : MonoBehaviour
     {
         internal static readonly List<string> s_Log = new List<string>();
+        internal static bool s_RecordDestroy;
+        internal static bool s_RecordPlayMode;
         public string Label;
 
         void Awake() => Note("A");
         void OnEnable() => Note("E");
         void OnDisable() => Note("D");
+        void OnDestroy() { if (s_RecordDestroy) Note("X"); }
 
         void Note(string callback)
         {
-            if (Label != null) s_Log.Add(Label + ":" + callback);
+            if (Label != null)
+                s_Log.Add(s_RecordPlayMode
+                    ? Label + ":" + callback + ":" + (Application.isPlaying ? "play" : "edit")
+                    : Label + ":" + callback);
         }
     }
 
@@ -41,6 +51,7 @@ namespace UnityEngine.Tests
 
     /// <summary>The order of a hierarchy's callbacks when it is activated or deactivated (Unity 6000.0.71f1,
     /// tests/projects/activationcontrols).</summary>
+    [Collection("Frames")]
     public class ActivationOrderTests : System.IDisposable
     {
         readonly System.IDisposable m_Release = TestRelease.Pin(TestRelease.Measured);
@@ -301,6 +312,583 @@ PrefabInstance:
             {
                 EditorSession.IsPlaying = wasPlaying;
                 Object.DestroyImmediate(t["P"]);
+            }
+        }
+
+        const string k_RecGuid = "11111111111111111111111111111101";
+        const string k_EarlyGuid = "11111111111111111111111111111102";
+        const string k_EditGuid = "11111111111111111111111111111103";
+
+        static IDisposable RegisterRecorderScripts()
+        {
+            var field = typeof(GameDomain).GetField("s_ScriptsByGuid", BindingFlags.Static | BindingFlags.NonPublic);
+            var map = (Dictionary<string, Type>)field.GetValue(null);
+            map[k_RecGuid] = typeof(ActivationOrderRecorder);
+            map[k_EarlyGuid] = typeof(EarlyActivationOrderRecorder);
+            map[k_EditGuid] = typeof(EditActivationOrderRecorder);
+            return new ActionDispose(() =>
+            {
+                map.Remove(k_RecGuid);
+                map.Remove(k_EarlyGuid);
+                map.Remove(k_EditGuid);
+            });
+        }
+
+        sealed class ActionDispose : IDisposable
+        {
+            readonly Action m_Action;
+            internal ActionDispose(Action action) => m_Action = action;
+            public void Dispose() => m_Action();
+        }
+
+        // Unsorted own objects (5000 before 1000), two active PrefabInstances (K child of OwnHigh,
+        // J root) with MeshRenderer + OffMeshLink on K, plus an inactive PrefabInstance (M).
+        static List<YDocument> BuildReloadFixtureDocuments() => UnityYaml.Parse(@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &9001
+PrefabInstance:
+  m_SourcePrefab: {fileID: 100100000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}
+--- !u!1001 &9002
+PrefabInstance:
+  m_SourcePrefab: {fileID: 100100000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}
+--- !u!1001 &9003
+PrefabInstance:
+  m_SourcePrefab: {fileID: 100100000, guid: cccccccccccccccccccccccccccccccc, type: 3}
+--- !u!1 &5000
+GameObject:
+  m_Component:
+  - component: {fileID: 5001}
+  - component: {fileID: 5002}
+  m_Name: OwnHigh
+  m_IsActive: 1
+--- !u!4 &5001
+Transform:
+  m_GameObject: {fileID: 5000}
+  m_Children:
+  - {fileID: 3001}
+  m_Father: {fileID: 0}
+--- !u!114 &5002
+MonoBehaviour:
+  m_GameObject: {fileID: 5000}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + k_RecGuid + @", type: 3}
+  Label: OwnHigh
+--- !u!1 &1000
+GameObject:
+  m_Component:
+  - component: {fileID: 1001}
+  - component: {fileID: 1002}
+  - component: {fileID: 1003}
+  m_Name: OwnLow
+  m_IsActive: 1
+--- !u!4 &1001
+Transform:
+  m_GameObject: {fileID: 1000}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!114 &1002
+MonoBehaviour:
+  m_GameObject: {fileID: 1000}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + k_EditGuid + @", type: 3}
+  Label: OwnLowEdit
+--- !u!114 &1003
+MonoBehaviour:
+  m_GameObject: {fileID: 1000}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + k_EarlyGuid + @", type: 3}
+  Label: OwnEarly
+--- !u!1 &3000
+GameObject:
+  m_PrefabInstance: {fileID: 9001}
+  m_Component:
+  - component: {fileID: 3001}
+  - component: {fileID: 3002}
+  - component: {fileID: 3003}
+  - component: {fileID: 3004}
+  m_Name: KP
+  m_IsActive: 1
+--- !u!4 &3001
+Transform:
+  m_PrefabInstance: {fileID: 9001}
+  m_GameObject: {fileID: 3000}
+  m_Children:
+  - {fileID: 3101}
+  m_Father: {fileID: 5001}
+--- !u!114 &3002
+MonoBehaviour:
+  m_PrefabInstance: {fileID: 9001}
+  m_GameObject: {fileID: 3000}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + k_RecGuid + @", type: 3}
+  Label: KP
+--- !u!23 &3003
+MeshRenderer:
+  m_PrefabInstance: {fileID: 9001}
+  m_GameObject: {fileID: 3000}
+  m_Enabled: 1
+--- !u!191 &3004
+OffMeshLink:
+  m_PrefabInstance: {fileID: 9001}
+  m_GameObject: {fileID: 3000}
+  m_Enabled: 1
+--- !u!1 &3100
+GameObject:
+  m_PrefabInstance: {fileID: 9001}
+  m_Component:
+  - component: {fileID: 3101}
+  - component: {fileID: 3102}
+  m_Name: KC
+  m_IsActive: 1
+--- !u!4 &3101
+Transform:
+  m_PrefabInstance: {fileID: 9001}
+  m_GameObject: {fileID: 3100}
+  m_Children: []
+  m_Father: {fileID: 3001}
+--- !u!114 &3102
+MonoBehaviour:
+  m_PrefabInstance: {fileID: 9001}
+  m_GameObject: {fileID: 3100}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + k_RecGuid + @", type: 3}
+  Label: KC
+--- !u!1 &4000
+GameObject:
+  m_PrefabInstance: {fileID: 9002}
+  m_Component:
+  - component: {fileID: 4001}
+  - component: {fileID: 4002}
+  m_Name: JP
+  m_IsActive: 1
+--- !u!4 &4001
+Transform:
+  m_PrefabInstance: {fileID: 9002}
+  m_GameObject: {fileID: 4000}
+  m_Children:
+  - {fileID: 4101}
+  m_Father: {fileID: 0}
+--- !u!114 &4002
+MonoBehaviour:
+  m_PrefabInstance: {fileID: 9002}
+  m_GameObject: {fileID: 4000}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + k_RecGuid + @", type: 3}
+  Label: JP
+--- !u!1 &4100
+GameObject:
+  m_PrefabInstance: {fileID: 9002}
+  m_Component:
+  - component: {fileID: 4101}
+  - component: {fileID: 4102}
+  m_Name: JC
+  m_IsActive: 1
+--- !u!4 &4101
+Transform:
+  m_PrefabInstance: {fileID: 9002}
+  m_GameObject: {fileID: 4100}
+  m_Children: []
+  m_Father: {fileID: 4001}
+--- !u!114 &4102
+MonoBehaviour:
+  m_PrefabInstance: {fileID: 9002}
+  m_GameObject: {fileID: 4100}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + k_RecGuid + @", type: 3}
+  Label: JC
+--- !u!1 &6000
+GameObject:
+  m_PrefabInstance: {fileID: 9003}
+  m_Component:
+  - component: {fileID: 6001}
+  - component: {fileID: 6002}
+  m_Name: MP
+  m_IsActive: 0
+--- !u!4 &6001
+Transform:
+  m_PrefabInstance: {fileID: 9003}
+  m_GameObject: {fileID: 6000}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!114 &6002
+MonoBehaviour:
+  m_PrefabInstance: {fileID: 9003}
+  m_GameObject: {fileID: 6000}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + k_RecGuid + @", type: 3}
+  Label: MP
+");
+
+        [Fact]
+        public void ReloadedOpenSceneDestroysEditModeObjectsAndReloadsFreshInPlayModeOrder()
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var wasOptions = EditorSettings.enterPlayModeOptions;
+            var prevReload = SceneLoader.ReloadDocuments;
+            GameObject helper = null;
+            var loadedEvents = new List<(string Name, int Mode, bool IsLoaded)>();
+            UnityEngine.Events.UnityAction<Scene, LoadSceneMode> onLoaded = (s, m) => loadedEvents.Add((s.name, (int)m, s.isLoaded));
+            SceneManager.sceneLoaded += onLoaded;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.None;
+                var scene = scenes.Loaded("ReloadClean", "Assets/Scenes/ReloadClean.unity");
+                var docs = BuildReloadFixtureDocuments();
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+
+                ActivationOrderRecorder.s_RecordDestroy = true;
+                ActivationOrderRecorder.s_RecordPlayMode = true;
+                var editLog = Logged(() => SceneLoader.LoadPrepared(scene, docs));
+                Assert.Equal(new[] { "OwnLowEdit:A:edit", "OwnLowEdit:E:edit" }, editLog);
+
+                var oldOwnHigh = scene.Roots.Find(r => r.name == "OwnHigh");
+                var oldKp = oldOwnHigh.transform.Find("KP").gameObject;
+                Assert.NotNull(PrefabLinks.Of(oldKp));
+                Assert.True(oldKp.GetInstanceID() > 0);
+
+                // A DontSave helper root in the scene survives reload in Detached.
+                helper = new GameObject("EditHelper") { hideFlags = HideFlags.DontSave };
+                SceneRegistry.MoveToScene(helper, scene);
+
+                SceneLoader.ReloadDocuments = s => ReferenceEquals(s, scene) ? BuildReloadFixtureDocuments() : null;
+                var playLog = Logged(() =>
+                {
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+                });
+
+                // Edit-mode [ExecuteAlways] stopped and destroyed in Edit mode, then fresh Play-mode
+                // objects woke in execution order -> prefab copies reverse creation order -> own objects ascending fileID.
+                Assert.Equal(new[]
+                {
+                    "OwnLowEdit:D:edit", "OwnLowEdit:X:edit",
+                    "OwnEarly:A:play", "OwnEarly:E:play",
+                    "JC:A:play", "JC:E:play", "JP:A:play", "JP:E:play",
+                    "KC:A:play", "KC:E:play", "KP:A:play", "KP:E:play",
+                    "OwnLowEdit:A:play", "OwnLowEdit:E:play",
+                    "OwnHigh:A:play", "OwnHigh:E:play",
+                }, playLog);
+
+                // Old Edit-mode roots are destroyed; DontSave helper survived in Detached.
+                Assert.True(oldOwnHigh == null);
+                Assert.True(helper != null);
+                Assert.Equal(SceneRegistry.Detached.Handle, helper.m_Scene);
+
+                // Fresh Play-mode objects have final immutable ids and no prefab links.
+                var newOwnHigh = scene.Roots.Find(r => r.name == "OwnHigh");
+                var newOwnLow = scene.Roots.Find(r => r.name == "OwnLow");
+                var newJp = scene.Roots.Find(r => r.name == "JP");
+                var newMp = scene.Roots.Find(r => r.name == "MP");
+                var newKp = newOwnHigh.transform.Find("KP").gameObject;
+                Assert.NotNull(newOwnHigh);
+                Assert.NotNull(newOwnLow);
+                Assert.True(newOwnLow.GetInstanceID() > 0 && newOwnHigh.GetInstanceID() > 0);
+                Assert.True(newOwnLow.GetInstanceID() < newOwnHigh.GetInstanceID());
+                Assert.True(newKp.GetInstanceID() < 0 && newJp.GetInstanceID() < 0 && newMp.GetInstanceID() < 0);
+                Assert.Null(PrefabLinks.Of(newKp));
+                Assert.Null(PrefabLinks.Of(newJp));
+                Assert.Null(PrefabLinks.Of(newMp));
+
+                // Engine registries (RenderRegistry & ObjectRegistry for OffMeshLink) stay consistent with zero ID mutation.
+                var mr = newKp.GetComponent<MeshRenderer>();
+                Assert.Contains(mr, RenderRegistry.Renderers);
+                mr.enabled = false;
+                Assert.DoesNotContain(mr, RenderRegistry.Renderers);
+                mr.enabled = true;
+                int count = 0;
+                foreach (var r in RenderRegistry.Renderers)
+                    if (ReferenceEquals(r, mr)) count++;
+                Assert.Equal(1, count);
+
+#pragma warning disable CS0618
+                var link = newKp.GetComponent<UnityEngine.AI.OffMeshLink>();
+#pragma warning restore CS0618
+                Assert.True(link.GetInstanceID() < 0);
+                Assert.Same(link, ObjectRegistry.FindById(link.GetInstanceID()));
+
+                Assert.Equal(new[] { ("ReloadClean", (int)SceneManagerInternal.PlayModeEntry, true) }, loadedEvents);
+            }
+            finally
+            {
+                ActivationOrderRecorder.s_RecordDestroy = false;
+                ActivationOrderRecorder.s_RecordPlayMode = false;
+                SceneLoader.ReloadDocuments = prevReload;
+                SceneManager.sceneLoaded -= onLoaded;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                if (helper != null) Object.DestroyImmediate(helper);
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+                EditorSettings.enterPlayModeOptions = wasOptions;
+            }
+        }
+
+        [Fact]
+        public void ReloadedOpenSceneWithUnsavedEditModeAdditionRetainsObjectsInHierarchyOrder()
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                var scene = scenes.Loaded("UnsavedAdd", "Assets/Scenes/UnsavedAdd.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
+
+                // Unsaved runtime object added in Edit mode (as in TransitionProbe) must not be discarded by reload.
+                var unsaved = new GameObject("UnsavedEditObject");
+                var unsavedRec = unsaved.AddComponent<ActivationOrderRecorder>();
+                unsavedRec.Label = "Unsaved";
+
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return BuildReloadFixtureDocuments(); };
+                var playLog = Logged(() =>
+                {
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+                });
+
+                Assert.False(reloadCalled);
+                Assert.True(unsaved != null);
+                Assert.Contains("Unsaved:A", playLog);
+                // Hierarchy order (unmeasured) when kept in-memory: OwnEarly (-10), then OwnHigh before KP/KC, JP/JC, Unsaved.
+                Assert.Equal(new[]
+                {
+                    "OwnEarly:A", "OwnEarly:E",
+                    "OwnHigh:A", "OwnHigh:E",
+                    "KP:A", "KP:E", "KC:A", "KC:E",
+                    "JP:A", "JP:E", "JC:A", "JC:E",
+                    "Unsaved:A", "Unsaved:E",
+                }, playLog);
+                Assert.Null(PrefabLinks.Of(scene.Roots.Find(r => r.name == "JP")));
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ReloadedOpenSceneWithDirtyOrDestroyedObjectSkipsReload(bool destroyObject)
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                var scene = scenes.Loaded("DirtyEdit", "Assets/Scenes/DirtyEdit.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
+
+                var ownHigh = scene.Roots.Find(r => r.name == "OwnHigh");
+                var jp = scene.Roots.Find(r => r.name == "JP");
+                if (destroyObject) Object.DestroyImmediate(ownHigh);
+                else EditorUtility.SetDirty(ownHigh);
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return BuildReloadFixtureDocuments(); };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.False(reloadCalled);
+                if (destroyObject)
+                {
+                    Assert.True(ownHigh == null);
+                    Assert.Same(jp, scene.Roots.Find(r => r.name == "JP"));
+                }
+                else Assert.Same(ownHigh, scene.Roots.Find(r => r.name == "OwnHigh"));
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Fact]
+        public void ReloadedOpenSceneOnUnmeasuredReleaseKeepsHierarchyOrderAndNegativeIds()
+        {
+            using var unmeasured = TestRelease.Pin(TestRelease.Unmeasured);
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                var scene = scenes.Loaded("UnmeasuredReload", "Assets/Scenes/UnmeasuredReload.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
+
+                SceneLoader.ReloadDocuments = s => ReferenceEquals(s, scene) ? BuildReloadFixtureDocuments() : null;
+                var playLog = Logged(() =>
+                {
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+                });
+
+                // Edit-mode [ExecuteAlways] stopped on reload, then on an unmeasured release the
+                // fresh Play-mode objects wake in hierarchy order (Listed) with negative ids.
+                Assert.Equal(new[]
+                {
+                    "OwnLowEdit:D",
+                    "OwnEarly:A", "OwnEarly:E",
+                    "OwnHigh:A", "OwnHigh:E",
+                    "KP:A", "KP:E", "KC:A", "KC:E",
+                    "OwnLowEdit:A", "OwnLowEdit:E",
+                    "JP:A", "JP:E", "JC:A", "JC:E",
+                }, playLog);
+                var ownLow = scene.Roots.Find(r => r.name == "OwnLow");
+                Assert.True(ownLow.GetInstanceID() < 0);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Fact]
+        public void KeptOpenSceneWithDisableSceneReloadKeepsEditModeInstancesWithoutReloading()
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var wasOptions = EditorSettings.enterPlayModeOptions;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = true;
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableSceneReload;
+                var scene = scenes.Loaded("KeptFileScene", "Assets/Scenes/KeptFileScene.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
+
+                var editOwnHigh = scene.Roots.Find(r => r.name == "OwnHigh");
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return BuildReloadFixtureDocuments(); };
+                ActivationOrderRecorder.s_RecordDestroy = true;
+                ActivationOrderRecorder.s_RecordPlayMode = true;
+                var playLog = Logged(() =>
+                {
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+                });
+
+                Assert.False(reloadCalled);
+                Assert.Same(editOwnHigh, scene.Roots.Find(r => r.name == "OwnHigh"));
+                Assert.Equal(new[]
+                {
+                    "OwnLowEdit:D:edit",
+                    "OwnEarly:A:play", "OwnEarly:E:play",
+                    "OwnHigh:A:play", "OwnHigh:E:play",
+                    "KP:A:play", "KP:E:play", "KC:A:play", "KC:E:play",
+                    "OwnLowEdit:E:play",
+                    "JP:A:play", "JP:E:play", "JC:A:play", "JC:E:play",
+                }, playLog);
+            }
+            finally
+            {
+                ActivationOrderRecorder.s_RecordDestroy = false;
+                ActivationOrderRecorder.s_RecordPlayMode = false;
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+                EditorSettings.enterPlayModeOptions = wasOptions;
+            }
+        }
+
+        [Fact]
+        public void UnsortedSceneYamlAssignsOwnObjectIdsInFileIdOrder()
+        {
+            const string UnsortedScene = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &103003
+GameObject:
+  m_Component:
+  - component: {fileID: 103004}
+  m_Name: HigherFileId
+  m_IsActive: 1
+--- !u!4 &103004
+Transform:
+  m_GameObject: {fileID: 103003}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!1 &100003
+GameObject:
+  m_Component:
+  - component: {fileID: 100004}
+  m_Name: LowerFileId
+  m_IsActive: 1
+--- !u!4 &100004
+Transform:
+  m_GameObject: {fileID: 100003}
+  m_Children: []
+  m_Father: {fileID: 0}
+";
+            bool playing = EditorSession.IsPlaying;
+            EditorSession.IsPlaying = true;
+            LoadedFile file = null;
+            try
+            {
+                file = ObjectGraphBuilder.Build(UnityYaml.Parse(UnsortedScene), "unsorted.unity", null, ObjectGraphBuilder.Kind.Scene, null);
+            }
+            finally
+            {
+                EditorSession.IsPlaying = playing;
+            }
+            var higher = (GameObject)file.Objects[103003];
+            var lower = (GameObject)file.Objects[100003];
+            try
+            {
+                Assert.True(lower.GetInstanceID() > 0 && higher.GetInstanceID() > 0);
+                Assert.True(lower.GetInstanceID() < higher.GetInstanceID());
+                Assert.True(file.Objects[100004].GetInstanceID() < file.Objects[103004].GetInstanceID());
+            }
+            finally
+            {
+                Object.DestroyImmediate(higher);
+                Object.DestroyImmediate(lower);
             }
         }
     }
