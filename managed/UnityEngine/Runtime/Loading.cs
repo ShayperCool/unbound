@@ -223,7 +223,7 @@ namespace Unbound.Runtime
                     assets.Add((asset, doc));
                 }
             }
-            if (!ReferenceEquals(creation, documents)) RestoreDocumentOrder(documents, gameObjects, components);
+            if (!ReferenceEquals(creation, documents)) RestoreDocumentOrder(documents, gameObjects, components, assets);
 
             // Components of disabled modules, reported in the order each GameObject lists them.
             if (deleted.Count != 0)
@@ -356,14 +356,13 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Deterministic order of a scene's prefab instances when making Play-mode copies:
-        /// source prefab guid, then PrefabInstance fileID, then traversal order. Cross-prefab GUID
-        /// order and same-prefab fileID order are unmeasured/inferred choices (activationcontrols
-        /// scene.load has one source prefab and its two instances wake in the other order;
-        /// editorcallbacks Main's prefabs are confounded with dependency order).</summary>
-        static int ComparePrefabInstance(string sourceA, long instanceA, int orderA, string sourceB, long instanceB, int orderB)
+        /// PrefabInstance fileID ascending, then traversal order. Order among a scene's prefab
+        /// instances is unmeasured (activationcontrols scene.load has one source prefab whose two
+        /// instances wake in the other order; editorcallbacks Main's prefabs are confounded with
+        /// dependency order).</summary>
+        static int ComparePrefabInstance(long instanceA, int orderA, long instanceB, int orderB)
         {
-            int c = string.CompareOrdinal(sourceA ?? "", sourceB ?? "");
-            if (c == 0) c = instanceA.CompareTo(instanceB);
+            int c = instanceA.CompareTo(instanceB);
             return c != 0 ? c : orderA.CompareTo(orderB);
         }
 
@@ -427,7 +426,7 @@ namespace Unbound.Runtime
             }
 
             // Each instance's root GameObjects: a parent outside the instance (or none).
-            var roots = new List<(string Source, long Instance, int Index, YDocument Go)>();
+            var roots = new List<(long Instance, int Index, YDocument Go)>();
             for (int i = 0; i < documents.Count; i++)
             {
                 var doc = documents[i];
@@ -435,9 +434,9 @@ namespace Unbound.Runtime
                 var transform = TransformOf(doc);
                 long father = transform == null ? 0 : ParentOf(transform.Body).FileId;
                 long fatherGo = father != 0 && byId.TryGetValue(father, out var f) ? OwnerOf(f.Body).FileId : 0;
-                if (InstanceOf(fatherGo) != instance) roots.Add((sources[instance], instance, i, doc));
+                if (InstanceOf(fatherGo) != instance) roots.Add((instance, i, doc));
             }
-            roots.Sort((a, b) => ComparePrefabInstance(a.Source, a.Instance, a.Index, b.Source, b.Instance, b.Index));
+            roots.Sort((a, b) => ComparePrefabInstance(a.Instance, a.Index, b.Instance, b.Index));
 
             var copied = new HashSet<YDocument>(ReferenceEqualityComparer.Instance);
             var made = new List<YDocument>(instanceOf.Count);
@@ -466,14 +465,16 @@ namespace Unbound.Runtime
             return order;
         }
 
-        /// <summary>Puts the GameObjects and components made in <see cref="CreationOrder"/> back in
-        /// document order, which everything after their creation reads them in.</summary>
+        /// <summary>Puts the GameObjects, components and embedded assets made in
+        /// <see cref="CreationOrder"/> back in document order, which everything after their creation
+        /// reads them in.</summary>
         static void RestoreDocumentOrder(List<YDocument> documents, Dictionary<long, (GameObject Go, YDocument Doc)> gameObjects,
-            List<(Component Component, YDocument Doc)> components)
+            List<(Component Component, YDocument Doc)> components, List<(Object Asset, YDocument Doc)> assets)
         {
             var index = new Dictionary<YDocument, int>(documents.Count, ReferenceEqualityComparer.Instance);
             for (int i = 0; i < documents.Count; i++) index[documents[i]] = i;
             components.Sort((a, b) => index[a.Doc].CompareTo(index[b.Doc]));
+            assets.Sort((a, b) => index[a.Doc].CompareTo(index[b.Doc]));
             var entries = new List<KeyValuePair<long, (GameObject Go, YDocument Doc)>>(gameObjects);
             entries.Sort((a, b) => index[a.Value.Doc].CompareTo(index[b.Value.Doc]));
             gameObjects.Clear();
@@ -845,6 +846,9 @@ namespace Unbound.Runtime
             foreach (var root in file.SceneRoots ?? file.Roots) scene.Roots.Add(root);
             foreach (var pair in file.Objects) scene.FileIds[pair.Value] = pair.Key;
             scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
+            scene.EditModeSnapshot = !EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured
+                ? EditorSession.CaptureEditModeSnapshot(scene)
+                : null;
             return file;
         }
 

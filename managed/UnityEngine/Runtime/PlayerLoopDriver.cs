@@ -899,8 +899,11 @@ namespace Unbound.Runtime
     /// <summary>[RuntimeInitializeOnLoadMethod] methods of the game's assemblies, by load type.</summary>
     internal static class RuntimeInitializers
     {
+        internal static Action<RuntimeInitializeLoadType> BeforeRunForTests;
+
         internal static void Run(RuntimeInitializeLoadType loadType)
         {
+            BeforeRunForTests?.Invoke(loadType);
             foreach (var assembly in GameDomain.Assemblies())
             {
                 Type[] types;

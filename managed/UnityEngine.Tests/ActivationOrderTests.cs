@@ -732,10 +732,66 @@ MonoBehaviour:
             }
         }
 
-        [Fact]
-        public void ReloadedOpenSceneOnUnmeasuredReleaseKeepsHierarchyOrderAndNegativeIds()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OpenSceneOnUnmeasuredReleaseKeepsEditInstancesHierarchyOrderAndNegativeIds(bool disableSceneReload)
         {
             using var unmeasured = TestRelease.Pin(TestRelease.Unmeasured);
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var wasOptions = EditorSettings.enterPlayModeOptions;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = disableSceneReload;
+                EditorSettings.enterPlayModeOptions = disableSceneReload ? EnterPlayModeOptions.DisableSceneReload : EnterPlayModeOptions.None;
+                var scene = scenes.Loaded("UnmeasuredReload", "Assets/Scenes/UnmeasuredReload.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
+
+                var editOwnLow = scene.Roots.Find(r => r.name == "OwnLow");
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return BuildReloadFixtureDocuments(); };
+                var playLog = Logged(() =>
+                {
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+                });
+
+                // On an unmeasured release family, EnterPlayMode keeps Edit-mode objects (never
+                // destroying them even when DisableSceneReload is set), waking in hierarchy order
+                // (Listed) with negative ids.
+                Assert.False(reloadCalled);
+                Assert.Same(editOwnLow, scene.Roots.Find(r => r.name == "OwnLow"));
+                Assert.Equal(new[]
+                {
+                    "OwnEarly:A", "OwnEarly:E",
+                    "OwnHigh:A", "OwnHigh:E",
+                    "KP:A", "KP:E", "KC:A", "KC:E",
+                    "JP:A", "JP:E", "JC:A", "JC:E",
+                }, playLog);
+                Assert.True(editOwnLow.GetInstanceID() < 0);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+                EditorSettings.enterPlayModeOptions = wasOptions;
+            }
+        }
+
+        [Fact]
+        public void UnmarkedEditModeMutationsSkipDiskReloadAndPreserveState()
+        {
             using var assets = AssetDatabase.ListForTests("[]");
             using var scripts = RegisterRecorderScripts();
             using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
@@ -746,31 +802,28 @@ MonoBehaviour:
             try
             {
                 EditorSettings.enterPlayModeOptionsEnabled = false;
-                var scene = scenes.Loaded("UnmeasuredReload", "Assets/Scenes/UnmeasuredReload.unity");
+                var scene = scenes.Loaded("SilentEditScene", "Assets/Scenes/SilentEditScene.unity");
                 EditorSession.StartedInEditMode = true;
                 EditorSession.IsPlaying = false;
                 SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
 
-                SceneLoader.ReloadDocuments = s => ReferenceEquals(s, scene) ? BuildReloadFixtureDocuments() : null;
-                var playLog = Logged(() =>
-                {
-                    EditorSession.Request(true);
-                    EditorSession.ApplyRequest();
-                });
+                var ownHigh = scene.Roots.Find(r => r.name == "OwnHigh");
+                var recorder = ownHigh.GetComponent<ActivationOrderRecorder>();
+                // Mutate transform, active state, and MonoBehaviour field WITHOUT SetDirty / MarkSceneDirty.
+                ownHigh.transform.position = new Vector3(10f, 2f, -3f);
+                ownHigh.SetActive(false);
+                recorder.Label = "EditedInMemory";
 
-                // Edit-mode [ExecuteAlways] stopped on reload, then on an unmeasured release the
-                // fresh Play-mode objects wake in hierarchy order (Listed) with negative ids.
-                Assert.Equal(new[]
-                {
-                    "OwnLowEdit:D",
-                    "OwnEarly:A", "OwnEarly:E",
-                    "OwnHigh:A", "OwnHigh:E",
-                    "KP:A", "KP:E", "KC:A", "KC:E",
-                    "OwnLowEdit:A", "OwnLowEdit:E",
-                    "JP:A", "JP:E", "JC:A", "JC:E",
-                }, playLog);
-                var ownLow = scene.Roots.Find(r => r.name == "OwnLow");
-                Assert.True(ownLow.GetInstanceID() < 0);
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return BuildReloadFixtureDocuments(); };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.False(reloadCalled);
+                Assert.Same(ownHigh, scene.Roots.Find(r => r.name == "OwnHigh"));
+                Assert.Equal(new Vector3(10f, 2f, -3f), ownHigh.transform.position);
+                Assert.False(ownHigh.activeSelf);
+                Assert.Equal("EditedInMemory", recorder.Label);
             }
             finally
             {
@@ -779,6 +832,210 @@ MonoBehaviour:
                 EditorSession.IsPlaying = wasPlaying;
                 EditorSession.StartedInEditMode = wasStartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Fact]
+        public void EnterPlayModeDoesNotReRunReloadsWhenNoEditSceneQualified()
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                // Untitled scene with no file-backed objects -> PrepareOpenSceneReloads returns null.
+                var untitled = scenes.Loaded("Untitled", "");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+
+                int reloadCalls = 0;
+                SceneLoader.ReloadDocuments = s => { reloadCalls++; return BuildReloadFixtureDocuments(); };
+
+                // Simulate a BeforeSceneLoad initializer that loads a file-backed additive scene:
+                // PlayOpenScenes must NOT re-run PrepareOpenSceneReloads on it in Play mode.
+                SceneData additive = null;
+                void AddDuringInit(RuntimeInitializeLoadType stage)
+                {
+                    if (stage != RuntimeInitializeLoadType.BeforeSceneLoad) return;
+                    additive = scenes.Loaded("Sub", "Assets/Scenes/Sub.unity");
+                    SceneLoader.LoadPrepared(additive, BuildReloadFixtureDocuments());
+                }
+                RuntimeInitializers.BeforeRunForTests = AddDuringInit;
+                try
+                {
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+                }
+                finally
+                {
+                    RuntimeInitializers.BeforeRunForTests = null;
+                }
+
+                Assert.Equal(0, reloadCalls);
+                Assert.NotNull(additive);
+                Assert.True(additive.IsLoaded);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Fact]
+        public void EarlyInitializerSeesLoadedSceneAndUnloadingSkipsStaleReload()
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                var scene = scenes.Loaded("EarlyReplaced", "Assets/Scenes/EarlyReplaced.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
+
+                SceneLoader.ReloadDocuments = s => ReferenceEquals(s, scene) ? BuildReloadFixtureDocuments() : null;
+                bool loadedDuringSubsystemReg = false;
+                int loadedCountDuringSubsystemReg = -1;
+                RuntimeInitializers.BeforeRunForTests = stage =>
+                {
+                    if (stage != RuntimeInitializeLoadType.SubsystemRegistration) return;
+                    loadedDuringSubsystemReg = new Scene(scene.Handle).isLoaded;
+                    loadedCountDuringSubsystemReg = SceneManager.loadedSceneCount;
+                    // Simulate a Single load replacing the open scene before BeforeSceneLoad.
+                    scene.IsLoaded = false;
+                    scene.LoadingState = Scene.LoadingState.NotLoaded;
+                    SceneRegistry.Loaded.Remove(scene);
+                };
+                try
+                {
+                    EditorSession.Request(true);
+                    EditorSession.ApplyRequest();
+                }
+                finally
+                {
+                    RuntimeInitializers.BeforeRunForTests = null;
+                }
+
+                Assert.True(loadedDuringSubsystemReg);
+                Assert.Equal(1, loadedCountDuringSubsystemReg);
+                Assert.Empty(scene.Roots);
+                Assert.Equal(Scene.LoadingState.NotLoaded, scene.LoadingState);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Fact]
+        public void ReloadingSameSceneHandleDoesNotFireSpuriousLightProbesRetetrahedralization()
+        {
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            var prevProbes = LightmapSettings.lightProbes;
+            int retetCount = 0;
+            void OnRetet() => retetCount++;
+            LightProbes.needsRetetrahedralization += OnRetet;
+            try
+            {
+                static LightProbes EmptyProbes() => LightProbes.FromJson(
+                    System.Text.Json.JsonDocument.Parse("{\"positions\":[],\"coefficients\":[],\"hullRays\":[],\"tetrahedra\":[]}").RootElement);
+                var a = scenes.Loaded("SceneA", "Assets/Scenes/SceneA.unity");
+                var b = scenes.Loaded("SceneB", "Assets/Scenes/SceneB.unity");
+                LightProbes.SceneLoaded(a.Handle.Value, EmptyProbes());
+                LightProbes.SceneLoaded(b.Handle.Value, EmptyProbes());
+                Assert.Equal(1, retetCount); // Genuine additive load B beside A fires once.
+
+                // Reloading already-loaded scene A with the same handle must not fire again.
+                LightProbes.SceneLoaded(a.Handle.Value, EmptyProbes());
+                Assert.Equal(1, retetCount);
+            }
+            finally
+            {
+                LightProbes.needsRetetrahedralization -= OnRetet;
+                LightmapSettings.SetLightProbes(prevProbes);
+            }
+        }
+
+        [Fact]
+        public void PrefabInstancesSortByFileIdIndependentOfSourceGuid()
+        {
+            const string TwoPrefabsScene = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &100
+PrefabInstance:
+  m_SourcePrefab: {fileID: 100100000, guid: ffffffffffffffffffffffffffffffff, type: 3}
+--- !u!1001 &200
+PrefabInstance:
+  m_SourcePrefab: {fileID: 100100000, guid: 00000000000000000000000000000001, type: 3}
+--- !u!1 &1001
+GameObject:
+  m_Component:
+  - component: {fileID: 1002}
+  m_Name: LowFileIdHighGuid
+  m_IsActive: 1
+  m_PrefabInstance: {fileID: 100}
+--- !u!4 &1002
+Transform:
+  m_GameObject: {fileID: 1001}
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_PrefabInstance: {fileID: 100}
+--- !u!1 &2001
+GameObject:
+  m_Component:
+  - component: {fileID: 2002}
+  m_Name: HighFileIdLowGuid
+  m_IsActive: 1
+  m_PrefabInstance: {fileID: 200}
+--- !u!4 &2002
+Transform:
+  m_GameObject: {fileID: 2001}
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_PrefabInstance: {fileID: 200}
+";
+            bool playing = EditorSession.IsPlaying;
+            EditorSession.IsPlaying = true;
+            LoadedFile file = null;
+            try
+            {
+                file = ObjectGraphBuilder.Build(UnityYaml.Parse(TwoPrefabsScene), "twoprefabs.unity", null, ObjectGraphBuilder.Kind.Scene, null);
+            }
+            finally
+            {
+                EditorSession.IsPlaying = playing;
+            }
+            var lowInst = (GameObject)file.Objects[1001];
+            var highInst = (GameObject)file.Objects[2001];
+            try
+            {
+                // Instance 100 created first (less-negative runtime id), then instance 200 (more-negative).
+                Assert.True(lowInst.GetInstanceID() < 0 && highInst.GetInstanceID() < 0);
+                Assert.True(highInst.GetInstanceID() < lowInst.GetInstanceID());
+            }
+            finally
+            {
+                Object.DestroyImmediate(lowInst);
+                Object.DestroyImmediate(highInst);
             }
         }
 

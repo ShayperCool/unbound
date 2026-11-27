@@ -102,6 +102,17 @@ namespace UnityEngine
             return writer.ToString();
         }
 
+        /// <summary>Serialized fields of an engine object without invoking
+        /// <see cref="ISerializationCallbackReceiver.OnBeforeSerialize"/> (side-effect-free edit
+        /// detection for unmodified open scenes entering Play mode).</summary>
+        internal static string SnapshotEngineObject(Object obj)
+        {
+            if (obj == null) return "";
+            var writer = new JsonWriter(false, editor: true, skipCallbacks: true);
+            writer.Wrapped(EditorClassName(obj), () => writer.WriteEngineObject(obj));
+            return writer.ToString();
+        }
+
         internal static void EditorFromJsonOverwrite(string json, object objectToOverwrite)
         {
             if (string.IsNullOrEmpty(json)) return;
@@ -162,9 +173,15 @@ namespace UnityEngine
             readonly bool m_Pretty;
             /// <summary>EditorJsonUtility's form: asset references by file id and GUID.</summary>
             readonly bool m_Editor;
+            readonly bool m_SkipCallbacks;
             int m_Indent;
 
-            internal JsonWriter(bool pretty, bool editor = false) { m_Pretty = pretty; m_Editor = editor; }
+            internal JsonWriter(bool pretty, bool editor = false, bool skipCallbacks = false)
+            {
+                m_Pretty = pretty;
+                m_Editor = editor;
+                m_SkipCallbacks = skipCallbacks;
+            }
 
             /// <summary>Writes `{"key": ...}` around what <paramref name="body"/> writes.</summary>
             internal void Wrapped(string key, Action body)
@@ -204,7 +221,7 @@ namespace UnityEngine
                     m_Out.Append("{}");
                     return;
                 }
-                if (obj is ISerializationCallbackReceiver receiver)
+                if (!m_SkipCallbacks && obj is ISerializationCallbackReceiver receiver)
                 {
                     try { receiver.OnBeforeSerialize(); }
                     catch (Exception e) { Debug.LogException(e); }
@@ -231,7 +248,7 @@ namespace UnityEngine
             /// then a script's own fields.</summary>
             internal void WriteEngineObject(Object obj)
             {
-                if (obj is ISerializationCallbackReceiver receiver)
+                if (!m_SkipCallbacks && obj is ISerializationCallbackReceiver receiver)
                 {
                     try { receiver.OnBeforeSerialize(); }
                     catch (Exception e) { Debug.LogException(e); }

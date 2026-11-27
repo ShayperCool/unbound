@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -157,7 +159,7 @@ namespace Unbound.Runtime
                 EditorInitialization.EnterPlayModeMethodsKeepingTheDomain();
                 keep = KeepsScenesForPlay;
                 if (keep) StopOpenScenesForPlay();
-                else reloads = PrepareOpenSceneReloads();
+                else if (ReloadsOpenScenesForPlay) reloads = PrepareOpenSceneReloads();
             }
             finally { EndEnteringPlayMode(); }
             FixPlayModeBuildList();
@@ -173,6 +175,8 @@ namespace Unbound.Runtime
                     reloadedRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
                     foreach (var (scene, documents) in reloads)
                     {
+                        if (!scene.IsLoaded || !SceneRegistry.Loaded.Contains(scene)) continue;
+                        scene.LoadingState = Scene.LoadingState.Loading;
                         var file = SceneLoader.BuildPrepared(scene, documents);
                         reloadedRoots[scene] = file.Roots;
                         foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
@@ -185,17 +189,18 @@ namespace Unbound.Runtime
                         foreach (var roots in reloadedRoots.Values)
                             foreach (var root in roots) root.m_AwaitingSceneAwake = false;
                 }
-                PlayOpenScenes(reloaded: !keep, reloadedRoots);
+                PlayOpenScenes(reloaded: !keep, reloadedRoots ?? s_NoReloadedRoots);
             }
             finally
             {
                 if (reloadedRoots != null)
+                {
                     foreach (var roots in reloadedRoots.Values)
                         foreach (var root in roots) root.m_AwaitingSceneAwake = false;
-                if (reloads != null)
-                    foreach (var (scene, _) in reloads)
-                        if (scene.LoadingState == Scene.LoadingState.Loading)
+                    foreach (var scene in reloadedRoots.Keys)
+                        if (SceneRegistry.Loaded.Contains(scene) && scene.LoadingState == Scene.LoadingState.Loading)
                             scene.LoadingState = Scene.LoadingState.Loaded;
+                }
             }
             PlayerLoopDriver.SendPlayModeStart();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
@@ -270,15 +275,69 @@ namespace Unbound.Runtime
         /// (Play On Awake, for one); that part is Unbound's mechanism, not measured.</summary>
         internal static void StopOpenScenesForPlay() => Lifecycle.Deactivate(OpenSceneComponents());
 
+        static readonly Dictionary<SceneData, IReadOnlyList<GameObject>> s_NoReloadedRoots =
+            new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
+
+        /// <summary>Whether entering Play mode from Edit mode should cleanly reload unmodified
+        /// file-backed open scenes (gated on the measured scene-file ID family and Reload Scene
+        /// enabled).</summary>
+        static bool ReloadsOpenScenesForPlay => Compat.SceneFileInstanceIdsMeasured
+            && (EditorSettings.ActiveEnterPlayModeOptions & EnterPlayModeOptions.DisableSceneReload) == 0;
+
+        /// <summary>Computes a side-effect-free SHA-256 digest of a scene's Edit-mode hierarchy and
+        /// serialized object state (excluding <see cref="SceneManagerInternal.KeptBySingleLoad"/>
+        /// roots) so unmarked in-memory edits are detected before reloading from disk.</summary>
+        internal static byte[] CaptureEditModeSnapshot(SceneData scene)
+        {
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            void FeedString(string s)
+            {
+                var bytes = Encoding.UTF8.GetBytes(s ?? "");
+                hash.AppendData(BitConverter.GetBytes(bytes.Length));
+                hash.AppendData(bytes);
+            }
+            void FeedLong(long v) => hash.AppendData(BitConverter.GetBytes(v));
+            void FeedInt(int v) => hash.AppendData(BitConverter.GetBytes(v));
+            void Visit(Transform t)
+            {
+                var go = t.m_GameObject;
+                if (go == null || go.m_Destroyed) return;
+                FeedLong(scene.FileIds.TryGetValue(go, out long goId) ? goId : -1L);
+                FeedInt((int)go.hideFlags);
+                FeedString(JsonUtility.SnapshotEngineObject(go));
+                FeedInt(go.m_Components.Count);
+                foreach (var c in go.m_Components)
+                {
+                    if (c == null || c.m_Destroyed) { FeedInt(0); continue; }
+                    FeedInt(1);
+                    FeedLong(scene.FileIds.TryGetValue(c, out long cid) ? cid : -1L);
+                    FeedInt((int)c.hideFlags);
+                    FeedString(c.GetType().FullName);
+                    FeedString(JsonUtility.SnapshotEngineObject(c));
+                }
+                FeedInt(t.m_Children.Count);
+                foreach (var child in t.m_Children) Visit(child);
+            }
+            int rootCount = 0;
+            foreach (var root in scene.Roots)
+            {
+                if (root == null || root.m_Destroyed || SceneManagerInternal.KeptBySingleLoad(root)) continue;
+                rootCount++;
+                Visit(root.m_Transform);
+            }
+            FeedInt(rootCount);
+            return hash.GetHashAndReset();
+        }
+
         /// <summary>Whether an open Edit-mode scene matches its file on disk with no unsaved
-        /// in-memory additions, deletions or dirty objects, so entering Play mode with scene reload
-        /// enabled can destroy its Edit-mode objects and reload it fresh via
+        /// in-memory additions, deletions, dirty objects or unmarked state edits, so entering Play
+        /// mode with scene reload enabled can destroy its Edit-mode objects and reload it fresh via
         /// <see cref="SceneLoader.BuildPrepared"/>.</summary>
         static bool CanReloadFromFile(SceneData scene)
         {
             if (scene == null || !scene.IsLoaded || scene.IsDirty) return false;
             if (string.IsNullOrEmpty(scene.LoadKey ?? scene.Path)) return false;
-            if (scene.FileIds.Count == 0) return false;
+            if (scene.FileIds.Count == 0 || scene.EditModeSnapshot == null) return false;
             foreach (var pair in scene.FileIds)
             {
                 var obj = pair.Key;
@@ -291,7 +350,7 @@ namespace Unbound.Runtime
                 if (root == null || root.m_Destroyed || SceneManagerInternal.KeptBySingleLoad(root)) continue;
                 if (!AllFromFile(root.m_Transform, scene.FileIds)) return false;
             }
-            return true;
+            return CryptographicOperations.FixedTimeEquals(scene.EditModeSnapshot, CaptureEditModeSnapshot(scene));
         }
 
         static bool AllFromFile(Transform t, Dictionary<Object, long> fileIds)
@@ -311,8 +370,9 @@ namespace Unbound.Runtime
 
         /// <summary>Destroys the Edit-mode objects of each unmodified file-backed open scene before
         /// Play mode begins (sending Edit-mode OnDisable/OnDestroy, matching tests/projects/scenereloadoff
-        /// domain), keeping DontSave roots in <see cref="SceneRegistry.Detached"/> and returning the
-        /// pre-read scene documents to build fresh in Play mode.</summary>
+        /// domain), tearing down its per-scene GI/NavMesh state, keeping DontSave roots in
+        /// <see cref="SceneRegistry.Detached"/> and returning the pre-read scene documents to build
+        /// fresh in Play mode.</summary>
         static List<(SceneData Scene, List<YDocument> Documents)> PrepareOpenSceneReloads()
         {
             List<(SceneData Scene, List<YDocument> Documents)> reloads = null;
@@ -321,6 +381,8 @@ namespace Unbound.Runtime
                 if (!CanReloadFromFile(scene)) continue;
                 var documents = SceneLoader.ReadDocumentsForReload(scene);
                 if (documents == null) continue;
+                SceneNavMesh.SceneUnloaded(scene.Handle.Value);
+                RealtimeGI.SceneUnloaded(scene.Handle.Value);
                 foreach (var root in scene.Roots.ToArray())
                 {
                     if (root == null) continue;
@@ -332,7 +394,7 @@ namespace Unbound.Runtime
                 scene.FileIds.Clear();
                 scene.StrippedIds.Clear();
                 scene.MissingPrefabErrors = null;
-                scene.LoadingState = Scene.LoadingState.Loading;
+                scene.EditModeSnapshot = null;
                 (reloads ??= new List<(SceneData, List<YDocument>)>()).Add((scene, documents));
             }
             return reloads;
@@ -341,8 +403,8 @@ namespace Unbound.Runtime
         /// <summary>The open scenes play, after the BeforeSceneLoad initializers: cleanly reloaded
         /// file-backed scenes wake as Play-mode loads (<see cref="SceneLoader.ActivateRoots"/>, fresh
         /// runtime ids for prefab instances and positive fileID-ordered ids for scene objects); kept
-        /// scenes (<c>reloaded: false</c>) and dirty/untitled open scenes wake their existing objects
-        /// in hierarchy order (unmeasured). All scenes are processed (IProcessSceneWithReport,
+        /// scenes (<c>reloaded: false</c>) and dirty/untitled/edited open scenes wake their existing
+        /// objects in hierarchy order (unmeasured). All scenes are processed (IProcessSceneWithReport,
         /// [PostProcessScene]). <paramref name="reloaded"/>: missing prefabs are reported again and
         /// sceneLoaded follows; kept scenes raise no sceneLoaded and no activeSceneChanged (matches
         /// the Unity 6000.0.71f1 Editor, tests/projects/scenereloadoff; whether a kept scene reports
@@ -352,14 +414,18 @@ namespace Unbound.Runtime
         {
             s_EditModeStartRoots = null;
             var scenes = SceneRegistry.Loaded.ToArray();
-            if (reloaded && reloadedRoots == null)
+            if (reloaded && reloadedRoots == null && ReloadsOpenScenesForPlay)
             {
                 var reloads = PrepareOpenSceneReloads();
                 if (reloads != null)
                 {
                     reloadedRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
                     foreach (var (scene, documents) in reloads)
+                    {
+                        if (!scene.IsLoaded || !SceneRegistry.Loaded.Contains(scene)) continue;
+                        scene.LoadingState = Scene.LoadingState.Loading;
                         reloadedRoots[scene] = SceneLoader.BuildPrepared(scene, documents).Roots;
+                    }
                 }
             }
             try
@@ -389,8 +455,8 @@ namespace Unbound.Runtime
             finally
             {
                 if (reloadedRoots != null)
-                    foreach (var scene in scenes)
-                        if (reloadedRoots.ContainsKey(scene) && scene.LoadingState == Scene.LoadingState.Loading)
+                    foreach (var scene in reloadedRoots.Keys)
+                        if (SceneRegistry.Loaded.Contains(scene) && scene.LoadingState == Scene.LoadingState.Loading)
                             scene.LoadingState = Scene.LoadingState.Loaded;
             }
             if (!reloaded) return;

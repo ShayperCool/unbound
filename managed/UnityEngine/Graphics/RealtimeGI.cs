@@ -148,6 +148,10 @@ namespace UnityEngine
                 Reset();
                 s_MixedAreRealtime = settings == null || !settings.bakedGI;
             }
+            else
+            {
+                SceneUnloaded(scene);
+            }
             if (file != null) s_SceneFiles[scene] = file;
             if (!Native.IsReady || file == null) return;
             JsonElement root;
