@@ -169,9 +169,10 @@ namespace UnityEditor
             {
                 if (s_Paused == value) return;
                 s_Paused = value;
-                if (!EditorSession.IsPlaying) return;
-                if (value) Native.Log((int)LogType.Log, "[Unbound] Play mode paused: frames stop until EditorApplication.isPaused is false again (Ctrl+Shift+P in the window)");
-                pauseStateChanged?.Invoke(value ? PauseState.Paused : PauseState.Unpaused);
+                bool playing = EditorSession.IsPlaying;
+                if (value && playing) Native.Log((int)LogType.Log, "[Unbound] Play mode paused: frames stop until EditorApplication.isPaused is false again (Ctrl+Shift+P in the window)");
+                if (playing || Compat.EditorPauseEventsMeasured)
+                    pauseStateChanged?.Invoke(value ? PauseState.Paused : PauseState.Unpaused);
             }
         }
 

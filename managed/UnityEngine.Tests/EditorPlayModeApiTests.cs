@@ -13,6 +13,41 @@ namespace UnityEngine.Tests
 {
     public sealed class EditorPlayModeApiTests
     {
+        [Theory]
+        [InlineData(TestRelease.Measured, true)]
+        [InlineData(TestRelease.Unmeasured, false)]
+        public void EditModeNotifiesForPauseChangesOnlyInTheMeasuredFamily(string release, bool notified)
+        {
+            using var pin = TestRelease.Pin(release);
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasPaused = EditorApplication.isPaused;
+            var events = new List<(PauseState State, bool Paused, bool Playing)>();
+            void Record(PauseState state) => events.Add((state, EditorApplication.isPaused, EditorApplication.isPlaying));
+            try
+            {
+                EditorSession.IsPlaying = false;
+                EditorApplication.isPaused = false;
+                EditorApplication.pauseStateChanged += Record;
+
+                EditorApplication.isPaused = true;
+                Assert.True(EditorApplication.isPaused);
+                EditorApplication.isPaused = true;
+                EditorApplication.isPaused = false;
+                Assert.False(EditorApplication.isPaused);
+
+                if (notified)
+                    Assert.Equal(new[] { (PauseState.Paused, true, false), (PauseState.Unpaused, false, false) }, events);
+                else
+                    Assert.Empty(events);
+            }
+            finally
+            {
+                EditorApplication.pauseStateChanged -= Record;
+                EditorApplication.isPaused = wasPaused;
+                EditorSession.IsPlaying = wasPlaying;
+            }
+        }
+
         [Fact]
         public void TypeNamesUseTheWholeMeasuredTableAndRejectAnotherFamily()
         {
