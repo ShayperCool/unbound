@@ -20,7 +20,12 @@ internal static class PlayControlProbe
         if (string.IsNullOrEmpty(Output)) return;
         s_Start = EditorApplication.timeSinceStartup;
         EditorApplication.update += Tick;
-        EditorApplication.pauseStateChanged += state => Write("pause.event", state + "/" + EditorApplication.isPlaying);
+        EditorApplication.pauseStateChanged += state =>
+        {
+            Write("pause.event", state + "/" + EditorApplication.isPlaying);
+            if (s_Phase == 4 && state == PauseState.Unpaused)
+                Write("stop.unpause.scene", SceneManager.GetActiveScene().name);
+        };
         EditorApplication.playModeStateChanged += state => Write("play.event", state);
     }
 
@@ -67,6 +72,9 @@ internal static class PlayControlProbe
                     s_Phase = 4;
                     Write("play.step.settled.frames", Time.frameCount - s_Frame);
                     Write("play.step.settled.pause", EditorApplication.isPaused);
+                    var playOnlyScene = SceneManager.CreateScene("PlayOnlyControl");
+                    SceneManager.SetActiveScene(playOnlyScene);
+                    Write("stop.outgoing.scene", SceneManager.GetActiveScene().name);
                     EditorApplication.ExitPlaymode();
                     break;
                 case 4 when !EditorApplication.isPlaying:
