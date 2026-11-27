@@ -66,6 +66,11 @@ namespace Unbound.Runtime
                     s_Queries = queries;
                 }
             }
+            if (Compat.AudioSpatializerPluginsMeasured
+                && NativeLibrary.TryGetExport(library, "UnityGetAudioEffectDefinitions", out var audioDefs))
+            {
+                Native.Api.AudioPluginRegister((void*)audioDefs);
+            }
             if (!NativeLibrary.TryGetExport(library, "UnityPluginLoad", out var load)) return;
             // The markers scripts made so far exist for the plugin's marker callbacks.
             Unbound.Runtime.Profiling.ProfilerCore.ShareMarkersWithPlugins();

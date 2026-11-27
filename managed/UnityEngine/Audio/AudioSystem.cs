@@ -597,6 +597,7 @@ namespace Unbound.Runtime
                 ListenerVolume = ListenerVolume,
                 Flags = (s_ListenerPaused ? AudioFrameFlags.Paused : 0)
                     | (Compat.AudioSurroundEffectsMeasured ? AudioFrameFlags.SurroundEffects : 0),
+                ListenerMatrix = Matrix4x4.identity,
             };
             s_Listeners.RemoveAll(l => l == null);
             if (Compat.AudioListenerChainMeasured) PrepareListenerConnections();
@@ -612,6 +613,7 @@ namespace Unbound.Runtime
                 frame.ListenerForward = pose.Forward;
                 frame.ListenerUp = pose.Up;
                 frame.ListenerVelocity = listener.m_Velocity;
+                frame.ListenerMatrix = t.worldToLocalMatrix;
                 if (Compat.MixerEffectTransitionsMeasured) frame.Flags |= AudioFrameFlags.EffectTransitions;
                 if (Compat.AudioListenerChainMeasured) frame.Flags |= AudioFrameFlags.ListenerChain;
                 frame.Flags |= AudioFrameFlags.HasListener;

@@ -101,6 +101,16 @@ namespace Unbound.Runtime
         internal abstract bool MicrophoneIsRecording(string deviceName);
         internal abstract bool MicrophoneIsAnyRecording();
         internal abstract int MicrophoneGetPosition(string deviceName);
+
+        // ------------------------------------------------------------------ audio plugins
+        internal abstract string[] SpatializerPluginNames();
+        internal abstract string SpatializerPluginName();
+        internal abstract bool SetSpatializerPluginName(string name);
+        internal abstract void SourceSetSpatialize(ulong handle, bool spatialize);
+        internal abstract bool SetSpatializerFloat(ulong handle, int index, float value);
+        internal abstract bool GetSpatializerFloat(ulong handle, int index, out float value);
+        internal abstract bool SetAmbisonicDecoderFloat(ulong handle, int index, float value);
+        internal abstract bool GetAmbisonicDecoderFloat(ulong handle, int index, out float value);
     }
 
     internal sealed unsafe class NativeAudioBackend : AudioBackend
@@ -312,6 +322,43 @@ namespace Unbound.Runtime
 
         internal override int MicrophoneGetPosition(string deviceName) =>
             CallWithUtf8Device(deviceName, Native.Api.AudioMicPosition);
+
+        internal override string[] SpatializerPluginNames() =>
+            JsonSerializer.Deserialize<string[]>(Native.Call("audio-spatializer-names", "{}"), s_Json) ?? Array.Empty<string>();
+
+        internal override string SpatializerPluginName() =>
+            JsonSerializer.Deserialize<string>(Native.Call("audio-spatializer-name", "{}"), s_Json) ?? "";
+
+        internal override bool SetSpatializerPluginName(string name)
+        {
+            using var doc = JsonDocument.Parse(Native.Call("audio-spatializer-set", JsonSerializer.Serialize(new { name }, s_Json)));
+            return doc.RootElement.GetProperty("ok").GetBoolean();
+        }
+
+        internal override void SourceSetSpatialize(ulong handle, bool spatialize) =>
+            Native.Api.AudioSourceSetSpatialize(handle, spatialize ? 1 : 0);
+
+        internal override bool SetSpatializerFloat(ulong handle, int index, float value) =>
+            Native.Api.AudioSetSpatializerFloat(handle, index, value) != 0;
+
+        internal override bool GetSpatializerFloat(ulong handle, int index, out float value)
+        {
+            float v = 0f;
+            bool ok = Native.Api.AudioGetSpatializerFloat(handle, index, &v) != 0;
+            value = ok ? v : 0f;
+            return ok;
+        }
+
+        internal override bool SetAmbisonicDecoderFloat(ulong handle, int index, float value) =>
+            Native.Api.AudioSetAmbisonicFloat(handle, index, value) != 0;
+
+        internal override bool GetAmbisonicDecoderFloat(ulong handle, int index, out float value)
+        {
+            float v = 0f;
+            bool ok = Native.Api.AudioGetAmbisonicFloat(handle, index, &v) != 0;
+            value = ok ? v : 0f;
+            return ok;
+        }
     }
 
     /// <summary>
@@ -349,6 +396,39 @@ namespace Unbound.Runtime
             internal readonly List<Voice> OneShots = new List<Voice>();
             internal double Pending;
             internal bool TwoDInput = true;
+            internal VirtualAudioPlugin SpatializerDsp;
+            internal float[] SpatializerValues;
+            internal float[] AmbisonicValues;
+        }
+
+        internal sealed class VirtualAudioPlugin
+        {
+            internal string Name;
+            internal bool IsSpatializer;
+            internal bool IsAmbisonic;
+            internal (float Min, float Max, float Default)[] Parameters;
+        }
+
+        readonly List<VirtualAudioPlugin> m_VirtualPlugins = new List<VirtualAudioPlugin>();
+        string m_SelectedSpatializer;
+        string m_SelectedAmbisonic;
+
+        internal void RegisterVirtualAudioPlugin(string name, bool isSpatializer, bool isAmbisonic, params (float Min, float Max, float Default)[] parameters)
+        {
+            if (string.IsNullOrEmpty(name) || m_VirtualPlugins.Exists(p => p.Name == name)) return;
+            m_VirtualPlugins.Add(new VirtualAudioPlugin { Name = name, IsSpatializer = isSpatializer, IsAmbisonic = isAmbisonic, Parameters = parameters ?? Array.Empty<(float, float, float)>() });
+        }
+
+        VirtualAudioPlugin FindVirtualSpatializer(string name) =>
+            string.IsNullOrEmpty(name) ? null : m_VirtualPlugins.Find(p => p.IsSpatializer && p.Name == name);
+
+        VirtualAudioPlugin ActiveVirtualSpatializer() =>
+            FindVirtualSpatializer(m_SelectedSpatializer ?? Project.SpatializerPlugin);
+
+        VirtualAudioPlugin ActiveVirtualAmbisonic()
+        {
+            var name = m_SelectedAmbisonic ?? Project.AmbisonicDecoderPlugin;
+            return string.IsNullOrEmpty(name) ? null : m_VirtualPlugins.Find(p => p.IsAmbisonic && p.Name == name);
         }
 
         readonly Dictionary<ulong, Clip> m_Clips = new Dictionary<ulong, Clip>();
@@ -716,6 +796,8 @@ namespace Unbound.Runtime
                 source.Main = null;
                 source.OneShots.Clear();
                 source.Pending = 0;
+                source.SpatializerDsp = null;
+                source.SpatializerValues = null;
             }
             m_MicRecordings.Clear();
             return true;
@@ -824,6 +906,102 @@ namespace Unbound.Runtime
                     }
                 }
             }
+        }
+
+        internal override string[] SpatializerPluginNames()
+        {
+            var list = new List<string>();
+            foreach (var p in m_VirtualPlugins)
+                if (p.IsSpatializer) list.Add(p.Name);
+            return list.ToArray();
+        }
+
+        internal override string SpatializerPluginName() => ActiveVirtualSpatializer()?.Name ?? "";
+
+        internal override bool SetSpatializerPluginName(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                m_SelectedSpatializer = "";
+                return true;
+            }
+            if (FindVirtualSpatializer(name) == null) return false;
+            m_SelectedSpatializer = name;
+            return true;
+        }
+
+        void EnsureVirtualSpatializer(Source source)
+        {
+            if ((source.Params.Flags & AudioSourceFlags.Spatialize) == 0) return;
+            if (source.SpatializerDsp != null) return;
+            var def = ActiveVirtualSpatializer();
+            if (def == null) return;
+            source.SpatializerDsp = def;
+            source.SpatializerValues = new float[def.Parameters.Length];
+            for (int i = 0; i < def.Parameters.Length; i++) source.SpatializerValues[i] = def.Parameters[i].Default;
+        }
+
+        internal override void SourceSetSpatialize(ulong handle, bool spatialize)
+        {
+            var source = SourceOf(handle);
+            if (spatialize)
+            {
+                source.Params.Flags |= AudioSourceFlags.Spatialize;
+                EnsureVirtualSpatializer(source);
+            }
+            else
+            {
+                source.Params.Flags &= ~AudioSourceFlags.Spatialize;
+                source.SpatializerDsp = null;
+                source.SpatializerValues = null;
+            }
+        }
+
+        internal override bool SetSpatializerFloat(ulong handle, int index, float value)
+        {
+            var source = SourceOf(handle);
+            EnsureVirtualSpatializer(source);
+            if (source.SpatializerDsp == null || index < 0 || index >= source.SpatializerValues.Length) return false;
+            var p = source.SpatializerDsp.Parameters[index];
+            source.SpatializerValues[index] = p.Min <= p.Max ? Math.Clamp(value, p.Min, p.Max) : value;
+            return true;
+        }
+
+        internal override bool GetSpatializerFloat(ulong handle, int index, out float value)
+        {
+            value = 0f;
+            var source = SourceOf(handle);
+            EnsureVirtualSpatializer(source);
+            if (source.SpatializerDsp == null || index < 0 || index >= source.SpatializerValues.Length) return false;
+            value = source.SpatializerValues[index];
+            return true;
+        }
+
+        internal override bool SetAmbisonicDecoderFloat(ulong handle, int index, float value)
+        {
+            var def = ActiveVirtualAmbisonic();
+            if (def == null || index < 0 || index >= def.Parameters.Length) return false;
+            var source = SourceOf(handle);
+            if (source.AmbisonicValues == null || source.AmbisonicValues.Length < def.Parameters.Length)
+            {
+                int prev = source.AmbisonicValues?.Length ?? 0;
+                Array.Resize(ref source.AmbisonicValues, def.Parameters.Length);
+                for (int i = prev; i < def.Parameters.Length; i++) source.AmbisonicValues[i] = float.PositiveInfinity;
+            }
+            source.AmbisonicValues[index] = value;
+            return true;
+        }
+
+        internal override bool GetAmbisonicDecoderFloat(ulong handle, int index, out float value)
+        {
+            value = 0f;
+            var def = ActiveVirtualAmbisonic();
+            if (def == null || index < 0 || index >= def.Parameters.Length) return false;
+            if (!m_Sources.TryGetValue(handle, out var source) || source.AmbisonicValues == null || index >= source.AmbisonicValues.Length) return false;
+            float v = source.AmbisonicValues[index];
+            if (!(v < float.PositiveInfinity)) return false;
+            value = v;
+            return true;
         }
     }
 }

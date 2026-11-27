@@ -20,6 +20,7 @@ pub mod mixer;
 pub(crate) mod modulated_delay;
 pub mod normalize;
 pub mod pitch;
+pub mod plugin;
 pub mod protocol;
 pub(crate) mod ramp;
 pub mod reverb;
@@ -372,6 +373,10 @@ impl Engine {
         let mut mixer = Mixer::new(MixerConfig::default());
         mixer.defer_voice_submission = true;
         mixer.output_rules = output_rules;
+        mixer.plugins = plugin::PluginRegistry::new(
+            settings.spatializer_plugin.clone(),
+            settings.ambisonic_decoder_plugin.clone(),
+        );
         let configuration = AudioConfiguration {
             speaker_mode: settings.speaker_mode,
             dsp_buffer_size: settings.dsp_buffer_size,
@@ -653,6 +658,46 @@ impl Engine {
         self.microphone.position(device_name)
     }
 
+    /// Registers a native library's `UnityGetAudioEffectDefinitions` export.
+    ///
+    /// # Safety
+    /// `get_defs` must be a valid `UnityGetAudioEffectDefinitions` function pointer.
+    pub unsafe fn register_audio_plugin(&self, get_defs: *const std::ffi::c_void) -> usize {
+        unsafe { self.mixer().register_audio_plugin(get_defs) }
+    }
+
+    pub fn spatializer_plugin_names(&self) -> Vec<String> {
+        self.mixer().plugins.spatializer_names()
+    }
+
+    pub fn spatializer_plugin_name(&self) -> String {
+        self.mixer().plugins.spatializer_name()
+    }
+
+    pub fn set_spatializer_plugin_name(&self, name: &str) -> bool {
+        self.mixer().plugins.set_spatializer_name(name)
+    }
+
+    pub fn source_set_spatialize(&self, handle: u64, spatialize: bool) {
+        self.mixer().source_set_spatialize(handle, spatialize);
+    }
+
+    pub fn set_spatializer_float(&self, handle: u64, index: i32, value: f32) -> bool {
+        self.mixer().set_spatializer_float(handle, index, value)
+    }
+
+    pub fn get_spatializer_float(&self, handle: u64, index: i32) -> Option<f32> {
+        self.mixer().get_spatializer_float(handle, index)
+    }
+
+    pub fn set_ambisonic_float(&self, handle: u64, index: i32, value: f32) -> bool {
+        self.mixer().set_ambisonic_float(handle, index, value)
+    }
+
+    pub fn get_ambisonic_float(&self, handle: u64, index: i32) -> Option<f32> {
+        self.mixer().get_ambisonic_float(handle, index)
+    }
+
     pub fn dsp_time(&self) -> f64 {
         self.clock.seconds()
     }
@@ -735,6 +780,7 @@ impl Engine {
             up: packet.listener_up,
             velocity: packet.listener_velocity,
         };
+        mixer.listener_matrix = packet.listener_matrix;
         mixer.listener_volume = packet.listener_volume.max(0.0);
         mixer.has_listener = packet.flags & frame_flags::HAS_LISTENER != 0;
         mixer.listener_paused = packet.flags & frame_flags::PAUSED != 0;

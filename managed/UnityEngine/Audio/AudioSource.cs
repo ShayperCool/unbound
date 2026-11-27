@@ -278,13 +278,21 @@ namespace UnityEngine
         public bool spatialize
         {
             get { MainThreadCheck.Check("get_spatialize"); return m_Spatialize; }
-            set { MainThreadCheck.Check("set_spatialize"); m_Spatialize = value; m_Dirty = true; }
+            set
+            {
+                MainThreadCheck.Check("set_spatialize");
+                bool changed = value != m_Spatialize;
+                m_Spatialize = value;
+                m_Dirty = true;
+                if (changed && Compat.AudioSpatializerPluginsMeasured && (m_Handle != 0 || value))
+                    AudioBackend.Current.SourceSetSpatialize(Handle, value);
+            }
         }
 
         public bool spatializePostEffects
         {
             get { MainThreadCheck.Check("get_spatializePostEffects"); return m_SpatializePostEffects; }
-            set { MainThreadCheck.Check("set_spatializePostEffects"); m_SpatializePostEffects = value; }
+            set { MainThreadCheck.Check("set_spatializePostEffects"); m_SpatializePostEffects = value; m_Dirty = true; }
         }
 
         public float reverbZoneMix
@@ -677,7 +685,7 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ platform features
 
-        // Gamepad speakers (consoles), spatializer and ambisonic decoder plugins do not exist here:
+        // Gamepad speakers (consoles) do not exist here:
         // these report failure as Unity does without them.
         [Unbound.EditorFaithful("gamepad speakers exist on consoles only: the desktop Editor fails too")]
         public bool PlayOnGamepad(int slot) => false;
@@ -699,26 +707,48 @@ namespace UnityEngine
 
         public bool SetSpatializerFloat(int index, float value)
         {
-            Unbound.Runtime.Stubs.Ignored("AudioSource.SetSpatializerFloat", "fails: spatializer plugins are not loaded");
-            return false;
+            AudioSystem.CheckMainThread("SetSpatializerFloat");
+            ThrowIfDestroyed();
+            if (!Compat.AudioSpatializerPluginsMeasured)
+            {
+                Unbound.Runtime.Stubs.Ignored("AudioSource.SetSpatializerFloat", "fails: spatializer plugins are not loaded");
+                return false;
+            }
+            if (!m_Spatialize) return false;
+            Flush();
+            return AudioBackend.Current.SetSpatializerFloat(Handle, index, value);
         }
 
         public bool GetSpatializerFloat(int index, out float value)
         {
+            AudioSystem.CheckMainThread("GetSpatializerFloat");
+            ThrowIfDestroyed();
             value = 0f;
-            return false;
+            if (!Compat.AudioSpatializerPluginsMeasured) return false;
+            if (!m_Spatialize) return false;
+            Flush();
+            return AudioBackend.Current.GetSpatializerFloat(Handle, index, out value);
         }
 
         public bool GetAmbisonicDecoderFloat(int index, out float value)
         {
+            AudioSystem.CheckMainThread("GetAmbisonicDecoderFloat");
+            ThrowIfDestroyed();
             value = 0f;
-            return false;
+            if (!Compat.AudioSpatializerPluginsMeasured) return false;
+            return AudioBackend.Current.GetAmbisonicDecoderFloat(Handle, index, out value);
         }
 
         public bool SetAmbisonicDecoderFloat(int index, float value)
         {
-            Unbound.Runtime.Stubs.Ignored("AudioSource.SetAmbisonicDecoderFloat", "fails: ambisonic decoder plugins are not loaded");
-            return false;
+            AudioSystem.CheckMainThread("SetAmbisonicDecoderFloat");
+            ThrowIfDestroyed();
+            if (!Compat.AudioSpatializerPluginsMeasured)
+            {
+                Unbound.Runtime.Stubs.Ignored("AudioSource.SetAmbisonicDecoderFloat", "fails: ambisonic decoder plugins are not loaded");
+                return false;
+            }
+            return AudioBackend.Current.SetAmbisonicDecoderFloat(Handle, index, value);
         }
 
         // ------------------------------------------------------------------ output data
@@ -843,6 +873,7 @@ namespace UnityEngine
                 flags |= AudioSourceFlags.BypassListenerEffects;
             if (m_BypassReverbZones) flags |= AudioSourceFlags.BypassReverbZones;
             if (m_Spatialize) flags |= AudioSourceFlags.Spatialize;
+            if (Compat.AudioSpatializerPluginsMeasured && m_SpatializePostEffects) flags |= AudioSourceFlags.SpatializePostEffects;
             if (m_KeepOutput) flags |= AudioSourceFlags.KeepOutput;
             if (Compat.DecodedAudioResamplingMeasured) flags |= AudioSourceFlags.DecodedResampling;
             if (Compat.AudioComponentTailMeasured) flags |= AudioSourceFlags.ComponentFilterTail;
@@ -877,6 +908,7 @@ namespace UnityEngine
                 Priority = m_Priority,
                 Flags = flags,
                 CurveLength = Compat.AudioSpatialStereoMeasured ? 1 : CurveSamples,
+                SourceMatrix = m_GameObject != null ? transform.localToWorldMatrix : Matrix4x4.identity,
             };
             // A clipless source with OnAudioFilterRead plays its first script as the clip.
             bool generator = packet.Clip == 0 && (flags & AudioSourceFlags.Filter) != 0;

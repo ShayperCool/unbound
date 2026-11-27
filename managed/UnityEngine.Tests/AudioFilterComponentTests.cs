@@ -273,12 +273,12 @@ namespace UnityEngine.Tests
             // 23 adds Distortion, 24 adds Chorus, 25-27 mixer effects, 28 render protocol 12, 29
             // frame input versions, 30 the decoded-resampling flag and 31 the imported texture
             // format, 32 mesh colors, 33 component tail timing, 34 the instance multiplier, 35 deferred render-target mips, 36 source-loop listener poses 37 the downloaded audio decoder 38 prepared callback buffers and 39 retained MSAA resolves and 40 parameterised mixer Pitch Shifter FFT size, 41 native rendering plugins, 42 legacy glyph bearings, 43 the zone startup frame flag, 44 Pitch Shifter Max channels, 45 realtime GI, 46 driver capabilities, 47 component activation flags, 48 the realtime GI update threshold, 49 realtime GI light probes, 50 the screen's stand-in, 51 the realtime GI environment and 52 directional realtime lightmaps; 60 BatchRendererGroup draws; 61 scripts' profiler markers for native plugins; 63 TextCore glyph loads; 65 mesh instances' call counts; 81 a texture's size before dynamic scaling; 82 screen-ordered textures; 83 the virtual audio clock's frame-start advance; 85 a draw's topology and base vertex; 86 a target binding nothing; 87 packed targets' channel bits; 88 a draw's renderer color flags; 89 generated textures; 90 the engine's stencil bits in a state override; 91 B8G8R8A8 textures' flag; 92 the job system; 93 automatic realtime UV ways; 94 the frame input's known pointer and 95 resolving the framebuffer.
-            Assert.Equal(99u, NativeApi.CurrentVersion);
+            Assert.Equal(100u, NativeApi.CurrentVersion);
             var frame = default(AudioFramePacket);
             byte* f = (byte*)&frame;
             Assert.Equal(68, (int)((byte*)&frame.ListenerPlan - f));
-            Assert.Equal((64, 72, 80, 176), ((int)((byte*)&frame.FilterCount - f), (int)((byte*)&frame.Filters - f),
-                (int)((byte*)&frame.Zone - f), sizeof(AudioFramePacket)));
+            Assert.Equal((64, 72, 80, 176, 240), ((int)((byte*)&frame.FilterCount - f), (int)((byte*)&frame.Filters - f),
+                (int)((byte*)&frame.Zone - f), (int)((byte*)&frame.ListenerMatrix - f), sizeof(AudioFramePacket)));
             var p = default(AudioSourcePacket);
             byte* b = (byte*)&p;
             Assert.Equal(40, (int)((byte*)&p.Volume - b));
@@ -287,11 +287,12 @@ namespace UnityEngine.Tests
             Assert.Equal(112, (int)((byte*)&p.SpreadCurve - b));
             Assert.Equal(120, (int)((byte*)&p.FilterCount - b));
             Assert.Equal(128, (int)((byte*)&p.Filters - b));
-            Assert.Equal(184, sizeof(AudioSourcePacket));
+            Assert.Equal(248, sizeof(AudioSourcePacket));
             Assert.Equal(136, Marshal.OffsetOf<AudioSourcePacket>(nameof(AudioSourcePacket.ListenerPosition)).ToInt32());
             Assert.Equal(148, Marshal.OffsetOf<AudioSourcePacket>(nameof(AudioSourcePacket.ListenerForward)).ToInt32());
             Assert.Equal(160, Marshal.OffsetOf<AudioSourcePacket>(nameof(AudioSourcePacket.ListenerUp)).ToInt32());
             Assert.Equal(172, Marshal.OffsetOf<AudioSourcePacket>(nameof(AudioSourcePacket.DopplerListenerPosition)).ToInt32());
+            Assert.Equal(184, Marshal.OffsetOf<AudioSourcePacket>(nameof(AudioSourcePacket.SourceMatrix)).ToInt32());
             var d = default(AudioFilterDescriptor);
             byte* e = (byte*)&d;
             Assert.Equal(96, sizeof(AudioFilterDescriptor));
