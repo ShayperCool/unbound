@@ -838,17 +838,14 @@ namespace Unbound.Runtime
 
         internal static List<YDocument> ReadDocumentsForReload(SceneData scene) => ReloadDocuments(scene);
 
-        internal static LoadedFile BuildPrepared(SceneData scene, List<YDocument> documents)
+        internal static LoadedFile BuildPrepared(SceneData scene, List<YDocument> documents, bool? firstOverride = null)
         {
             var file = ObjectGraphBuilder.Build(documents, scene.Path, null, ObjectGraphBuilder.Kind.Scene, scene);
             foreach (var doc in documents)
-                if (!doc.Stripped) SceneSettings.Apply(doc, file, scene);
+                if (!doc.Stripped) SceneSettings.Apply(doc, file, scene, firstOverride);
             foreach (var root in file.SceneRoots ?? file.Roots) scene.Roots.Add(root);
             foreach (var pair in file.Objects) scene.FileIds[pair.Value] = pair.Key;
             scene.MissingPrefabErrors = MissingPrefabErrors(documents, file);
-            scene.EditModeSnapshot = !EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured
-                ? EditorSession.CaptureEditModeSnapshot(scene)
-                : null;
             return file;
         }
 
@@ -864,6 +861,11 @@ namespace Unbound.Runtime
             // BeforeSceneLoad, but its scripts have not awakened. Runtime-created objects
             // now belong to that scene rather than an outgoing bootstrap scene.
             ActivateRoots(file.Roots, beforeAwake);
+            // Capture the post-activation Edit-mode state so [ExecuteAlways]/[ExecuteInEditMode]
+            // scripts that initialize fields in Awake/OnEnable on open do not look like user edits.
+            scene.EditModeSnapshot = !EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured
+                ? EditorSession.CaptureEditModeSnapshot(scene)
+                : null;
             // The Editor reports the scene's missing prefabs once its objects have awoken.
             LogMissingPrefabs(scene);
         }
@@ -960,7 +962,7 @@ namespace Unbound.Runtime
         internal static bool AsksForBake(YNode lightmapSettings, ObjectRef data) =>
             data.IsNull && lightmapSettings.Int("m_BakeOnSceneLoad") != 0;
 
-        internal static void Apply(YDocument doc, IReferenceResolver resolver, SceneData scene = null)
+        internal static void Apply(YDocument doc, IReferenceResolver resolver, SceneData scene = null, bool? firstOverride = null)
         {
             if (!IsSettingsClass(doc.ClassId)) return;
             if (doc.ClassId == 104) RenderSettings.SceneLoaded(scene, doc.Body, resolver);
@@ -968,8 +970,10 @@ namespace Unbound.Runtime
             if (doc.ClassId == 157)
             {
                 // The first scene loaded (the others unloaded) replaces the baked lighting; an
-                // additive one adds to it.
-                bool first = scene == null || SceneRegistry.Loaded.TrueForAll(s => s == scene || SceneRegistry.IsDontDestroyOnLoad(s) || !s.IsLoaded);
+                // additive one adds to it. A full Edit-to-Play open-scene reload batch passes
+                // firstOverride = (index == 0) because every scene's SceneData stays in
+                // SceneRegistry.Loaded across the reload.
+                bool first = firstOverride ?? (scene == null || SceneRegistry.Loaded.TrueForAll(s => s == scene || SceneRegistry.IsDontDestroyOnLoad(s) || !s.IsLoaded));
                 var references = LightingReferences(doc.Body);
                 // The Editor bakes a scene it opens; its bake then stays the scene's for the
                 // session, also when the scene is loaded again at runtime. So does a script's
