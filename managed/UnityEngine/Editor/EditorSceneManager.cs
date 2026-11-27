@@ -308,6 +308,9 @@ namespace UnityEditor.SceneManagement
                     p.Data.Path = p.Path;
                     p.Data.Name = System.IO.Path.GetFileNameWithoutExtension(p.Path);
                     p.Data.IsDirty = false;
+                    p.Data.EditModeSnapshot = !EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured
+                        ? EditorSession.CaptureEditModeSnapshot(p.Data)
+                        : null;
                 }
                 saved.Add(p.Scene);
             }
