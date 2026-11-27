@@ -29,7 +29,8 @@ Unity 6000.0.71f1 Linux GPU Editor. Two independent captures agree byte for
 byte. Changing pause in Edit mode sends the pause event, repeating the same
 value sends no event, and Step in Edit mode leaves pause off. From a settled,
 paused Play mode, Step advances one frame before returning and stays paused.
-Stopping clears pause before `EnteredEditMode` and returns to the open scene.
+Stopping clears pause before `EnteredEditMode`. The unpause subscriber already
+sees the restored Edit scene after Play mode makes a different scene active.
 
 ```sh
 python3 tests/projects/mppmclones/playstate.py record --label controls-a
