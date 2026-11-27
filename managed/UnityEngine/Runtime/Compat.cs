@@ -177,6 +177,10 @@ namespace Unbound.Runtime
         /// Other lifecycle phases and releases remain unsupported.</summary>
         internal static bool EditorPlayMenusMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Pause changes also notify in Edit mode (tests/projects/mppmclones,
+        /// Unity 6000.0.71f1). Other families retain Play-mode-only notifications.</summary>
+        internal static bool EditorPauseEventsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Service-owned preference retention measured by editorservices and analyticssession on 6000.0.71f1.
         /// Other releases keep their previous complete DeleteAll behavior, unmeasured.</summary>
         internal static bool ServicePreferencesPreserved => Family == ReleaseFamily.Unity6000_0;
