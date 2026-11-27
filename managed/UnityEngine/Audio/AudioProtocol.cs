@@ -43,6 +43,7 @@ namespace Unbound.Runtime
         internal const uint EffectTransitions = 1 << 17;
         internal const uint ComponentHistory = 1 << 18;
         internal const uint SurroundEffects = 1 << 19;
+        internal const uint SpatializePostEffects = 1 << 20;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -81,6 +82,8 @@ namespace Unbound.Runtime
         internal Vector3 ListenerForward;
         internal Vector3 ListenerUp;
         internal Vector3 DopplerListenerPosition;
+        // NativeApi 100: source Transform.localToWorldMatrix (column-major) for audio plugins.
+        internal Matrix4x4 SourceMatrix;
     }
 
     internal static class AudioFilterKind
@@ -221,6 +224,8 @@ namespace Unbound.Runtime
         /// <summary>The reverb zones' SFX Reverb (NativeApi 21): kind Reverb while a zone is
         /// enabled, 0 otherwise; a new <c>Id</c> restarts the reverb empty.</summary>
         internal AudioFilterDescriptor Zone;
+        // NativeApi 100: listener Transform.worldToLocalMatrix (column-major) for audio plugins.
+        internal Matrix4x4 ListenerMatrix;
     }
 
     [StructLayout(LayoutKind.Sequential)]

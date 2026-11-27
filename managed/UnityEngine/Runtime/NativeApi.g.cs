@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 99;
+        internal const uint CurrentVersion = 100;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -234,5 +234,17 @@ namespace Unbound.Runtime
         internal delegate* unmanaged<int> AudioMicIsAnyRecording;
         /// <summary>(device UTF-8 bytes or null for default, byte length): current sample position or 0.</summary>
         internal delegate* unmanaged<byte*, int, int> AudioMicPosition;
+        /// <summary>Registers a native library's `UnityGetAudioEffectDefinitions` export; returns definitions added.</summary>
+        internal delegate* unmanaged<void*, int> AudioPluginRegister;
+        /// <summary>Immediately syncs `AudioSource.spatialize` (false releases an existing spatializer DSP).</summary>
+        internal delegate* unmanaged<ulong, int, void> AudioSourceSetSpatialize;
+        /// <summary>`AudioSource.SetSpatializerFloat`: returns 1 on success, 0 on failure.</summary>
+        internal delegate* unmanaged<ulong, int, float, int> AudioSetSpatializerFloat;
+        /// <summary>`AudioSource.GetSpatializerFloat`: writes `*out` and returns 1 on success, else 0.</summary>
+        internal delegate* unmanaged<ulong, int, float*, int> AudioGetSpatializerFloat;
+        /// <summary>`AudioSource.SetAmbisonicDecoderFloat`: returns 1 on success, 0 on failure.</summary>
+        internal delegate* unmanaged<ulong, int, float, int> AudioSetAmbisonicFloat;
+        /// <summary>`AudioSource.GetAmbisonicDecoderFloat`: writes `*out` and returns 1 on success, else 0.</summary>
+        internal delegate* unmanaged<ulong, int, float*, int> AudioGetAmbisonicFloat;
     }
 }

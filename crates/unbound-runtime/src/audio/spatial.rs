@@ -195,6 +195,9 @@ pub struct Spatialized {
     pub panning: Panning,
     pub pitch: f32,
     pub audibility: f32,
+    /// Listener-to-source distance and unblended curve attenuation (for spatializer callbacks).
+    pub distance: f32,
+    pub raw_attenuation: f32,
 }
 
 /// The 3D state shared by every input of a source: its listener-space direction (lateral and
@@ -296,6 +299,8 @@ impl Default for Spatialized {
             panning: Panning::FLAT,
             pitch: 1.0,
             audibility: 1.0,
+            distance: 0.0,
+            raw_attenuation: 1.0,
         }
     }
 }
@@ -365,6 +370,18 @@ fn spatialize_impl(
         Some(table) if !table.is_empty() => sample_table(table, normalized) * 360.0,
         _ => s.spread,
     };
+    let gain = attenuation(
+        s.rolloff_mode,
+        distance,
+        s.min_distance,
+        if measured && s.rolloff_mode == LOGARITHMIC {
+            f32::MAX
+        } else {
+            s.max_distance
+        },
+        rolloff_scale,
+        s.rolloff_curve,
+    );
     // On the measured release a mono clip with spread is heard as two inputs, in 2D as well.
     let doubled = measured && spread > 0.0;
     if blend <= 0.0 {
@@ -381,20 +398,10 @@ fn spatialize_impl(
             mono_matrix: measured.then_some([mono_left, 0.0, 0.0, mono_right]),
             pitch: 1.0,
             audibility: 1.0,
+            distance,
+            raw_attenuation: gain,
         };
     }
-    let gain = attenuation(
-        s.rolloff_mode,
-        distance,
-        s.min_distance,
-        if measured && s.rolloff_mode == LOGARITHMIC {
-            f32::MAX
-        } else {
-            s.max_distance
-        },
-        rolloff_scale,
-        s.rolloff_curve,
-    );
     let (pan, direction) = if pan_distance > 1e-5 {
         let direction = Vector3 {
             x: offset.x / pan_distance,
@@ -501,6 +508,8 @@ fn spatialize_impl(
         panning,
         pitch,
         audibility: volume,
+        distance,
+        raw_attenuation: gain,
     }
 }
 

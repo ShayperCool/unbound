@@ -1,0 +1,222 @@
+using System;
+using System.Collections.Generic;
+using Unbound.Runtime;
+using UnityEngine;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Serial")]
+    public sealed class AudioSpatializerPluginTests : IDisposable
+    {
+        readonly VirtualAudioBackend m_Backend;
+
+        public AudioSpatializerPluginTests()
+        {
+            AudioSystem.ResetForTests();
+            m_Backend = new VirtualAudioBackend();
+            m_Backend.Project.SpatializerPlugin = "ProbeSpatializer";
+            m_Backend.Project.AmbisonicDecoderPlugin = "ProbeAmbisonic";
+            m_Backend.RegisterVirtualAudioPlugin("ProbeSpatializer", isSpatializer: true, isAmbisonic: false,
+                (0f, 4f, 0.5f), (-1f, 1f, 0.125f));
+            m_Backend.RegisterVirtualAudioPlugin("ProbeSpatializerAttn", isSpatializer: true, isAmbisonic: false,
+                (0f, 2f, 0.4f), (0f, 2f, 0.8f));
+            m_Backend.RegisterVirtualAudioPlugin("ProbeAmbisonic", isSpatializer: false, isAmbisonic: true,
+                (0f, 4f, 0.75f), (-2f, 2f, 0.25f));
+            m_Backend.RegisterVirtualAudioPlugin("ProbePlainEffect", isSpatializer: false, isAmbisonic: false,
+                (0f, 1f, 1f));
+            AudioBackend.Use(m_Backend);
+        }
+
+        public void Dispose()
+        {
+            AudioSystem.ResetForTests();
+            AudioBackend.Use(null);
+        }
+
+        [Fact]
+        public void SpatializerSelectionFiltersAndValidatesOnMeasuredRelease()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            int configEvents = 0;
+            AudioSettings.AudioConfigurationChangeHandler handler = _ => configEvents++;
+            AudioSettings.OnAudioConfigurationChanged += handler;
+            try
+            {
+                var names = AudioSettings.GetSpatializerPluginNames();
+                Assert.Equal(new[] { "ProbeSpatializer", "ProbeSpatializerAttn" }, names);
+                Assert.Equal("ProbeSpatializer", AudioSettings.GetSpatializerPluginName());
+
+                var exMissing = Assert.Throws<ArgumentException>(() => AudioSettings.SetSpatializerPluginName("Missing"));
+                Assert.Equal("Invalid spatializer plugin name", exMissing.Message);
+                Assert.Throws<ArgumentException>(() => AudioSettings.SetSpatializerPluginName("ProbeAmbisonic"));
+                Assert.Throws<ArgumentException>(() => AudioSettings.SetSpatializerPluginName("ProbePlainEffect"));
+
+                AudioSettings.SetSpatializerPluginName("");
+                Assert.Equal("", AudioSettings.GetSpatializerPluginName());
+                AudioSettings.SetSpatializerPluginName(null);
+                Assert.Equal("", AudioSettings.GetSpatializerPluginName());
+                AudioSettings.SetSpatializerPluginName("ProbeSpatializerAttn");
+                Assert.Equal("ProbeSpatializerAttn", AudioSettings.GetSpatializerPluginName());
+                Assert.Equal(0, configEvents);
+            }
+            finally
+            {
+                AudioSettings.OnAudioConfigurationChanged -= handler;
+            }
+        }
+
+        [Fact]
+        public void SpatializerFloatClampsAndPreservesInstanceAcrossPluginSwitchUntilToggle()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("SpatTest");
+            var src = go.AddComponent<AudioSource>();
+
+            Assert.False(src.GetSpatializerFloat(0, out float v));
+            Assert.Equal(0f, v);
+            Assert.False(src.SetSpatializerFloat(0, 1.25f));
+
+            src.spatialize = true;
+            Assert.True(src.GetSpatializerFloat(0, out v));
+            Assert.Equal(0.5f, v);
+            Assert.True(src.GetSpatializerFloat(1, out v));
+            Assert.Equal(0.125f, v);
+            Assert.False(src.GetSpatializerFloat(-1, out _));
+            Assert.False(src.GetSpatializerFloat(2, out _));
+            Assert.False(src.SetSpatializerFloat(-1, 1f));
+            Assert.False(src.SetSpatializerFloat(2, 1f));
+
+            // Clamps to [0, 4] on ProbeSpatializer param 0.
+            Assert.True(src.SetSpatializerFloat(0, 10f));
+            Assert.True(src.GetSpatializerFloat(0, out v));
+            Assert.Equal(4f, v);
+
+            // Switching AudioSettings spatializer keeps existing source DSP until spatialize toggles.
+            AudioSettings.SetSpatializerPluginName("ProbeSpatializerAttn");
+            Assert.True(src.GetSpatializerFloat(0, out v));
+            Assert.Equal(4f, v);
+
+            src.spatialize = false;
+            src.spatialize = true;
+            Assert.True(src.GetSpatializerFloat(0, out v));
+            Assert.Equal(0.4f, v);
+            Assert.True(src.GetSpatializerFloat(1, out v));
+            Assert.Equal(0.8f, v);
+
+            // Clearing spatializer keeps existing DSP until spatialize toggles.
+            AudioSettings.SetSpatializerPluginName("");
+            Assert.True(src.GetSpatializerFloat(0, out v));
+            Assert.Equal(0.4f, v);
+
+            src.spatialize = false;
+            src.spatialize = true;
+            Assert.False(src.GetSpatializerFloat(0, out v));
+            Assert.Equal(0f, v);
+            Assert.False(src.SetSpatializerFloat(0, 1f));
+
+            Object.DestroyImmediate(go);
+        }
+
+        [Fact]
+        public void AmbisonicDecoderFloatUsesUnsetSentinelAndPersistsValues()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("AmbiTest");
+            var src = go.AddComponent<AudioSource>();
+
+            // Unset returns false/0 even when ambisonic plugin is loaded.
+            Assert.False(src.GetAmbisonicDecoderFloat(0, out float v));
+            Assert.Equal(0f, v);
+            Assert.False(src.GetAmbisonicDecoderFloat(-1, out _));
+            Assert.False(src.GetAmbisonicDecoderFloat(2, out _));
+
+            // Setting works with null clip; cached value is stored as given, while +Infinity/NaN act as unset.
+            Assert.True(src.SetAmbisonicDecoderFloat(0, 1.5f));
+            Assert.True(src.GetAmbisonicDecoderFloat(0, out v));
+            Assert.Equal(1.5f, v);
+            Assert.False(src.GetAmbisonicDecoderFloat(1, out v));
+            Assert.Equal(0f, v);
+
+            Assert.True(src.SetAmbisonicDecoderFloat(1, -0.5f));
+            Assert.True(src.GetAmbisonicDecoderFloat(1, out v));
+            Assert.Equal(-0.5f, v);
+
+            Assert.True(src.SetAmbisonicDecoderFloat(0, float.PositiveInfinity));
+            Assert.False(src.GetAmbisonicDecoderFloat(0, out v));
+            Assert.Equal(0f, v);
+
+            Object.DestroyImmediate(go);
+        }
+
+        [Fact]
+        public void DestroyedAudioSourceThrowsOnSpatializerAndAmbisonicFloatApis()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("DestroyedSpat");
+            var src = go.AddComponent<AudioSource>();
+            src.spatialize = true;
+            Object.DestroyImmediate(go);
+
+            Assert.Throws<MissingReferenceException>(() => src.SetSpatializerFloat(0, 1f));
+            Assert.Throws<MissingReferenceException>(() => src.GetSpatializerFloat(0, out _));
+            Assert.Throws<MissingReferenceException>(() => src.SetAmbisonicDecoderFloat(0, 1f));
+            Assert.Throws<MissingReferenceException>(() => src.GetAmbisonicDecoderFloat(0, out _));
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseKeepsLoudStubFallbacks()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Unmeasured);
+            Stubs.Forget("AudioSettings.GetSpatializerPluginNames");
+            Stubs.Forget("AudioSource.SetSpatializerFloat");
+            Stubs.Forget("AudioSource.GetSpatializerFloat");
+            Stubs.Forget("AudioSource.SetAmbisonicDecoderFloat");
+            Stubs.Forget("AudioSource.GetAmbisonicDecoderFloat");
+            var logs = new List<string>();
+            var previous = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new CaptureHandler(logs);
+            try
+            {
+                var go = new GameObject("UnmeasuredSpat");
+                var src = go.AddComponent<AudioSource>();
+                src.spatialize = true;
+
+                Assert.Empty(AudioSettings.GetSpatializerPluginNames());
+                Assert.Throws<ArgumentException>(() => AudioSettings.SetSpatializerPluginName("ProbeSpatializer"));
+                AudioSettings.SetSpatializerPluginName("");
+
+                Assert.False(src.SetSpatializerFloat(0, 1f));
+                Assert.False(src.GetSpatializerFloat(0, out float sv));
+                Assert.Equal(0f, sv);
+                Assert.False(src.SetAmbisonicDecoderFloat(0, 1f));
+                Assert.False(src.GetAmbisonicDecoderFloat(0, out float av));
+                Assert.Equal(0f, av);
+
+                Assert.Contains(logs, l => l.Contains("AudioSettings.GetSpatializerPluginNames"));
+                Assert.Contains(logs, l => l.Contains("AudioSource.SetSpatializerFloat"));
+                Assert.Contains(logs, l => l.Contains("AudioSource.SetAmbisonicDecoderFloat"));
+
+                Object.DestroyImmediate(go);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = previous;
+                Stubs.Forget("AudioSettings.GetSpatializerPluginNames");
+                Stubs.Forget("AudioSource.SetSpatializerFloat");
+                Stubs.Forget("AudioSource.GetSpatializerFloat");
+                Stubs.Forget("AudioSource.SetAmbisonicDecoderFloat");
+                Stubs.Forget("AudioSource.GetAmbisonicDecoderFloat");
+            }
+        }
+
+        sealed class CaptureHandler : ILogHandler
+        {
+            readonly List<string> m_Logs;
+            internal CaptureHandler(List<string> logs) => m_Logs = logs;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                m_Logs.Add(args is { Length: > 0 } ? string.Format(format, args) : format);
+            public void LogException(Exception exception, Object context) => m_Logs.Add(exception.ToString());
+        }
+    }
+}

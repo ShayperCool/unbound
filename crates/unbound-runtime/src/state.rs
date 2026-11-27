@@ -2235,6 +2235,19 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             s.audio.microphone_end(r.device_name.as_deref());
             Ok("{}".to_owned())
         }
+        "audio-spatializer-names" => Ok(json!(s.audio.spatializer_plugin_names()).to_string()),
+        "audio-spatializer-name" => Ok(json!(s.audio.spatializer_plugin_name()).to_string()),
+        "audio-spatializer-set" => {
+            #[derive(Deserialize)]
+            struct Request {
+                name: Option<String>,
+            }
+            let r: Request = serde_json::from_str(request)?;
+            let ok = s
+                .audio
+                .set_spatializer_plugin_name(r.name.as_deref().unwrap_or(""));
+            Ok(json!({ "ok": ok }).to_string())
+        }
         // The PluginImporter section the Editor writes into a plug-in's `.meta` that has no
         // platform settings when it writes the file again; "" when the `.meta` has them.
         "plugin-meta-section" => plugin_default_section(request),
@@ -3487,7 +3500,8 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
         Ok(owned) => owned.samples,
         Err(shared) => shared.samples.clone(),
     };
-    let clip = crate::audio::Clip::new(info.channels as usize, info.frequency as u32, samples);
+    let mut clip = crate::audio::Clip::new(info.channels as usize, info.frequency as u32, samples);
+    clip.ambisonic = info.ambisonic != 0;
     s.audio.mixer().add_clip(handle, clip);
     Ok(info)
 }

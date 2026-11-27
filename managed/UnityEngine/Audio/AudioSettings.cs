@@ -99,16 +99,28 @@ namespace UnityEngine
 
         public static string[] GetSpatializerPluginNames()
         {
-            Unbound.Runtime.Stubs.Ignored("AudioSettings.GetSpatializerPluginNames", "lists none (native audio plugins are not loaded)");
-            return Array.Empty<string>();
+            if (!Compat.AudioSpatializerPluginsMeasured)
+            {
+                Unbound.Runtime.Stubs.Ignored("AudioSettings.GetSpatializerPluginNames", "lists none (native audio plugins are not loaded)");
+                return Array.Empty<string>();
+            }
+            return AudioBackend.Current.SpatializerPluginNames();
         }
 
-        public static string GetSpatializerPluginName() => AudioBackend.Current.ProjectSettings.SpatializerPlugin ?? "";
+        public static string GetSpatializerPluginName() =>
+            Compat.AudioSpatializerPluginsMeasured
+                ? AudioBackend.Current.SpatializerPluginName()
+                : (AudioBackend.Current.ProjectSettings.SpatializerPlugin ?? "");
 
         public static void SetSpatializerPluginName(string pluginName)
         {
-            // No spatializer plugins run: only clearing it is valid.
-            if (!string.IsNullOrEmpty(pluginName))
+            if (!Compat.AudioSpatializerPluginsMeasured)
+            {
+                if (!string.IsNullOrEmpty(pluginName))
+                    throw new ArgumentException("Invalid spatializer plugin name");
+                return;
+            }
+            if (!AudioBackend.Current.SetSpatializerPluginName(pluginName ?? ""))
                 throw new ArgumentException("Invalid spatializer plugin name");
         }
 

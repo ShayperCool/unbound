@@ -114,7 +114,9 @@ use std::ffi::c_void;
 /// the importer's `ignore_mipmap_limit`.
 /// 98: `AudioClipInfo` ends with `is_tracker` for tracker modules (`.mod`, `.xm`, `.s3m`, `.it`).
 /// 99: direct `audio_mic_is_recording`, `audio_mic_is_any_recording` and `audio_mic_position`.
-pub const NATIVE_API_VERSION: u32 = 99;
+/// 100: native audio spatializer and ambisonic decoder plugins (`source_matrix` / `listener_matrix`
+/// on audio packets, `SPATIALIZE_POST_EFFECTS` flag, and direct plugin registration & parameter calls).
+pub const NATIVE_API_VERSION: u32 = 100;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -407,6 +409,19 @@ pub struct NativeApi {
     pub audio_mic_is_any_recording: extern "C" fn() -> i32,
     /// (device UTF-8 bytes or null for default, byte length): current sample position or 0.
     pub audio_mic_position: extern "C" fn(*const u8, i32) -> i32,
+    // Version 100: native audio spatializer and ambisonic decoder plugins.
+    /// Registers a native library's `UnityGetAudioEffectDefinitions` export; returns definitions added.
+    pub audio_plugin_register: extern "C" fn(*const c_void) -> i32,
+    /// Immediately syncs `AudioSource.spatialize` (false releases an existing spatializer DSP).
+    pub audio_source_set_spatialize: extern "C" fn(u64, i32),
+    /// `AudioSource.SetSpatializerFloat`: returns 1 on success, 0 on failure.
+    pub audio_set_spatializer_float: extern "C" fn(u64, i32, f32) -> i32,
+    /// `AudioSource.GetSpatializerFloat`: writes `*out` and returns 1 on success, else 0.
+    pub audio_get_spatializer_float: extern "C" fn(u64, i32, *mut f32) -> i32,
+    /// `AudioSource.SetAmbisonicDecoderFloat`: returns 1 on success, 0 on failure.
+    pub audio_set_ambisonic_float: extern "C" fn(u64, i32, f32) -> i32,
+    /// `AudioSource.GetAmbisonicDecoderFloat`: writes `*out` and returns 1 on success, else 0.
+    pub audio_get_ambisonic_float: extern "C" fn(u64, i32, *mut f32) -> i32,
 }
 
 pub fn api() -> NativeApi {
@@ -476,6 +491,12 @@ pub fn api() -> NativeApi {
         audio_mic_is_recording,
         audio_mic_is_any_recording,
         audio_mic_position,
+        audio_plugin_register,
+        audio_source_set_spatialize,
+        audio_set_spatializer_float,
+        audio_get_spatializer_float,
+        audio_set_ambisonic_float,
+        audio_get_ambisonic_float,
     }
 }
 
@@ -1287,6 +1308,7 @@ extern "C" fn audio_create_clip(
             frames,
             samples: Vec::new(),
             stream: true,
+            ambisonic: false,
             provider: None,
         }
     } else {
@@ -1345,6 +1367,60 @@ extern "C" fn audio_mic_position(device: *const u8, length: i32) -> i32 {
     state::state()
         .audio
         .microphone_position(mic_device_str(device, length))
+}
+
+extern "C" fn audio_plugin_register(get_defs: *const c_void) -> i32 {
+    unsafe { state::state().audio.register_audio_plugin(get_defs) as i32 }
+}
+
+extern "C" fn audio_source_set_spatialize(handle: u64, spatialize: i32) {
+    state::state()
+        .audio
+        .source_set_spatialize(handle, spatialize != 0);
+}
+
+extern "C" fn audio_set_spatializer_float(handle: u64, index: i32, value: f32) -> i32 {
+    state::state()
+        .audio
+        .set_spatializer_float(handle, index, value) as i32
+}
+
+extern "C" fn audio_get_spatializer_float(handle: u64, index: i32, out: *mut f32) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match state::state().audio.get_spatializer_float(handle, index) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => {
+            unsafe { *out = 0.0 };
+            0
+        }
+    }
+}
+
+extern "C" fn audio_set_ambisonic_float(handle: u64, index: i32, value: f32) -> i32 {
+    state::state()
+        .audio
+        .set_ambisonic_float(handle, index, value) as i32
+}
+
+extern "C" fn audio_get_ambisonic_float(handle: u64, index: i32, out: *mut f32) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match state::state().audio.get_ambisonic_float(handle, index) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => {
+            unsafe { *out = 0.0 };
+            0
+        }
+    }
 }
 
 extern "C" fn audio_update_source(handle: u64, packet: *const AudioSourcePacket) -> i32 {

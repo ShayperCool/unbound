@@ -57,6 +57,9 @@ pub mod source_flags {
     pub const COMPONENT_HISTORY: u32 = 1 << 18;
     /// Speaker-wide component processing selected by the compatibility profile.
     pub const SURROUND_EFFECTS: u32 = 1 << 19;
+    /// `AudioSource.spatializePostEffects` (NativeApi 100): run spatializer DSP after source
+    /// filter components and `OnAudioFilterRead` scripts.
+    pub const SPATIALIZE_POST_EFFECTS: u32 = 1 << 20;
 }
 
 /// An AudioSource's parameters, sent when they change and once per frame (its transform).
@@ -105,6 +108,8 @@ pub struct AudioSourcePacket {
     pub listener_forward: Vector3,
     pub listener_up: Vector3,
     pub doppler_listener_position: Vector3,
+    /// Source `Transform.localToWorldMatrix`, column-major (NativeApi 100, spatializer/ambisonic).
+    pub source_matrix: [f32; 16],
 }
 
 /// `AudioFilterDescriptor.kind`: the filter components the mixer runs on a source.
@@ -296,6 +301,8 @@ pub struct AudioFramePacket {
     /// Disabling every zone supplies inactive parameters while keeping its histories. A new `id`
     /// starts an empty return after the last initialized zone object was destroyed.
     pub zone: AudioFilterDescriptor,
+    /// Listener `Transform.worldToLocalMatrix`, column-major (NativeApi 100, spatializer/ambisonic).
+    pub listener_matrix: [f32; 16],
 }
 
 impl Default for AudioFramePacket {
@@ -312,6 +319,7 @@ impl Default for AudioFramePacket {
             listener_plan: 0,
             filters: std::ptr::null(),
             zone: AudioFilterDescriptor::default(),
+            listener_matrix: super::plugin::IDENTITY_MATRIX,
         }
     }
 }
@@ -369,7 +377,7 @@ mod tests {
         assert_eq!(offset_of!(AudioSourcePacket, spread_curve), 112);
         assert_eq!(offset_of!(AudioSourcePacket, filter_count), 120);
         assert_eq!(offset_of!(AudioSourcePacket, filters), 128);
-        assert_eq!(size_of::<AudioSourcePacket>(), 184);
+        assert_eq!(size_of::<AudioSourcePacket>(), 248);
         assert_eq!(offset_of!(AudioSourcePacket, listener_position), 136);
         assert_eq!(offset_of!(AudioSourcePacket, listener_forward), 148);
         assert_eq!(offset_of!(AudioSourcePacket, listener_up), 160);
@@ -377,6 +385,7 @@ mod tests {
             offset_of!(AudioSourcePacket, doppler_listener_position),
             172
         );
+        assert_eq!(offset_of!(AudioSourcePacket, source_matrix), 184);
         assert_eq!(size_of::<AudioFilterDescriptor>(), 96);
         assert_eq!(std::mem::align_of::<AudioFilterDescriptor>(), 8);
         assert_eq!(offset_of!(AudioFilterDescriptor, kind), 8);
@@ -390,22 +399,23 @@ mod tests {
         assert_eq!(offset_of!(AudioFilterDescriptor, reverb), 40);
         assert_eq!(size_of::<AudioSourceCommand>(), 32);
         assert_eq!(size_of::<AudioSourceState>(), 24);
-        assert_eq!(size_of::<AudioFramePacket>(), 176);
+        assert_eq!(size_of::<AudioFramePacket>(), 240);
         assert_eq!(offset_of!(AudioFramePacket, filter_count), 64);
         assert_eq!(offset_of!(AudioFramePacket, listener_plan), 68);
         assert_eq!(offset_of!(AudioFramePacket, filters), 72);
         assert_eq!(offset_of!(AudioFramePacket, zone), 80);
+        assert_eq!(offset_of!(AudioFramePacket, listener_matrix), 176);
         assert_eq!(size_of::<AudioStatus>(), 32);
     }
 
     /// The source packet's filter descriptors were added at NativeApi 16; 20 adds the reverb
     /// kind and parameters, 21 the frame packet's reverb zone, 23 Distortion kind 5, 24 Chorus kind 6. Versions 25, 26 and 27 add mixer Flange, Normalize and Pitch Shifter, 28 render protocol 12, 29 input frame versions, 30 a decoded-resampling flag and 31 the imported texture's reported format, without changing these layouts.
     /// Version 32 adds mesh colors, 33 component tail timing, 34 the instance multiplier, 35 deferred render-target mips, 36 the source-loop listener poses 37 the downloaded audio decoder 38 prepared audio callback buffers and 39 retained MSAA resolves.
-    /// Version 40 adds parameterised mixer Pitch Shifter FFT size, 41 native rendering plugins and 42 legacy glyph bearings, without changing audio layouts; 43 adds the zone startup frame flag and 44 Pitch Shifter Max channels 45 precomputed realtime GI and 46 the driver capabilities reply and 47 the component activation flags and reset command 48 the realtime GI update threshold and 49 realtime GI light probes and 50 the screen's stand-in and 51 the realtime GI environment and 52 directional realtime lightmaps and 53 the realtime GI lights' falloff and 54 the native plugins' frame end and 55 an external texture's mip levels; 56 admits the retained component bypass stage bit; 57 (surround effect state shared across speakers) 58 (automatic realtime lightmap charts), 59 (their instance matrix) and 60 (BatchRendererGroup draws), 63 (TextCore glyph loads) and 65 (mesh instances' call counts) change no layout here, nor do 81 (a texture's size before dynamic scaling), 82 (screen-ordered textures), 83 (the virtual clock's frame-start advance), 84 (the scripted frame step), 85 (a draw's topology and base vertex) 86 (a target binding nothing) 87 (packed targets' channel bits) and 88 (a draw's renderer color flags) and 89 (generated textures) and 93 (automatic realtime UV ways) and 94 (the frame input's known pointer) and 95 resolving the framebuffer.
+    /// Version 40 adds parameterised mixer Pitch Shifter FFT size, 41 native rendering plugins and 42 legacy glyph bearings, without changing audio layouts; 43 adds the zone startup frame flag and 44 Pitch Shifter Max channels 45 precomputed realtime GI and 46 the driver capabilities reply and 47 the component activation flags and reset command 48 the realtime GI update threshold and 49 realtime GI light probes and 50 the screen's stand-in and 51 the realtime GI environment and 52 directional realtime lightmaps and 53 the realtime GI lights' falloff and 54 the native plugins' frame end and 55 an external texture's mip levels; 56 admits the retained component bypass stage bit; 57 (surround effect state shared across speakers) 58 (automatic realtime lightmap charts), 59 (their instance matrix) and 60 (BatchRendererGroup draws), 63 (TextCore glyph loads) and 65 (mesh instances' call counts) change no layout here, nor do 81 (a texture's size before dynamic scaling), 82 (screen-ordered textures), 83 (the virtual clock's frame-start advance), 84 (the scripted frame step), 85 (a draw's topology and base vertex) 86 (a target binding nothing) 87 (packed targets' channel bits) and 88 (a draw's renderer color flags) and 89 (generated textures) and 93 (automatic realtime UV ways) and 94 (the frame input's known pointer) and 95 resolving the framebuffer. Version 100 adds `source_matrix` / `listener_matrix` and native audio spatializer/ambisonic plugin functions.
     /// The managed side pins the same version and refuses every other version.
     #[test]
     fn the_filter_descriptor_layout_is_native_api_61() {
-        assert_eq!(crate::native_api::NATIVE_API_VERSION, 99);
+        assert_eq!(crate::native_api::NATIVE_API_VERSION, 100);
         assert_eq!(
             [
                 filter_kind::LOWPASS,

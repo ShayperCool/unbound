@@ -10,6 +10,7 @@ use super::{
     capture,
     effects::{Effect, EffectKind, EffectSpec, GroupNode, GroupSpec},
     fft,
+    plugin::{self, InstanceKind, PluginInstance, PluginRegistry},
     protocol::{
         AudioFilterDescriptor, AudioFramePacket, AudioSourceCommand, AudioSourcePacket,
         AudioSourceState, Callback, MAX_SOURCE_FILTERS, callback, command, filter_kind,
@@ -486,6 +487,8 @@ pub struct Clip {
     pub stream: bool,
     /// A streamed clip's native source of data, read instead of its PCM reader.
     pub provider: Option<StreamProvider>,
+    /// Whether the clip's `AudioImporter` marked it as ambisonic (`AudioClip.ambisonic`).
+    pub ambisonic: bool,
 }
 
 impl Clip {
@@ -498,6 +501,7 @@ impl Clip {
             samples,
             stream: false,
             provider: None,
+            ambisonic: false,
         }
     }
 
@@ -546,6 +550,8 @@ pub struct SourceParams {
     pub filters: Vec<AudioFilterDescriptor>,
     /// Why the packet's filter descriptors were refused; the source then keeps its chain.
     pub filters_rejected: Option<String>,
+    /// Source `Transform.localToWorldMatrix` (column-major), for spatializer/ambisonic plugins.
+    pub source_matrix: [f32; 16],
 }
 
 impl Default for SourceParams {
@@ -573,6 +579,7 @@ impl Default for SourceParams {
             spread_curve: Vec::new(),
             filters: Vec::new(),
             filters_rejected: None,
+            source_matrix: plugin::IDENTITY_MATRIX,
         }
     }
 }
@@ -1030,6 +1037,7 @@ impl SourceParams {
             spread_curve: curve(p.spread_curve),
             filters,
             filters_rejected,
+            source_matrix: p.source_matrix,
         }
     }
 
@@ -1197,12 +1205,25 @@ pub struct Source {
     chain_tail: Option<u64>,
     /// Explicit Stop freezes component histories until playback resumes.
     components_stopped: bool,
+    /// Native audio spatializer DSP instance (owned per source while `spatialize` is enabled).
+    spatializer_dsp: Option<PluginInstance>,
+    /// Native ambisonic decoder DSP instance (active when playing an ambisonic clip).
+    ambisonic_dsp: Option<PluginInstance>,
+    /// Cached `SetAmbisonicDecoderFloat` values (`f32::INFINITY` sentinel = never set).
+    ambisonic_params: Vec<f32>,
+    /// Preallocated scratch buffers for native plugin DSP callbacks (zero render-thread allocs).
+    plugin_in: Vec<f32>,
+    plugin_out: Vec<f32>,
+    ambi_in: Vec<f32>,
+    ambi_out: Vec<f32>,
+    /// Distance attenuation applied before/after spatializer DSP for the current render chunk.
+    spatializer_pre_attn: f32,
+    spatializer_post_attn: f32,
 }
 
 impl Source {
-    /// Sizes the scripts' and components' buffers for `config` on the control thread, so the
-    /// first render after Play, Stop or a configuration change does not allocate: the scripts'
-    /// layout buffer and queue, the generator's two buffers and the extra pairs' buffers.
+    /// Sizes the scripts', plugins' and components' buffers for `config` on the control thread, so
+    /// the first render after Play, Stop or a configuration change does not allocate.
     fn reserve_buffers(&mut self, config: &MixerConfig) {
         let channels = config.output_channels();
         let reserve = |buffer: &mut Vec<f32>, samples: usize| {
@@ -1217,6 +1238,30 @@ impl Source {
         reserve(&mut self.generator.current, frames * channels);
         reserve(&mut self.generator.next, frames * channels);
         self.reserve_lanes(config);
+        self.reserve_plugin_buffers(config);
+    }
+
+    fn reserve_plugin_buffers(&mut self, config: &MixerConfig) {
+        if self.spatializer_dsp.is_none() && self.ambisonic_dsp.is_none() {
+            return;
+        }
+        let frames = config.buffer_size.max(1) as usize;
+        let plugin_len = frames * 2;
+        if self.plugin_in.len() < plugin_len {
+            self.plugin_in.resize(plugin_len, 0.0);
+        }
+        if self.plugin_out.len() < plugin_len {
+            self.plugin_out.resize(plugin_len, 0.0);
+        }
+        if self.ambisonic_dsp.is_some() {
+            let ambi_len = frames * MAX_INPUT_CHANNELS.max(MAX_OUTPUT_CHANNELS);
+            if self.ambi_in.len() < ambi_len {
+                self.ambi_in.resize(ambi_len, 0.0);
+            }
+            if self.ambi_out.len() < ambi_len {
+                self.ambi_out.resize(ambi_len, 0.0);
+            }
+        }
     }
 
     /// Sizes the extra pairs' script and bypass buffers for `config` on the control thread.
@@ -1553,6 +1598,9 @@ pub struct Mixer {
     active_roots: HashSet<u64>,
     capture_sinks: HashMap<u64, capture::Sink>,
     pub listener: Listener,
+    /// Listener `Transform.worldToLocalMatrix` (column-major), for spatializer/ambisonic plugins.
+    pub listener_matrix: [f32; 16],
+    pub(crate) plugins: PluginRegistry,
     pub listener_volume: f32,
     pub listener_paused: bool,
     pub has_listener: bool,
@@ -1733,6 +1781,8 @@ impl Mixer {
             active_roots: HashSet::new(),
             capture_sinks: HashMap::new(),
             listener: Listener::default(),
+            listener_matrix: plugin::IDENTITY_MATRIX,
+            plugins: PluginRegistry::default(),
             listener_volume: 1.0,
             listener_paused: false,
             has_listener: true,
@@ -1862,6 +1912,8 @@ impl Mixer {
             source.filtered_offset = 0;
             source.filter_started = false;
             source.filter_paused = false;
+            source.spatializer_dsp = None;
+            source.ambisonic_dsp = None;
             source
                 .chain
                 .reconfigure(config.sample_rate, config.buffer_size)?;
@@ -1884,6 +1936,118 @@ impl Mixer {
 
     pub fn set_callback(&mut self, callback: Option<Callback>) {
         self.callback = callback;
+    }
+
+    // ------------------------------------------------------------------ audio plugins
+
+    /// Registers a native library's `UnityGetAudioEffectDefinitions` export.
+    ///
+    /// # Safety
+    /// `get_defs` must be a valid `UnityGetAudioEffectDefinitions` function pointer.
+    pub unsafe fn register_audio_plugin(&mut self, get_defs: *const std::ffi::c_void) -> usize {
+        unsafe { self.plugins.register_from_export(get_defs) }
+    }
+
+    /// Immediately updates `AudioSource.spatialize` on a source so consecutive
+    /// `spatialize = false; spatialize = true;` transitions release the previous spatializer DSP
+    /// before attaching the currently selected spatializer plugin.
+    pub fn source_set_spatialize(&mut self, handle: u64, spatialize: bool) {
+        self.prepare_source(handle);
+        let rate = self.config.sample_rate;
+        let buffer_size = self.config.buffer_size;
+        let active_def = spatialize
+            .then(|| self.plugins.active_spatializer())
+            .flatten();
+        let config = self.config;
+        let source = self.sources.entry(handle).or_default();
+        if spatialize {
+            source.params.flags |= source_flags::SPATIALIZE;
+            if source.spatializer_dsp.is_none()
+                && let Some(def) = active_def
+            {
+                source.spatializer_dsp =
+                    PluginInstance::new(def, InstanceKind::Spatializer, rate, buffer_size);
+                if source.spatializer_dsp.is_some() {
+                    source.reserve_buffers(&config);
+                }
+            }
+        } else {
+            source.params.flags &= !source_flags::SPATIALIZE;
+            source.spatializer_dsp = None;
+        }
+    }
+
+    fn ensure_spatializer_dsp(&mut self, handle: u64) -> Option<&mut PluginInstance> {
+        self.prepare_source(handle);
+        let has_flag = self
+            .sources
+            .get(&handle)
+            .is_some_and(|s| s.params.has(source_flags::SPATIALIZE));
+        if !has_flag {
+            return None;
+        }
+        let needs_create = self
+            .sources
+            .get(&handle)
+            .is_some_and(|s| s.spatializer_dsp.is_none());
+        if needs_create {
+            let def = self.plugins.active_spatializer()?;
+            let rate = self.config.sample_rate;
+            let buffer_size = self.config.buffer_size;
+            let config = self.config;
+            let source = self.sources.get_mut(&handle)?;
+            source.spatializer_dsp =
+                PluginInstance::new(def, InstanceKind::Spatializer, rate, buffer_size);
+            if source.spatializer_dsp.is_some() {
+                source.reserve_buffers(&config);
+            }
+        }
+        self.sources
+            .get_mut(&handle)
+            .and_then(|s| s.spatializer_dsp.as_mut())
+    }
+
+    pub fn set_spatializer_float(&mut self, handle: u64, index: i32, value: f32) -> bool {
+        let Some(dsp) = self.ensure_spatializer_dsp(handle) else {
+            return false;
+        };
+        dsp.set_float(index, value)
+    }
+
+    pub fn get_spatializer_float(&mut self, handle: u64, index: i32) -> Option<f32> {
+        let dsp = self.ensure_spatializer_dsp(handle)?;
+        dsp.get_float(index)
+    }
+
+    pub fn set_ambisonic_float(&mut self, handle: u64, index: i32, value: f32) -> bool {
+        let Some(def) = self.plugins.active_ambisonic() else {
+            return false;
+        };
+        if index < 0 || (index as u32) >= def.num_parameters {
+            return false;
+        }
+        self.prepare_source(handle);
+        let source = self.sources.entry(handle).or_default();
+        if source.ambisonic_params.len() < def.num_parameters as usize {
+            source
+                .ambisonic_params
+                .resize(def.num_parameters as usize, f32::INFINITY);
+        }
+        source.ambisonic_params[index as usize] = value;
+        if let Some(dsp) = source.ambisonic_dsp.as_mut() {
+            return dsp.set_float(index, value);
+        }
+        true
+    }
+
+    pub fn get_ambisonic_float(&mut self, handle: u64, index: i32) -> Option<f32> {
+        let def = self.plugins.active_ambisonic()?;
+        if index < 0 || (index as u32) >= def.num_parameters {
+            return None;
+        }
+        let source = self.sources.get(&handle)?;
+        let cached = *source.ambisonic_params.get(index as usize)?;
+        (cached < f32::INFINITY).then_some(cached)
     }
 
     // ------------------------------------------------------------------ clips
@@ -2020,16 +2184,41 @@ impl Mixer {
             params.has(source_flags::SURROUND_EFFECTS),
         );
         source.params = params;
+        if source.params.has(source_flags::SPATIALIZE) {
+            if source.spatializer_dsp.is_none()
+                && let Some(def) = self.plugins.active_spatializer()
+            {
+                source.spatializer_dsp = PluginInstance::new(
+                    def,
+                    InstanceKind::Spatializer,
+                    rate,
+                    self.config.buffer_size,
+                );
+            }
+            if source.spatializer_dsp.is_some() {
+                source.reserve_buffers(&self.config);
+            }
+        } else {
+            source.spatializer_dsp = None;
+        }
+        let has_active_ambi = self.plugins.active_ambisonic().is_some();
         let mode = InputMode::of(
             &source.params,
             self.output_rules.multichannel_voices,
             self.config.speaker_mode,
         );
+        let rejects = |clip: Option<&Clip>| {
+            if has_active_ambi && clip.is_some_and(|c| c.ambisonic) {
+                false
+            } else {
+                mode.rejects(clip)
+            }
+        };
         let mut rejected = std::mem::take(&mut source.input_rejected);
         if source
             .main
             .as_ref()
-            .is_some_and(|voice| mode.rejects(self.clips.get(&voice.clip)))
+            .is_some_and(|voice| rejects(self.clips.get(&voice.clip)))
         {
             source.main = None;
             source.pending_position = 0.0;
@@ -2037,7 +2226,7 @@ impl Mixer {
             rejected = true;
         }
         source.one_shots.retain(|voice| {
-            let keep = !mode.rejects(self.clips.get(&voice.clip));
+            let keep = !rejects(self.clips.get(&voice.clip));
             rejected |= !keep;
             keep
         });
@@ -2397,7 +2586,15 @@ impl Mixer {
             self.output_rules.multichannel_voices,
             self.config.speaker_mode,
         );
-        let rejects = |handle| mode.rejects(self.clips.get(&handle));
+        let has_active_ambi = self.plugins.active_ambisonic().is_some();
+        let rejects = |handle| {
+            let clip = self.clips.get(&handle);
+            if has_active_ambi && clip.is_some_and(|c| c.ambisonic) {
+                false
+            } else {
+                mode.rejects(clip)
+            }
+        };
         let rejected = match command.kind {
             command::PLAY => rejects(params.clip),
             command::PLAY_ONE_SHOT => rejects(command.clip),
@@ -2423,6 +2620,9 @@ impl Mixer {
         let rate = self.config.sample_rate;
         let output_rules = self.output_rules;
         let callback = self.callback;
+        let active_ambi_def = self.plugins.active_ambisonic();
+        let active_spat_def = self.plugins.active_spatializer();
+        let config = self.config;
         let Self {
             sources,
             clips,
@@ -2472,6 +2672,42 @@ impl Mixer {
                     source.main = None;
                     return false;
                 };
+                if source.params.has(source_flags::SPATIALIZE)
+                    && source.spatializer_dsp.is_none()
+                    && let Some(def) = active_spat_def.clone()
+                {
+                    source.spatializer_dsp = PluginInstance::new(
+                        def,
+                        InstanceKind::Spatializer,
+                        rate,
+                        config.buffer_size,
+                    );
+                    if source.spatializer_dsp.is_some() {
+                        source.reserve_buffers(&config);
+                    }
+                }
+                if clip.ambisonic {
+                    if source.ambisonic_dsp.is_none()
+                        && let Some(def) = active_ambi_def.clone()
+                    {
+                        source.ambisonic_dsp = PluginInstance::new(
+                            def,
+                            InstanceKind::Ambisonic,
+                            rate,
+                            config.buffer_size,
+                        );
+                    }
+                    if let Some(dsp) = source.ambisonic_dsp.as_mut() {
+                        for (idx, &val) in source.ambisonic_params.iter().enumerate() {
+                            if val < f32::INFINITY {
+                                let _ = dsp.set_float(idx as i32, val);
+                            }
+                        }
+                        source.reserve_buffers(&config);
+                    }
+                } else {
+                    source.ambisonic_dsp = None;
+                }
                 let mut position = source.pending_position;
                 source.pending_position = 0.0;
                 if position == 0.0 && source.params.pitch < 0.0 && !clip.stream {
@@ -3215,7 +3451,35 @@ impl Mixer {
         playing.clear();
         for (&handle, source) in &mut self.sources {
             let p = &source.params;
-            let s = source_spatial(p, &listener, config, speakers.as_ref());
+            let mut s = source_spatial(p, &listener, config, speakers.as_ref());
+            source.spatializer_pre_attn = 1.0;
+            source.spatializer_post_attn = 1.0;
+            if p.has(source_flags::SPATIALIZE)
+                && let Some(dsp) = source.spatializer_dsp.as_mut()
+            {
+                let effective_attn = dsp.eval_distance_attenuation(s.distance, s.raw_attenuation);
+                let blend = s.panning.blend;
+                let blended_attn = 1.0 + (effective_attn - 1.0) * blend;
+                s.audibility = blended_attn;
+                let applies_attn = dsp.applies_distance_attenuation();
+                let post_effects = p.has(source_flags::SPATIALIZE_POST_EFFECTS)
+                    && !p.has(source_flags::BYPASS_EFFECTS);
+                source.spatializer_pre_attn = if applies_attn || post_effects {
+                    1.0
+                } else {
+                    blended_attn
+                };
+                source.spatializer_post_attn = if applies_attn || !post_effects {
+                    1.0
+                } else {
+                    blended_attn
+                };
+            } else if let Some(dsp) = source.ambisonic_dsp.as_mut() {
+                let effective_attn =
+                    dsp.eval_ambisonic_distance_attenuation(s.distance, s.raw_attenuation);
+                let blend = s.panning.blend;
+                s.audibility = 1.0 + (effective_attn - 1.0) * blend;
+            }
             if source.active() {
                 playing.push((handle, p.priority, s.audibility * p.volume));
             }
@@ -3250,6 +3514,7 @@ impl Mixer {
             self.zone_extra.fill(0.0);
         }
         let multichannel_voices = self.output_rules.multichannel_voices;
+        let listener_matrix = self.listener_matrix;
         let Self {
             sources,
             clips,
@@ -3309,8 +3574,18 @@ impl Mixer {
                 group: group.pitch,
                 doppler: s.pitch,
             };
+            let has_spat =
+                source.spatializer_dsp.is_some() && flags & source_flags::SPATIALIZE != 0;
+            let has_ambi = source.ambisonic_dsp.is_some()
+                && source
+                    .main
+                    .as_ref()
+                    .and_then(|v| clips.get(&v.clip))
+                    .is_some_and(|c| c.ambisonic);
             let wants_samples = need_mix
                 || filter
+                || has_spat
+                || has_ambi
                 || source.output.is_some()
                 || flags & source_flags::KEEP_OUTPUT != 0;
             let audible = wants_samples && !source.is_virtual;
@@ -3439,20 +3714,25 @@ impl Mixer {
                         false,
                     );
                 }
-            } else if filter {
-                if source
-                    .main
-                    .as_ref()
-                    .is_some_and(|v| v.submitted && !v.paused)
-                    || source.one_shots.iter().any(|v| v.submitted && !v.paused)
+            } else if filter || has_spat || has_ambi {
+                if filter
+                    && (source
+                        .main
+                        .as_ref()
+                        .is_some_and(|v| v.submitted && !v.paused)
+                        || source.one_shots.iter().any(|v| v.submitted && !v.paused))
                 {
                     source.filter_started = true;
                 }
-                if source.filter_started && !source.filter_paused {
+                let run_dsp_queue = (filter && source.filter_started && !source.filter_paused)
+                    || ((has_spat || has_ambi) && (voices_running || tail));
+                if run_dsp_queue {
                     let length = config.buffer_size.max(1) as usize * 2;
+                    let dsp_frames_usize = length / 2;
                     let mut written = 0;
                     while written < buffer.len() {
                         if source.filtered.len() != length || source.filtered_offset == length {
+                            let block_t0 = t0 + (written / 2) as u64;
                             let mut input = std::mem::take(&mut source.filtered);
                             input.resize(length, 0.0);
                             input.fill(0.0);
@@ -3461,28 +3741,213 @@ impl Mixer {
                             queue.resize(pairs * length, 0.0);
                             queue.fill(0.0);
                             source.completion_frontier = t0 + (written + length) as u64 / 2;
-                            // Keep voice ramps and interpolation in their existing DSP chunks.
-                            for (block, chunk) in input.chunks_mut(BLOCK * 2).enumerate() {
-                                let mut chunk_lanes = (pairs > 0).then(|| Lanes {
-                                    samples: &mut queue[..],
-                                    stride: length,
-                                    offset: block * BLOCK * 2,
-                                    channels: layout - 2,
-                                });
-                                let _ = render_source_voices(
+                            let dsp_state_flags = plugin::state_flags::IS_PLAYING
+                                | if flags & source_flags::MUTE != 0 {
+                                    plugin::state_flags::IS_MUTED
+                                } else {
+                                    0
+                                };
+                            let eff_listener_matrix = if has_listener {
+                                listener_matrix
+                            } else {
+                                source.params.source_matrix
+                            };
+                            if has_ambi {
+                                let ambi_ch = source
+                                    .main
+                                    .as_ref()
+                                    .and_then(|v| clips.get(&v.clip))
+                                    .map_or(0, |c| c.channels)
+                                    .min(MAX_INPUT_CHANNELS);
+                                let ambi_out_ch = ambi_ch.max(layout);
+                                let in_len = dsp_frames_usize * ambi_ch;
+                                let out_len = dsp_frames_usize * ambi_out_ch;
+                                if ambi_ch > 0 {
+                                    if source.ambi_in.len() < in_len {
+                                        source.ambi_in.resize(in_len, 0.0);
+                                    }
+                                    if source.ambi_out.len() < out_len {
+                                        source.ambi_out.resize(out_len, 0.0);
+                                    }
+                                    source.ambi_in[..in_len].fill(0.0);
+                                    source.ambi_out[..out_len].fill(0.0);
+                                    let measured_resampling =
+                                        source.params.has(source_flags::DECODED_RESAMPLING);
+                                    let measured_matrix =
+                                        source.params.has(source_flags::SPATIAL_STEREO);
+                                    for block in 0..dsp_frames_usize.div_ceil(BLOCK) {
+                                        let f_start = block * BLOCK;
+                                        let f_count = BLOCK.min(dsp_frames_usize - f_start);
+                                        let sub_out = &mut source.ambi_in
+                                            [f_start * ambi_ch..(f_start + f_count) * ambi_ch];
+                                        if let Some(main) = &mut source.main
+                                            && let Some(clip) = clips.get(&main.clip)
+                                            && let Some(_end) = render_ambisonic_voice(
+                                                main,
+                                                clip,
+                                                f_count,
+                                                block_t0 + f_start as u64,
+                                                pitch,
+                                                out_rate,
+                                                looping,
+                                                measured_resampling,
+                                                measured_matrix,
+                                                audible.then_some(sub_out),
+                                                callback,
+                                            )
+                                        {
+                                            source.pending_position = if source.component_playback {
+                                                main.position
+                                            } else {
+                                                0.0
+                                            };
+                                            if source.component_playback {
+                                                source.completed_main =
+                                                    Some(source.completion_frontier);
+                                            }
+                                            source.main = None;
+                                        }
+                                    }
+                                    if audible && let Some(ambi_dsp) = source.ambisonic_dsp.as_mut()
+                                    {
+                                        if let Some(data) = ambi_dsp.ambisonic_data_mut() {
+                                            data.listenermatrix = eff_listener_matrix;
+                                            data.sourcematrix = source.params.source_matrix;
+                                            data.spatialblend = s.panning.blend;
+                                            data.reverbzonemix = source.params.reverb_zone_mix;
+                                            data.spread = s.panning.spread;
+                                            data.stereopan = source.params.pan_stereo;
+                                            data.ambisonic_out_channels = layout as i32;
+                                            data.volume = if flags & source_flags::MUTE != 0 {
+                                                0.0
+                                            } else {
+                                                source.params.volume.max(0.0)
+                                            };
+                                        }
+                                        let _ = ambi_dsp.process(
+                                            &mut source.ambi_in[..in_len],
+                                            &mut source.ambi_out[..out_len],
+                                            dsp_frames_usize as u32,
+                                            ambi_ch as i32,
+                                            ambi_out_ch as i32,
+                                            block_t0,
+                                            dsp_state_flags,
+                                        );
+                                        let channel_vol = volume
+                                            * if has_spat {
+                                                source.spatializer_pre_attn
+                                            } else if ambi_dsp.applies_distance_attenuation() {
+                                                1.0
+                                            } else {
+                                                s.audibility
+                                            };
+                                        for f in 0..dsp_frames_usize {
+                                            let base = f * ambi_out_ch;
+                                            input[f * 2] += source.ambi_out[base] * channel_vol;
+                                            input[f * 2 + 1] += if ambi_out_ch > 1 {
+                                                source.ambi_out[base + 1]
+                                            } else {
+                                                source.ambi_out[base]
+                                            } * channel_vol;
+                                            if pairs > 0 {
+                                                for c in 2..layout.min(ambi_out_ch) {
+                                                    let pair = (c - 2) / 2;
+                                                    let lane_idx =
+                                                        pair * length + f * 2 + ((c - 2) % 2);
+                                                    queue[lane_idx] +=
+                                                        source.ambi_out[base + c] * channel_vol;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !source.one_shots.is_empty() {
+                                    for (block, chunk) in input.chunks_mut(BLOCK * 2).enumerate() {
+                                        let mut chunk_lanes = (pairs > 0).then(|| Lanes {
+                                            samples: &mut queue[..],
+                                            stride: length,
+                                            offset: block * BLOCK * 2,
+                                            channels: layout - 2,
+                                        });
+                                        let _ = render_source_one_shots(
+                                            source,
+                                            clips,
+                                            chunk,
+                                            chunk.len() / 2,
+                                            block_t0 + (block * BLOCK) as u64,
+                                            pitch,
+                                            out_rate,
+                                            gains,
+                                            audible,
+                                            callback,
+                                            None,
+                                            chunk_lanes.as_mut(),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let render_gains = if has_spat {
+                                    let g = volume * source.spatializer_pre_attn;
+                                    let mono = std::f32::consts::FRAC_1_SQRT_2 * g;
+                                    let mut sg = VoiceGains::stereo(
+                                        [g, 0.0, 0.0, g],
+                                        Some([mono, 0.0, 0.0, mono]),
+                                        None,
+                                    );
+                                    sg.input_mode = gains.input_mode;
+                                    sg.inputs = Inputs {
+                                        mode: config.speaker_mode,
+                                        speakers,
+                                        panning: spatial::Panning {
+                                            direction: None,
+                                            spread: 0.0,
+                                            blend: 0.0,
+                                            volume: source.spatializer_pre_attn,
+                                        },
+                                        pan: 0.0,
+                                        volume,
+                                    };
+                                    sg
+                                } else {
+                                    gains
+                                };
+                                // Keep voice ramps and interpolation in their existing DSP chunks.
+                                for (block, chunk) in input.chunks_mut(BLOCK * 2).enumerate() {
+                                    let mut chunk_lanes = (pairs > 0).then(|| Lanes {
+                                        samples: &mut queue[..],
+                                        stride: length,
+                                        offset: block * BLOCK * 2,
+                                        channels: layout - 2,
+                                    });
+                                    let _ = render_source_voices(
+                                        source,
+                                        clips,
+                                        chunk,
+                                        chunk.len() / 2,
+                                        block_t0 + (block * BLOCK) as u64,
+                                        pitch,
+                                        out_rate,
+                                        render_gains,
+                                        looping,
+                                        audible,
+                                        callback,
+                                        None,
+                                        chunk_lanes.as_mut(),
+                                    );
+                                }
+                            }
+                            let spat_post = has_spat
+                                && flags & source_flags::SPATIALIZE_POST_EFFECTS != 0
+                                && !bypass;
+                            if has_spat && !spat_post && audible {
+                                run_source_spatializer(
                                     source,
-                                    clips,
-                                    chunk,
-                                    chunk.len() / 2,
-                                    t0 + (written / 2 + block * BLOCK) as u64,
-                                    pitch,
-                                    out_rate,
-                                    gains,
-                                    looping,
-                                    audible,
-                                    callback,
-                                    None,
-                                    chunk_lanes.as_mut(),
+                                    &mut input,
+                                    dsp_frames_usize,
+                                    eff_listener_matrix,
+                                    s.panning,
+                                    block_t0,
+                                    dsp_state_flags,
                                 );
                             }
                             let frames = length / 2;
@@ -3523,7 +3988,7 @@ impl Mixer {
                                     false,
                                 );
                             }
-                            if let Some(cb) = callback.filter(|_| !below_inactive) {
+                            if filter && let Some(cb) = callback.filter(|_| !below_inactive) {
                                 call_in_layout(
                                     cb,
                                     callback::SOURCE_FILTER,
@@ -3562,6 +4027,17 @@ impl Mixer {
                             if separate_return {
                                 source.end_bypass(&mut input);
                                 source.bypass_lanes(queued.as_mut(), frames, false);
+                            }
+                            if has_spat && spat_post && audible {
+                                run_source_spatializer(
+                                    source,
+                                    &mut input,
+                                    dsp_frames_usize,
+                                    eff_listener_matrix,
+                                    s.panning,
+                                    block_t0,
+                                    dsp_state_flags,
+                                );
                             }
                             source.filtered = input;
                             source.filtered_extra = queue;
@@ -3656,7 +4132,10 @@ impl Mixer {
             // Scripted sources and unmeasured releases retain their earlier send placement.
             // Decoded voices on the measured profile have already sent before components.
             let send = source.params.reverb_zone_mix;
-            if zone_on && send > 0.0 && (filter || flags & source_flags::ZONE_VOICE_SEND == 0) {
+            if zone_on
+                && send > 0.0
+                && (filter || has_spat || has_ambi || flags & source_flags::ZONE_VOICE_SEND == 0)
+            {
                 for (z, b) in zone_input.iter_mut().zip(buffer.iter()) {
                     *z += *b * send;
                 }
@@ -4124,6 +4603,211 @@ fn voice_finishes_before(
         }
     }
     false
+}
+
+/// Runs a source's native spatializer DSP in-place on stereo `samples` (`frames * 2`),
+/// updating `UnityAudioSpatializerData` and applying any post-DSP distance attenuation.
+fn run_source_spatializer(
+    source: &mut Source,
+    samples: &mut [f32],
+    frames: usize,
+    listener_matrix: [f32; 16],
+    panning: spatial::Panning,
+    block_t0: u64,
+    dsp_state_flags: u32,
+) {
+    let Some(spat_dsp) = source.spatializer_dsp.as_mut() else {
+        return;
+    };
+    let len = frames * 2;
+    if source.plugin_in.len() < len {
+        source.plugin_in.resize(len, 0.0);
+    }
+    if source.plugin_out.len() < len {
+        source.plugin_out.resize(len, 0.0);
+    }
+    source.plugin_in[..len].copy_from_slice(&samples[..len]);
+    source.plugin_out[..len].fill(0.0);
+    if let Some(data) = spat_dsp.spatializer_data_mut() {
+        data.listenermatrix = listener_matrix;
+        data.sourcematrix = source.params.source_matrix;
+        data.spatialblend = panning.blend;
+        data.reverbzonemix = source.params.reverb_zone_mix;
+        data.spread = panning.spread;
+        data.stereopan = source.params.pan_stereo;
+        data.min_distance = source.params.min_distance;
+        data.max_distance = source.params.max_distance;
+    }
+    if spat_dsp.process(
+        &mut source.plugin_in[..len],
+        &mut source.plugin_out[..len],
+        frames as u32,
+        2,
+        2,
+        block_t0,
+        dsp_state_flags,
+    ) {
+        let post = source.spatializer_post_attn;
+        if post == 1.0 {
+            samples[..len].copy_from_slice(&source.plugin_out[..len]);
+        } else {
+            for (dst, &src) in samples[..len].iter_mut().zip(&source.plugin_out[..len]) {
+                *dst = src * post;
+            }
+        }
+    }
+}
+
+/// Steps an ambisonic clip voice and writes raw interleaved multi-channel samples at unity gain
+/// directly into `out` (length `n * clip.channels`).
+#[allow(clippy::too_many_arguments)]
+fn render_ambisonic_voice(
+    voice: &mut Voice,
+    clip: &Clip,
+    n: usize,
+    t0: u64,
+    pitch: PlaybackPitch,
+    out_rate: u32,
+    looping: bool,
+    measured_resampling: bool,
+    measured_matrix: bool,
+    mut out: Option<&mut [f32]>,
+    callback: Option<Callback>,
+) -> Option<u64> {
+    if voice.paused || !voice.submitted {
+        return None;
+    }
+    if clip.frames == 0 {
+        return Some(t0);
+    }
+    let ch = clip.channels.min(MAX_INPUT_CHANNELS);
+    let frames = clip.frames as f64;
+    let step = pitch.step(
+        clip.rate,
+        out_rate,
+        measured_matrix && voice.stream.is_none(),
+        measured_resampling && voice.stream.is_none(),
+    );
+    for f in 0..n {
+        let dsp = t0 + f as u64;
+        if dsp < voice.start_at {
+            continue;
+        }
+        if dsp >= voice.end_at {
+            return Some(dsp);
+        }
+        if let Some(out) = out.as_deref_mut() {
+            let input = if let Some(stream) = &mut voice.stream {
+                let i = voice.position.floor();
+                let frac = (voice.position - i) as f32;
+                let i = i as u64;
+                stream.ensure(i + 1, clip, voice.clip, looping, callback);
+                let (first, next) = (stream.frames(i, ch), stream.frames(i + 1, ch));
+                let mut arr = [0.0; MAX_INPUT_CHANNELS];
+                for c in 0..ch {
+                    arr[c] = first[c] + (next[c] - first[c]) * frac;
+                }
+                arr
+            } else {
+                decoded_voice_frame::<MAX_INPUT_CHANNELS>(
+                    clip,
+                    voice.position,
+                    looping,
+                    measured_matrix,
+                    measured_resampling,
+                )
+            };
+            let base = f * ch;
+            for c in 0..ch {
+                out[base + c] += input[c] * voice.volume_scale;
+            }
+        }
+        voice.rendered = true;
+        if let Some(stream) = &mut voice.stream {
+            voice.position += step.abs();
+            stream.trim(voice.position, clip.channels);
+            if !looping && voice.position + stream.origin as f64 >= frames {
+                return Some(dsp + 1);
+            }
+        } else {
+            voice.position += step;
+            if voice.position >= frames || voice.position < 0.0 {
+                if !looping {
+                    return Some(dsp + 1);
+                }
+                voice.position = voice.position.rem_euclid(frames);
+            }
+        }
+    }
+    None
+}
+
+/// Renders only `source.one_shots` (used when `source.main` already rendered through the
+/// ambisonic decoder).
+#[allow(clippy::too_many_arguments)]
+fn render_source_one_shots(
+    source: &mut Source,
+    clips: &HashMap<u64, Clip>,
+    out: &mut [f32],
+    n: usize,
+    t0: u64,
+    pitch: PlaybackPitch,
+    rate: u32,
+    gains: VoiceGains,
+    audible: bool,
+    callback: Option<Callback>,
+    mut zone_send: Option<&mut ZoneSend<'_>>,
+    mut extra: Option<&mut Lanes<'_>>,
+) -> Option<u64> {
+    let mut finished_at: Option<u64> = None;
+    let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
+    let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
+    source.one_shots.retain_mut(|voice| {
+        let clip = clips.get(&voice.clip);
+        if gains.input_mode.rejects(clip) {
+            source.input_rejected = true;
+            return false;
+        }
+        let (target, entries, inputs) = if let Some(width) = clip
+            .map(|c| c.channels)
+            .filter(|width| *width > 2 && gains.input_mode == InputMode::Measured)
+        {
+            let (matrix, entries) = gains.inputs.matrix(width);
+            (matrix, entries, width)
+        } else {
+            (
+                gains.matrix(clip.map_or(2, |c| c.channels)),
+                gains.entries,
+                2,
+            )
+        };
+        let finished = render_voice(
+            voice,
+            clip,
+            n,
+            t0,
+            pitch,
+            rate,
+            target,
+            entries,
+            inputs,
+            false,
+            measured_resampling,
+            measured_matrix,
+            audible.then_some(&mut *out),
+            callback,
+            zone_send.as_deref_mut(),
+            extra.as_deref_mut().filter(|_| audible),
+        );
+        if let Some(end) = finished {
+            finished_at = Some(finished_at.map_or(end, |previous| previous.max(end)));
+            if source.component_playback {
+                source.completed_shots.push(source.completion_frontier);
+            }
+        }
+        finished.is_none()
+    });
+    finished_at
 }
 
 /// Advance decoded voices and accumulate their PCM without invoking the source filter.
@@ -8651,6 +9335,7 @@ mod tests {
             listener_forward: Listener::default().forward,
             listener_up: Listener::default().up,
             doppler_listener_position: Vector3::default(),
+            source_matrix: plugin::IDENTITY_MATRIX,
         }
     }
 
