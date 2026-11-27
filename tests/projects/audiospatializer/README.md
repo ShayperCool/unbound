@@ -1,0 +1,13 @@
+# audiospatializer
+
+Measures native audio spatializer and ambisonic decoder plugins (`AudioPluginInterface.h`, API version `0x010403`) against Unity 6000.0.71f1:
+
+- Plugin discovery (preloaded `libAudioPluginSpatializerProbe.so` vs non-preloaded `libNonAudioPrefixProbe.so`, excluding plain effects from `AudioSettings.GetSpatializerPluginNames`).
+- `AudioSettings.GetSpatializerPluginNames`, `GetSpatializerPluginName`, `SetSpatializerPluginName` (valid, empty, null, invalid, ambisonic, plain effect, `OnAudioConfigurationChanged`).
+- `AudioSource.SetSpatializerFloat` / `GetSpatializerFloat` (defaults, clamping, out-of-range indices, `spatialize = false` vs `true`, before/during/after playback, live updates, plugin switching/clearing).
+- `UnityAudioEffectState` and `UnityAudioSpatializerData` fields (`structsize`, `samplerate`, `dspbuffersize`, `hostapiversion`, `inchannels`, `outchannels`, `length`, `listenermatrix`, `sourcematrix`, `spatialblend`, `reverbzonemix`, `spread`, `stereopan`, `minDistance`, `maxDistance`).
+- `AudioSource.spatializePostEffects` ordering relative to `OnAudioFilterRead`.
+- `UnityAudioEffectDefinitionFlags_AppliesDistanceAttenuation` and `distanceattenuationcallback`.
+- Ambisonic decoder plugin (`IsAmbisonicDecoder | UseOutputChannelCount`) with a 4-channel `ambisonic: 1` clip vs a plain 4-channel clip: `SetAmbisonicDecoderFloat` / `GetAmbisonicDecoderFloat`, `UnityAudioAmbisonicData` (`ambisonicOutChannels`, `volume`, `mute`, matrices), and interaction with `AudioSource.spatialize`.
+
+Numeric tolerance: `0.002` (audio/matrix rounding).

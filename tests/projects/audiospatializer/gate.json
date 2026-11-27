@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/audiospatializer/run.py gate"
+  ],
+  "summary": "audiospatializer: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "crates/unbound-project/src/plugins.rs",
+    "crates/unbound-runtime/src/audio/",
+    "crates/unbound-runtime/src/native_api.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "managed/UnityEngine/Audio/",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/NativePlugins.cs",
+    "tests/projects/audiospatializer/",
+    "tests/projects/video/"
+  ]
+}

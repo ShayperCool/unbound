@@ -1,0 +1,41 @@
+{"k":"env","v":[48000,1024,2]}
+{"k":"renderer.started","v":true}
+{"k":"settings.names","v":["ProbeSpatializer","ProbeSpatializerAttn"]}
+{"k":"settings.initial_name","v":"ProbeSpatializer"}
+{"k":"settings.set_invalid","v":"ArgumentException:Invalid spatializer plugin name"}
+{"k":"settings.set_ambisonic_as_spat","v":"ArgumentException:Invalid spatializer plugin name"}
+{"k":"settings.set_plain_as_spat","v":"ArgumentException:Invalid spatializer plugin name"}
+{"k":"settings.set_empty","v":"ok"}
+{"k":"settings.after_empty","v":""}
+{"k":"settings.set_null","v":"ok"}
+{"k":"settings.after_null","v":""}
+{"k":"settings.set_valid","v":"ok"}
+{"k":"settings.after_valid","v":"ProbeSpatializer"}
+{"k":"settings.config_changed_on_set","v":0}
+{"k":"clips.meta","v":[1,2,4,true,4,false]}
+{"k":"spat.param_spatialize_false","v":[false,0,false,false,0]}
+{"k":"spat.param_before_play","v":[true,0.5,true,0.125,false,0,false,0,false,false,true,true,4,true,true,true,0.9,true,0.3]}
+{"k":"spat.play_params","v":[true,0.9,true,0.3]}
+{"k":"spat.play_state","v":[true,true,80,48000,1024,66562,2,2,1024,1,0]}
+{"k":"spat.listenermatrix","v":[0,0,1,0,0,1,0,0,-1,0,0,0,3,-2,-1,1]}
+{"k":"spat.sourcematrix","v":[0.707,0,-0.707,0,0,1,0,0,0.707,0,0.707,0,4,6,3,1]}
+{"k":"spat.data_fields","v":[0.75,0.8,45,-0.25,2,50]}
+{"k":"spat.play_audio","v":[0.27,0.27,0.243,0.323,0.243,0.323]}
+{"k":"spat.live_param_audio","v":[0.404,0.27]}
+{"k":"spat.param_after_stop","v":[true,1.5]}
+{"k":"spat.post_effects_false","v":[true,2,0.177,0.354,0.088,0.177]}
+{"k":"spat.post_effects_true","v":[true,2,0.354,0.354,0.088,0.177]}
+{"k":"spat.no_applies_attn","v":[0.247,0.247,0.247]}
+{"k":"spat.kept_on_switch","v":[true,true,false]}
+{"k":"spat.applies_attn","v":[true,true,true,true,true,5,0.7,0.354,0.283,0.283]}
+{"k":"spat.cleared","v":["",true,0.4,false,0,false]}
+{"k":"ambi.non_ambisonic_params","v":[false,0,true,true,1.2,true]}
+{"k":"ambi.param_before_play","v":[true,1.2,false,0,false,0,false,0,true,true,true,1.5]}
+{"k":"ambi.play_state","v":[true,true,4,4,1024,1,0,2,0.6,true,1.5]}
+{"k":"ambi.listenermatrix","v":[0,0,1,0,0,1,0,0,-1,0,0,0,3,-2,-1,1]}
+{"k":"ambi.sourcematrix","v":[0.866,0,-0.5,0,0,1,0,0,0.5,0,0.866,0,4,6,3,1]}
+{"k":"ambi.data_fields","v":[1,0.9,30,0.2]}
+{"k":"ambi.play_audio","v":[0.4,0.2,0.1,0.3,0.45,0.297]}
+{"k":"ambi.mute","v":[true,0,0,0]}
+{"k":"ambi.with_spatialize","v":[true,true,0.225,0.186]}
+{"k":"complete","v":true}
