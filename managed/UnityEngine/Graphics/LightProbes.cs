@@ -622,7 +622,7 @@ namespace UnityEngine
         internal static void SceneLoaded(int scene, Unbound.Runtime.ObjectRef lightingData, LightProbes fresh)
         {
             var probes = Kept(scene, lightingData, fresh);
-            bool replaced = s_Scenes.RemoveAll(s => s.Scene == scene) > 0;
+            s_Scenes.RemoveAll(s => s.Scene == scene);
             s_Scenes.Add((scene, probes));
             s_Own[scene] = probes;
             if (LightmapSettings.lightProbes == null)
@@ -630,7 +630,7 @@ namespace UnityEngine
                 LightmapSettings.SetLightProbes(probes);
                 return;
             }
-            if (!replaced) needsRetetrahedralization?.Invoke();
+            needsRetetrahedralization?.Invoke();
         }
 
         /// <summary>The key a scene's Lighting Data reference gives its probes object, or null when

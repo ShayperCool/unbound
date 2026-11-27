@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -173,11 +174,33 @@ namespace Unbound.Runtime
                 if (reloads != null)
                 {
                     reloadedRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
-                    foreach (var (scene, documents) in reloads)
+                    var toBuild = new List<(SceneData Scene, List<YDocument> Documents)>(reloads.Count);
+                    foreach (var entry in reloads)
                     {
-                        if (!scene.IsLoaded || !SceneRegistry.Loaded.Contains(scene)) continue;
+                        if (entry.Scene.IsLoaded && SceneRegistry.Loaded.Contains(entry.Scene))
+                            toBuild.Add(entry);
+                    }
+                    // When this batch rebuilds every currently loaded non-DDOL scene, scene 0
+                    // resets baked lighting/LightProbes/DynamicGI/RealtimeGI once and later
+                    // scenes add onto it (SceneRegistry.Loaded still lists all open scenes).
+                    bool fullBatch = toBuild.Count > 0;
+                    if (fullBatch)
+                    {
+                        var buildSet = new HashSet<SceneData>(ReferenceEqualityComparer.Instance);
+                        foreach (var entry in toBuild) buildSet.Add(entry.Scene);
+                        foreach (var s in SceneRegistry.Loaded)
+                            if (!SceneRegistry.IsDontDestroyOnLoad(s) && s.IsLoaded && !buildSet.Contains(s))
+                            {
+                                fullBatch = false;
+                                break;
+                            }
+                    }
+                    for (int i = 0; i < toBuild.Count; i++)
+                    {
+                        var (scene, documents) = toBuild[i];
                         scene.LoadingState = Scene.LoadingState.Loading;
-                        var file = SceneLoader.BuildPrepared(scene, documents);
+                        bool? firstOverride = fullBatch ? (i == 0) : (bool?)null;
+                        var file = SceneLoader.BuildPrepared(scene, documents, firstOverride);
                         reloadedRoots[scene] = file.Roots;
                         foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
                     }
@@ -189,7 +212,7 @@ namespace Unbound.Runtime
                         foreach (var roots in reloadedRoots.Values)
                             foreach (var root in roots) root.m_AwaitingSceneAwake = false;
                 }
-                PlayOpenScenes(reloaded: !keep, reloadedRoots ?? s_NoReloadedRoots);
+                PlayOpenScenes(reloaded: !keep, reloadedRoots);
             }
             finally
             {
@@ -275,45 +298,222 @@ namespace Unbound.Runtime
         /// (Play On Awake, for one); that part is Unbound's mechanism, not measured.</summary>
         internal static void StopOpenScenesForPlay() => Lifecycle.Deactivate(OpenSceneComponents());
 
-        static readonly Dictionary<SceneData, IReadOnlyList<GameObject>> s_NoReloadedRoots =
-            new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
-
         /// <summary>Whether entering Play mode from Edit mode should cleanly reload unmodified
         /// file-backed open scenes (gated on the measured scene-file ID family and Reload Scene
         /// enabled).</summary>
         static bool ReloadsOpenScenesForPlay => Compat.SceneFileInstanceIdsMeasured
             && (EditorSettings.ActiveEnterPlayModeOptions & EnterPlayModeOptions.DisableSceneReload) == 0;
 
+        static readonly Dictionary<Type, FieldInfo[]> s_SnapshotFields = new Dictionary<Type, FieldInfo[]>();
+
+        static FieldInfo[] SnapshotFields(Type type)
+        {
+            lock (s_SnapshotFields)
+            {
+                if (s_SnapshotFields.TryGetValue(type, out var cached)) return cached;
+            }
+            var fields = new List<FieldInfo>();
+            var engineAsm = typeof(Object).Assembly;
+            for (var t = type; t != null && t != typeof(object); t = t.BaseType)
+            {
+                var declared = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                Array.Sort(declared, (a, b) => string.CompareOrdinal(a.Name, b.Name));
+                foreach (var f in declared)
+                    if (!SkipSnapshotField(t, f, engineAsm)) fields.Add(f);
+            }
+            var result = fields.ToArray();
+            lock (s_SnapshotFields) s_SnapshotFields[type] = result;
+            return result;
+        }
+
+        static bool SkipSnapshotField(Type declaring, FieldInfo field, Assembly engineAsm)
+        {
+            var ft = field.FieldType;
+            if (ft.IsPointer || ft.IsByRefLike) return true;
+            var name = field.Name;
+            if (declaring == typeof(Object))
+                return name != "m_LocalName" && name != "m_HideFlags" && name != "m_PendingDestroy";
+            if (declaring == typeof(Component))
+                return name == "m_GameObject";
+            if (declaring == typeof(GameObject))
+                return name == "m_Components" || name == "m_Transform" || name == "m_Scene"
+                    || name == "m_CreationOrder" || name == "m_ProfilerComponentCapacity"
+                    || name == "m_ActivationTransitionDepth" || name == "m_AwaitingSceneAwake";
+            if (declaring == typeof(Transform))
+                return name != "m_LocalPosition" && name != "m_LocalRotation" && name != "m_LocalScale"
+                    && name != "m_ConstrainProportionsScale" && name != "m_LocalEulerAnglesHint";
+            if (declaring == typeof(RectTransform))
+                return name == "m_LastRect" || name == "m_HasLastRect";
+            if (declaring == typeof(MonoBehaviour))
+                return name == "m_DidAwake" || name == "m_EnabledState" || name == "m_DestroyDisableSent"
+                    || name == "m_DidStart" || name == "m_TrackedWillRender" || name == "m_CancellationTokenSource";
+            if (declaring.Assembly == engineAsm)
+            {
+                if (typeof(Delegate).IsAssignableFrom(ft) || ft == typeof(IntPtr) || ft == typeof(UIntPtr)) return true;
+                if (name.EndsWith("Dirty", StringComparison.Ordinal) || name.StartsWith("m_Cached", StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
         /// <summary>Computes a side-effect-free SHA-256 digest of a scene's Edit-mode hierarchy and
-        /// serialized object state (excluding <see cref="SceneManagerInternal.KeptBySingleLoad"/>
-        /// roots) so unmarked in-memory edits are detected before reloading from disk.</summary>
+        /// raw field graph (excluding <see cref="SceneManagerInternal.KeptBySingleLoad"/> roots and
+        /// engine lazy caches, without invoking property getters or <c>OnBeforeSerialize</c>) so
+        /// unmarked in-memory edits on any component or script field are detected before reloading
+        /// from disk.</summary>
         internal static byte[] CaptureEditModeSnapshot(SceneData scene)
         {
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var visited = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
+            void FeedByte(byte v) => hash.AppendData(new[] { v });
             void FeedString(string s)
             {
-                var bytes = Encoding.UTF8.GetBytes(s ?? "");
+                if (s == null) { FeedByte(0); return; }
+                FeedByte(1);
+                var bytes = Encoding.UTF8.GetBytes(s);
                 hash.AppendData(BitConverter.GetBytes(bytes.Length));
                 hash.AppendData(bytes);
             }
             void FeedLong(long v) => hash.AppendData(BitConverter.GetBytes(v));
             void FeedInt(int v) => hash.AppendData(BitConverter.GetBytes(v));
+            void FeedValue(object value)
+            {
+                if (value is null) { FeedByte(0); return; }
+                if (value is Object uo)
+                {
+                    FeedByte(1);
+                    FeedByte(uo.m_Destroyed ? (byte)1 : (byte)0);
+                    FeedInt(uo.m_InstanceID);
+                    return;
+                }
+                switch (value)
+                {
+                    case string s: FeedByte(2); FeedString(s); return;
+                    case bool b: FeedByte(3); FeedByte(b ? (byte)1 : (byte)0); return;
+                    case byte b8: FeedByte(4); FeedByte(b8); return;
+                    case sbyte sb: FeedByte(5); FeedByte(unchecked((byte)sb)); return;
+                    case short i16: FeedByte(6); hash.AppendData(BitConverter.GetBytes(i16)); return;
+                    case ushort u16: FeedByte(7); hash.AppendData(BitConverter.GetBytes(u16)); return;
+                    case int i32: FeedByte(8); FeedInt(i32); return;
+                    case uint u32: FeedByte(9); hash.AppendData(BitConverter.GetBytes(u32)); return;
+                    case long i64: FeedByte(10); FeedLong(i64); return;
+                    case ulong u64: FeedByte(11); hash.AppendData(BitConverter.GetBytes(u64)); return;
+                    case char ch: FeedByte(12); hash.AppendData(BitConverter.GetBytes(ch)); return;
+                    case float f: FeedByte(13); FeedInt(BitConverter.SingleToInt32Bits(f)); return;
+                    case double d: FeedByte(14); FeedLong(BitConverter.DoubleToInt64Bits(d)); return;
+                    case decimal m:
+                        FeedByte(15);
+                        foreach (int part in decimal.GetBits(m)) FeedInt(part);
+                        return;
+                    case IntPtr ip: FeedByte(16); FeedLong(ip.ToInt64()); return;
+                    case UIntPtr up: FeedByte(17); FeedLong(unchecked((long)up.ToUInt64())); return;
+                }
+                var type = value.GetType();
+                if (type.IsEnum)
+                {
+                    FeedByte(18);
+                    FeedString(type.FullName);
+                    if (Enum.GetUnderlyingType(type) == typeof(ulong))
+                        FeedLong(unchecked((long)Convert.ToUInt64(value)));
+                    else
+                        FeedLong(Convert.ToInt64(value));
+                    return;
+                }
+                if (value is Type || value is MemberInfo || value is Assembly || value is Module)
+                {
+                    FeedByte(19);
+                    FeedString(type.FullName);
+                    FeedString(value.ToString());
+                    return;
+                }
+                if (value is SceneData || value is LoadedFile)
+                {
+                    FeedByte(20);
+                    return;
+                }
+                if (!type.IsValueType)
+                {
+                    if (visited.TryGetValue(value, out int seenId))
+                    {
+                        FeedByte(21);
+                        FeedInt(seenId);
+                        return;
+                    }
+                    int id = visited.Count;
+                    visited[value] = id;
+                    FeedByte(22);
+                    FeedInt(id);
+                }
+                if (value is Delegate del)
+                {
+                    FeedByte(23);
+                    var list = del.GetInvocationList();
+                    FeedInt(list.Length);
+                    foreach (var d in list)
+                    {
+                        FeedString(d.Method.DeclaringType?.FullName);
+                        FeedString(d.Method.Name);
+                        FeedValue(d.Target);
+                    }
+                    return;
+                }
+                if (value is Array arr)
+                {
+                    FeedByte(24);
+                    FeedString(type.FullName);
+                    FeedInt(arr.Rank);
+                    for (int r = 0; r < arr.Rank; r++) FeedInt(arr.GetLength(r));
+                    foreach (var item in arr) FeedValue(item);
+                    return;
+                }
+                string ns = type.Namespace;
+                if (ns != null && ns.StartsWith("System.Collections", StringComparison.Ordinal))
+                {
+                    if (value is IList list)
+                    {
+                        FeedByte(25);
+                        FeedString(type.FullName);
+                        FeedInt(list.Count);
+                        for (int i = 0; i < list.Count; i++) FeedValue(list[i]);
+                        return;
+                    }
+                    if (value is IDictionary dict)
+                    {
+                        FeedByte(26);
+                        FeedString(type.FullName);
+                        FeedInt(dict.Count);
+                        foreach (DictionaryEntry entry in dict)
+                        {
+                            FeedValue(entry.Key);
+                            FeedValue(entry.Value);
+                        }
+                        return;
+                    }
+                }
+                FeedByte(27);
+                FeedString(type.FullName);
+                foreach (var f in SnapshotFields(type)) FeedValue(f.GetValue(value));
+            }
+            void FeedObjectFields(Object obj)
+            {
+                var type = obj.GetType();
+                FeedString(type.FullName);
+                FeedString(obj.m_Name);
+                FeedInt((int)obj.hideFlags);
+                foreach (var f in SnapshotFields(type)) FeedValue(f.GetValue(obj));
+            }
             void Visit(Transform t)
             {
                 var go = t.m_GameObject;
                 if (go == null || go.m_Destroyed) return;
                 FeedLong(scene.FileIds.TryGetValue(go, out long goId) ? goId : -1L);
-                FeedInt((int)go.hideFlags);
-                FeedString(JsonUtility.SnapshotEngineObject(go));
+                FeedObjectFields(go);
                 FeedInt(go.m_Components.Count);
                 foreach (var c in go.m_Components)
                 {
                     if (c == null || c.m_Destroyed) { FeedInt(0); continue; }
                     FeedInt(1);
                     FeedLong(scene.FileIds.TryGetValue(c, out long cid) ? cid : -1L);
-                    FeedInt((int)c.hideFlags);
-                    FeedString(c.GetType().FullName);
-                    FeedString(JsonUtility.SnapshotEngineObject(c));
+                    FeedObjectFields(c);
                 }
                 FeedInt(t.m_Children.Count);
                 foreach (var child in t.m_Children) Visit(child);
@@ -330,7 +530,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Whether an open Edit-mode scene matches its file on disk with no unsaved
-        /// in-memory additions, deletions, dirty objects or unmarked state edits, so entering Play
+        /// in-memory additions, deletions, dirty flag or unmarked state edits, so entering Play
         /// mode with scene reload enabled can destroy its Edit-mode objects and reload it fresh via
         /// <see cref="SceneLoader.BuildPrepared"/>.</summary>
         static bool CanReloadFromFile(SceneData scene)
@@ -343,7 +543,6 @@ namespace Unbound.Runtime
                 var obj = pair.Key;
                 if (obj is null) return false;
                 if (obj.m_Destroyed && !MissingScripts.IsMissing(obj)) return false;
-                if (!obj.m_Destroyed && EditorUtility.IsDirty(obj)) return false;
             }
             foreach (var root in scene.Roots)
             {
@@ -357,30 +556,43 @@ namespace Unbound.Runtime
         {
             var go = t.m_GameObject;
             if (go == null || go.m_Destroyed) return true;
-            if (!fileIds.ContainsKey(go) || EditorUtility.IsDirty(go)) return false;
+            if (!fileIds.ContainsKey(go)) return false;
             foreach (var c in go.m_Components)
             {
                 if (c == null || c.m_Destroyed) continue;
-                if (!fileIds.ContainsKey(c) || EditorUtility.IsDirty(c)) return false;
+                if (!fileIds.ContainsKey(c)) return false;
             }
             foreach (var child in t.m_Children)
                 if (!AllFromFile(child, fileIds)) return false;
             return true;
         }
 
-        /// <summary>Destroys the Edit-mode objects of each unmodified file-backed open scene before
-        /// Play mode begins (sending Edit-mode OnDisable/OnDestroy, matching tests/projects/scenereloadoff
-        /// domain), tearing down its per-scene GI/NavMesh state, keeping DontSave roots in
-        /// <see cref="SceneRegistry.Detached"/> and returning the pre-read scene documents to build
-        /// fresh in Play mode.</summary>
+        /// <summary>All-or-nothing Edit-mode teardown of open scenes before Play mode begins: if
+        /// every loaded non-DDOL open scene matches its file on disk and can be re-read, destroys
+        /// their Edit-mode objects (sending Edit-mode OnDisable/OnDestroy, matching
+        /// tests/projects/scenereloadoff domain), tears down per-scene GI/NavMesh state, keeps
+        /// DontSave roots in <see cref="SceneRegistry.Detached"/> and returns the pre-read
+        /// documents to build fresh in Play mode. If any open scene cannot reload cleanly, leaves
+        /// all open scenes untouched so baked lighting is never partially duplicated.</summary>
         static List<(SceneData Scene, List<YDocument> Documents)> PrepareOpenSceneReloads()
         {
-            List<(SceneData Scene, List<YDocument> Documents)> reloads = null;
+            var eligible = new List<SceneData>();
             foreach (var scene in SceneRegistry.Loaded.ToArray())
             {
-                if (!CanReloadFromFile(scene)) continue;
+                if (SceneRegistry.IsDontDestroyOnLoad(scene) || !scene.IsLoaded) continue;
+                if (!CanReloadFromFile(scene)) return null;
+                eligible.Add(scene);
+            }
+            if (eligible.Count == 0) return null;
+            var candidates = new List<(SceneData Scene, List<YDocument> Documents)>(eligible.Count);
+            foreach (var scene in eligible)
+            {
                 var documents = SceneLoader.ReadDocumentsForReload(scene);
-                if (documents == null) continue;
+                if (documents == null) return null;
+                candidates.Add((scene, documents));
+            }
+            foreach (var (scene, _) in candidates)
+            {
                 SceneNavMesh.SceneUnloaded(scene.Handle.Value);
                 RealtimeGI.SceneUnloaded(scene.Handle.Value);
                 foreach (var root in scene.Roots.ToArray())
@@ -395,9 +607,8 @@ namespace Unbound.Runtime
                 scene.StrippedIds.Clear();
                 scene.MissingPrefabErrors = null;
                 scene.EditModeSnapshot = null;
-                (reloads ??= new List<(SceneData, List<YDocument>)>()).Add((scene, documents));
             }
-            return reloads;
+            return candidates;
         }
 
         /// <summary>The open scenes play, after the BeforeSceneLoad initializers: cleanly reloaded
@@ -414,20 +625,6 @@ namespace Unbound.Runtime
         {
             s_EditModeStartRoots = null;
             var scenes = SceneRegistry.Loaded.ToArray();
-            if (reloaded && reloadedRoots == null && ReloadsOpenScenesForPlay)
-            {
-                var reloads = PrepareOpenSceneReloads();
-                if (reloads != null)
-                {
-                    reloadedRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
-                    foreach (var (scene, documents) in reloads)
-                    {
-                        if (!scene.IsLoaded || !SceneRegistry.Loaded.Contains(scene)) continue;
-                        scene.LoadingState = Scene.LoadingState.Loading;
-                        reloadedRoots[scene] = SceneLoader.BuildPrepared(scene, documents).Roots;
-                    }
-                }
-            }
             try
             {
                 var keptComponents = new List<Component>();

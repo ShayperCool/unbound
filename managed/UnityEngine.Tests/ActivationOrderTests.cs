@@ -319,6 +319,14 @@ PrefabInstance:
         const string k_EarlyGuid = "11111111111111111111111111111102";
         const string k_EditGuid = "11111111111111111111111111111103";
 
+        static IDisposable RegisterScript(string guid, Type type)
+        {
+            var field = typeof(GameDomain).GetField("s_ScriptsByGuid", BindingFlags.Static | BindingFlags.NonPublic);
+            var map = (Dictionary<string, Type>)field.GetValue(null);
+            map[guid] = type;
+            return new ActionDispose(() => map.Remove(guid));
+        }
+
         static IDisposable RegisterRecorderScripts()
         {
             var field = typeof(GameDomain).GetField("s_ScriptsByGuid", BindingFlags.Static | BindingFlags.NonPublic);
@@ -947,7 +955,7 @@ MonoBehaviour:
         }
 
         [Fact]
-        public void ReloadingSameSceneHandleDoesNotFireSpuriousLightProbesRetetrahedralization()
+        public void RebakingLoadedSceneBesideAnotherStillFiresLightProbesRetetrahedralization()
         {
             using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
             var prevProbes = LightmapSettings.lightProbes;
@@ -962,16 +970,373 @@ MonoBehaviour:
                 var b = scenes.Loaded("SceneB", "Assets/Scenes/SceneB.unity");
                 LightProbes.SceneLoaded(a.Handle.Value, EmptyProbes());
                 LightProbes.SceneLoaded(b.Handle.Value, EmptyProbes());
-                Assert.Equal(1, retetCount); // Genuine additive load B beside A fires once.
-
-                // Reloading already-loaded scene A with the same handle must not fire again.
-                LightProbes.SceneLoaded(a.Handle.Value, EmptyProbes());
                 Assert.Equal(1, retetCount);
+
+                // Rebaking already-loaded scene A beside B (as Lightmapping.Bake does) must still
+                // fire needsRetetrahedralization so the combined probe set updates.
+                LightProbes.SceneLoaded(a.Handle.Value, EmptyProbes());
+                Assert.Equal(2, retetCount);
             }
             finally
             {
                 LightProbes.needsRetetrahedralization -= OnRetet;
                 LightmapSettings.SetLightProbes(prevProbes);
+            }
+        }
+
+        [Fact]
+        public void MultiSceneReloadResetsLightmapsOnceAndAllOrNothingSkipsPartialReload()
+        {
+            const string SceneWithLightmapSettings = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!157 &3
+LightmapSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 12
+  m_LightingDataAsset: {fileID: 0}
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: Root
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+";
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            var prevLightmaps = LightmapSettings.lightmaps;
+            var prevProbes = LightmapSettings.lightProbes;
+            int retetCount = 0;
+            void OnRetet() => retetCount++;
+            using (AssetDatabase.ListForTests("[]"))
+            using (var scenes = new Unbound.Tests.LightProbesTests.Scenes())
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+
+                // 1) Two unmodified scenes: scene 0 resets LightmapSettings/LightProbes once for the batch.
+                var a = scenes.Loaded("MultiA", "Assets/Scenes/MultiA.unity");
+                var b = scenes.Loaded("MultiB", "Assets/Scenes/MultiB.unity");
+                SceneLoader.LoadPrepared(a, UnityYaml.Parse(SceneWithLightmapSettings));
+                SceneLoader.LoadPrepared(b, UnityYaml.Parse(SceneWithLightmapSettings));
+                var oldA = a.Roots[0];
+                var oldB = b.Roots[0];
+
+                // Simulate Edit-mode baked lightmaps and probes already loaded for the two scenes.
+                LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = new Texture2D(2, 2, TextureFormat.RGBA32, false) } };
+                static LightProbes EmptyProbes() => LightProbes.FromJson(
+                    System.Text.Json.JsonDocument.Parse("{\"positions\":[],\"coefficients\":[],\"hullRays\":[],\"tetrahedra\":[]}").RootElement);
+                LightProbes.SceneLoaded(a.Handle.Value, EmptyProbes());
+                LightProbes.SceneLoaded(b.Handle.Value, EmptyProbes());
+                LightProbes.needsRetetrahedralization += OnRetet;
+
+                SceneLoader.ReloadDocuments = s => UnityYaml.Parse(SceneWithLightmapSettings);
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.True(oldA == null && oldB == null);
+                Assert.Single(a.Roots);
+                Assert.Single(b.Roots);
+                // Scene 0's firstOverride=true reset LightmapSettings and LightProbes cleanly.
+                Assert.Empty(LightmapSettings.lightmaps);
+                Assert.Null(LightmapSettings.lightProbes);
+                Assert.Equal(0, retetCount);
+            }
+            finally
+            {
+                LightProbes.needsRetetrahedralization -= OnRetet;
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                LightmapSettings.Reset();
+                LightmapSettings.lightmaps = prevLightmaps;
+                LightmapSettings.SetLightProbes(prevProbes);
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+
+            // 2) One unmodified + one edited scene: all-or-nothing skips reload for both so lightmaps are untouched.
+            using var assets2 = AssetDatabase.ListForTests("[]");
+            using var scenes2 = new Unbound.Tests.LightProbesTests.Scenes();
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+
+                var a = scenes2.Loaded("PartialA", "Assets/Scenes/PartialA.unity");
+                var b = scenes2.Loaded("PartialB", "Assets/Scenes/PartialB.unity");
+                SceneLoader.LoadPrepared(a, UnityYaml.Parse(SceneWithLightmapSettings));
+                SceneLoader.LoadPrepared(b, UnityYaml.Parse(SceneWithLightmapSettings));
+                var oldA = a.Roots[0];
+                var oldB = b.Roots[0];
+                oldB.name = "EditedB";
+
+                LightmapSettings.lightmaps = new[] { new LightmapData { lightmapColor = new Texture2D(2, 2, TextureFormat.RGBA32, false) } };
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return UnityYaml.Parse(SceneWithLightmapSettings); };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.False(reloadCalled);
+                Assert.Same(oldA, a.Roots[0]);
+                Assert.Same(oldB, b.Roots[0]);
+                Assert.Single(LightmapSettings.lightmaps);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                LightmapSettings.Reset();
+                LightmapSettings.lightmaps = prevLightmaps;
+                LightmapSettings.SetLightProbes(prevProbes);
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        interface IEditSnapshotPayload { int Value { get; } }
+        [Serializable] sealed class PayloadA : IEditSnapshotPayload { public int Value { get; set; } = 1; }
+        [Serializable] sealed class PayloadB : IEditSnapshotPayload { public int Value { get; set; } = 1; }
+
+        sealed class SerializeRefHolder : MonoBehaviour
+        {
+            [SerializeReference] public IEditSnapshotPayload Payload = new PayloadA { Value = 1 };
+        }
+
+        [ExecuteAlways]
+        sealed class ExecuteAlwaysInitializer : MonoBehaviour
+        {
+            public int InitializedOnOpen;
+            void OnEnable() => InitializedOnOpen = 42;
+        }
+
+        [Theory]
+        [InlineData("MeshRenderer")]
+        [InlineData("Light")]
+        [InlineData("Camera")]
+        [InlineData("RectTransform")]
+        [InlineData("Rigidbody")]
+        [InlineData("SerializeReference")]
+        public void UnmarkedEditModeMutationsOnEngineComponentsAndSerializeReferenceSkipReload(string kind)
+        {
+            const string HolderGuid = "cccccccccccccccccccccccccccccccc";
+            string sceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  - component: {fileID: 103}
+  - component: {fileID: 104}
+  - component: {fileID: 105}
+  - component: {fileID: 106}
+  m_Name: RichObj
+  m_IsActive: 1
+--- !u!224 &101
+RectTransform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_SizeDelta: {x: 100, y: 100}
+--- !u!23 &102
+MeshRenderer:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+--- !u!108 &103
+Light:
+  m_GameObject: {fileID: 100}
+  m_Intensity: 1
+--- !u!20 &104
+Camera:
+  m_GameObject: {fileID: 100}
+  field of view: 60
+--- !u!54 &105
+Rigidbody:
+  m_GameObject: {fileID: 100}
+  m_IsKinematic: 0
+--- !u!114 &106
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + HolderGuid + @", type: 3}
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterScript(HolderGuid, typeof(SerializeRefHolder));
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                var scene = scenes.Loaded("RichEdit", "Assets/Scenes/RichEdit.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, UnityYaml.Parse(sceneYaml));
+
+                var go = scene.Roots[0];
+                switch (kind)
+                {
+                    case "MeshRenderer": go.GetComponent<MeshRenderer>().enabled = false; break;
+                    case "Light": go.GetComponent<Light>().intensity = 7.5f; break;
+                    case "Camera": go.GetComponent<Camera>().fieldOfView = 95f; break;
+                    case "RectTransform": go.GetComponent<RectTransform>().sizeDelta = new Vector2(250f, 125f); break;
+                    case "Rigidbody": go.GetComponent<Rigidbody>().isKinematic = true; break;
+                    case "SerializeReference": go.GetComponent<SerializeRefHolder>().Payload = new PayloadB { Value = 1 }; break;
+                }
+
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return UnityYaml.Parse(sceneYaml); };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.False(reloadCalled);
+                Assert.Same(go, scene.Roots[0]);
+                switch (kind)
+                {
+                    case "MeshRenderer": Assert.False(go.GetComponent<MeshRenderer>().enabled); break;
+                    case "Light": Assert.Equal(7.5f, go.GetComponent<Light>().intensity); break;
+                    case "Camera": Assert.Equal(95f, go.GetComponent<Camera>().fieldOfView); break;
+                    case "RectTransform": Assert.Equal(new Vector2(250f, 125f), go.GetComponent<RectTransform>().sizeDelta); break;
+                    case "Rigidbody": Assert.True(go.GetComponent<Rigidbody>().isKinematic); break;
+                    case "SerializeReference": Assert.IsType<PayloadB>(go.GetComponent<SerializeRefHolder>().Payload); break;
+                }
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Fact]
+        public void ReadOnlyQueriesAndExecuteAlwaysOnEnableInitStillReloadCleanly()
+        {
+            const string InitGuid = "dddddddddddddddddddddddddddddddd";
+            string sceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  m_Name: InitObj
+  m_IsActive: 1
+--- !u!224 &101
+RectTransform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_LocalPosition: {x: 3, y: 4, z: 5}
+  m_SizeDelta: {x: 100, y: 100}
+--- !u!114 &102
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: " + InitGuid + @", type: 3}
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterScript(InitGuid, typeof(ExecuteAlwaysInitializer));
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                var scene = scenes.Loaded("InitScene", "Assets/Scenes/InitScene.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, UnityYaml.Parse(sceneYaml));
+
+                var oldGo = scene.Roots[0];
+                var init = oldGo.GetComponent<ExecuteAlwaysInitializer>();
+                Assert.Equal(42, init.InitializedOnOpen);
+
+                // Read-only getters that populate lazy internal caches must NOT look like scene edits.
+                _ = oldGo.transform.position;
+                _ = oldGo.GetComponent<RectTransform>().rect;
+                _ = init.destroyCancellationToken;
+
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return UnityYaml.Parse(sceneYaml); };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.True(reloadCalled);
+                Assert.True(oldGo == null);
+                Assert.Single(scene.Roots);
+                Assert.Equal(42, scene.Roots[0].GetComponent<ExecuteAlwaysInitializer>().InitializedOnOpen);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
+            }
+        }
+
+        [Fact]
+        public void SetDirtyFollowedBySceneSaveRefreshAllowsCleanReload()
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scripts = RegisterRecorderScripts();
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasOptEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var prevReload = SceneLoader.ReloadDocuments;
+            try
+            {
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                var scene = scenes.Loaded("SavedDirty", "Assets/Scenes/SavedDirty.unity");
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                SceneLoader.LoadPrepared(scene, BuildReloadFixtureDocuments());
+
+                var ownHigh = scene.Roots.Find(r => r.name == "OwnHigh");
+                EditorUtility.SetDirty(ownHigh);
+                Assert.True(scene.IsDirty);
+                Assert.True(EditorUtility.IsDirty(ownHigh));
+
+                // Saving clears scene.IsDirty and refreshes EditModeSnapshot (while EditorUtility.IsDirty
+                // stays set on the object id); Play entry must then cleanly reload the saved scene.
+                scene.IsDirty = false;
+                scene.EditModeSnapshot = EditorSession.CaptureEditModeSnapshot(scene);
+
+                bool reloadCalled = false;
+                SceneLoader.ReloadDocuments = s => { reloadCalled = true; return BuildReloadFixtureDocuments(); };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.True(reloadCalled);
+                Assert.True(ownHigh == null);
+            }
+            finally
+            {
+                SceneLoader.ReloadDocuments = prevReload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                EditorSession.IsPlaying = wasPlaying;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = wasOptEnabled;
             }
         }
 
