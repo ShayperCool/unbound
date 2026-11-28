@@ -81,6 +81,15 @@ public sealed class SetupCurrentProbe : MonoBehaviour
         CullingControl(first, second, visibility);
         ProjectionControl(first);
         TargetControls(firstTarget, secondTarget);
+        var destroyedTarget = new RenderTexture(64, 64, 16);
+        destroyedTarget.Create();
+        first.targetTexture = destroyedTarget;
+        RenderTexture.active = secondTarget;
+        DestroyImmediate(destroyedTarget);
+        Camera.SetupCurrent(first);
+        Row("destroyed-target/camera-current", Camera.current == first);
+        Row("destroyed-target/active-null", ReferenceEquals(RenderTexture.active, null));
+        first.targetTexture = firstTarget;
         Camera.SetupCurrent(first);
         DestroyImmediate(first);
         Row("destroyed/current-null", ReferenceEquals(Camera.current, null));
@@ -233,10 +242,12 @@ public sealed class SetupCurrentProbe : MonoBehaviour
         Graphics.SetRenderTarget(color.colorBuffer, depth.depthBuffer);
         GL.Clear(true, true, Color.black);
         DrawAt(0, Color.black);
+        Graphics.SetRenderTarget(color.colorBuffer, color.depthBuffer);
         Camera.SetupCurrent(camera);
         DrawAt(2, Color.white);
         Row("target/separate-depth-occludes", !Lit());
         camera.SetTargetBuffers(color.colorBuffer, color.depthBuffer);
+        Graphics.SetRenderTarget(color.colorBuffer, depth.depthBuffer);
         Camera.SetupCurrent(camera);
         DrawAt(2, Color.white);
         Row("target/color-depth-visible", Lit());
