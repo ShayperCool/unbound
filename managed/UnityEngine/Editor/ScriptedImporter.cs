@@ -254,6 +254,7 @@ namespace UnityEditor.AssetImporters
 
         public abstract void OnImportAsset(AssetImportContext ctx);
 
+        [Unbound.EditorFaithful("Unity's default ScriptedImporter virtual method returns false")]
         public new virtual bool SupportsRemappedAssetType(Type type) => false;
 
         /// <summary>A scripted importer's settings are its own fields: the .meta is written when
