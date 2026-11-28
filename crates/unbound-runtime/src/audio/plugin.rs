@@ -4,6 +4,12 @@
 //! Layout and semantics match the Unity 6000.0.71f1 Editor (`tests/projects/audiospatializer`).
 use std::ffi::{c_char, c_void};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::mixer::MixerConfig;
+
+/// Whether the unmeasured output layout notice was given (once per process).
+static LAYOUT_SAID: AtomicBool = AtomicBool::new(false);
 
 /// `UNITY_AUDIODSP_OK`.
 pub const UNITY_AUDIODSP_OK: i32 = 0;
@@ -424,12 +430,20 @@ impl std::fmt::Debug for PluginInstance {
 }
 
 impl PluginInstance {
-    pub fn new(
-        def: Arc<EffectDef>,
-        kind: InstanceKind,
-        sample_rate: u32,
-        buffer_size: u32,
-    ) -> Option<Self> {
+    /// Creates the plugin's instance for a source on `config` (its `create` callback), or None
+    /// when `create` fails (said).
+    pub fn new(def: Arc<EffectDef>, kind: InstanceKind, config: &MixerConfig) -> Option<Self> {
+        let (sample_rate, buffer_size) = (config.sample_rate, config.buffer_size);
+        let channels = config.output_channels();
+        if channels != 2 && !LAYOUT_SAID.swap(true, Ordering::Relaxed) {
+            // Plugins were measured on a stereo output only (tests/projects/audiospatializer).
+            tracing::warn!(
+                "Unbound: native audio spatializer and ambisonic decoder plugins are measured \
+                 on a stereo output only; on this {channels}-channel output a spatializer \
+                 processes the front pair and a decoder writes the channels it is given, \
+                 which may differ from Unity"
+            );
+        }
         let mut spatializer_data = (kind == InstanceKind::Spatializer)
             .then(|| Box::new(UnityAudioSpatializerData::default()));
         let mut ambisonic_data =
@@ -461,6 +475,11 @@ impl PluginInstance {
             // SAFETY: `state` and its sub-structs are initialized and heap-pinned for the call.
             let res = unsafe { create(state.as_mut() as *mut UnityAudioEffectState) };
             if res != UNITY_AUDIODSP_OK {
+                tracing::warn!(
+                    "Unbound: native audio plugin '{}' failed to create an instance (result {res}); \
+                     the source plays without it",
+                    def.name
+                );
                 return None;
             }
         }
