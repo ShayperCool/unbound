@@ -4,9 +4,10 @@
     "python3 tests/projects/jointprojection/articulations.py gate tree-$$ --profile articulation-tree",
     "python3 tests/projects/jointprojection/articulations.py gate axes-$$ --profile articulation-axes",
     "python3 tests/projects/jointprojection/articulations.py gate ownership-$$ --profile articulation-ownership",
-    "python3 tests/projects/jointprojection/articulations.py gate settings-$$ --profile articulation-settings"
+    "python3 tests/projects/jointprojection/articulations.py gate settings-$$ --profile articulation-settings",
+    "python3 tests/projects/jointprojection/articulations.py gate runtime-$$ --profile articulation-runtime"
   ],
-  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings))?: .*",
+  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime))?: .*",
   "engine_paths": [
     "managed/UnityEngine/Physics/Joints.cs",
     "managed/UnityEngine/Physics/ArticulationBody.cs",

@@ -60,3 +60,9 @@ a fixed tree's total degrees of freedom, and a scaled anchor after re-enabling m
 The `articulation-settings` profile covers disabled and re-enabled ancestors, reparenting,
 movable-base degrees of freedom, solver iteration settings shared across a tree, live
 changes during a fall and angular damping after a rigidbody impact.
+
+The `articulation-runtime` profile pins and releases a moving base, checks explicit scaled
+anchors before and after a live edit, and observes collider owners while enabled or disabled.
+It records the nonconvex mesh case and checks the physical effects of mass, joint friction and
+solver iterations during motion. The ownership profile also checks signed collision velocities
+and body IDs delivered by both public contact events.
