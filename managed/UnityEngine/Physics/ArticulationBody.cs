@@ -225,6 +225,7 @@ namespace UnityEngine
 
         void JointFramesChanged()
         {
+            if (m_Link == 0) return;
             m_JointFramesDirty = true;
             SimulationSettingsChanged();
         }
@@ -259,6 +260,14 @@ namespace UnityEngine
             if (m_Space is not { } space) return;
             m_SimulationSettingsDirty = true;
             space.ArticulationSettingsDirty = true;
+        }
+
+        internal void SetNativeLink(ulong link)
+        {
+            // A new link starts with the current definition. Pending updates were for its predecessor.
+            m_Link = link;
+            m_JointFramesDirty = false;
+            m_SimulationSettingsDirty = false;
         }
 
         internal void ApplySimulationSettings()

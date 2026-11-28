@@ -76,7 +76,7 @@ namespace Unbound.Runtime
                     if (ReferenceEquals(body.m_Tree, tree))
                     {
                         body.m_Tree = null;
-                        body.m_Link = 0;
+                        body.SetNativeLink(0);
                     }
             }
             foreach (var body in space.Articulations) body.m_Space = null;
@@ -113,7 +113,7 @@ namespace Unbound.Runtime
             // The source tree still owns its native handles until its shapes have been retired.
             // The component can register in another space before the source flush runs.
             body.m_Tree = null;
-            body.m_Link = 0;
+            body.SetNativeLink(0);
             body.m_ParentBody = null;
             space.ArticulationsDirty = space.StructureDirty = true;
         }
@@ -207,7 +207,7 @@ namespace Unbound.Runtime
                     if (ReferenceEquals(body.m_Tree, tree))
                     {
                         body.m_Tree = null;
-                        body.m_Link = 0;
+                        body.SetNativeLink(0);
                     }
                 s_Space.ArticulationMassDirty = true;
             }
@@ -276,7 +276,7 @@ namespace Unbound.Runtime
             }
             for (int i = 0; i < members.Count; i++)
             {
-                members[i].m_Link = handles[i];
+                members[i].SetNativeLink(handles[i]);
                 s_ByActor[handles[i]] = members[i];
             }
         }
