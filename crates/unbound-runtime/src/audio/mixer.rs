@@ -3869,7 +3869,7 @@ impl Mixer {
                                             offset: block * BLOCK * 2,
                                             channels: layout - 2,
                                         });
-                                        let _ = render_source_one_shots(
+                                        let _ = render_one_shot_voices(
                                             source,
                                             clips,
                                             chunk,
@@ -4681,7 +4681,6 @@ fn render_ambisonic_voice(
         return Some(t0);
     }
     let ch = clip.channels.min(MAX_INPUT_CHANNELS);
-    let frames = clip.frames as f64;
     let step = pitch.step(
         clip.rate,
         out_rate,
@@ -4697,55 +4696,125 @@ fn render_ambisonic_voice(
             return Some(dsp);
         }
         if let Some(out) = out.as_deref_mut() {
-            let input = if let Some(stream) = &mut voice.stream {
-                let i = voice.position.floor();
-                let frac = (voice.position - i) as f32;
-                let i = i as u64;
-                stream.ensure(i + 1, clip, voice.clip, looping, callback);
-                let (first, next) = (stream.frames(i, ch), stream.frames(i + 1, ch));
-                let mut arr = [0.0; MAX_INPUT_CHANNELS];
-                for c in 0..ch {
-                    arr[c] = first[c] + (next[c] - first[c]) * frac;
-                }
-                arr
-            } else {
-                decoded_voice_frame::<MAX_INPUT_CHANNELS>(
-                    clip,
-                    voice.position,
-                    looping,
-                    measured_matrix,
-                    measured_resampling,
-                )
-            };
+            let input = voice_frame(
+                voice,
+                clip,
+                ch,
+                looping,
+                measured_matrix,
+                measured_resampling,
+                callback,
+            );
             let base = f * ch;
             for c in 0..ch {
                 out[base + c] += input[c] * voice.volume_scale;
             }
         }
         voice.rendered = true;
-        if let Some(stream) = &mut voice.stream {
-            voice.position += step.abs();
-            stream.trim(voice.position, clip.channels);
-            if !looping && voice.position + stream.origin as f64 >= frames {
-                return Some(dsp + 1);
-            }
-        } else {
-            voice.position += step;
-            if voice.position >= frames || voice.position < 0.0 {
-                if !looping {
-                    return Some(dsp + 1);
-                }
-                voice.position = voice.position.rem_euclid(frames);
-            }
+        if advance_voice(voice, clip, step, looping) {
+            return Some(dsp + 1);
         }
     }
     None
 }
 
-/// Renders only `source.one_shots` (used when `source.main` already rendered through the
-/// ambisonic decoder).
+/// A voice's input frame at its position: `inputs` channels when wider than stereo, else the
+/// stereo pair (a stream's pair as its reader folds it).
+fn voice_frame(
+    voice: &mut Voice,
+    clip: &Clip,
+    inputs: usize,
+    looping: bool,
+    measured_matrix: bool,
+    measured_resampling: bool,
+    callback: Option<Callback>,
+) -> [f32; MAX_INPUT_CHANNELS] {
+    if let Some(stream) = &mut voice.stream {
+        let i = voice.position.floor();
+        let frac = (voice.position - i) as f32;
+        let i = i as u64;
+        stream.ensure(i + 1, clip, voice.clip, looping, callback);
+        let mut input = [0.0; MAX_INPUT_CHANNELS];
+        if inputs > 2 {
+            let (first, next) = (stream.frames(i, inputs), stream.frames(i + 1, inputs));
+            for (value, (a, b)) in input.iter_mut().zip(first.iter().zip(&next)) {
+                *value = a + (b - a) * frac;
+            }
+        } else {
+            let (l0, r0) = stream.frame(i, clip.channels);
+            let (l1, r1) = stream.frame(i + 1, clip.channels);
+            input[0] = l0 + (l1 - l0) * frac;
+            input[1] = r0 + (r1 - r0) * frac;
+        }
+        input
+    } else if inputs > 2 {
+        decoded_voice_frame::<MAX_INPUT_CHANNELS>(
+            clip,
+            voice.position,
+            looping,
+            measured_matrix,
+            measured_resampling,
+        )
+    } else {
+        let [left, right] = decoded_voice_frame::<2>(
+            clip,
+            voice.position,
+            looping,
+            measured_matrix,
+            measured_resampling,
+        );
+        let mut input = [0.0; MAX_INPUT_CHANNELS];
+        input[0] = left;
+        input[1] = right;
+        input
+    }
+}
+
+/// Moves a voice one output frame on; true when a non-looping voice reached its clip's end.
+fn advance_voice(voice: &mut Voice, clip: &Clip, step: f64, looping: bool) -> bool {
+    let frames = clip.frames as f64;
+    if let Some(stream) = &mut voice.stream {
+        voice.position += step.abs();
+        stream.trim(voice.position, clip.channels);
+        // A non-looping stream ends at the end of the clip.
+        !looping && voice.position + stream.origin as f64 >= frames
+    } else {
+        voice.position += step;
+        if voice.position >= frames || voice.position < 0.0 {
+            if !looping {
+                return true;
+            }
+            voice.position = voice.position.rem_euclid(frames);
+        }
+        false
+    }
+}
+
+/// The gain matrix, its entry count and input width a voice of `clip` mixes with, or None for
+/// an input the mode refuses.
+fn voice_target(gains: &VoiceGains, clip: Option<&Clip>) -> Option<(Matrix, usize, usize)> {
+    if gains.input_mode.rejects(clip) {
+        // Admission and live parameter updates report this on the control thread.
+        // Never render an unsupported six-input voice through the two-input path.
+        None
+    } else if let Some(width) = clip
+        .map(|clip| clip.channels)
+        .filter(|width| *width > 2 && gains.input_mode == InputMode::Measured)
+    {
+        let (matrix, entries) = gains.inputs.matrix(width);
+        Some((matrix, entries, width))
+    } else {
+        Some((
+            gains.matrix(clip.map_or(2, |c| c.channels)),
+            gains.entries,
+            2,
+        ))
+    }
+}
+
+/// Mixes and advances a source's one-shot voices; returns the latest frame one ended at.
 #[allow(clippy::too_many_arguments)]
-fn render_source_one_shots(
+fn render_one_shot_voices(
     source: &mut Source,
     clips: &HashMap<u64, Clip>,
     out: &mut [f32],
@@ -4763,27 +4832,13 @@ fn render_source_one_shots(
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
     source.one_shots.retain_mut(|voice| {
-        let clip = clips.get(&voice.clip);
-        if gains.input_mode.rejects(clip) {
+        let Some((target, entries, inputs)) = voice_target(&gains, clips.get(&voice.clip)) else {
             source.input_rejected = true;
             return false;
-        }
-        let (target, entries, inputs) = if let Some(width) = clip
-            .map(|c| c.channels)
-            .filter(|width| *width > 2 && gains.input_mode == InputMode::Measured)
-        {
-            let (matrix, entries) = gains.inputs.matrix(width);
-            (matrix, entries, width)
-        } else {
-            (
-                gains.matrix(clip.map_or(2, |c| c.channels)),
-                gains.entries,
-                2,
-            )
         };
         let finished = render_voice(
             voice,
-            clip,
+            clips.get(&voice.clip),
             n,
             t0,
             pitch,
@@ -4828,31 +4883,12 @@ fn render_source_voices(
     mut extra: Option<&mut Lanes<'_>>,
 ) -> Option<u64> {
     let mut finished_at: Option<u64> = None;
-    let target_for = |clip: Option<&Clip>| {
-        if gains.input_mode.rejects(clip) {
-            // Admission and live parameter updates report this on the control thread.
-            // Never render an unsupported six-input voice through the two-input path.
-            None
-        } else if let Some(width) = clip
-            .map(|clip| clip.channels)
-            .filter(|width| *width > 2 && gains.input_mode == InputMode::Measured)
-        {
-            let (matrix, entries) = gains.inputs.matrix(width);
-            Some((matrix, entries, width))
-        } else {
-            Some((
-                gains.matrix(clip.map_or(2, |c| c.channels)),
-                gains.entries,
-                2,
-            ))
-        }
-    };
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
     let main_target = source
         .main
         .as_ref()
-        .and_then(|voice| target_for(clips.get(&voice.clip)));
+        .and_then(|voice| voice_target(&gains, clips.get(&voice.clip)));
     if source.main.is_some() && main_target.is_none() {
         source.main = None;
         source.pending_position = 0.0;
@@ -4893,38 +4929,10 @@ fn render_source_voices(
             source.main = None;
         }
     }
-    source.one_shots.retain_mut(|voice| {
-        let Some((target, entries, inputs)) = target_for(clips.get(&voice.clip)) else {
-            source.input_rejected = true;
-            return false;
-        };
-        let finished = render_voice(
-            voice,
-            clips.get(&voice.clip),
-            n,
-            t0,
-            pitch,
-            rate,
-            target,
-            entries,
-            inputs,
-            false,
-            measured_resampling,
-            measured_matrix,
-            audible.then_some(&mut *out),
-            callback,
-            zone_send.as_deref_mut(),
-            extra.as_deref_mut().filter(|_| audible),
-        );
-        if let Some(end) = finished {
-            finished_at = Some(finished_at.map_or(end, |previous| previous.max(end)));
-            if source.component_playback {
-                source.completed_shots.push(source.completion_frontier);
-            }
-        }
-        finished.is_none()
-    });
-    finished_at
+    let shots_end = render_one_shot_voices(
+        source, clips, out, n, t0, pitch, rate, gains, audible, callback, zone_send, extra,
+    );
+    finished_at.max(shots_end)
 }
 
 /// Writes the stereo graph's frames into interleaved frames of `out.len() / (stereo.len() / 2)`
@@ -5330,7 +5338,6 @@ fn render_voice(
     }
     let from = voice.matrix;
     voice.matrix = target;
-    let frames = clip.frames as f64;
     let step = pitch.step(
         clip.rate,
         out_rate,
@@ -5378,44 +5385,16 @@ fn render_voice(
         // output branch below (a zone send's bookkeeping runs above).
         let input = if out.is_none() && voice.stream.is_none() {
             [0.0; MAX_INPUT_CHANNELS]
-        } else if let Some(stream) = &mut voice.stream {
-            let i = voice.position.floor();
-            let frac = (voice.position - i) as f32;
-            let i = i as u64;
-            stream.ensure(i + 1, clip, voice.clip, looping, callback);
-            let mut input = [0.0; MAX_INPUT_CHANNELS];
-            if inputs > 2 {
-                let (first, next) = (stream.frames(i, inputs), stream.frames(i + 1, inputs));
-                for (value, (a, b)) in input.iter_mut().zip(first.iter().zip(&next)) {
-                    *value = a + (b - a) * frac;
-                }
-            } else {
-                let (l0, r0) = stream.frame(i, clip.channels);
-                let (l1, r1) = stream.frame(i + 1, clip.channels);
-                input[0] = l0 + (l1 - l0) * frac;
-                input[1] = r0 + (r1 - r0) * frac;
-            }
-            input
-        } else if inputs > 2 {
-            decoded_voice_frame::<MAX_INPUT_CHANNELS>(
-                clip,
-                voice.position,
-                looping,
-                measured_matrix,
-                measured_resampling,
-            )
         } else {
-            let [left, right] = decoded_voice_frame::<2>(
+            voice_frame(
+                voice,
                 clip,
-                voice.position,
+                inputs,
                 looping,
                 measured_matrix,
                 measured_resampling,
-            );
-            let mut input = [0.0; MAX_INPUT_CHANNELS];
-            input[0] = left;
-            input[1] = right;
-            input
+                callback,
+            )
         };
         if let Some(out) = out.as_deref_mut() {
             let t = (f + 1) as f32 * inv_n;
@@ -5473,21 +5452,8 @@ fn render_voice(
         }
         voice.advance_fade(measured_matrix, entries);
         voice.rendered = true;
-        if let Some(stream) = &mut voice.stream {
-            voice.position += step.abs();
-            stream.trim(voice.position, clip.channels);
-            // A non-looping stream ends at the end of the clip.
-            if !looping && voice.position + stream.origin as f64 >= frames {
-                return Some(dsp + 1);
-            }
-        } else {
-            voice.position += step;
-            if voice.position >= frames || voice.position < 0.0 {
-                if !looping {
-                    return Some(dsp + 1);
-                }
-                voice.position = voice.position.rem_euclid(frames);
-            }
+        if advance_voice(voice, clip, step, looping) {
+            return Some(dsp + 1);
         }
     }
     voice.zone_send.next_at = t0 + n as u64;
