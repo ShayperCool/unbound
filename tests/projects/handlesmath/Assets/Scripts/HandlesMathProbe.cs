@@ -189,8 +189,28 @@ public sealed class HandlesMathProbe : MonoBehaviour
 
         Handles.matrix = Matrix4x4.Scale(new Vector3(2, 0, 4));
         Put("matrix/singular", M(Handles.inverseMatrix));
+        Handles.matrix = Matrix4x4.TRS(new Vector3(1, 2, 3), Quaternion.identity, new Vector3(2, 0, 4));
+        Put("matrix/singularTrs", M(Handles.inverseMatrix));
         Handles.matrix = Matrix4x4.zero;
         Put("matrix/zero", M(Handles.inverseMatrix));
+        var nonAffineDiag = Matrix4x4.identity;
+        nonAffineDiag.m33 = 2f;
+        Handles.matrix = nonAffineDiag;
+        Put("matrix/nonAffineDiag", M(Handles.inverseMatrix));
+        Handles.matrix = Matrix4x4.Perspective(60f, 1f, 0.3f, 1000f);
+        Put("matrix/perspective", M(Handles.inverseMatrix));
+        Handles.matrix = Matrix4x4.Scale(new Vector3(1f, 1f, 1e-5f));
+        Put("matrix/nearSing1e5", M(Handles.inverseMatrix));
+        Handles.matrix = Matrix4x4.Scale(new Vector3(1f, 1f, 2e-6f));
+        Put("matrix/nearSing2e6", M(Handles.inverseMatrix));
+        Handles.matrix = Matrix4x4.Scale(new Vector3(1f, 1f, 5e-7f));
+        Put("matrix/nearSing5e7", M(Handles.inverseMatrix));
+        Handles.matrix = Matrix4x4.Scale(new Vector3(1f, 1f, 1e-7f));
+        Put("matrix/nearSing1e7", M(Handles.inverseMatrix));
+        Handles.matrix = Matrix4x4.Scale(new Vector3(1e-10f, 1e-10f, 1e-10f));
+        Put("matrix/tiny1e10", M(Handles.inverseMatrix));
+        Handles.matrix = Matrix4x4.Scale(new Vector3(1e-20f, 1e-20f, 1e-20f));
+        Put("matrix/tiny1e20", M(Handles.inverseMatrix));
         Handles.matrix = previous;
 
         Put("noCamera", HandleUtility.GetHandleSize(P1), V(HandleUtility.WorldToGUIPoint(P1)),
@@ -230,7 +250,10 @@ public sealed class HandlesMathProbe : MonoBehaviour
             HandleUtility.DistancePointBezier(new Vector3(5, 0, 2), b0, b1, t0, t1),
             HandleUtility.DistancePointBezier(new Vector3(1.37f, 0.91f, 0.12f), b0, b1, t0, t1),
             HandleUtility.DistancePointBezier(new Vector3(3.1f, -0.4f, 0.3f), b0, b1, t0, t1),
-            HandleUtility.DistancePointBezier(new Vector3(2, 1, 0), b0, b0, b0, b0));
+            HandleUtility.DistancePointBezier(new Vector3(2, 1, 0), b0, b0, b0, b0),
+            HandleUtility.DistancePointBezier(new Vector3(1e-4f, 1f, 0f), Vector3.zero, new Vector3(2e-4f, 0f, 0f), new Vector3(6e-5f, 0f, 0f), new Vector3(1.4e-4f, 0f, 0f)),
+            HandleUtility.DistancePointBezier(new Vector3(1e-4f, 1f, 0f), Vector3.zero, new Vector3(2e-4f, 2e-4f, 0f), new Vector3(6e-5f, 6e-5f, 0f), new Vector3(1.4e-4f, 1.4e-4f, 0f)),
+            HandleUtility.DistancePointBezier(new Vector3(1e-5f, 1f, 0f), Vector3.zero, new Vector3(2e-5f, 2e-5f, 0f), new Vector3(6e-6f, 6e-6f, 0f), new Vector3(1.4e-5f, 1.4e-5f, 0f)));
 
         Put("discPoints",
             Try(() => Disc(5, P0, Vector3.up, new Vector3(2, 0, 0), 90, 1.5f)),
@@ -241,7 +264,11 @@ public sealed class HandlesMathProbe : MonoBehaviour
             Try(() => Disc(3, P0, Vector3.up, Vector3.zero, 90, 2)),
             Try(() => Disc(1, P0, Vector3.up, Vector3.right, 90, 2)),
             Try(() => Disc(0, P0, Vector3.up, Vector3.right, 90, 2)),
-            Try(() => { s_DiscPoints.Invoke(null, new object[] { null, P0, Vector3.up, Vector3.right, 90f, 2f }); return "ok"; }));
+            Try(() => { s_DiscPoints.Invoke(null, new object[] { null, P0, Vector3.up, Vector3.right, 90f, 2f }); return "ok"; }),
+            Try(() => Disc(3, Vector3.zero, Vector3.up, new Vector3(5e-6f, 0, 0), 90, 10)),
+            Try(() => Disc(3, Vector3.zero, Vector3.up, new Vector3(5e-7f, 0, 0), 90, 10)),
+            Try(() => Disc(3, Vector3.zero, new Vector3(0, 5e-6f, 0), Vector3.right, 90, 10)),
+            Try(() => Disc(3, Vector3.zero, new Vector3(0, 5e-7f, 0), Vector3.right, 90, 10)));
 
         // CalcLineTranslation and WorldPointToSizedRect work without Event.current.
         Put("calcLine/noCam",
