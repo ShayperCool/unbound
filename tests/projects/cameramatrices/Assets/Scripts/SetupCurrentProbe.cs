@@ -78,7 +78,9 @@ public sealed class SetupCurrentProbe : MonoBehaviour
         Camera.SetupCurrent(second);
         first.Render();
         Row("render/restore-second", Camera.current == second);
+        CullingControl(first, second, visibility);
         ProjectionControl(first);
+        TargetControls(firstTarget, secondTarget);
         Camera.SetupCurrent(first);
         DestroyImmediate(first);
         Row("destroyed/current-null", ReferenceEquals(Camera.current, null));
@@ -114,6 +116,105 @@ public sealed class SetupCurrentProbe : MonoBehaviour
         }
     }
 
+    void CullingControl(Camera first, Camera second, SetupCurrentVisibility visibility)
+    {
+        var called = false;
+        using (var group = new CullingGroup())
+        {
+            group.targetCamera = first;
+            group.SetBoundingSpheres(new[] { new BoundingSphere(Vector3.zero, 1) });
+            group.SetBoundingSphereCount(1);
+            group.onStateChanged = _ =>
+            {
+                called = true;
+                Camera.SetupCurrent(second);
+            };
+            visibility.Trace = () =>
+            {
+                Row("culling/visibility-current", Camera.current == first);
+                Row("culling/visibility-view", GL.modelview == second.worldToCameraMatrix);
+            };
+            first.Render();
+            visibility.Trace = null;
+        }
+        Row("culling/group-called", called);
+    }
+
+    void TargetControls(RenderTexture first, RenderTexture second)
+    {
+        var control = new GameObject("Setup Current Controls").AddComponent<Camera>();
+        control.enabled = false;
+        control.transform.position = new Vector3(0, 0, -7);
+        RenderTexture.active = first;
+        Camera.SetupCurrent(control);
+        Row("target/screen", ReferenceEquals(RenderTexture.active, null));
+        first.Create();
+        second.Create();
+        control.SetTargetBuffers(first.colorBuffer, first.depthBuffer);
+        Camera.SetupCurrent(control);
+        Row("target/buffer-bound", RenderTexture.active == first);
+        Row("target/buffer-null", ReferenceEquals(RenderTexture.active, null));
+        var depth = new RenderTexture(64, 64, 24, RenderTextureFormat.Depth);
+        depth.Create();
+        RenderTexture.active = first;
+        GL.Clear(false, true, Color.black);
+        RenderTexture.active = second;
+        GL.Clear(false, true, Color.black);
+        control.SetTargetBuffers(new[] { first.colorBuffer, second.colorBuffer }, depth.depthBuffer);
+        Camera.SetupCurrent(control);
+        Row("target/multiple-active-first", RenderTexture.active == first);
+        GL.Clear(false, true, Color.green);
+        GL.Flush();
+        var colors = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+        ReadColor(first, "target/multiple-first");
+        ReadColor(second, "target/multiple-second");
+        DestroyImmediate(colors);
+        DestroyImmediate(depth);
+        RenderTexture.active = second;
+        control.targetTexture = first;
+        control.orthographic = true;
+        control.orthographicSize = 2;
+        control.aspect = 1;
+        control.rect = new Rect(0f, 0f, .5f, 1f);
+        var sample = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+        var material = new Material(Shader.Find("Hidden/Internal-Colored"));
+        material.SetInt("_Cull", 0);
+        material.SetInt("_ZWrite", 0);
+        RenderTexture.active = first;
+        GL.Clear(true, true, Color.black);
+        RenderTexture.active = second;
+        GL.Viewport(new Rect(0, 0, second.width, second.height));
+        Camera.SetupCurrent(control);
+        material.SetPass(0);
+        GL.Begin(GL.TRIANGLES);
+        GL.Color(Color.white);
+        GL.Vertex3(-1f, -1f, 0);
+        GL.Vertex3(1f, -1f, 0);
+        GL.Vertex3(0f, 1f, 0);
+        GL.End();
+        GL.Flush();
+        RenderTexture.active = first;
+        Row("target/viewport-left", Sample(16));
+        Row("target/viewport-center", Sample(32));
+        Camera.SetupCurrent(null);
+        DestroyImmediate(material);
+        DestroyImmediate(sample);
+        DestroyImmediate(control.gameObject);
+
+        void ReadColor(RenderTexture texture, string key)
+        {
+            RenderTexture.active = texture;
+            colors.ReadPixels(new Rect(0, 0, 1, 1), 0, 0);
+            Row(key, colors.GetPixel(0, 0).g > .9f);
+        }
+
+        bool Sample(int x)
+        {
+            sample.ReadPixels(new Rect(x, 32, 1, 1), 0, 0);
+            return sample.GetPixel(0, 0).r > .9f;
+        }
+    }
+
     void ProjectionControl(Camera camera)
     {
         var saved = RenderTexture.active;
@@ -129,13 +230,24 @@ public sealed class SetupCurrentProbe : MonoBehaviour
         camera.targetTexture = capture;
         Row("projection/wide-center", DrawsAtSample(2));
         Row("projection/narrow-center", DrawsAtSample(.5f));
+        var destroyed = new GameObject("Destroyed Camera Argument").AddComponent<Camera>();
+        DestroyImmediate(destroyed.gameObject);
+        Row("projection/null-choice", DrawsAtSample(2, () => ClearWith(null, "projection/null")));
+        Row("projection/destroyed-choice", DrawsAtSample(2, () => ClearWith(destroyed, "projection/destroyed")));
         camera.targetTexture = previousTarget;
         RenderTexture.active = saved;
         DestroyImmediate(material);
         DestroyImmediate(sample);
         DestroyImmediate(capture);
 
-        bool DrawsAtSample(float size)
+        void ClearWith(Camera choice, string key)
+        {
+            Camera.SetupCurrent(choice);
+            Row(key + "-target-null", ReferenceEquals(RenderTexture.active, null));
+            Row(key + "-camera-null", ReferenceEquals(Camera.current, null));
+        }
+
+        bool DrawsAtSample(float size, Action afterSetup = null)
         {
             camera.orthographicSize = size;
             RenderTexture.active = capture;
@@ -144,7 +256,9 @@ public sealed class SetupCurrentProbe : MonoBehaviour
             GL.LoadIdentity();
             GL.LoadProjectionMatrix(Matrix4x4.identity);
             Camera.SetupCurrent(camera);
-            if (size == 2) Row("projection/bound-camera-target", RenderTexture.active == capture);
+            if (size == 2 && afterSetup == null)
+                Row("projection/bound-camera-target", RenderTexture.active == capture);
+            afterSetup?.Invoke();
             RenderTexture.active = capture;
             material.SetPass(0);
             GL.Begin(GL.TRIANGLES);
