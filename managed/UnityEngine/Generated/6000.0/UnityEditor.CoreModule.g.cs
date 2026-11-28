@@ -25284,7 +25284,6 @@ namespace UnityEditor.AssetImporters
     }
     unsafe partial class ScriptedImporter
     {
-        [global::Unbound.Stub] public virtual bool SupportsRemappedAssetType(global::System.Type type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.ScriptedImporter.SupportsRemappedAssetType"); return default; }
         [global::Unbound.Stub] internal static void RegisterScriptedImporters() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetImporters.ScriptedImporter.RegisterScriptedImporters"); }
     }
     unsafe partial class ScriptedImporterAttribute
@@ -42332,7 +42331,6 @@ namespace UnityEditor.SpeedTree.Importer
     }
     unsafe partial class SpeedTree9Importer
     {
-        [global::Unbound.Stub] public override bool SupportsRemappedAssetType(global::System.Type type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SpeedTree.Importer.SpeedTree9Importer.SupportsRemappedAssetType"); return default; }
         [global::Unbound.Stub] internal void RegenerateMaterials() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SpeedTree.Importer.SpeedTree9Importer.RegenerateMaterials"); }
         [global::Unbound.Stub] internal bool SearchAndRemapMaterials(string materialFolderPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SpeedTree.Importer.SpeedTree9Importer.SearchAndRemapMaterials"); return default; }
         [global::Unbound.Stub] internal string GetMaterialFolderPath() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SpeedTree.Importer.SpeedTree9Importer.GetMaterialFolderPath"); return default; }

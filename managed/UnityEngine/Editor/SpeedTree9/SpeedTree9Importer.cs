@@ -32,6 +32,8 @@ namespace UnityEditor.SpeedTree.Importer
 
         public SpeedTree9Importer() { }
 
+        public override bool SupportsRemappedAssetType(Type type) => true;
+
         /// <summary>The pipeline's SpeedTree 9 shader, else the built-in one.</summary>
         internal static bool TryGetShaderForCurrentRenderPipeline(out Shader shader)
         {
