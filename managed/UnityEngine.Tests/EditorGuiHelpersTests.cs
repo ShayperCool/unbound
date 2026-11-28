@@ -267,6 +267,10 @@ namespace UnityEngine.Tests
                     Assert.Equal("DynB", locText1.tooltip);
                     Assert.NotSame(locText1, locText2);
 
+                    var locNullTip = (GUIContent)callText.Invoke(null, new object[] { "DynNullTip", null, null })!;
+                    Assert.Equal("DynNullTip", locNullTip.text);
+                    Assert.Equal("", locNullTip.tooltip);
+
                     var locTemp = (GUIContent[])callTemp.Invoke(null, new object[] { new[] { "DX" }, new[] { "DTX" } })!;
                     Assert.Equal("DTX", locTemp[0].tooltip);
 
@@ -282,6 +286,24 @@ namespace UnityEngine.Tests
                     Assert.Same(offText1, offText2);
                 }
                 finally { LocalizationDatabase.enableEditorLocalization = origLoc; }
+
+                // IconContent caches by name, logs missing icons once, throws on null key, and supports generic <T>.
+                var icCached1 = EditorGUIUtility.IconContent("Transform Icon", "|CachedTip");
+                var icCached2 = EditorGUIUtility.IconContent("Transform Icon");
+                Assert.Same(icCached1, icCached2);
+                Assert.Equal("CachedTip", icCached2.tooltip);
+                Assert.Throws<ArgumentNullException>(() => EditorGUIUtility.IconContent((string)null));
+                int beforeIcMiss = capture.Lines.Count;
+                var icMiss1 = EditorGUIUtility.IconContent("__NoSuchCachedIcon_Test__");
+                var icMiss2 = EditorGUIUtility.IconContent("__NoSuchCachedIcon_Test__");
+                Assert.Same(icMiss1, icMiss2);
+                Assert.Equal(beforeIcMiss + 1, capture.Lines.Count);
+                var icSilent = EditorGUIUtility.IconContent("__NoSuchSilentIcon_Test__", "|SilentTip", false);
+                Assert.Equal("SilentTip", icSilent.tooltip);
+                Assert.Equal(beforeIcMiss + 1, capture.Lines.Count);
+                var icGeneric = EditorGUIUtility.IconContent<Transform>("|GenIconTip");
+                Assert.NotNull(icGeneric.image);
+                Assert.Equal("GenIconTip", icGeneric.tooltip);
 
                 // HiDPI pixelsPerPoint > 1 emits Stubs.Ignored notice in LoadIcon.
                 float origPpp = GUIUtility.pixelsPerPoint;
@@ -511,6 +533,7 @@ namespace UnityEngine.Tests
                     "UnityEditor.EditorGUIUtility.LightenColor",
                     "UnityEditor.EditorGUIUtility.TextContentWithIcon",
                     "UnityEditor.EditorGUIUtility.GetNameAndTooltipString",
+                    "UnityEditor.EditorGUIUtility.IconContent",
                 };
                 foreach (var k in keys) Unbound.Runtime.Stubs.Forget(k);
                 try
@@ -525,6 +548,7 @@ namespace UnityEngine.Tests
                     Assert.Equal(default, EditorGUIUtility.LightenColor(Color.red));
                     Assert.Null(EditorGUIUtility.TextContentWithIcon("A|B", "Transform Icon"));
                     Assert.Empty(EditorGUIUtility.GetNameAndTooltipString("A|B"));
+                    Assert.Null(EditorGUIUtility.IconContent<Transform>("|Tip"));
                     foreach (var k in keys)
                         Assert.Contains(capture.Lines, l => l.Contains(k + " is not implemented yet"));
                 }

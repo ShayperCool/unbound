@@ -1382,30 +1382,57 @@ namespace UnityEditor
         // GUI starts without one (Unity's HostView.OldOnGUI resets the GUI state).
         internal static float s_CurrentViewWidth;
 
-        public static GUIContent IconContent(string name) => IconContent(name, (string)null);
+        public static GUIContent IconContent(string name) => IconContent(name, null, true);
 
         /// <summary>A built-in or project editor icon (the pro skin's "d_" ones first; a name none
         /// has logs an error); <paramref name="text"/> is parsed for a "|tooltip" suffix on 6000.0.</summary>
-        public static GUIContent IconContent(string name, string text)
+        public static GUIContent IconContent(string name, string text) => IconContent(name, text, true);
+
+        internal static GUIContent IconContent(string name, bool logError) => IconContent(name, null, logError);
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
+        internal static GUIContent IconContent(string name, string text, bool logError)
         {
             if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
-                return new GUIContent { image = EditorIcons.Load(name, logError: true) };
-            var gc = new GUIContent { image = LoadIconRequired(name) };
+                return new GUIContent { image = EditorIcons.Load(name, logError) };
+            if (name == null) throw new ArgumentNullException("key", "Key cannot be null.");
+            if (s_IconGUIContents.TryGetValue(name, out var gc))
+                return gc;
+            gc = new GUIContent();
             if (text != null)
             {
                 var parts = GetNameAndTooltipString(text);
                 if (parts[2] != null) gc.tooltip = parts[2];
             }
+            gc.image = logError ? LoadIconRequired(name) : LoadIcon(name);
+            s_IconGUIContents[name] = gc;
             return gc;
         }
 
-        internal static GUIContent IconContent(string name, bool logError) =>
-            new GUIContent
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
+        internal static GUIContent IconContent<T>(string text = null) where T : Object
+        {
+            if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
             {
-                image = Unbound.Runtime.Compat.EditorGuiHelpersMeasured
-                    ? (logError ? LoadIconRequired(name) : LoadIcon(name))
-                    : EditorIcons.Load(name, logError),
-            };
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.IconContent");
+                return default;
+            }
+            return IconContent(FindTexture(typeof(T)), text);
+        }
+
+        static GUIContent IconContent(Texture icon, string text)
+        {
+            if (text != null && s_IconGUIContents.TryGetValue(text, out var gc))
+                return gc;
+            gc = new GUIContent { image = icon };
+            if (text != null)
+            {
+                var parts = GetNameAndTooltipString(text);
+                if (parts[2] != null) gc.tooltip = parts[2];
+                s_IconGUIContents[text] = gc;
+            }
+            return gc;
+        }
 
         public static Texture2D FindTexture(string name) => EditorIcons.Find(name);
 
