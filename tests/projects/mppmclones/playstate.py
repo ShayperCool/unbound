@@ -43,6 +43,92 @@ def configure_pipeline(project):
     (project / manifest).write_text(json.dumps(packages, indent=2) + "\n")
 
 
+def configure_play_options(project, options):
+    settings = project / "ProjectSettings/EditorSettings.asset"
+    text = settings.read_text()
+    original = "  m_EnterPlayModeOptions: 0\n"
+    if text.count(original) != 1:
+        raise RuntimeError("expected the fixture's default Enter Play Mode options")
+    settings.write_text(text.replace(original, f"  m_EnterPlayModeOptions: {options}\n"))
+
+
+def configure_callback_pipeline(project):
+    path = project / "ProjectSettings/GraphicsSettings.asset"
+    text = path.read_text()
+    original = "  m_CustomRenderPipeline: {fileID: 0}"
+    if text.count(original) != 1:
+        raise RuntimeError("expected the fixture's built-in render pipeline setting")
+    path.write_text(text.replace(
+        original, "  m_CustomRenderPipeline: {fileID: 11400000, guid: 2ca9a61deaf94702ace8fc127310c48d, type: 2}"
+    ))
+
+
+def edit_entry_case(label, case, native):
+    out, project = prepare(f"{label}-{case}", native)
+    capture = out / "edit-entry.txt"
+    logpath = out / ("editor.log" if native else "engine.log")
+    env = {"MPPM_EDIT_ENTRY_MODE": case, "MPPM_EDIT_ENTRY_OUT": str(capture)}
+    if case == "pipeline":
+        configure_callback_pipeline(project)
+    configure_play_options(project, 3 if case == "dirty" else 1)
+    if native:
+        job = editor_runner.EditorJob(
+            project, logpath, out, batch=True, graphics=True, env=env,
+            label=f"mppmclones-{label}-{case}", progress_files=[capture],
+            progress_timeout=120, timeout=240,
+        )
+        print(editor_runner.summary(editor_runner.run(job)))
+        if problem := editor_runner.result_problem(out, gpu=True):
+            raise RuntimeError(problem)
+    else:
+        args = []
+        if case == "dirty":
+            args = ["--virtual-player", "2"]
+            env["MPPM_EDIT_ENTRY_CHECK_STOP"] = "1"
+        else:
+            args = ["--", "--virtual-project-clone", "-editor-mode", "com.unity.mppm.clone"]
+        with logpath.open("w") as log:
+            subprocess.run(
+                [str(value_probe.LAUNCHER), "--kind", "engine-gpu", "timeout", "120",
+                 value_probe.engine_cli(), "--project-data", str(out / "data"), "run",
+                 "-p", str(project), "--headless", "10000000", "--size", "320x240",
+                 "--no-watch", *args],
+                env=dict(os.environ, **env), stdout=log, stderr=subprocess.STDOUT, check=True,
+            )
+    print(capture)
+    rows = capture.read_text().splitlines()
+    if rows[-1:] != ["complete=True"]:
+        raise RuntimeError(f"incomplete Edit entry capture in {out}")
+    return rows
+
+
+def check_edit_entry(label):
+    if sys.platform != "linux":
+        print("mppmclones Edit entry: virtual players are Linux-only")
+        return 0
+    expected = {
+        case: (REFERENCE / f"editor-entry-{case}.txt").read_text().splitlines()
+        for case in ("pipeline", "dirty")
+    }
+    expected["dirty"][-1:-1] = [
+        "dirty.afterStopRequest.playing=True",
+        "dirty.afterStopRequest.sceneObject=True",
+    ]
+    expected["missing"] = [
+        "missing.playing=False", "missing.scene=Assets/Scenes/Probe.unity",
+        "missing.sceneObject=True", "complete=True",
+    ]
+    checks = differences = 0
+    for case, want in expected.items():
+        got = edit_entry_case(label, case, native=False)
+        checks += len(want)
+        if got != want:
+            print(f"{case}: expected {want!r}, observed {got!r}")
+            differences += 1
+    print(f"mppmclones Edit entry: {checks} checks, {differences} cases differ")
+    return 1 if differences else 0
+
+
 def record(label, lifecycle=False):
     out, project = prepare(label, native=True)
     capture = out / "editor-controls.txt"
@@ -81,12 +167,7 @@ def workflow_traces(out):
 def workflow(label, native):
     out, project = prepare(label, native)
     configure_pipeline(project)
-    settings = project / "ProjectSettings/EditorSettings.asset"
-    options = settings.read_text()
-    original = "  m_EnterPlayModeOptions: 0\n"
-    if options.count(original) != 1:
-        raise RuntimeError("expected the fixture's default Enter Play Mode options")
-    settings.write_text(options.replace(original, "  m_EnterPlayModeOptions: 1\n"))
+    configure_play_options(project, 1)
     env = {"MPPM_PLAYSTATE_OUT": str(out)}
     if native:
         job = editor_runner.EditorJob(
@@ -129,6 +210,8 @@ def expected_workflow():
         "stop.outgoing.scene": editor["stop.outgoing.scene"],
         "play.awoke": lifecycle["play.awoke"].lower(),
         "play.pipeline": pipeline,
+        "play.initializers": lifecycle["play.initializers"],
+        "play.initializersAtAwake": lifecycle["play.initializersAtAwake"],
         "stop.unpause.scene": editor["stop.unpause.scene"],
         "stop.unpause.playing": "false",
         "stop.edit.hadUnpaused": "true",
@@ -145,7 +228,8 @@ def expected_workflow():
         rows[phase + ".scene"] = editor["stopped.scene"] if stopped else editor["edit.initial.scene"]
     return {
         "main.txt": {**rows, "stop.additive.restored": lifecycle["stop.additive.restored"].lower()},
-        "clone.txt": {"initial.playing": "false", **rows},
+        "clone.txt": {"initial.playing": "false",
+                      "play.additive.loaded": lifecycle["play.additive.loaded"].lower(), **rows},
     }
 
 
@@ -191,7 +275,9 @@ def check_ordinary_stop(label):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["record", "record-lifecycle", "record-workflow", "check-workflow", "check-ordinary-stop"])
+    parser.add_argument("mode", choices=["record", "record-lifecycle", "record-workflow", "record-edit-entry",
+                                         "check-workflow", "check-ordinary-stop", "check-edit-entry"])
+    parser.add_argument("--case", choices=["pipeline", "dirty"])
     parser.add_argument("--label", required=True)
     args = parser.parse_args()
     if Path(args.label).name != args.label or args.label in ("", ".", ".."):
@@ -201,6 +287,12 @@ if __name__ == "__main__":
     elif args.mode == "record-workflow":
         out, _ = workflow(args.label, native=True)
         print(out)
+    elif args.mode == "record-edit-entry":
+        if args.case is None:
+            parser.error("record-edit-entry requires --case")
+        edit_entry_case(args.label, args.case, native=True)
+    elif args.mode == "check-edit-entry":
+        sys.exit(check_edit_entry(args.label))
     elif args.mode == "check-workflow":
         sys.exit(check_workflow(args.label))
     else:

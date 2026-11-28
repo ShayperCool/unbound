@@ -41,7 +41,7 @@ internal static class MppmPlayStateProbe
 
     static void ObservePlayState(PlayModeStateChange state)
     {
-        if (!IsClone && !s_OpenedEditSetup && state == PlayModeStateChange.ExitingEditMode)
+        if (!s_OpenedEditSetup && state == PlayModeStateChange.ExitingEditMode)
         {
             s_OpenedEditSetup = true;
             EditorSceneManager.OpenScene(AdditiveScenePath, OpenSceneMode.Additive);
@@ -75,6 +75,10 @@ internal static class MppmPlayStateProbe
         var control = UnityEngine.Object.FindFirstObjectByType<MppmLifecycleProbe>();
         Record("play.awoke", control != null && control.AwokeInPlay ? "true" : "false");
         Record("play.pipeline", MppmLifecycleProbe.SceneLoadPipelineTag ?? "");
+        Record("play.initializers", MppmLifecycleProbe.Initializers.ToString());
+        Record("play.initializersAtAwake", control?.InitializersAtAwake.ToString() ?? "");
+        if (IsClone)
+            Record("play.additive.loaded", SceneManager.GetSceneByPath(AdditiveScenePath).isLoaded ? "true" : "false");
     }
 
     static void Tick()

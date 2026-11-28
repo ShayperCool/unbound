@@ -2,9 +2,10 @@
   "commands": [
     "python3 tests/projects/mppmclones/run.py check",
     "python3 tests/projects/mppmclones/playstate.py check-workflow --label workflow-$$",
-    "python3 tests/projects/mppmclones/playstate.py check-ordinary-stop --label ordinary-$$"
+    "python3 tests/projects/mppmclones/playstate.py check-ordinary-stop --label ordinary-$$",
+    "python3 tests/projects/mppmclones/playstate.py check-edit-entry --label edit-entry-$$"
   ],
-  "summary": "mppmclones(?: play state| ordinary Stop)?: .*",
+  "summary": "mppmclones(?: play state| ordinary Stop| Edit entry)?: .*",
   "engine_paths": [
     "crates/unbound-project/src/lib.rs",
     "crates/unbound-compat/src/family.rs",

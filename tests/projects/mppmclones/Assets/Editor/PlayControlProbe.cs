@@ -70,6 +70,9 @@ internal static class PlayControlProbe
                         var control = UnityEngine.Object.FindFirstObjectByType<MppmLifecycleProbe>();
                         Write("play.awoke", control != null && control.AwokeInPlay);
                         Write("play.pipeline", MppmLifecycleProbe.SceneLoadPipelineTag);
+                        Write("play.initializers", MppmLifecycleProbe.Initializers);
+                        Write("play.initializersAtAwake", control?.InitializersAtAwake);
+                        Write("play.additive.loaded", SceneManager.GetSceneByPath(AdditiveScene).isLoaded);
                     }
                     EditorApplication.isPaused = true;
                     s_Frame = Time.frameCount;

@@ -1,0 +1,3 @@
+pipeline.firstEnable.playing=False
+pipeline.editor.playing=False
+complete=True
