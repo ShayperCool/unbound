@@ -530,6 +530,14 @@ MonoBehaviour:
                 Assert.NotNull(savedWithoutEdits);
                 Assert.Contains("m_RemovedComponents: []", savedWithoutEdits);
 
+                // Removing the conflicting added component directly (e.g. RevertAddedComponent / DestroyImmediate)
+                // must record 100003 in m_RemovedComponents rather than resurrecting it on reload.
+                Object.DestroyImmediate(addedComp);
+                var savedAfterRemovingAdded = SceneFiles.Write(scene);
+                Assert.NotNull(savedAfterRemovingAdded);
+                Assert.DoesNotContain("m_RemovedComponents: []", savedAfterRemovingAdded);
+                Assert.Contains("{fileID: 100003, guid: " + prefabGuid + ", type: 3}", savedAfterRemovingAdded);
+
                 // After RevertPrefabInstance restores 100003 and the user explicitly destroys it,
                 // SceneFiles.Write MUST record fileID 100003 in m_RemovedComponents.
                 UnityEditor.PrefabUtility.RevertPrefabInstance(go, UnityEditor.InteractionMode.AutomatedAction);
@@ -541,6 +549,128 @@ MonoBehaviour:
                 Assert.NotNull(savedAfterExplicitRemove);
                 Assert.DoesNotContain("m_RemovedComponents: []", savedAfterExplicitRemove);
                 Assert.Contains("{fileID: 100003, guid: " + prefabGuid + ", type: 3}", savedAfterExplicitRemove);
+            }
+            finally
+            {
+                EditorSession.IsPlaying = prevPlaying;
+                ProjectInfo.ProjectPath = prevProject;
+                AssetDatabaseRuntime.Invalidate(prefabGuid);
+                foreach (var o in prefabFile.Objects.Values.ToArray())
+                    if (o is GameObject pgo) Object.DestroyImmediate(pgo);
+                try { System.IO.Directory.Delete(tempProject, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void EditModeSceneSavePreservesMultipleInsertIndexZeroAddedComponentsOrder()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            const string prefabGuid = "55555555555555555555555555555555";
+            var tempProject = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-dupcomp-idx0-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(tempProject, "Assets"));
+            var prevProject = ProjectInfo.ProjectPath;
+            ProjectInfo.ProjectPath = tempProject;
+
+            var prefabDocs = new List<YDocument>
+            {
+                GameObjectDoc(100001, "Base", new long[] { 100002, 100003 }),
+                TransformDoc(100002, 100001),
+                ScriptDoc(100003, 100001, AllowedGuid, "base_allowed"),
+            };
+            var prefabFile = ObjectGraphBuilder.Build(prefabDocs, "Assets/Base.prefab", prefabGuid, ObjectGraphBuilder.Kind.PrefabAsset, null);
+            AssetDatabaseRuntime.AddLoaded(prefabFile);
+
+            var scene = MakeScene("EditSaveIdx0");
+            var sceneFile = System.IO.Path.Combine(tempProject, scene.Path);
+            System.IO.File.WriteAllText(sceneFile,
+@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &50
+PrefabInstance:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Modification:
+    serializedVersion: 3
+    m_TransformParent: {fileID: 0}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: 100001, guid: 55555555555555555555555555555555, type: 3}
+      insertIndex: 0
+      addedObject: {fileID: 202}
+    - targetCorrespondingSourceObject: {fileID: 100001, guid: 55555555555555555555555555555555, type: 3}
+      insertIndex: 1
+      addedObject: {fileID: 203}
+  m_SourcePrefab: {fileID: 100100000, guid: 55555555555555555555555555555555, type: 3}
+--- !u!1 &100 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 100001, guid: 55555555555555555555555555555555, type: 3}
+  m_PrefabInstance: {fileID: 50}
+  m_PrefabAsset: {fileID: 0}
+--- !u!114 &202
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 44444444444444444444444444444444, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  tagValue: added_x
+--- !u!114 &203
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 44444444444444444444444444444444, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  tagValue: added_y
+");
+            var sceneDocs = new List<YDocument>
+            {
+                PrefabInstanceDoc(50),
+                GameObjectDoc(100, "Inst", new long[] { 202, 203, 101, 102 },
+                    new[] { new[] { AddedEntry(202, insertIndex: 0), AddedEntry(203, insertIndex: 1) } },
+                    prefabInstanceId: 50, sourceFileId: 100001),
+                TransformDoc(101, 100, prefabInstanceId: 50, sourceFileId: 100002),
+                ScriptDoc(102, 100, AllowedGuid, "base_allowed", prefabInstanceId: 50, sourceFileId: 100003),
+                ScriptDoc(202, 100, AllowedGuid, "added_x"),
+                ScriptDoc(203, 100, AllowedGuid, "added_y"),
+            };
+
+            bool prevPlaying = EditorSession.IsPlaying;
+            EditorSession.IsPlaying = false;
+            try
+            {
+                var file = ObjectGraphBuilder.Build(sceneDocs, scene.Path, "eeee", ObjectGraphBuilder.Kind.Scene, scene);
+                scene.IsLoaded = true;
+                SceneRegistry.Loaded.Add(scene);
+                var go = Assert.IsType<GameObject>(file.Objects[100]);
+                scene.Roots.Add(go);
+                scene.FileIds[go] = 100;
+                scene.StrippedIds[go] = 100;
+                scene.FileIds[go.transform] = 101;
+                var allowed = go.GetComponents<AllowedComp>();
+                Assert.Equal(new[] { "added_x", "added_y", "base_allowed" }, allowed.Select(c => c.tagValue).ToArray());
+                scene.FileIds[allowed[0]] = 202;
+                scene.FileIds[allowed[1]] = 203;
+                scene.FileIds[allowed[2]] = 102;
+
+                // Loader and SceneFiles.InOrder must agree on [T, added_x, added_y, base_allowed].
+                var saved = SceneFiles.Write(scene);
+                Assert.NotNull(saved);
+                Assert.Contains("insertIndex: 0", saved);
+                Assert.Contains("insertIndex: 1", saved);
             }
             finally
             {

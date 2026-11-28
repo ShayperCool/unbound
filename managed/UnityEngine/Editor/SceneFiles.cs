@@ -1066,6 +1066,15 @@ namespace Unbound.Runtime
                 }
             }
 
+            static bool HasConflictingAddedComponent(GameObject go, Component sourceComponent)
+            {
+                var sourceType = sourceComponent.GetType();
+                foreach (var c in go.m_Components)
+                    if (c != null && !c.m_Destroyed && PrefabLinks.Of(c) == null && ComponentFactory.Conflicts(sourceType, c.GetType()))
+                        return true;
+                return false;
+            }
+
             /// <summary>The source components the instance's GameObjects lack: the file's entries
             /// for those still missing, then each newly removed one (unmeasured: no measured save
             /// has one), as references to the prefab's components.</summary>
@@ -1079,7 +1088,9 @@ namespace Unbound.Runtime
                     foreach (var sc in sourceGo.m_Components)
                         if (sc != null && !sc.m_Destroyed && PrefabInstances.Counterpart(go, sc, data) == null
                             && m_Locations.TryGet(sc, out var guid, out var fileId, out _)
-                            && (m_Target.Prefab || data.ConflictDroppedSources == null || !data.ConflictDroppedSources.Contains((go, fileId))))
+                            && (m_Target.Prefab || data.ConflictDroppedSources == null
+                                || !data.ConflictDroppedSources.Contains((go, fileId))
+                                || !HasConflictingAddedComponent(go, sc)))
                             removed.Add((fileId, guid));
                 }
                 var list = YText.Seq();
@@ -1189,11 +1200,18 @@ namespace Unbound.Runtime
                         if (!entries.Exists(e => ReferenceEquals(e.Added, o))) placed.Add(o);
                     foreach (var (added, index) in entries)
                     {
-                        int pos = !gameObjects && index >= 0 && placed.Count > 0 && placed[0] is Transform
-                            ? Math.Max(1, index)
-                            : index;
-                        if (pos >= 0 && pos <= placed.Count) placed.Insert(pos, added);
+                        if (index >= 0 && index <= placed.Count) placed.Insert(index, added);
                         else placed.Add(added);
+                    }
+                    if (!gameObjects && placed.Count > 1 && placed[0] is not Transform)
+                    {
+                        int ti = placed.FindIndex(o => o is Transform);
+                        if (ti > 0)
+                        {
+                            var t = placed[ti];
+                            placed.RemoveAt(ti);
+                            placed.Insert(0, t);
+                        }
                     }
                     if (placed.Count != current.Count) return false;
                     for (int i = 0; i < placed.Count; i++)
