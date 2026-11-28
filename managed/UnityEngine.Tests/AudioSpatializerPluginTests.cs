@@ -210,6 +210,71 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void BundleAudioClipReadAppendsAmbisonicSuffixForImporter()
+        {
+            const string file = "CAB-ambi-key-test";
+            var bundle = new AssetBundle { m_NativeId = 777 };
+            var resolver = new LoadedFile { Guid = "bundle:" + file };
+            const string plainKey = "bundle:777/clip.resource:64:256:0";
+            const string ambiKey = plainKey + AudioClip.AmbisonicKeySuffix;
+            m_Backend.Assets[plainKey] = (new AudioClipInfo { Frames = 32, Channels = 2, Frequency = 48000 }, new float[64]);
+            m_Backend.Assets[ambiKey] = (new AudioClipInfo { Frames = 16, Channels = 4, Frequency = 48000, Ambisonic = 1 }, new float[64]);
+
+            AudioClip ambiClip = null, plainClip = null;
+            BundleFiles.Register(bundle, file);
+            try
+            {
+                ambiClip = (AudioClip)Activator.CreateInstance(typeof(AudioClip), nonPublic: true);
+                Assert.True(AssetAdapters.TryRead(ambiClip, TestYaml.DocumentBody(@"
+AudioClip:
+  m_LoadType: 0
+  m_Channels: 4
+  m_Frequency: 48000
+  m_Length: 0.01
+  m_PreloadAudioData: 1
+  m_LoadInBackground: 0
+  m_Ambisonic: 1
+  m_CompressionFormat: 0
+  m_SubsoundIndex: 0
+  m_Resource:
+    m_Source: archive:/CAB-ambi-key-test/clip.resource
+    m_Offset: 64
+    m_Size: 256
+"), resolver));
+                Assert.True(ambiClip.ambisonic);
+                Assert.Equal(AudioDataLoadState.Loaded, ambiClip.loadState);
+                Assert.Equal(16, ambiClip.samples);
+
+                plainClip = (AudioClip)Activator.CreateInstance(typeof(AudioClip), nonPublic: true);
+                Assert.True(AssetAdapters.TryRead(plainClip, TestYaml.DocumentBody(@"
+AudioClip:
+  m_LoadType: 0
+  m_Channels: 2
+  m_Frequency: 48000
+  m_Length: 0.01
+  m_PreloadAudioData: 1
+  m_LoadInBackground: 0
+  m_Ambisonic: 0
+  m_CompressionFormat: 0
+  m_SubsoundIndex: 0
+  m_Resource:
+    m_Source: archive:/CAB-ambi-key-test/clip.resource
+    m_Offset: 64
+    m_Size: 256
+"), resolver));
+                Assert.False(plainClip.ambisonic);
+                Assert.Equal(AudioDataLoadState.Loaded, plainClip.loadState);
+                Assert.Equal(32, plainClip.samples);
+            }
+            finally
+            {
+                if (ambiClip != null) Object.DestroyImmediate(ambiClip);
+                if (plainClip != null) Object.DestroyImmediate(plainClip);
+                BundleFiles.UnregisterForTests(file);
+            }
+        }
+
         sealed class CaptureHandler : ILogHandler
         {
             readonly List<string> m_Logs;

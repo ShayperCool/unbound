@@ -1511,23 +1511,256 @@ mod tests {
             }
         ));
 
-        let mut rendered = vec![0.0; 3072 * 2];
+        let mut rendered = vec![0.0; 2048 * 2];
         for chunk in rendered.chunks_mut(256 * 2) {
             m.render(chunk, 2);
         }
         let buf1_peak = rendered[1024 * 2..2048 * 2]
             .iter()
             .fold(0.0f32, |a, &b| a.max(b.abs()));
-        let buf2_peak = rendered[2048 * 2..3072 * 2]
-            .iter()
-            .fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(
             buf1_peak > 0.05,
             "echo tail must continue through the extra DSP buffer (peak={buf1_peak})"
         );
+        // Re-playing immediately at `end` (t0 = 2048) must start with empty filter histories:
+        // with dry_mix = 0 and delay = 480 samples, the first 480 frames of a fresh playback are
+        // silent unless stale echo history leaked from the previous playback.
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        let mut restart = vec![0.0; 256 * 2];
+        m.render(&mut restart, 2);
+        let restart_peak = restart.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(
-            buf2_peak < 1e-6,
-            "component tail must be cut after the extra DSP buffer (peak={buf2_peak})"
+            restart_peak < 1e-6,
+            "re-playing immediately at chain_tail end must start with empty filter history (peak={restart_peak})"
+        );
+        // Drain the rest of the second playback (plus its tail) with a non-aligned 100-frame
+        // period and confirm both that the tail cuts after `end` and that re-playing right after
+        // the straddling chunk starts clean.
+        let mut tail_check = vec![0.0; 2200 * 2];
+        for chunk in tail_check.chunks_mut(100 * 2) {
+            m.render(chunk, 2);
+        }
+        let past_tail_peak = tail_check[1900 * 2..]
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            past_tail_peak < 1e-6,
+            "component tail must be cut after the extra DSP buffer (peak={past_tail_peak})"
+        );
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        let mut restart_unaligned = vec![0.0; 256 * 2];
+        m.render(&mut restart_unaligned, 2);
+        let restart_unaligned_peak = restart_unaligned
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            restart_unaligned_peak < 1e-6,
+            "re-playing after an unaligned period straddling chain_tail end must start clean (peak={restart_unaligned_peak})"
+        );
+    }
+
+    /// An ambisonic clip paired with PlayOneShot (either started together or triggered mid-drain)
+    /// must drain its queued DSP buffer completely, play the entire one-shot continuously without
+    /// skipping frames, and never replay stale samples after the one-shot finishes.
+    #[test]
+    fn ambisonic_main_with_one_shot_drains_without_drop_or_stale_replay() {
+        use super::super::{
+            Clip, Mixer, MixerConfig, SourceParams,
+            protocol::{AudioSourceCommand, command, source_flags},
+        };
+
+        unsafe extern "C" fn create_ok(s: *mut UnityAudioEffectState) -> i32 {
+            unsafe {
+                (*s).effectdata = std::ptr::null_mut();
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_ambi_w(
+            _: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            let frames = len as usize;
+            let ic = inch.max(1) as usize;
+            let oc = outch.max(1) as usize;
+            for f in 0..frames {
+                let w = unsafe { *inbuf.add(f * ic) };
+                for c in 0..oc {
+                    unsafe {
+                        *outbuf.add(f * oc + c) = if c < 2 { w } else { 0.0 };
+                    }
+                }
+            }
+            UNITY_AUDIODSP_OK
+        }
+
+        static mut DEF: UnityAudioEffectDefinition = unsafe { std::mem::zeroed() };
+        static mut PTR: *mut UnityAudioEffectDefinition = std::ptr::null_mut();
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                DEF.structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEF.paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEF.flags = definition_flags::IS_AMBISONIC_DECODER;
+                DEF.create = Some(create_ok);
+                DEF.process = Some(proc_ambi_w);
+                for (j, &b) in b"OneShotAmbi\0".iter().enumerate() {
+                    DEF.name[j] = b as c_char;
+                }
+                PTR = &raw mut DEF;
+                *out = &raw mut PTR;
+            }
+            1
+        }
+
+        // Case 1 & 2: Play(500-frame ambisonic) + PlayOneShot(3000-frame mono) at t0 = 0, tested
+        // with both aligned 256-frame and straddling 100-frame device periods.
+        for period in [256usize, 100usize] {
+            let mut m = Mixer::new(MixerConfig::default());
+            m.plugins = PluginRegistry::new(String::new(), "OneShotAmbi".into());
+            assert_eq!(
+                unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+                1
+            );
+            let mut ambi_samples = vec![0.0f32; 500 * 4];
+            for f in 0..500 {
+                ambi_samples[f * 4] = 0.5;
+            }
+            let mut ambi = Clip::new(4, 48000, ambi_samples);
+            ambi.ambisonic = true;
+            m.add_clip(1, ambi);
+            m.add_clip(2, Clip::new(1, 48000, vec![0.25; 3000]));
+            m.update_source(
+                10,
+                SourceParams {
+                    clip: 1,
+                    volume: 1.0,
+                    flags: source_flags::SPATIAL_STEREO,
+                    ..Default::default()
+                },
+            );
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                }
+            ));
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PLAY_ONE_SHOT,
+                    clip: 2,
+                    volume_scale: 1.0,
+                    ..Default::default()
+                }
+            ));
+
+            let total_frames = 4400;
+            let mut out = vec![0.0; total_frames * 2];
+            for chunk in out.chunks_mut(period * 2) {
+                m.render(chunk, 2);
+            }
+            // Frames 0..500 carry both ambisonic (0.5) and mono one-shot (~0.177); frames
+            // 500..3000 carry the one-shot alone; frames 3000..4400 must be completely silent
+            // (no dropped frames during 256..1024 and no stale replay after frame 3000).
+            assert!(
+                out[400 * 2] > 0.55,
+                "period={period}: ambisonic clip must not be cut off at frame 256 (sample={})",
+                out[400 * 2]
+            );
+            let min_oneshot = (500..2990)
+                .map(|f| out[f * 2])
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                min_oneshot > 0.1,
+                "period={period}: one-shot must play continuously through 500..2990 (min={min_oneshot})"
+            );
+            let post_peak = out[3010 * 2..].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+            assert!(
+                post_peak < 1e-6,
+                "period={period}: stale ambisonic buffer must not replay after one-shot ends (peak={post_peak})"
+            );
+        }
+
+        // Case 3: PlayOneShot triggered at t0 = 256 while the ambisonic clip's final DSP buffer
+        // is still draining.
+        let mut m = Mixer::new(MixerConfig::default());
+        m.plugins = PluginRegistry::new(String::new(), "OneShotAmbi".into());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+            1
+        );
+        let mut ambi_samples = vec![0.0f32; 500 * 4];
+        for f in 0..500 {
+            ambi_samples[f * 4] = 0.5;
+        }
+        let mut ambi = Clip::new(4, 48000, ambi_samples);
+        ambi.ambisonic = true;
+        m.add_clip(1, ambi);
+        m.add_clip(2, Clip::new(1, 48000, vec![0.25; 3000]));
+        m.update_source(
+            10,
+            SourceParams {
+                clip: 1,
+                volume: 1.0,
+                flags: source_flags::SPATIAL_STEREO,
+                ..Default::default()
+            },
+        );
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        let mut out = vec![0.0; 5120 * 2];
+        m.render(&mut out[..256 * 2], 2);
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 2,
+                volume_scale: 1.0,
+                ..Default::default()
+            }
+        ));
+        for chunk in out[256 * 2..].chunks_mut(256 * 2) {
+            m.render(chunk, 2);
+        }
+        assert!(
+            out[400 * 2] > 0.45,
+            "mid-drain PlayOneShot must not drop remaining ambisonic frames (sample={})",
+            out[400 * 2]
+        );
+        // The one-shot starts at the next DSP buffer boundary (1024) with its measured fade-in
+        // ramp and plays through frame 4023; silence follows with no stale replay.
+        let min_oneshot = (1090..4010)
+            .map(|f| out[f * 2])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            min_oneshot > 0.1,
+            "mid-drain PlayOneShot must play all 3000 frames after drain (min={min_oneshot})"
+        );
+        let post_peak = out[4030 * 2..].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            post_peak < 1e-6,
+            "no stale ambisonic buffer may replay after mid-drain one-shot finishes (peak={post_peak})"
         );
     }
 
