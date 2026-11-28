@@ -87,7 +87,7 @@ namespace UnityEngine
             if (destination == null) return;
             // The Editor's scene picking shader: _SelectionID as it is (no vertex color, alpha
             // kept), opaque, depth tested and written, back faces culled.
-            var shader = Shader.Find("Hidden/OpaqueSelection");
+            var shader = Unbound.Runtime.BuiltinShaders.Internal("Hidden/OpaqueSelection");
             if (shader == null)
             {
                 Unbound.Runtime.Stubs.Ignored("Camera.SubmitRenderRequest", "draws no object ids (the Hidden/OpaqueSelection shader is missing)");

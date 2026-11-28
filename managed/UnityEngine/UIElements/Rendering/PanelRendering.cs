@@ -100,7 +100,7 @@ namespace Unbound.UIElements
             if (s_Masked.TryGetValue((forceGamma, kind, reference), out var m)) return m;
             if (s_MaskedShader == null && !s_MaskedMissing)
             {
-                s_MaskedShader = Shader.Find("Hidden/Unbound/Masked/Hidden/Internal-UIRDefault");
+                s_MaskedShader = BuiltinShaders.Internal("Hidden/Unbound/Masked/Hidden/Internal-UIRDefault");
                 if (s_MaskedShader == null)
                 {
                     s_MaskedMissing = true;

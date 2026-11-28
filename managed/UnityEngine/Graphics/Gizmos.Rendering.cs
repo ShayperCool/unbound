@@ -81,9 +81,19 @@ namespace UnityEngine
         {
             if (!s_Drawing) OutsideCallback();
             if (mesh == null) return;
-            var material = wire
-                ? s_Wire ??= new Material(Shader.Find("Hidden/Editor Gizmo")) { hideFlags = HideFlags.HideAndDontSave }
-                : s_Lit ??= new Material(Shader.Find("Hidden/Editor Gizmo Lit")) { hideFlags = HideFlags.HideAndDontSave };
+            var material = wire ? s_Wire : s_Lit;
+            if (material == null)
+            {
+                string shaderName = wire ? "Hidden/Editor Gizmo" : "Hidden/Editor Gizmo Lit";
+                var gizmoShader = Unbound.Runtime.BuiltinShaders.Internal(shaderName);
+                if (gizmoShader == null)
+                {
+                    Unbound.Runtime.Stubs.Ignored("Gizmos.Draw", $"the Editor gizmo shader '{shaderName}' is not available");
+                    return;
+                }
+                material = new Material(gizmoShader) { hideFlags = HideFlags.HideAndDontSave };
+                if (wire) s_Wire = material; else s_Lit = material;
+            }
             ulong geometry = mesh.Sync(), shader = material.Sync();
             var previous = GfxStream.Current;
             GfxStream.Camera(previous.View, previous.Projection, previous.Flags | GfxStream.CameraGizmoDraw);
