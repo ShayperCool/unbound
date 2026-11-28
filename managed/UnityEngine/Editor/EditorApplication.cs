@@ -178,6 +178,12 @@ namespace UnityEditor
 
         static bool s_StepRequested;
 
+        internal static void ClearPlayModePause()
+        {
+            s_StepRequested = false;
+            isPaused = false;
+        }
+
         /// <summary>Takes a Step request: the paused game runs one frame.</summary>
         internal static bool TakeStep()
         {

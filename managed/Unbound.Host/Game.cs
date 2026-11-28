@@ -361,7 +361,9 @@ public static unsafe class Game
         ProjectInfo.UnboundDirectoryPath = c.ProjectData;
         ProjectInfo.ReadOnly = c.ReadOnly;
         Unbound.EditorProcess.s_CommandLine = c.CommandLine.Count > 0 ? c.CommandLine.ToArray() : null;
-        UnityEditor.VirtualPlayerActivation.Configure(c.VirtualPlayers.Count > 0 ? c.VirtualPlayers.ToArray() : null);
+        UnityEditor.VirtualPlayerActivation.Configure(
+            c.VirtualPlayers.Count > 0 ? c.VirtualPlayers.ToArray() : null,
+            c.EditMode && c.CommandLine.Contains("--virtual-project-clone"));
         UnityEditor.Compilation.CompilationPipeline.s_Compiler = (c.ScriptCompiler.LanguageVersion, c.ScriptCompiler.Arguments.ToArray(), c.ScriptCompiler.Analyzers.ToArray(), c.ScriptCompiler.NetStandard);
         UnityEditor.Compilation.CompilationPipeline.s_CodeOptimization = c.CodeOptimization == "debug"
             ? UnityEditor.Compilation.CodeOptimization.Debug

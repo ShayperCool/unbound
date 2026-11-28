@@ -64,6 +64,21 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SynchronizedPlayModeAppliesOnlyToVirtualPlayerSessionsInTheMeasuredFamily()
+        {
+            using var measured = TestRelease.Pin(TestRelease.Measured);
+            Assert.False(VirtualPlayerActivation.SynchronizesPlayMode);
+            VirtualPlayerActivation.Configure(new[] { "2" });
+            Assert.True(VirtualPlayerActivation.SynchronizesPlayMode);
+            VirtualPlayerActivation.Configure(null, clone: true);
+            Assert.True(VirtualPlayerActivation.SynchronizesPlayMode);
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.False(VirtualPlayerActivation.SynchronizesPlayMode);
+            VirtualPlayerActivation.Configure(null);
+            Assert.False(VirtualPlayerActivation.SynchronizesPlayMode);
+        }
+
+        [Fact]
         public void MissingPackageFailsLoudly()
         {
             VirtualPlayerActivation.Configure(new[] { "2" });

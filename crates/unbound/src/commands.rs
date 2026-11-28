@@ -1635,12 +1635,11 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             "--virtual-player is only supported on Linux until Editor launch interception is implemented on this OS"
         );
     }
-    if !run.virtual_players.is_empty()
-        && run
-            .editor_args
-            .iter()
-            .any(|a| a == "--virtual-project-clone")
-    {
+    let virtual_clone = run
+        .editor_args
+        .iter()
+        .any(|argument| argument == "--virtual-project-clone");
+    if !run.virtual_players.is_empty() && virtual_clone {
         anyhow::bail!("--virtual-player cannot be used inside a virtual project clone");
     }
     let script = parse_script(&run)?;
@@ -1672,7 +1671,13 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         mode: mode(args),
         scene: run.scene,
         simulate_touch: run.simulate_touch,
-        edit_mode: false,
+        edit_mode: !args.player
+            && virtual_clone
+            && project.version.virtual_player_edit_mode()
+            && run
+                .editor_args
+                .windows(2)
+                .any(|pair| pair[0] == "-editor-mode" && pair[1] == "com.unity.mppm.clone"),
         code_optimization: unbound_project::CodeOptimization::at_startup(&command_line),
         command_line,
         player_prefs: run

@@ -181,6 +181,10 @@ namespace Unbound.Runtime
         /// Unity 6000.0.71f1). Other families retain Play-mode-only notifications.</summary>
         internal static bool EditorPauseEventsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Multiplayer Play Mode virtual editors retain their Edit session across Play.
+        /// The virtual-player workflow is measured on Unity 6000.0.71f1 with MPPM 1.5.0.</summary>
+        internal static bool VirtualPlayerPlayModeMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Service-owned preference retention measured by editorservices and analyticssession on 6000.0.71f1.
         /// Other releases keep their previous complete DeleteAll behavior, unmeasured.</summary>
         internal static bool ServicePreferencesPreserved => Family == ReleaseFamily.Unity6000_0;

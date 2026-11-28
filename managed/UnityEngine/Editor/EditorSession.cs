@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
@@ -12,16 +13,13 @@ using Object = UnityEngine.Object;
 namespace Unbound.Runtime
 {
     /// <summary>
-    /// Edit mode and Play mode of Unbound's Editor. `unbound run` starts in Play mode and leaving it
-    /// ends the session; `unbound test` starts in Edit mode, where only the Editor's own updates run
-    /// (no scene plays, scripts without [ExecuteAlways]/[ExecuteInEditMode] are not awakened), and
-    /// editor code enters and leaves Play mode (<c>EditorApplication.isPlaying</c>) as in the
-    /// Editor with "Enter Play Mode Options" skipping the domain reload: the objects of the open
-    /// scenes wake up; on leaving, everything of Play mode is destroyed and an empty scene opens.
+    /// Edit and Play modes of Unbound's Editor. A regular `unbound run` plays until the session ends.
+    /// Editor tests and Multiplayer Play Mode clones start in Edit mode, where only Editor updates
+    /// and scripts that run in Edit mode are active. Play transitions keep the managed domain.
     /// </summary>
     internal static class EditorSession
     {
-        /// <summary>The session started in Edit mode (`unbound test`).</summary>
+        /// <summary>The session started in Edit mode, as a test or virtual player.</summary>
         internal static bool StartedInEditMode;
 
         internal static bool IsPlaying = true;
@@ -113,7 +111,7 @@ namespace Unbound.Runtime
                 s_Request = 0;
                 return;
             }
-            if (!play && !StartedInEditMode)
+            if (!play && !StartedInEditMode && !VirtualPlayerActivation.SynchronizesPlayMode)
             {
                 // Play mode is the whole session: leaving it ends the session.
                 PlayerLoopDriver.RequestQuit(0);
@@ -141,8 +139,33 @@ namespace Unbound.Runtime
             EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingEditMode);
         }
 
+        static SceneSetup[] s_VirtualPlayerEditScenes;
+
+        internal static void RememberVirtualPlayerStartScene(string path)
+        {
+            if (!VirtualPlayerActivation.SynchronizesPlayMode) return;
+            s_VirtualPlayerEditScenes = string.IsNullOrEmpty(path) ? null
+                : new[] { new SceneSetup { path = path, isActive = true, isLoaded = true } };
+        }
+
+        static bool RememberVirtualPlayerEditScenes()
+        {
+            if (!VirtualPlayerActivation.SynchronizesPlayMode) return true;
+            foreach (var scene in SceneRegistry.Loaded)
+            {
+                if (scene.IsDirty || (string.IsNullOrEmpty(scene.Path) && scene.Roots.Count != 0))
+                {
+                    Stubs.NotImplemented("Multiplayer Play Mode restoration of unsaved Edit-mode scenes");
+                    return false;
+                }
+            }
+            s_VirtualPlayerEditScenes = EditorSceneManager.GetSceneManagerSetup();
+            return true;
+        }
+
         static void EnterPlayMode()
         {
+            if (!RememberVirtualPlayerEditScenes()) return;
             Application.Internal_PlayModeStarting();
             // As Direct Play enters it with the domain kept (EditorInitialization.LoadForPlayMode):
             // isPlaying false and isPlayingOrWillChangePlaymode true from here, Play mode's atlases
@@ -1309,7 +1332,16 @@ namespace Unbound.Runtime
             if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
             DestroyPlayModeObjects();
             EndLeavingPlayMode();
-            SceneRegistry.ResetToUntitled();
+            var setup = s_VirtualPlayerEditScenes;
+            s_VirtualPlayerEditScenes = null;
+            if (setup is { Length: > 0 })
+            {
+                SceneRegistry.ClearPlayModeScenes();
+                EditorSceneManager.OpenSceneSetup(setup);
+            }
+            else SceneRegistry.ResetToUntitled();
+            // The unpause subscriber observes the Edit scene (tests/projects/mppmclones).
+            if (VirtualPlayerActivation.SynchronizesPlayMode) EditorApplication.ClearPlayModePause();
             EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.EnteredEditMode);
         }
 

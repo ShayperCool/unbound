@@ -25,8 +25,8 @@ pub struct GameOptions {
     pub scene: Option<String>,
     /// Turn the left mouse button into a touch, for mobile games.
     pub simulate_touch: bool,
-    /// Start the Editor in Edit mode (no scene is played; editor code runs its updates), as
-    /// `unbound test` does; Play mode otherwise.
+    /// Start the Editor in Edit mode, as `unbound test` and virtual players do.
+    /// Editor callbacks run while the scene waits for Play mode.
     pub edit_mode: bool,
     /// The Editor's command line as editor code reads it (`Environment.GetCommandLineArgs`):
     /// Unity's executable and options. Empty: just the executable.
