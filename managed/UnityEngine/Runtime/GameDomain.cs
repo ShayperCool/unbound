@@ -371,7 +371,15 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(qualifiedName)) return null;
             var resolved = Type.GetType(
                 qualifiedName,
-                assemblyResolver: name => Find(name.Name) ?? (s_Context != null && s_Context.Has(name.Name) ? s_Context.LoadFromAssemblyName(new AssemblyName(name.Name)) : null),
+                assemblyResolver: name =>
+                {
+                    if (Find(name.Name) is { } loaded) return loaded;
+                    if (s_Context != null && s_Context.Has(name.Name))
+                        return s_Context.LoadFromAssemblyName(new AssemblyName(name.Name));
+                    if (s_FacadeContext?.TryResolveForGame(name) is { } facade) return facade;
+                    try { return Assembly.Load(name); }
+                    catch (Exception) { return null; }
+                },
                 typeResolver: (asm, typeName, ignoreCase) => asm != null ? asm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase) : Type.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase),
                 throwOnError: false);
             return resolved ?? Type.GetType(qualifiedName, throwOnError: false);

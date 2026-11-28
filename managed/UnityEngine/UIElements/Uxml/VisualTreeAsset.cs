@@ -565,6 +565,14 @@ namespace Unbound.UIElements
     {
         static readonly Dictionary<string, Type> s_Types = new Dictionary<string, Type>();
 
+        internal static void ClearDomainCaches()
+        {
+            s_Types.Clear();
+            s_ObjectTypes.Clear();
+            s_Properties.Clear();
+            s_ComponentFieldIndex.Clear();
+        }
+
         internal static void ApplyClassesAndSheets(UxmlNode node, VisualElement element)
         {
             var classes = node.Attr("class");

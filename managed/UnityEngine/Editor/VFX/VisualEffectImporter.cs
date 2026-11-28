@@ -129,7 +129,10 @@ namespace Unbound.Runtime
             // The asset is what the import makes: the file's own objects are its source.
             file.SourceObjects = new HashSet<Object>(contents, ReferenceEqualityComparer.Instance) { resource };
             if (main is VisualEffectAsset asset) Build(resource, asset, file, null);
-            NotifyImported(info.Path);
+            // Compiling an unloaded graph on first load replays the package's sanitize/reimport
+            // hook; silence SessionImports so an on-demand Play-mode load does not report a
+            // session import to unrelated OnPostprocessAllAssets listeners.
+            using (SessionImports.Muted()) NotifyImported(info.Path);
             return file;
         }
 

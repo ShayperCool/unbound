@@ -83,5 +83,28 @@ namespace UnityEngine
                     s_OrderBlocks[i].callback?.Invoke();
             }
         }
+
+        internal static void RemoveDomainCallbacks(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            lock (s_OrderBlocks)
+            {
+                for (int i = s_OrderBlocks.Count - 1; i >= 0; i--)
+                {
+                    var block = s_OrderBlocks[i];
+                    if (block.callback == null) continue;
+                    UnityAction kept = null;
+                    bool changed = false;
+                    foreach (UnityAction item in block.callback.GetInvocationList())
+                    {
+                        if (Unbound.Runtime.GameDomain.BelongsTo(item, oldContext)) { changed = true; continue; }
+                        kept += item;
+                    }
+                    if (!changed) continue;
+                    if (kept == null) s_OrderBlocks.RemoveAt(i);
+                    else { block.callback = kept; s_OrderBlocks[i] = block; }
+                }
+            }
+        }
     }
 }

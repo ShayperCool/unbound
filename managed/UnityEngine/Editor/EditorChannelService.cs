@@ -81,6 +81,19 @@ namespace UnityEditor.MPE
     {
         internal static Dictionary<int, List<Action<int, byte[]>>> s_Handlers = new Dictionary<int, List<Action<int, byte[]>>>();
 
+        internal static void RemoveDomainHandlers(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_Handlers.Count == 0) return;
+            List<int> empty = null;
+            foreach (var pair in s_Handlers)
+            {
+                pair.Value.RemoveAll(h => GameDomain.BelongsTo(h, oldContext));
+                if (pair.Value.Count == 0) (empty ??= new List<int>()).Add(pair.Key);
+            }
+            if (empty != null)
+                foreach (var id in empty) s_Handlers.Remove(id);
+        }
+
         /// <summary>The seed of the service's channel ids (measured: tests/projects/editorchannels mpe.id.*).</summary>
         const uint ChannelIdSeed = 0x8F37154B;
 

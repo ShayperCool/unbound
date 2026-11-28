@@ -252,12 +252,15 @@ namespace Unbound.Runtime
 
         /// <summary>Serializes a loaded YAML asset's current in-memory objects over its file text;
         /// null when the file is not in Unity's text serialization.</summary>
-        internal static string SerializeYaml(string filePath, string assetPath, LoadedFile loaded, List<Object> dirty)
+        internal static string SerializeYaml(string filePath, string assetPath, LoadedFile loaded, List<Object> dirty, bool forDomainReload = false)
         {
             var docs = TextDocuments(File.ReadAllText(filePath), loaded.Objects, dirty);
             if (docs == null)
             {
-                Debug.LogError($"Unbound: {assetPath} is not saved: Unbound writes Unity's text serialization only, and this file is not in it.");
+                if (forDomainReload)
+                    Debug.LogError($"Unbound: {assetPath} is not preserved across reload: Unbound writes Unity's text serialization only, and this file is not in it.");
+                else
+                    Debug.LogError($"Unbound: {assetPath} is not saved: Unbound writes Unity's text serialization only, and this file is not in it.");
                 return null;
             }
             var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
@@ -272,9 +275,19 @@ namespace Unbound.Runtime
                 if (!NativeDocuments.Write(doc, o, ids, locations, ref unlocated) && dirty.Contains(o)) keptAsRead.Add(o.GetType().Name);
             }
             if (keptAsRead.Count > 0)
-                Debug.LogWarning($"Unbound: {assetPath} is saved with its {string.Join(", ", keptAsRead)} objects as they were read: Unbound does not write their fields yet, so changes to them are not saved.");
+            {
+                if (forDomainReload)
+                    Debug.LogWarning($"Unbound: {assetPath} preserves its {string.Join(", ", keptAsRead)} objects as they were read across reload: Unbound does not serialize their fields yet, so changes to them are not preserved.");
+                else
+                    Debug.LogWarning($"Unbound: {assetPath} is saved with its {string.Join(", ", keptAsRead)} objects as they were read: Unbound does not write their fields yet, so changes to them are not saved.");
+            }
             if (unlocated > 0)
-                Debug.LogWarning($"Unbound: {assetPath} is saved with {unlocated} references to assets Unbound cannot name written as none.");
+            {
+                if (forDomainReload)
+                    Debug.LogWarning($"Unbound: {assetPath} preserves {unlocated} references to assets Unbound cannot name as none across reload.");
+                else
+                    Debug.LogWarning($"Unbound: {assetPath} is saved with {unlocated} references to assets Unbound cannot name written as none.");
+            }
             return UnityYamlText.Write(docs);
         }
 

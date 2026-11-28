@@ -56,6 +56,12 @@ namespace UnityEditor
 
         internal static void AddSubToolbar(SubToolbar subToolbar) => s_SubToolbars.Add(subToolbar);
 
+        internal static void RemoveDomainSubToolbars(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            s_SubToolbars.RemoveAll(t => t != null && Unbound.Runtime.GameDomain.BelongsTo(t.GetType(), oldContext));
+        }
+
         [Unbound.EditorFaithful("repaints the main toolbar; Unbound draws no toolbar")]
         internal static void RepaintToolbar() { }
     }

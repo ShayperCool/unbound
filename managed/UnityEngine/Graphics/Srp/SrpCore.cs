@@ -236,6 +236,7 @@ namespace UnityEngine.Rendering
             s_CurrentPipeline = null;
             s_CurrentPipelineAsset = null;
             s_CleanUpPipeline = false;
+            SupportedRenderingFeatures.active = null;
         }
 
         internal static RenderPipelineAsset currentPipelineAsset => s_CurrentPipelineAsset;

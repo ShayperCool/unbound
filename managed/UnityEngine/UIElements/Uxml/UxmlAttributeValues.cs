@@ -136,6 +136,17 @@ namespace Unbound.UIElements
         static readonly Dictionary<Type, UxmlMembers> s_Members = new Dictionary<Type, UxmlMembers>();
         static readonly Dictionary<Type, object> s_ConverterInstances = new Dictionary<Type, object>();
 
+        internal static void ClearDomainCaches()
+        {
+            s_IndexedLoads = -1;
+            s_ElementNames = null;
+            s_Factories = null;
+            s_Converters = null;
+            s_GenericConverters = null;
+            s_Members.Clear();
+            s_ConverterInstances.Clear();
+        }
+
         static UxmlTypeIndex()
         {
             // Only assemblies the index scans make it stale.

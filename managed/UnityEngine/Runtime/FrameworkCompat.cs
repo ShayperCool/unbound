@@ -71,6 +71,23 @@ namespace Unbound
         static ModuleBuilder s_Module;
         static int s_Defined;
 
+        internal static void RemoveDomainDelegates(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            lock (s_Callable)
+            {
+                System.Collections.Generic.List<Delegate> stale = null;
+                foreach (var key in s_Callable.Keys)
+                    if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext) || Unbound.Runtime.GameDomain.BelongsTo(key.GetType(), oldContext))
+                        (stale ??= new System.Collections.Generic.List<Delegate>()).Add(key);
+                if (stale != null)
+                    foreach (var key in stale) s_Callable.Remove(key);
+            }
+            foreach (var key in s_Types.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                    s_Types.TryRemove(key, out _);
+        }
+
         public static IntPtr GetFunctionPointerForDelegate(Delegate d)
         {
             if (d == null) return System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(d);

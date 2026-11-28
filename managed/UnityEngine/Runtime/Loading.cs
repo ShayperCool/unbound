@@ -2396,6 +2396,7 @@ namespace Unbound.Runtime
                     pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(path);
             }
             s_Files[guid] = file;
+            MaterialValidation.ValidateLoaded(file);
             return file;
         }
 

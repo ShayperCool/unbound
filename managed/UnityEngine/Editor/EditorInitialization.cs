@@ -91,11 +91,11 @@ namespace UnityEditor
         }
 
         /// <summary>When Direct Play reloads the domain on entering Play mode (Unity 6000.0,
-        /// tests/projects/startupeditorupdates), runs the Edit-mode startup import in the initial
-        /// collectible game domain first and reloads into a fresh Play domain when any
-        /// OnPostprocessAllAssets callback runs, so static fields, delegates and scripted state
-        /// from the Edit import do not leak into Play mode while imported engine assets stay
-        /// loaded. Returns true only when startup import requested Editor exit.</summary>
+        /// tests/projects/startupeditorupdates), runs the Edit-mode domain load and startup import
+        /// in the initial collectible game domain first and reloads into a fresh Play domain, so
+        /// static fields, delegates and scripted state from the Edit import do not leak into Play
+        /// mode while imported engine assets stay loaded. Returns true only when startup import
+        /// requested Editor exit.</summary>
         static bool RunIsolatedEditStartupImport()
         {
             if (ContinuesScriptReload())
@@ -104,25 +104,69 @@ namespace UnityEditor
                 return false;
             }
             var start = ProjectImports.TakeStart();
+            return RunIsolatedEditStartupImportForStart(start);
+        }
+
+        internal static bool RunIsolatedEditStartupImportForStart(ProjectImports.Changes start)
+        {
             if (start == null)
             {
                 EditStartupDomainReload.Reload();
                 return false;
             }
-            Unbound.Runtime.ScriptedImports.RegisterExtensions(rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly);
-            s_ExtensionsRegistered = true;
-            if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
             if (!AssetPostprocessing.HasProjectOpenedCallbacks(start))
             {
+                if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
                 ProjectImports.CommitStart();
                 EditStartupDomainReload.Reload();
                 return false;
             }
-            MainView.Open();
-            EditorSession.AsEditMode(() => ProjectOpened(start, null));
-            if (PlayerLoopDriver.QuitRequested) return true;
-            EditStartupDomainReload.Reload();
-            return false;
+            try
+            {
+                EditorSession.AsEditMode(() =>
+                {
+                    AssetPostprocessing.ForgetOrder();
+                    Unbound.Runtime.ScriptedImports.RegisterExtensions(rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly);
+                    s_ExtensionsRegistered = true;
+                    MainView.Open();
+                    DomainLoading = true;
+                    try
+                    {
+                        RunInitializeOnLoad();
+                        ForEachStaticMethod(InitializeOnLoadMethod, method => Invoke(method));
+                        DidReloadScriptsMethods();
+                    }
+                    finally { DomainLoading = false; }
+                    UnityEditor.AssemblyReloadEvents.RaiseAfter();
+                    HierarchyPostprocessing.Announce();
+                    var deferred = RunDeferredImports();
+                    if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
+                    ProjectOpened(start, deferred);
+                });
+                return PlayerLoopDriver.QuitRequested;
+            }
+            finally
+            {
+                if (!PlayerLoopDriver.QuitRequested && GameDomain.CanReloadCollectible)
+                    EditStartupDomainReload.Reload();
+            }
+        }
+
+        static void RunInitializeOnLoad()
+        {
+            // [InitializeOnLoad] classes by assembly: the assemblies by name, each after those
+            // its code references (matches the Unity 6000.0.71f1 Editor,
+            // tests/projects/initializeorder order.initializers).
+            foreach (var assembly in InDependencyOrder(GameDomain.Assemblies()))
+            {
+                foreach (var type in TypesOf(assembly))
+                {
+                    if (!Has(type, InitializeOnLoad)) continue;
+                    try { RuntimeHelpers.RunClassConstructor(type.TypeHandle); }
+                    catch (TypeInitializationException e) { Debug.LogException(e.InnerException ?? e); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+            }
         }
 
         internal static void ClearDomainCaches()
@@ -154,19 +198,7 @@ namespace UnityEditor
             try
             {
                 PlayModeDomainLoading = enteringPlayMode;
-                // [InitializeOnLoad] classes by assembly: the assemblies by name, each after those
-                // its code references (matches the Unity 6000.0.71f1 Editor,
-                // tests/projects/initializeorder order.initializers).
-                foreach (var assembly in InDependencyOrder(GameDomain.Assemblies()))
-                {
-                    foreach (var type in TypesOf(assembly))
-                    {
-                        if (!Has(type, InitializeOnLoad)) continue;
-                        try { RuntimeHelpers.RunClassConstructor(type.TypeHandle); }
-                        catch (TypeInitializationException e) { Debug.LogException(e.InnerException ?? e); }
-                        catch (Exception e) { Debug.LogException(e); }
-                    }
-                }
+                RunInitializeOnLoad();
                 if (enteringPlayMode) EnterPlayModeMethods();
                 ForEachStaticMethod(InitializeOnLoadMethod, method => Invoke(method));
             }
