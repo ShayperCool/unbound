@@ -247,10 +247,14 @@ namespace UnityEngine.Tests
                 }
                 EmitForward("WithIcon", typeof(L10n).GetMethod(nameof(L10n.TextContentWithIcon), new[] { typeof(string), typeof(string) })!, new[] { typeof(string), typeof(string) });
                 EmitForward("Text", typeof(L10n).GetMethod(nameof(L10n.TextContent), new[] { typeof(string), typeof(string), typeof(Texture) })!, new[] { typeof(string), typeof(string), typeof(Texture) });
+                EmitForward("TempSingle", typeof(L10n).GetMethod(nameof(L10n.TempContent), new[] { typeof(string) })!, new[] { typeof(string) });
+                EmitForward("TempArr", typeof(L10n).GetMethod(nameof(L10n.TempContent), new[] { typeof(string[]) })!, new[] { typeof(string[]) });
                 EmitForward("Temp", typeof(L10n).GetMethod(nameof(L10n.TempContent), new[] { typeof(string[]), typeof(string[]) })!, new[] { typeof(string[]), typeof(string[]) });
                 var built = dynType.CreateType()!;
                 var callWithIcon = built.GetMethod("WithIcon")!;
                 var callText = built.GetMethod("Text")!;
+                var callTempSingle = built.GetMethod("TempSingle")!;
+                var callTempArr = built.GetMethod("TempArr")!;
                 var callTemp = built.GetMethod("Temp")!;
                 try
                 {
@@ -274,6 +278,15 @@ namespace UnityEngine.Tests
                     var locTemp = (GUIContent[])callTemp.Invoke(null, new object[] { new[] { "DX" }, new[] { "DTX" } })!;
                     Assert.Equal("DTX", locTemp[0].tooltip);
 
+                    // Null normalization across all 3 L10n.TempContent overloads when localized + grouped.
+                    var locTempSingleNull = (GUIContent)callTempSingle.Invoke(null, new object[] { null })!;
+                    Assert.Equal("", locTempSingleNull.text);
+                    var locTempArrNull = (GUIContent[])callTempArr.Invoke(null, new object[] { new string[] { null } })!;
+                    Assert.Equal("", locTempArrNull[0].text);
+                    var locTempPairNull = (GUIContent[])callTemp.Invoke(null, new object[] { new string[] { null }, new string[] { null } })!;
+                    Assert.Equal("", locTempPairNull[0].text);
+                    Assert.Equal("", locTempPairNull[0].tooltip);
+
                     LocalizationDatabase.enableEditorLocalization = false;
                     var offPipe1 = (GUIContent)callWithIcon.Invoke(null, new object[] { "DynLabel|DynTip", "Transform Icon" })!;
                     var offPipe2 = (GUIContent)callWithIcon.Invoke(null, new object[] { "DynLabel|DynTip", "Transform Icon" })!;
@@ -284,6 +297,14 @@ namespace UnityEngine.Tests
                     var offText1 = (GUIContent)callText.Invoke(null, new object[] { "DynA", "DynB", null })!;
                     var offText2 = (GUIContent)callText.Invoke(null, new object[] { "DynA", "DynB", null })!;
                     Assert.Same(offText1, offText2);
+
+                    var offTempSingleNull = (GUIContent)callTempSingle.Invoke(null, new object[] { null })!;
+                    Assert.Null(offTempSingleNull.text);
+                    var offTempArrNull = (GUIContent[])callTempArr.Invoke(null, new object[] { new string[] { null } })!;
+                    Assert.Null(offTempArrNull[0].text);
+                    var offTempPairNull = (GUIContent[])callTemp.Invoke(null, new object[] { new string[] { null }, new string[] { null } })!;
+                    Assert.Null(offTempPairNull[0].text);
+                    Assert.Null(offTempPairNull[0].tooltip);
                 }
                 finally { LocalizationDatabase.enableEditorLocalization = origLoc; }
 
@@ -565,6 +586,15 @@ namespace UnityEngine.Tests
                     int beforeIc3 = capture.Lines.Count;
                     Assert.Null(EditorGUIUtility.IconContent("Transform Icon", "|Tip", false));
                     Assert.Contains(capture.Lines.GetRange(beforeIc3, capture.Lines.Count - beforeIc3),
+                        l => l.Contains("UnityEditor.EditorGUIUtility.IconContent is not implemented yet"));
+
+                    // Pre-existing 1-arg and 2-arg IconContent overloads keep their EditorIcons.Load fallback without Stubs.NotImplemented.
+                    Unbound.Runtime.Stubs.Forget("UnityEditor.EditorGUIUtility.IconContent");
+                    int beforeLegacyIc = capture.Lines.Count;
+                    Assert.NotNull(EditorGUIUtility.IconContent("Transform Icon")?.image);
+                    Assert.NotNull(EditorGUIUtility.IconContent("Transform Icon", "|Tip")?.image);
+                    Assert.NotNull(EditorGUIUtility.IconContent("Transform Icon", false)?.image);
+                    Assert.DoesNotContain(capture.Lines.GetRange(beforeLegacyIc, capture.Lines.Count - beforeLegacyIc),
                         l => l.Contains("UnityEditor.EditorGUIUtility.IconContent is not implemented yet"));
                 }
                 finally
