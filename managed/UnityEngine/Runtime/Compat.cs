@@ -99,6 +99,10 @@ namespace Unbound.Runtime
         // destroyed before the reload. Elsewhere the start scene loads in Play mode, as before.
         internal static bool EnterPlayModeEditStartMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        // The Edit domain's startup import cannot change the Play domain's update delegate
+        // when entering Play mode reloads scripts (tests/projects/startupeditorupdates).
+        internal static bool StartupImportUpdatesReloadMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>The build facts InternalEditorUtility reports (GetUnityBuildBranch,
         /// GetUnityRevision, GetUnityVersionDate, GetUnityDisplayVersionVerbose, GetUnityProductName,
         /// GetUnityCopyright), measured on 6000.0.71f1 and answered by every release of its family

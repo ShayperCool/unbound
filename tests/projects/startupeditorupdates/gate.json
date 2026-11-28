@@ -1,0 +1,20 @@
+{
+  "commands": [
+    "python3 tests/projects/startupeditorupdates/run.py gate"
+  ],
+  "summary": "startupeditorupdates (reload|keep): [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
+    "managed/UnityEngine/Editor/AssetPostprocessing.cs",
+    "managed/UnityEngine/Editor/EditorApplication.cs",
+    "managed/UnityEngine/Editor/EditorInitialization.cs",
+    "managed/UnityEngine/Editor/EditorSession.cs",
+    "managed/UnityEngine/Editor/ProjectImports.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/compileevents/Assets/Scenes/",
+    "tests/projects/compileevents/Packages/",
+    "tests/projects/compileevents/ProjectSettings/EditorBuildSettings.asset",
+    "tests/projects/scenereloadoff/ProjectSettings/EditorSettings.asset",
+    "tests/value_probe.py"
+  ]
+}
