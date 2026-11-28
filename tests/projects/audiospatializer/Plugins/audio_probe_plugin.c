@@ -4,8 +4,9 @@
  *   - ProbeSpatializerAttn (IsSpatializer | AppliesDistanceAttenuation + distanceattenuationcallback)
  *   - ProbeAmbisonic (IsAmbisonicDecoder | UseOutputChannelCount)
  *   - ProbePlainEffect (plain effect, neither spatializer nor ambisonic)
- * When compiled with -DNON_AUDIO_PREFIX, exports NonPrefixSpatializer to test whether
- * Unity only scans libraries whose filename begins with AudioPlugin / libAudioPlugin.
+ * When compiled with -DEXTRA_SPATIALIZER_NAME='"Name"', exports only that one spatializer and
+ * probe_extra_ping(), for the discovery controls: which libraries (by file name and "Load on
+ * startup") register their effects at startup, and after a script's first call into them.
  */
 #include <math.h>
 #include <pthread.h>
@@ -163,7 +164,7 @@ typedef struct EffectInstance {
     int kind; /* 0 = spat, 1 = attn, 2 = ambi, 3 = plain */
 } EffectInstance;
 
-#ifndef NON_AUDIO_PREFIX
+#ifndef EXTRA_SPATIALIZER_NAME
 
 static pthread_mutex_t g_mutex = PTHREAD_MUTEX_INITIALIZER;
 static ProbeStats g_stats[3]; /* 0 = spat, 1 = attn, 2 = ambi */
@@ -515,7 +516,7 @@ EXPORT_API void probe_get_stats(int kind, ProbeStats* out) {
     pthread_mutex_unlock(&g_mutex);
 }
 
-#else /* NON_AUDIO_PREFIX */
+#else /* EXTRA_SPATIALIZER_NAME */
 
 static UNITY_AUDIODSP_RESULT np_noop(UnityAudioEffectState* s) { (void)s; return UNITY_AUDIODSP_OK; }
 static UNITY_AUDIODSP_RESULT np_proc(UnityAudioEffectState* s, float* inbuf, float* outbuf, unsigned int len, int inch, int outch) {
@@ -533,7 +534,7 @@ EXPORT_API int UnityGetAudioEffectDefinitions(UnityAudioEffectDefinition*** desc
     g_np_def.apiversion = UNITY_AUDIO_PLUGIN_API_VERSION;
     g_np_def.pluginversion = 0x010000;
     g_np_def.flags = Flag_IsSpatializer;
-    strncpy(g_np_def.name, "NonPrefixSpatializer", sizeof(g_np_def.name) - 1);
+    strncpy(g_np_def.name, EXTRA_SPATIALIZER_NAME, sizeof(g_np_def.name) - 1);
     g_np_def.create = np_noop;
     g_np_def.release = np_noop;
     g_np_def.process = np_proc;
@@ -541,5 +542,7 @@ EXPORT_API int UnityGetAudioEffectDefinitions(UnityAudioEffectDefinition*** desc
     *descptr = &g_np_ptr;
     return 1;
 }
+
+EXPORT_API int probe_extra_ping(void) { return 1; }
 
 #endif

@@ -1,7 +1,9 @@
 {"k":"env","v":[48000,1024,2]}
 {"k":"renderer.started","v":true}
-{"k":"settings.names","v":["ProbeSpatializer","ProbeSpatializerAttn"]}
+{"k":"settings.names","v":["PreloadOnlySpatializer","ProbeSpatializer","ProbeSpatializerAttn"]}
 {"k":"settings.initial_name","v":"ProbeSpatializer"}
+{"k":"settings.extra_pings","v":[1,1,1,1,1]}
+{"k":"settings.names_after_calls","v":["BarePrefixSpatializer","LibPrefixSpatializer","LowerPrefixSpatializer","NonPrefixSpatializer","PreloadOnlySpatializer","ProbeSpatializer","ProbeSpatializerAttn"]}
 {"k":"settings.set_invalid","v":"ArgumentException:Invalid spatializer plugin name"}
 {"k":"settings.set_ambisonic_as_spat","v":"ArgumentException:Invalid spatializer plugin name"}
 {"k":"settings.set_plain_as_spat","v":"ArgumentException:Invalid spatializer plugin name"}

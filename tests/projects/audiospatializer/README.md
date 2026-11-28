@@ -2,7 +2,7 @@
 
 Measures native audio spatializer and ambisonic decoder plugins (`AudioPluginInterface.h`, API version `0x010403`) against Unity 6000.0.71f1:
 
-- Plugin discovery (preloaded `libAudioPluginSpatializerProbe.so` vs non-preloaded `libNonAudioPrefixProbe.so`, excluding plain effects from `AudioSettings.GetSpatializerPluginNames`).
+- Plugin discovery: which native libraries register their effects at startup and after a script's first call into them, by file name (the documented case-insensitive `audioplugin` prefix, with and without Linux's `lib`) and "Load on startup" (`isPreloaded`) (`run.py` `LIBRARIES`); plain effects are left out of `AudioSettings.GetSpatializerPluginNames`.
 - `AudioSettings.GetSpatializerPluginNames`, `GetSpatializerPluginName`, `SetSpatializerPluginName` (valid, empty, null, invalid, ambisonic, plain effect, `OnAudioConfigurationChanged`).
 - `AudioSource.SetSpatializerFloat` / `GetSpatializerFloat` (defaults, clamping, out-of-range indices, `spatialize = false` vs `true`, before/during/after playback, live updates, plugin switching/clearing).
 - `UnityAudioEffectState` and `UnityAudioSpatializerData` fields (`structsize`, `samplerate`, `dspbuffersize`, `hostapiversion`, `inchannels`, `outchannels`, `length`, `listenermatrix`, `sourcematrix`, `spatialblend`, `reverbzonemix`, `spread`, `stereopan`, `minDistance`, `maxDistance`).
