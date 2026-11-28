@@ -297,7 +297,9 @@ namespace Unbound.Tests
             Debug.unityLogger.logHandler = log;
             try
             {
-                Assert.NotNull(Shader.Find("Hidden/OpaqueSelection"));
+                // Hidden/OpaqueSelection is an Editor-only shader: ObjectIdRequest loads it
+                // internally while Shader.Find returns null (tests/projects/shaderfind).
+                Assert.Null(Shader.Find("Hidden/OpaqueSelection"));
                 var first = new ObjectIdRequest(new RenderTexture(8, 8, 24));
                 camera.SubmitRenderRequest(first);
                 Assert.Contains(cube.GetComponent<MeshRenderer>(), first.result.idToObjectMapping);

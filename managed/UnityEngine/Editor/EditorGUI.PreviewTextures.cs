@@ -272,7 +272,7 @@ namespace UnityEditor
             string shaderName = s_PreviewShaders[index];
             if (shaderName == null)
                 throw new NotSupportedException($"Unbound: the {type} preview material needs virtual texturing, which Unbound does not support.");
-            var shader = Shader.Find(shaderName)
+            var shader = BuiltinShaders.Internal(shaderName)
                 ?? throw new InvalidOperationException($"Unbound: the Editor preview shader '{shaderName}' is not among this release's built-in shader sources.");
             using (ObjectRegistry.AsAssets())
                 material = new Material(shader) { name = shaderName, hideFlags = HideFlags.HideAndDontSave };

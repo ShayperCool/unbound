@@ -943,6 +943,51 @@ namespace Unbound.Runtime
         internal static readonly Dictionary<long, string> DefaultNames = new Dictionary<long, string>();
 
         static readonly Dictionary<string, UnityEngine.Shader> s_Shaders = new Dictionary<string, UnityEngine.Shader>();
+        static readonly Dictionary<string, UnityEngine.Shader> s_InternalShaders = new Dictionary<string, UnityEngine.Shader>();
+
+        /// <summary>Unity runtime hidden shaders available in standalone managed unit tests when no
+        /// installation resource tables (<see cref="ExtraNames"/> / <see cref="DefaultNames"/>) are
+        /// loaded. Never includes Editor-only shaders (<c>Hidden/Preview*</c>,
+        /// <c>Hidden/Editor Gizmo*</c>, <c>Hidden/OpaqueSelection</c>, <c>Hidden/Internal-Clear</c>)
+        /// or synthetic Unbound shaders.</summary>
+        static readonly HashSet<string> s_StandaloneRuntimeHidden = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "Hidden/InternalErrorShader",
+            "Hidden/Internal-Colored",
+            "Hidden/Internal-Loading",
+            "Hidden/FrameDebuggerRenderTargetDisplay",
+            "Hidden/BlitCopy",
+            "Hidden/BlitCopyDepth",
+            "Hidden/BlitCopyWithDepth",
+            "Hidden/Internal-UIRDefault",
+            "Hidden/Internal-UIRDefaultWorld",
+            "Hidden/Internal-ScreenSpaceShadows",
+            "Hidden/Internal-StencilWrite",
+            "Hidden/Internal-DepthNormalsTexture",
+            "Hidden/Internal-DeferredShading",
+            "Hidden/Internal-DeferredReflections",
+            "Hidden/Internal-MotionVectors",
+            "Hidden/Internal-Halo",
+            "Hidden/Internal-Flare",
+            "Hidden/CubeBlend",
+            "Hidden/CubeBlur",
+            "Hidden/CubeCopy",
+            "Hidden/VideoDecode",
+            "Hidden/VideoComposite",
+            "Hidden/TerrainEngine/BillboardTree",
+            "Hidden/TerrainEngine/Details/WavingDoublePass",
+            "Hidden/TerrainEngine/Details/BillboardWavingDoublePass",
+            "Hidden/TerrainEngine/Details/Vertexlit",
+            "Hidden/Internal-GUITexture",
+            "Hidden/Internal-GUITextureClip",
+            "Hidden/Internal-GUITextureClipText",
+            "Hidden/Internal-GUITextureBlit",
+            "Hidden/Internal-GUIRoundedRect",
+            "Hidden/Internal-GUIRoundedRectWithColorPerBorder",
+            "Hidden/Internal-UIE-ColorConversionBlit",
+            "Hidden/TextCore/Distance Field SSD",
+            "Hidden/TextCore/Sprite",
+        };
 
         internal const long DefaultMaterialFileId = 10303;
 
@@ -966,13 +1011,18 @@ namespace Unbound.Runtime
             return false;
         }
 
-        /// <summary>Whether a name is one of Unity's built-in shaders' (its resources list it).</summary>
-        internal static bool IsBuiltin(string name) => ExtraNames.ContainsValue(name) || DefaultNames.ContainsValue(name);
+        /// <summary>Whether a name is one of Unity's built-in shaders' (a class 48 entry of
+        /// <c>unity_builtin_extra</c> or <c>unity default resources</c>).</summary>
+        internal static bool IsBuiltin(string name) => TryGetLocation(name, out _, out _);
 
         internal static UnityEngine.Shader ByName(string name)
         {
-            if (s_Shaders.TryGetValue(name, out var shader)) return shader;
-            if (!ExtraNames.ContainsValue(name) && !DefaultNames.ContainsValue(name) && !name.StartsWith("Hidden/"))
+            if (s_Shaders.TryGetValue(name, out var shader) && shader) return shader;
+            bool knownBuiltin = TryGetLocation(name, out var guid, out var fileId);
+            bool standaloneFallback = !knownBuiltin && !Native.IsReady
+                && ExtraNames.Count == 0 && DefaultNames.Count == 0
+                && s_StandaloneRuntimeHidden.Contains(name);
+            if (!knownBuiltin && !standaloneFallback)
                 return null;
             shader = UnityEngine.Shader.Create(name, DefaultQueue(name));
             shader.m_QueueFromSource = true;
@@ -981,7 +1031,27 @@ namespace Unbound.Runtime
             s_Shaders[name] = shader;
             // It is the object of its resource file however it was found (by name or by a
             // reference), so a saved file names it alike.
-            if (TryGetLocation(name, out var guid, out var fileId)) AssetDatabaseRuntime.Builtin(shader, guid, fileId);
+            if (knownBuiltin) AssetDatabaseRuntime.Builtin(shader, guid, fileId);
+            return shader;
+        }
+
+        /// <summary>An internal engine or Editor-only shader (such as Editor preview, gizmo,
+        /// picking, or Unbound's synthetic masked UIR shader) kept out of
+        /// <see cref="UnityEngine.Shader.Find"/> so Play mode never observes EditorDefaultResources
+        /// or internal shaders through <c>Shader.Find</c> (measured in Unity 6000.0.71f1:
+        /// <c>tests/projects/shaderfind</c>, <c>tests/projects/editorpreviewtexture</c>).</summary>
+        internal static UnityEngine.Shader Internal(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            if (s_InternalShaders.TryGetValue(name, out var shader) && shader) return shader;
+            if (IsBuiltin(name)) return ByName(name);
+            string source = Source(name);
+            if (Native.IsReady && string.IsNullOrEmpty(source)) return null;
+            shader = UnityEngine.Shader.Create(name, DefaultQueue(name));
+            shader.m_QueueFromSource = true;
+            shader.hideFlags = UnityEngine.HideFlags.NotEditable;
+            ApplySource(shader, source);
+            s_InternalShaders[name] = shader;
             return shader;
         }
 
