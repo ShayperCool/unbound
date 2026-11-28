@@ -395,6 +395,15 @@ pub fn resolve(
     let mut features = BTreeMap::new();
     let mut protected = BTreeSet::new();
     if !has_lock && rules.builtin_feature_defaults {
+        // A configured source has priority over every transitive version request, including
+        // dependencies of registry packages reached through a feature.
+        protected.extend(wanted.iter().filter_map(|(name, (_, source, _))| {
+            matches!(
+                source.as_str(),
+                "embedded" | "local" | "local-tarball" | "git"
+            )
+            .then(|| name.clone())
+        }));
         let mut members = BTreeSet::new();
         for (name, (_, source, _)) in &wanted {
             if source == "builtin" {
@@ -403,11 +412,6 @@ pub fn resolve(
         }
         for name in members {
             let direct = wanted.get(&name);
-            if direct.is_some_and(|(_, source, _)| source != "registry" && source != "builtin") {
-                // The feature still records its recommended edge even when the resolved
-                // member comes from an embedded or explicit local source.
-                protected.insert(name.clone());
-            }
             let recommendation = editor_packages
                 .get(&name)
                 .and_then(|entry| entry.version.as_deref());
@@ -421,185 +425,201 @@ pub fn resolve(
             }
         }
     }
-    let feature_roots: Vec<_> = if features.values().any(|choice| choice.registry) {
-        wanted.keys().cloned().collect()
-    } else {
-        Vec::new()
-    };
-    let mut resolution = Resolution::default();
-    // Each entry: the package, what is asked for, and whether a package (not the project) asks.
-    let mut queue: Vec<(String, (String, String, Option<String>), bool)> = wanted
+    let reconcile = features.values().any(|choice| choice.registry);
+    let roots: Vec<PackageRequest> = wanted
         .into_iter()
         .map(|(name, want)| (name, want, false))
         .collect();
-    let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    while let Some((name, (mut version, source, hash), indirect)) = queue.pop() {
-        if indirect && protected.contains(&name) {
-            continue;
-        }
-        if let Some(feature) = features.get(&name)
-            && (version == "default"
-                || (source == "registry" && newer(&feature.effective, &version)))
-        {
-            version.clone_from(&feature.effective);
-        }
-        // Without a lock, a package asking for a registry package below the Editor's minimum gets
-        // the minimum; the project's own dependencies keep the version they name (also when a
-        // package asks for them too: unmeasured).
-        if indirect
-            && source == "registry"
-            && !manifest.dependencies.contains_key(&name)
-            && rules.editor_minimum_versions
-            && let Some(minimum) = editor_packages
-                .get(&name)
-                .and_then(|entry| entry.minimum_version.as_ref())
-            && newer(minimum, &version)
-        {
-            version = minimum.clone();
-        }
-        // Without a lock, a package asked for again at a higher version replaces the first.
-        if let Some(previous) = seen.get(&name) {
-            if !has_lock && source == "registry" && newer(&version, previous) {
-                resolution.packages.retain(|p| p.name != name);
-                resolution.missing.retain(|m| m.0 != name);
-                if features.contains_key(&name) {
-                    resolution.inexact.retain(|m| m.0 != name);
-                }
-            } else {
+    let mut candidates = BTreeMap::new();
+    let mut resolve_requests = |mut queue: Vec<PackageRequest>, expand: bool| {
+        let mut resolution = Resolution::default();
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        while let Some((name, (mut version, source, hash), indirect)) = queue.pop() {
+            if indirect && protected.contains(&name) {
                 continue;
             }
-        }
-        seen.insert(name.clone(), version.clone());
-        let found = match source.as_str() {
-            "embedded" => find_embedded(&packages_dir, &name)
-                .map(|root| (root, PackageSource::Embedded, version.clone())),
-            "local" => {
-                let root = local_path(&packages_dir, &version);
-                read_package_json(&root).map(|json| (root, PackageSource::Local, json.version))
+            if let Some(feature) = features.get(&name)
+                && !protected.contains(&name)
+                && (version == "default"
+                    || (source == "registry" && newer(&feature.effective, &version)))
+            {
+                version.clone_from(&feature.effective);
             }
-            "local-tarball" => {
-                let tarball = local_path(&packages_dir, &version);
-                match unpack_local_tarball(&tarball, &store, &name) {
-                    Ok(root) => read_package_json(&root)
-                        .map(|json| (root, PackageSource::LocalTarball, json.version)),
-                    Err(e) => {
-                        tracing::warn!("package {name} ({version}): {e:#}");
-                        None
+            // Without a lock, a package asking for a registry package below the Editor's minimum gets
+            // the minimum; the project's own dependencies keep the version they name (also when a
+            // package asks for them too: unmeasured).
+            if indirect
+                && source == "registry"
+                && !manifest.dependencies.contains_key(&name)
+                && rules.editor_minimum_versions
+                && let Some(minimum) = editor_packages
+                    .get(&name)
+                    .and_then(|entry| entry.minimum_version.as_ref())
+                && newer(minimum, &version)
+            {
+                version = minimum.clone();
+            }
+            // Without a lock, a package asked for again at a higher version replaces the first.
+            if let Some(previous) = seen.get(&name) {
+                if !has_lock && source == "registry" && newer(&version, previous) {
+                    resolution.packages.retain(|p| p.name != name);
+                    resolution.missing.retain(|m| m.0 != name);
+                    if reconcile {
+                        resolution.inexact.retain(|m| m.0 != name);
                     }
+                } else {
+                    continue;
                 }
             }
-            // The user's directories and the project's cache when they hold the lock's commit,
-            // else that commit in the store, fetched when it is not there; a cached folder of
-            // another commit only when the commit cannot be fetched, with a warning.
-            "git" => {
-                let (locked, other) = find_git(&project_caches, user_dirs, &name, hash.as_deref());
-                locked
-                    .or_else(|| {
-                        let spec = crate::git_packages::parse_spec(&version);
-                        match crate::git_packages::fetch(
-                            &store,
-                            &name,
-                            &spec,
-                            hash.as_deref(),
-                            std::env::var_os("UNBOUND_OFFLINE").is_some(),
-                        ) {
-                            Ok(root) => read_package_json(&root).map(|json| (root, json.version)),
-                            Err(e) => match other {
-                                Some((root, found)) => {
-                                    tracing::warn!(
-                                        "git package {name}: {e:#}; using {} (another commit than \
-                                         the lock's {})",
-                                        root.display(),
-                                        hash.as_deref().unwrap_or("?")
-                                    );
-                                    Some((root, found))
-                                }
-                                None => {
-                                    tracing::warn!("git package {name}: {e:#}");
-                                    None
-                                }
-                            },
+            seen.insert(name.clone(), version.clone());
+            let locate = || {
+                let mut inexact = false;
+                let found = match source.as_str() {
+                    "embedded" => find_embedded(&packages_dir, &name)
+                        .map(|root| (root, PackageSource::Embedded, version.clone())),
+                    "local" => {
+                        let root = local_path(&packages_dir, &version);
+                        read_package_json(&root)
+                            .map(|json| (root, PackageSource::Local, json.version))
+                    }
+                    "local-tarball" => {
+                        let tarball = local_path(&packages_dir, &version);
+                        match unpack_local_tarball(&tarball, &store, &name) {
+                            Ok(root) => read_package_json(&root)
+                                .map(|json| (root, PackageSource::LocalTarball, json.version)),
+                            Err(e) => {
+                                tracing::warn!("package {name} ({version}): {e:#}");
+                                None
+                            }
                         }
-                    })
-                    .map(|(root, found_version)| (root, PackageSource::Git, found_version))
-            }
-            // The user's directories and the project's cache (the Editor copies built-in
-            // packages there) when they hold this version, else the release's own.
-            "builtin" => find_exact(&project_caches, &name, &version)
-                .or_else(|| {
-                    let root = builtin.join(&name);
-                    read_package_json(&root).map(|json| (root, json.version))
-                })
-                .map(|(root, version)| (root, PackageSource::BuiltIn, version)),
-            _ => {
-                let kind = PackageSource::Registry;
-                let cached = find_in_caches(&caches, &name, Some(&version));
-                let exact = cached.as_ref().is_some_and(|(_, v)| *v == version);
-                if !exact {
-                    let fetched = unpack_bundled(&bundled, &store, &name, &version)
-                        .with_context(|| "unpacking the installation's tarball".to_string())
-                        .and_then(|found| match found {
-                            Some(root) => Ok(Some(root)),
-                            None => download_package(
-                                manifest.registry_for(&name),
+                    }
+                    // The user's directories and the project's cache when they hold the lock's commit,
+                    // else that commit in the store, fetched when it is not there; a cached folder of
+                    // another commit only when the commit cannot be fetched, with a warning.
+                    "git" => {
+                        let (locked, other) =
+                            find_git(&project_caches, user_dirs, &name, hash.as_deref());
+                        let found = locked.or_else(|| {
+                            let spec = crate::git_packages::parse_spec(&version);
+                            match crate::git_packages::fetch(
                                 &store,
                                 &name,
-                                &version,
-                            ),
-                        });
-                    let mut fallback = |cached: Option<(PathBuf, String)>| {
-                        cached.map(|(root, found_version)| {
-                            if found_version != version {
-                                resolution.inexact.push((name.clone(), version.clone()));
+                                &spec,
+                                hash.as_deref(),
+                                std::env::var_os("UNBOUND_OFFLINE").is_some(),
+                            ) {
+                                Ok(root) => read_package_json(&root).map(|json| (root, json.version)),
+                                Err(e) => match other {
+                                    Some((root, found)) => {
+                                        tracing::warn!(
+                                            "git package {name}: {e:#}; using {} (another commit than the lock's {})",
+                                            root.display(),
+                                            hash.as_deref().unwrap_or("?")
+                                        );
+                                        Some((root, found))
+                                    }
+                                    None => {
+                                        tracing::warn!("git package {name}: {e:#}");
+                                        None
+                                    }
+                                },
                             }
-                            (root, kind, found_version)
+                        });
+                        found.map(|(root, found_version)| (root, PackageSource::Git, found_version))
+                    }
+                    // The user's directories and the project's cache (the Editor copies built-in
+                    // packages there) when they hold this version, else the release's own.
+                    "builtin" => find_exact(&project_caches, &name, &version)
+                        .or_else(|| {
+                            let root = builtin.join(&name);
+                            read_package_json(&root).map(|json| (root, json.version))
                         })
-                    };
-                    match fetched {
-                        Ok(Some(root)) => Some((root, kind, version.clone())),
-                        Ok(None) => fallback(cached),
-                        Err(e) => {
-                            tracing::warn!("package {name}@{version}: {e:#}");
-                            fallback(cached)
+                        .map(|(root, version)| (root, PackageSource::BuiltIn, version)),
+                    _ => {
+                        let kind = PackageSource::Registry;
+                        let cached = find_in_caches(&caches, &name, Some(&version));
+                        let exact = cached.as_ref().is_some_and(|(_, v)| *v == version);
+                        if !exact {
+                            let fetched = unpack_bundled(&bundled, &store, &name, &version)
+                                .with_context(|| "unpacking the installation's tarball".to_string())
+                                .and_then(|found| match found {
+                                    Some(root) => Ok(Some(root)),
+                                    None => download_package(
+                                        manifest.registry_for(&name),
+                                        &store,
+                                        &name,
+                                        &version,
+                                    ),
+                                });
+                            let mut fallback = |cached: Option<(PathBuf, String)>| {
+                                cached.map(|(root, found_version)| {
+                                    if found_version != version {
+                                        inexact = true;
+                                    }
+                                    (root, kind, found_version)
+                                })
+                            };
+                            match fetched {
+                                Ok(Some(root)) => Some((root, kind, version.clone())),
+                                Ok(None) => fallback(cached),
+                                Err(e) => {
+                                    tracing::warn!("package {name}@{version}: {e:#}");
+                                    fallback(cached)
+                                }
+                            }
+                        } else {
+                            cached.map(|(root, found_version)| (root, kind, found_version))
                         }
                     }
-                } else {
-                    cached.map(|(root, found_version)| (root, kind, found_version))
-                }
-            }
-        };
-        // Without a lock the packages' own dependencies come along.
-        if !has_lock
-            && let Some((root, _, _)) = &found
-            && let Some(json) = read_package_json(root)
-        {
-            for (dependency, wanted_version) in json.dependencies {
-                let source = if dependency.starts_with("com.unity.modules.")
-                    || builtin.join(&dependency).join("package.json").exists()
-                {
-                    "builtin"
-                } else {
-                    "registry"
                 };
-                queue.push((dependency, (wanted_version, source.into(), None), true));
+                (found, inexact)
+            };
+            let (found, inexact) = if reconcile {
+                let key = (name.clone(), version.clone(), source.clone(), hash.clone());
+                candidates.entry(key).or_insert_with(locate).clone()
+            } else {
+                locate()
+            };
+            if inexact {
+                resolution.inexact.push((name.clone(), version.clone()));
+            }
+            if expand && let Some((root, _, _)) = &found {
+                queue.extend(dependency_requests(root, &builtin));
+            }
+            match found {
+                Some((root, source, version)) => resolution.packages.push(Package {
+                    // Unity 6000.0.71f1 builds an embedded package's test assemblies without a
+                    // `testables` entry, a local folder's or tarball's not (tests/projects/compilesetup
+                    // `assemblies`).
+                    testable: source == PackageSource::Embedded
+                        || manifest.testables.contains(&name),
+                    name,
+                    version,
+                    source,
+                    root,
+                }),
+                None => resolution.missing.push((name, version, source)),
             }
         }
-        match found {
-            Some((root, source, version)) => resolution.packages.push(Package {
-                // Unity 6000.0.71f1 builds an embedded package's test assemblies without a
-                // `testables` entry, a local folder's or tarball's not (tests/projects/compilesetup
-                // `assemblies`).
-                testable: source == PackageSource::Embedded || manifest.testables.contains(&name),
-                name,
-                version,
-                source,
-                root,
-            }),
-            None => resolution.missing.push((name, version, source)),
+        resolution
+    };
+    let mut resolution = resolve_requests(roots.clone(), !has_lock);
+    if reconcile {
+        // A provisional choice can leave requirements behind even for packages still used
+        // elsewhere. Replay only the requirements of the currently selected, reachable packages.
+        let mut previous = Vec::new();
+        let mut attempted = BTreeSet::new();
+        loop {
+            let requests = feature_graph_requests(&resolution, &roots, &builtin);
+            if requests == previous {
+                break;
+            }
+            if !attempted.insert(requests.clone()) {
+                anyhow::bail!("built-in feature package requirements do not converge");
+            }
+            previous = requests.clone();
+            resolution = resolve_requests(requests, false);
         }
-    }
-    if !feature_roots.is_empty() {
-        retain_feature_graph(&mut resolution, feature_roots);
     }
     if !features.is_empty() {
         for package in &resolution.packages {
@@ -772,34 +792,50 @@ fn select_feature_version(
     })
 }
 
-fn retain_feature_graph(resolution: &mut Resolution, mut pending: Vec<String>) {
+// The package name, requested version/source/commit, and whether a package asked for it.
+type PackageRequest = (String, (String, String, Option<String>), bool);
+
+fn dependency_requests(root: &Path, builtin: &Path) -> impl Iterator<Item = PackageRequest> {
+    read_package_json(root)
+        .into_iter()
+        .flat_map(|package| package.dependencies)
+        .map(|(dependency, version)| {
+            let source = if dependency.starts_with("com.unity.modules.")
+                || builtin.join(&dependency).join("package.json").exists()
+            {
+                "builtin"
+            } else {
+                "registry"
+            };
+            (dependency, (version, source.into(), None), true)
+        })
+}
+
+fn feature_graph_requests(
+    resolution: &Resolution,
+    roots: &[PackageRequest],
+    builtin: &Path,
+) -> Vec<PackageRequest> {
     let by_name: BTreeMap<_, _> = resolution
         .packages
         .iter()
         .map(|package| (package.name.as_str(), package))
         .collect();
     let mut reachable = BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if !reachable.insert(name.clone()) {
-            continue;
+    let mut requests = roots.to_vec();
+    let mut index = 0;
+    while index < requests.len() {
+        let name = requests[index].0.as_str();
+        if reachable.insert(name.to_owned())
+            && let Some(package) = by_name.get(name)
+        {
+            requests.extend(dependency_requests(&package.root, builtin));
         }
-        if let Some(package) = by_name.get(name.as_str()) {
-            pending.extend(
-                package_dependencies(&package.root)
-                    .into_iter()
-                    .map(|(dependency, _)| dependency),
-            );
-        }
+        index += 1;
     }
-    resolution
-        .packages
-        .retain(|package| reachable.contains(&package.name));
-    resolution
-        .missing
-        .retain(|entry| reachable.contains(&entry.0));
-    resolution
-        .inexact
-        .retain(|entry| reachable.contains(&entry.0));
+    requests.sort();
+    requests.dedup();
+    requests
 }
 
 fn latest_feature_version(
@@ -1430,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn final_feature_graph_excludes_dependencies_of_a_replaced_version() {
+    fn final_feature_graph_retracts_requests_of_a_replaced_version() {
         let root =
             std::env::temp_dir().join(format!("unbound-feature-graph-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1440,8 +1476,13 @@ mod tests {
                 "1.0.0",
                 r#""com.probe.member":"default""#,
             ),
-            ("com.probe.member", "2.0.0", r#""com.probe.kept":"1.0.0""#),
-            ("com.probe.kept", "1.0.0", ""),
+            ("com.probe.member", "2.0.0", ""),
+            (
+                "com.probe.other-root",
+                "1.0.0",
+                r#""com.probe.shared":"1.0.0""#,
+            ),
+            ("com.probe.shared", "2.0.0", ""),
             ("com.probe.removed", "1.0.0", ""),
         ];
         let mut resolution = Resolution::default();
@@ -1456,22 +1497,28 @@ mod tests {
                 testable: false,
             });
         }
-        resolution
-            .inexact
-            .push(("com.probe.removed".into(), "1.0.0".into()));
-        retain_feature_graph(
-            &mut resolution,
-            vec!["com.probe.feature".into(), "com.probe.member".into()],
-        );
+        let direct = |name: &str, version: &str| {
+            (
+                name.into(),
+                (version.into(), "registry".into(), None),
+                false,
+            )
+        };
+        let roots = [
+            direct("com.probe.feature", "1.0.0"),
+            direct("com.probe.member", "1.0.0"),
+            direct("com.probe.other-root", "1.0.0"),
+        ];
+        let requests = feature_graph_requests(&resolution, &roots, &root.join("builtin"));
         assert_eq!(
-            resolution
-                .packages
+            requests
                 .iter()
-                .map(|package| package.name.as_str())
+                .filter(|entry| entry.0 == "com.probe.shared")
+                .map(|entry| entry.1.0.as_str())
                 .collect::<Vec<_>>(),
-            ["com.probe.feature", "com.probe.member", "com.probe.kept"]
+            ["1.0.0"]
         );
-        assert!(resolution.inexact.is_empty());
+        assert!(!requests.iter().any(|entry| entry.0 == "com.probe.removed"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
