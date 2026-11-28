@@ -242,7 +242,7 @@ namespace Unbound.Runtime
                     c.OnEngineHierarchyActivated();
                     if (!(c is Behaviour b) || b.m_Enabled) SafeEngineEnable(c);
                 }
-                physics |= c is Rigidbody || c is Collider;
+                physics |= c is Rigidbody or Collider or ArticulationBody;
             }
             // Native Instantiate/activation realizes the physics components before script
             // Awake and before returning, including a clone destroyed before any simulation.

@@ -40,6 +40,7 @@ namespace UnityEngine
         internal bool m_GeometryDirty;
         internal bool m_StaticActorDirty;
         internal Rigidbody m_AttachedBody;
+        internal ArticulationBody m_AttachedArticulation;
         internal ulong m_StaticBody;
         internal ulong m_Shape;
         internal IntPtr m_MeshData;
@@ -170,6 +171,20 @@ namespace UnityEngine
             }
         }
 
+
+        public ArticulationBody attachedArticulationBody
+        {
+            get
+            {
+                MainThreadCheck.Check("get_attachedArticulationBody");
+                if (m_Registered)
+                {
+                    W.Flush();
+                    return m_AttachedArticulation;
+                }
+                return this is CharacterController ? null : W.FindArticulation(transform);
+            }
+        }
 
         public PhysicsMaterial sharedMaterial
         {

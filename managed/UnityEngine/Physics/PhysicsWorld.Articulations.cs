@@ -1,0 +1,251 @@
+using System.Collections.Generic;
+using Unbound.Box3D;
+using UnityEngine;
+
+namespace Unbound.Runtime
+{
+    internal static unsafe partial class PhysicsWorld
+    {
+        internal sealed class ArticulationTree
+        {
+            internal readonly List<ArticulationBody> Members;
+            internal ulong Handle;
+            internal bool Remove;
+
+            internal ArticulationTree(List<ArticulationBody> members) => Members = members;
+        }
+
+        internal static ArticulationBody FindArticulation(Transform start, bool registeredOnly = false)
+        {
+            for (var t = start; t != null; t = t.m_Parent)
+            {
+                foreach (var component in t.m_GameObject.m_Components)
+                    if (component is ArticulationBody body && !body.m_Destroyed && (!registeredOnly || body.m_Space != null))
+                        return body;
+            }
+            return null;
+        }
+
+        static ArticulationBody ArticulationForCollider(Collider collider, Rigidbody rigidbody)
+        {
+            if (s_Space.Articulations.Count == 0 || collider is CharacterController) return null;
+            var attached = FindArticulation(collider.transform, registeredOnly: true);
+            if (attached == null || attached.m_Space != s_Space) return null;
+            if (rigidbody == null) return attached;
+            for (var t = collider.transform; t != null; t = t.m_Parent)
+            {
+                if (t == rigidbody.transform) return null;
+                if (t == attached.transform) return attached;
+            }
+            return null;
+        }
+
+        internal static void ArticulationHierarchyChanged()
+        {
+            Mark(s_Default);
+            foreach (var space in s_Locals) Mark(space);
+
+            static void Mark(Space space)
+            {
+                if (space.Articulations.Count > 0) space.ArticulationsDirty = space.StructureDirty = true;
+            }
+        }
+
+        static void ClearArticulations(Space space)
+        {
+            foreach (var tree in space.ArticulationTrees.Values)
+                foreach (var body in tree.Members)
+                    if (ReferenceEquals(body.m_Tree, tree))
+                    {
+                        body.m_Tree = null;
+                        body.m_Link = 0;
+                    }
+            foreach (var body in space.Articulations) body.m_Space = null;
+            space.ArticulationTrees.Clear();
+            space.Articulations.Clear();
+            space.ArticulationsDirty = space.ArticulationMassDirty = false;
+        }
+
+        internal static void Add(ArticulationBody body)
+        {
+            if (!Compat.ArticulationPhysicsMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.ArticulationBody simulation");
+                return;
+            }
+            if (body.m_Space != null) return;
+            CompleteQueryJobs();
+            using (Enter(SpaceOf(body.m_GameObject)))
+            {
+                EnsureWorld();
+                body.m_Space = s_Space;
+                s_Space.Articulations.Add(body);
+                body.Changed();
+            }
+        }
+
+        internal static void Remove(ArticulationBody body)
+        {
+            var space = body.m_Space;
+            if (space == null) return;
+            CompleteQueryJobs();
+            space.Articulations.Remove(body);
+            body.m_Space = null;
+            space.ArticulationsDirty = space.StructureDirty = true;
+        }
+
+        internal static int ArticulationDofStarts(ArticulationBody body, List<int> starts)
+        {
+            if (body.m_Tree == null) return 0;
+            int offset = 0;
+            foreach (var member in body.m_Tree.Members)
+            {
+                starts.Add(offset);
+                if (member.m_ParentBody != null) offset += member.CountDofs();
+            }
+            return starts.Count;
+        }
+
+        static void FlushArticulations()
+        {
+            if (!s_Space.ArticulationsDirty) return;
+            s_Space.ArticulationsDirty = false;
+            s_AttachmentDirty = true;
+
+            var groups = new Dictionary<ArticulationBody, List<ArticulationBody>>();
+            var roots = new Dictionary<ArticulationBody, ArticulationBody>();
+            foreach (var body in s_Space.Articulations)
+            {
+                var parent = FindArticulation(body.transform.m_Parent, registeredOnly: true);
+                if (parent?.m_Space != s_Space) parent = null;
+                if (!ReferenceEquals(parent, body.m_ParentBody)) body.m_Changed = true;
+                body.m_ParentBody = parent;
+            }
+            // Visit parents first, including those added after their children.
+            var pending = new List<ArticulationBody>();
+            foreach (var body in s_Space.Articulations)
+            {
+                if (roots.ContainsKey(body)) continue;
+                pending.Clear();
+                var current = body;
+                ArticulationBody root = null;
+                while (current != null && !roots.TryGetValue(current, out root))
+                {
+                    pending.Add(current);
+                    current = current.m_ParentBody;
+                }
+                if (root == null)
+                {
+                    root = pending[pending.Count - 1];
+                    groups.Add(root, new List<ArticulationBody>());
+                }
+                var members = groups[root];
+                for (int i = pending.Count - 1; i >= 0; i--)
+                {
+                    roots.Add(pending[i], root);
+                    members.Add(pending[i]);
+                }
+            }
+
+            var oldTrees = s_Space.ArticulationTrees;
+            foreach (var pair in oldTrees)
+            {
+                var tree = pair.Value;
+                tree.Remove = !groups.TryGetValue(pair.Key, out var members) || members.Count != tree.Members.Count;
+                if (tree.Remove) continue;
+                for (int i = 0; i < members.Count; i++)
+                {
+                    if (members[i].m_Changed || !ReferenceEquals(members[i], tree.Members[i]))
+                    {
+                        tree.Remove = true;
+                        break;
+                    }
+                }
+            }
+
+            foreach (var collider in s_Colliders)
+            {
+                if (collider.m_AttachedArticulation?.m_Tree?.Remove != true) continue;
+                DestroyShape(collider);
+                collider.m_AttachedArticulation = null;
+                collider.m_ShapeDirty = true;
+            }
+            foreach (var pair in oldTrees)
+            {
+                var tree = pair.Value;
+                if (!tree.Remove) continue;
+                B3.ua3_articulation_destroy(s_World, tree.Handle);
+                foreach (var body in tree.Members)
+                    if (ReferenceEquals(body.m_Tree, tree))
+                    {
+                        body.m_Tree = null;
+                        body.m_Link = 0;
+                    }
+                s_Space.ArticulationMassDirty = true;
+            }
+
+            var trees = new Dictionary<ArticulationBody, ArticulationTree>();
+            foreach (var pair in groups)
+            {
+                var root = pair.Key;
+                if (oldTrees.TryGetValue(root, out var reuse) && !reuse.Remove)
+                {
+                    trees.Add(root, reuse);
+                    continue;
+                }
+                var tree = new ArticulationTree(pair.Value);
+                BuildArticulation(tree);
+                trees.Add(root, tree);
+                s_Space.ArticulationMassDirty = true;
+            }
+            s_Space.ArticulationTrees = trees;
+        }
+
+        static void BuildArticulation(ArticulationTree tree)
+        {
+            var members = tree.Members;
+            var root = members[0];
+            var definitions = new B3.ArticulationLinkDef[members.Count];
+            var handles = new ulong[members.Count];
+            for (int i = 0; i < members.Count; i++)
+            {
+                var body = members[i];
+                body.m_Index = i;
+                body.m_Tree = tree;
+                body.m_Changed = false;
+                definitions[i] = body.Definition(body.m_ParentBody);
+            }
+            fixed (B3.ArticulationLinkDef* data = definitions)
+            fixed (ulong* links = handles)
+                tree.Handle = B3.ua3_articulation_create(s_World, data, (uint)members.Count, root.immovable ? 1 : 0,
+                    (uint)root.solverIterations, (uint)root.solverVelocityIterations, links);
+            if (tree.Handle == 0)
+            {
+                Debug.LogError($"Unbound could not create the articulation rooted at '{root.name}'.", root);
+                return;
+            }
+            for (int i = 0; i < members.Count; i++) members[i].m_Link = handles[i];
+        }
+
+        static void UpdateArticulationMass()
+        {
+            if (!s_Space.ArticulationMassDirty) return;
+            s_Space.ArticulationMassDirty = false;
+            foreach (var body in s_Space.Articulations)
+                if (body.m_Link != 0) B3.ua3_articulation_link_mass(body.m_Link, body.mass);
+        }
+
+        static void WriteBackArticulations()
+        {
+            foreach (var tree in s_Space.ArticulationTrees.Values)
+                foreach (var body in tree.Members)
+                {
+                    if (body.m_Link == 0) continue;
+                    B3.ua3_body_get_transform(body.m_Link, out var position, out var rotation);
+                    var t = body.transform;
+                    if (!SamePose(position, rotation, t.position, t.rotation))
+                        t.SetPositionAndRotation(position, rotation);
+                }
+        }
+    }
+}
