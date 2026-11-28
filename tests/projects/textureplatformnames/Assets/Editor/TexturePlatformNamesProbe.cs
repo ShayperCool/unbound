@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using UnityEditor;
 using UnityEngine;
@@ -73,14 +74,14 @@ public static class TexturePlatformNamesProbe
         Read("unattached.get", () => new TextureImporter().grayscaleToAlpha);
         Read("unattached.set", () => { new TextureImporter().grayscaleToAlpha = true; return "ok"; });
 
-        string metadata = File.ReadAllText(path + ".meta");
+        byte[] metadata = File.ReadAllBytes(path + ".meta");
         Read("alpha.initial", () => Alpha(importer));
         importer.alphaSource = TextureImporterAlphaSource.None;
         Read("alpha.explicitNone", () => Alpha(importer));
         Read("alpha.falseFromNone", () => { importer.grayscaleToAlpha = false; return Alpha(importer); });
         Read("alpha.true", () => { importer.grayscaleToAlpha = true; return Alpha(importer); });
         Read("alpha.falseFromGray", () => { importer.grayscaleToAlpha = false; return Alpha(importer); });
-        Read("alpha.unwritten", () => metadata == File.ReadAllText(path + ".meta"));
+        Read("alpha.unwritten", () => metadata.SequenceEqual(File.ReadAllBytes(path + ".meta")));
 
         importer.grayscaleToAlpha = true;
         Read("alpha.save", () =>
@@ -89,6 +90,7 @@ public static class TexturePlatformNamesProbe
             return Alpha((TextureImporter)AssetImporter.GetAtPath(path));
         });
         Read("alpha.meta", () => File.ReadAllText(path + ".meta"));
+        Read("alpha.metaBytes", () => Convert.ToBase64String(File.ReadAllBytes(path + ".meta")));
 
         Directory.CreateDirectory(output);
         rows.Add("{\"k\":\"complete\",\"v\":true}");
