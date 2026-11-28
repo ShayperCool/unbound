@@ -81,7 +81,7 @@ namespace Unbound.Runtime
             internal readonly List<Rigidbody> Rigidbodies = new List<Rigidbody>();
             internal readonly List<ArticulationBody> Articulations = new List<ArticulationBody>();
             internal Dictionary<ArticulationBody, ArticulationTree> ArticulationTrees = new Dictionary<ArticulationBody, ArticulationTree>();
-            internal bool ArticulationsDirty, ArticulationMassDirty;
+            internal bool ArticulationsDirty, ArticulationMassDirty, ArticulationSettingsDirty;
             internal readonly HashSet<Rigidbody> InitiallyKinematic = new HashSet<Rigidbody>();
             internal readonly List<Collider> Colliders = new List<Collider>();
             internal readonly Dictionary<(PairKey Colliders, bool Trigger), Pair> Pairs = new Dictionary<(PairKey, bool), Pair>();
@@ -1311,6 +1311,7 @@ namespace Unbound.Runtime
             if (s_World == 0 || deltaTime <= 0f) return;
             SyncCurrent();
             UpdateArticulationMass();
+            UpdateArticulationSettings();
             UpdateContactRequests();
             B3.ua3_world_set_gravity(s_World, Physics.s_Gravity);
 

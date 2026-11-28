@@ -44,6 +44,9 @@ in `tests/projects/jointprojection` measures gravity with zero, default
 and increased linear damping. The velocity damping factor per step
 explains the observed displacements at both sample times. The conversion
 uses the SDK's force accumulator and applies to both linear and angular drag.
+The `articulation-settings` profile also measures angular decay after an
+off-center rigidbody impact, with zero damping and with damping applied
+while the link is rotating.
 
 ## Refresh Discrete bodies moved by CCD
 

@@ -28,5 +28,9 @@ namespace Unbound.Box3D
 
         [LibraryImport(Library)]
         internal static partial void ua3_articulation_link_mass(ulong handle, float mass);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_link_settings(ulong handle, float linearDamping,
+            float angularDamping, float jointFriction, int useGravity, int positionIterations, int velocityIterations);
     }
 }
