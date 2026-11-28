@@ -208,6 +208,8 @@ namespace UnityEditor
     {
         const string Default = "platformSettings.[buildTarget=DefaultTexturePlatform].";
 
+        internal static string defaultPlatformName => TextureImporterPlatformSettings.DefaultPlatformName;
+
         internal static string GetTexturePlatformSerializationName(string platformName) =>
             TextureImporterPlatformSettings.NormalizePlatformName(platformName);
 
@@ -370,6 +372,13 @@ namespace UnityEditor
         {
             get { CheckImporterState("get_alphaSource"); return (TextureImporterAlphaSource)Read(m_Settings, "alphaUsage"); }
             set { CheckImporterState("set_alphaSource"); SetI("alphaUsage", (int)value); }
+        }
+
+        [global::System.Obsolete("Use UnityEditor.TextureImporter.alphaSource instead.")]
+        public bool grayscaleToAlpha
+        {
+            get => alphaSource == TextureImporterAlphaSource.FromGrayScale;
+            set => alphaSource = value ? TextureImporterAlphaSource.FromGrayScale : TextureImporterAlphaSource.FromInput;
         }
 
         public SpriteImportMode spriteImportMode
