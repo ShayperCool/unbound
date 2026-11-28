@@ -255,6 +255,9 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
         {
             var iconOk = (Texture2D)loadIconFn.Invoke(null, new object[] { "Transform Icon" });
             var iconReadable = (Texture2D)loadIconFn.Invoke(null, new object[] { "SyncSearch On" });
+            var iconEdDef = (Texture2D)loadIconFn.Invoke(null, new object[] { "ProbeEdIcon" });
+            var iconProj = (Texture2D)loadIconFn.Invoke(null, new object[] { "Assets/Icons/ProbeProjIcon.png" });
+            var iconSubDark = (Texture2D)loadIconFn.Invoke(null, new object[] { "Assets/Icons/ProbeSubIcon.png" });
             var iconMiss = (Texture2D)loadIconFn.Invoke(null, new object[] { "__NoSuchIcon_Probe__" });
             int errAfterLoadIcon = errLogs.Count;
             var iconReqMiss = (Texture2D)loadReqFn.Invoke(null, new object[] { "__NoSuchIcon_ProbeReq__" });
@@ -264,6 +267,9 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
             int errAfterLoadReqEmpty = errLogs.Count;
             var iconReqNull = (Texture2D)loadReqFn.Invoke(null, new object[] { null });
             int errAfterLoadReqNull = errLogs.Count;
+            var iconContentProj = EditorGUIUtility.IconContent("Assets/Icons/ProbeProjIcon.png", "|ProjTip");
+            var iconContentEmpty = EditorGUIUtility.IconContent("");
+            int errAfterIconContentEmpty = errLogs.Count;
 
             var ftNull = Try(() => findTexTypeFn.Invoke(null, new object[] { null }));
             var ftTransform = (Texture2D)findTexTypeFn.Invoke(null, new object[] { typeof(Transform) });
@@ -317,6 +323,11 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
                 EditorGUIUtility.isProSkin,
                 iconOk != null, iconOk != null && iconOk.isReadable,
                 iconReadable != null, iconReadable != null && iconReadable.isReadable, lightenedBuiltIn,
+                iconEdDef != null ? iconEdDef.name : null,
+                iconProj != null ? iconProj.name : null,
+                iconSubDark != null ? iconSubDark.name : null,
+                ContentVal(iconContentProj),
+                iconContentEmpty != null && iconContentEmpty.image == null, errAfterIconContentEmpty,
                 iconMiss == null, errAfterLoadIcon,
                 iconReqMiss == null, errAfterLoadReq, reqErrFirstLine,
                 iconReqEmpty == null, errAfterLoadReqEmpty,
