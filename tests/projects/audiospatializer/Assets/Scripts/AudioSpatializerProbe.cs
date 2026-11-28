@@ -72,6 +72,22 @@ public sealed class AudioSpatializerProbe : MonoBehaviour
     [DllImport("AudioPluginSpatializerProbe")]
     static extern void probe_get_stats(int kind, ref ProbeStats stats);
 
+    // The discovery controls' libraries (run.py LIBRARIES), first called after the startup names.
+    [DllImport("NonAudioPrefixProbe", EntryPoint = "probe_extra_ping")]
+    static extern int NonPrefixPing();
+
+    [DllImport("PreloadOnlyProbe", EntryPoint = "probe_extra_ping")]
+    static extern int PreloadOnlyPing();
+
+    [DllImport("AudioPluginLazyProbe", EntryPoint = "probe_extra_ping")]
+    static extern int LibPrefixPing();
+
+    [DllImport("AudioPluginBareProbe", EntryPoint = "probe_extra_ping")]
+    static extern int BarePrefixPing();
+
+    [DllImport("audiopluginLowerProbe", EntryPoint = "probe_extra_ping")]
+    static extern int LowerPrefixPing();
+
     sealed class FilterSpy : MonoBehaviour
     {
         public volatile int Calls;
@@ -206,6 +222,13 @@ public sealed class AudioSpatializerProbe : MonoBehaviour
         Array.Sort(names, StringComparer.Ordinal);
         Put("settings.names", names);
         Put("settings.initial_name", AudioSettings.GetSpatializerPluginName());
+
+        // A script's first call into each extra library, then the names again.
+        PutArr("settings.extra_pings", NonPrefixPing(), PreloadOnlyPing(), LibPrefixPing(),
+            BarePrefixPing(), LowerPrefixPing());
+        var namesAfterCalls = AudioSettings.GetSpatializerPluginNames();
+        Array.Sort(namesAfterCalls, StringComparer.Ordinal);
+        Put("settings.names_after_calls", namesAfterCalls);
 
         Put("settings.set_invalid", TrySetSpat("NoSuchPlugin"));
         Put("settings.set_ambisonic_as_spat", TrySetSpat("ProbeAmbisonic"));

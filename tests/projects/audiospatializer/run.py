@@ -22,8 +22,24 @@ def lib_ext():
     return '.dylib' if MACOS else '.so'
 
 
-def plugin_meta(meta_name: str) -> str:
-    text = (PROBE / 'Plugins' / meta_name).read_text()
+# The probe's native libraries: file name (without extension), the single extra spatializer
+# it defines (None: the main probe plugin, see Plugins/audio_probe_plugin.c), whether its
+# importer loads it on startup (`isPreloaded`) and its .meta GUID. The extra ones tell apart
+# the documented "audioplugin" file name prefix (case-insensitive), the `lib` prefix of Linux
+# libraries and "Load on startup".
+LIBRARIES = (
+    ('libAudioPluginSpatializerProbe', None, True, 'a8410300000000000000000000000001'),
+    ('libNonAudioPrefixProbe', 'NonPrefixSpatializer', False, 'a8410300000000000000000000000002'),
+    ('libPreloadOnlyProbe', 'PreloadOnlySpatializer', True, 'a8410300000000000000000000000003'),
+    ('libAudioPluginLazyProbe', 'LibPrefixSpatializer', False, 'a8410300000000000000000000000004'),
+    ('AudioPluginBareProbe', 'BarePrefixSpatializer', False, 'a8410300000000000000000000000005'),
+    ('libaudiopluginLowerProbe', 'LowerPrefixSpatializer', False, 'a8410300000000000000000000000006'),
+)
+
+
+def plugin_meta(guid: str, preloaded: bool) -> str:
+    text = (PROBE / 'Plugins/plugin.meta.template').read_text()
+    text = text.replace('@GUID@', guid).replace('@PRELOADED@', '1' if preloaded else '0')
     if MACOS:
         return text.replace('CPU: x86_64', 'CPU: ARM64').replace('OS: Linux', 'OS: OSX')
     return text
@@ -35,18 +51,16 @@ def build_plugins(project: Path):
     cc = shlex.split(os.environ.get('CC') or 'cc')
     src = PROBE / 'Plugins/audio_probe_plugin.c'
     ext = lib_ext()
-    for base_name, extra in (
-        ('libAudioPluginSpatializerProbe', []),
-        ('libNonAudioPrefixProbe', ['-DNON_AUDIO_PREFIX']),
-    ):
+    for base_name, extra_name, preloaded, guid in LIBRARIES:
         out_lib = plugins / (base_name + ext)
+        extra = [f'-DEXTRA_SPATIALIZER_NAME="{extra_name}"'] if extra_name else []
         cmd = [
             str(HEAVY), '--kind', 'build', *cc,
             '-shared', '-fPIC', '-O2', '-fvisibility=hidden',
             *extra, '-o', str(out_lib), str(src), '-lm', '-lpthread',
         ]
         subprocess.run(cmd, check=True)
-        (plugins / (base_name + ext + '.meta')).write_text(plugin_meta(base_name + '.so.meta'))
+        (plugins / (base_name + ext + '.meta')).write_text(plugin_meta(guid, preloaded))
 
 
 def main():
