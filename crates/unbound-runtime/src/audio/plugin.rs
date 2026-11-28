@@ -1540,13 +1540,13 @@ mod tests {
             "re-playing immediately at chain_tail end must start with empty filter history (peak={restart_peak})"
         );
         // Drain the rest of the second playback (plus its tail) with a non-aligned 100-frame
-        // period and confirm both that the tail cuts after `end` and that re-playing right after
-        // the straddling chunk starts clean.
-        let mut tail_check = vec![0.0; 2200 * 2];
+        // period stopping right after the straddling chunk (t0 = 2304 + 1800 = 4104 > end 4096)
+        // so idle cleanup has not yet run, then confirm both tail cutoff and clean immediate restart.
+        let mut tail_check = vec![0.0; 1800 * 2];
         for chunk in tail_check.chunks_mut(100 * 2) {
             m.render(chunk, 2);
         }
-        let past_tail_peak = tail_check[1900 * 2..]
+        let past_tail_peak = tail_check[1792 * 2..]
             .iter()
             .fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(
@@ -1761,6 +1761,94 @@ mod tests {
         assert!(
             post_peak < 1e-6,
             "no stale ambisonic buffer may replay after mid-drain one-shot finishes (peak={post_peak})"
+        );
+
+        // Case 4: Real-engine deferred submission (`defer_voice_submission = true`): PlayOneShot
+        // queued mid-drain before `update_suspension()` must not silence the remaining ambisonic
+        // buffer, and Pause()/UnPause() mid-drain must pause and resume the queued buffer cleanly.
+        let mut m = Mixer::new(MixerConfig::default());
+        m.defer_voice_submission = true;
+        m.plugins = PluginRegistry::new(String::new(), "OneShotAmbi".into());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+            1
+        );
+        let mut ambi_samples = vec![0.0f32; 500 * 4];
+        for f in 0..500 {
+            ambi_samples[f * 4] = 0.5;
+        }
+        let mut ambi = Clip::new(4, 48000, ambi_samples);
+        ambi.ambisonic = true;
+        m.add_clip(1, ambi);
+        m.add_clip(2, Clip::new(1, 48000, vec![0.25; 1024]));
+        m.update_source(
+            10,
+            SourceParams {
+                clip: 1,
+                volume: 1.0,
+                flags: source_flags::SPATIAL_STEREO,
+                ..Default::default()
+            },
+        );
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        m.update_suspension();
+        let mut chunk = vec![0.0; 256 * 2];
+        m.render(&mut chunk, 2); // computes buffer 0 (0..1024), finishes main at 500
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 2,
+                volume_scale: 1.0,
+                ..Default::default()
+            }
+        ));
+        // Before update_suspension(), chunk 1 (256..512) must keep draining frames 256..500.
+        let mut chunk1 = vec![0.0; 256 * 2];
+        m.render(&mut chunk1, 2);
+        assert!(
+            chunk1[100 * 2] > 0.45,
+            "unsubmitted mid-drain PlayOneShot must not silence queued ambisonic frames (sample={})",
+            chunk1[100 * 2]
+        );
+        // Pause() mid-drain pauses output without dropping the remaining buffer; UnPause() resumes.
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PAUSE,
+                ..Default::default()
+            }
+        ));
+        let mut paused_chunk = vec![0.0; 256 * 2];
+        m.render(&mut paused_chunk, 2);
+        assert!(
+            paused_chunk.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6,
+            "Pause() mid-drain must silence queued plugin output"
+        );
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::UNPAUSE,
+                ..Default::default()
+            }
+        ));
+        m.update_suspension();
+        let mut rest = vec![0.0; 2560 * 2];
+        for c in rest.chunks_mut(256 * 2) {
+            m.render(c, 2);
+        }
+        let oneshot_peak = rest[512 * 2..1536 * 2]
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            oneshot_peak > 0.1,
+            "deferred PlayOneShot must play after drain and UnPause (peak={oneshot_peak})"
         );
     }
 
