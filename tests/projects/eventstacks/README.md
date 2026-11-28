@@ -52,7 +52,10 @@ by the suite. Live generic UnityEvent frames still show the declaring-type
 definition in the engine, while the Editor reports a closed type.
 
 The log-controls profile tests mixed severity settings, a project assembly
-named System.GameTelemetry, and logging from a worker thread during policy
-changes. It checks that Full returns a trace. The managed regression test
-checks that the engine's Full fallback keeps its script callers in both
-families.
+named System.GameTelemetry (both compiled and byte-loaded through reflection
+with callback-frame checks for the managed reflection boundary and caller),
+and phase-tagged logging from a worker thread during alternating policy
+changes. It checks that Full returns a trace. The managed regression tests
+check that the engine's Full fallback keeps its script callers in both
+families and that ScriptOnly keeps public reflection invoke frames only
+between script callers.

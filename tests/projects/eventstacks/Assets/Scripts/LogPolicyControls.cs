@@ -17,6 +17,9 @@ public sealed class LogPolicyControls : MonoBehaviour
     static string s_Stack;
     static int s_WorkerMessages;
     static int s_WorkerStacks;
+    static int s_WorkerNoneEmpty;
+    static int s_WorkerScriptPresent;
+    static int s_WorkerMismatches;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Launch()
@@ -32,9 +35,28 @@ public sealed class LogPolicyControls : MonoBehaviour
 
     static void ReceiveThreaded(string message, string stack, LogType type)
     {
-        if (message != WorkerMarker || type != LogType.Error) return;
+        const string Prefix = WorkerMarker + ":";
+        if (type != LogType.Error || !message.StartsWith(Prefix, StringComparison.Ordinal)) return;
         Interlocked.Increment(ref s_WorkerMessages);
-        if (!string.IsNullOrEmpty(stack)) Interlocked.Increment(ref s_WorkerStacks);
+        bool hasStack = !string.IsNullOrEmpty(stack);
+        if (hasStack) Interlocked.Increment(ref s_WorkerStacks);
+        if (!int.TryParse(message.Substring(Prefix.Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out int phase)
+            || phase < 0 || phase >= WorkerLogs)
+        {
+            Interlocked.Increment(ref s_WorkerMismatches);
+            return;
+        }
+        bool suppressed = (phase & 1) == 0;
+        if (suppressed)
+        {
+            if (!hasStack) Interlocked.Increment(ref s_WorkerNoneEmpty);
+            else Interlocked.Increment(ref s_WorkerMismatches);
+        }
+        else
+        {
+            if (hasStack && stack.Contains("LogPolicyControls")) Interlocked.Increment(ref s_WorkerScriptPresent);
+            else Interlocked.Increment(ref s_WorkerMismatches);
+        }
     }
 
     static void Row(TextWriter file, string name, bool value) =>
@@ -67,6 +89,10 @@ public sealed class LogPolicyControls : MonoBehaviour
             _ = HasStack(() => write.Invoke(null, new object[] { Marker }));
             Row(file, "runtimeLoaded.inner", s_Stack.Contains("GameTelemetryLog:WriteTelemetry"));
             Row(file, "runtimeLoaded.outer", s_Stack.Contains("GameTelemetryLog:LogTelemetry"));
+            Row(file, "runtimeLoaded.reflectionInvoke", s_Stack.Contains("System.Reflection.RuntimeMethodInfo:Invoke"));
+            Row(file, "runtimeLoaded.methodBaseInvoke", s_Stack.Contains("System.Reflection.MethodBase:Invoke"));
+            Row(file, "runtimeLoaded.anyReflection", s_Stack.Contains("System.Reflection."));
+            Row(file, "runtimeLoaded.caller", s_Stack.Contains("LogPolicyControls:HasStack") && s_Stack.Contains("LogPolicyControls:Start"));
 
             Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.Full);
             Row(file, "full.handler.stack", HasStack(HandlerOuter));
@@ -113,7 +139,7 @@ public sealed class LogPolicyControls : MonoBehaviour
             for (int i = 0; i < WorkerLogs; i++)
             {
                 AwaitTurn(phase);
-                Debug.LogError(WorkerMarker);
+                Debug.LogError(WorkerMarker + ":" + i.ToString(CultureInfo.InvariantCulture));
                 AwaitTurn(phase);
             }
         });
@@ -130,6 +156,9 @@ public sealed class LogPolicyControls : MonoBehaviour
         Application.logMessageReceivedThreaded -= ReceiveThreaded;
         Count(file, "worker.error.callbacks", s_WorkerMessages);
         Count(file, "worker.error.stacks", s_WorkerStacks);
+        Count(file, "worker.error.noneEmpty", s_WorkerNoneEmpty);
+        Count(file, "worker.error.scriptPresent", s_WorkerScriptPresent);
+        Count(file, "worker.error.mismatches", s_WorkerMismatches);
     }
 
     static void AwaitTurn(Barrier phase)
