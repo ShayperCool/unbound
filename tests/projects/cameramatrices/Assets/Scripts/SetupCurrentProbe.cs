@@ -1,0 +1,173 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using UnityEditor;
+using UnityEngine;
+
+public sealed class SetupCurrentProbe : MonoBehaviour
+{
+    static string Output => Environment.GetEnvironmentVariable("CAMERA_SETUP_CURRENT_OUT");
+    static string B(bool value) => value ? "true" : "false";
+    readonly List<string> rows = new List<string>();
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    static void Launch()
+    {
+        if (!string.IsNullOrEmpty(Output)) new GameObject(nameof(SetupCurrentProbe)).AddComponent<SetupCurrentProbe>();
+    }
+
+    void Row(string key, bool value) => rows.Add("{\"k\":\"" + key + "\",\"v\":" + B(value) + "}");
+
+    void Start()
+    {
+        var first = new GameObject("Setup Current First").AddComponent<Camera>();
+        var second = new GameObject("Setup Current Second").AddComponent<Camera>();
+        first.enabled = second.enabled = false;
+        first.transform.position = new Vector3(0, 0, -7);
+        second.transform.position = new Vector3(6, 5, -4);
+        var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        var visibility = cube.AddComponent<SetupCurrentVisibility>();
+        var firstTarget = new RenderTexture(64, 64, 16);
+        var secondTarget = new RenderTexture(64, 64, 16);
+        first.targetTexture = firstTarget;
+        second.targetTexture = secondTarget;
+        Row("initial/current-null", Camera.current == null);
+        GL.modelview = Matrix4x4.Translate(new Vector3(10, 20, 30));
+        var baselineView = GL.modelview;
+        Camera.SetupCurrent(first);
+        Row("set/first", Camera.current == first);
+        Row("set/view-first", GL.modelview == first.worldToCameraMatrix);
+        Row("set/target-first", RenderTexture.active == firstTarget);
+        Row("set/view-kept-baseline", GL.modelview == baselineView);
+        Camera.SetupCurrent(second);
+        Row("set/second", Camera.current == second);
+        Row("set/view-second", GL.modelview == second.worldToCameraMatrix);
+        Row("set/target-second", RenderTexture.active == secondTarget);
+        var secondView = GL.modelview;
+        Camera.SetupCurrent(null);
+        Row("clear", Camera.current == null);
+        Row("clear/view-identity", GL.modelview == Matrix4x4.identity);
+        Row("clear/view-kept-second", GL.modelview == secondView);
+        Row("clear/target-null", ReferenceEquals(RenderTexture.active, null));
+        Exception workerError = null;
+        var worker = new Thread(() =>
+        {
+            try { Camera.SetupCurrent(second); }
+            catch (Exception error) { workerError = error; }
+        });
+        worker.Start();
+        worker.Join();
+        Row("worker/unity-exception", workerError is UnityException);
+        Row("worker/exception-name", workerError?.Message.StartsWith("SetupCurrent can only be called from the main thread.") == true);
+        Row("worker/current-null", ReferenceEquals(Camera.current, null));
+        Camera.onPreCull += PreCull;
+        Camera.onPreRender += PreRender;
+        Camera.onPostRender += PostRender;
+        visibility.Trace = () =>
+        {
+            Row("visible/first", Camera.current == first);
+            Row("visible/view-second", GL.modelview == second.worldToCameraMatrix);
+        };
+        first.Render();
+        visibility.Trace = null;
+        Camera.onPreCull -= PreCull;
+        Camera.onPreRender -= PreRender;
+        Camera.onPostRender -= PostRender;
+        Row("render/current-null", ReferenceEquals(Camera.current, null));
+        Camera.SetupCurrent(second);
+        first.Render();
+        Row("render/restore-second", Camera.current == second);
+        ProjectionControl(first);
+        Camera.SetupCurrent(first);
+        DestroyImmediate(first);
+        Row("destroyed/current-null", ReferenceEquals(Camera.current, null));
+        Camera.SetupCurrent(first);
+        Row("destroyed/assign-null", ReferenceEquals(Camera.current, null));
+        Camera.SetupCurrent(null);
+        DestroyImmediate(firstTarget);
+        DestroyImmediate(secondTarget);
+        Row("complete", true);
+        Directory.CreateDirectory(Output);
+        File.WriteAllLines(Path.Combine(Output, "values.jsonl"), rows);
+        EditorApplication.Exit(0);
+
+        void PreCull(Camera camera)
+        {
+            if (camera != first) return;
+            Row("pre-cull/first", Camera.current == first);
+            Camera.SetupCurrent(second);
+            Row("pre-cull/set-second", Camera.current == second);
+        }
+
+        void PreRender(Camera camera)
+        {
+            if (camera != first) return;
+            Row("pre-render/first", Camera.current == first);
+            Camera.SetupCurrent(second);
+            Row("pre-render/set-second", Camera.current == second);
+        }
+
+        void PostRender(Camera camera)
+        {
+            if (camera == first) Row("post-render/second", Camera.current == second);
+        }
+    }
+
+    void ProjectionControl(Camera camera)
+    {
+        var saved = RenderTexture.active;
+        var previousTarget = camera.targetTexture;
+        var capture = new RenderTexture(64, 64, 16);
+        var sample = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+        var material = new Material(Shader.Find("Hidden/Internal-Colored"));
+        material.SetInt("_Cull", 0);
+        material.SetInt("_ZWrite", 0);
+        camera.orthographic = true;
+        camera.aspect = 1;
+        capture.Create();
+        camera.targetTexture = capture;
+        Row("projection/wide-center", DrawsAtSample(2));
+        Row("projection/narrow-center", DrawsAtSample(.5f));
+        camera.targetTexture = previousTarget;
+        RenderTexture.active = saved;
+        DestroyImmediate(material);
+        DestroyImmediate(sample);
+        DestroyImmediate(capture);
+
+        bool DrawsAtSample(float size)
+        {
+            camera.orthographicSize = size;
+            RenderTexture.active = capture;
+            GL.Clear(true, true, Color.black);
+            RenderTexture.active = saved;
+            GL.LoadIdentity();
+            GL.LoadProjectionMatrix(Matrix4x4.identity);
+            Camera.SetupCurrent(camera);
+            if (size == 2) Row("projection/bound-camera-target", RenderTexture.active == capture);
+            RenderTexture.active = capture;
+            material.SetPass(0);
+            GL.Begin(GL.TRIANGLES);
+            GL.Color(Color.white);
+            GL.Vertex3(.75f, -.25f, 0);
+            GL.Vertex3(1.25f, -.25f, 0);
+            GL.Vertex3(1f, .25f, 0);
+            GL.End();
+            GL.Flush();
+            RenderTexture.active = capture;
+            sample.ReadPixels(new Rect(48, 32, 1, 1), 0, 0);
+            return sample.GetPixel(0, 0).r > .9f;
+        }
+    }
+}
+
+public sealed class SetupCurrentVisibility : MonoBehaviour
+{
+    public Action Trace;
+    void OnWillRenderObject()
+    {
+        var callback = Trace;
+        Trace = null;
+        callback?.Invoke();
+    }
+}
