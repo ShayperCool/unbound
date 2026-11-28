@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Record and compare articulation trees, damping and solver contacts."""
+import argparse
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT.parents[1]))
+import value_probe
+
+PROFILES = {"articulation-tree": "ARTICULATION_TREE_OUT", "articulation-axes": "ARTICULATION_AXES_OUT"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("record", "publish", "gate"))
+    parser.add_argument("labels", nargs="+")
+    parser.add_argument("--profile", choices=PROFILES, required=True)
+    args = parser.parse_args()
+    if args.mode == "publish":
+        return value_probe.publish(ROOT, args.labels, profile=args.profile)
+    label, = args.labels
+    variable = PROFILES[args.profile]
+    if args.mode == "record":
+        value_probe.record(ROOT, "ProbeRunner.Record", variable, label, batch=True)
+        return 0
+    return value_probe.gate(ROOT, variable, label, 1e-4, ["--headless", "10000"],
+                            profile=args.profile)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
