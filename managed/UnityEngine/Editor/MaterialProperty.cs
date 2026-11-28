@@ -282,5 +282,10 @@ namespace UnityEditor
         }
 
         public static MaterialProperty GetMaterialProperty(UnityEngine.Object[] mats, int propertyIndex) => MaterialProperty.Of(mats, propertyIndex);
+
+        // Referenced by ShaderGUI base methods; kept as stubs until MaterialEditor is implemented.
+        [global::Unbound.Stub] public void PropertiesDefaultGUI(global::UnityEditor.MaterialProperty[] props) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.PropertiesDefaultGUI"); }
+        [global::Unbound.Stub] public void DefaultPreviewSettingsGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.DefaultPreviewSettingsGUI"); }
+        [global::Unbound.Stub] public void DefaultPreviewGUI(global::UnityEngine.Rect r, global::UnityEngine.GUIStyle background) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.DefaultPreviewGUI"); }
     }
 }

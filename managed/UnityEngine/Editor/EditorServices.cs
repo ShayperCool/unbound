@@ -102,6 +102,71 @@ namespace UnityEditor
             LocalizationDatabase.CheckLanguagePacks();
             return path;
         }
+
+        static bool GuiHelpersMeasured(string member)
+        {
+            if (Compat.EditorGuiHelpersMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.L10n." + member);
+            return false;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContent(string text, string tooltip = null, Texture icon = null) =>
+            GuiHelpersMeasured(nameof(TextContent)) ? EditorGUIUtility.TrTextContent(text, tooltip, icon) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContent(string text, string tooltip, string iconName) =>
+            GuiHelpersMeasured(nameof(TextContent)) ? EditorGUIUtility.TrTextContent(text, tooltip, iconName) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContent(string text, Texture icon) =>
+            GuiHelpersMeasured(nameof(TextContent)) ? EditorGUIUtility.TrTextContent(text, icon) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContentWithIcon(string text, Texture icon) =>
+            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, icon) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContentWithIcon(string text, string iconName) =>
+            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, iconName) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContentWithIcon(string text, string tooltip, string iconName) =>
+            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, tooltip, iconName) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContentWithIcon(string text, string tooltip, Texture icon) =>
+            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, tooltip, icon) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContentWithIcon(string text, string tooltip, MessageType messageType) =>
+            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, tooltip, messageType) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContentWithIcon(string text, MessageType messageType) =>
+            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, messageType) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent IconContent(string iconName, string tooltip = null) =>
+            GuiHelpersMeasured(nameof(IconContent)) ? EditorGUIUtility.TrIconContent(iconName, tooltip) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent IconContent(Texture icon, string tooltip = null) =>
+            GuiHelpersMeasured(nameof(IconContent)) ? EditorGUIUtility.TrIconContent(icon, tooltip) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TempContent(string t) =>
+            GuiHelpersMeasured(nameof(TempContent)) ? EditorGUIUtility.TrTempContent(t) : default;
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent[] TempContent(string[] texts) =>
+            GuiHelpersMeasured(nameof(TempContent)) ? EditorGUIUtility.TrTempContent(texts) : Array.Empty<GUIContent>();
+
+        // Unity 6000.0.71f1 L10n.TempContent(string[], string[]) forwards to TrTempContent(texts),
+        // leaving tooltips empty (measured: tests/projects/editorguihelpers l10n/icons).
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent[] TempContent(string[] texts, string[] tooltips) =>
+            GuiHelpersMeasured(nameof(TempContent)) ? EditorGUIUtility.TrTempContent(texts) : Array.Empty<GUIContent>();
     }
 
     public sealed partial class EditorApplication

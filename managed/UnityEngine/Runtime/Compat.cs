@@ -619,6 +619,12 @@ namespace Unbound.Runtime
         internal static bool EditorHandleLineGeometryMeasured => Family == ReleaseFamily.Unity6000_0;
         internal static bool EditorHandlesMathMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Non-visual Editor GUI helpers (ShaderGUI, L10n, EditorGUIUtility icon/content/lock,
+        /// SplitterState/SplitterGUILayout, EditorGUIExt.FromToRect, IMGUIContainer.cullingEnabled)
+        /// measured by tests/projects/editorguihelpers on Unity 6000.0.71f1.</summary>
+        internal const string EditorGuiHelpersFamily = "6000.0";
+        internal static bool EditorGuiHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Focused inspector opening and lock state in batch Play mode, measured by
         /// tests/projects/propertyeditoropen on Unity 6000.0.71f1.</summary>
         internal static bool FocusedPropertyEditorMeasured => Family == ReleaseFamily.Unity6000_0;

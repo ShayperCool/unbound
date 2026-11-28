@@ -1,4 +1,6 @@
 using System;
+using Unbound.Runtime;
+using Unity.Properties;
 
 namespace UnityEngine.UIElements
 {
@@ -19,6 +21,38 @@ namespace UnityEngine.UIElements
         // Unique scopes for the containers' control IDs, apart from behaviours' instance IDs.
         static int s_NextScope = int.MinValue;
         static readonly Event s_MeasureEvent = new Event { type = EventType.Layout };
+
+        internal static readonly BindingId cullingEnabledProperty = nameof(cullingEnabled);
+        bool m_CullingEnabled;
+
+        /// <summary>Whether <see cref="onGUIHandler"/> is skipped when outside the viewport.</summary>
+        [CreateProperty]
+        public bool cullingEnabled
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+            get
+            {
+                if (!Compat.EditorGuiHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.cullingEnabled");
+                    return default;
+                }
+                return m_CullingEnabled;
+            }
+            [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+            set
+            {
+                if (!Compat.EditorGuiHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.cullingEnabled");
+                    return;
+                }
+                if (m_CullingEnabled == value) return;
+                m_CullingEnabled = value;
+                IncrementVersion(VersionChangeType.Repaint);
+                NotifyPropertyChanged(cullingEnabledProperty);
+            }
+        }
 
         int m_Scope;
         GUILayoutUtility.LayoutCache m_Cache;
