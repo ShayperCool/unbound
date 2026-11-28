@@ -377,9 +377,14 @@ namespace Unbound.Runtime
         /// <see cref="Component.ReadSerialized"/> assigns, which is what a reload from the file
         /// restores. Assigned means stored, used by reference, or (an owned data object: a module,
         /// a list) filled in place, by the reader itself, the reading helpers and compiler-made
-        /// local functions it calls (<c>Read*</c>, <c>&lt;...&gt;</c>) and the property setters it
-        /// calls (their own stores only). A field the reader does not set (a runtime cache, a
-        /// native handle, per-frame render state) is no state a reload restores.</summary>
+        /// local functions it calls or hands on (<c>Read*</c>, <c>&lt;...&gt;</c>) and the property
+        /// setters it calls (their own stores only). A field the reader does not set (a runtime
+        /// cache, a native handle, per-frame render state) is no state a reload restores, and
+        /// neither is one it only resets: a constant stored on every path of the read (a start-up
+        /// flag), a fresh zeroed array never filled by the reader (a burst-cycle buffer), a value
+        /// copied or negated from another instance field on every path (a playback clock or
+        /// derived flag), or the field's own value stepped by a constant (a version counter). A
+        /// constant stored on some paths only (a flag the file selects) is read state.</summary>
         internal static FieldInfo[] ReadStateFields(Type type)
         {
             lock (s_ReadStateFields)
@@ -387,7 +392,7 @@ namespace Unbound.Runtime
             var assigned = new HashSet<FieldInfo>();
             var reader = type.GetMethod(nameof(Component.ReadSerialized), BindingFlags.Instance | BindingFlags.NonPublic,
                 null, new[] { typeof(YNode), typeof(IReferenceResolver) }, null);
-            if (reader != null) WalkReader(type, reader, true, assigned, new HashSet<MethodBase>());
+            if (reader != null) WalkReader(type, reader, true, false, assigned, new HashSet<(MethodBase, bool)>());
             var fields = new List<FieldInfo>();
             var engineAsm = typeof(Object).Assembly;
             for (var t = type; t != null && t != typeof(object); t = t.BaseType)
@@ -411,52 +416,217 @@ namespace Unbound.Runtime
             return false;
         }
 
-        static void WalkReader(Type type, MethodBase method, bool follow, HashSet<FieldInfo> assigned, HashSet<MethodBase> seen)
+        /// <summary>Collects the fields <paramref name="method"/> assigns on a <paramref name="type"/>
+        /// instance. <paramref name="conditional"/>: the method runs on some paths of the read only,
+        /// so a constant it stores depends on what was read.</summary>
+        static void WalkReader(Type type, MethodBase method, bool follow, bool conditional, HashSet<FieldInfo> assigned, HashSet<(MethodBase, bool)> seen)
         {
-            if (!seen.Add(method)) return;
-            var il = method.GetMethodBody()?.GetILAsByteArray();
+            if (!seen.Add((method, conditional))) return;
+            var body = method.GetMethodBody();
+            var il = body?.GetILAsByteArray();
             if (il == null) return;
+            var everyPath = conditional ? s_NoOffsets : EveryPathOffsets(il);
             var module = method.Module;
             var typeArgs = method.DeclaringType != null && method.DeclaringType.IsGenericType ? method.DeclaringType.GetGenericArguments() : null;
             var methodArgs = method.IsGenericMethod ? method.GetGenericArguments() : null;
+            // The four instructions before the current one (and the instance field of each field
+            // instruction), to tell what was read from a constant every read stores (a start-up
+            // flag), a fresh zeroed array never filled by the reader, a value copied or negated
+            // from another instance field on every path, and the field's own value stepped by a
+            // constant (a version counter). A value that merges branches (a conditional expression)
+            // is no single constant, and a constant stored on some paths only depends on what was
+            // read.
+            var joins = BranchTargets(il);
+            var previous = new System.Reflection.Emit.OpCode[4];
+            var previousField = new FieldInfo[4];
+            var previousJoin = new bool[4];
+            FieldInfo addressed = null;
             for (int pos = 0; pos < il.Length;)
             {
-                ushort code = il[pos++];
-                if (code == 0xFE) code = (ushort)(0xFE00 | il[pos++]);
-                var op = s_OpCodes[code];
-                int token = 0;
-                switch (op.OperandType)
-                {
-                    case System.Reflection.Emit.OperandType.InlineNone: break;
-                    case System.Reflection.Emit.OperandType.ShortInlineBrTarget:
-                    case System.Reflection.Emit.OperandType.ShortInlineI:
-                    case System.Reflection.Emit.OperandType.ShortInlineVar: pos += 1; break;
-                    case System.Reflection.Emit.OperandType.InlineVar: pos += 2; break;
-                    case System.Reflection.Emit.OperandType.InlineI8:
-                    case System.Reflection.Emit.OperandType.InlineR: pos += 8; break;
-                    case System.Reflection.Emit.OperandType.InlineSwitch: pos += 4 + 4 * BitConverter.ToInt32(il, pos); break;
-                    default: token = BitConverter.ToInt32(il, pos); pos += 4; break;
-                }
+                int offset = pos;
+                bool join = joins.Contains(pos);
+                var op = NextInstruction(il, ref pos, out int token);
+                // A field whose address is taken is assigned, unless only to reset it (initobj).
+                if (addressed != null && op != System.Reflection.Emit.OpCodes.Initobj) assigned.Add(addressed);
+                addressed = null;
+                FieldInfo ownField = null;
                 if (op.OperandType == System.Reflection.Emit.OperandType.InlineField)
                 {
                     var field = module.ResolveField(token, typeArgs, methodArgs);
-                    if (field.IsStatic || !field.DeclaringType.IsAssignableFrom(type)) continue;
-                    if (op == System.Reflection.Emit.OpCodes.Stfld || op == System.Reflection.Emit.OpCodes.Ldflda)
-                        assigned.Add(field);
-                    else if (op == System.Reflection.Emit.OpCodes.Ldfld && OwnedData(field.FieldType))
-                        assigned.Add(field);
+                    if (!field.IsStatic && field.DeclaringType.IsAssignableFrom(type))
+                    {
+                        ownField = field;
+                        if (op == System.Reflection.Emit.OpCodes.Stfld)
+                        {
+                            bool onEveryPath = !join && everyPath.Contains(offset);
+                            bool constant = onEveryPath && IsConstant(previous[0]);
+                            bool stepped = !join && !previousJoin[0] && !previousJoin[1]
+                                && (previous[0] == System.Reflection.Emit.OpCodes.Add || previous[0] == System.Reflection.Emit.OpCodes.Sub)
+                                && IsConstant(previous[1]) && previous[2] == System.Reflection.Emit.OpCodes.Ldfld && previousField[2] == field;
+                            bool zeroArray = !join && previous[0] == System.Reflection.Emit.OpCodes.Newarr;
+                            bool derived = onEveryPath && (
+                                (!previousJoin[0] && previous[0] == System.Reflection.Emit.OpCodes.Ldfld
+                                    && previousField[0] != null && previousField[0] != field
+                                    && previous[1] == System.Reflection.Emit.OpCodes.Ldarg_0)
+                                || (!previousJoin[0] && !previousJoin[1] && !previousJoin[2]
+                                    && previous[0] == System.Reflection.Emit.OpCodes.Ceq
+                                    && previous[1] == System.Reflection.Emit.OpCodes.Ldc_I4_0
+                                    && previous[2] == System.Reflection.Emit.OpCodes.Ldfld
+                                    && previousField[2] != null && previousField[2] != field
+                                    && previous[3] == System.Reflection.Emit.OpCodes.Ldarg_0));
+                            if (!constant && !stepped && !zeroArray && !derived) assigned.Add(field);
+                        }
+                        else if (op == System.Reflection.Emit.OpCodes.Ldflda)
+                            addressed = field;
+                        else if (op == System.Reflection.Emit.OpCodes.Ldfld && OwnedData(field.FieldType))
+                            assigned.Add(field);
+                    }
                 }
-                else if (op == System.Reflection.Emit.OpCodes.Call || op == System.Reflection.Emit.OpCodes.Callvirt)
+                else if (op == System.Reflection.Emit.OpCodes.Call || op == System.Reflection.Emit.OpCodes.Callvirt
+                    || op == System.Reflection.Emit.OpCodes.Ldftn)
                 {
+                    // Ldftn: a compiler-made function the reader hands on (a deferred reference
+                    // resolution) runs as part of the read.
                     var callee = module.ResolveMethod(token, typeArgs, methodArgs);
-                    if (callee.DeclaringType == null || !OfHierarchy(callee.DeclaringType, type)) continue;
-                    if (follow && (callee.Name.StartsWith("Read", StringComparison.Ordinal) || callee.Name.Contains('<')))
-                        WalkReader(type, callee, true, assigned, seen);
-                    else if (callee.IsSpecialName && callee.Name.StartsWith("set_", StringComparison.Ordinal))
-                        WalkReader(type, callee, false, assigned, seen);
+                    if (callee.DeclaringType != null && OfHierarchy(callee.DeclaringType, type))
+                    {
+                        bool calleeConditional = op == System.Reflection.Emit.OpCodes.Ldftn || !everyPath.Contains(offset);
+                        if (follow && (callee.Name.StartsWith("Read", StringComparison.Ordinal) || callee.Name.Contains('<')))
+                            WalkReader(type, callee, true, calleeConditional, assigned, seen);
+                        else if (callee.IsSpecialName && callee.Name.StartsWith("set_", StringComparison.Ordinal))
+                            WalkReader(type, callee, false, calleeConditional, assigned, seen);
+                    }
                 }
+                previous[3] = previous[2]; previousField[3] = previousField[2]; previousJoin[3] = previousJoin[2];
+                previous[2] = previous[1]; previousField[2] = previousField[1]; previousJoin[2] = previousJoin[1];
+                previous[1] = previous[0]; previousField[1] = previousField[0]; previousJoin[1] = previousJoin[0];
+                previous[0] = op; previousField[0] = ownField; previousJoin[0] = join;
             }
+            if (addressed != null) assigned.Add(addressed);
         }
+
+        /// <summary>Decodes the instruction at <paramref name="pos"/> and moves past it;
+        /// <paramref name="operand"/> is its 4-byte operand (a token or branch offset), else 0.</summary>
+        static System.Reflection.Emit.OpCode NextInstruction(byte[] il, ref int pos, out int operand)
+        {
+            ushort code = il[pos++];
+            if (code == 0xFE) code = (ushort)(0xFE00 | il[pos++]);
+            var op = s_OpCodes[code];
+            operand = 0;
+            switch (op.OperandType)
+            {
+                case System.Reflection.Emit.OperandType.InlineNone: break;
+                case System.Reflection.Emit.OperandType.ShortInlineBrTarget:
+                case System.Reflection.Emit.OperandType.ShortInlineI:
+                case System.Reflection.Emit.OperandType.ShortInlineVar: operand = (sbyte)il[pos]; pos += 1; break;
+                case System.Reflection.Emit.OperandType.InlineVar: pos += 2; break;
+                case System.Reflection.Emit.OperandType.InlineI8:
+                case System.Reflection.Emit.OperandType.InlineR: pos += 8; break;
+                case System.Reflection.Emit.OperandType.InlineSwitch: operand = BitConverter.ToInt32(il, pos); pos += 4 + 4 * operand; break;
+                default: operand = BitConverter.ToInt32(il, pos); pos += 4; break;
+            }
+            return op;
+        }
+
+        static readonly HashSet<int> s_NoOffsets = new HashSet<int>();
+
+        /// <summary>The offsets of the instructions of a method body that run on every path from
+        /// its start to a return. Only normal flow counts: a protected block is left through its
+        /// leave, so exception handlers (finally blocks included) run on no such path.</summary>
+        static HashSet<int> EveryPathOffsets(byte[] il)
+        {
+            var every = new HashSet<int>();
+            var joins = BranchTargets(il);
+            var offsets = new List<int>();
+            var ops = new List<System.Reflection.Emit.OpCode>();
+            var ends = new List<int>();
+            var blockStarts = new List<int>();
+            var blockOf = new Dictionary<int, int>();
+            for (int pos = 0; pos < il.Length;)
+            {
+                if (offsets.Count == 0 || joins.Contains(pos) || EndsBlock(ops[ops.Count - 1])) blockStarts.Add(offsets.Count);
+                blockOf[pos] = blockStarts.Count - 1;
+                offsets.Add(pos);
+                ops.Add(NextInstruction(il, ref pos, out _));
+                ends.Add(pos);
+            }
+            int blocks = blockStarts.Count;
+            var successors = new List<int>[blocks];
+            var exits = new bool[blocks];
+            for (int b = 0; b < blocks; b++)
+            {
+                successors[b] = new List<int>();
+                int last = (b + 1 < blocks ? blockStarts[b + 1] : offsets.Count) - 1;
+                var op = ops[last];
+                int start = offsets[last], end = ends[last];
+                if (op == System.Reflection.Emit.OpCodes.Ret) { exits[b] = true; continue; }
+                if (op == System.Reflection.Emit.OpCodes.Throw || op == System.Reflection.Emit.OpCodes.Rethrow) continue;
+                if (op.OperandType == System.Reflection.Emit.OperandType.ShortInlineBrTarget)
+                    successors[b].Add(blockOf[end + (sbyte)il[end - 1]]);
+                else if (op.OperandType == System.Reflection.Emit.OperandType.InlineBrTarget)
+                    successors[b].Add(blockOf[end + BitConverter.ToInt32(il, end - 4)]);
+                else if (op.OperandType == System.Reflection.Emit.OperandType.InlineSwitch)
+                    for (int i = 0, n = BitConverter.ToInt32(il, start + 1); i < n; i++)
+                        successors[b].Add(blockOf[end + BitConverter.ToInt32(il, start + 5 + 4 * i)]);
+                bool jumps = op == System.Reflection.Emit.OpCodes.Br || op == System.Reflection.Emit.OpCodes.Br_S
+                    || op == System.Reflection.Emit.OpCodes.Leave || op == System.Reflection.Emit.OpCodes.Leave_S
+                    || op == System.Reflection.Emit.OpCodes.Jmp || op == System.Reflection.Emit.OpCodes.Endfinally;
+                if (!jumps && b + 1 < blocks) successors[b].Add(b + 1);
+            }
+            var reached = new bool[blocks];
+            var stack = new Stack<int>();
+            for (int skip = 0; skip < blocks; skip++)
+            {
+                // The block is on every path when no return can be reached without it.
+                bool bypassed = false;
+                if (skip != 0)
+                {
+                    Array.Clear(reached);
+                    stack.Push(0);
+                    reached[0] = true;
+                    while (stack.Count > 0)
+                    {
+                        int b = stack.Pop();
+                        if (exits[b]) { bypassed = true; stack.Clear(); break; }
+                        foreach (var next in successors[b])
+                            if (next != skip && !reached[next]) { reached[next] = true; stack.Push(next); }
+                    }
+                }
+                if (bypassed) continue;
+                int stop = skip + 1 < blocks ? blockStarts[skip + 1] : offsets.Count;
+                for (int i = blockStarts[skip]; i < stop; i++) every.Add(offsets[i]);
+            }
+            return every;
+        }
+
+        /// <summary>Whether an instruction ends a basic block (a branch, switch, return or throw).</summary>
+        static bool EndsBlock(System.Reflection.Emit.OpCode op) => op.FlowControl == System.Reflection.Emit.FlowControl.Branch
+            || op.FlowControl == System.Reflection.Emit.FlowControl.Cond_Branch || op.FlowControl == System.Reflection.Emit.FlowControl.Return
+            || op.FlowControl == System.Reflection.Emit.FlowControl.Throw || op == System.Reflection.Emit.OpCodes.Jmp;
+
+        /// <summary>The offsets branches of a method body jump to.</summary>
+        static HashSet<int> BranchTargets(byte[] il)
+        {
+            var targets = new HashSet<int>();
+            for (int pos = 0; pos < il.Length;)
+            {
+                int start = pos;
+                var op = NextInstruction(il, ref pos, out int operand);
+                if (op.OperandType == System.Reflection.Emit.OperandType.ShortInlineBrTarget
+                    || op.OperandType == System.Reflection.Emit.OperandType.InlineBrTarget)
+                    targets.Add(pos + operand);
+                else if (op.OperandType == System.Reflection.Emit.OperandType.InlineSwitch)
+                    for (int i = 0; i < operand; i++) targets.Add(pos + BitConverter.ToInt32(il, start + 5 + 4 * i));
+            }
+            return targets;
+        }
+
+        /// <summary>Whether an instruction pushes a constant (a number, null or a literal string).</summary>
+        static bool IsConstant(System.Reflection.Emit.OpCode op) => op == System.Reflection.Emit.OpCodes.Ldnull
+            || op == System.Reflection.Emit.OpCodes.Ldstr || op == System.Reflection.Emit.OpCodes.Ldc_I4
+            || op == System.Reflection.Emit.OpCodes.Ldc_I4_S || op == System.Reflection.Emit.OpCodes.Ldc_I8
+            || op == System.Reflection.Emit.OpCodes.Ldc_R4 || op == System.Reflection.Emit.OpCodes.Ldc_R8
+            || (op.Value >= System.Reflection.Emit.OpCodes.Ldc_I4_M1.Value && op.Value <= System.Reflection.Emit.OpCodes.Ldc_I4_8.Value);
 
         /// <summary>A field type whose object a reader may fill in place: a class that is no
         /// Unity object, string or delegate (a module, a list).</summary>
@@ -877,18 +1047,20 @@ namespace Unbound.Runtime
         /// <summary>The Edit-mode snapshot after a save wrote the scene: what the save writes as it
         /// is now, and the components a save keeps as read (engine classes Unbound reads but does
         /// not write, <see cref="SceneFiles.Writable"/>) as the file still holds them, which is how
-        /// the snapshot before the save had them. An edit to such a component is not in the file,
-        /// so the reload that would lose it does not happen. Null (no clean reload) when there was
-        /// no snapshot before and the scene has such components.</summary>
+        /// the snapshot before the save had them. Once the save leaves no such components in the
+        /// scene, the current snapshot is exact. An edit to a surviving such component is not in
+        /// the file, so the reload that would lose it does not happen. Null (no clean reload) when
+        /// there was no snapshot before and the scene has such components.</summary>
         internal static byte[] SnapshotAfterSave(SceneData scene, byte[] before)
         {
             var now = CaptureEditModeSnapshot(scene);
+            if (now.AsSpan(SnapshotHalf).SequenceEqual(s_NothingKept)) return now;
             if (before != null && before.Length == now.Length)
             {
                 Array.Copy(before, SnapshotHalf, now, SnapshotHalf, SnapshotHalf);
                 return now;
             }
-            return now.AsSpan(SnapshotHalf).SequenceEqual(s_NothingKept) ? now : null;
+            return null;
         }
 
         /// <summary>Whether an open Edit-mode scene matches its file on disk with no unsaved

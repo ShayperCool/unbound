@@ -911,6 +911,8 @@ namespace UnityEngine.SceneManagement
             SceneRegistry.Loaded.Add(data);
             var previous = SceneRegistry.Active;
             if (!additive || previous == null || !previous.IsLoaded) SceneRegistry.Active = data;
+            if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
+                RenderSettings.RefreshBaseline(data);
             return new Scene(data.Handle);
         }
 
