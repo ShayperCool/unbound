@@ -89,6 +89,9 @@ namespace UnityEngine
             set { m_MatchAnchors = value; UpdateAnchors(); }
         }
 
+        [Obsolete("computeParentAnchor has been renamed to matchAnchors (UnityUpgradable) -> matchAnchors")]
+        public bool computeParentAnchor { get => matchAnchors; set => matchAnchors = value; }
+
         public ArticulationDofLock twistLock { get => GetMotion(0); set => SetMotion(0, value); }
         public ArticulationDofLock swingYLock { get => GetMotion(1); set => SetMotion(1, value); }
         public ArticulationDofLock swingZLock { get => GetMotion(2); set => SetMotion(2, value); }
