@@ -7,6 +7,7 @@
 {"k":"collision/body","v":[1,true,true,false,true,true]}
 {"k":"collision/receiver","v":[1,0]}
 {"k":"trigger/static","v":[1,true,1]}
+{"k":"collision/falling-articulation","v":[1,true,true]}
 {"k":"fixed/dof-count","v":0}
 {"k":"fixed/dof-offsets","v":[0,0]}
 {"k":"scaled/explicit","v":[3,4,5]}
