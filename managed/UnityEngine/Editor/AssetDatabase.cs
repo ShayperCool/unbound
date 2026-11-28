@@ -848,25 +848,30 @@ namespace UnityEditor
                 if (s_Loaded) return;
                 try
                 {
-                    string path = System.IO.Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "EditorSettings.asset");
-                    if (Unbound.Runtime.Native.IsReady && System.IO.File.Exists(path))
-                        foreach (var doc in Unbound.Runtime.Native.LoadDocuments(path))
+                    string path = System.IO.Path.Combine(ProjectInfo.ProjectPath ?? "", "ProjectSettings", "EditorSettings.asset");
+                    if (System.IO.File.Exists(path))
+                    {
+                        if (Unbound.Runtime.Native.IsReady)
                         {
-                            if (doc.ClassId != EditorSettingsClassId) continue;
-                            s_EnterPlayModeOptionsEnabled = doc.Body.Bool("m_EnterPlayModeOptionsEnabled");
-                            s_EnterPlayModeOptions = (EnterPlayModeOptions)doc.Body.Int("m_EnterPlayModeOptions", 0);
-                            s_SpritePackerMode = doc.Body.Int("m_SpritePackerMode", 0);
-                            s_InspectorUseIMGUIDefaultInspector = doc.Body.Bool("m_InspectorUseIMGUIDefaultInspector");
-                            s_ForceAssetUnloadAndGCOnSceneLoad = doc.Body.Bool("m_ForceAssetUnloadAndGCOnSceneLoad", ForceAssetUnloadAndGCOnSceneLoadDefault);
+                            foreach (var doc in Unbound.Runtime.Native.LoadDocuments(path))
+                            {
+                                if (doc.ClassId != EditorSettingsClassId) continue;
+                                ApplyCachedFields(doc.Body);
+                            }
                         }
+                        else
+                        {
+                            var text = System.IO.File.ReadAllText(path);
+                            if (text.StartsWith("%YAML", StringComparison.Ordinal))
+                                foreach (var doc in UnityYamlText.Parse(text))
+                                    if (doc.ClassId == EditorSettingsClassId && doc.Body != null)
+                                        ApplyCachedFields(doc.Body.ToNode());
+                        }
+                    }
                 }
                 catch (Exception e)
                 {
-                    s_EnterPlayModeOptionsEnabled = false;
-                    s_EnterPlayModeOptions = EnterPlayModeOptions.None;
-                    s_SpritePackerMode = 0;
-                    s_InspectorUseIMGUIDefaultInspector = false;
-                    s_ForceAssetUnloadAndGCOnSceneLoad = ForceAssetUnloadAndGCOnSceneLoadDefault;
+                    ResetCachedFields();
                     failure = e.Message;
                 }
                 finally { s_Loaded = true; }
@@ -874,6 +879,43 @@ namespace UnityEditor
             // Logged once loaded: a log listener reading these settings does not come back here.
             if (failure != null)
                 Debug.LogWarning("Unbound: ProjectSettings/EditorSettings.asset cannot be read (" + failure + "): its settings keep their defaults");
+        }
+
+        static void ApplyCachedFields(YNode body)
+        {
+            s_EnterPlayModeOptionsEnabled = body.Bool("m_EnterPlayModeOptionsEnabled");
+            s_EnterPlayModeOptions = (EnterPlayModeOptions)body.Int("m_EnterPlayModeOptions", 0);
+            s_SpritePackerMode = body.Int("m_SpritePackerMode", 0);
+            s_InspectorUseIMGUIDefaultInspector = body.Bool("m_InspectorUseIMGUIDefaultInspector");
+            s_ForceAssetUnloadAndGCOnSceneLoad = body.Bool("m_ForceAssetUnloadAndGCOnSceneLoad", ForceAssetUnloadAndGCOnSceneLoadDefault);
+        }
+
+        static void ResetCachedFields()
+        {
+            s_EnterPlayModeOptionsEnabled = false;
+            s_EnterPlayModeOptions = EnterPlayModeOptions.None;
+            s_SpritePackerMode = 0;
+            s_InspectorUseIMGUIDefaultInspector = false;
+            s_ForceAssetUnloadAndGCOnSceneLoad = ForceAssetUnloadAndGCOnSceneLoadDefault;
+        }
+
+        internal static void ApplyCachedSettings(YNode body)
+        {
+            if (body == null) return;
+            lock (s_LoadLock)
+            {
+                ApplyCachedFields(body);
+                s_Loaded = true;
+            }
+        }
+
+        internal static void ResetCachedSettings()
+        {
+            lock (s_LoadLock)
+            {
+                ResetCachedFields();
+                s_Loaded = false;
+            }
         }
 
         internal const int SpritePackerModeDisabled = 0;
@@ -887,19 +929,13 @@ namespace UnityEditor
         /// <summary>The project's configured Sprite Packer mode (`m_SpritePackerMode`, Disabled when unset).</summary>
         internal static int SpritePackerModeValue
         {
-            get
-            {
-                if (SettingsAssets.AtPath("ProjectSettings/EditorSettings.asset")?.Body != null
-                    && int.TryParse(SettingsAssets.Value("EditorSettings", "m_SpritePackerMode"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
-                    return value;
-                Load();
-                return s_SpritePackerMode;
-            }
+            get { Load(); return s_SpritePackerMode; }
             set
             {
                 Load();
                 s_SpritePackerMode = value;
-                SettingsAssets.Edit("EditorSettings", body => body.Set("m_SpritePackerMode", YText.Scalar(value.ToString(CultureInfo.InvariantCulture))));
+                if (SettingsAssets.ReadBody("EditorSettings") != null)
+                    SettingsAssets.Edit("EditorSettings", body => body.Set("m_SpritePackerMode", YText.Scalar(value.ToString(CultureInfo.InvariantCulture))));
             }
         }
 

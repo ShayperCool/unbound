@@ -6,9 +6,11 @@
   "engine_paths": [
     "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/EditorSettings.cs",
-    "managed/UnityEngine/Editor/EditorSnapSettings.cs",
+    "managed/UnityEngine/Editor/FileOpenInfo.cs",
     "managed/UnityEngine/Editor/SettingsAssets.cs",
     "managed/UnityEngine/Editor/EditorUserSettings.cs",
+    "managed/UnityEngine/Editor/VersionControl.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
     "tests/projects/editorsettings/",
     "tests/projects/fileutildelete/Assets/Scenes/",
     "tests/projects/fileutildelete/Packages/",

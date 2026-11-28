@@ -6,8 +6,8 @@
 {"k":"es.set","v":"ser=ForceBinary|beh=Mode3D|prefabAuto=True|prefabReg=Probe|prefabUI=Probe|spMode=SpriteAtlasV2|spPad=2|bc7=Ispc|etcBeh=1|etcFast=1|etcNorm=2|etcBest=3|texEdit=True|texPlay=True|asyncSh=True|cachePre=True|userExtRaw=.a;*b;;c|userExt=a,b,c|builtinExt=cs,uxml,uss,shader,compute,cginc,hlsl,glslinc,template,raytrace|legacyProbe=False|inlineMap=True|pipeMode=Version2|refreshMode=OutOfProcessPerQueue|csMode=AsPreferences|csEnd=10.0.0.1:9000|csNs=ns2|csDl=True|csUl=True|csAuth=True|csTls=True|csVal=UploadOnly|csBatch=256|assetSpace=True|refClips=True|webSec=False|webUrl=|enCook=True|disCook=False|enlight=False|vcs=Visible Meta Files"}
 {"k":"es.prefabSame","v":"True|True"}
 {"k":"es.prefabNull","v":"True|True"}
-{"k":"es.etc.legacy","v":"1|1|1|2"}
-{"k":"es.etc.default","v":"1|0|1|1"}
+{"k":"es.etc.legacy","v":"0|1|1|2"}
+{"k":"es.etc.default","v":"2|0|1|1"}
 {"k":"es.etc.zero","v":"0/1|0/1|0/3"}
 {"k":"es.etc.four","v":"4/5|4/5|4/7"}
 {"k":"es.etc.oob","v":"-1/0|10/11|-5/-2"}
