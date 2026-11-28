@@ -697,14 +697,14 @@ namespace Unbound.Runtime
                         var saved = GfxStream.Current;
                         GfxStream.Viewport(fullScreen);
                         GfxStream.Camera(Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
-                        EmitOverlayItems(panels, 0, s_Items.Count, true);
+                        EmitOverlayItems(panels, true);
                         GfxStream.Restore(saved);
                     }
                     else
                     {
                         SetupCamera(0, fullScreen, CameraClearFlags.Nothing, Color.clear,
                             Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
-                        EmitOverlayItems(panels, 0, s_Items.Count, false);
+                        EmitOverlayItems(panels, false);
                     }
                 }
             }
@@ -743,29 +743,26 @@ namespace Unbound.Runtime
 
         internal static IOverlayPanels OverlayPanels;
 
-        /// <summary>The collected overlay draws: the canvases' (<paramref name="canvasStart"/> to
-        /// <paramref name="canvasEnd"/>) with the panels (null: none) among them, and the other
-        /// sources' (IMGUI) before and after them.</summary>
-        static void EmitOverlayItems(IOverlayPanels panels, int canvasStart, int canvasEnd, bool intoCurrentTarget)
+        /// <summary>The collected overlay canvas draws with UI Toolkit panels (null: none) sorted
+        /// among them.</summary>
+        static void EmitOverlayItems(IOverlayPanels panels, bool intoCurrentTarget)
         {
-            EmitItems(0, canvasStart);
             if (panels == null)
             {
-                EmitItems(canvasStart, s_Items.Count);
+                EmitItems(0, s_Items.Count);
                 return;
             }
             panels.Begin();
-            int from = canvasStart;
-            for (int i = canvasStart; i < canvasEnd; i++)
+            int from = 0;
+            for (int i = 0; i < s_Items.Count; i++)
             {
-                if (i > canvasStart && s_Items[i].SortingOrder == s_Items[i - 1].SortingOrder) continue;
+                if (i > 0 && s_Items[i].SortingOrder == s_Items[i - 1].SortingOrder) continue;
                 EmitItems(from, i);
                 from = i;
                 panels.RenderBefore(s_Items[i].SortingOrder, intoCurrentTarget);
             }
-            EmitItems(from, canvasEnd);
+            EmitItems(from, s_Items.Count);
             panels.RenderBefore(float.MaxValue, intoCurrentTarget);
-            EmitItems(canvasEnd, s_Items.Count);
         }
 
         /// <summary>OnRenderObject on every script with it.</summary>

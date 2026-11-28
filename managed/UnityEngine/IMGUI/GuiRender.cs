@@ -323,6 +323,8 @@ namespace Unbound.Runtime
         /// <summary>The GfxStream color handle active when the GUI pass began (0 for screen, or the
         /// active SRP camera target).</summary>
         internal static ulong PassGfxTarget;
+        /// <summary>True once a mid-pass flush has emitted GUI draws into GfxStream in the current Repaint attempt.</summary>
+        internal static bool FlushedDuringAttempt;
 
         /// <summary>Whether a draw now goes where the GUI pass draws: the frame's GUI pass, with the
         /// target and GL's matrices the pass's own (a script that set another render texture or
@@ -359,6 +361,7 @@ namespace Unbound.Runtime
         internal static void Clear()
         {
             ClearBatches();
+            FlushedDuringAttempt = false;
             s_ExtraClips.Clear();
         }
 
@@ -678,6 +681,7 @@ namespace Unbound.Runtime
                 GfxStream.Viewport(new Rect(0, 0, Screen.width, Screen.height));
                 GfxStream.Camera(Matrix4x4.identity, Matrix4x4.Ortho(0, Screen.width, 0, Screen.height, -100000f, 100000f), GfxStream.CameraOverlay);
                 FrameBuilder.EmitGuiItems(s_FlushItems);
+                FlushedDuringAttempt = true;
                 GfxStream.Restore(saved);
             }
             finally
@@ -691,14 +695,6 @@ namespace Unbound.Runtime
         {
             foreach (var temporary in s_ReleaseAfterCollect) RenderTexture.ReleaseTemporary(temporary);
             s_ReleaseAfterCollect.Clear();
-        }
-
-        /// <summary>The frame's draws, over everything (the overlay camera spans the screen in pixels
-        /// from the bottom left).</summary>
-        internal static void Collect(List<FrameBuilder.DrawItem> into)
-        {
-            try { CollectBatches(into); }
-            finally { ReleaseTemporaries(); }
         }
 
         static Mesh NextMesh()
@@ -916,6 +912,9 @@ namespace Unbound.Runtime
                     Call(mb, repaint);
                 }
                 if (!s_AtlasRebuilt) break;
+                if (attempt == 0 && GuiRender.FlushedDuringAttempt)
+                    Stubs.Ignored("OnGUI dynamic font atlas rebuild after an immediate draw in the same Repaint",
+                        "redraws the Repaint over already-flushed draws");
             }
         }
 

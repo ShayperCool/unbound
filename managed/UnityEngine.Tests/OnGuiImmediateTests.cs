@@ -32,6 +32,7 @@ namespace UnityEngine.Tests
         const byte ViewportOp = 5;
         const byte CameraOp = 6;
         const byte DrawOp = 9;
+        const byte DrawSetupOp = 22;
 
         static readonly List<(byte Op, ulong Arg0, ulong Arg1, int Arg2)> s_Ops = new();
 
@@ -193,6 +194,15 @@ namespace UnityEngine.Tests
                         }
                         else return;
                         break;
+                    case DrawSetupOp:
+                        if (p + 17 <= span.Length)
+                        {
+                            uint instances = BitConverter.ToUInt32(span.Slice(p, 4));
+                            s_Ops.Add((op, instances, 0, 0));
+                            p += 17;
+                        }
+                        else return;
+                        break;
                     default:
                         return;
                 }
@@ -310,6 +320,116 @@ namespace UnityEngine.Tests
                 RenderTexture.SetActiveQuietly(previousActive);
                 Object.DestroyImmediate(go);
                 Object.DestroyImmediate(rt);
+            }
+        }
+
+        [Fact]
+        public void DrawProceduralNowInOnGuiFlushesGuiBeforeEmittingDrawSetup()
+        {
+            var go = new GameObject("GuiProcedural");
+            try
+            {
+                var mb = go.AddComponent<InterleaveBehaviour>();
+                mb.OnRepaint = () =>
+                {
+                    GUI.DrawTexture(new Rect(0, 0, 20, 20), m_Tex);
+                    m_ImmediateMat.SetPass(0);
+                    Graphics.DrawProceduralNow(MeshTopology.Triangles, 3, 4);
+                };
+
+                GfxStream.Flush();
+                s_Ops.Clear();
+
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.All);
+                GfxStream.Flush();
+
+                int guiDraw = s_Ops.FindIndex(o => o.Op == DrawOp && o.Arg1 == m_GuiMaterials[0].m_Handle);
+                int setup = s_Ops.FindIndex(o => o.Op == DrawSetupOp && o.Arg0 == 4);
+                int procDraw = s_Ops.FindIndex(o => o.Op == DrawOp && o.Arg1 == m_ImmediateMat.m_Handle);
+                Assert.True(guiDraw >= 0, "Expected flushed GUI draw.");
+                Assert.True(setup > guiDraw, "Expected DrawSetup after flushed GUI draw so GUI does not steal DrawSetup.");
+                Assert.True(procDraw > setup, "Expected procedural draw immediately after its DrawSetup.");
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void PreExistingActiveRenderTextureInOnGuiIsNotRedirectedToScreen()
+        {
+            var go = new GameObject("GuiPreActiveRt");
+            var rt = new RenderTexture(32, 32, 0);
+            var previousActive = RenderTexture.ActiveTarget;
+            try
+            {
+                ulong rtHandle = rt.EnsureCreated();
+                RenderTexture.SetActiveQuietly(rt);
+
+                var mb = go.AddComponent<InterleaveBehaviour>();
+                mb.OnRepaint = () =>
+                {
+                    GUI.DrawTexture(new Rect(0, 0, 20, 20), m_Tex);
+                    RenderTexture.active = rt;
+                    m_ImmediateMat.SetPass(0);
+                    Graphics.DrawMeshNow(m_Quad, Matrix4x4.identity);
+                };
+
+                GfxStream.Flush();
+                s_Ops.Clear();
+
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.All);
+                GfxStream.Flush();
+
+                int rtBind = s_Ops.FindIndex(o => o.Op == SetTargetOp && o.Arg0 == rtHandle);
+                int meshDraw = s_Ops.FindIndex(o => o.Op == DrawOp && o.Arg1 == m_ImmediateMat.m_Handle);
+                int guiDraw = s_Ops.FindIndex(o => o.Op == DrawOp && o.Arg1 == m_GuiMaterials[0].m_Handle);
+                Assert.True(rtBind >= 0 && meshDraw > rtBind, "Expected DrawMeshNow to target rt, not screen 0.");
+                Assert.True(guiDraw > meshDraw, "Offscreen DrawMeshNow into rt must not flush screen GUI early.");
+            }
+            finally
+            {
+                RenderTexture.SetActiveQuietly(previousActive);
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(rt);
+            }
+        }
+
+        [Fact]
+        public void GlClearAndExecuteCommandBufferInOnGuiFlushPrecedingGuiDraws()
+        {
+            var go = new GameObject("GuiClearAndCb");
+            var cb = new CommandBuffer();
+            try
+            {
+                cb.DrawMesh(m_Quad, Matrix4x4.identity, m_ImmediateMat);
+                var mb = go.AddComponent<InterleaveBehaviour>();
+                mb.OnRepaint = () =>
+                {
+                    GUI.DrawTexture(new Rect(0, 0, 20, 20), m_Tex);
+                    GL.Clear(false, true, Color.blue);
+                    GUI.DrawTexture(new Rect(20, 0, 20, 20), m_Tex);
+                    Graphics.ExecuteCommandBuffer(cb);
+                };
+
+                GfxStream.Flush();
+                s_Ops.Clear();
+
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.All);
+                GfxStream.Flush();
+
+                int gui1 = s_Ops.FindIndex(o => o.Op == DrawOp && o.Arg1 == m_GuiMaterials[0].m_Handle);
+                int clear = s_Ops.FindIndex(o => o.Op == ClearOp);
+                int gui2 = s_Ops.FindIndex(clear + 1, o => o.Op == DrawOp && o.Arg1 == m_GuiMaterials[0].m_Handle);
+                int cbDraw = s_Ops.FindIndex(o => o.Op == DrawOp && o.Arg1 == m_ImmediateMat.m_Handle);
+                Assert.True(gui1 >= 0 && clear > gui1, "Expected GUI1 flushed before GL.Clear.");
+                Assert.True(gui2 > clear && cbDraw > gui2, "Expected GUI2 flushed before Graphics.ExecuteCommandBuffer.");
+            }
+            finally
+            {
+                cb.Dispose();
+                Object.DestroyImmediate(go);
             }
         }
 
