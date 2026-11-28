@@ -1,0 +1,109 @@
+{"k":"null.cleaned","v":"null"}
+{"k":"null.logs","v":""}
+{"k":"null.logFormats","v":""}
+{"k":"null.valid","v":"False"}
+{"k":"null.invalidChars","v":""}
+{"k":"null.queryLogs","v":""}
+{"k":"empty.cleaned","v":""}
+{"k":"empty.logs","v":""}
+{"k":"empty.logFormats","v":""}
+{"k":"empty.valid","v":"False"}
+{"k":"empty.invalidChars","v":""}
+{"k":"empty.queryLogs","v":""}
+{"k":"spaces.cleaned","v":""}
+{"k":"spaces.logs","v":""}
+{"k":"spaces.logFormats","v":""}
+{"k":"spaces.valid","v":"False"}
+{"k":"spaces.invalidChars","v":""}
+{"k":"spaces.queryLogs","v":""}
+{"k":"trim.cleaned","v":"004c 0061 0062 0065 006c 0020 0058"}
+{"k":"trim.logs","v":""}
+{"k":"trim.logFormats","v":""}
+{"k":"trim.valid","v":"False"}
+{"k":"trim.invalidChars","v":""}
+{"k":"trim.queryLogs","v":""}
+{"k":"trimFormatCharacters.cleaned","v":"180e 200b 004e 0061 006d 0065 feff"}
+{"k":"trimFormatCharacters.logs","v":""}
+{"k":"trimFormatCharacters.logFormats","v":""}
+{"k":"trimFormatCharacters.valid","v":"True"}
+{"k":"trimFormatCharacters.invalidChars","v":""}
+{"k":"trimFormatCharacters.queryLogs","v":""}
+{"k":"trimUnicodeWhitespace.cleaned","v":"004e 0061 006d 0065"}
+{"k":"trimUnicodeWhitespace.logs","v":""}
+{"k":"trimUnicodeWhitespace.logFormats","v":""}
+{"k":"trimUnicodeWhitespace.valid","v":"False"}
+{"k":"trimUnicodeWhitespace.invalidChars","v":""}
+{"k":"trimUnicodeWhitespace.queryLogs","v":""}
+{"k":"ordinary.cleaned","v":"0050 0061 0072 0074 0020 0034 002e 0074 0078 0074"}
+{"k":"ordinary.logs","v":""}
+{"k":"ordinary.logFormats","v":""}
+{"k":"ordinary.valid","v":"True"}
+{"k":"ordinary.invalidChars","v":""}
+{"k":"ordinary.queryLogs","v":""}
+{"k":"dot.cleaned","v":"002e"}
+{"k":"dot.logs","v":""}
+{"k":"dot.logFormats","v":""}
+{"k":"dot.valid","v":"True"}
+{"k":"dot.invalidChars","v":""}
+{"k":"dot.queryLogs","v":""}
+{"k":"trailingDot.cleaned","v":"0046 0069 006c 0065 002e"}
+{"k":"trailingDot.logs","v":""}
+{"k":"trailingDot.logFormats","v":""}
+{"k":"trailingDot.valid","v":"True"}
+{"k":"trailingDot.invalidChars","v":""}
+{"k":"trailingDot.queryLogs","v":""}
+{"k":"reserved.cleaned","v":"0043 004f 004d 0031 002e 0074 0078 0074"}
+{"k":"reserved.logs","v":""}
+{"k":"reserved.logFormats","v":""}
+{"k":"reserved.valid","v":"True"}
+{"k":"reserved.invalidChars","v":""}
+{"k":"reserved.queryLogs","v":""}
+{"k":"separators.cleaned","v":"002e 002e 0041 0073 0073 0065 0074 0073 005c 0052 0065 0073 003a 0046 0069 006c 0065 002a 003f 002e 0074 0078 0074 007c 003c 003e"}
+{"k":"separators.logs","v":"0057 0061 0072 006e 0069 006e 0067 003a 0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 003a 0020 0020 002f"}
+{"k":"separators.logFormats","v":"0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 007b 0030 007d 003a 0020 0020 007b 0031 007d||002f"}
+{"k":"separators.valid","v":"False"}
+{"k":"separators.invalidChars","v":"002f"}
+{"k":"separators.queryLogs","v":""}
+{"k":"oneRepeated.cleaned","v":"0061 0062 0063"}
+{"k":"oneRepeated.logs","v":"0057 0061 0072 006e 0069 006e 0067 003a 0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 003a 0020 0020 002f"}
+{"k":"oneRepeated.logFormats","v":"0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 007b 0030 007d 003a 0020 0020 007b 0031 007d||002f"}
+{"k":"oneRepeated.valid","v":"False"}
+{"k":"oneRepeated.invalidChars","v":"002f"}
+{"k":"oneRepeated.queryLogs","v":""}
+{"k":"nulFirst.cleaned","v":"0061 0062"}
+{"k":"nulFirst.logs","v":"0057 0061 0072 006e 0069 006e 0067 003a 0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 0073 003a 0020 0020 0000 0020 002f"}
+{"k":"nulFirst.logFormats","v":"0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 007b 0030 007d 003a 0020 0020 007b 0031 007d|0073|0000 0020 002f"}
+{"k":"nulFirst.valid","v":"False"}
+{"k":"nulFirst.invalidChars","v":"0000 0020 002f"}
+{"k":"nulFirst.queryLogs","v":""}
+{"k":"slashFirst.cleaned","v":"0061 0062"}
+{"k":"slashFirst.logs","v":"0057 0061 0072 006e 0069 006e 0067 003a 0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 0073 003a 0020 0020 002f 0020 0000"}
+{"k":"slashFirst.logFormats","v":"0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 007b 0030 007d 003a 0020 0020 007b 0031 007d|0073|002f 0020 0000"}
+{"k":"slashFirst.valid","v":"False"}
+{"k":"slashFirst.invalidChars","v":"002f 0020 0000"}
+{"k":"slashFirst.queryLogs","v":""}
+{"k":"allInvalid.cleaned","v":""}
+{"k":"allInvalid.logs","v":"0057 0061 0072 006e 0069 006e 0067 003a 0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 0073 003a 0020 0020 002f 0020 0000"}
+{"k":"allInvalid.logFormats","v":"0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 007b 0030 007d 003a 0020 0020 007b 0031 007d|0073|002f 0020 0000"}
+{"k":"allInvalid.valid","v":"False"}
+{"k":"allInvalid.invalidChars","v":"002f 0020 0000"}
+{"k":"allInvalid.queryLogs","v":""}
+{"k":"quiet.cleaned","v":"0078 0079"}
+{"k":"quiet.logs","v":""}
+{"k":"quiet.logFormats","v":""}
+{"k":"quiet.valid","v":"False"}
+{"k":"quiet.invalidChars","v":"002f 0020 0000"}
+{"k":"quiet.queryLogs","v":""}
+{"k":"controls.cleaned","v":"0078 0001 001f 007f 200b feff 180e 0085 0079"}
+{"k":"controls.logs","v":""}
+{"k":"controls.logFormats","v":""}
+{"k":"controls.valid","v":"True"}
+{"k":"controls.invalidChars","v":""}
+{"k":"controls.queryLogs","v":""}
+{"k":"unicode.cleaned","v":"0043 00e9 0301 d800 dfff fffe"}
+{"k":"unicode.logs","v":"0057 0061 0072 006e 0069 006e 0067 003a 0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 003a 0020 0020 002f"}
+{"k":"unicode.logFormats","v":"0041 0020 0066 0069 006c 0065 006e 0061 006d 0065 0020 0063 0061 006e 006e 006f 0074 0020 0063 006f 006e 0074 0061 0069 006e 0020 0074 0068 0065 0020 0066 006f 006c 006c 006f 0077 0069 006e 0067 0020 0063 0068 0061 0072 0061 0063 0074 0065 0072 007b 0030 007d 003a 0020 0020 007b 0031 007d||002f"}
+{"k":"unicode.valid","v":"False"}
+{"k":"unicode.invalidChars","v":"002f"}
+{"k":"unicode.queryLogs","v":""}
+{"k":"complete","v":true}
