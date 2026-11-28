@@ -42,3 +42,11 @@ Record and gate:
     python3 tests/projects/eventstacks/run.py record --label a   # twice, then
     python3 tests/projects/eventstacks/run.py publish a b
     python3 tests/projects/eventstacks/run.py gate
+
+
+The separate log-policy profile captures the public entry frame for Debug,
+Logger and ILogHandler, as well as the ScriptOnly, None and NoStacktrace
+paths for Log, Warning and Error. Record it with log_policy.py record and
+use log_policy.py publish with both run labels. The same profile is checked
+by the suite. Live generic UnityEvent frames still show the declaring-type
+definition in the engine, while the Editor reports a closed type.

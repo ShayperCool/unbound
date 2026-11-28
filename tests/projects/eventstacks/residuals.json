@@ -4,10 +4,8 @@
   "persistent_deep.log_exception",
   "persistent_deep.unhandled"
  ],
- "Debug.Log's stack text: Unbound gives .NET's stack trace text (`   at Type.Method(...) in path:line N`), not the Editor's (`Type:Method (int) (at path:line)` without the inlined InvokableCall frames); a separate gap (Debug.Log's stack format), not changed here": [
+ "Debug.Log's generic UnityEvent frame uses the declaring type definition that CoreCLR exposes to a live stack. The Editor shows the closed generic type and parameter.": [
   "log.persistent_dynamic",
-  "log.persistent_int",
-  "log.persistent_void",
   "log.persistent_void_on_int",
   "log.runtime_lambda_on_int"
  ],
