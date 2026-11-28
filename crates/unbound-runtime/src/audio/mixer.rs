@@ -22,6 +22,26 @@ use super::{
 };
 use crate::render_protocol::Vector3;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Said once: a clipless generator source keeps playing without its spatializer.
+static GENERATOR_SPATIALIZER_SAID: AtomicBool = AtomicBool::new(false);
+/// Said once: where a plugin source sends to the reverb zones is not measured.
+static PLUGIN_ZONE_SEND_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Says once that a source run through a spatializer or ambisonic decoder plugin sends to the
+/// reverb zones after the plugin (Unbound's choice; the plain voices' send is measured).
+fn say_plugin_zone_send(source: &Source) {
+    if source.params.reverb_zone_mix > 0.0
+        && (source.spatializer_dsp.is_some() || source.ambisonic_dsp.is_some())
+        && !PLUGIN_ZONE_SEND_SAID.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(
+            "Unbound: an AudioSource run through a spatializer or ambisonic decoder plugin sends \
+             to the reverb zones after the plugin (not measured against Unity)"
+        );
+    }
+}
 
 /// Frames rendered at a time (scheduling stays sample accurate inside a block).
 pub const BLOCK: usize = 256;
@@ -1209,6 +1229,10 @@ pub struct Source {
     spatializer_dsp: Option<PluginInstance>,
     /// Native ambisonic decoder DSP instance (active when playing an ambisonic clip).
     ambisonic_dsp: Option<PluginInstance>,
+    /// The plugin definitions (their addresses) whose `create` failed for this source: not
+    /// retried until `spatialize` changes, another plugin is selected or audio restarts.
+    spatializer_failed: Option<usize>,
+    ambisonic_failed: Option<usize>,
     /// Cached `SetAmbisonicDecoderFloat` values (`f32::INFINITY` sentinel = never set).
     ambisonic_params: Vec<f32>,
     /// Preallocated scratch buffers for native plugin DSP callbacks (zero render-thread allocs).
@@ -1251,7 +1275,11 @@ impl Source {
         if self.spatializer_dsp.is_none()
             && let Some(def) = def
         {
-            self.spatializer_dsp = PluginInstance::new(def, InstanceKind::Spatializer, config);
+            let id = std::sync::Arc::as_ptr(&def) as usize;
+            if self.spatializer_failed != Some(id) {
+                self.spatializer_dsp = PluginInstance::new(def, InstanceKind::Spatializer, config);
+                self.spatializer_failed = self.spatializer_dsp.is_none().then_some(id);
+            }
         }
         if self.spatializer_dsp.is_some() {
             self.reserve_buffers(config);
@@ -1931,6 +1959,8 @@ impl Mixer {
             source.filter_paused = false;
             source.spatializer_dsp = None;
             source.ambisonic_dsp = None;
+            source.spatializer_failed = None;
+            source.ambisonic_failed = None;
             source
                 .chain
                 .reconfigure(config.sample_rate, config.buffer_size)?;
@@ -1965,6 +1995,17 @@ impl Mixer {
         unsafe { self.plugins.register_from_export(get_defs) }
     }
 
+    /// Selects the active spatializer plugin by name and lets sources retry a failed `create`.
+    pub fn set_spatializer_plugin_name(&mut self, name: &str) -> bool {
+        if !self.plugins.set_spatializer_name(name) {
+            return false;
+        }
+        for source in self.sources.values_mut() {
+            source.spatializer_failed = None;
+        }
+        true
+    }
+
     /// Immediately updates `AudioSource.spatialize` on a source so consecutive
     /// `spatialize = false; spatialize = true;` transitions release the previous spatializer DSP
     /// before attaching the currently selected spatializer plugin.
@@ -1974,13 +2015,23 @@ impl Mixer {
             .then(|| self.plugins.active_spatializer())
             .flatten();
         let config = self.config;
+        let zone_exists = self.zone.is_some();
         let source = self.sources.entry(handle).or_default();
+        // Changing `spatialize` tries a plugin that failed to create again.
+        source.spatializer_failed = None;
         if spatialize {
             source.params.flags |= source_flags::SPATIALIZE;
             source.attach_spatializer(active_def, &config);
+            if zone_exists {
+                say_plugin_zone_send(source);
+            }
         } else {
             source.params.flags &= !source_flags::SPATIALIZE;
             source.spatializer_dsp = None;
+            if !source.params.has(source_flags::FILTER) && source.ambisonic_dsp.is_none() {
+                source.filtered.clear();
+                source.filtered_offset = 0;
+            }
         }
     }
 
@@ -2188,8 +2239,27 @@ impl Mixer {
         source.params = params;
         if source.params.has(source_flags::SPATIALIZE) {
             source.attach_spatializer(self.plugins.active_spatializer(), &self.config);
+            if source.spatializer_dsp.is_some()
+                && source.params.clip == 0
+                && source.params.has(source_flags::FILTER)
+                && !GENERATOR_SPATIALIZER_SAID.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    "Unbound: a spatialized AudioSource without a clip whose OnAudioFilterRead \
+                     generates its sound plays without the spatializer plugin (not measured \
+                     against Unity)"
+                );
+            }
         } else {
             source.spatializer_dsp = None;
+            source.spatializer_failed = None;
+            if !source.params.has(source_flags::FILTER) && source.ambisonic_dsp.is_none() {
+                source.filtered.clear();
+                source.filtered_offset = 0;
+            }
+        }
+        if self.zone.is_some() {
+            say_plugin_zone_send(source);
         }
         let has_active_ambi = self.plugins.active_ambisonic().is_some();
         let mode = InputMode::of(
@@ -2293,6 +2363,9 @@ impl Mixer {
         if d.kind != filter_kind::REVERB {
             self.zone = None;
             return;
+        }
+        for source in self.sources.values() {
+            say_plugin_zone_send(source);
         }
         if !d.reverb.iter().all(|v| v.is_finite()) {
             if self.zone_rejected != Some(d.id) {
@@ -2613,6 +2686,7 @@ impl Mixer {
         let active_ambi_def = self.plugins.active_ambisonic();
         let active_spat_def = self.plugins.active_spatializer();
         let config = self.config;
+        let zone_exists = self.zone.is_some();
         let Self {
             sources,
             clips,
@@ -2648,6 +2722,10 @@ impl Mixer {
                 source.components_stopped = false;
                 source.filter_paused = false;
                 source.completed_main = None;
+                if source.one_shots.is_empty() && !source.params.has(source_flags::FILTER) {
+                    source.filtered.clear();
+                    source.filtered_offset = 0;
+                }
                 let clip_handle = source.params.clip;
                 if clip_handle == 0 && source.params.has(source_flags::FILTER) {
                     source.generator =
@@ -2669,8 +2747,15 @@ impl Mixer {
                     if source.ambisonic_dsp.is_none()
                         && let Some(def) = active_ambi_def.clone()
                     {
-                        source.ambisonic_dsp =
-                            PluginInstance::new(def, InstanceKind::Ambisonic, &config);
+                        let id = std::sync::Arc::as_ptr(&def) as usize;
+                        if source.ambisonic_failed != Some(id) {
+                            source.ambisonic_dsp =
+                                PluginInstance::new(def, InstanceKind::Ambisonic, &config);
+                            source.ambisonic_failed = source.ambisonic_dsp.is_none().then_some(id);
+                        }
+                    }
+                    if zone_exists {
+                        say_plugin_zone_send(source);
                     }
                     if let Some(dsp) = source.ambisonic_dsp.as_mut() {
                         for (idx, &val) in source.ambisonic_params.iter().enumerate() {
@@ -3429,7 +3514,10 @@ impl Mixer {
             let mut s = source_spatial(p, &listener, config, speakers.as_ref());
             source.spatializer_pre_attn = 1.0;
             source.spatializer_post_attn = 1.0;
+            // A clipless OnAudioFilterRead source plays as before, without the spatializer
+            // (unmeasured, said in update_source).
             if p.has(source_flags::SPATIALIZE)
+                && !source.filter_only()
                 && let Some(dsp) = source.spatializer_dsp.as_mut()
             {
                 let effective_attn = dsp.eval_distance_attenuation(s.distance, s.raw_attenuation);
@@ -3515,8 +3603,18 @@ impl Mixer {
             // the components run on to the end of the next DSP buffer, then their tail is cut
             // and the next playback starts them empty.
             let tail = !has_voices && source.chain_tail.is_some_and(|end| t0 < end);
-            if !has_voices && !tail && !(filter && source.filter_started) {
+            // A spatializer's or decoder's buffer, computed a DSP buffer at a time, plays out to
+            // its end after the last voice ended; a pause keeps it (the voice stays).
+            let plugin_queued = !filter
+                && !has_voices
+                && (source.spatializer_dsp.is_some() || source.ambisonic_dsp.is_some())
+                && source.filtered_offset < source.filtered.len();
+            if !has_voices && !tail && !(filter && source.filter_started) && !plugin_queued {
                 source.chain_tail = None;
+                if !filter {
+                    source.filtered.clear();
+                    source.filtered_offset = 0;
+                }
                 if !source.components_stopped {
                     source.reset_chains();
                 }
@@ -3689,7 +3787,7 @@ impl Mixer {
                         false,
                     );
                 }
-            } else if filter || has_spat || has_ambi {
+            } else if filter || has_spat || has_ambi || plugin_queued {
                 if filter
                     && (source
                         .main
@@ -3700,7 +3798,8 @@ impl Mixer {
                     source.filter_started = true;
                 }
                 let run_dsp_queue = (filter && source.filter_started && !source.filter_paused)
-                    || ((has_spat || has_ambi) && (voices_running || tail));
+                    || ((has_spat || has_ambi) && (voices_running || tail))
+                    || plugin_queued;
                 if run_dsp_queue {
                     let length = config.buffer_size.max(1) as usize * 2;
                     let dsp_frames_usize = length / 2;
@@ -3708,6 +3807,17 @@ impl Mixer {
                     while written < buffer.len() {
                         if source.filtered.len() != length || source.filtered_offset == length {
                             let block_t0 = t0 + (written / 2) as u64;
+                            let voices_live = source.main.is_some() || !source.one_shots.is_empty();
+                            let live_tail =
+                                !voices_live && source.chain_tail.is_some_and(|end| block_t0 < end);
+                            if !filter && !voices_live && !live_tail {
+                                // The plugin's last buffer has played: the rest of this chunk
+                                // is silent and the next playback starts a buffer of its own.
+                                source.filtered.clear();
+                                source.filtered_offset = 0;
+                                break;
+                            }
+                            let had_voices = voices_live && voices_running;
                             let mut input = std::mem::take(&mut source.filtered);
                             input.resize(length, 0.0);
                             input.fill(0.0);
@@ -3911,6 +4021,16 @@ impl Mixer {
                                     );
                                 }
                             }
+                            // The components run on to the end of the DSP buffer after the one
+                            // in which the last voice ended, as on the decoded path
+                            // (tests/projects/audioreverb).
+                            if had_voices
+                                && source.main.is_none()
+                                && source.one_shots.is_empty()
+                                && !source.chain.filters.is_empty()
+                            {
+                                source.chain_tail = Some(block_t0 + 2 * dsp_frames);
+                            }
                             let spat_post = has_spat
                                 && flags & source_flags::SPATIALIZE_POST_EFFECTS != 0
                                 && !bypass;
@@ -4109,7 +4229,11 @@ impl Mixer {
             let send = source.params.reverb_zone_mix;
             if zone_on
                 && send > 0.0
-                && (filter || has_spat || has_ambi || flags & source_flags::ZONE_VOICE_SEND == 0)
+                && (filter
+                    || has_spat
+                    || has_ambi
+                    || plugin_queued
+                    || flags & source_flags::ZONE_VOICE_SEND == 0)
             {
                 for (z, b) in zone_input.iter_mut().zip(buffer.iter()) {
                     *z += *b * send;

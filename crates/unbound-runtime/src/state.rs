@@ -3455,23 +3455,36 @@ pub fn decode_download(
     Ok(Some(result))
 }
 
+/// The end of a bundle clip's key when the clip is ambisonic (`AudioClip.AmbisonicKeySuffix`).
+const BUNDLE_AMBISONIC_SUFFIX: &str = "#ambisonic";
+
+/// A bundle clip's key without its ambisonic mark, and whether it had one.
+fn split_bundle_audio_key(key: &str) -> (&str, bool) {
+    match key.strip_suffix(BUNDLE_AMBISONIC_SUFFIX) {
+        Some(key) => (key, true),
+        None => (key, false),
+    }
+}
+
 /// Imports an asset audio clip (through the import cache) into a mixer clip handle.
 pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::AudioClipInfo> {
     use unbound_assets::audio::LoadType;
     let s = state();
     if guid.starts_with("bundle:") {
-        // A player clip of an AssetBundle: its properties are the managed side's to read.
-        let decoded = crate::bundles::audio(guid)?;
+        // A player clip of an AssetBundle: its properties are the managed side's to read; the
+        // managed key ends in BUNDLE_AMBISONIC_SUFFIX when the clip is ambisonic.
+        let (key, ambisonic) = split_bundle_audio_key(guid);
+        let decoded = crate::bundles::audio(key)?;
         let info = crate::audio::protocol::AudioClipInfo {
             frames: (decoded.samples.len() / decoded.channels.max(1)) as i32,
             channels: decoded.channels as i32,
             frequency: decoded.rate as i32,
+            ambisonic: ambisonic as i32,
             ..Default::default()
         };
-        s.audio.mixer().add_clip(
-            handle,
-            crate::audio::Clip::new(decoded.channels, decoded.rate, decoded.samples),
-        );
+        let mut clip = crate::audio::Clip::new(decoded.channels, decoded.rate, decoded.samples);
+        clip.ambisonic = ambisonic;
+        s.audio.mixer().add_clip(handle, clip);
         return Ok(info);
     }
     let guid = Guid::parse(guid).context("bad guid")?;
@@ -4105,6 +4118,18 @@ fn json_to_yaml(value: &serde_json::Value) -> unbound_yaml::Value {
 
 #[cfg(test)]
 mod tests {
+    /// A bundle clip's key carries whether it is ambisonic (AudioClip's m_Ambisonic) to the
+    /// mixer; the bundle reader gets the key without the mark.
+    #[test]
+    fn bundle_audio_keys_carry_the_ambisonic_flag() {
+        let plain = "bundle:7/CAB-x.resource:128:4096:0";
+        assert_eq!(super::split_bundle_audio_key(plain), (plain, false));
+        assert_eq!(
+            super::split_bundle_audio_key(&format!("{plain}{}", super::BUNDLE_AMBISONIC_SUFFIX)),
+            (plain, true)
+        );
+    }
+
     /// An importer override is set for a precompiled importer too (tests/projects/importselfload:
     /// the Editor imports with the override its `.meta` sets).
     #[test]
