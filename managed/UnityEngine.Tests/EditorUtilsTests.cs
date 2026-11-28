@@ -1,0 +1,274 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEngine;
+using UnityEngine.AI;
+using Xunit;
+using Object = UnityEngine.Object;
+
+namespace UnityEngine.Tests
+{
+    public class EditorUtilsTests
+    {
+        [Fact]
+        public void ArrayUtilityMatchesUnityOperationsAndEdgeCases()
+        {
+            int[] arr = Array.Empty<int>();
+            ArrayUtility.Add(ref arr, 10);
+            ArrayUtility.AddRange(ref arr, new[] { 20, 30 });
+            ArrayUtility.Insert(ref arr, 1, 15);
+            Assert.Equal(new[] { 10, 15, 20, 30 }, arr);
+
+            ArrayUtility.Insert(ref arr, 0, 5);
+            ArrayUtility.Insert(ref arr, arr.Length, 40);
+            Assert.Equal(new[] { 5, 10, 15, 20, 30, 40 }, arr);
+
+            Assert.Equal(2, ArrayUtility.IndexOf(arr, 15));
+            Assert.Equal(-1, ArrayUtility.IndexOf(arr, 99));
+            ArrayUtility.Add(ref arr, 15);
+            Assert.Equal(2, ArrayUtility.IndexOf(arr, 15));
+            Assert.Equal(6, ArrayUtility.LastIndexOf(arr, 15));
+            Assert.Equal(new List<int> { 15, 15 }, ArrayUtility.FindAll(arr, x => x == 15));
+            Assert.Equal(20, ArrayUtility.Find(arr, x => x > 15));
+            Assert.Equal(0, ArrayUtility.Find(arr, x => x > 100));
+            Assert.Equal(3, ArrayUtility.FindIndex(arr, x => x > 15));
+            Assert.Equal(-1, ArrayUtility.FindIndex(arr, x => x > 100));
+            Assert.True(ArrayUtility.Contains(arr, 20));
+            Assert.False(ArrayUtility.Contains(arr, 21));
+
+            // Remove removes only the first occurrence.
+            ArrayUtility.Remove(ref arr, 15);
+            Assert.Equal(new[] { 5, 10, 20, 30, 40, 15 }, arr);
+            ArrayUtility.RemoveAt(ref arr, 0);
+            Assert.Equal(new[] { 10, 20, 30, 40, 15 }, arr);
+
+            // Clear zeroes the old array elements before resizing to 0.
+            var strs = new[] { "a", "b" };
+            var backing = strs;
+            ArrayUtility.Clear(ref strs);
+            Assert.Empty(strs);
+            Assert.Null(backing[0]);
+            Assert.Null(backing[1]);
+
+            // ArrayEquals vs ArrayReferenceEquals.
+            string s1 = new string(new[] { 'x', 'y' });
+            string s2 = new string(new[] { 'x', 'y' });
+            Assert.True(ArrayUtility.ArrayEquals<string>(null, null));
+            Assert.False(ArrayUtility.ArrayEquals(new[] { s1 }, null));
+            Assert.True(ArrayUtility.ArrayEquals(new[] { s1 }, new[] { s2 }));
+            Assert.Throws<NullReferenceException>(() => ArrayUtility.ArrayEquals(new string[] { null }, new string[] { null }));
+            Assert.False(ArrayUtility.ArrayEquals(new[] { "a" }, new string[] { null }));
+
+            Assert.True(ArrayUtility.ArrayReferenceEquals<string>(null, null));
+            Assert.False(ArrayUtility.ArrayReferenceEquals(new[] { s1 }, null));
+            Assert.True(ArrayUtility.ArrayReferenceEquals(new[] { s1 }, new[] { s1 }));
+            Assert.False(ArrayUtility.ArrayReferenceEquals(new[] { s1 }, new[] { s2 }));
+            Assert.True(ArrayUtility.ArrayReferenceEquals(new string[] { null }, new string[] { null }));
+            Assert.False(ArrayUtility.ArrayReferenceEquals(new[] { 1 }, new[] { 1 }));
+
+            int[] nullArr = null;
+            Assert.Throws<NullReferenceException>(() => ArrayUtility.Add(ref nullArr, 1));
+            Assert.Throws<NullReferenceException>(() => ArrayUtility.AddRange(ref nullArr, new[] { 1 }));
+            Assert.Throws<ArgumentNullException>(() => ArrayUtility.Insert(ref nullArr, 0, 1));
+            Assert.Throws<ArgumentNullException>(() => ArrayUtility.Remove(ref nullArr, 1));
+            Assert.Throws<ArgumentNullException>(() => ArrayUtility.RemoveAt(ref nullArr, 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => { var a = new[] { 1 }; ArrayUtility.Insert(ref a, 2, 0); });
+            Assert.Throws<ArgumentOutOfRangeException>(() => { var a = new[] { 1 }; ArrayUtility.RemoveAt(ref a, 1); });
+            Assert.Throws<NullReferenceException>(() => ArrayUtility.Clear(ref nullArr));
+        }
+
+        [Fact]
+        public void GameObjectUtilityStaticFlagsAndNavMeshAreasMatchMeasuredRules()
+        {
+            var go = new GameObject("UtilGo");
+            var child = new GameObject("UtilChild");
+            child.transform.SetParent(go.transform, false);
+            try
+            {
+                Assert.Equal((StaticEditorFlags)0, GameObjectUtility.GetStaticEditorFlags(go));
+                Assert.False(GameObjectUtility.AreStaticEditorFlagsSet(go, 0));
+
+                GameObjectUtility.SetStaticEditorFlags(go, StaticEditorFlags.ContributeGI);
+                Assert.True(go.isStatic);
+                Assert.Equal((StaticEditorFlags)0, GameObjectUtility.GetStaticEditorFlags(child));
+                Assert.False(GameObjectUtility.AreStaticEditorFlagsSet(go, 0));
+                Assert.True(GameObjectUtility.AreStaticEditorFlagsSet(go, StaticEditorFlags.ContributeGI));
+                // AreStaticEditorFlagsSet tests whether ANY requested bit is set.
+                Assert.True(GameObjectUtility.AreStaticEditorFlagsSet(go, StaticEditorFlags.ContributeGI | StaticEditorFlags.BatchingStatic));
+                Assert.False(GameObjectUtility.AreStaticEditorFlagsSet(go, StaticEditorFlags.BatchingStatic | StaticEditorFlags.OccluderStatic));
+
+                GameObjectUtility.SetStaticEditorFlags(go, (StaticEditorFlags)(-1));
+                Assert.Equal(-1, (int)GameObjectUtility.GetStaticEditorFlags(go));
+                GameObjectUtility.SetStaticEditorFlags(go, (StaticEditorFlags)128);
+                Assert.Equal(128, (int)GameObjectUtility.GetStaticEditorFlags(go));
+                GameObjectUtility.SetStaticEditorFlags(go, 0);
+                Assert.False(go.isStatic);
+
+                Assert.Throws<ArgumentNullException>(() => GameObjectUtility.SetStaticEditorFlags(null, StaticEditorFlags.ContributeGI));
+                Assert.Throws<ArgumentNullException>(() => GameObjectUtility.AreStaticEditorFlagsSet(null, StaticEditorFlags.ContributeGI));
+
+#pragma warning disable CS0618
+                Assert.Equal(0, GameObjectUtility.GetNavMeshArea(go));
+                GameObjectUtility.SetNavMeshArea(go, 2);
+                Assert.Equal(2, GameObjectUtility.GetNavMeshArea(go));
+                Assert.Equal(2, GameObjectUtility.GetNavMeshLayer(go));
+                GameObjectUtility.SetNavMeshLayer(go, -1);
+                Assert.Equal(-1, GameObjectUtility.GetNavMeshArea(go));
+                GameObjectUtility.SetNavMeshArea(go, 100);
+                Assert.Equal(100, GameObjectUtility.GetNavMeshArea(go));
+                Assert.Throws<ArgumentNullException>(() => GameObjectUtility.GetNavMeshArea(null));
+                Assert.Throws<ArgumentNullException>(() => GameObjectUtility.SetNavMeshArea(null, 1));
+
+                Assert.Equal(0, GameObjectUtility.GetNavMeshAreaFromName("Walkable"));
+                Assert.Equal(2, GameObjectUtility.GetNavMeshLayerFromName("Jump"));
+                Assert.Equal(-1, GameObjectUtility.GetNavMeshAreaFromName("NoSuchArea"));
+                Assert.Equal(3, GameObjectUtility.GetNavMeshAreaFromName(""));
+                Assert.Equal(3, GameObjectUtility.GetNavMeshAreaFromName(null));
+                Assert.Equal(NavMesh.GetAreaNames(), GameObjectUtility.GetNavMeshAreaNames());
+                Assert.Equal(NavMesh.GetAreaNames(), GameObjectUtility.GetNavMeshLayerNames());
+#pragma warning restore CS0618
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void GameObjectUtilitySetParentAndAlignAndInternalQueriesWork()
+        {
+            var parent = new GameObject("P") { layer = 7 };
+            var child = new GameObject("C") { layer = 1 };
+            var grand = new GameObject("G") { layer = 2 };
+            var rectGo = new GameObject("R", typeof(RectTransform)) { layer = 3 };
+            try
+            {
+                grand.transform.SetParent(child.transform, false);
+                child.transform.localPosition = new Vector3(4f, 5f, 6f);
+                child.transform.localRotation = Quaternion.Euler(10f, 20f, 30f);
+                child.transform.localScale = new Vector3(2f, 3f, 4f);
+
+                GameObjectUtility.SetParentAndAlign(child, parent);
+                Assert.Same(parent.transform, child.transform.parent);
+                Assert.Equal(Vector3.zero, child.transform.localPosition);
+                Assert.Equal(Quaternion.identity, child.transform.localRotation);
+                Assert.Equal(Vector3.one, child.transform.localScale);
+                Assert.Equal(7, child.layer);
+                Assert.Equal(7, grand.layer);
+
+                var rt = rectGo.GetComponent<RectTransform>();
+                rt.anchoredPosition = new Vector2(10f, -20f);
+                rt.localPosition = new Vector3(10f, -20f, 30f);
+                GameObjectUtility.SetParentAndAlign(rectGo, parent);
+                Assert.Same(parent.transform, rt.parent);
+                Assert.Equal(Vector2.zero, rt.anchoredPosition);
+                Assert.Equal(0f, rt.localPosition.z);
+                Assert.Equal(7, rectGo.layer);
+
+                // Null parent is a no-op even with null child.
+                child.transform.localPosition = new Vector3(1f, 2f, 3f);
+                GameObjectUtility.SetParentAndAlign(child, null);
+                Assert.Same(parent.transform, child.transform.parent);
+                Assert.Equal(new Vector3(1f, 2f, 3f), child.transform.localPosition);
+                GameObjectUtility.SetParentAndAlign(null, null);
+                Assert.Throws<NullReferenceException>(() => GameObjectUtility.SetParentAndAlign(null, parent));
+
+                var containsStatic = typeof(GameObjectUtility).GetMethod("ContainsStatic", BindingFlags.Static | BindingFlags.NonPublic);
+                var containsMainStage = typeof(GameObjectUtility).GetMethod("ContainsMainStageGameObjects", BindingFlags.Static | BindingFlags.NonPublic);
+                var hasChildren = typeof(GameObjectUtility).GetMethod("HasChildren", BindingFlags.Static | BindingFlags.NonPublic);
+                Assert.False((bool)containsStatic.Invoke(null, new object[] { null }));
+                Assert.False((bool)containsStatic.Invoke(null, new object[] { new GameObject[] { null, parent } }));
+                GameObjectUtility.SetStaticEditorFlags(parent, StaticEditorFlags.OccluderStatic);
+                Assert.True((bool)containsStatic.Invoke(null, new object[] { new GameObject[] { null, parent } }));
+                Assert.False((bool)containsMainStage.Invoke(null, new object[] { null }));
+                Assert.False((bool)containsMainStage.Invoke(null, new object[] { Array.Empty<GameObject>() }));
+                Assert.True((bool)containsMainStage.Invoke(null, new object[] { new GameObject[] { null, parent } }));
+                Assert.True((bool)hasChildren.Invoke(null, new object[] { new[] { parent } }));
+                Assert.False((bool)hasChildren.Invoke(null, new object[] { new[] { grand } }));
+
+                Assert.Equal(0xFFUL, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(0xFFUL, parent));
+                Assert.Throws<ArgumentNullException>(() => GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(0xFFUL, null));
+            }
+            finally
+            {
+                Object.DestroyImmediate(parent);
+                if (child != null) Object.DestroyImmediate(child);
+                if (rectGo != null) Object.DestroyImmediate(rectGo);
+            }
+        }
+
+        static string Repo()
+        {
+            var dir = Directory.GetCurrentDirectory();
+            while (!Directory.Exists(Path.Combine(dir, "tests", "projects"))) dir = Path.GetDirectoryName(dir);
+            return dir;
+        }
+
+        [Fact]
+        public void ObjectNamesUniqueSmartRenameAndDragTitleMatchEditor()
+        {
+            var project = Path.Combine(Path.GetTempPath(), "unbound-editor-utils-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(project, "ProjectSettings"));
+            File.Copy(
+                Path.Combine(Repo(), "tests", "projects", "settings", "ProjectSettings", "EditorSettings.asset"),
+                Path.Combine(project, "ProjectSettings", "EditorSettings.asset"));
+            var beforeProject = ProjectInfo.ProjectPath;
+            bool beforePlaying = EditorSession.IsPlaying;
+            ProjectInfo.ProjectPath = project;
+            EditorSession.IsPlaying = true;
+            SettingsAssets.Reset();
+
+            var go = new GameObject("Alpha");
+            var box = go.AddComponent<BoxCollider>();
+            var dead = new GameObject("Dead");
+            Object.DestroyImmediate(dead);
+            try
+            {
+                EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.SpaceParenthesis;
+                EditorSettings.gameObjectNamingDigits = 1;
+                Assert.Equal("Foo", ObjectNames.GetUniqueName(null, "Foo"));
+                Assert.Equal("", ObjectNames.GetUniqueName(new[] { "Foo" }, null));
+                Assert.Equal("Foo (1)", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo"));
+                Assert.Equal("Foo (2)", ObjectNames.GetUniqueName(new[] { "Foo", "Foo (1)", "Foo (3)" }, "Foo"));
+                Assert.Equal("Foo (6)", ObjectNames.GetUniqueName(new[] { "Foo (5)" }, "Foo (5)"));
+                Assert.Equal(" (1)", ObjectNames.GetUniqueName(new[] { "" }, ""));
+
+                EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.Dot;
+                EditorSettings.gameObjectNamingDigits = 2;
+                Assert.Equal("Foo.01", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo"));
+                Assert.Equal("Foo.06", ObjectNames.GetUniqueName(new[] { "Foo.5" }, "Foo.5"));
+
+                EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.Underscore;
+                EditorSettings.gameObjectNamingDigits = 3;
+                Assert.Equal("Foo_001", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo"));
+
+                ObjectNames.SetNameSmart(box, "Beta");
+                Assert.Equal("Beta", go.name);
+                ObjectNames.SetNameSmartWithInstanceID(go.GetInstanceID(), "Gamma");
+                Assert.Equal("Gamma", go.name);
+                ObjectNames.SetNameSmart(go, null);
+                Assert.Equal("", go.name);
+                ObjectNames.SetNameSmart(null, "Ignored");
+                ObjectNames.SetNameSmart(dead, "Ignored");
+                ObjectNames.SetNameSmartWithInstanceID(0, "Ignored");
+
+                go.name = "Drag";
+                Assert.Equal("Nothing Selected", ObjectNames.GetDragAndDropTitle(null));
+                Assert.Equal("Nothing Selected", ObjectNames.GetDragAndDropTitle(dead));
+                Assert.Equal("Drag (GameObject)", ObjectNames.GetDragAndDropTitle(go));
+                Assert.Equal("Drag (BoxCollider)", ObjectNames.GetDragAndDropTitle(box));
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                ProjectInfo.ProjectPath = beforeProject;
+                EditorSession.IsPlaying = beforePlaying;
+                SettingsAssets.Reset();
+                Directory.Delete(project, true);
+            }
+        }
+    }
+}

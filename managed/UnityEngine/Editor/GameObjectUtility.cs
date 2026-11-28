@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using Unbound.Runtime;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.AI;
 
 namespace UnityEditor
 {
@@ -15,6 +18,121 @@ namespace UnityEditor
             if (go == null) throw new ArgumentNullException(nameof(go));
             return (StaticEditorFlags)go.m_StaticEditorFlags;
         }
+
+        /// <summary>Sets the GameObject's StaticEditorFlags bitfield (matches the Unity 6000.0.71f1
+        /// Editor, tests/projects/editorutils go.flags.*: stores the full 32-bit value without
+        /// masking or affecting children).</summary>
+        public static void SetStaticEditorFlags(GameObject go, StaticEditorFlags flags)
+        {
+            if (go == null) throw new ArgumentNullException(nameof(go));
+            go.m_StaticEditorFlags = unchecked((uint)flags);
+        }
+
+        /// <summary>Whether any bit of <paramref name="flags"/> is set on <paramref name="go"/>
+        /// (false for 0; matches the Unity 6000.0.71f1 Editor, tests/projects/editorutils
+        /// go.flags.areSet.*).</summary>
+        public static bool AreStaticEditorFlagsSet(GameObject go, StaticEditorFlags flags)
+        {
+            if (go == null) throw new ArgumentNullException(nameof(go));
+            return (go.m_StaticEditorFlags & unchecked((uint)flags)) != 0;
+        }
+
+        internal static bool ContainsStatic(GameObject[] objects)
+        {
+            if (objects == null || objects.Length == 0) return false;
+            for (int i = 0; i < objects.Length; i++)
+                if (objects[i] != null && objects[i].isStatic) return true;
+            return false;
+        }
+
+        internal static bool ContainsMainStageGameObjects(GameObject[] objects)
+        {
+            if (objects == null || objects.Length == 0) return false;
+            for (int i = 0; i < objects.Length; i++)
+                if (objects[i] != null && StageUtility.GetStageHandle(objects[i]).isMainStage) return true;
+            return false;
+        }
+
+        internal static bool HasChildren(IEnumerable<GameObject> gameObjects) =>
+            gameObjects.Any(go => go.transform.childCount > 0);
+
+        /// <summary>Sets <paramref name="parent"/> as the parent of <paramref name="child"/>, resets
+        /// local transform (or RectTransform anchoredPosition/z) and copies the parent's layer
+        /// recursively (matches Unity's Editor/Mono/GameObjectUtility.bindings.cs and the Unity
+        /// 6000.0.71f1 Editor, tests/projects/editorutils go.align.*).</summary>
+        public static void SetParentAndAlign(GameObject child, GameObject parent)
+        {
+            if (parent == null) return;
+            child.transform.SetParent(parent.transform, false);
+            if (child.transform is RectTransform rectTransform)
+            {
+                rectTransform.anchoredPosition = Vector2.zero;
+                Vector3 localPosition = rectTransform.localPosition;
+                localPosition.z = 0f;
+                rectTransform.localPosition = localPosition;
+            }
+            else
+            {
+                child.transform.localPosition = Vector3.zero;
+            }
+            child.transform.localRotation = Quaternion.identity;
+            child.transform.localScale = Vector3.one;
+            SetLayerRecursively(child, parent.layer);
+        }
+
+        static void SetLayerRecursively(GameObject go, int layer)
+        {
+            go.layer = layer;
+            Transform t = go.transform;
+            for (int i = 0; i < t.childCount; i++)
+                SetLayerRecursively(t.GetChild(i).gameObject, layer);
+        }
+
+        public static ulong ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(ulong sceneCullingMask, GameObject gameObject)
+        {
+            if (!IsPrefabInstanceHiddenForInContextEditing(gameObject))
+                return sceneCullingMask;
+            return sceneCullingMask & ~SceneCullingMasks.MainStageExcludingPrefabInstanceObjectsOpenInPrefabMode;
+        }
+
+        [Unbound.EditorFaithful("Unbound has no Prefab mode in context; no main-stage prefab instance is hidden for in-context editing")]
+        internal static bool IsPrefabInstanceHiddenForInContextEditing(GameObject go)
+        {
+            if (go == null) throw new ArgumentNullException(nameof(go));
+            return false;
+        }
+
+        [Obsolete("GetNavMeshArea has been deprecated. To relate a GameObject to an area type and retrieve their relation later, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources().")]
+        public static int GetNavMeshArea(GameObject go)
+        {
+            if (go == null) throw new ArgumentNullException(nameof(go));
+            return unchecked((int)go.m_NavMeshLayer);
+        }
+
+        [Obsolete("SetNavMeshArea has been deprecated. To relate a GameObject to an area type, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources().")]
+        public static void SetNavMeshArea(GameObject go, int areaIndex)
+        {
+            if (go == null) throw new ArgumentNullException(nameof(go));
+            go.m_NavMeshLayer = unchecked((uint)areaIndex);
+        }
+
+        [Obsolete("GetNavMeshAreaFromName has been deprecated. Use NavMesh.GetAreaFromName instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaFromName(*)")]
+        public static int GetNavMeshAreaFromName(string name) => NavMesh.GetAreaFromName(name);
+
+        [Obsolete("GetNavMeshAreaNames has been deprecated. Use NavMesh.GetAreaNames instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaNames()")]
+        public static string[] GetNavMeshAreaNames() => NavMesh.GetAreaNames();
+
+        [Obsolete("GetNavMeshLayer has been deprecated. To relate a GameObject to an area type and retrieve their relation later, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources(). (UnityUpgradable) -> GetNavMeshArea(*)")]
+        public static int GetNavMeshLayer(GameObject go) => GetNavMeshArea(go);
+
+        [Obsolete("SetNavMeshLayer has been deprecated. To relate a GameObject to an area type, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources(). (UnityUpgradable) -> SetNavMeshArea(*)")]
+        public static void SetNavMeshLayer(GameObject go, int areaIndex) => SetNavMeshArea(go, areaIndex);
+
+        [Obsolete("GetNavMeshLayerFromName has been deprecated. Use NavMesh.GetAreaFromName instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaFromName(*)")]
+        public static int GetNavMeshLayerFromName(string name) => NavMesh.GetAreaFromName(name);
+
+        [Obsolete("GetNavMeshLayerNames has been deprecated. Use NavMesh.GetAreaNames instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaNames()")]
+        public static string[] GetNavMeshLayerNames() => NavMesh.GetAreaNames();
 
         /// <summary>"Unique name for a new GameObject" among the children of
         /// <paramref name="parent"/> (null: the active scene's roots), Scripting API 6000.0: the
@@ -53,7 +171,7 @@ namespace UnityEditor
             return names;
         }
 
-        static string UniqueName(HashSet<string> taken, string name)
+        internal static string UniqueName(HashSet<string> taken, string name)
         {
             if (!taken.Contains(name)) return name;
             var scheme = EditorSettings.gameObjectNamingScheme;
