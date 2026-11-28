@@ -164,6 +164,13 @@ public static class EditorUtilsProbe
         Row("go.flags.isStaticTrue", ((int)GameObjectUtility.GetStaticEditorFlags(go)).ToString(CultureInfo.InvariantCulture));
         GameObjectUtility.SetStaticEditorFlags(go, 0);
         Row("go.flags.clear", ((int)GameObjectUtility.GetStaticEditorFlags(go)) + "|" + go.isStatic);
+        EditorUtility.ClearDirty(go);
+        GameObjectUtility.SetStaticEditorFlags(go, StaticEditorFlags.ContributeGI);
+        bool flagsDirtyChanged = EditorUtility.IsDirty(go);
+        EditorUtility.ClearDirty(go);
+        GameObjectUtility.SetStaticEditorFlags(go, StaticEditorFlags.ContributeGI);
+        bool flagsDirtySame = EditorUtility.IsDirty(go);
+        Row("go.flags.dirty", flagsDirtyChanged + "|" + flagsDirtySame);
 
         // SetParentAndAlign (Transform + RectTransform + null parent + null child)
         var parent = new GameObject("AlignParent") { layer = 5 };
@@ -221,6 +228,13 @@ public static class EditorUtilsProbe
         Row("go.nav.set32", GameObjectUtility.GetNavMeshArea(navGo).ToString(CultureInfo.InvariantCulture));
         GameObjectUtility.SetNavMeshArea(navGo, 100);
         Row("go.nav.set100", GameObjectUtility.GetNavMeshArea(navGo).ToString(CultureInfo.InvariantCulture));
+        EditorUtility.ClearDirty(navGo);
+        GameObjectUtility.SetNavMeshArea(navGo, 2);
+        bool navDirtyChanged = EditorUtility.IsDirty(navGo);
+        EditorUtility.ClearDirty(navGo);
+        GameObjectUtility.SetNavMeshArea(navGo, 2);
+        bool navDirtySame = EditorUtility.IsDirty(navGo);
+        Row("go.nav.dirty", navDirtyChanged + "|" + navDirtySame);
         Row("go.nav.fromName",
             GameObjectUtility.GetNavMeshAreaFromName("Walkable") + "|" +
             GameObjectUtility.GetNavMeshAreaFromName("Not Walkable") + "|" +
@@ -274,18 +288,58 @@ public static class EditorUtilsProbe
         Row("names.unique.noSpaceNum", ObjectNames.GetUniqueName(new[] { "Foo1" }, "Foo1"));
         Row("names.unique.nullArr", Try(() => ObjectNames.GetUniqueName(null, "Foo") ?? "<null>"));
         Row("names.unique.nullName", Try(() => ObjectNames.GetUniqueName(new[] { "Foo" }, null) ?? "<null>"));
-        // Control: EditorSettings.gameObjectNamingScheme & gameObjectNamingDigits
+        Row("names.unique.nullElem",
+            ObjectNames.GetUniqueName(new string[] { null }, "") + "|" +
+            ObjectNames.GetUniqueName(new string[] { null }, null) + "|" +
+            ObjectNames.GetUniqueName(new string[] { null, " (1)" }, ""));
+        // Control: EditorSettings.gameObjectNamingScheme, gameObjectNamingDigits, existing suffix width & overflow
         var prevScheme = EditorSettings.gameObjectNamingScheme;
         var prevDigits = EditorSettings.gameObjectNamingDigits;
         try
         {
+            EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.SpaceParenthesis;
+            EditorSettings.gameObjectNamingDigits = 1;
+            Row("names.unique.padKeep",
+                ObjectNames.GetUniqueName(new[] { "Foo (01)" }, "Foo (01)") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo (09)" }, "Foo (09)") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo (99)" }, "Foo (99)") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo (00)" }, "Foo (00)"));
+            Row("names.unique.maxInt",
+                ObjectNames.GetUniqueName(new[] { "Foo (2147483647)" }, "Foo (2147483647)") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo (2147483646)", "Foo (2147483647)" }, "Foo (2147483646)") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo (9999999999)" }, "Foo (9999999999)"));
+            var sibParent = new GameObject("SibParent");
+            var sibChild = new GameObject("Foo (01)");
+            sibChild.transform.SetParent(sibParent.transform, false);
+            Row("names.unique.siblingPad", GameObjectUtility.GetUniqueNameForSibling(sibParent.transform, "Foo (01)"));
+            UnityEngine.Object.DestroyImmediate(sibParent);
+
             EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.Dot;
-            Row("names.unique.schemeDot", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo") + "|" + ObjectNames.GetUniqueName(new[] { "Foo.5" }, "Foo.5"));
+            EditorSettings.gameObjectNamingDigits = 1;
+            Row("names.unique.schemeDot",
+                ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo.5" }, "Foo.5") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo.05" }, "Foo.05"));
+            EditorSettings.gameObjectNamingDigits = 2;
+            Row("names.unique.dotDigits2",
+                ObjectNames.GetUniqueName(new[] { "Foo.5" }, "Foo.5") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo.5", "Foo.05" }, "Foo.5"));
+
             EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.Underscore;
-            Row("names.unique.schemeUnderscore", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo") + "|" + ObjectNames.GetUniqueName(new[] { "Foo_5" }, "Foo_5"));
+            EditorSettings.gameObjectNamingDigits = 1;
+            Row("names.unique.schemeUnderscore",
+                ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo_5" }, "Foo_5"));
+            EditorSettings.gameObjectNamingDigits = 2;
+            Row("names.unique.underscoreDigits2", ObjectNames.GetUniqueName(new[] { "Foo_5" }, "Foo_5"));
+
             EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.SpaceParenthesis;
             EditorSettings.gameObjectNamingDigits = 3;
-            Row("names.unique.digits3", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo"));
+            Row("names.unique.digits3",
+                ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo (5)" }, "Foo (5)") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo (5)", "Foo (005)" }, "Foo (5)") + "|" +
+                ObjectNames.GetUniqueName(new[] { "Foo (0)" }, "Foo (0)"));
         }
         finally
         {
@@ -310,6 +364,33 @@ public static class EditorUtilsProbe
         so.name = "OrigSO";
         ObjectNames.SetNameSmart(so, "RenamedSO");
         Row("names.smart.so", so.name);
+
+        // Dirty state on SetNameSmart (changed vs same value)
+        EditorUtility.ClearDirty(go);
+        ObjectNames.SetNameSmart(go, "DirtyGo");
+        bool goDirtyChanged = EditorUtility.IsDirty(go);
+        EditorUtility.ClearDirty(go);
+        ObjectNames.SetNameSmart(go, "DirtyGo");
+        bool goDirtySame = EditorUtility.IsDirty(go);
+        EditorUtility.ClearDirty(go);
+        EditorUtility.ClearDirty(comp);
+        ObjectNames.SetNameSmart(comp, "DirtyComp");
+        bool compGoDirtyChanged = EditorUtility.IsDirty(go);
+        bool compSelfDirtyChanged = EditorUtility.IsDirty(comp);
+        EditorUtility.ClearDirty(go);
+        EditorUtility.ClearDirty(comp);
+        ObjectNames.SetNameSmart(comp, "DirtyComp");
+        bool compGoDirtySame = EditorUtility.IsDirty(go);
+        EditorUtility.ClearDirty(so);
+        ObjectNames.SetNameSmart(so, "DirtySO");
+        bool soDirtyChanged = EditorUtility.IsDirty(so);
+        EditorUtility.ClearDirty(so);
+        ObjectNames.SetNameSmart(so, "DirtySO");
+        bool soDirtySame = EditorUtility.IsDirty(so);
+        Row("names.smart.dirty",
+            goDirtyChanged + "|" + goDirtySame + "|" +
+            compGoDirtyChanged + "|" + compSelfDirtyChanged + "|" + compGoDirtySame + "|" +
+            soDirtyChanged + "|" + soDirtySame);
 
         var setById = typeof(ObjectNames).GetMethod("SetNameSmartWithInstanceID", BindingFlags.Static | BindingFlags.NonPublic);
         setById.Invoke(null, new object[] { go.GetInstanceID(), "ByIdGo" });
@@ -339,6 +420,29 @@ public static class EditorUtilsProbe
             "|origExists=" + (origStill != null));
         if (reloaded != null) AssetDatabase.DeleteAsset("Assets/SmartRenameAfter.mat");
         if (origStill != null) AssetDatabase.DeleteAsset("Assets/SmartRenameOrig.mat");
+
+        // Folder (DefaultAsset) and foreign asset (.txt TextAsset) rename via SetNameSmart
+        AssetDatabase.CreateFolder("Assets", "SmartFolderA");
+        var folderObj = AssetDatabase.LoadMainAssetAtPath("Assets/SmartFolderA");
+        ObjectNames.SetNameSmart(folderObj, "SmartFolderB");
+        Row("names.smart.folder",
+            "name=" + (folderObj != null ? folderObj.name : "<null>") +
+            "|path=" + AssetDatabase.GetAssetPath(folderObj) +
+            "|validB=" + AssetDatabase.IsValidFolder("Assets/SmartFolderB") +
+            "|dirty=" + EditorUtility.IsDirty(folderObj));
+        AssetDatabase.DeleteAsset("Assets/SmartFolderB");
+        AssetDatabase.DeleteAsset("Assets/SmartFolderA");
+
+        System.IO.File.WriteAllText("Assets/SmartTextA.txt", "hello");
+        AssetDatabase.ImportAsset("Assets/SmartTextA.txt");
+        var txtObj = AssetDatabase.LoadMainAssetAtPath("Assets/SmartTextA.txt");
+        ObjectNames.SetNameSmart(txtObj, "SmartTextB");
+        Row("names.smart.textAsset",
+            "name=" + (txtObj != null ? txtObj.name : "<null>") +
+            "|path=" + AssetDatabase.GetAssetPath(txtObj) +
+            "|dirty=" + EditorUtility.IsDirty(txtObj));
+        AssetDatabase.DeleteAsset("Assets/SmartTextB.txt");
+        AssetDatabase.DeleteAsset("Assets/SmartTextA.txt");
 
         // GetDragAndDropTitle
         var dgo = new GameObject("DragGo");
