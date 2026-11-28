@@ -237,6 +237,7 @@ namespace UnityEngine
             WarnOverlays();
             var tile = RenderTexture.GetTemporary(screenWidth, screenHeight, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
             var savedActive = RenderTexture.ActiveTarget;
+            var savedCamera = Camera.current;
             var saved = GfxStream.Current;
             bool srgbWrite = GL.sRGBWrite;
             var settings = default(SupersampleSettings);
@@ -270,6 +271,7 @@ namespace UnityEngine
                 {
                     settings.Restore();
                     GL.sRGBWrite = srgbWrite;
+                    if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(savedCamera);
                     RenderTexture.SetActiveQuietly(savedActive);
                     GfxStream.Restore(saved);
                 }
