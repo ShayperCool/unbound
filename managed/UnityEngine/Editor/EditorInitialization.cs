@@ -188,7 +188,15 @@ namespace UnityEditor
             else if (!enteringPlayMode) ProjectOpened(start, deferred);
             else
             {
-                EditorSession.AsEditMode(() => ProjectOpened(start, null));
+                // Direct Play uses the Play domain for the Edit domain's startup import. The
+                // Editor reloads the domain before Play, so changes to its update delegate
+                // during the Edit import do not carry across (startupeditorupdates).
+                var playUpdate = EditorApplication.update;
+                try { EditorSession.AsEditMode(() => ProjectOpened(start, null)); }
+                finally
+                {
+                    if (Compat.StartupImportUpdatesReloadMeasured) EditorApplication.update = playUpdate;
+                }
                 AssetPostprocessing.DomainLoaded(deferred);
             }
         }
