@@ -86,7 +86,13 @@ def edit_entry_case(label, case, native):
             args = ["--virtual-player", "2"]
             env["MPPM_EDIT_ENTRY_CHECK_STOP"] = "1"
         else:
-            args = ["--", "--virtual-project-clone", "-editor-mode", "com.unity.mppm.clone"]
+            # Launch an isolated clone entry point. The paired workflow exercises the package.
+            manifest = project / "Packages/manifest.json"
+            packages = json.loads(manifest.read_text())
+            del packages["dependencies"]["com.unity.multiplayer.playmode"]
+            manifest.write_text(json.dumps(packages, indent=2) + "\n")
+            args = ["--scene", "Assets/Scenes/Probe.unity",
+                    "--", "--virtual-project-clone", "-editor-mode", "com.unity.mppm.clone"]
         with logpath.open("w") as log:
             subprocess.run(
                 [str(value_probe.LAUNCHER), "--kind", "engine-gpu", "timeout", "120",
