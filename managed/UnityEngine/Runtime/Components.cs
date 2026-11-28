@@ -196,6 +196,30 @@ namespace Unbound.Runtime
         /// engine limit (ConstantForce, audio filters).</summary>
         internal enum DuplicateKind { None, AlreadyAdded, Effector, DisallowMultiple, OtherLimit }
 
+        /// <summary>Whether <paramref name="candidate"/> conflicts with an <paramref name="existing"/>
+        /// component on the same GameObject (same uniqueness rules as <see cref="Duplicate"/>,
+        /// excluding Transform which a GameObject always keeps).</summary>
+        internal static bool Conflicts(Type existing, Type candidate)
+        {
+            if (existing == null || candidate == null) return false;
+            if (typeof(Transform).IsAssignableFrom(candidate) || typeof(Transform).IsAssignableFrom(existing))
+                return false;
+            if (Compat.ComponentFactoryEligibilityMeasured && existing == candidate && Compat.NativeComponentIsUnique(candidate))
+                return true;
+            if (typeof(ConstantForce).IsAssignableFrom(candidate) && typeof(ConstantForce).IsAssignableFrom(existing))
+                return true;
+            if ((candidate == typeof(AudioDistortionFilter)
+                    || Compat.ComponentFactoryEligibilityMeasured && AudioFilterChain.IsFilterType(candidate))
+                && existing == candidate)
+                return true;
+            if (typeof(Effector2D).IsAssignableFrom(candidate) && typeof(Effector2D).IsAssignableFrom(existing))
+                return true;
+            for (var t = candidate; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
+                if (t.GetCustomAttribute<DisallowMultipleComponent>(inherit: false) != null && t.IsAssignableFrom(existing))
+                    return true;
+            return false;
+        }
+
         /// <summary>The one refusal rule GameObject.AddComponent and ObjectFactory share.</summary>
         internal static DuplicateKind Duplicate(GameObject go, Type type, out Component existing)
         {

@@ -166,6 +166,10 @@ namespace Unbound.Runtime
                     file.Objects[doc.FileId] = go;
                 }
 
+                var dropped = Compat.ComponentFactoryEligibilityMeasured
+                    ? ResolveAddedComponentConflicts(documents, gameObjects, guid, kind)
+                    : null;
+
                 foreach (var doc in creation)
                 {
                     if (doc.Stripped || doc.ClassId == EngineTypes.GameObjectId) continue;
@@ -189,6 +193,7 @@ namespace Unbound.Runtime
                     if (!owner.IsNull)
                     {
                         if (!gameObjects.TryGetValue(owner.FileId, out var entry)) continue;
+                        if (dropped != null && dropped.Contains(doc.FileId)) continue;
                         var type = ComponentTypeOf(doc, guid, kind);
                         if (type == null) continue;
                         if (kind == Kind.Scene && EditorSession.IsPlaying && DisabledModules.Contains(type))
@@ -540,6 +545,134 @@ namespace Unbound.Runtime
 
         static void LogDeleted(Type type) =>
             Debug.Log($"{type.Name} component deleted: Component belongs to a disabled built-in package.");
+
+        static Type ResolveComponentType(YDocument doc, string fileGuid)
+        {
+            if (doc.ClassId == EngineTypes.MonoBehaviourId)
+            {
+                var type = ScriptOf(doc.Body.Ref("m_Script"), fileGuid);
+                return type != null && typeof(Component).IsAssignableFrom(type) ? type : null;
+            }
+            var engine = EngineTypes.ForClassId(doc.ClassId, doc.TypeName, warn: false);
+            return engine != null && typeof(Component).IsAssignableFrom(engine) ? engine : null;
+        }
+
+        /// <summary>When a PrefabInstance adds components via <c>m_AddedComponents</c> onto a
+        /// prefab GameObject, Unity 6000.0.71f1 drops conflicting unique or
+        /// <c>[DisallowMultipleComponent]</c> components from lower layers (the added component
+        /// replaces the prefab's) and keeps the first conflicting entry within the same
+        /// <c>m_AddedComponents</c> layer without logging (tests/projects/prefabdupcomp).</summary>
+        static HashSet<long> ResolveAddedComponentConflicts(
+            List<YDocument> documents,
+            Dictionary<long, (GameObject Go, YDocument Doc)> gameObjects,
+            string fileGuid,
+            Kind kind)
+        {
+            Dictionary<long, YDocument> targets = null;
+            foreach (var (id, entry) in gameObjects)
+            {
+                var layersNode = entry.Doc.Body.Get(PrefabLinks.AddedComponentLayers);
+                if (layersNode?.Items is { Length: > 0 })
+                    (targets ??= new Dictionary<long, YDocument>())[id] = entry.Doc;
+            }
+            if (targets == null) return null;
+
+            bool checkDisabled = kind == Kind.Scene && EditorSession.IsPlaying;
+            var typesByOwner = new Dictionary<long, Dictionary<long, Type>>();
+            var docsByOwner = new Dictionary<long, List<long>>();
+            foreach (var doc in documents)
+            {
+                if (doc.Stripped || doc.ClassId == EngineTypes.GameObjectId || doc.ClassId == EngineTypes.PrefabInstanceId) continue;
+                if (doc.ClassId == 1660057539 || SceneSettings.IsSettingsClass(doc.ClassId)) continue;
+                if (doc.ClassId == 142 || doc.ClassId == 115 || doc.ClassId == 150) continue;
+                if (doc.ClassId == 48 && kind == Kind.Bundle) continue;
+                var owner = OwnerOf(doc.Body);
+                if (owner.IsNull || !targets.ContainsKey(owner.FileId)) continue;
+                var type = ResolveComponentType(doc, fileGuid);
+                if (type == null || (checkDisabled && DisabledModules.Contains(type))) continue;
+                if (!typesByOwner.TryGetValue(owner.FileId, out var map))
+                    typesByOwner[owner.FileId] = map = new Dictionary<long, Type>();
+                map[doc.FileId] = type;
+                if (!docsByOwner.TryGetValue(owner.FileId, out var list))
+                    docsByOwner[owner.FileId] = list = new List<long>();
+                list.Add(doc.FileId);
+            }
+
+            HashSet<long> dropped = null;
+            foreach (var (ownerId, goDoc) in targets)
+            {
+                if (!typesByOwner.TryGetValue(ownerId, out var typeMap)) continue;
+                var rawLayers = goDoc.Body.Get(PrefabLinks.AddedComponentLayers)?.Seq();
+                if (rawLayers == null) continue;
+
+                var layers = new List<List<long>>();
+                var inAnyLayer = new HashSet<long>();
+                foreach (var layerNode in rawLayers)
+                {
+                    var layer = new List<long>();
+                    foreach (var item in layerNode.Seq())
+                    {
+                        long cid = item.AsRef().FileId;
+                        if (cid != 0 && typeMap.ContainsKey(cid) && inAnyLayer.Add(cid))
+                            layer.Add(cid);
+                    }
+                    if (layer.Count > 0) layers.Add(layer);
+                }
+                if (layers.Count == 0) continue;
+
+                // Layer 0: base prefab components (not introduced by any m_AddedComponents layer),
+                // in serialized m_Component order then document order.
+                var kept = new List<(long Id, Type Type)>();
+                var seenBase = new HashSet<long>();
+                foreach (var r in ComponentReferences(goDoc.Body))
+                {
+                    long cid = r.FileId;
+                    if (!inAnyLayer.Contains(cid) && seenBase.Add(cid) && typeMap.TryGetValue(cid, out var t))
+                        kept.Add((cid, t));
+                }
+                if (docsByOwner.TryGetValue(ownerId, out var docList))
+                {
+                    foreach (var cid in docList)
+                        if (!inAnyLayer.Contains(cid) && seenBase.Add(cid) && typeMap.TryGetValue(cid, out var t))
+                            kept.Add((cid, t));
+                }
+
+                // Resolve each m_AddedComponents layer from innermost to outermost.
+                foreach (var layer in layers)
+                {
+                    var layerKept = new List<(long Id, Type Type)>();
+                    foreach (var cid in layer)
+                    {
+                        var candidate = typeMap[cid];
+                        bool sameLayerConflict = false;
+                        for (int i = 0; i < layerKept.Count; i++)
+                        {
+                            if (ComponentFactory.Conflicts(layerKept[i].Type, candidate))
+                            {
+                                sameLayerConflict = true;
+                                break;
+                            }
+                        }
+                        if (sameLayerConflict)
+                        {
+                            (dropped ??= new HashSet<long>()).Add(cid);
+                            continue;
+                        }
+                        for (int i = kept.Count - 1; i >= 0; i--)
+                        {
+                            if (ComponentFactory.Conflicts(kept[i].Type, candidate))
+                            {
+                                (dropped ??= new HashSet<long>()).Add(kept[i].Id);
+                                kept.RemoveAt(i);
+                            }
+                        }
+                        layerKept.Add((cid, candidate));
+                    }
+                    kept.AddRange(layerKept);
+                }
+            }
+            return dropped;
+        }
 
         static Type ComponentTypeOf(YDocument doc, string fileGuid, Kind kind)
         {
