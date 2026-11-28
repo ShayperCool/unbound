@@ -684,7 +684,8 @@ namespace UnityEngine
                 if (!m_WarnedArticulation)
                 {
                     m_WarnedArticulation = true;
-                    Debug.LogError($"Non-convex MeshCollider cannot simulate on the articulation link '{m_AttachedArticulation.name}'. Enable Convex on '{name}' to use it for collisions.", this);
+                    Debug.LogError(ConcaveUnsupportedMessage(mesh,
+                        "Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders."), this);
                 }
                 return 0;
             }
@@ -720,7 +721,8 @@ namespace UnityEngine
                 if (!m_WarnedDynamic)
                 {
                     m_WarnedDynamic = true;
-                    Debug.LogError($"Non-convex MeshCollider with non-kinematic Rigidbody is no longer supported since Unity 5. If you want to use a non-convex mesh either make the Rigidbody kinematic or remove the Rigidbody component. Scene hierarchy path \"{gameObject.name}\", Mesh asset path \"\" Mesh name \"{mesh.name}\"", this);
+                    Debug.LogError(ConcaveUnsupportedMessage(mesh,
+                        "Concave Mesh Colliders are not supported when used with dynamic Rigidbody GameObjects.\nEither make the Mesh Collider convex, or make the Rigidbody kinematic."), this);
                 }
                 return 0;
             }
@@ -758,6 +760,13 @@ namespace UnityEngine
                 m_MeshData = B3.ua3_mesh_create(v, vertices.Length, t, triangleCount | (flags << 27));
             if (m_MeshData == IntPtr.Zero) return 0;
             return B3.ua3_shape_mesh(body, def, m_MeshData, Vector3.one);
+        }
+
+        string ConcaveUnsupportedMessage(Mesh mesh, string prefix)
+        {
+            string hierarchyPath = BakedAtlas.HierarchyPath(transform);
+            string assetPath = UnityEditor.AssetDatabase.GetAssetPath(mesh) ?? "";
+            return $"{prefix} Scene hierarchy path \"{hierarchyPath}\", Mesh asset path \"{assetPath}\", Mesh name \"{mesh.name}\"";
         }
 
         /// <summary>Weld Colocated Vertices: vertices at one position become one; vertices no

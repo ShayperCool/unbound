@@ -11,7 +11,8 @@ import value_probe
 PROFILES = {"articulation-tree": "ARTICULATION_TREE_OUT", "articulation-axes": "ARTICULATION_AXES_OUT",
             "articulation-ownership": "ARTICULATION_OWNERSHIP_OUT",
             "articulation-settings": "ARTICULATION_SETTINGS_OUT",
-            "articulation-runtime": "ARTICULATION_RUNTIME_OUT"}
+            "articulation-runtime": "ARTICULATION_RUNTIME_OUT",
+            "articulation-controls": "ARTICULATION_CONTROLS_OUT"}
 
 
 def main():

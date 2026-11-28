@@ -66,3 +66,9 @@ anchors before and after a live edit, and observes collider owners while enabled
 It records the nonconvex mesh case and checks the physical effects of mass, joint friction and
 solver iterations during motion. The ownership profile also checks signed collision velocities
 and body IDs delivered by both public contact events.
+
+The `articulation-controls` profile measures an anchor edit while inactive followed by
+activation and damping, live `matchAnchors` re-enabling on displaced prismatic and revolute
+links, public `Physics.ContactEvent` exit reporting when a touching articulation link is
+disabled, and the exact nonconvex `MeshCollider` error diagnostics under an `ArticulationBody`
+and after re-enabling under a dynamic `Rigidbody`.
