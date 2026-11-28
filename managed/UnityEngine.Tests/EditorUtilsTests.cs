@@ -405,6 +405,28 @@ namespace UnityEngine.Tests
                 Register(scriptedGuid, "Assets/OtherStem.custom", scriptedObj, 4900000);
                 AssetDatabase.RenameMainObject("Assets/OtherStem.custom");
                 Assert.Equal("CustomMain", scriptedObj.name);
+
+                // ScriptedImporter override on a .txt file (meta keeps TextScriptImporter: below importerOverride:):
+                // keeps the overriding importer's custom name.
+                const string overrideGuid = "11111111111111111111111111111108";
+                File.WriteAllText(Path.Combine(project, "Assets", "OverriddenB.txt"), "data");
+                File.WriteAllText(Path.Combine(project, "Assets", "OverriddenB.txt.meta"),
+                    $"fileFormatVersion: 2\nguid: {overrideGuid}\nimporterOverride:\n  nativeImporterType: 2089858483\n  scriptedImporterType:\n    serializedVersion: 2\n    Hash: 0123456789abcdef0123456789abcdef\nTextScriptImporter:\n");
+                var overrideObj = new TextAsset("data") { name = "OverrideMain" };
+                Register(overrideGuid, "Assets/OverriddenB.txt", overrideObj, 4900000);
+                AssetDatabase.RenameMainObject("Assets/OverriddenB.txt");
+                Assert.Equal("OverrideMain", overrideObj.name);
+
+                // Text file under StreamingAssets (DefaultImporter folder): keeps existing name.
+                const string streamingGuid = "11111111111111111111111111111109";
+                Directory.CreateDirectory(Path.Combine(project, "Assets", "StreamingAssets"));
+                File.WriteAllText(Path.Combine(project, "Assets", "StreamingAssets", "StreamB.txt"), "data");
+                File.WriteAllText(Path.Combine(project, "Assets", "StreamingAssets", "StreamB.txt.meta"),
+                    $"fileFormatVersion: 2\nguid: {streamingGuid}\nTextScriptImporter:\n");
+                var streamingObj = DefaultAsset.Create("StreamA", HideFlags.NotEditable);
+                Register(streamingGuid, "Assets/StreamingAssets/StreamB.txt", streamingObj, DefaultAsset.FileId);
+                AssetDatabase.RenameMainObject("Assets/StreamingAssets/StreamB.txt");
+                Assert.Equal("StreamA", streamingObj.name);
             }
             finally
             {
