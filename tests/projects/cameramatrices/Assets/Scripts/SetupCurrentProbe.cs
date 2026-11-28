@@ -132,6 +132,7 @@ public sealed class SetupCurrentProbe : MonoBehaviour
             visibility.Trace = () =>
             {
                 Row("culling/visibility-current", Camera.current == first);
+                Row("culling/visibility-selected", Camera.current == second);
                 Row("culling/visibility-view", GL.modelview == second.worldToCameraMatrix);
             };
             first.Render();
@@ -168,6 +169,7 @@ public sealed class SetupCurrentProbe : MonoBehaviour
         var colors = new Texture2D(1, 1, TextureFormat.RGBA32, false);
         ReadColor(first, "target/multiple-first");
         ReadColor(second, "target/multiple-second");
+        DepthControl(first, depth, control, colors);
         DestroyImmediate(colors);
         DestroyImmediate(depth);
         RenderTexture.active = second;
@@ -211,6 +213,51 @@ public sealed class SetupCurrentProbe : MonoBehaviour
         bool Sample(int x)
         {
             sample.ReadPixels(new Rect(x, 32, 1, 1), 0, 0);
+            return sample.GetPixel(0, 0).r > .9f;
+        }
+    }
+
+    void DepthControl(RenderTexture color, RenderTexture depth, Camera camera, Texture2D sample)
+    {
+        var material = new Material(Shader.Find("Hidden/Internal-Colored"));
+        material.SetInt("_Cull", 0);
+        material.SetInt("_ZWrite", 1);
+        material.SetInt("_ZTest", (int)UnityEngine.Rendering.CompareFunction.LessEqual);
+        camera.orthographic = true;
+        camera.aspect = 1;
+        camera.orthographicSize = 2;
+        RenderTexture.active = color;
+        GL.Clear(true, true, Color.black);
+        camera.SetTargetBuffers(color.colorBuffer, depth.depthBuffer);
+        Camera.SetupCurrent(camera);
+        Graphics.SetRenderTarget(color.colorBuffer, depth.depthBuffer);
+        GL.Clear(true, true, Color.black);
+        DrawAt(0, Color.black);
+        Camera.SetupCurrent(camera);
+        DrawAt(2, Color.white);
+        Row("target/separate-depth-occludes", !Lit());
+        camera.SetTargetBuffers(color.colorBuffer, color.depthBuffer);
+        Camera.SetupCurrent(camera);
+        DrawAt(2, Color.white);
+        Row("target/color-depth-visible", Lit());
+        DestroyImmediate(material);
+
+        void DrawAt(float z, Color tint)
+        {
+            material.SetPass(0);
+            GL.Begin(GL.TRIANGLES);
+            GL.Color(tint);
+            GL.Vertex3(-1, -1, z);
+            GL.Vertex3(1, -1, z);
+            GL.Vertex3(0, 1, z);
+            GL.End();
+            GL.Flush();
+        }
+
+        bool Lit()
+        {
+            RenderTexture.active = color;
+            sample.ReadPixels(new Rect(32, 32, 1, 1), 0, 0);
             return sample.GetPixel(0, 0).r > .9f;
         }
     }
