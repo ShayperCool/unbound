@@ -887,8 +887,20 @@ namespace UnityEditor
         /// <summary>The project's configured Sprite Packer mode (`m_SpritePackerMode`, Disabled when unset).</summary>
         internal static int SpritePackerModeValue
         {
-            get { Load(); return s_SpritePackerMode; }
-            set { Load(); s_SpritePackerMode = value; }
+            get
+            {
+                if (SettingsAssets.AtPath("ProjectSettings/EditorSettings.asset")?.Body != null
+                    && int.TryParse(SettingsAssets.Value("EditorSettings", "m_SpritePackerMode"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
+                    return value;
+                Load();
+                return s_SpritePackerMode;
+            }
+            set
+            {
+                Load();
+                s_SpritePackerMode = value;
+                SettingsAssets.Edit("EditorSettings", body => body.Set("m_SpritePackerMode", YText.Scalar(value.ToString(CultureInfo.InvariantCulture))));
+            }
         }
 
         /// <summary>Whether the project's Sprite Packer mode packs atlases for Play mode
