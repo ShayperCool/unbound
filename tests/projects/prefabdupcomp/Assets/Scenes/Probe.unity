@@ -619,3 +619,116 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   prefabRef: {fileID: 200004}
   addedRef: {fileID: 200010}
+
+--- !u!1001 &800001
+PrefabInstance:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Modification:
+    serializedVersion: 3
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 100001, guid: a1b2c3d4e5f647018000000000000010, type: 3}
+      propertyPath: m_Name
+      value: InstAddedMid
+      objectReference: {fileID: 0}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: 100001, guid: a1b2c3d4e5f647018000000000000010, type: 3}
+      insertIndex: 3
+      addedObject: {fileID: 800010}
+  m_SourcePrefab: {fileID: 100100000, guid: a1b2c3d4e5f647018000000000000010, type: 3}
+--- !u!1 &800002 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 100001, guid: a1b2c3d4e5f647018000000000000010, type: 3}
+  m_PrefabInstance: {fileID: 800001}
+  m_PrefabAsset: {fileID: 0}
+--- !u!114 &800010
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 800002}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: a1b2c3d4e5f647018000000000000001, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  label: added_mid
+--- !u!1001 &900001
+PrefabInstance:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Modification:
+    serializedVersion: 3
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 600002, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+      propertyPath: m_Name
+      value: VarInstPlain
+      objectReference: {fileID: 0}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {fileID: 100100000, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+--- !u!1001 &910001
+PrefabInstance:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Modification:
+    serializedVersion: 3
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 600002, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+      propertyPath: m_Name
+      value: VarInstOuterAdd
+      objectReference: {fileID: 0}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: 600002, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 910010}
+  m_SourcePrefab: {fileID: 100100000, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+--- !u!1 &910002 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 600002, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+  m_PrefabInstance: {fileID: 910001}
+  m_PrefabAsset: {fileID: 0}
+--- !u!114 &910010
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 910002}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: a1b2c3d4e5f647018000000000000001, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  label: from_outer_scene
+--- !u!1001 &920001
+PrefabInstance:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Modification:
+    serializedVersion: 3
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 600002, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+      propertyPath: m_Name
+      value: VarInstOuterRemove
+      objectReference: {fileID: 0}
+    m_RemovedComponents:
+    - {fileID: 610001, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+    - {fileID: 610002, guid: a1b2c3d4e5f647018000000000000020, type: 3}
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {fileID: 100100000, guid: a1b2c3d4e5f647018000000000000020, type: 3}
