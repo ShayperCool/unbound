@@ -32,7 +32,7 @@ def main():
         roots = [value_probe.run_root(PROBE, label).resolve() for label in args.labels]
         value_probe.verify_sealed_value_repeats(roots)
         return value_probe.publish(PROBE, args.labels)
-    return value_probe.gate(PROBE, VARIABLE, args.label, 0.00002, ['--headless', '120'], base=BASE,
+    return value_probe.gate(PROBE, VARIABLE, args.label, 0, ['--headless', '120'], base=BASE,
                             engine_env=lambda _: {'EDITOR_TRANSFORM_BOUNDS_ENGINE': '1'})
 
 
