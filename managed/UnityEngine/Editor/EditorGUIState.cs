@@ -1384,15 +1384,28 @@ namespace UnityEditor
 
         public static GUIContent IconContent(string name) => IconContent(name, (string)null);
 
-        /// <summary>A built-in editor icon (the Editor's icons by name, the pro skin's "d_" ones first;
-        /// a name none has logs an error); <paramref name="text"/> is the tooltip.</summary>
+        /// <summary>A built-in or project editor icon (the pro skin's "d_" ones first; a name none
+        /// has logs an error); <paramref name="text"/> is parsed for a "|tooltip" suffix on 6000.0.</summary>
         public static GUIContent IconContent(string name, string text)
         {
-            var icon = EditorIcons.Load(name, logError: true);
-            return new GUIContent { image = icon };
+            if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
+                return new GUIContent { image = EditorIcons.Load(name, logError: true) };
+            var gc = new GUIContent { image = LoadIconRequired(name) };
+            if (text != null)
+            {
+                var parts = GetNameAndTooltipString(text);
+                if (parts[2] != null) gc.tooltip = parts[2];
+            }
+            return gc;
         }
 
-        internal static GUIContent IconContent(string name, bool logError) => new GUIContent { image = EditorIcons.Load(name, logError) };
+        internal static GUIContent IconContent(string name, bool logError) =>
+            new GUIContent
+            {
+                image = Unbound.Runtime.Compat.EditorGuiHelpersMeasured
+                    ? (logError ? LoadIconRequired(name) : LoadIcon(name))
+                    : EditorIcons.Load(name, logError),
+            };
 
         public static Texture2D FindTexture(string name) => EditorIcons.Find(name);
 
