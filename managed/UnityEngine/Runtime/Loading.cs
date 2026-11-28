@@ -1875,6 +1875,13 @@ namespace Unbound.Runtime
             static readonly Dictionary<Type, bool> s_MayHoldReferences = new Dictionary<Type, bool>();
             static readonly Dictionary<System.Reflection.Assembly, System.Reflection.FieldInfo[]> s_Statics = new Dictionary<System.Reflection.Assembly, System.Reflection.FieldInfo[]>();
 
+            internal static void ClearCaches()
+            {
+                s_Fields.Clear();
+                s_MayHoldReferences.Clear();
+                s_Statics.Clear();
+            }
+
             /// <summary>The engine classes whose statics hold the loaded scenes' state, all of it a
             /// root: RenderSettings (skybox, halo and custom reflection, the settings kept for the
             /// other loaded scenes), LightmapSettings (lightmaps, light probes) and Shader (global
@@ -2362,6 +2369,36 @@ namespace Unbound.Runtime
             s_Files[file.Guid] = file;
         }
 
+        /// <summary>Builds and registers a YAML asset from pre-parsed documents (used to restore
+        /// dirty in-memory YAML assets across the Edit-to-Play startup reload handoff).</summary>
+        internal static LoadedFile LoadYamlFromDocuments(string guid, string path, long mainFileId, List<YDocument> documents)
+        {
+            if (string.IsNullOrEmpty(guid) || documents == null) return null;
+            EvictForDomainReload(guid);
+            void Publish(LoadedFile f)
+            {
+                if (mainFileId != 0 && f.Objects.TryGetValue(mainFileId, out var main)) f.MainObject = main;
+                f.Guid = guid;
+                f.Path = path;
+                foreach (var pair in f.Objects) RegisterObject(guid, pair.Key, pair.Value);
+                s_Files[guid] = f;
+            }
+            var file = ObjectGraphBuilder.Build(documents, path, guid, ObjectGraphBuilder.Kind.Asset, null, Publish);
+            if (file == null) return null;
+            if (mainFileId != 0 && file.Objects.TryGetValue(mainFileId, out var resolvedMain)) file.MainObject = resolvedMain;
+            file.Guid = guid;
+            file.Path = path;
+            foreach (var pair in file.Objects)
+            {
+                RegisterObject(guid, pair.Key, pair.Value);
+                pair.Value.m_InNativeFile = true;
+                if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !(pair.Value is UnityEditor.DefaultAsset))
+                    pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(path);
+            }
+            s_Files[guid] = file;
+            return file;
+        }
+
         /// <summary>Registers the objects of a loaded file again after an import changed them:
         /// the file ids it gave up are forgotten, its objects found by their file ids.</summary>
         internal static void RefreshObjects(LoadedFile file, List<long> removed)
@@ -2405,6 +2442,28 @@ namespace Unbound.Runtime
             if (s_AssetIds.Remove(key, out int id)) s_IdLocations.Remove(id);
             if (ReferenceEquals(file.MainObject, o)) file.MainObject = null;
             o.IsPersistentAsset = false;
+        }
+
+        /// <summary>Forgets one file across a domain reload without marking it imported in this
+        /// session, preserving stable asset instance IDs and unregistering its old-domain objects.</summary>
+        internal static void EvictForDomainReload(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            if (s_Files.TryGetValue(guid, out var file) && file != null)
+            {
+                foreach (var obj in file.Objects.Values)
+                {
+                    if (obj is null) continue;
+                    UnityEditor.EditorUtility.ClearDirty(obj);
+                    ObjectRegistry.Unregister(obj);
+                }
+            }
+            if (s_Files.Remove(guid))
+            {
+                var keys = new List<(string, long)>();
+                foreach (var key in s_Objects.Keys) if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase)) keys.Add(key);
+                foreach (var key in keys) s_Objects.Remove(key);
+            }
         }
 
         /// <summary>Forgets one file so that the next load reads it again (hot reload of content);

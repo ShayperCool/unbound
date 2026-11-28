@@ -39,6 +39,8 @@ namespace Unbound.Runtime
     {
         static readonly ConcurrentDictionary<Type, FieldInfo> s_Fields = new ConcurrentDictionary<Type, FieldInfo>();
 
+        internal static void ClearCache() => s_Fields.Clear();
+
         internal static bool Is(Type t) => t.IsGenericType && t.GetGenericTypeDefinition() == typeof(LazyLoadReference<>);
 
         static FieldInfo Field(Type t) => s_Fields.GetOrAdd(t, type => type.GetField("m_InstanceID", BindingFlags.Instance | BindingFlags.NonPublic));
@@ -86,7 +88,11 @@ namespace Unbound.Runtime
         const int MaxDepth = 10;
         static readonly ConcurrentDictionary<Type, SerializedMember[]> s_Members = new ConcurrentDictionary<Type, SerializedMember[]>();
 
-        internal static void ClearCache() => s_Members.Clear();
+        internal static void ClearCache()
+        {
+            s_Members.Clear();
+            LazyReferences.ClearCache();
+        }
 
         static readonly Lazy<SerializedMember[]> s_GuiStateMembers = new Lazy<SerializedMember[]>(() => Build(typeof(GUIStyleState), true));
 

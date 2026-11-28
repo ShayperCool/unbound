@@ -187,6 +187,23 @@ namespace UnityEditor
         internal static void ProjectOpened(ProjectImports.Changes changes, string[] alsoImported = null) =>
             Dispatch(AllCallbacks(), changes, alsoImported);
 
+        /// <summary>Whether <see cref="ProjectOpened"/> would invoke at least one
+        /// <c>OnPostprocessAllAssets</c> callback for <paramref name="changes"/>.</summary>
+        internal static bool HasProjectOpenedCallbacks(ProjectImports.Changes changes) =>
+            HasCallbacksFor(AllCallbacks(), changes);
+
+        /// <summary><see cref="HasProjectOpenedCallbacks"/> over an explicit callback list (tests).</summary>
+        internal static bool HasCallbacksFor(List<MethodInfo> callbacks, ProjectImports.Changes changes)
+        {
+            if (callbacks == null || callbacks.Count == 0 || changes == null) return false;
+            bool hasAssets = changes.Imported.Length > 0 || changes.Deleted.Length > 0
+                || changes.Moved.Length > 0 || changes.MovedFrom.Length > 0;
+            if (hasAssets) return true;
+            foreach (var method in callbacks)
+                if (method.GetParameters().Length == 5) return true;
+            return false;
+        }
+
         /// <summary><see cref="ProjectOpened"/> over the given callbacks (tests).</summary>
         internal static void Dispatch(List<MethodInfo> callbacks, ProjectImports.Changes changes, string[] alsoImported)
         {
@@ -300,6 +317,21 @@ namespace UnityEditor
             UnityEditor.Presets.Preset.ResetDefaultsCache();
         }
 
+        /// <summary>Clears reflection and session caches bound to a departing game domain while
+        /// keeping <see cref="s_Preprocessed"/> intact so already-imported assets are not re-imported.</summary>
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            s_Hooks.Clear();
+            s_Sessions.Clear();
+            ForgetOrder();
+            if (oldContext != null)
+            {
+                foreach (var asm in GameDomain.Assemblies())
+                    if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(asm) == oldContext)
+                        s_Callbacks.Remove(asm);
+            }
+        }
+
         static List<MethodInfo> OrderedUncached(List<MethodInfo> callbacks)
         {
             callbacks.Sort((a, b) => string.Compare(a.DeclaringType.FullName, b.DeclaringType.FullName, StringComparison.CurrentCulture));
@@ -392,7 +424,7 @@ namespace UnityEditor
                 var name = type.Name.EndsWith("Attribute", StringComparison.Ordinal) ? type.Name.Substring(0, type.Name.Length - "Attribute".Length) : type.Name;
                 if (!name.StartsWith("RunAfter", StringComparison.Ordinal) && !name.StartsWith("RunBefore", StringComparison.Ordinal)) continue;
                 var value = attribute.ConstructorArguments[0].Value;
-                if (name.EndsWith("Class", StringComparison.Ordinal) && value is string qualified) value = Type.GetType(qualified, throwOnError: false);
+                if (name.EndsWith("Class", StringComparison.Ordinal) && value is string qualified) value = GameDomain.ResolveType(qualified);
                 if (value != null) yield return (name, value);
             }
         }

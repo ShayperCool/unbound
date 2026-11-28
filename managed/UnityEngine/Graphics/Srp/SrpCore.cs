@@ -226,6 +226,18 @@ namespace UnityEngine.Rendering
         static RenderPipelineAsset s_CurrentPipelineAsset;
         static RenderPipeline s_CurrentPipeline;
 
+        internal static void ResetForDomainReload()
+        {
+            if (s_CurrentPipeline != null && !s_CurrentPipeline.disposed)
+            {
+                try { s_CurrentPipeline.Dispose(); }
+                catch (Exception) { }
+            }
+            s_CurrentPipeline = null;
+            s_CurrentPipelineAsset = null;
+            s_CleanUpPipeline = false;
+        }
+
         internal static RenderPipelineAsset currentPipelineAsset => s_CurrentPipelineAsset;
 
         public static RenderPipeline currentPipeline
@@ -921,6 +933,30 @@ namespace UnityEngine.Rendering
 
         static readonly Dictionary<Type, List<Action<IRenderPipelineGraphicsSettings, string>>> s_Subscribers = new Dictionary<Type, List<Action<IRenderPipelineGraphicsSettings, string>>>();
         static readonly Dictionary<Delegate, Action<IRenderPipelineGraphicsSettings, string>> s_Wrapped = new Dictionary<Delegate, Action<IRenderPipelineGraphicsSettings, string>>();
+
+        internal static void ResetForDomainReload(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            s_DefaultRenderPipeline = null;
+            s_DefaultLoaded = false;
+            s_CurrentGlobalSettings = null;
+            s_GlobalSettings.Clear();
+            if (oldContext != null)
+            {
+                var removeTypes = new List<Type>();
+                foreach (var pair in s_Subscribers)
+                {
+                    if (GameDomain.BelongsTo(pair.Key, oldContext)) { removeTypes.Add(pair.Key); continue; }
+                    pair.Value.RemoveAll(d => GameDomain.BelongsTo(d, oldContext));
+                    if (pair.Value.Count == 0) removeTypes.Add(pair.Key);
+                }
+                foreach (var t in removeTypes) s_Subscribers.Remove(t);
+                var removeWrapped = new List<Delegate>();
+                foreach (var pair in s_Wrapped)
+                    if (GameDomain.BelongsTo(pair.Key, oldContext) || GameDomain.BelongsTo(pair.Value, oldContext))
+                        removeWrapped.Add(pair.Key);
+                foreach (var d in removeWrapped) s_Wrapped.Remove(d);
+            }
+        }
 
         public static void Subscribe<TChild>(Action<TChild, string> callback) where TChild : class, IRenderPipelineGraphicsSettings
         {

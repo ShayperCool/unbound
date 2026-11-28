@@ -18,6 +18,8 @@ namespace UnityEditor.Rendering
     {
         static readonly Dictionary<Type, Type> s_RenderPipelineAssetToRenderPipelineType = new Dictionary<Type, Type>();
 
+        internal static void ClearCache() => s_RenderPipelineAssetToRenderPipelineType.Clear();
+
         public static Type[] GetDerivedTypesSupportedOnCurrentPipeline<T>() =>
             TypeCache.GetTypesDerivedFrom<T>()
                 .Where(t => t.GetCustomAttribute<SupportedOnRenderPipelineAttribute>()?.isSupportedOnCurrentPipeline ?? false)

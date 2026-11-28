@@ -456,6 +456,13 @@ namespace Unbound.Runtime
         /// (<see cref="OverrideHash"/>).</summary>
         static Dictionary<string, Type> s_ByOverrideHash = new Dictionary<string, Type>(StringComparer.Ordinal);
 
+        internal static void ClearDomainCache()
+        {
+            s_ByExtension.Clear();
+            s_OverridesByExtension.Clear();
+            s_ByOverrideHash.Clear();
+        }
+
         /// <summary>The hash an importer override (<c>importerOverride:</c> <c>scriptedImporterType</c>)
         /// names a ScriptedImporter class by: Hash128 of "assembly:namespace:class" (matches the Unity
         /// 6000.0.71f1 Editor, tests/projects/importselfload set_override.meta "Assembly-CSharp-Editor::OverImporter",

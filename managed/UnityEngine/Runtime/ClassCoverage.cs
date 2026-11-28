@@ -118,6 +118,7 @@ namespace Unbound.Runtime
         }
 
         static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> s_Reads = new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
+        internal static void ClearCache() => s_Reads.Clear();
 
         /// <summary>Whether a registered class reads its documents' data.</summary>
         static bool Reads(Type type) => s_Reads.GetOrAdd(type, ReadsUncached);

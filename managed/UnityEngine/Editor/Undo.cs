@@ -160,6 +160,15 @@ namespace UnityEditor
 
         static readonly List<UndoPropertyModification> s_Recorded = new List<UndoPropertyModification>();
 
+        internal static void ClearForDomainReload()
+        {
+            s_Undo.Clear();
+            s_Redo.Clear();
+            s_Unflushed.Clear();
+            s_Unpublished.Clear();
+            s_Recorded.Clear();
+        }
+
         /// <summary>Property changes a recorded edit made, for the next flush.</summary>
         internal static void QueueModifications(UndoPropertyModification[] modifications) => s_Recorded.AddRange(modifications);
 

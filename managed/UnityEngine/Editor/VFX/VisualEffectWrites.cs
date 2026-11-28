@@ -207,8 +207,8 @@ namespace Unbound.Runtime
                     if (written.Keys[i] == "m_SerializableType" && w.Kind == YKind.Scalar && o != null && o.Kind == YKind.Scalar)
                     {
                         if (o.Raw == w.Raw) continue;
-                        var oldType = Type.GetType(Unfold(o.Raw));
-                        if (oldType != null && oldType == Type.GetType(Unfold(w.Raw))) written.Values[i] = o;
+                        var oldType = GameDomain.ResolveType(Unfold(o.Raw));
+                        if (oldType != null && oldType == GameDomain.ResolveType(Unfold(w.Raw))) written.Values[i] = o;
                         else Translate(written, i, level, path);
                     }
                     else if (written.Keys[i] == "m_SerializableType") Translate(written, i, level, path);

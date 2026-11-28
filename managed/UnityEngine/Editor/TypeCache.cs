@@ -18,6 +18,17 @@ namespace UnityEditor
         static int s_CachedGeneration = -1;
         static int s_CachedAssemblyCount;
 
+        internal static void Clear()
+        {
+            lock (s_Cache)
+            {
+                s_Cache.Clear();
+                s_CachedFor = null;
+                s_CachedGeneration = -1;
+                s_CachedAssemblyCount = 0;
+            }
+        }
+
         internal static ulong GetCurrentAge() => 0;
 
         static IEnumerable<Assembly> Assemblies(string assemblyName)

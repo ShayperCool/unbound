@@ -78,7 +78,7 @@ namespace UnityEditor.VFX
             var copies = new Dictionary<int, int>();
             for (int i = 0; i < entries.Count; i++)
             {
-                var type = Type.GetType(entries[i].Type) ?? GameDomain.FindTypeByName(entries[i].Type.Split(',')[0]);
+                var type = GameDomain.ResolveType(entries[i].Type) ?? GameDomain.FindTypeByName(entries[i].Type.Split(',')[0]);
                 if (type == null || !typeof(ScriptableObject).IsAssignableFrom(type)) continue;
                 result[i] = ScriptableObject.CreateInstanceWithoutCallbacks(type);
                 if (result[i] == null) continue;

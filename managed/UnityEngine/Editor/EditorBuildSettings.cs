@@ -17,6 +17,15 @@ namespace UnityEditor
         static EditorBuildSettingsScene[] s_Scenes;
         static readonly Dictionary<string, (string Guid, long FileId)> s_ConfigRefs = new Dictionary<string, (string, long)>();
         static readonly Dictionary<string, Object> s_ConfigObjects = new Dictionary<string, Object>();
+
+        internal static void EvictDomainConfigObjects(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            var remove = new List<string>();
+            foreach (var pair in s_ConfigObjects)
+                if (pair.Value != null && GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+            foreach (var key in remove) s_ConfigObjects.Remove(key);
+        }
         static bool s_Read;
         static bool? s_ParallelAssetBundles;
 

@@ -12,6 +12,8 @@ namespace UnityEditor
         // A component type's title is the last part of its own [AddComponentMenu] path (none for
         // an empty path or one that ends with a slash), kept per type while the game's code stays.
         static readonly Dictionary<Type, string> s_MenuTitles = new Dictionary<Type, string>();
+
+        internal static void ClearCache() => s_MenuTitles.Clear();
         static int s_MenuTitlesGeneration = -1;
 
         static bool TryGetMenuTitle(Type type, out string title)

@@ -146,7 +146,12 @@ namespace Unbound.Runtime
         /// what builds each image (set by the host with <see cref="ImageFilter"/>). An image is
         /// built once per <see cref="ImageFilterVersion"/> and cached as adapted images are.</summary>
         internal static readonly Dictionary<string, Func<byte[]>> GeneratedAssemblies = new Dictionary<string, Func<byte[]>>(StringComparer.Ordinal);
+        static FacadeLoadContext s_FacadeContext;
         static GameLoadContext s_Context;
+        static IReadOnlyList<GameAssembly> s_LastAssemblies;
+        static string s_LastFacadeDir;
+        static Dictionary<string, int> s_ExecutionOrders;
+        static bool s_DefaultResolvingHooked;
         static readonly List<Assembly> s_Assemblies = new List<Assembly>();
         static readonly Dictionary<string, Type> s_ScriptsByGuid = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<(string Guid, long FileId), Type> s_PluginScripts = new Dictionary<(string, long), Type>();
@@ -157,6 +162,10 @@ namespace Unbound.Runtime
         static int s_Generation;
 
         internal static IReadOnlyList<Assembly> Assemblies() => s_Assemblies;
+
+        internal static AssemblyLoadContext CurrentContext => s_Context;
+
+        internal static bool CanReloadCollectible => s_Context != null && s_Context.IsCollectible && s_LastAssemblies != null;
 
         static IReadOnlyList<GameAssembly> s_Descriptions = Array.Empty<GameAssembly>();
 
@@ -170,15 +179,78 @@ namespace Unbound.Runtime
 
         internal static int Generation => s_Generation;
 
-        internal static void Load(IReadOnlyList<GameAssembly> assemblies, string facadeDir)
+        /// <summary>Remembers the project's script execution orders (script GUID to order) and
+        /// applies them whenever the game domain loads or reloads.</summary>
+        internal static void SetExecutionOrders(IReadOnlyDictionary<string, int> orders)
+        {
+            s_ExecutionOrders = orders == null ? null : new Dictionary<string, int>(orders, StringComparer.OrdinalIgnoreCase);
+            ApplyExecutionOrders();
+        }
+
+        static void ApplyExecutionOrders()
+        {
+            if (s_ExecutionOrders == null || s_Assemblies.Count == 0) return;
+            foreach (var (guid, order) in s_ExecutionOrders)
+            {
+                var type = ResolveScript(guid, 11500000);
+                if (type != null) ScriptMessages.ExecutionOrders[type] = order;
+            }
+        }
+
+        /// <summary>Whether <paramref name="type"/> (or any of its element or generic type
+        /// arguments) was loaded into <paramref name="context"/>.</summary>
+        internal static bool BelongsTo(Type type, AssemblyLoadContext context)
+        {
+            if (type == null || context == null) return false;
+            if (AssemblyLoadContext.GetLoadContext(type.Assembly) == context) return true;
+            if (type.HasElementType && BelongsTo(type.GetElementType(), context)) return true;
+            if (type.IsGenericType)
+            {
+                foreach (var arg in type.GetGenericArguments())
+                    if (BelongsTo(arg, context)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Whether <paramref name="d"/> references a method, generic argument or target
+        /// from <paramref name="context"/>.</summary>
+        internal static bool BelongsTo(Delegate d, AssemblyLoadContext context)
+        {
+            if (d == null || context == null) return false;
+            var method = d.Method;
+            if (method != null)
+            {
+                if (BelongsTo(method.DeclaringType, context)) return true;
+                if (method.IsGenericMethod)
+                {
+                    foreach (var arg in method.GetGenericArguments())
+                        if (BelongsTo(arg, context)) return true;
+                }
+            }
+            if (d.Target != null && BelongsTo(d.Target.GetType(), context)) return true;
+            return false;
+        }
+
+        internal static void Load(IReadOnlyList<GameAssembly> assemblies, string facadeDir, bool collectible = false)
         {
             s_Generation++;
+            s_LastAssemblies = assemblies;
+            s_LastFacadeDir = facadeDir;
             if (s_Generation > 1) Unbound.Runtime.Playables.PlayableGraphData.ForgetAll();
-            s_Context = new GameLoadContext($"Unbound.Game.{s_Generation}", facadeDir, assemblies);
-            if (s_Generation == 1)
+            if (s_FacadeContext == null)
             {
-                AssemblyLoadContext.Default.Resolving += ResolveFromDefault;
+                s_FacadeContext = new FacadeLoadContext(facadeDir);
                 LoadModuleFacades(facadeDir);
+            }
+            else if (!string.IsNullOrEmpty(facadeDir))
+            {
+                s_FacadeContext.SetFacadeDir(facadeDir);
+            }
+            s_Context = new GameLoadContext($"Unbound.Game.{s_Generation}", s_FacadeContext, assemblies, collectible);
+            if (!s_DefaultResolvingHooked)
+            {
+                s_DefaultResolvingHooked = true;
+                AssemblyLoadContext.Default.Resolving += ResolveFromDefault;
             }
             s_Assemblies.Clear();
             s_Descriptions = assemblies;
@@ -214,17 +286,56 @@ namespace Unbound.Runtime
                 }
                 IndexScripts(assembly, a);
             }
+            ApplyExecutionOrders();
+        }
+
+        /// <summary>Drops every engine reference to the current collectible game domain and begins
+        /// unloading its <see cref="AssemblyLoadContext"/>; returns a weak reference to verify
+        /// collection before loading the next domain.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        internal static WeakReference UnloadCurrent()
+        {
+            foreach (var asm in s_Assemblies) s_ShownFiles.Remove(asm);
+            s_Assemblies.Clear();
+            s_SourcePaths.Clear();
+            s_ScriptsByGuid.Clear();
+            s_PluginScripts.Clear();
+            s_PluginScriptAssets.Clear();
+            s_PluginScriptLocations.Clear();
+            s_LegacyScripts.Clear();
+            s_GuidByScript.Clear();
+            TypeResolver.ClearCache();
+            SerializationRules.ClearCache();
+            ScriptMessages.ClearCache();
+            ScriptMessages.ExecutionOrders.Clear();
+            Messaging.ClearCaches();
+            Physics2DWorld.ClearCaches();
+            var old = s_Context;
+            s_Context = null;
+            if (old == null) return null;
+            var weak = new WeakReference(old, trackResurrection: true);
+            if (old.IsCollectible) old.Unload();
+            return weak;
+        }
+
+        /// <summary>Loads the project's assemblies again into a fresh load context after
+        /// <see cref="UnloadCurrent"/>.</summary>
+        internal static void ReloadAfterUnload(bool collectible = false)
+        {
+            if (s_LastAssemblies == null) return;
+            Load(s_LastAssemblies, s_LastFacadeDir, collectible);
         }
 
         /// <summary>Every module assembly of the release is loaded in the Editor's domain: code that
         /// looks a module up among the loaded assemblies by name (AppDomain.GetAssemblies) finds its
-        /// facade, whose types resolve to Unbound's. Loaded once, into the first context, which stays.</summary>
+        /// facade, whose types resolve to Unbound's. Loaded once into the permanent non-collectible
+        /// facade context so reloading a collectible game domain neither unloads nor duplicates them.</summary>
         static void LoadModuleFacades(string facadeDir)
         {
             if (string.IsNullOrEmpty(facadeDir) || !Directory.Exists(facadeDir)) return;
             foreach (var file in Directory.GetFiles(facadeDir, "*.dll"))
             {
-                try { s_Context.LoadFromAssemblyName(new AssemblyName(Path.GetFileNameWithoutExtension(file))); }
+                try { s_FacadeContext.LoadFromAssemblyName(new AssemblyName(Path.GetFileNameWithoutExtension(file))); }
                 catch (Exception e) when (e is IOException || e is BadImageFormatException)
                 {
                     Debug.LogError($"Unbound: could not load the module facade {Path.GetFileName(file)}: {e.Message}");
@@ -234,11 +345,14 @@ namespace Unbound.Runtime
 
         /// <summary>Unity runs everything in one domain: the class library finds the game's
         /// assemblies by name too (BinaryFormatter reading `Assembly-CSharp` types, Type.GetType
-        /// from engine or framework code), so the default context falls back to the game's.</summary>
+        /// from engine or framework code), so the default context falls back to the game's.
+        /// A non-collectible context cannot resolve a collectible assembly, so while the temporary
+        /// collectible Edit-startup domain is active this returns null and engine callers resolve
+        /// through <see cref="ResolveType"/> instead.</summary>
         static Assembly ResolveFromDefault(AssemblyLoadContext context, AssemblyName name)
         {
             var game = s_Context;
-            if (game == null || !game.Has(name.Name)) return null;
+            if (game == null || game.IsCollectible || !game.Has(name.Name)) return null;
             try
             {
                 return game.LoadFromAssemblyName(new AssemblyName(name.Name));
@@ -247,6 +361,20 @@ namespace Unbound.Runtime
             {
                 return null;
             }
+        }
+
+        /// <summary>Resolves a type name (including assembly-qualified names) across the active
+        /// game domain's assemblies first (safe while the domain is collectible) and falls back
+        /// to <see cref="Type.GetType(string, bool)"/>.</summary>
+        internal static Type ResolveType(string qualifiedName)
+        {
+            if (string.IsNullOrEmpty(qualifiedName)) return null;
+            var resolved = Type.GetType(
+                qualifiedName,
+                assemblyResolver: name => Find(name.Name) ?? (s_Context != null && s_Context.Has(name.Name) ? s_Context.LoadFromAssemblyName(new AssemblyName(name.Name)) : null),
+                typeResolver: (asm, typeName, ignoreCase) => asm != null ? asm.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase) : Type.GetType(typeName, throwOnError: false, ignoreCase: ignoreCase),
+                throwOnError: false);
+            return resolved ?? Type.GetType(qualifiedName, throwOnError: false);
         }
 
         internal static Type[] SafeTypes(Assembly assembly)
@@ -502,21 +630,99 @@ namespace Unbound.Runtime
             return BitConverter.ToInt32(hash, 0);
         }
 
-        internal sealed class GameLoadContext : AssemblyLoadContext
+        /// <summary>Permanent non-collectible context holding Unity's module facades, generated
+        /// helper assemblies and Mono-only framework assemblies, shared across game domain reloads.</summary>
+        internal sealed class FacadeLoadContext : AssemblyLoadContext
         {
-            readonly string m_FacadeDir;
-            readonly Dictionary<string, GameAssembly> m_ByName = new Dictionary<string, GameAssembly>(StringComparer.OrdinalIgnoreCase);
+            string m_FacadeDir;
             static readonly Assembly s_Engine = typeof(UnityEngine.Object).Assembly;
-
             /// <summary>Framework assemblies .NET ships only as a thin compatibility facade: the game
             /// gets Mono's full one, which is what it was compiled against.</summary>
             static readonly HashSet<string> s_MonoOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "System.Web" };
 
-            internal GameLoadContext(string name, string facadeDir, IReadOnlyList<GameAssembly> assemblies) : base(name, isCollectible: false)
+            internal FacadeLoadContext(string facadeDir) : base("Unbound.Facades", isCollectible: false)
             {
                 m_FacadeDir = facadeDir;
-                foreach (var pair in BoundByName(assemblies)) m_ByName[pair.Key] = pair.Value;
                 Resolving += ResolveFrameworkAssembly;
+            }
+
+            internal void SetFacadeDir(string facadeDir) => m_FacadeDir = facadeDir;
+
+            internal bool Handles(string name)
+            {
+                if (string.IsNullOrEmpty(name)) return false;
+                if (GeneratedAssemblies.ContainsKey(name)) return true;
+                if (m_FacadeDir != null && File.Exists(Path.Combine(m_FacadeDir, name + ".dll"))) return true;
+                if (s_MonoOnly.Contains(name) && !string.IsNullOrEmpty(FrameworkDir)
+                    && File.Exists(Path.Combine(FrameworkDir, name + ".dll"))) return true;
+                return false;
+            }
+
+            internal Assembly TryResolveForGame(AssemblyName assemblyName) =>
+                Handles(assemblyName.Name) ? LoadFromAssemblyName(assemblyName) : null;
+
+            internal Assembly ResolveFrameworkFallback(AssemblyName assemblyName)
+            {
+                if (string.IsNullOrEmpty(FrameworkDir)) return null;
+                var path = Path.Combine(FrameworkDir, assemblyName.Name + ".dll");
+                return File.Exists(path) ? LoadFromAssemblyPath(path) : null;
+            }
+
+            static Assembly ResolveFrameworkAssembly(AssemblyLoadContext context, AssemblyName assemblyName)
+            {
+                if (string.IsNullOrEmpty(FrameworkDir)) return null;
+                var path = Path.Combine(FrameworkDir, assemblyName.Name + ".dll");
+                return File.Exists(path) ? context.LoadFromAssemblyPath(path) : null;
+            }
+
+            protected override Assembly Load(AssemblyName assemblyName)
+            {
+                var name = assemblyName.Name;
+                if (name == s_Engine.GetName().Name) return s_Engine;
+                if (GeneratedAssemblies.TryGetValue(name, out var generate))
+                    return LoadGeneratedAssembly(name, generate);
+                if (m_FacadeDir != null)
+                {
+                    var facade = Path.Combine(m_FacadeDir, name + ".dll");
+                    if (File.Exists(facade)) return LoadFromAssemblyPath(facade);
+                }
+                if (s_MonoOnly.Contains(name) && !string.IsNullOrEmpty(FrameworkDir))
+                {
+                    var framework = Path.Combine(FrameworkDir, name + ".dll");
+                    if (File.Exists(framework)) return LoadFromAssemblyPath(framework);
+                }
+                return null;
+            }
+
+            /// <summary>A generated assembly, from LibraryUnbound/AdaptedAssemblies like adapted ones.</summary>
+            Assembly LoadGeneratedAssembly(string name, Func<byte[]> generate)
+            {
+                var adapted = ProjectInfo.UnboundPath("AdaptedAssemblies");
+                var record = Path.Combine(adapted, "inputs", GameLoadContext.Hash(System.Text.Encoding.UTF8.GetBytes(name), "generated|" + ImageFilterVersion + "|" + PeImage.Version));
+                string path = File.Exists(record) ? File.ReadAllText(record) : null;
+                if (path == null || !File.Exists(path))
+                {
+                    var image = generate();
+                    path = Path.Combine(adapted, GameLoadContext.Hash(image, ""), name + ".dll");
+                    if (!File.Exists(path)) GameLoadContext.WriteAtomically(path, image);
+                    GameLoadContext.WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
+                }
+                return LoadFromAssemblyPath(path);
+            }
+        }
+
+        internal sealed class GameLoadContext : AssemblyLoadContext
+        {
+            readonly FacadeLoadContext m_Facades;
+            readonly Dictionary<string, GameAssembly> m_ByName = new Dictionary<string, GameAssembly>(StringComparer.OrdinalIgnoreCase);
+            static readonly Assembly s_Engine = typeof(UnityEngine.Object).Assembly;
+
+            internal GameLoadContext(string name, FacadeLoadContext facades, IReadOnlyList<GameAssembly> assemblies, bool isCollectible)
+                : base(name, isCollectible: isCollectible)
+            {
+                m_Facades = facades;
+                foreach (var pair in BoundByName(assemblies)) m_ByName[pair.Key] = pair.Value;
+                Resolving += (_, assemblyName) => m_Facades?.ResolveFrameworkFallback(assemblyName);
             }
 
             /// <summary>The assembly each name binds to: of plugin copies that declare one name
@@ -545,15 +751,6 @@ namespace Unbound.Runtime
             /// <summary>Whether <paramref name="a"/> is the copy its name binds to.</summary>
             internal bool Binds(GameAssembly a) => m_ByName.TryGetValue(IdentityName(a), out var bound) && ReferenceEquals(bound, a);
 
-            /// <summary>.NET Framework assemblies .NET lacks (System.Web, ...) come from the release's
-            /// Mono, as they do in the Editor; asked only when nothing else has the assembly.</summary>
-            static Assembly ResolveFrameworkAssembly(AssemblyLoadContext context, AssemblyName assemblyName)
-            {
-                if (string.IsNullOrEmpty(FrameworkDir)) return null;
-                var path = Path.Combine(FrameworkDir, assemblyName.Name + ".dll");
-                return File.Exists(path) ? context.LoadFromAssemblyPath(path) : null;
-            }
-
             /// <summary>The name an assembly is bound by: its own (a plugin DLL's file can be named
             /// otherwise, `log4netPlastic.dll` holding `log4net`), as Unity binds plugins.</summary>
             internal static string IdentityName(GameAssembly a) => Identity(a)?.Name ?? a.Name;
@@ -579,18 +776,8 @@ namespace Unbound.Runtime
                 if (name == s_Engine.GetName().Name) return s_Engine;
                 if (m_ByName.TryGetValue(name, out var game))
                     return LoadGameAssembly(game);
-                if (GeneratedAssemblies.TryGetValue(name, out var generate))
-                    return LoadGeneratedAssembly(name, generate);
-                if (m_FacadeDir != null)
-                {
-                    var facade = Path.Combine(m_FacadeDir, name + ".dll");
-                    if (File.Exists(facade)) return LoadFromAssemblyPath(facade);
-                }
-                if (s_MonoOnly.Contains(name) && !string.IsNullOrEmpty(FrameworkDir))
-                {
-                    var framework = Path.Combine(FrameworkDir, name + ".dll");
-                    if (File.Exists(framework)) return LoadFromAssemblyPath(framework);
-                }
+                if (m_Facades?.TryResolveForGame(assemblyName) is { } shared)
+                    return shared;
                 return null; // the default context: the class library and Unbound's own assemblies
             }
 
@@ -641,22 +828,6 @@ namespace Unbound.Runtime
                 return loaded;
             }
 
-            /// <summary>A generated assembly, from LibraryUnbound/AdaptedAssemblies like adapted ones.</summary>
-            Assembly LoadGeneratedAssembly(string name, Func<byte[]> generate)
-            {
-                var adapted = ProjectInfo.UnboundPath("AdaptedAssemblies");
-                var record = Path.Combine(adapted, "inputs", Hash(System.Text.Encoding.UTF8.GetBytes(name), "generated|" + ImageFilterVersion + "|" + PeImage.Version));
-                string path = File.Exists(record) ? File.ReadAllText(record) : null;
-                if (path == null || !File.Exists(path))
-                {
-                    var image = generate();
-                    path = Path.Combine(adapted, Hash(image, ""), name + ".dll");
-                    if (!File.Exists(path)) WriteAtomically(path, image);
-                    WriteAtomically(record, System.Text.Encoding.UTF8.GetBytes(path));
-                }
-                return LoadFromAssemblyPath(path);
-            }
-
             readonly Dictionary<string, string> m_DependencyHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             readonly Dictionary<string, List<string>> m_DependencyNames = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
@@ -705,7 +876,7 @@ namespace Unbound.Runtime
                 }
             }
 
-            static string Hash(byte[] data, string salt)
+            internal static string Hash(byte[] data, string salt)
             {
                 using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
                 hash.AppendData(data);
@@ -713,7 +884,7 @@ namespace Unbound.Runtime
                 return Convert.ToHexString(hash.GetHashAndReset()).Substring(0, 32);
             }
 
-            static void WriteAtomically(string path, byte[] data)
+            internal static void WriteAtomically(string path, byte[] data)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
                 var temp = path + "." + Environment.ProcessId + ".tmp";

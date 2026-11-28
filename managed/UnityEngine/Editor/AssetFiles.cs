@@ -117,7 +117,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Whether a dirty object is one a save writes, and its file's GUID.</summary>
-        static bool Saved(Object o, out string guid)
+        internal static bool Saved(Object o, out string guid)
         {
             guid = null;
             if (o == null || !o.IsPersistentAsset) return false;
@@ -241,11 +241,24 @@ namespace Unbound.Runtime
                 Debug.LogWarning($"Unbound: {info.Path} is not saved: it is in a package the project does not hold.");
                 return;
             }
-            var docs = TextDocuments(File.ReadAllText(info.File), loaded.Objects, dirty);
+            var written = SerializeYaml(info.File, info.Path, loaded, dirty);
+            if (written == null) return;
+            if (!unchangedStays || !File.Exists(info.File) || !Unchanged(File.ReadAllText(info.File), written))
+                SceneFiles.WriteFile(info.File, written);
+            foreach (var o in loaded.Objects.Values)
+                if (o is not null) EditorUtility.ClearDirty(o);
+            Written(loaded.Objects.Values);
+        }
+
+        /// <summary>Serializes a loaded YAML asset's current in-memory objects over its file text;
+        /// null when the file is not in Unity's text serialization.</summary>
+        internal static string SerializeYaml(string filePath, string assetPath, LoadedFile loaded, List<Object> dirty)
+        {
+            var docs = TextDocuments(File.ReadAllText(filePath), loaded.Objects, dirty);
             if (docs == null)
             {
-                Debug.LogError($"Unbound: {info.Path} is not saved: Unbound writes Unity's text serialization only, and this file is not in it.");
-                return;
+                Debug.LogError($"Unbound: {assetPath} is not saved: Unbound writes Unity's text serialization only, and this file is not in it.");
+                return null;
             }
             var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
             foreach (var p in loaded.Objects)
@@ -259,15 +272,10 @@ namespace Unbound.Runtime
                 if (!NativeDocuments.Write(doc, o, ids, locations, ref unlocated) && dirty.Contains(o)) keptAsRead.Add(o.GetType().Name);
             }
             if (keptAsRead.Count > 0)
-                Debug.LogWarning($"Unbound: {info.Path} is saved with its {string.Join(", ", keptAsRead)} objects as they were read: Unbound does not write their fields yet, so changes to them are not saved.");
+                Debug.LogWarning($"Unbound: {assetPath} is saved with its {string.Join(", ", keptAsRead)} objects as they were read: Unbound does not write their fields yet, so changes to them are not saved.");
             if (unlocated > 0)
-                Debug.LogWarning($"Unbound: {info.Path} is saved with {unlocated} references to assets Unbound cannot name written as none.");
-            var written = UnityYamlText.Write(docs);
-            if (!unchangedStays || !File.Exists(info.File) || !Unchanged(File.ReadAllText(info.File), written))
-                SceneFiles.WriteFile(info.File, written);
-            foreach (var o in loaded.Objects.Values)
-                if (o is not null) EditorUtility.ClearDirty(o);
-            Written(loaded.Objects.Values);
+                Debug.LogWarning($"Unbound: {assetPath} is saved with {unlocated} references to assets Unbound cannot name written as none.");
+            return UnityYamlText.Write(docs);
         }
 
         /// <summary>What the objects of a file just written become: a material no longer has the

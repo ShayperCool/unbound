@@ -738,6 +738,9 @@ namespace UnityEditor
         Type m_PluginClass;
         bool m_FromPlugin;
 
+        internal bool HoldsDomainType(System.Runtime.Loader.AssemblyLoadContext context) =>
+            m_PluginClass != null && GameDomain.BelongsTo(m_PluginClass, context);
+
         const long ScriptFileId = 11500000;
 
         public MonoScript() { }

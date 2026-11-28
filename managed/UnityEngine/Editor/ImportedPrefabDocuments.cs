@@ -170,6 +170,8 @@ namespace Unbound.Runtime
 
         static readonly Dictionary<Type, bool> s_Writable = new Dictionary<Type, bool>();
 
+        internal static void ClearCache() => s_Writable.Clear();
+
         /// <summary>Whether the class itself declares its writer: a derived class (a
         /// SkinnedMeshRenderer, a RectTransform) reads fields its base's writer does not write.</summary>
         internal static bool Writable(Type type)

@@ -17,6 +17,14 @@ namespace UnityEditor
         static readonly HashSet<Type> s_Reported = new HashSet<Type>();
         static EditorWindow s_Focused;
 
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            s_Reported.Clear();
+            if (oldContext == null) return;
+            s_Open.RemoveAll(w => w != null && GameDomain.BelongsTo(w.GetType(), oldContext));
+            if (s_Focused != null && GameDomain.BelongsTo(s_Focused.GetType(), oldContext)) s_Focused = null;
+        }
+
         Rect m_Position = new Rect(100, 100, 400, 300);
         Vector2 m_MinSize = new Vector2(100, 100);
         Vector2 m_MaxSize = new Vector2(4000, 4000);

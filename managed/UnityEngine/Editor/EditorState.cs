@@ -20,6 +20,27 @@ namespace UnityEditor
         static int s_Context;
         static bool s_Changed;
 
+        internal static void EvictDomainObjects(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            bool clear = false;
+            foreach (var id in s_Ids)
+            {
+                var o = Find(id);
+                if (o != null && GameDomain.BelongsTo(o.GetType(), oldContext)) { clear = true; break; }
+            }
+            if (!clear && s_Active != 0 && Find(s_Active) is { } a && GameDomain.BelongsTo(a.GetType(), oldContext)) clear = true;
+            if (!clear && s_Context != 0 && Find(s_Context) is { } c && GameDomain.BelongsTo(c.GetType(), oldContext)) clear = true;
+            if (clear)
+            {
+                s_Ids = Array.Empty<int>();
+                s_SelectedIds.Clear();
+                s_Active = 0;
+                s_Context = 0;
+                s_Changed = false;
+            }
+        }
+
         public static Action selectionChanged;
 
         static Selection()
@@ -575,6 +596,15 @@ namespace UnityEditor
             else s_DirtyCounts.Remove(id);
         }
 
+        /// <summary>Restores a dirty object's dirty flag and count across a domain reload handoff.</summary>
+        internal static void RestoreDirty(Object target, int dirtyCount)
+        {
+            if (target is null || target == null) return;
+            int id = target.GetInstanceID();
+            s_Dirty.Add(id);
+            s_DirtyCounts[id] = dirtyCount > 0 ? dirtyCount : 1;
+        }
+
         /// <summary>Runs an asset file's load callbacks (Awake, OnEnable, OnValidate of its objects):
         /// what they mark dirty among <paramref name="objects"/>, the file's own, is not a change, and
         /// those objects stay as clean as they were, whatever the callbacks set (matches the Unity
@@ -638,6 +668,8 @@ namespace UnityEditor
         };
 
         static readonly Dictionary<Type, bool> s_HasEnabledToggle = new Dictionary<Type, bool>();
+
+        internal static void ClearTypeCaches() => s_HasEnabledToggle.Clear();
         static readonly Type[] s_AudioFilterParameters = { typeof(float[]), typeof(int) };
 
         /// <summary>Whether a script's behaviours have the enabled toggle (measured: none for Awake,

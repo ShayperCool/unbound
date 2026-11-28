@@ -11,6 +11,11 @@ namespace UnityEditor.Scripting.ScriptCompilation
     {
         static EditorCompilation s_Instance;
 
+        internal static void ClearDomainDelegates(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            s_Instance?.StripDomainDelegates(oldContext);
+        }
+
         public static EditorCompilation Instance => s_Instance ??= new EditorCompilation();
 
         public static EditorScriptCompilationOptions GetAdditionalEditorScriptCompilationOptions() =>
@@ -30,6 +35,15 @@ namespace UnityEditor.Scripting.ScriptCompilation
         /// whether the compilation failed (package editor code, Burst's loader, reads it; matches
         /// the Unity 6000.0.71f1 Editor, tests/projects/compileevents).</summary>
         public event Action<ScriptAssembly, UnityEditor.Compilation.CompilerMessage[]> assemblyCompilationFinished;
+
+        internal void StripDomainDelegates(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (assemblyCompilationFinished == null || oldContext == null) return;
+            Action<ScriptAssembly, UnityEditor.Compilation.CompilerMessage[]> kept = null;
+            foreach (Action<ScriptAssembly, UnityEditor.Compilation.CompilerMessage[]> handler in assemblyCompilationFinished.GetInvocationList())
+                if (!GameDomain.BelongsTo(handler, oldContext)) kept += handler;
+            assemblyCompilationFinished = kept;
+        }
 
         /// <summary>Raises <see cref="assemblyCompilationFinished"/> for a compiled assembly of a
         /// recompilation: the assembly as compiled, with the round's defines when the compilation
