@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using UnityEditor;
 using UnityEditorInternal;
 using UnityEngine;
@@ -117,8 +118,7 @@ public static class EditorTransformBoundsProbe
         EditorApplication.Exit(0);
     }
 
-    static string Pair(Vector2 value) =>
-        value.x.ToString("R", CultureInfo.InvariantCulture) + "," + value.y.ToString("R", CultureInfo.InvariantCulture);
+    static float[] SizeAndOffset(Vector2 size, Vector2 offset) => new[] { size.x, size.y, offset.x, offset.y };
 
     static void RecordFit(List<string> rows, string key, Vector3 parentScale, Vector3 childScale, Bounds local)
     {
@@ -130,9 +130,9 @@ public static class EditorTransformBoundsProbe
         target.AddComponent<MeshRenderer>().localBounds = local;
         try
         {
-            RecordCollider<BoxCollider2D>("box", collider => Pair(collider.size) + "|" + Pair(collider.offset));
-            RecordCollider<CapsuleCollider2D>("capsule", collider => Pair(collider.size) + "|" + Pair(collider.offset));
-            RecordCollider<EdgeCollider2D>("edge", collider => string.Join("|", Array.ConvertAll(collider.points, Pair)));
+            RecordCollider<BoxCollider2D>("box", collider => SizeAndOffset(collider.size, collider.offset));
+            RecordCollider<CapsuleCollider2D>("capsule", collider => SizeAndOffset(collider.size, collider.offset));
+            RecordCollider<EdgeCollider2D>("edge", collider => collider.points.SelectMany(point => new[] { point.x, point.y }));
         }
         finally
         {
@@ -141,7 +141,7 @@ public static class EditorTransformBoundsProbe
             Object.DestroyImmediate(parent);
         }
 
-        void RecordCollider<T>(string shape, Func<T, string> read) where T : Collider2D
+        void RecordCollider<T>(string shape, Func<T, IEnumerable<float>> read) where T : Collider2D
         {
             int invalidResults = 0;
             void OnLog(string message, string stackTrace, LogType type)
@@ -154,10 +154,10 @@ public static class EditorTransformBoundsProbe
             try { collider = target.AddComponent<T>(); }
             finally { Application.logMessageReceived -= OnLog; }
 
-            rows.Add(JsonUtility.ToJson(new TextRow
+            rows.Add(JsonUtility.ToJson(new NumberRow
             {
                 k = "fit." + key + "." + shape,
-                v = read(collider) + "|" + invalidResults,
+                v = read(collider).Append(invalidResults).ToArray(),
             }));
             Object.DestroyImmediate(collider);
         }
