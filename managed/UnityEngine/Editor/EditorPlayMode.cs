@@ -47,7 +47,10 @@ namespace UnityEditor
     public sealed partial class ShaderImporter : AssetImporter { public ShaderImporter() { } }
     internal sealed partial class ShaderIncludeImporter : AssetImporter { public ShaderIncludeImporter() { } }
     internal partial interface IPropertyView { }
-    public partial interface IHasCustomMenu { }
+    public partial interface IHasCustomMenu
+    {
+        void AddItemsToMenu(GenericMenu menu);
+    }
     internal partial class PropertyEditor : EditorWindow, IPropertyView, IHasCustomMenu
     {
         internal PropertyEditor()
@@ -55,12 +58,16 @@ namespace UnityEditor
             if (Compat.DefaultConstructorStateMeasured)
                 minSize = new Vector2(Compat.PropertyEditorMinimumWidth, minSize.y);
         }
+
+        [global::Unbound.Stub] public virtual void AddItemsToMenu(GenericMenu menu) { Stubs.NotImplemented("UnityEditor.PropertyEditor.AddItemsToMenu"); }
     }
     [EditorWindowTitle(title = "Inspector", useTypeNameAsIconName = true)]
     internal partial class InspectorWindow : PropertyEditor, IPropertyView, IHasCustomMenu
     {
         // EditorWindow.Repaint has no drawing work while this host runs a game.
         internal static void RepaintAllInspectors() { }
+
+        [global::Unbound.Stub] public override void AddItemsToMenu(GenericMenu menu) { Stubs.NotImplemented("UnityEditor.InspectorWindow.AddItemsToMenu"); }
     }
     [UIFramework(UIFrameworkUsage.IMGUI)]
     internal partial class SpriteUtilityWindow : EditorWindow

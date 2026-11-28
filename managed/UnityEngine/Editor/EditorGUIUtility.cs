@@ -19,7 +19,32 @@ namespace UnityEditor
     {
         static float s_LabelWidth;
         static float s_FieldWidth;
+        internal static int s_FontIsBold = -1;
         static Stack<float> s_ContextWidthStack = new Stack<float>(10);
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static void SetBoldDefaultFont(bool isBold)
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.SetBoldDefaultFont");
+                return;
+            }
+            int wantsBold = isBold ? 1 : 0;
+            if (wantsBold != s_FontIsBold)
+                s_FontIsBold = wantsBold;
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static bool GetBoldDefaultFont()
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetBoldDefaultFont");
+                return default;
+            }
+            return s_FontIsBold == 1;
+        }
 
         internal static Object GetBuiltinExtraResource(System.Type type, string path) => Unbound.Runtime.BuiltinResources.GetExtra(type, path);
 
