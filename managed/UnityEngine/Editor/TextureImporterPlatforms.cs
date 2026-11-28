@@ -324,7 +324,7 @@ namespace UnityEditor
         }
 
         public TextureImporterPlatformSettings GetDefaultPlatformTextureSettings() =>
-            GetPlatformTextureSettings(TextureImporterPlatformSettings.DefaultPlatformName);
+            GetPlatformTextureSettings(TextureImporterInspector.s_DefaultPlatformName);
 
         [Obsolete("Use UnityEditor.TextureImporter.SetPlatformTextureSettings(TextureImporterPlatformSettings) instead.")]
         public void SetPlatformTextureSettings(string platform, int maxTextureSize, TextureImporterFormat textureFormat, int compressionQuality, bool allowsAlphaSplit)
