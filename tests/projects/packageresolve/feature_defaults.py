@@ -2,6 +2,7 @@
 """Compare registry resolution and the lock written for a built-in feature set."""
 import argparse
 import difflib
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -14,16 +15,17 @@ from probe_paths import run_root
 
 FEATURE = 'com.unity.feature.2d'
 PINS = {'com.unity.2d.animation': '10.1.4', 'com.unity.2d.psdimporter': '9.0.3'}
-SCENARIOS = ('lower-pins', 'pins-only', 'matching-pins')
+SCENARIOS = ('lower-pins', 'pins-only', 'matching-pins', 'higher-pins', 'nonregistry')
+LOCAL_PACKAGES = {'Packages/com.unity.2d.pixel-perfect': ('com.unity.2d.pixel-perfect', '5.0.0'),
+                  'ShapeStub': ('com.unity.2d.spriteshape', '10.0.0')}
 
 
 def lock_path(run):
     return run / 'project/Packages/packages-lock.json'
 
 
-def configure(project, scenario):
-    manifest_path = project / 'Packages/manifest.json'
-    manifest = json.loads(manifest_path.read_text())
+def manifest_for(scenario):
+    manifest = json.loads((ROOT / 'Packages/manifest.json').read_text())
     dependencies = {name: version for name, version in manifest['dependencies'].items()
                     if name.startswith('com.unity.modules.')}
     dependencies.update(PINS)
@@ -33,11 +35,46 @@ def configure(project, scenario):
         lower = value_probe.reference_dir(ROOT, profile='feature-lower-pins')
         result = json.loads((lower / 'packages-lock.json').read_text())['dependencies']
         dependencies.update({name: result[name]['version'] for name in PINS})
+    if scenario == 'higher-pins':
+        dependencies.update({'com.unity.2d.spriteshape': '10.1.1', 'com.unity.2d.pixel-perfect': '5.1.1'})
+    if scenario == 'nonregistry':
+        dependencies.update({'com.unity.2d.pixel-perfect': '5.0.3', 'com.unity.2d.spriteshape': 'file:../ShapeStub'})
     manifest['dependencies'] = dependencies
-    text = (json.dumps(manifest, indent=2) + '\n').encode()
-    manifest_path.write_bytes(text)
-    lock_path(project.parent).unlink(missing_ok=True)
-    return text
+    return (json.dumps(manifest, indent=2) + '\n').encode()
+
+
+def stamp(run, scenario):
+    expected_manifest = manifest_for(scenario)
+    manifest = run / 'project/Packages/manifest.json'
+    settings = run / 'project/ProjectSettings/ProjectVersion.txt'
+    release = value_probe.unity_version()
+    if manifest.read_bytes() != expected_manifest or f'm_EditorVersion: {release}' not in settings.read_text().splitlines():
+        raise SystemExit(f'{run.name}: manifest or release does not match {scenario}')
+    inputs = [manifest, settings, lock_path(run), run / 'capture/values.jsonl',
+              run / value_probe.editor_runner.RESULT]
+    if scenario == 'nonregistry':
+        for directory, (name, version) in LOCAL_PACKAGES.items():
+            path = run / 'project' / directory / 'package.json'
+            if json.loads(path.read_text()) != {'name': name, 'version': version}:
+                raise SystemExit(f'{run.name}: {directory} does not match the package fixture')
+            inputs.append(path)
+    return {'scenario': scenario, 'release': release,
+            'files': {str(path.relative_to(run)): hashlib.sha256(path.read_bytes()).hexdigest()
+                      for path in inputs}}
+
+
+def allowed_lock_bytes(expected, orders, actual):
+    if actual == expected:
+        return True
+    if not orders.is_file():
+        return False
+    adjusted = json.loads(expected)
+    for name, order in json.loads(orders.read_text()).items():
+        original = adjusted['dependencies'][name]['dependencies']
+        if set(order) != set(original) or len(order) != len(original):
+            raise ValueError(f'{orders}: invalid recorded key order for {name}')
+        adjusted['dependencies'][name]['dependencies'] = {key: original[key] for key in order}
+    return actual == (json.dumps(adjusted, indent=2, ensure_ascii=False) + '\n').encode()
 
 
 def main():
@@ -49,9 +86,16 @@ def main():
     profile = 'feature-' + args.scenario
     reference = value_probe.reference_dir(ROOT, profile=profile)
     if args.mode == 'publish':
-        locks = [lock_path(run_root(ROOT, label)) for label in args.labels]
+        runs = [run_root(ROOT, label) for label in args.labels]
+        if len(set(runs)) < 2:
+            raise SystemExit('publish requires two independent Editor runs')
+        for run in runs:
+            recorded = json.loads((run / 'feature-capture.json').read_text())
+            if stamp(run, args.scenario) != recorded:
+                raise SystemExit(f'{run.name}: capture does not match its recorded scenario')
+        locks = [lock_path(run) for run in runs]
         first = locks[0].read_bytes()
-        if len(set(args.labels)) < 2 or any(path.read_bytes() != first for path in locks[1:]):
+        if any(path.read_bytes() != first for path in locks[1:]):
             raise SystemExit('publish requires two agreeing Editor locks')
         code = value_probe.publish(ROOT, args.labels, profile=profile)
         if code:
@@ -59,18 +103,22 @@ def main():
         shutil.copyfile(locks[0], reference / 'packages-lock.json')
         return 0
     label, = args.labels
-    expected_manifest = None
+    expected_manifest = manifest_for(args.scenario)
     run = run_root(ROOT, label)
 
     def scenario(project):
-        nonlocal expected_manifest
-        expected_manifest = configure(project, args.scenario)
+        (project / 'Packages/manifest.json').write_bytes(expected_manifest)
+        lock_path(project.parent).unlink(missing_ok=True)
+        if args.scenario == 'nonregistry':
+            for directory, (name, version) in LOCAL_PACKAGES.items():
+                target = project / directory
+                target.mkdir(parents=True)
+                (target / 'package.json').write_text(json.dumps({'name': name, 'version': version}) + '\n')
 
     if args.mode == 'record':
         value_probe.record(ROOT, 'PackageResolveProbe.Record', 'PACKAGE_RESOLVE_OUT', label,
                            batch=True, configure=scenario, timeout=300)
-        if (run / 'project/Packages/manifest.json').read_bytes() != expected_manifest:
-            raise SystemExit('Editor changed the configured manifest')
+        (run / 'feature-capture.json').write_text(json.dumps(stamp(run, args.scenario), indent=2) + '\n')
         return 0
     code = value_probe.gate(ROOT, 'PACKAGE_RESOLVE_OUT', label, 0, ['--headless', '30'],
                             configure=scenario, profile=profile)
@@ -85,15 +133,16 @@ def main():
         print(f'{profile}: engine lock matches Editor bytes')
         return code
 
-    expected_text, actual_text = expected.read_text(), actual.read_text()
+    expected_bytes, actual_bytes = expected.read_bytes(), actual.read_bytes()
+    expected_text, actual_text = expected_bytes.decode(), actual_bytes.decode()
     difference = actual.parents[2] / 'lock.diff'
     difference.write_text(''.join(difflib.unified_diff(expected_text.splitlines(keepends=True),
                                                      actual_text.splitlines(keepends=True),
                                                      str(expected), str(actual))))
-    if json.loads(actual_text) != json.loads(expected_text):
-        print(f'{profile}: engine lock contents differ; see {difference}')
+    if not allowed_lock_bytes(expected_bytes, reference / 'dependency-order.json', actual_bytes):
+        print(f'{profile}: unexpected lock bytes; see {difference}')
         return 1
-    print(f'{profile}: engine lock contents match; authored key-order differences in {difference}')
+    print(f'{profile}: engine lock matches the recorded dependency ordering difference at {difference}')
     return code
 
 
