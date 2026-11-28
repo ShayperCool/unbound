@@ -1639,6 +1639,8 @@ namespace Unbound.Runtime
                 {
                     SendToCamera(camera, m => m.OnPreCull);
                     Camera.onPreCull?.Invoke(camera);
+                    // Visibility callbacks see this camera but keep the GL matrices set in pre-cull.
+                    if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(camera);
                 }
                 var context = CullCamera(camera);
                 s_Items.Clear();

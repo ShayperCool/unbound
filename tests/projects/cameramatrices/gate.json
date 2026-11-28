@@ -9,6 +9,7 @@
     "managed/UnityEngine/Math/Matrix4x4.cs",
     "managed/UnityEngine/Core/Transform.cs",
     "tests/projects/cameramatrices/",
-    "managed/UnityEngine/Graphics/FrameBuilder.cs"
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Runtime/Compat.cs"
   ]
 }

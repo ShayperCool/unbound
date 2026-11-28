@@ -93,6 +93,7 @@ namespace UnityEngine
         internal override void OnEngineDestroy()
         {
             s_Enabled.Remove(this);
+            if (Compat.CameraSetupCurrentMeasured && ReferenceEquals(s_Current, this)) s_Current = null;
             LineRenderMeshes.Release(this);
         }
 
@@ -117,6 +118,24 @@ namespace UnityEngine
         static Camera s_Current;
         public static Camera current => s_Current;
         internal static void Internal_SetCurrent(Camera value) => s_Current = value;
+
+        public static void SetupCurrent(Camera cur)
+        {
+            if (!Compat.CameraSetupCurrentMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.Camera.SetupCurrent");
+                return;
+            }
+            MainThreadCheck.Check(nameof(SetupCurrent));
+            cur = cur != null ? cur : null;
+            Internal_SetCurrent(cur);
+            if (cur != null)
+            {
+                Immediate.ModelView = cur.worldToCameraMatrix;
+                Immediate.Projection = cur.projectionMatrix;
+            }
+            RenderTexture.active = cur?.targetTexture ?? cur?.BufferTarget;
+        }
 
         public static int allCamerasCount => CollectActive().Count;
 
