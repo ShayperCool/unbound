@@ -110,61 +110,115 @@ namespace UnityEditor
             return false;
         }
 
-        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContent(string text, string tooltip = null, Texture icon = null) =>
-            GuiHelpersMeasured(nameof(TextContent)) ? EditorGUIUtility.TrTextContent(text, tooltip, icon) : default;
-
-        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContent(string text, string tooltip, string iconName) =>
-            GuiHelpersMeasured(nameof(TextContent)) ? EditorGUIUtility.TrTextContent(text, tooltip, iconName) : default;
-
-        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContent(string text, Texture icon) =>
-            GuiHelpersMeasured(nameof(TextContent)) ? EditorGUIUtility.TrTextContent(text, icon) : default;
-
-        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContentWithIcon(string text, Texture icon) =>
-            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, icon) : default;
-
         static bool HasLocalizationAttribute(Assembly assembly)
         {
             if (assembly == null) return false;
             foreach (var data in assembly.GetCustomAttributesData())
             {
-                var full = data.AttributeType.FullName;
-                if (full == "UnityEditor.LocalizationAttribute" || full == "UnityEditor.Localization.Editor.LocalizationAttribute")
+                if (data.AttributeType.FullName == "UnityEditor.LocalizationAttribute")
                     return true;
             }
             return false;
         }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContentWithIcon(string text, string iconName) =>
-            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TextContentWithIcon(text, iconName) : default;
+        public static GUIContent TextContent(string text, string tooltip = null, Texture icon = null)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContent))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { tooltip = tooltip, image = icon };
+            return EditorGUIUtility.TrTextContent(text, tooltip, icon);
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContentWithIcon(string text, string tooltip, string iconName) =>
-            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, tooltip, iconName) : default;
+        public static GUIContent TextContent(string text, string tooltip, string iconName)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContent))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { tooltip = tooltip, image = EditorGUIUtility.LoadIconRequired(iconName) };
+            return EditorGUIUtility.TrTextContent(text, tooltip, iconName);
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContentWithIcon(string text, string tooltip, Texture icon) =>
-            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, tooltip, icon) : default;
+        public static GUIContent TextContent(string text, Texture icon)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContent))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { image = icon };
+            return EditorGUIUtility.TrTextContentWithIcon(text, icon);
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContentWithIcon(string text, string tooltip, MessageType messageType) =>
-            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, tooltip, messageType) : default;
+        public static GUIContent TextContentWithIcon(string text, Texture icon)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { image = icon };
+            return EditorGUIUtility.TrTextContentWithIcon(text, icon);
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TextContentWithIcon(string text, MessageType messageType) =>
-            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, messageType) : default;
+        public static GUIContent TextContentWithIcon(string text, string iconName)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { image = EditorGUIUtility.LoadIconRequired(iconName) };
+            return EditorGUIUtility.TextContentWithIcon(text, iconName);
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent IconContent(string iconName, string tooltip = null) =>
-            GuiHelpersMeasured(nameof(IconContent)) ? EditorGUIUtility.TrIconContent(iconName, tooltip) : default;
+        public static GUIContent TextContentWithIcon(string text, string tooltip, string iconName)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { tooltip = tooltip, image = EditorGUIUtility.LoadIconRequired(iconName) };
+            return EditorGUIUtility.TrTextContentWithIcon(text, tooltip, iconName);
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent IconContent(Texture icon, string tooltip = null) =>
-            GuiHelpersMeasured(nameof(IconContent)) ? EditorGUIUtility.TrIconContent(icon, tooltip) : default;
+        public static GUIContent TextContentWithIcon(string text, string tooltip, Texture icon)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { tooltip = tooltip, image = icon };
+            return EditorGUIUtility.TrTextContentWithIcon(text, tooltip, icon);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContentWithIcon(string text, string tooltip, MessageType messageType)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { tooltip = tooltip, image = EditorGUIUtility.GetHelpIcon(messageType) };
+            return EditorGUIUtility.TrTextContentWithIcon(text, tooltip, messageType);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent TextContentWithIcon(string text, MessageType messageType)
+        {
+            if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent(text) { image = EditorGUIUtility.GetHelpIcon(messageType) };
+            return EditorGUIUtility.TrTextContentWithIcon(text, messageType);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent IconContent(string iconName, string tooltip = null)
+        {
+            if (!GuiHelpersMeasured(nameof(IconContent))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent { tooltip = tooltip, image = EditorGUIUtility.LoadIconRequired(iconName) };
+            return EditorGUIUtility.TrIconContent(iconName, tooltip);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
+        public static GUIContent IconContent(Texture icon, string tooltip = null)
+        {
+            if (!GuiHelpersMeasured(nameof(IconContent))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return new GUIContent { tooltip = tooltip, image = icon };
+            return EditorGUIUtility.TrIconContent(icon, tooltip);
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
         public static GUIContent TempContent(string t) =>

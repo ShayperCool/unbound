@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using Unity.Properties;
 using UnityEditor;
 using UnityEngine.UIElements;
@@ -225,6 +226,79 @@ namespace UnityEngine.Tests
                 var trArr = EditorGUIUtility.TrTempContent(new[] { "A", "B" }, new[] { "TA", "TB" });
                 Assert.Equal("TA", trArr[0].tooltip);
                 Assert.Equal("TB", trArr[1].tooltip);
+
+                // Dynamic assembly carrying [assembly: UnityEditor.LocalizationAttribute]:
+                // when enableEditorLocalization is true, L10n skips '|' splitting, returns uncached
+                // instances, and preserves tooltips in TempContent(texts, tooltips); when false,
+                // it splits '|', caches, and preserves tooltips.
+                var dynAsm = AssemblyBuilder.DefineDynamicAssembly(
+                    new AssemblyName("DynamicLocalizedProbeAsm"),
+                    AssemblyBuilderAccess.Run,
+                    new[] { new CustomAttributeBuilder(typeof(LocalizationAttribute).GetConstructor(new[] { typeof(string) })!, new object[] { "TestGroup" }) });
+                var dynMod = dynAsm.DefineDynamicModule("Main");
+                var dynType = dynMod.DefineType("Caller", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
+                void EmitForward(string name, MethodInfo target, Type[] paramTypes)
+                {
+                    var mb = dynType.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, target.ReturnType, paramTypes);
+                    var il = mb.GetILGenerator();
+                    for (int i = 0; i < paramTypes.Length; i++) il.Emit(OpCodes.Ldarg, i);
+                    il.Emit(OpCodes.Call, target);
+                    il.Emit(OpCodes.Ret);
+                }
+                EmitForward("WithIcon", typeof(L10n).GetMethod(nameof(L10n.TextContentWithIcon), new[] { typeof(string), typeof(string) })!, new[] { typeof(string), typeof(string) });
+                EmitForward("Text", typeof(L10n).GetMethod(nameof(L10n.TextContent), new[] { typeof(string), typeof(string), typeof(Texture) })!, new[] { typeof(string), typeof(string), typeof(Texture) });
+                EmitForward("Temp", typeof(L10n).GetMethod(nameof(L10n.TempContent), new[] { typeof(string[]), typeof(string[]) })!, new[] { typeof(string[]), typeof(string[]) });
+                var built = dynType.CreateType()!;
+                var callWithIcon = built.GetMethod("WithIcon")!;
+                var callText = built.GetMethod("Text")!;
+                var callTemp = built.GetMethod("Temp")!;
+                try
+                {
+                    LocalizationDatabase.enableEditorLocalization = true;
+                    var locPipe1 = (GUIContent)callWithIcon.Invoke(null, new object[] { "DynLabel|DynTip", "Transform Icon" })!;
+                    var locPipe2 = (GUIContent)callWithIcon.Invoke(null, new object[] { "DynLabel|DynTip", "Transform Icon" })!;
+                    Assert.Equal("DynLabel|DynTip", locPipe1.text);
+                    Assert.Equal("", locPipe1.tooltip);
+                    Assert.NotSame(locPipe1, locPipe2);
+
+                    var locText1 = (GUIContent)callText.Invoke(null, new object[] { "DynA", "DynB", null })!;
+                    var locText2 = (GUIContent)callText.Invoke(null, new object[] { "DynA", "DynB", null })!;
+                    Assert.Equal("DynA", locText1.text);
+                    Assert.Equal("DynB", locText1.tooltip);
+                    Assert.NotSame(locText1, locText2);
+
+                    var locTemp = (GUIContent[])callTemp.Invoke(null, new object[] { new[] { "DX" }, new[] { "DTX" } })!;
+                    Assert.Equal("DTX", locTemp[0].tooltip);
+
+                    LocalizationDatabase.enableEditorLocalization = false;
+                    var offPipe1 = (GUIContent)callWithIcon.Invoke(null, new object[] { "DynLabel|DynTip", "Transform Icon" })!;
+                    var offPipe2 = (GUIContent)callWithIcon.Invoke(null, new object[] { "DynLabel|DynTip", "Transform Icon" })!;
+                    Assert.Equal("DynLabel", offPipe1.text);
+                    Assert.Equal("DynTip", offPipe1.tooltip);
+                    Assert.Same(offPipe1, offPipe2);
+
+                    var offText1 = (GUIContent)callText.Invoke(null, new object[] { "DynA", "DynB", null })!;
+                    var offText2 = (GUIContent)callText.Invoke(null, new object[] { "DynA", "DynB", null })!;
+                    Assert.Same(offText1, offText2);
+                }
+                finally { LocalizationDatabase.enableEditorLocalization = origLoc; }
+
+                // HiDPI pixelsPerPoint > 1 emits Stubs.Ignored notice in LoadIcon.
+                float origPpp = GUIUtility.pixelsPerPoint;
+                Unbound.Runtime.Stubs.Forget("UnityEditor.EditorGUIUtility.LoadIcon.HiDPI");
+                try
+                {
+                    GUIUtility.pixelsPerPoint = 2f;
+                    int beforeHiDpi = capture.Lines.Count;
+                    EditorGUIUtility.LoadIcon("Transform Icon");
+                    Assert.Contains(capture.Lines.GetRange(beforeHiDpi, capture.Lines.Count - beforeHiDpi),
+                        l => l.Contains("@2x icons"));
+                }
+                finally
+                {
+                    GUIUtility.pixelsPerPoint = origPpp;
+                    Unbound.Runtime.Stubs.Forget("UnityEditor.EditorGUIUtility.LoadIcon.HiDPI");
+                }
             }
             finally
             {

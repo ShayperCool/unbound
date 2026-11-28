@@ -83,7 +83,7 @@ namespace UnityEditor
             var tex = Load("icons/processed/" + name + ".asset") as Texture2D;
             if (!tex) tex = Load("icons/" + name + ".png") as Texture2D;
             if (!tex) tex = Load(name) as Texture2D;
-            if (!tex) tex = EditorIcons.LoadNamed(name);
+            if (!tex) tex = Unbound.UIElements.UiResources.EditorLoadByName(name) as Texture2D;
             return tex;
         }
 
@@ -96,6 +96,8 @@ namespace UnityEditor
                 return default;
             }
             if (string.IsNullOrEmpty(name)) return null;
+            if (pixelsPerPoint > 1f)
+                Unbound.Runtime.Stubs.Ignored("UnityEditor.EditorGUIUtility.LoadIcon.HiDPI", "Unbound does not select @2x icons when pixelsPerPoint > 1 yet");
             if (!isProSkin) return InnerLoadIcon(name);
             int slash = name.LastIndexOf('/');
             string darkName = slash < 0 ? "d_" + name : name.Substring(0, slash + 1) + "d_" + name.Substring(slash + 1);
