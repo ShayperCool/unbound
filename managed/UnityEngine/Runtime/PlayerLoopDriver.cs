@@ -389,11 +389,6 @@ namespace Unbound.Runtime
         internal static void BootEditMode(string firstScene)
         {
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
-            if (UnityEditor.VirtualPlayerActivation.SynchronizesPlayMode)
-            {
-                LoadNativePlugins();
-                PrepareEditorPipelineTag();
-            }
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
             FrameBuilder.EnsureRegistered();
             AssetImporters.EnsureRegistered();
@@ -402,6 +397,11 @@ namespace Unbound.Runtime
             UnityEditor.EditorApplication.EnsureRegistered();
             EditorSession.StartedInEditMode = true;
             EditorSession.IsPlaying = false;
+            if (UnityEditor.VirtualPlayerActivation.SynchronizesPlayMode)
+            {
+                LoadNativePlugins();
+                PrepareEditorPipelineTag();
+            }
             UnityEditor.EditorInitialization.LoadEditorDomain();
             if (!string.IsNullOrEmpty(firstScene))
             {
