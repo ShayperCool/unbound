@@ -1,0 +1,23 @@
+{"k":"es.singleton","v":"True|True|UnityEditor.EditorSettings|Editor Settings"}
+{"k":"es.project","v":"ser=Mixed|beh=Mode2D|prefabAuto=False|prefabReg=<null>|prefabUI=<null>|spMode=AlwaysOnAtlas|spPad=3|bc7=Bc7e|etcBeh=0|etcFast=-1|etcNorm=0|etcBest=0|texEdit=False|texPlay=False|asyncSh=False|cachePre=True|userExtRaw=foo;.bar;*.baz;;qux|userExt=foo,bar,baz,qux|builtinExt=cs,uxml,uss,shader,compute,cginc,hlsl,glslinc,template,raytrace|legacyProbe=True|inlineMap=False|pipeMode=Version2|refreshMode=InProcess|csMode=Disabled|csEnd=|csNs=custom-ns|csDl=False|csUl=False|csAuth=False|csTls=False|csVal=Required|csBatch=64|assetSpace=False|refClips=False|webSec=False|webUrl=|enCook=True|disCook=False|enlight=True|vcs=Visible Meta Files"}
+{"k":"es.remote.init","v":"|||"}
+{"k":"es.remote.set","v":"Any iOS Device|PNG|Normal|Local|Any iOS Device"}
+{"k":"es.remote.null","v":""}
+{"k":"es.set","v":"ser=ForceBinary|beh=Mode3D|prefabAuto=True|prefabReg=Probe|prefabUI=Probe|spMode=SpriteAtlasV2|spPad=2|bc7=Ispc|etcBeh=1|etcFast=1|etcNorm=2|etcBest=3|texEdit=True|texPlay=True|asyncSh=True|cachePre=True|userExtRaw=.a;*b;;c|userExt=a,b,c|builtinExt=cs,uxml,uss,shader,compute,cginc,hlsl,glslinc,template,raytrace|legacyProbe=False|inlineMap=True|pipeMode=Version2|refreshMode=OutOfProcessPerQueue|csMode=AsPreferences|csEnd=10.0.0.1:9000|csNs=ns2|csDl=True|csUl=True|csAuth=True|csTls=True|csVal=UploadOnly|csBatch=256|assetSpace=True|refClips=True|webSec=False|webUrl=|enCook=True|disCook=False|enlight=False|vcs=Visible Meta Files"}
+{"k":"es.prefabSame","v":"True|True"}
+{"k":"es.prefabNull","v":"True|True"}
+{"k":"es.etc.legacy","v":"1|1|1|2"}
+{"k":"es.etc.default","v":"1|0|1|1"}
+{"k":"es.etc.zero","v":"0/1|0/1|0/3"}
+{"k":"es.etc.four","v":"4/5|4/5|4/7"}
+{"k":"es.etc.oob","v":"-1/0|10/11|-5/-2"}
+{"k":"es.spPad.edge","v":"-5->-5,0->0,1->1,2->2,3->3,4->4,10->10"}
+{"k":"es.csBatch.edge","v":"-5->-5,0->0,1->1,128->128,10000->10000"}
+{"k":"es.userExt.null","v":"EX:ArgumentNullException"}
+{"k":"es.userExtRaw.null","v":""}
+{"k":"es.csStr.null","v":"|"}
+{"k":"es.playNoSave","v":"True"}
+{"k":"fileopen.default","v":"|1"}
+{"k":"fileopen.set","v":"Assets/Scripts/Test.cs|42"}
+{"k":"fileopen.null","v":"<null>|-1"}
+{"k":"complete","v":true}

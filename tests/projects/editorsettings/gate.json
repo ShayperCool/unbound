@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/editorsettings/run.py gate"
+  ],
+  "summary": "editorsettings: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/EditorSettings.cs",
+    "managed/UnityEngine/Editor/EditorSnapSettings.cs",
+    "managed/UnityEngine/Editor/SettingsAssets.cs",
+    "managed/UnityEngine/Editor/EditorUserSettings.cs",
+    "tests/projects/editorsettings/",
+    "tests/projects/fileutildelete/Assets/Scenes/",
+    "tests/projects/fileutildelete/Packages/",
+    "tests/projects/fileutildelete/ProjectSettings/"
+  ]
+}
