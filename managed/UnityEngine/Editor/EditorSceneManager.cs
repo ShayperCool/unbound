@@ -312,7 +312,7 @@ namespace UnityEditor.SceneManagement
                     if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
                     {
                         RenderSettings.MarkSaved(p.Data);
-                        p.Data.EditModeSnapshot = EditorSession.CaptureEditModeSnapshot(p.Data);
+                        p.Data.EditModeSnapshot = EditorSession.SnapshotAfterSave(p.Data, p.Data.EditModeSnapshot);
                     }
                     else
                     {
