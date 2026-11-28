@@ -430,8 +430,13 @@ pub fn resolve(
         .into_iter()
         .map(|(name, want)| (name, want, false))
         .collect();
-    let mut candidates = BTreeMap::new();
-    let mut resolve_requests = |mut queue: Vec<PackageRequest>, expand: bool| {
+    let mut candidates: BTreeMap<
+        (String, String, String, Option<String>),
+        (PathBuf, PackageSource, String),
+    > = BTreeMap::new();
+    let mut resolve_requests = |mut queue: Vec<PackageRequest>,
+                                expand: bool,
+                                floors: &BTreeMap<String, String>| {
         let mut resolution = Resolution::default();
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
         while let Some((name, (mut version, source, hash), indirect)) = queue.pop() {
@@ -444,6 +449,13 @@ pub fn resolve(
                     || (source == "registry" && newer(&feature.effective, &version)))
             {
                 version.clone_from(&feature.effective);
+            }
+            if let Some(floor) = floors.get(&name)
+                && !protected.contains(&name)
+                && source == "registry"
+                && newer(floor, &version)
+            {
+                version.clone_from(floor);
             }
             // Without a lock, a package asking for a registry package below the Editor's minimum gets
             // the minimum; the project's own dependencies keep the version they name (also when a
@@ -576,7 +588,15 @@ pub fn resolve(
             };
             let (found, inexact) = if reconcile {
                 let key = (name.clone(), version.clone(), source.clone(), hash.clone());
-                candidates.entry(key).or_insert_with(locate).clone()
+                if let Some(hit) = candidates.get(&key) {
+                    (Some(hit.clone()), false)
+                } else {
+                    let (found, inexact) = locate();
+                    if !inexact && let Some(hit) = &found {
+                        candidates.insert(key, hit.clone());
+                    }
+                    (found, inexact)
+                }
             } else {
                 locate()
             };
@@ -603,22 +623,68 @@ pub fn resolve(
         }
         resolution
     };
-    let mut resolution = resolve_requests(roots.clone(), !has_lock);
+    let mut floors: BTreeMap<String, String> = BTreeMap::new();
+    let mut resolution = resolve_requests(roots.clone(), !has_lock, &floors);
     if reconcile {
         // A provisional choice can leave requirements behind even for packages still used
         // elsewhere. Replay only the requirements of the currently selected, reachable packages.
+        // If replaying oscillates between a lower version that pulls in an upgrade and a higher
+        // version that drops the upgrader, pin the oscillating package to its highest version in
+        // the cycle and replay to a consistent fixed point.
         let mut previous = Vec::new();
-        let mut attempted = BTreeSet::new();
+        let mut history: Vec<(Vec<PackageRequest>, BTreeMap<String, String>)> = Vec::new();
+        let registry_versions = |resolution: &Resolution| -> BTreeMap<String, String> {
+            resolution
+                .packages
+                .iter()
+                .filter(|p| p.source == PackageSource::Registry)
+                .map(|p| (p.name.clone(), p.version.clone()))
+                .collect()
+        };
         loop {
             let requests = feature_graph_requests(&resolution, &roots, &builtin);
             if requests == previous {
                 break;
             }
-            if !attempted.insert(requests.clone()) {
-                anyhow::bail!("built-in feature package requirements do not converge");
+            if let Some(cycle_start) = history.iter().position(|(past, _)| *past == requests) {
+                let mut highest: BTreeMap<&str, &str> = BTreeMap::new();
+                for (_, versions) in &history[cycle_start..] {
+                    for (name, version) in versions {
+                        highest
+                            .entry(name.as_str())
+                            .and_modify(|best| {
+                                if newer(version, best) {
+                                    *best = version.as_str();
+                                }
+                            })
+                            .or_insert(version.as_str());
+                    }
+                }
+                let mut raised = false;
+                for (name, best) in highest {
+                    let varies = history[cycle_start..]
+                        .iter()
+                        .any(|(_, versions)| versions.get(name).is_some_and(|v| v != best));
+                    if varies
+                        && !protected.contains(name)
+                        && floors.get(name).is_none_or(|current| newer(best, current))
+                    {
+                        floors.insert(name.to_owned(), best.to_owned());
+                        raised = true;
+                    }
+                }
+                if !raised {
+                    anyhow::bail!("built-in feature package requirements do not converge");
+                }
+                history.clear();
+                previous = requests.clone();
+                resolution = resolve_requests(requests, false, &floors);
+                history.push((previous.clone(), registry_versions(&resolution)));
+                continue;
             }
             previous = requests.clone();
-            resolution = resolve_requests(requests, false);
+            resolution = resolve_requests(requests, false, &floors);
+            history.push((previous.clone(), registry_versions(&resolution)));
         }
     }
     if !features.is_empty() {
@@ -1966,5 +2032,221 @@ mod tests {
             local_path(packages, "file:/abs/x.tgz"),
             Path::new("/abs/x.tgz")
         );
+    }
+
+    fn serve_registry(
+        responses: BTreeMap<String, String>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = match responses.get(path) {
+                    Some(body) => ("200 OK", body.as_str()),
+                    None => ("404 Not Found", "{}"),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), stop, handle)
+    }
+
+    #[test]
+    fn feature_reconcile_converges_without_alternating_on_self_upgrading_cycle() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-feature-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            "/com.probe.member".into(),
+            r#"{"versions":{"1.0.0":{"unity":"6000.0"}}}"#.into(),
+        );
+        let (registry, stop, server) = serve_registry(responses);
+        let project = root.join("project");
+        write(
+            &project.join("Packages/manifest.json"),
+            &format!(
+                r#"{{"scopedRegistries":[{{"name":"test","url":"{registry}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.root":"1.0.0"}}}}"#
+            ),
+        );
+        let data = root.join("Data");
+        write(
+            &data.join("Resources/PackageManager/BuiltInPackages/com.probe.feature/package.json"),
+            r#"{"name":"com.probe.feature","type":"feature","version":"1.0.0","dependencies":{"com.probe.member":"default"}}"#,
+        );
+        write(
+            &data.join("Resources/PackageManager/Editor/manifest.json"),
+            r#"{"packages":{"com.probe.member":{"version":"1.0.0"}}}"#,
+        );
+        let cache = project.join("Library/PackageCache");
+        package(
+            &cache.join("com.probe.member@1.0.0"),
+            "com.probe.member",
+            "1.0.0",
+            "",
+        );
+        package(
+            &cache.join("com.probe.root@1.0.0"),
+            "com.probe.root",
+            "1.0.0",
+            r#""com.probe.cycle":"1.0.0""#,
+        );
+        package(
+            &cache.join("com.probe.cycle@1.0.0"),
+            "com.probe.cycle",
+            "1.0.0",
+            r#""com.probe.helper":"1.0.0""#,
+        );
+        package(
+            &cache.join("com.probe.helper@1.0.0"),
+            "com.probe.helper",
+            "1.0.0",
+            r#""com.probe.cycle":"2.0.0""#,
+        );
+        package(
+            &cache.join("com.probe.cycle@2.0.0"),
+            "com.probe.cycle",
+            "2.0.0",
+            "",
+        );
+        let install = UnityInstall {
+            data,
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        let rules = PackageResolutionRules {
+            builtin_feature_defaults: true,
+            ..PackageResolutionRules::default()
+        };
+        let resolution = resolve(&project, &install, rules).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server.join();
+        let selected = versions(&resolution);
+        assert_eq!(
+            selected.get("com.probe.cycle").map(String::as_str),
+            Some("2.0.0")
+        );
+        assert!(!selected.contains_key("com.probe.helper"));
+        assert!(resolution.missing.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn feature_reconcile_does_not_memoize_missing_candidates_hiding_later_fallback() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("unbound-feature-miss-{pid}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let late = format!("com.probe.late-{pid}");
+        let store_entry = crate::cache_root()
+            .join("packages")
+            .join(format!("{late}@2.0.0"));
+        let _ = std::fs::remove_dir_all(&store_entry);
+
+        let mut responses = BTreeMap::new();
+        responses.insert(
+            "/com.probe.member".into(),
+            r#"{"versions":{"1.0.0":{"unity":"6000.0"}}}"#.into(),
+        );
+        let (registry, stop, server) = serve_registry(responses);
+        let project = root.join("project");
+        write(
+            &project.join("Packages/manifest.json"),
+            &format!(
+                r#"{{"scopedRegistries":[{{"name":"test","url":"{registry}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.mid":"1.0.0","com.probe.zzz":"1.0.0"}}}}"#
+            ),
+        );
+        let data = root.join("Data");
+        let bundled = data.join("Resources/PackageManager/Editor");
+        write(
+            &data.join("Resources/PackageManager/BuiltInPackages/com.probe.feature/package.json"),
+            r#"{"name":"com.probe.feature","type":"feature","version":"1.0.0","dependencies":{"com.probe.member":"default"}}"#,
+        );
+        write(
+            &bundled.join("manifest.json"),
+            r#"{"packages":{"com.probe.member":{"version":"1.0.0"}}}"#,
+        );
+        // Bundled tarball unpacked into the store only when provisional com.probe.mid@1.0.0 runs.
+        std::fs::write(
+            bundled.join(format!("{late}-2.0.0.tgz")),
+            npm_tarball(&[(
+                "package.json",
+                &format!(r#"{{"name":"{late}","version":"2.0.0","dependencies":{{}}}}"#),
+            )]),
+        )
+        .unwrap();
+        let cache = project.join("Library/PackageCache");
+        // Queue pops in reverse key order: zzz (asks for late@1.0.0 -> initial miss),
+        // mid@1.0.0 (unpacks bundled late@2.0.0), then feature -> member@1.0.0 -> mid@2.0.0
+        // (replaces mid@1.0.0 and drops its late@2.0.0 request).
+        package(
+            &cache.join("com.probe.zzz@1.0.0"),
+            "com.probe.zzz",
+            "1.0.0",
+            &format!(r#""{late}":"1.0.0""#),
+        );
+        package(
+            &cache.join("com.probe.member@1.0.0"),
+            "com.probe.member",
+            "1.0.0",
+            r#""com.probe.mid":"2.0.0""#,
+        );
+        package(
+            &cache.join("com.probe.mid@1.0.0"),
+            "com.probe.mid",
+            "1.0.0",
+            &format!(r#""{late}":"2.0.0""#),
+        );
+        package(
+            &cache.join("com.probe.mid@2.0.0"),
+            "com.probe.mid",
+            "2.0.0",
+            "",
+        );
+        let install = UnityInstall {
+            data,
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        let rules = PackageResolutionRules {
+            builtin_feature_defaults: true,
+            ..PackageResolutionRules::default()
+        };
+        let resolution = resolve(&project, &install, rules).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&store_entry);
+        let _ = std::fs::remove_dir_all(&root);
+        let selected = versions(&resolution);
+        assert_eq!(selected.get(&late).map(String::as_str), Some("2.0.0"));
+        assert!(resolution.missing.is_empty());
+        assert!(resolution.inexact.contains(&(late, "1.0.0".to_string())));
     }
 }
