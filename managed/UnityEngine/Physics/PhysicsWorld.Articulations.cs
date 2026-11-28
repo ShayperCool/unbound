@@ -11,7 +11,7 @@ namespace Unbound.Runtime
             internal readonly List<ArticulationBody> Members;
             internal ulong Handle;
             internal ulong[] Links;
-            internal bool Remove;
+            internal bool Remove, HasStepped;
 
             internal ArticulationTree(List<ArticulationBody> members) => Members = members;
         }
@@ -67,7 +67,7 @@ namespace Unbound.Runtime
             foreach (var body in space.Articulations) body.m_Space = null;
             space.ArticulationTrees.Clear();
             space.Articulations.Clear();
-            space.ArticulationsDirty = space.ArticulationMassDirty = false;
+            space.ArticulationsDirty = space.ArticulationMassDirty = space.ArticulationSettingsDirty = false;
         }
 
         internal static void Add(ArticulationBody body)
@@ -110,7 +110,8 @@ namespace Unbound.Runtime
             foreach (var member in body.m_Tree.Members)
             {
                 starts.Add(offset);
-                if (member.m_ParentBody != null) offset += member.CountDofs();
+                // A movable base contributes six coordinates before the reduced joints.
+                offset += member.m_ParentBody != null ? member.CountDofs() : member.immovable ? 0 : 6;
             }
             return offset;
         }
@@ -228,9 +229,9 @@ namespace Unbound.Runtime
                 definitions[i] = body.Definition(body.m_ParentBody);
             }
             foreach (var body in members)
-                if (body.m_ParentBody != null && body.HasUnsupportedJointSettings)
+                if (body.UnsupportedSettings is { } reason)
                 {
-                    Stubs.NotImplemented($"ArticulationBody joint drives or limits on '{body.name}'");
+                    Stubs.NotImplemented($"ArticulationBody {reason} on '{body.name}'");
                     return;
                 }
             fixed (B3.ArticulationLinkDef* data = definitions)
@@ -257,9 +258,20 @@ namespace Unbound.Runtime
                 if (body.m_Link != 0) B3.ua3_articulation_link_mass(body.m_Link, body.mass);
         }
 
+        static void UpdateArticulationSettings()
+        {
+            if (!s_Space.ArticulationSettingsDirty) return;
+            s_Space.ArticulationSettingsDirty = false;
+            foreach (var body in s_Space.Articulations)
+                if (body.m_SimulationSettingsDirty) body.ApplySimulationSettings();
+        }
+
         static void WriteBackArticulations()
         {
             foreach (var tree in s_Space.ArticulationTrees.Values)
+            {
+                if (tree.Handle == 0) continue;
+                tree.HasStepped = true;
                 foreach (var body in tree.Members)
                 {
                     if (body.m_Link == 0) continue;
@@ -268,6 +280,7 @@ namespace Unbound.Runtime
                     if (!SamePose(position, rotation, t.position, t.rotation))
                         t.SetPositionAndRotation(position, rotation);
                 }
+            }
         }
     }
 }

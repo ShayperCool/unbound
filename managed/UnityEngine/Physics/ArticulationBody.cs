@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Unbound.Box3D;
 using Unbound.Runtime;
 
@@ -32,7 +33,8 @@ namespace UnityEngine
             Motions = FreeAxes,
         };
         bool m_MatchAnchors = true;
-        bool m_Driven;
+        uint m_DrivenAxes;
+        bool m_UnsupportedBodySettings;
         bool m_Immovable;
         int m_SolverIterations = Physics.defaultSolverIterations;
         int m_SolverVelocityIterations = Physics.defaultSolverVelocityIterations;
@@ -43,51 +45,88 @@ namespace UnityEngine
         internal int m_Index;
         internal ulong m_Link;
         internal Vector3 m_PreStepVelocity;
-        internal bool m_Changed;
+        internal bool m_Changed, m_SimulationSettingsDirty;
 
         public ArticulationBody() { }
 
-        public bool isRoot => PhysicsWorld.FindArticulation(m_GameObject?.m_Transform.m_Parent) == null;
+        ArticulationBody Parent => PhysicsWorld.FindArticulation(m_GameObject?.m_Transform.m_Parent,
+            registeredOnly: m_Space != null);
+
+        public bool isRoot => Parent == null;
         public int index { get { PhysicsWorld.Flush(); return m_Index; } }
         public int dofCount => isRoot ? 0 : CountDofs();
         public ArticulationJointType jointType
         {
             get => (ArticulationJointType)m_Settings.JointType;
-            set { m_Settings.JointType = (int)value; Changed(); }
+            set { if ((int)value != m_Settings.JointType && AllowStructuralChange()) { m_Settings.JointType = (int)value; Changed(); } }
         }
-        public bool immovable { get => m_Immovable; set { m_Immovable = value; Changed(); } }
-        public bool useGravity { get => m_Settings.UseGravity != 0; set { m_Settings.UseGravity = value ? 1 : 0; Changed(); } }
-        public float mass { get => m_Settings.Mass; set { m_Settings.Mass = Mathf.Max(1e-7f, value); Changed(); } }
-        public float linearDamping { get => m_Settings.LinearDamping; set { m_Settings.LinearDamping = Mathf.Max(0, value); Changed(); } }
-        public float angularDamping { get => m_Settings.AngularDamping; set { m_Settings.AngularDamping = Mathf.Max(0, value); Changed(); } }
-        public float jointFriction { get => m_Settings.JointFriction; set { m_Settings.JointFriction = Mathf.Max(0, value); Changed(); } }
-        public int solverIterations { get => m_SolverIterations; set { m_SolverIterations = Math.Clamp(value, 1, 255); Changed(); } }
-        public int solverVelocityIterations { get => m_SolverVelocityIterations; set { m_SolverVelocityIterations = Math.Clamp(value, 1, 255); Changed(); } }
+        public bool immovable
+        {
+            get => m_Immovable;
+            set { if (value != m_Immovable && AllowStructuralChange()) { m_Immovable = value; Changed(); } }
+        }
+        public bool useGravity
+        {
+            get => m_Settings.UseGravity != 0;
+            set
+            {
+                if (value == useGravity) return;
+                m_Settings.UseGravity = value ? 1 : 0;
+                SimulationSettingsChanged();
+            }
+        }
+        public float mass
+        {
+            get => m_Settings.Mass;
+            set
+            {
+                float next = Mathf.Max(1e-7f, value);
+                if (next.Equals(m_Settings.Mass)) return;
+                m_Settings.Mass = next;
+                if (m_Space is { } space) space.ArticulationMassDirty = true;
+            }
+        }
+        public float linearDamping { get => m_Settings.LinearDamping; set => SetDamping(ref m_Settings.LinearDamping, value); }
+        public float angularDamping { get => m_Settings.AngularDamping; set => SetDamping(ref m_Settings.AngularDamping, value); }
+        public float jointFriction { get => m_Settings.JointFriction; set => SetDamping(ref m_Settings.JointFriction, value); }
+        public int solverIterations { get => SolverRoot.m_SolverIterations; set => SetIterations(value, velocity: false); }
+        public int solverVelocityIterations { get => SolverRoot.m_SolverVelocityIterations; set => SetIterations(value, velocity: true); }
+
+        ArticulationBody SolverRoot
+        {
+            get
+            {
+                var root = this;
+                if (Compat.ArticulationPhysicsMeasured)
+                    while (root.Parent is { } parent) root = parent;
+                return root;
+            }
+        }
 
         public Vector3 anchorPosition
         {
             get => m_Settings.ChildAnchorPosition;
-            set { m_Settings.ChildAnchorPosition = value; UpdateAnchors(); }
+            set { if (!value.Equals(anchorPosition) && AllowStructuralChange()) { m_Settings.ChildAnchorPosition = value; UpdateAnchors(); } }
         }
         public Quaternion anchorRotation
         {
             get => m_Settings.ChildAnchorRotation;
-            set { m_Settings.ChildAnchorRotation = value.normalized; UpdateAnchors(); }
+            set { value = value.normalized; if (!value.Equals(anchorRotation) && AllowStructuralChange()) { m_Settings.ChildAnchorRotation = value; UpdateAnchors(); } }
         }
         public Vector3 parentAnchorPosition
         {
             get => m_Settings.ParentAnchorPosition;
-            set { if (!m_MatchAnchors) { m_Settings.ParentAnchorPosition = value; Changed(); } }
+            set { if (!m_MatchAnchors && !value.Equals(parentAnchorPosition) && AllowStructuralChange()) { m_Settings.ParentAnchorPosition = value; Changed(); } }
         }
         public Quaternion parentAnchorRotation
         {
             get => m_Settings.ParentAnchorRotation;
-            set { if (!m_MatchAnchors) { m_Settings.ParentAnchorRotation = value.normalized; Changed(); } }
+            set { value = value.normalized; if (!m_MatchAnchors && !value.Equals(parentAnchorRotation) && AllowStructuralChange()) { m_Settings.ParentAnchorRotation = value; Changed(); } }
         }
         public bool matchAnchors
         {
             get => m_MatchAnchors;
-            set { m_MatchAnchors = value; UpdateAnchors(); }
+            set { if (m_MatchAnchors != value && AllowStructuralChange()) { m_MatchAnchors = value; UpdateAnchors(); } }
         }
 
         [Obsolete("computeParentAnchor has been renamed to matchAnchors (UnityUpgradable) -> matchAnchors")]
@@ -103,11 +142,17 @@ namespace UnityEngine
         ArticulationDofLock GetMotion(int axis) =>
             (ArticulationDofLock)((m_Settings.Motions >> (axis * 2)) & 3u);
 
-        void SetMotion(int axis, ArticulationDofLock motion)
+        void SetMotion(int axis, ArticulationDofLock motion, [CallerMemberName] string property = null)
+        {
+            if (GetMotion(axis) == motion || !AllowStructuralChange(property)) return;
+            StoreMotion(axis, motion);
+            Changed();
+        }
+
+        void StoreMotion(int axis, ArticulationDofLock motion)
         {
             int shift = axis * 2;
             m_Settings.Motions = (m_Settings.Motions & ~(3u << shift)) | (((uint)motion & 3u) << shift);
-            Changed();
         }
 
         uint ActiveAxes()
@@ -143,13 +188,14 @@ namespace UnityEngine
 
         void UpdateAnchors()
         {
-            var parent = PhysicsWorld.FindArticulation(m_GameObject?.m_Transform.m_Parent);
-            if (m_MatchAnchors && parent != null)
-            {
-                m_Settings.ParentAnchorPosition = parent.transform.InverseTransformPoint(transform.TransformPoint(anchorPosition));
-                m_Settings.ParentAnchorRotation = Quaternion.Inverse(parent.transform.rotation) * transform.rotation * anchorRotation;
-            }
+            if (m_MatchAnchors && Parent is { } parent) MatchParentAnchors(ref m_Settings, parent);
             Changed();
+        }
+
+        void MatchParentAnchors(ref B3.ArticulationLinkDef settings, ArticulationBody parent)
+        {
+            settings.ParentAnchorPosition = parent.transform.InverseTransformPoint(transform.TransformPoint(settings.ChildAnchorPosition));
+            settings.ParentAnchorRotation = Quaternion.Inverse(parent.transform.rotation) * transform.rotation * settings.ChildAnchorRotation;
         }
 
         internal B3.ArticulationLinkDef Definition(ArticulationBody parent)
@@ -162,16 +208,53 @@ namespace UnityEngine
             if (def.Motions == 0) def.JointType = (int)ArticulationJointType.FixedJoint;
             if (parent != null)
             {
-                if (m_MatchAnchors)
-                {
-                    m_Settings.ParentAnchorPosition = parent.transform.InverseTransformPoint(transform.TransformPoint(anchorPosition));
-                    m_Settings.ParentAnchorRotation = Quaternion.Inverse(parent.transform.rotation) * transform.rotation * anchorRotation;
-                }
-                def.ChildAnchorPosition = Quaternion.Inverse(transform.rotation) * transform.TransformVector(anchorPosition);
-                def.ParentAnchorPosition = Quaternion.Inverse(parent.transform.rotation) * parent.transform.TransformVector(parentAnchorPosition);
-                def.ParentAnchorRotation = parentAnchorRotation;
+                // Initial construction aligns the physics frames without overwriting the public
+                // anchor fields. An explicit match or anchor edit also updates those fields.
+                if (m_MatchAnchors) MatchParentAnchors(ref def, parent);
+                def.ChildAnchorPosition = Quaternion.Inverse(transform.rotation) * transform.TransformVector(def.ChildAnchorPosition);
+                def.ParentAnchorPosition = Quaternion.Inverse(parent.transform.rotation) * parent.transform.TransformVector(def.ParentAnchorPosition);
             }
             return def;
+        }
+
+        bool AllowStructuralChange([CallerMemberName] string property = null)
+        {
+            if (m_Tree?.HasStepped != true) return true;
+            Stubs.Ignored($"UnityEngine.ArticulationBody.{property}", "changing the structure of a simulated tree is not implemented");
+            return false;
+        }
+
+        void SetIterations(int value, bool velocity)
+        {
+            var root = SolverRoot;
+            ref int setting = ref (velocity ? ref root.m_SolverVelocityIterations : ref root.m_SolverIterations);
+            value = Math.Clamp(value, 1, 255);
+            if (value == setting) return;
+            setting = value;
+            root.SimulationSettingsChanged();
+        }
+
+        void SetDamping(ref float setting, float value)
+        {
+            value = Mathf.Max(0, value);
+            if (value.Equals(setting)) return;
+            setting = value;
+            SimulationSettingsChanged();
+        }
+
+        void SimulationSettingsChanged()
+        {
+            if (m_Space is not { } space) return;
+            m_SimulationSettingsDirty = true;
+            space.ArticulationSettingsDirty = true;
+        }
+
+        internal void ApplySimulationSettings()
+        {
+            m_SimulationSettingsDirty = false;
+            if (m_Link != 0)
+                B3.ua3_articulation_link_settings(m_Link, linearDamping, angularDamping, jointFriction, m_Settings.UseGravity,
+                    m_ParentBody == null ? m_SolverIterations : 0, m_SolverVelocityIterations);
         }
 
         internal void Changed()
@@ -185,7 +268,16 @@ namespace UnityEngine
         internal override void OnEngineDisable() => PhysicsWorld.Remove(this);
         internal override void OnEngineDestroy() => PhysicsWorld.Remove(this);
 
-        internal bool HasUnsupportedJointSettings => m_Driven || (ActiveAxes() & ~FreeAxes) != 0;
+        internal string UnsupportedSettings
+        {
+            get
+            {
+                if (m_UnsupportedBodySettings) return "custom mass properties, layer overrides or collision detection";
+                if (m_ParentBody == null) return null;
+                uint active = ActiveAxes();
+                return (active & ~FreeAxes) != 0 || (active & m_DrivenAxes) != 0 ? "active joint drives or limits" : null;
+            }
+        }
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -203,19 +295,24 @@ namespace UnityEngine
             m_MatchAnchors = body.Bool("m_MatchAnchors", true);
             m_Immovable = body.Bool("m_Immovable");
 
-            SetMotion(0, (ArticulationDofLock)body.Int("m_Twist", (int)ArticulationDofLock.FreeMotion));
-            SetMotion(1, (ArticulationDofLock)body.Int("m_SwingY", (int)ArticulationDofLock.FreeMotion));
-            SetMotion(2, (ArticulationDofLock)body.Int("m_SwingZ", (int)ArticulationDofLock.FreeMotion));
-            SetMotion(3, (ArticulationDofLock)body.Int("m_LinearX", (int)ArticulationDofLock.FreeMotion));
-            SetMotion(4, (ArticulationDofLock)body.Int("m_LinearY", (int)ArticulationDofLock.FreeMotion));
-            SetMotion(5, (ArticulationDofLock)body.Int("m_LinearZ", (int)ArticulationDofLock.FreeMotion));
-            m_Driven = Driven(body.Get("m_XDrive")) || Driven(body.Get("m_YDrive")) || Driven(body.Get("m_ZDrive"));
+            StoreMotion(0, (ArticulationDofLock)body.Int("m_Twist", (int)ArticulationDofLock.FreeMotion));
+            StoreMotion(1, (ArticulationDofLock)body.Int("m_SwingY", (int)ArticulationDofLock.FreeMotion));
+            StoreMotion(2, (ArticulationDofLock)body.Int("m_SwingZ", (int)ArticulationDofLock.FreeMotion));
+            StoreMotion(3, (ArticulationDofLock)body.Int("m_LinearX", (int)ArticulationDofLock.FreeMotion));
+            StoreMotion(4, (ArticulationDofLock)body.Int("m_LinearY", (int)ArticulationDofLock.FreeMotion));
+            StoreMotion(5, (ArticulationDofLock)body.Int("m_LinearZ", (int)ArticulationDofLock.FreeMotion));
+            m_DrivenAxes = DriveAxes(body.Get("m_XDrive"), 0, 3) |
+                DriveAxes(body.Get("m_YDrive"), 1, 4) | DriveAxes(body.Get("m_ZDrive"), 2, 5);
+            m_UnsupportedBodySettings = !body.Bool("m_ImplicitCom", true) || !body.Bool("m_ImplicitTensor", true) ||
+                Collider.ReadMask(body, "m_IncludeLayers", 0) != 0 || Collider.ReadMask(body, "m_ExcludeLayers", 0) != 0 ||
+                body.Int("m_CollisionDetectionMode") != 0;
 
             Quaternion ReadAnchorRotation(string key) =>
                 body.Get(key) == null ? s_DefaultAnchorRotation : body.Quaternion(key).normalized;
 
-            static bool Driven(YNode drive) =>
-                drive != null && (drive.Float("stiffness") != 0 || drive.Float("damping") != 0 || drive.Int("driveType") != 0);
+            static uint DriveAxes(YNode drive, int rotation, int translation) =>
+                drive != null && (drive.Float("stiffness") != 0 || drive.Float("damping") != 0 || drive.Int("driveType") != 0)
+                    ? (3u << (rotation * 2)) | (3u << (translation * 2)) : 0;
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
@@ -224,7 +321,8 @@ namespace UnityEngine
             var original = (ArticulationBody)source;
             m_Settings = original.m_Settings;
             m_MatchAnchors = original.m_MatchAnchors;
-            m_Driven = original.m_Driven;
+            m_DrivenAxes = original.m_DrivenAxes;
+            m_UnsupportedBodySettings = original.m_UnsupportedBodySettings;
             m_Immovable = original.m_Immovable;
             m_SolverIterations = original.m_SolverIterations;
             m_SolverVelocityIterations = original.m_SolverVelocityIterations;

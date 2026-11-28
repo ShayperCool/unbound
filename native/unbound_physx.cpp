@@ -1555,6 +1555,22 @@ UA3_API void ua3_articulation_link_mass( uint64_t handle, float mass )
 	}
 }
 
+UA3_API void ua3_articulation_link_settings( uint64_t handle, float linearDamping, float angularDamping,
+	float jointFriction, int useGravity, int positionIterations, int velocityIterations )
+{
+	auto* actor = body_of( handle );
+	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+	if ( link == nullptr ) return;
+	link->setLinearDamping( linearDamping );
+	link->setAngularDamping( angularDamping );
+	link->setActorFlag( PxActorFlag::eDISABLE_GRAVITY, useGravity == 0 );
+	if ( auto* joint = link->getInboundJoint() )
+		static_cast<PxArticulationJointReducedCoordinate*>( joint )->setFrictionCoefficient( jointFriction );
+	if ( positionIterations > 0 )
+		link->getArticulation().setSolverIterationCounts( static_cast<uint32_t>( positionIterations ),
+			static_cast<uint32_t>( velocityIterations ) );
+}
+
 UA3_API uint64_t ua3_body_create( uint32_t id, const ua3_body_def* def )
 {
 	World* world = world_of( id );
