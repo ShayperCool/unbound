@@ -3,16 +3,18 @@
 The Unity 6000.0.71f1 Play mode capture (batch mode, two identical captures) measures:
 
 - `ShaderGUI` (`FindProperty` mandatory/optional/null handling, `AssignNewShaderToMaterial`,
-  `OnClosed`) and internal `ShaderGUIUtility.CreateShaderGUI`;
-- `L10n` GUIContent helpers (`TextContent`, `TextContentWithIcon`, `IconContent`, `TempContent`)
-  and `EditorGUIUtility` (`LoadIcon`, `LoadIconRequired`, `FindTexture(Type)`, `LightenTexture`,
+  `OnClosed`) and internal `ShaderGUIUtility.CreateShaderGUI` (concrete, abstract, null/empty/missing);
+- `L10n` GUIContent helpers (`TextContent`, `TextContentWithIcon` including `Label|Tip` splitting,
+  `IconContent`, `TempContent` with `LocalizationDatabase.enableEditorLocalization` off and on)
+  and `EditorGUIUtility` (`LoadIcon` on readable and unreadable icons, `LoadIconRequired` on missing,
+  empty and null, `FindTexture(Type)` on null, built-in and script types, `LightenTexture`,
   `TrTextContentWithIcon` with `MessageType`, `TrIconContent` lighten/generic overloads);
 - internal `EditorGUIExt.FromToRect`;
 - internal `EditorGUIUtility.EditorLockTracker` and `EditorLockTrackerWithActiveEditorTracker`;
 - internal `SplitterState` (constructors, factories, normalization, `RelativeToRealSizes`,
   `DoSplitter` constraints, `RealToRelativeSizes`) and `SplitterGUILayout` (horizontal/vertical
   split layout, `MouseDown`/`MouseDrag`/`MouseUp` drag sequence);
-- `IMGUIContainer.cullingEnabled` default and setter.
+- `IMGUIContainer.cullingEnabled` default, setter, and `DataBinding` `ToSource` propagation.
 
 Tolerance: `1e-4`.
 
