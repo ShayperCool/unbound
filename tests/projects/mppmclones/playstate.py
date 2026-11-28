@@ -123,6 +123,7 @@ def check_edit_entry(label):
         "dirty.afterStopRequest.sceneObject=True",
     ]
     expected["missing"] = [
+        "missing.exitingEdit=False",
         "missing.playing=False", "missing.scene=Assets/Scenes/Probe.unity",
         "missing.sceneObject=True", "complete=True",
     ]
@@ -237,7 +238,8 @@ def expected_workflow():
     return {
         "main.txt": {**rows, "stop.additive.restored": lifecycle["stop.additive.restored"].lower()},
         "clone.txt": {"initial.playing": "false",
-                      "play.additive.loaded": lifecycle["play.additive.loaded"].lower(), **rows},
+                      "play.additive.loaded": lifecycle["play.additive.loaded"].lower(),
+                      "play.sceneLoaded": lifecycle["play.sceneLoaded"], **rows},
     }
 
 

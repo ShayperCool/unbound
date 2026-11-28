@@ -150,13 +150,25 @@ namespace Unbound.Runtime
                 RememberVirtualPlayerEditScenes();
         }
 
+        internal static bool CanFinishDirectPlayStartup(out string problem)
+        {
+            if (VirtualPlayerActivation.SynchronizesPlayMode && !KeepsScenesForPlay && s_VirtualPlayerRestoreProblem != null)
+            {
+                problem = s_VirtualPlayerRestoreProblem;
+                s_EditModeStartRoots = null;
+                return false;
+            }
+            problem = null;
+            return true;
+        }
+
         static void RememberVirtualPlayerEditScenes()
         {
             s_VirtualPlayerEditScenes = EditorSceneManager.GetSceneManagerSetup();
             s_VirtualPlayerRestoreProblem = VirtualPlayerEditSetupProblem(s_VirtualPlayerEditScenes);
         }
 
-        static string VirtualPlayerEditSetupProblem(SceneSetup[] setup)
+        static string VirtualPlayerUnsavedSetupProblem(SceneSetup[] setup)
         {
             foreach (var scene in SceneRegistry.Loaded)
                 if (scene.IsDirty || (string.IsNullOrEmpty(scene.Path) && scene.Roots.Count != 0))
@@ -164,8 +176,11 @@ namespace Unbound.Runtime
             foreach (var scene in setup)
                 if (!scene.isLoaded && !string.IsNullOrEmpty(scene.path))
                     return $"Load or close '{scene.path}' to use virtual-player scene restoration.";
-            return MissingVirtualPlayerScene(setup);
+            return null;
         }
+
+        static string VirtualPlayerEditSetupProblem(SceneSetup[] setup) =>
+            VirtualPlayerUnsavedSetupProblem(setup) ?? MissingVirtualPlayerScene(setup);
 
         static string MissingVirtualPlayerScene(SceneSetup[] setup)
         {
@@ -178,11 +193,16 @@ namespace Unbound.Runtime
         static void EnterPlayMode()
         {
             bool synchronize = VirtualPlayerActivation.SynchronizesPlayMode;
-            if (synchronize && !KeepsScenesForPlay
-                && VirtualPlayerEditSetupProblem(EditorSceneManager.GetSceneManagerSetup()) is { } editProblem)
+            EditorSceneManager.PreparedSceneSetup[] preparedInitial = null;
+            if (synchronize && !KeepsScenesForPlay)
             {
-                Debug.LogWarning(editProblem);
-                return;
+                var initialSetup = EditorSceneManager.GetSceneManagerSetup();
+                if ((VirtualPlayerUnsavedSetupProblem(initialSetup) is { } editProblem)
+                    || !EditorSceneManager.TryPrepareSceneSetup(initialSetup, out preparedInitial, out editProblem))
+                {
+                    Debug.LogWarning(editProblem);
+                    return;
+                }
             }
             Application.Internal_PlayModeStarting();
             // As Direct Play enters it with the domain kept (EditorInitialization.LoadForPlayMode):
@@ -192,10 +212,9 @@ namespace Unbound.Runtime
             // with the options keeping the scenes, their objects stop in Edit mode
             // (tests/projects/scenereloadoff both.events: the probe enters Play mode from Edit mode).
             BeginEnteringPlayMode();
-            bool entered = true;
             bool keep;
             List<(SceneData Scene, List<YDocument> Documents)> reloads = null;
-            SceneSetup[] reload = null;
+            EditorSceneManager.PreparedSceneSetup[] preparedReload = null;
             try
             {
                 UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
@@ -206,19 +225,32 @@ namespace Unbound.Runtime
                 if (keep) StopOpenScenesForPlay();
                 else if (synchronize)
                 {
-                    if (s_VirtualPlayerRestoreProblem is { } reloadProblem)
+                    var currentSetup = s_VirtualPlayerEditScenes;
+                    Dictionary<string, EditorSceneManager.PreparedSceneSetup> reuse = null;
+                    if (preparedInitial is { Length: > 0 })
                     {
-                        Debug.LogWarning(reloadProblem);
-                        entered = false;
-                        return;
+                        reuse = new Dictionary<string, EditorSceneManager.PreparedSceneSetup>(StringComparer.Ordinal);
+                        foreach (var item in preparedInitial)
+                            if (item.HasDocuments && !string.IsNullOrEmpty(item.Setup.path))
+                                reuse[item.Setup.path] = item;
                     }
-                    reload = s_VirtualPlayerEditScenes;
-                    if (reload.Length > 0)
-                        foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
+                    if (VirtualPlayerUnsavedSetupProblem(currentSetup) == null
+                        && EditorSceneManager.TryPrepareSceneSetup(currentSetup, out preparedReload, out _, reuse))
+                    {
+                        if (preparedReload.Length > 0)
+                            foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
+                    }
+                    else
+                    {
+                        // ExitingEditMode already notified subscribers (including virtual-player sync);
+                        // keep the live scene objects instead of discarding edits or splitting Play state.
+                        keep = true;
+                        StopOpenScenesForPlay();
+                    }
                 }
                 else if (ReloadsOpenScenesForPlay) reloads = PrepareOpenSceneReloads();
             }
-            finally { EndEnteringPlayMode(entered); }
+            finally { EndEnteringPlayMode(); }
             FixPlayModeBuildList();
             Time.ResetForPlayMode();
             Dictionary<SceneData, IReadOnlyList<GameObject>> reloadedRoots = null;
@@ -227,8 +259,8 @@ namespace Unbound.Runtime
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
-                if (reload is { Length: > 0 })
-                    EditorSceneManager.OpenSceneSetup(reload, playModeEntry: true);
+                if (preparedReload is { Length: > 0 })
+                    EditorSceneManager.OpenPreparedSceneSetup(preparedReload, playModeEntry: true);
                 else
                 {
                     if (reloads != null)
@@ -1369,11 +1401,17 @@ namespace Unbound.Runtime
         static void ExitPlayMode()
         {
             var setup = s_VirtualPlayerEditScenes;
-            if (setup != null
-                && (s_VirtualPlayerRestoreProblem ?? MissingVirtualPlayerScene(setup)) is { } stopProblem)
+            EditorSceneManager.PreparedSceneSetup[] preparedRestore = null;
+            if (setup != null)
             {
-                Debug.LogWarning(stopProblem);
-                return;
+                string stopProblem = s_VirtualPlayerRestoreProblem;
+                if (stopProblem == null && setup.Length > 0)
+                    EditorSceneManager.TryPrepareSceneSetup(setup, out preparedRestore, out stopProblem);
+                if (stopProblem != null)
+                {
+                    Debug.LogWarning(stopProblem);
+                    return;
+                }
             }
             BeginLeavingPlayMode();
             EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
@@ -1383,10 +1421,10 @@ namespace Unbound.Runtime
             EndLeavingPlayMode();
             s_VirtualPlayerEditScenes = null;
             s_VirtualPlayerRestoreProblem = null;
-            if (setup is { Length: > 0 })
+            if (preparedRestore is { Length: > 0 })
             {
                 SceneRegistry.ClearPlayModeScenes();
-                EditorSceneManager.OpenSceneSetup(setup);
+                EditorSceneManager.OpenPreparedSceneSetup(preparedRestore);
             }
             else SceneRegistry.ResetToUntitled();
             // The unpause subscriber observes the Edit scene (tests/projects/mppmclones).

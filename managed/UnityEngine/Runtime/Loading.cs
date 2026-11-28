@@ -1047,9 +1047,27 @@ namespace Unbound.Runtime
     /// <summary>Scenes: builds the scene's objects into the scene and wakes them.</summary>
     internal static class SceneLoader
     {
+        internal static Func<string, List<YDocument>> DocumentReader = Native.LoadDocuments;
+
+        internal static bool TryReadDocuments(string path, out List<YDocument> documents, out string error)
+        {
+            try
+            {
+                documents = DocumentReader(path);
+                error = null;
+                return documents != null;
+            }
+            catch (Exception e)
+            {
+                documents = null;
+                error = e.Message;
+                return false;
+            }
+        }
+
         internal static List<YDocument> ReadDocuments(SceneData scene)
         {
-            try { return Native.LoadDocuments(scene.LoadKey ?? scene.Path); }
+            try { return DocumentReader(scene.LoadKey ?? scene.Path); }
             catch (Exception e)
             {
                 Debug.LogError($"Unbound: could not load scene {scene.Path}: {e.Message}" + ClassCoverage.DoctorHint);

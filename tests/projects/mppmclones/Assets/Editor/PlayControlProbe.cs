@@ -16,12 +16,18 @@ internal static class PlayControlProbe
     static int s_Frame;
     static int s_Ticks;
     static DateTime s_Start;
+    static readonly System.Collections.Generic.List<string> s_LoadedModes = new System.Collections.Generic.List<string>();
 
     static PlayControlProbe()
     {
         if (string.IsNullOrEmpty(Output)) return;
         s_Start = DateTime.UtcNow;
         EditorApplication.update += Tick;
+        if (Lifecycle)
+            SceneManager.sceneLoaded += (scene, mode) =>
+            {
+                if (s_Phase == 1) s_LoadedModes.Add(scene.name + ":" + (int)mode);
+            };
         EditorApplication.pauseStateChanged += state =>
         {
             Write("pause.event", state + "/" + EditorApplication.isPlaying);
@@ -73,6 +79,7 @@ internal static class PlayControlProbe
                         Write("play.initializers", MppmLifecycleProbe.Initializers);
                         Write("play.initializersAtAwake", control?.InitializersAtAwake);
                         Write("play.additive.loaded", SceneManager.GetSceneByPath(AdditiveScene).isLoaded);
+                        Write("play.sceneLoaded", string.Join(",", s_LoadedModes));
                     }
                     EditorApplication.isPaused = true;
                     s_Frame = Time.frameCount;

@@ -12,6 +12,7 @@ play.pipeline=
 play.initializers=1
 play.initializersAtAwake=1
 play.additive.loaded=True
+play.sceneLoaded=Probe:4,RestoreControl:1
 pause.event=Paused/True
 play.quiet.frames=0
 play.step.immediate.frames=1

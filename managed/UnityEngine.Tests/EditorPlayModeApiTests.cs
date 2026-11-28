@@ -268,6 +268,219 @@ namespace UnityEngine.Tests
                 current.SetValue(null, savedCurrent);
             }
         }
+
+        [Fact]
+        public void VirtualPlayerMissingSceneRefusesPlayBeforeExitingEditMode()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var wasOptions = EditorSettings.enterPlayModeOptions;
+            var originalLogger = Debug.unityLogger.logHandler;
+            var capture = new DiagnosticCapture(originalLogger);
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            int exitingCount = 0;
+            Action<PlayModeStateChange> onChange = state => { if (state == PlayModeStateChange.ExitingEditMode) exitingCount++; };
+            GameObject root = null;
+            try
+            {
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                EditorSettings.enterPlayModeOptionsEnabled = true;
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
+                VirtualPlayerActivation.Configure(new[] { "2" });
+                scenes.Loaded("MissingProbe", "Assets/Scenes/DoesNotExistForVirtualPlayer.unity");
+                root = new GameObject("LiveEditRoot");
+                Debug.unityLogger.logHandler = capture;
+                EditorApplication.playModeStateChanged += onChange;
+
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.Equal(0, exitingCount);
+                Assert.False(EditorSession.IsPlaying);
+                Assert.True(root != null);
+                Assert.Contains(capture.Warnings, w => w.Contains("DoesNotExistForVirtualPlayer.unity"));
+            }
+            finally
+            {
+                EditorApplication.playModeStateChanged -= onChange;
+                Debug.unityLogger.logHandler = originalLogger;
+                VirtualPlayerActivation.Configure(null);
+                if (root != null) Object.DestroyImmediate(root);
+                EditorSettings.enterPlayModeOptionsEnabled = wasEnabled;
+                EditorSettings.enterPlayModeOptions = wasOptions;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSession.IsPlaying = wasPlaying;
+            }
+        }
+
+        [Fact]
+        public void VirtualPlayerDirtyDirectStartupWithReloadRefusesWithoutDiscardingEdits()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var wasOptions = EditorSettings.enterPlayModeOptions;
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            GameObject unsaved = null;
+            try
+            {
+                EditorSession.IsPlaying = false;
+                EditorSettings.enterPlayModeOptionsEnabled = true;
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
+                VirtualPlayerActivation.Configure(new[] { "2" });
+                var scene = scenes.Loaded("DirtyDirect", "Assets/Scenes/DirtyDirect.unity");
+                unsaved = new GameObject("UnsavedDirectEdit");
+                scene.IsDirty = true;
+
+                EditorSession.RememberInitialVirtualPlayerEditScenes();
+                Assert.False(EditorSession.CanFinishDirectPlayStartup(out var problem));
+                Assert.Contains("Save the open Edit-mode scenes", problem);
+                Assert.True(unsaved != null);
+            }
+            finally
+            {
+                VirtualPlayerActivation.Configure(null);
+                if (unsaved != null) Object.DestroyImmediate(unsaved);
+                EditorSettings.enterPlayModeOptionsEnabled = wasEnabled;
+                EditorSettings.enterPlayModeOptions = wasOptions;
+                EditorSession.IsPlaying = wasPlaying;
+            }
+        }
+
+        [Fact]
+        public void VirtualPlayerExitPlayModePreparesBeforeTeardownAndExitingPlayMode()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            var originalLogger = Debug.unityLogger.logHandler;
+            var capture = new DiagnosticCapture(originalLogger);
+            var originalReader = SceneLoader.DocumentReader;
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            int exitingPlayCount = 0;
+            Action<PlayModeStateChange> onChange = state => { if (state == PlayModeStateChange.ExitingPlayMode) exitingPlayCount++; };
+            var tempProject = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-q790d-" + Guid.NewGuid().ToString("N"));
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            GameObject playRoot = null;
+            try
+            {
+                System.IO.Directory.CreateDirectory(System.IO.Path.Combine(tempProject, "Assets", "Scenes"));
+                string rel = "Assets/Scenes/Vanishing.unity";
+                string abs = System.IO.Path.Combine(tempProject, rel);
+                System.IO.File.WriteAllText(abs, "%YAML 1.1\n");
+                ProjectInfo.ProjectPath = tempProject;
+
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                VirtualPlayerActivation.Configure(new[] { "2" });
+                scenes.Loaded("Vanishing", rel);
+                EditorSession.RememberInitialVirtualPlayerEditScenes();
+
+                // Simulate Play mode running, then the saved scene file fails to read on Stop.
+                EditorSession.IsPlaying = true;
+                playRoot = new GameObject("PlayModeRoot");
+                SceneLoader.DocumentReader = _ => throw new System.IO.IOException("simulated vanished scene");
+                Debug.unityLogger.logHandler = capture;
+                EditorApplication.playModeStateChanged += onChange;
+
+                EditorSession.Request(false);
+                EditorSession.ApplyRequest();
+
+                Assert.Equal(0, exitingPlayCount);
+                Assert.True(EditorSession.IsPlaying);
+                Assert.True(playRoot != null);
+                Assert.Contains(capture.Warnings, w => w.Contains("simulated vanished scene"));
+            }
+            finally
+            {
+                EditorApplication.playModeStateChanged -= onChange;
+                Debug.unityLogger.logHandler = originalLogger;
+                SceneLoader.DocumentReader = originalReader;
+                VirtualPlayerActivation.Configure(null);
+                if (playRoot != null) Object.DestroyImmediate(playRoot);
+                ProjectInfo.ProjectPath = prevProjectPath;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSession.IsPlaying = wasPlaying;
+                try { System.IO.Directory.Delete(tempProject, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void VirtualPlayerEnterPlayModeStagesDocumentsBeforeExitingEditMode()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var wasOptions = EditorSettings.enterPlayModeOptions;
+            var originalReader = SceneLoader.DocumentReader;
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            var tempProject = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-q790d-stage-" + Guid.NewGuid().ToString("N"));
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            int readCalls = 0;
+            bool deletedDuringCallback = false;
+            var loadedModes = new List<string>();
+            UnityEngine.Events.UnityAction<UnityEngine.SceneManagement.Scene, UnityEngine.SceneManagement.LoadSceneMode> onLoaded =
+                (scene, mode) => loadedModes.Add(scene.name + ":" + (int)mode);
+            Action<PlayModeStateChange> onChange = state =>
+            {
+                if (state != PlayModeStateChange.ExitingEditMode) return;
+                // Delete the file on disk and make any further disk read fail; staged documents must be reused.
+                deletedDuringCallback = true;
+                System.IO.File.Delete(System.IO.Path.Combine(tempProject, "Assets/Scenes/Staged.unity"));
+                SceneLoader.DocumentReader = _ => throw new System.IO.IOException("unexpected re-read after preflight");
+            };
+            try
+            {
+                System.IO.Directory.CreateDirectory(System.IO.Path.Combine(tempProject, "Assets", "Scenes"));
+                string rel = "Assets/Scenes/Staged.unity";
+                string rel2 = "Assets/Scenes/StagedTwo.unity";
+                System.IO.File.WriteAllText(System.IO.Path.Combine(tempProject, rel), "%YAML 1.1\n");
+                System.IO.File.WriteAllText(System.IO.Path.Combine(tempProject, rel2), "%YAML 1.1\n");
+                ProjectInfo.ProjectPath = tempProject;
+                AssetDatabase.List("[]");
+
+                SceneLoader.DocumentReader = path =>
+                {
+                    readCalls++;
+                    return new List<YDocument>();
+                };
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                EditorSettings.enterPlayModeOptionsEnabled = true;
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
+                VirtualPlayerActivation.Configure(new[] { "2" });
+                scenes.Loaded("Staged", rel);
+                scenes.Loaded("StagedTwo", rel2);
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded += onLoaded;
+                EditorApplication.playModeStateChanged += onChange;
+
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.True(deletedDuringCallback);
+                Assert.Equal(2, readCalls);
+                Assert.True(EditorSession.IsPlaying);
+                Assert.Equal(new[] { "Staged:4", "StagedTwo:1" }, loadedModes);
+            }
+            finally
+            {
+                EditorApplication.playModeStateChanged -= onChange;
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded -= onLoaded;
+                SceneLoader.DocumentReader = originalReader;
+                VirtualPlayerActivation.Configure(null);
+                AssetDatabase.Invalidate();
+                ProjectInfo.ProjectPath = prevProjectPath;
+                EditorSettings.enterPlayModeOptionsEnabled = wasEnabled;
+                EditorSettings.enterPlayModeOptions = wasOptions;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSession.IsPlaying = wasPlaying;
+                try { System.IO.Directory.Delete(tempProject, true); } catch { }
+            }
+        }
     }
     public sealed class ChangeData : ScriptableObject
     {

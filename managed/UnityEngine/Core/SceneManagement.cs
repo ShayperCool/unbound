@@ -648,11 +648,12 @@ namespace UnityEngine.SceneManagement
         /// tests/projects/editorcallbacks, 4: a value LoadSceneMode does not name).</summary>
         internal const LoadSceneMode PlayModeEntry = (LoadSceneMode)4;
 
-        static void Perform(SceneData data, LoadSceneParameters parameters, LoadSceneMode? reported = null, bool sceneManagerLoad = false, List<YDocument> documents = null, bool prepared = false)
+        static void Perform(SceneData data, LoadSceneParameters parameters, LoadSceneMode? reported = null, bool sceneManagerLoad = false, List<YDocument> documents = null, bool prepared = false, bool? playModeInitializers = null)
         {
+            bool runPlayInitializers = playModeInitializers ?? (reported == PlayModeEntry);
             // Initial integration keeps the Editor's unsaved singleton roots outside the scene,
             // as a later Single load does for its outgoing scene's unsaved roots.
-            if (reported == PlayModeEntry)
+            if (runPlayInitializers)
                 foreach (var root in data.Roots.ToArray())
                     if (root != null && KeptBySingleLoad(root)) SceneRegistry.MoveToScene(root, SceneRegistry.Detached);
             if (parameters.loadSceneMode == LoadSceneMode.Single)
@@ -666,7 +667,7 @@ namespace UnityEngine.SceneManagement
             var previousActive = SceneRegistry.Active;
             if (parameters.loadSceneMode == LoadSceneMode.Single || previousActive == null)
                 SceneRegistry.Active = data;
-            Action beforeAwake = reported == PlayModeEntry
+            Action beforeAwake = runPlayInitializers
                 ? () =>
                 {
                     Unbound.Runtime.MaterialValidation.ValidateDrawnBeforePlay(data);
@@ -682,8 +683,8 @@ namespace UnityEngine.SceneManagement
             if (parameters.loadSceneMode == LoadSceneMode.Single) Time.LevelLoaded();
             if (t_EditorOpen) return;
             // The active scene changes before sceneLoaded (measured: tests/projects/editorcallbacks).
-            if (SceneRegistry.Active == data && (previousActive != data || reported == PlayModeEntry))
-                SceneManager.Internal_ActiveSceneChanged(reported != PlayModeEntry && previousActive != null
+            if (SceneRegistry.Active == data && (previousActive != data || runPlayInitializers))
+                SceneManager.Internal_ActiveSceneChanged(!runPlayInitializers && previousActive != null
                     ? new Scene(previousActive.Handle) : default, new Scene(data.Handle));
             SceneManager.Internal_SceneLoaded(new Scene(data.Handle), reported ?? parameters.loadSceneMode);
         }
@@ -844,14 +845,17 @@ namespace UnityEngine.SceneManagement
 
         /// <summary>Loads a scene by path, also one outside the build settings (as the Editor can);
         /// <paramref name="playModeEntry"/>: the scene Play mode starts with.</summary>
-        internal static Scene LoadPath(string path, bool playModeEntry = false, SceneData prepared = null, bool additive = false)
+        internal static Scene LoadPath(string path, bool playModeEntry = false, SceneData prepared = null, bool additive = false,
+            List<YDocument> documents = null, bool hasDocuments = false, LoadSceneMode? reportedMode = null, bool? playModeInitializers = null)
         {
             int buildIndex = SceneUtility.GetBuildIndexByScenePath(path);
             var data = prepared != null && SceneRegistry.Get(prepared.Handle) == prepared
                 ? prepared : SceneRegistry.Create(Path.GetFileNameWithoutExtension(path), path, buildIndex);
             data.OpenedInEditor = true;
             Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single),
-                playModeEntry ? PlayModeEntry : null);
+                reportedMode ?? (playModeEntry ? PlayModeEntry : (LoadSceneMode?)null),
+                documents: documents, prepared: hasDocuments,
+                playModeInitializers: playModeInitializers ?? playModeEntry);
             return new Scene(data.Handle);
         }
 
@@ -878,7 +882,7 @@ namespace UnityEngine.SceneManagement
         /// <summary>EditorSceneManager.OpenScene: the scene file loads now, alone or added.
         /// <paramref name="opened"/>: the Editor opens it (Edit mode), as opposed to a load in
         /// Play mode (EditorSceneManager.LoadSceneInPlayMode), which no bake follows.</summary>
-        internal static Scene OpenPath(string path, bool additive, bool opened = true)
+        internal static Scene OpenPath(string path, bool additive, bool opened = true, List<YDocument> documents = null, bool hasDocuments = false)
         {
             // A scene LoadSceneInPlayMode loads has no build index, also one in the build list
             // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave build-index-play
@@ -889,7 +893,7 @@ namespace UnityEngine.SceneManagement
             bool editor = opened && !Unbound.Runtime.EditorSession.IsPlaying;
             bool outer = t_EditorOpen;
             t_EditorOpen |= editor;
-            try { Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single)); }
+            try { Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single), documents: documents, prepared: hasDocuments); }
             finally { t_EditorOpen = outer; }
             if (editor && !additive && data.IsLoaded) EditorSession.NoteSingleSceneOpened();
             return new Scene(data.Handle);

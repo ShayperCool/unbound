@@ -16,11 +16,14 @@ internal static class MppmPlayStateProbe
     static readonly bool IsClone = Environment.GetCommandLineArgs().Contains("--virtual-project-clone");
     static string Role => IsClone ? "clone" : "main";
     static DateTime s_Started;
+    static DateTime s_PauseSyncAt;
+    static int s_PauseSyncTicks;
     static int s_Phase;
     static int s_Frame;
     static bool s_OpenedEditSetup;
     static bool s_UnpausedAtStop;
     static bool s_FirstStopObserved;
+    static readonly System.Collections.Generic.List<string> s_FirstPlaySceneLoaded = new System.Collections.Generic.List<string>();
 
     static MppmPlayStateProbe()
     {
@@ -29,6 +32,12 @@ internal static class MppmPlayStateProbe
         EditorApplication.update += Tick;
         EditorApplication.pauseStateChanged += ObservePause;
         EditorApplication.playModeStateChanged += ObservePlayState;
+        if (IsClone)
+            SceneManager.sceneLoaded += (scene, mode) =>
+            {
+                if (!s_FirstStopObserved && !Seen("clone", "playing"))
+                    s_FirstPlaySceneLoaded.Add(scene.name + ":" + (int)mode);
+            };
     }
 
     static void ObservePause(PauseState state)
@@ -78,7 +87,10 @@ internal static class MppmPlayStateProbe
         Record("play.initializers", MppmLifecycleProbe.Initializers.ToString());
         Record("play.initializersAtAwake", control?.InitializersAtAwake.ToString() ?? "");
         if (IsClone)
+        {
             Record("play.additive.loaded", SceneManager.GetSceneByPath(AdditiveScenePath).isLoaded ? "true" : "false");
+            Record("play.sceneLoaded", string.Join(",", s_FirstPlaySceneLoaded));
+        }
     }
 
     static void Tick()
@@ -146,23 +158,27 @@ internal static class MppmPlayStateProbe
                 Mark("pause_again_requested");
                 break;
             case 7 when EditorApplication.isPaused && Seen("clone", "paused_again"):
+                // Let one more Editor update dispatch the clone's PlayerPausedOnCloneMessage before stopping.
+                s_Phase++;
+                break;
+            case 8 when EditorApplication.isPaused:
                 State("paused_again");
                 SwitchToPlayOnlyScene();
                 Mark("stop_requested");
                 EditorApplication.ExitPlaymode();
                 break;
-            case 8 when !EditorApplication.isPlaying && Seen("clone", "stopped"):
+            case 9 when !EditorApplication.isPlaying && Seen("clone", "stopped"):
                 State("stopped");
                 Record("stop.additive.restored", SceneManager.GetSceneByPath(AdditiveScenePath).isLoaded ? "true" : "false");
                 Mark("second_play_requested");
                 EditorApplication.EnterPlaymode();
                 break;
-            case 9 when EditorApplication.isPlaying && Seen("clone", "second_playing"):
+            case 10 when EditorApplication.isPlaying && Seen("clone", "second_playing"):
                 State("second_playing");
                 Mark("second_stop_requested");
                 EditorApplication.ExitPlaymode();
                 break;
-            case 10 when !EditorApplication.isPlaying && Seen("clone", "second_stopped"):
+            case 11 when !EditorApplication.isPlaying && Seen("clone", "second_stopped"):
                 State("second_stopped");
                 Record("complete", "true");
                 EditorApplication.update -= Tick;
@@ -205,17 +221,26 @@ internal static class MppmPlayStateProbe
             case 6 when EditorApplication.isPaused && Seen("main", "pause_again_requested"):
                 State("paused_again");
                 SwitchToPlayOnlyScene();
-                Mark("paused_again");
+                // Wait past the next Editor update so ChannelClient flushes PlayerPausedOnCloneMessage
+                // before the file marker tells main to exit Play mode.
+                s_PauseSyncTicks = 0;
+                s_PauseSyncAt = DateTime.UtcNow;
+                s_Phase++;
                 break;
-            case 7 when !EditorApplication.isPlaying && Seen("main", "stop_requested"):
+            case 7:
+                s_PauseSyncTicks++;
+                if (s_PauseSyncTicks >= 2 && (DateTime.UtcNow - s_PauseSyncAt).TotalSeconds >= 0.1)
+                    Mark("paused_again");
+                break;
+            case 8 when !EditorApplication.isPlaying && Seen("main", "stop_requested"):
                 State("stopped");
                 Mark("stopped");
                 break;
-            case 8 when EditorApplication.isPlaying && Seen("main", "second_play_requested"):
+            case 9 when EditorApplication.isPlaying && Seen("main", "second_play_requested"):
                 State("second_playing");
                 Mark("second_playing");
                 break;
-            case 9 when !EditorApplication.isPlaying && Seen("main", "second_stop_requested"):
+            case 10 when !EditorApplication.isPlaying && Seen("main", "second_stop_requested"):
                 State("second_stopped");
                 Record("complete", "true");
                 EditorApplication.update -= Tick;
