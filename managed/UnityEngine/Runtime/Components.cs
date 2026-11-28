@@ -196,6 +196,35 @@ namespace Unbound.Runtime
         /// engine limit (ConstantForce, audio filters).</summary>
         internal enum DuplicateKind { None, AlreadyAdded, Effector, DisallowMultiple, OtherLimit }
 
+        /// <summary>Shared uniqueness check used by <see cref="Duplicate"/> (AddComponent /
+        /// ObjectFactory) and <see cref="Conflicts"/> (PrefabInstance m_AddedComponents conflict
+        /// resolution): unique engine types, ConstantForce, audio filters, Effector2D, and every
+        /// ancestor declaring <see cref="DisallowMultipleComponent"/>.</summary>
+        static DuplicateKind ConflictKind(Type existing, Type candidate)
+        {
+            if (existing == null || candidate == null) return DuplicateKind.None;
+            if (Compat.ComponentFactoryEligibilityMeasured
+                && (candidate == typeof(Component) || candidate == typeof(Behaviour) || candidate == typeof(Transform) || candidate == typeof(RectTransform)
+                    || Compat.NativeComponentIsUnique(candidate))
+                && candidate.IsAssignableFrom(existing))
+                return DuplicateKind.AlreadyAdded;
+            // ConstantForce's native limit is independent of DisallowMultipleComponent metadata.
+            if (typeof(ConstantForce).IsAssignableFrom(candidate) && typeof(ConstantForce).IsAssignableFrom(existing))
+                return DuplicateKind.OtherLimit;
+            // Unity 6000.0.71f1, audiopitch: AddComponent permits one of each audio filter type per object,
+            // including a disabled instance. Removing it permits a replacement.
+            if ((candidate == typeof(AudioDistortionFilter)
+                    || Compat.ComponentFactoryEligibilityMeasured && AudioFilterChain.IsFilterType(candidate))
+                && candidate.IsAssignableFrom(existing))
+                return DuplicateKind.OtherLimit;
+            if (typeof(Effector2D).IsAssignableFrom(candidate) && typeof(Effector2D).IsAssignableFrom(existing))
+                return DuplicateKind.Effector;
+            for (var t = candidate; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
+                if (t.GetCustomAttribute<DisallowMultipleComponent>(inherit: false) != null && t.IsAssignableFrom(existing))
+                    return DuplicateKind.DisallowMultiple;
+            return DuplicateKind.None;
+        }
+
         /// <summary>Whether <paramref name="candidate"/> conflicts with an <paramref name="existing"/>
         /// component on the same GameObject (same uniqueness rules as <see cref="Duplicate"/>,
         /// excluding Transform which a GameObject always keeps).</summary>
@@ -204,38 +233,25 @@ namespace Unbound.Runtime
             if (existing == null || candidate == null) return false;
             if (typeof(Transform).IsAssignableFrom(candidate) || typeof(Transform).IsAssignableFrom(existing))
                 return false;
-            if (Compat.ComponentFactoryEligibilityMeasured && existing == candidate && Compat.NativeComponentIsUnique(candidate))
-                return true;
-            if (typeof(ConstantForce).IsAssignableFrom(candidate) && typeof(ConstantForce).IsAssignableFrom(existing))
-                return true;
-            if ((candidate == typeof(AudioDistortionFilter)
-                    || Compat.ComponentFactoryEligibilityMeasured && AudioFilterChain.IsFilterType(candidate))
-                && existing == candidate)
-                return true;
-            if (typeof(Effector2D).IsAssignableFrom(candidate) && typeof(Effector2D).IsAssignableFrom(existing))
-                return true;
-            for (var t = candidate; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
-                if (t.GetCustomAttribute<DisallowMultipleComponent>(inherit: false) != null && t.IsAssignableFrom(existing))
-                    return true;
-            return false;
+            return ConflictKind(existing, candidate) != DuplicateKind.None;
         }
 
         /// <summary>The one refusal rule GameObject.AddComponent and ObjectFactory share.</summary>
         internal static DuplicateKind Duplicate(GameObject go, Type type, out Component existing)
         {
             existing = null;
-            if (Compat.ComponentFactoryEligibilityMeasured
-                && (type == typeof(Component) || type == typeof(Behaviour) || type == typeof(Transform) || type == typeof(RectTransform)
-                    || Compat.NativeComponentIsUnique(type)))
+            if (type == null) return DuplicateKind.None;
+            foreach (var c in go.m_Components)
             {
-                existing = go.FindComponent(type);
-                if (existing != null) return DuplicateKind.AlreadyAdded;
+                if (c == null || c.m_Destroyed) continue;
+                var kind = ConflictKind(c.GetType(), type);
+                if (kind != DuplicateKind.None)
+                {
+                    existing = c;
+                    return kind;
+                }
             }
-            if (!Disallowed(go, type, out existing)) return DuplicateKind.None;
-            if (typeof(Effector2D).IsAssignableFrom(type)) return DuplicateKind.Effector;
-            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
-                if (t.GetCustomAttribute<DisallowMultipleComponent>(inherit: false) != null) return DuplicateKind.DisallowMultiple;
-            return DuplicateKind.OtherLimit;
+            return DuplicateKind.None;
         }
 
         /// <summary>What GameObject.AddComponent logs for a refused duplicate.</summary>
@@ -247,37 +263,6 @@ namespace Unbound.Runtime
                 $"Can't add component '{type.Name}' to {go.name} because it conflicts with the existing '{existing.GetType().Name}' derived component!",
             _ => $"The component '{type.Name}' can't be added to '{go.name}' because it already contains the same component ({existing.GetType().Name}).",
         };
-
-        static bool Disallowed(GameObject go, Type type, out Component existing)
-        {
-            existing = null;
-            // ConstantForce's native limit is independent of DisallowMultipleComponent metadata.
-            if (typeof(ConstantForce).IsAssignableFrom(type))
-            {
-                existing = go.FindComponent<ConstantForce>();
-                return existing != null;
-            }
-            // Unity 6000.0.71f1, audiopitch: AddComponent permits one of each audio filter type per object,
-            // including a disabled instance. Removing it permits a replacement.
-            if (type == typeof(AudioDistortionFilter)
-                || Compat.ComponentFactoryEligibilityMeasured && AudioFilterChain.IsFilterType(type))
-            {
-                existing = go.FindComponent(type);
-                return existing != null;
-            }
-            if (typeof(Effector2D).IsAssignableFrom(type))
-            {
-                existing = go.FindComponent<Effector2D>();
-                return existing != null;
-            }
-            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
-            {
-                if (t.GetCustomAttribute<DisallowMultipleComponent>(inherit: false) == null) continue;
-                existing = go.FindComponent(t);
-                return existing != null;
-            }
-            return false;
-        }
 
         internal static IEnumerable<Type> RequiredComponents(Type type)
         {

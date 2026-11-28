@@ -912,7 +912,7 @@ GameObject:
     );
     let docs = flatten(&parse_documents(scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
     let go = docs.iter().find(|d| d.file_id == 700).unwrap();
-    let layers: Vec<Vec<i64>> = go
+    let layers: Vec<Vec<(Option<i64>, Option<i64>, Option<i32>)>> = go
         .body
         .get(ADDED_COMPONENT_LAYERS)
         .unwrap()
@@ -924,11 +924,27 @@ GameObject:
                 .as_seq()
                 .unwrap()
                 .iter()
-                .map(|r| r.path("fileID").unwrap().as_i64().unwrap())
+                .map(|r| {
+                    let cid = r.path("component.fileID").and_then(Value::as_i64);
+                    let at = r.path("insertIndex").and_then(Value::as_i64);
+                    let removed_class = r
+                        .path("removed")
+                        .and_then(Value::as_i64)
+                        .filter(|&v| v != 0)
+                        .and_then(|_| r.path("classId").and_then(Value::as_i64).map(|v| v as i32));
+                    (cid, at, removed_class)
+                })
                 .collect()
         })
         .collect();
-    // Layer 0 is the variant's surviving added component (611 was pruned by m_RemovedComponents);
-    // layer 1 is the scene's own added component.
-    assert_eq!(layers, vec![vec![70 ^ 610], vec![720]]);
+    // Layer 0 keeps the variant's surviving added component (70 ^ 610) and a tombstone for 611
+    // (removed by m_RemovedComponents, preserving its classId so conflict drops are not
+    // resurrected); layer 1 is the scene's own added component.
+    assert_eq!(
+        layers,
+        vec![
+            vec![(Some(70 ^ 610), Some(-1), None), (None, None, Some(114))],
+            vec![(Some(720), Some(-1), None)],
+        ]
+    );
 }
