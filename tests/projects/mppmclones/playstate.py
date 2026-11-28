@@ -91,6 +91,8 @@ def edit_entry_case(label, case, native):
             packages = json.loads(manifest.read_text())
             del packages["dependencies"]["com.unity.multiplayer.playmode"]
             manifest.write_text(json.dumps(packages, indent=2) + "\n")
+            for filename in ("MppmCloneProbe.cs", "MppmCloneProbe.cs.meta"):
+                (project / "Assets/Scripts" / filename).unlink()
             args = ["--scene", "Assets/Scenes/Probe.unity",
                     "--", "--virtual-project-clone", "-editor-mode", "com.unity.mppm.clone"]
         with logpath.open("w") as log:
