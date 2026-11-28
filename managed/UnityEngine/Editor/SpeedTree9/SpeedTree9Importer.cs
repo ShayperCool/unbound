@@ -32,6 +32,7 @@ namespace UnityEditor.SpeedTree.Importer
 
         public SpeedTree9Importer() { }
 
+        [Unbound.EditorFaithful("Unity's SpeedTree 9 override returns true for every type")]
         public override bool SupportsRemappedAssetType(Type type) => true;
 
         /// <summary>The pipeline's SpeedTree 9 shader, else the built-in one.</summary>
