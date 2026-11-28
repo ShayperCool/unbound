@@ -208,7 +208,16 @@ namespace UnityEditor
     {
         const string Default = "platformSettings.[buildTarget=DefaultTexturePlatform].";
 
-        internal static string defaultPlatformName => TextureImporterPlatformSettings.DefaultPlatformName;
+        internal static string defaultPlatformName
+        {
+            [Unbound.ImplementedIn(Compat.TextureImporterLegacyBindingsFamily)]
+            get
+            {
+                if (Compat.TextureImporterLegacyBindingsMeasured) return TextureImporterPlatformSettings.DefaultPlatformName;
+                Stubs.NotImplemented("UnityEditor.TextureImporter.defaultPlatformName");
+                return null;
+            }
+        }
 
         internal static string GetTexturePlatformSerializationName(string platformName) =>
             TextureImporterPlatformSettings.NormalizePlatformName(platformName);
@@ -377,8 +386,21 @@ namespace UnityEditor
         [global::System.Obsolete("Use UnityEditor.TextureImporter.alphaSource instead.")]
         public bool grayscaleToAlpha
         {
-            get => alphaSource == TextureImporterAlphaSource.FromGrayScale;
-            set => alphaSource = value ? TextureImporterAlphaSource.FromGrayScale : TextureImporterAlphaSource.FromInput;
+            [Unbound.ImplementedIn(Compat.TextureImporterLegacyBindingsFamily)]
+            get
+            {
+                if (Compat.TextureImporterLegacyBindingsMeasured) return alphaSource == TextureImporterAlphaSource.FromGrayScale;
+                Stubs.NotImplemented("UnityEditor.TextureImporter.grayscaleToAlpha");
+                return false;
+            }
+            [Unbound.ImplementedIn(Compat.TextureImporterLegacyBindingsFamily)]
+            set
+            {
+                if (Compat.TextureImporterLegacyBindingsMeasured)
+                    alphaSource = value ? TextureImporterAlphaSource.FromGrayScale : TextureImporterAlphaSource.FromInput;
+                else
+                    Stubs.NotImplemented("UnityEditor.TextureImporter.grayscaleToAlpha");
+            }
         }
 
         public SpriteImportMode spriteImportMode
