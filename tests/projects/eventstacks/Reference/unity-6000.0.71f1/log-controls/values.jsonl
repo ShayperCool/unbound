@@ -3,8 +3,11 @@
 {"k":"mixed.error.stack","v":true}
 {"k":"telemetry.inner","v":true}
 {"k":"telemetry.outer","v":true}
+{"k":"runtimeLoaded.independent","v":true}
+{"k":"runtimeLoaded.inner","v":true}
+{"k":"runtimeLoaded.outer","v":true}
 {"k":"full.handler.stack","v":true}
 {"k":"full.tagged.stack","v":true}
 {"k":"worker.error.callbacks","v":64}
-{"k":"worker.error.stacks","v":0}
+{"k":"worker.error.stacks","v":32}
 {"k":"complete","v":true}
