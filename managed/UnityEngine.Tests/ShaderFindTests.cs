@@ -79,6 +79,14 @@ namespace UnityEngine.Tests
             const string fontName = "Tests/ShaderFind/LegacyRuntime";
             const string spriteName = "Tests/ShaderFind/UISprite";
 
+            const string standaloneHiddenA = "Hidden/VideoComposite";
+            const string standaloneHiddenB = "Hidden/Internal-Loading";
+
+            s_PublicCache.Remove(standaloneHiddenA);
+            s_PublicCache.Remove(standaloneHiddenB);
+            if (s_BuiltinCache.Remove(standaloneHiddenA, out var oldA) && oldA != null) Object.DestroyImmediate(oldA);
+            if (s_BuiltinCache.Remove(standaloneHiddenB, out var oldB) && oldB != null) Object.DestroyImmediate(oldB);
+
             BuiltinShaders.ExtraNames[shaderId] = shaderName;
             BuiltinObjects.ExtraClasses[shaderId] = 48;
             BuiltinShaders.DefaultNames[meshId] = meshName;
@@ -104,10 +112,10 @@ namespace UnityEngine.Tests
                     Assert.Null(Shader.Find(nonShader));
                 }
 
-                // When builtin tables are populated, even standalone-hidden names not in the
-                // tables must return null (the installation's resource tables are authoritative).
-                Assert.Null(Shader.Find("Hidden/Internal-Clear"));
-                Assert.Null(Shader.Find("Hidden/DoesNotExist"));
+                // When builtin tables are populated, standalone-hidden names absent from the
+                // populated tables must return null rather than falling back to s_StandaloneRuntimeHidden.
+                Assert.Null(Shader.Find(standaloneHiddenA));
+                Assert.Null(Shader.Find(standaloneHiddenB));
             }
             finally
             {
@@ -122,6 +130,8 @@ namespace UnityEngine.Tests
                 BuiltinShaders.ExtraNames.Remove(spriteId);
                 BuiltinObjects.ExtraClasses.Remove(spriteId);
                 s_PublicCache.Remove(shaderName);
+                s_PublicCache.Remove(standaloneHiddenA);
+                s_PublicCache.Remove(standaloneHiddenB);
                 if (s_BuiltinCache.Remove(shaderName, out var s) && s != null)
                     Object.DestroyImmediate(s);
             }

@@ -946,13 +946,15 @@ namespace Unbound.Runtime
         static readonly Dictionary<string, UnityEngine.Shader> s_InternalShaders = new Dictionary<string, UnityEngine.Shader>();
 
         /// <summary>Unity runtime hidden shaders available in standalone managed unit tests when no
-        /// installation resource tables (<see cref="ExtraNames"/> / <see cref="DefaultNames"/>) are
-        /// loaded. Never includes Editor-only shaders (<c>Hidden/Preview*</c>,
-        /// <c>Hidden/Editor Gizmo*</c>, <c>Hidden/OpaqueSelection</c>, <c>Hidden/Internal-Clear</c>)
-        /// or synthetic Unbound shaders.</summary>
+        /// bundled built-in resource tables (<see cref="ExtraNames"/> / <see cref="DefaultNames"/>)
+        /// are loaded. Never includes Editor-only shaders (<c>Hidden/Preview*</c>,
+        /// <c>Hidden/Editor Gizmo*</c>, <c>Hidden/OpaqueSelection</c>) or synthetic Unbound shaders
+        /// (note: Unity's built-in clear shader is <c>Hidden/InternalClear</c>, not the
+        /// non-existent hyphenated <c>Hidden/Internal-Clear</c>).</summary>
         static readonly HashSet<string> s_StandaloneRuntimeHidden = new HashSet<string>(StringComparer.Ordinal)
         {
             "Hidden/InternalErrorShader",
+            "Hidden/InternalClear",
             "Hidden/Internal-Colored",
             "Hidden/Internal-Loading",
             "Hidden/FrameDebuggerRenderTargetDisplay",
@@ -1000,14 +1002,29 @@ namespace Unbound.Runtime
         static bool TryGetLocation(string name, out string guid, out long fileId)
         {
             int shaderClass = EngineTypes.EngineClassIdOf(typeof(UnityEngine.Shader));
-            foreach (var (names, classes, tableGuid) in new[] { (ExtraNames, BuiltinObjects.ExtraClasses, ExtraGuid), (DefaultNames, BuiltinObjects.DefaultClasses, DefaultGuid) })
-                foreach (var pair in names)
-                    if (pair.Value == name && (!classes.TryGetValue(pair.Key, out var classId) || classId == shaderClass))
-                    {
-                        (guid, fileId) = (tableGuid, pair.Key);
-                        return true;
-                    }
+            if (TryFindInTable(ExtraNames, BuiltinObjects.ExtraClasses, shaderClass, name, out fileId))
+            {
+                guid = ExtraGuid;
+                return true;
+            }
+            if (TryFindInTable(DefaultNames, BuiltinObjects.DefaultClasses, shaderClass, name, out fileId))
+            {
+                guid = DefaultGuid;
+                return true;
+            }
             (guid, fileId) = (null, 0);
+            return false;
+        }
+
+        static bool TryFindInTable(Dictionary<long, string> names, Dictionary<long, int> classes, int shaderClass, string name, out long fileId)
+        {
+            foreach (var pair in names)
+                if (pair.Value == name && (!classes.TryGetValue(pair.Key, out var classId) || classId == shaderClass))
+                {
+                    fileId = pair.Key;
+                    return true;
+                }
+            fileId = 0;
             return false;
         }
 

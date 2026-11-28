@@ -1,4 +1,8 @@
 {
   "commands": ["python3 tests/projects/uitkvector/run.py gate"],
-  "summary": "uitkvector: .*"
+  "summary": "uitkvector: .*",
+  "engine_paths": [
+    "managed/UnityEngine/UIElements/Rendering/PanelRendering.cs",
+    "managed/UnityEngine/Graphics/Shader.cs"
+  ]
 }

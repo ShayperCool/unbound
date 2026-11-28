@@ -12,6 +12,7 @@ namespace UnityEngine
         static readonly List<MonoBehaviour> s_Scripts = new List<MonoBehaviour>();
         static readonly HashSet<MonoBehaviour> s_Tracked = new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
         static Material s_Lit, s_Wire;
+        static bool s_LitMissing, s_WireMissing;
         static Mesh s_Cube, s_Sphere, s_Edges, s_Line;
 
         internal static void Refresh()
@@ -28,6 +29,7 @@ namespace UnityEngine
             Object.DestroyImmediate(s_Cube); Object.DestroyImmediate(s_Sphere); Object.DestroyImmediate(s_Edges); Object.DestroyImmediate(s_Line);
             Object.DestroyImmediate(s_Lit); Object.DestroyImmediate(s_Wire);
             s_Cube = s_Sphere = s_Edges = s_Line = null; s_Lit = s_Wire = null;
+            s_LitMissing = s_WireMissing = false;
         }
 
         internal static void Track(MonoBehaviour script)
@@ -84,10 +86,12 @@ namespace UnityEngine
             var material = wire ? s_Wire : s_Lit;
             if (material == null)
             {
+                if (wire ? s_WireMissing : s_LitMissing) return;
                 string shaderName = wire ? "Hidden/Editor Gizmo" : "Hidden/Editor Gizmo Lit";
                 var gizmoShader = Unbound.Runtime.BuiltinShaders.Internal(shaderName);
                 if (gizmoShader == null)
                 {
+                    if (wire) s_WireMissing = true; else s_LitMissing = true;
                     Unbound.Runtime.Stubs.Ignored("Gizmos.Draw", $"the Editor gizmo shader '{shaderName}' is not available");
                     return;
                 }
