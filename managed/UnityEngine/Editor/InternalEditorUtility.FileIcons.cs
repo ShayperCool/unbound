@@ -28,29 +28,38 @@ namespace UnityEditorInternal
             // The suffix starts at the last dot in the supplied string. Its casing follows the current culture.
             string extension = dot < 0 ? "" : fileName[(dot + 1)..].ToLower();
             var type = FileIconType(extension);
-            if ((extension == "asset" || type == typeof(VideoClip))
-                && AssetDatabase.AssetPathToGUID(fileName, AssetPathToGUIDOptions.OnlyExistingAssets).Length != 0)
+            if (extension == "asset" || type == typeof(VideoClip))
             {
-                Stubs.NotImplemented(apiPrefix + method + ": per-asset cached icons");
-                return null;
+                MainThreadCheck.Check("GetCachedIcon");
+                if (AssetDatabase.AssetPathToGUID(fileName, AssetPathToGUIDOptions.OnlyExistingAssets).Length != 0)
+                {
+                    Stubs.NotImplemented(apiPrefix + method + ": per-asset cached icons");
+                    return null;
+                }
             }
 
-            var icon = type != null ? EditorIcons.OwnClassIcon(type) : EditorGUIUtility.FindTexture(FileIconName(extension));
-            return icon ?? (useDefault ? EditorIcons.OwnClassIcon(typeof(DefaultAsset)) : null);
+            var (name, classResource) = FileIconName(extension);
+            if (type != null || classResource) MainThreadCheck.Check("FindTextureByType");
+            else if (name != null) MainThreadCheck.Check("FindTextureByName");
+            var icon = type != null ? EditorIcons.OwnClassIcon(type) : EditorGUIUtility.FindTexture(name);
+            if (icon != null || !useDefault) return icon;
+
+            MainThreadCheck.Check("FindTextureByType");
+            return EditorIcons.OwnClassIcon(typeof(DefaultAsset));
         }
 
-        static string FileIconName(string extension) => extension switch
+        static (string Name, bool ClassResource) FileIconName(string extension) => extension switch
         {
-            "asset" => "GameManager Icon",
-            "asmdef" or "asmref" => "unityeditorinternal/AssemblyDefinitionAsset Icon",
-            "cginc" => "CGProgram Icon",
-            "cs" => "cs Script Icon",
-            "dll" => "Assembly Icon",
-            "meta" => "MetaFile Icon",
-            "mixer" => "unityeditor/audio/AudioMixerController Icon",
-            "prefab" => "Prefab Icon",
-            "scenetemplate" => "UnityEditor/SceneTemplate/SceneTemplateAsset Icon",
-            _ => null,
+            "asset" => ("GameManager Icon", false),
+            "asmdef" or "asmref" => ("unityeditorinternal/AssemblyDefinitionAsset Icon", true),
+            "cginc" => ("CGProgram Icon", false),
+            "cs" => ("cs Script Icon", false),
+            "dll" => ("Assembly Icon", false),
+            "meta" => ("MetaFile Icon", false),
+            "mixer" => ("unityeditor/audio/AudioMixerController Icon", true),
+            "prefab" => ("Prefab Icon", false),
+            "scenetemplate" => ("UnityEditor/SceneTemplate/SceneTemplateAsset Icon", false),
+            _ => default,
         };
 
         static System.Type FileIconType(string extension) => extension switch

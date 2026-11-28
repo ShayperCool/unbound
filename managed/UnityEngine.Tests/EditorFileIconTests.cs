@@ -28,6 +28,7 @@ namespace UnityEngine.Tests
         public void IndexedPathsReportUnavailableCachedIcons(bool useDefault, string path)
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
             using var listing = AssetDatabase.ListForTests("""
                 [
                   {"guid":"10000000000000000000000000000001","path":"Assets/A.asset","kind":"asset","importer":"NativeFormatImporter","labels":[]},
