@@ -48,6 +48,58 @@ namespace UnityEditor
             return IsScriptObject(obj) ? "MonoBehaviour" : obj.GetType().Name;
         }
 
+        /// <summary>Drag-and-drop title for an object: <c>"Nothing Selected"</c> for null/destroyed,
+        /// else <c>"{name} ({className})"</c> (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/editorutils names.dnd.*).</summary>
+        public static string GetDragAndDropTitle(Object obj)
+        {
+            if (obj == null) return "Nothing Selected";
+            return obj.name + " (" + GetClassName(obj) + ")";
+        }
+
+        /// <summary>Renames an object: a component renames its GameObject, a persistent main asset
+        /// renames its file via <see cref="AssetDatabase.RenameAsset"/>, and any other live object
+        /// (including sub-assets) updates its <see cref="Object.name"/> (matches the Unity
+        /// 6000.0.71f1 Editor, tests/projects/editorutils names.smart.*).</summary>
+        public static void SetNameSmart(Object obj, string name)
+        {
+            if (obj == null) return;
+            var targetName = name ?? "";
+            if (obj is Component comp)
+            {
+                var go = comp.gameObject;
+                if (go != null) go.name = targetName;
+                return;
+            }
+            if (AssetDatabase.IsMainAsset(obj))
+            {
+                var path = AssetDatabase.GetAssetPath(obj);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    AssetDatabase.RenameAsset(path, targetName);
+                    return;
+                }
+            }
+            obj.name = targetName;
+        }
+
+        internal static void SetNameSmartWithInstanceID(int instanceID, string name)
+        {
+            if (instanceID == 0) return;
+            SetNameSmart(EditorUtility.InstanceIDToObject(instanceID), name);
+        }
+
+        /// <summary>Returns <paramref name="name"/> when absent from <paramref name="existingNames"/>,
+        /// else appends/increments the suffix of the project's naming scheme (matches the Unity
+        /// 6000.0.71f1 Editor, tests/projects/editorutils names.unique.*).</summary>
+        public static string GetUniqueName(string[] existingNames, string name)
+        {
+            var key = name ?? "";
+            if (existingNames == null || existingNames.Length == 0) return key;
+            var taken = new HashSet<string>(existingNames, StringComparer.Ordinal);
+            return GameObjectUtility.UniqueName(taken, key);
+        }
+
         static string ObjectTypeName(Object o, bool multiObjectEditing)
         {
             if (o is GameObject) return o.name;

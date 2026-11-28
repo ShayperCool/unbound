@@ -1,14 +1,117 @@
+using System;
+using System.Collections;
 using System.Collections.Generic;
 
 namespace UnityEditor
 {
+    /// <summary>Array helpers (matches Unity's Editor/Mono/ArrayUtility.cs and the Unity 6000.0.71f1
+    /// Editor, tests/projects/editorutils array.*).</summary>
     public static partial class ArrayUtility
     {
-        /// <summary>Whether the array holds the item (Unity's own C#, Editor/Mono/ArrayUtility.cs).</summary>
+        public static void Add<T>(ref T[] array, T item)
+        {
+            Array.Resize(ref array, array.Length + 1);
+            array[array.Length - 1] = item;
+        }
+
+        public static bool ArrayEquals<T>(T[] lhs, T[] rhs)
+        {
+            if (lhs == null || rhs == null)
+                return lhs == rhs;
+            if (lhs.Length != rhs.Length)
+                return false;
+            for (int i = 0; i < lhs.Length; i++)
+            {
+                if (!lhs[i].Equals(rhs[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        public static bool ArrayReferenceEquals<T>(T[] lhs, T[] rhs)
+        {
+            if (lhs == null || rhs == null)
+                return lhs == rhs;
+            if (lhs.Length != rhs.Length)
+                return false;
+            for (int i = 0; i < lhs.Length; i++)
+            {
+                if (!object.ReferenceEquals(lhs[i], rhs[i]))
+                    return false;
+            }
+            return true;
+        }
+
+        public static void AddRange<T>(ref T[] array, T[] items)
+        {
+            int size = array.Length;
+            Array.Resize(ref array, array.Length + items.Length);
+            for (int i = 0; i < items.Length; i++)
+                array[size + i] = items[i];
+        }
+
+        public static void Insert<T>(ref T[] array, int index, T item)
+        {
+            ArrayList a = new ArrayList();
+            a.AddRange(array);
+            a.Insert(index, item);
+            array = a.ToArray(typeof(T)) as T[];
+        }
+
+        public static void Remove<T>(ref T[] array, T item)
+        {
+            List<T> newList = new List<T>(array);
+            newList.Remove(item);
+            array = newList.ToArray();
+        }
+
+        public static List<T> FindAll<T>(T[] array, Predicate<T> match)
+        {
+            List<T> list = new List<T>(array);
+            return list.FindAll(match);
+        }
+
+        public static T Find<T>(T[] array, Predicate<T> match)
+        {
+            List<T> list = new List<T>(array);
+            return list.Find(match);
+        }
+
+        public static int FindIndex<T>(T[] array, Predicate<T> match)
+        {
+            List<T> list = new List<T>(array);
+            return list.FindIndex(match);
+        }
+
+        public static int IndexOf<T>(T[] array, T value)
+        {
+            List<T> list = new List<T>(array);
+            return list.IndexOf(value);
+        }
+
+        public static int LastIndexOf<T>(T[] array, T value)
+        {
+            List<T> list = new List<T>(array);
+            return list.LastIndexOf(value);
+        }
+
+        public static void RemoveAt<T>(ref T[] array, int index)
+        {
+            List<T> list = new List<T>(array);
+            list.RemoveAt(index);
+            array = list.ToArray();
+        }
+
         public static bool Contains<T>(T[] array, T item)
         {
             List<T> list = new List<T>(array);
             return list.Contains(item);
+        }
+
+        public static void Clear<T>(ref T[] array)
+        {
+            Array.Clear(array, 0, array.Length);
+            Array.Resize(ref array, 0);
         }
     }
 

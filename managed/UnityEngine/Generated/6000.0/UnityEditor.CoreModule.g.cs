@@ -1835,22 +1835,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public AreaManipulator(global::UnityEngine.GUIStyle style) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AreaManipulator.ctor"); }
         [global::Unbound.Stub] public void OnGUI(global::UnityEngine.Rect widgetRect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AreaManipulator.OnGUI"); }
     }
-    unsafe static partial class ArrayUtility
-    {
-        [global::Unbound.Stub] public static void Add<T>(ref T[] array, T item) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.Add"); }
-        [global::Unbound.Stub] public static bool ArrayEquals<T>(T[] lhs, T[] rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.ArrayEquals"); return default; }
-        [global::Unbound.Stub] public static bool ArrayReferenceEquals<T>(T[] lhs, T[] rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.ArrayReferenceEquals"); return default; }
-        [global::Unbound.Stub] public static void AddRange<T>(ref T[] array, T[] items) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.AddRange"); }
-        [global::Unbound.Stub] public static void Insert<T>(ref T[] array, int index, T item) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.Insert"); }
-        [global::Unbound.Stub] public static void Remove<T>(ref T[] array, T item) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.Remove"); }
-        [global::Unbound.Stub] public static global::System.Collections.Generic.List<T> FindAll<T>(T[] array, global::System.Predicate<T> match) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.FindAll"); return new global::System.Collections.Generic.List<T>(); }
-        [global::Unbound.Stub] public static T Find<T>(T[] array, global::System.Predicate<T> match) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.Find"); return default; }
-        [global::Unbound.Stub] public static int FindIndex<T>(T[] array, global::System.Predicate<T> match) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.FindIndex"); return default; }
-        [global::Unbound.Stub] public static int IndexOf<T>(T[] array, T value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.IndexOf"); return default; }
-        [global::Unbound.Stub] public static int LastIndexOf<T>(T[] array, T value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.LastIndexOf"); return default; }
-        [global::Unbound.Stub] public static void RemoveAt<T>(ref T[] array, int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.RemoveAt"); }
-        [global::Unbound.Stub] public static void Clear<T>(ref T[] array) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ArrayUtility.Clear"); }
-    }
     [global::Unbound.Stub]
     internal unsafe partial class ArtifactBrowserPostProcessor : global::UnityEditor.AssetPostprocessor
     {
@@ -9402,29 +9386,13 @@ namespace UnityEditor
     }
     unsafe partial class GameObjectUtility
     {
-        [global::Unbound.Stub] public static void SetStaticEditorFlags(global::UnityEngine.GameObject go, global::UnityEditor.StaticEditorFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.SetStaticEditorFlags"); }
-        [global::Unbound.Stub] public static bool AreStaticEditorFlagsSet(global::UnityEngine.GameObject go, global::UnityEditor.StaticEditorFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.AreStaticEditorFlagsSet"); return default; }
         [global::Unbound.Stub] internal static string GetFirstItemPathAfterGameObjectCreationMenuItems() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetFirstItemPathAfterGameObjectCreationMenuItems"); return default; }
-        [global::Unbound.Stub] internal static bool ContainsStatic(global::UnityEngine.GameObject[] objects) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.ContainsStatic"); return default; }
-        [global::Unbound.Stub] internal static bool ContainsMainStageGameObjects(global::UnityEngine.GameObject[] objects) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.ContainsMainStageGameObjects"); return default; }
-        [global::Unbound.Stub] internal static bool HasChildren(global::System.Collections.Generic.IEnumerable<global::UnityEngine.GameObject> gameObjects) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.HasChildren"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.GameObjectUtility.ShouldIncludeChildren DisplayUpdateChildrenDialogIfNeeded(global::System.Collections.Generic.IEnumerable<global::UnityEngine.GameObject> gameObjects, string title, string message) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.DisplayUpdateChildrenDialogIfNeeded"); return default; }
-        [global::Unbound.Stub] public static void SetParentAndAlign(global::UnityEngine.GameObject child, global::UnityEngine.GameObject parent) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.SetParentAndAlign"); }
         [global::Unbound.Stub] internal static void SetDefaultParentForNewObject(global::UnityEngine.GameObject gameObject, global::UnityEngine.Transform parent = null, bool align = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.SetDefaultParentForNewObject"); }
         [global::Unbound.Stub] public static int GetMonoBehavioursWithMissingScriptCount(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetMonoBehavioursWithMissingScriptCount"); return default; }
         [global::Unbound.Stub] public static int RemoveMonoBehavioursWithMissingScript(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.RemoveMonoBehavioursWithMissingScript"); return default; }
-        [global::Unbound.Stub] public static ulong ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(ulong sceneCullingMask, global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext"); return default; }
-        [global::Unbound.Stub] internal static bool IsPrefabInstanceHiddenForInContextEditing(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.IsPrefabInstanceHiddenForInContextEditing"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.GameObject[] DuplicateGameObjects(global::UnityEngine.GameObject[] gameObjects) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.DuplicateGameObjects"); return global::System.Array.Empty<global::UnityEngine.GameObject>(); }
         [global::Unbound.Stub] public static global::UnityEngine.GameObject DuplicateGameObject(global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.DuplicateGameObject"); return default; }
-        [global::System.Obsolete("GetNavMeshArea has been deprecated. To relate a GameObject to an area type and retrieve their relation later, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources().")] [global::Unbound.Stub] public static int GetNavMeshArea(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetNavMeshArea"); return default; }
-        [global::System.Obsolete("SetNavMeshArea has been deprecated. To relate a GameObject to an area type, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources().")] [global::Unbound.Stub] public static void SetNavMeshArea(global::UnityEngine.GameObject go, int areaIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.SetNavMeshArea"); }
-        [global::System.Obsolete("GetNavMeshAreaFromName has been deprecated. Use NavMesh.GetAreaFromName instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaFromName(*)")] [global::Unbound.Stub] public static int GetNavMeshAreaFromName(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetNavMeshAreaFromName"); return default; }
-        [global::System.Obsolete("GetNavMeshAreaNames has been deprecated. Use NavMesh.GetAreaNames instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaNames()")] [global::Unbound.Stub] public static string[] GetNavMeshAreaNames() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetNavMeshAreaNames"); return global::System.Array.Empty<string>(); }
-        [global::System.Obsolete("GetNavMeshLayer has been deprecated. To relate a GameObject to an area type and retrieve their relation later, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources(). (UnityUpgradable) -> GetNavMeshArea(*)")] [global::Unbound.Stub] public static int GetNavMeshLayer(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetNavMeshLayer"); return default; }
-        [global::System.Obsolete("SetNavMeshLayer has been deprecated. To relate a GameObject to an area type, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources(). (UnityUpgradable) -> SetNavMeshArea(*)")] [global::Unbound.Stub] public static void SetNavMeshLayer(global::UnityEngine.GameObject go, int areaIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.SetNavMeshLayer"); }
-        [global::System.Obsolete("GetNavMeshLayerFromName has been deprecated. Use NavMesh.GetAreaFromName instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaFromName(*)")] [global::Unbound.Stub] public static int GetNavMeshLayerFromName(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetNavMeshLayerFromName"); return default; }
-        [global::System.Obsolete("GetNavMeshLayerNames has been deprecated. Use NavMesh.GetAreaNames instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaNames()")] [global::Unbound.Stub] public static string[] GetNavMeshLayerNames() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetNavMeshLayerNames"); return global::System.Array.Empty<string>(); }
         internal enum ShouldIncludeChildren
         {
             HasNoChildren = -1,
@@ -14791,13 +14759,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public int m_GridSize;
         [global::Unbound.Stub] public void OnAwake() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ObjectListAreaState.OnAwake"); }
         [global::Unbound.Stub] public ObjectListAreaState() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ObjectListAreaState.ctor"); }
-    }
-    unsafe partial class ObjectNames
-    {
-        [global::Unbound.Stub] public static string GetDragAndDropTitle(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ObjectNames.GetDragAndDropTitle"); return default; }
-        [global::Unbound.Stub] public static void SetNameSmart(global::UnityEngine.Object obj, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ObjectNames.SetNameSmart"); }
-        [global::Unbound.Stub] internal static void SetNameSmartWithInstanceID(int instanceID, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ObjectNames.SetNameSmartWithInstanceID"); }
-        [global::Unbound.Stub] public static string GetUniqueName(string[] existingNames, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ObjectNames.GetUniqueName"); return default; }
     }
     [global::Unbound.Stub]
     internal unsafe partial class ObjectPreviewPopup : global::UnityEditor.PopupWindowContent

@@ -411,8 +411,9 @@ namespace UnityEngine.AI
         public static int GetAreaFromName(string areaName)
         {
             NavMeshAreas.Ensure();
+            var target = areaName ?? "";
             for (int i = 0; i < 32; i++)
-                if (!string.IsNullOrEmpty(NavMeshAreas.Names[i]) && NavMeshAreas.Names[i] == areaName) return i;
+                if ((NavMeshAreas.Names[i] ?? "") == target) return i;
             return -1;
         }
 
