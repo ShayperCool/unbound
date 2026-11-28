@@ -52,7 +52,7 @@ static class ProviderProbe
         var root = new VisualElement();
         provider.activateHandler = (search, element) =>
             events.Add($"activate:{search}:{ReferenceEquals(root, element)}:{provider.settingsEditor.target.name}");
-        provider.deactivateHandler = () => events.Add("deactivate:" + (provider.settingsEditor == null));
+        provider.deactivateHandler = () => events.Add("deactivate:" + (provider.settingsEditor is null));
         provider.OnActivate("first", root);
         var old = provider.settingsEditor;
         Add("enable.firstTarget", ReferenceEquals(old.target, target));
@@ -61,7 +61,7 @@ static class ProviderProbe
         var held = provider.settingsEditor;
         provider.OnDeactivate();
         provider.OnDeactivate();
-        Add("disable.destroyed", (held == null) + "|" + (provider.settingsEditor == null));
+        Add("disable.destroyed", (held == null) + "|" + (provider.settingsEditor is null));
         Add("lifecycle.trace", string.Join(",", events));
         Add("disable.targetSurvived", target != null);
         var failingProvider = new AssetSettingsProvider("Project/Failure",
@@ -83,7 +83,9 @@ static class ProviderProbe
         var empty = new AssetSettingsProvider("Project/Empty", (Func<Editor>)null);
         Read("null.creator", () => empty.OnActivate("", root));
         Add("null.creatorEmpty", empty.settingsEditor == null);
-        Read("null.getter", () => new AssetSettingsProvider("Project/Null", (Func<Object>)null).OnActivate("", root));
+        AssetSettingsProvider nullGetter = null;
+        Read("null.getter.construct", () => nullGetter = new AssetSettingsProvider("Project/Null", (Func<Object>)null));
+        Read("null.getter", () => nullGetter.OnActivate("", root));
         Read("null.path", () => new AssetSettingsProvider(null, (Func<Editor>)null));
 
         void ReadTarget(string name, AssetSettingsProvider p)
