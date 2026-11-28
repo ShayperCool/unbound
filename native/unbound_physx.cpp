@@ -46,7 +46,7 @@ using namespace physx;
 #endif
 
 // The version of this API; the managed side checks it.
-#define UA3_VERSION 20
+#define UA3_VERSION 21
 
 struct ua3_scene_def
 {
@@ -498,6 +498,7 @@ struct World
 	std::map<std::pair<PxShape*, PxShape*>, std::vector<ua3_contact>> contacts;
 	std::vector<std::pair<uint64_t, float>> broken; // joints broken in the last step, with the force
 	std::vector<struct Vehicle*> vehicles;
+	std::vector<PxArticulationReducedCoordinate*> articulations;
 	PxBatchQuery* wheelQuery = nullptr;
 	std::vector<PxRaycastQueryResult> wheelResults;
 	std::vector<PxRaycastHit> wheelHits;
@@ -1192,6 +1193,23 @@ UA3_API void ua3_actor_velocity( const PxRigidActor* actor, ua3_vec3* linear, ua
 	*angular = ua3_vec3( body != nullptr ? body->getAngularVelocity() : PxVec3( 0.0f ) );
 }
 
+static void release_articulation( World* world, PxArticulationReducedCoordinate* tree )
+{
+	std::vector<PxArticulationLink*> links( tree->getNbLinks() );
+	tree->getLinks( links.data(), static_cast<PxU32>( links.size() ) );
+	for ( PxArticulationLink* link : links )
+	{
+		std::vector<PxShape*> shapes( link->getNbShapes() );
+		link->getShapes( shapes.data(), static_cast<PxU32>( shapes.size() ) );
+		for ( PxShape* shape : shapes )
+		{
+			forget_shape( world, shape );
+		}
+		s_bodies.erase( link );
+	}
+	tree->release();
+}
+
 UA3_API void ua3_world_destroy( uint32_t id )
 {
 	World* world = world_of( id );
@@ -1204,6 +1222,10 @@ UA3_API void ua3_world_destroy( uint32_t id )
 		release_vehicle( world->vehicles.back() );
 	}
 	release_controllers( world );
+	for ( auto* tree : world->articulations )
+	{
+		release_articulation( world, tree );
+	}
 	if ( world->wheelQuery != nullptr )
 	{
 		world->wheelQuery->release();
@@ -1406,6 +1428,123 @@ struct ua3_body_def
 	int isAwake;
 	int isBullet;
 };
+
+struct ua3_articulation_link_def
+{
+	ua3_vec3 position;
+	ua3_quat rotation;
+	ua3_vec3 childAnchorPosition;
+	ua3_quat childAnchorRotation;
+	ua3_vec3 parentAnchorPosition;
+	ua3_quat parentAnchorRotation;
+	float mass;
+	float linearDamping;
+	float angularDamping;
+	int32_t parent;
+	int32_t jointType;
+	int32_t useGravity;
+	uint32_t motions; // two bits per PxArticulationAxis
+};
+static_assert( sizeof( ua3_articulation_link_def ) == 112, "articulation link ABI" );
+
+UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_link_def* definitions,
+										uint32_t count, int fixedBase, uint32_t positionIterations,
+										uint32_t velocityIterations, uint64_t* handles )
+{
+	// PhysX reduced-coordinate trees support up to 64 links, including the root.
+	constexpr uint32_t maxLinks = 64;
+	World* world = world_of( id );
+	if ( world == nullptr || count == 0 || count > maxLinks )
+	{
+		return 0;
+	}
+	auto* tree = s_physics->createArticulationReducedCoordinate();
+	if ( tree == nullptr )
+	{
+		return 0;
+	}
+	tree->setArticulationFlag( PxArticulationFlag::eFIX_BASE, fixedBase != 0 );
+	tree->setSolverIterationCounts( positionIterations, velocityIterations );
+	PxArticulationLink* links[maxLinks]{};
+	for ( uint32_t i = 0; i < count; ++i )
+	{
+		const auto& def = definitions[i];
+		if ( ( i != 0 && ( def.parent < 0 || static_cast<uint32_t>( def.parent ) >= i ) ) ||
+			 def.jointType < PxArticulationJointType::eFIX || def.jointType > PxArticulationJointType::eSPHERICAL )
+		{
+			tree->release();
+			return 0;
+		}
+		PxArticulationLink* parent = i == 0 ? nullptr : links[def.parent];
+		auto* link = tree->createLink( parent, PxTransform( def.position, def.rotation ) );
+		if ( link == nullptr )
+		{
+			tree->release();
+			return 0;
+		}
+		links[i] = link;
+		link->setMass( def.mass );
+		link->setLinearDamping( def.linearDamping );
+		link->setAngularDamping( def.angularDamping );
+		link->setActorFlag( PxActorFlag::eDISABLE_GRAVITY, def.useGravity == 0 );
+		if ( parent == nullptr )
+		{
+			continue;
+		}
+		auto* joint = static_cast<PxArticulationJointReducedCoordinate*>( link->getInboundJoint() );
+		joint->setParentPose( PxTransform( def.parentAnchorPosition, def.parentAnchorRotation ) );
+		joint->setChildPose( PxTransform( def.childAnchorPosition, def.childAnchorRotation ) );
+		joint->setJointType( static_cast<PxArticulationJointType::Enum>( def.jointType ) );
+		for ( unsigned axis = 0; axis < PxArticulationAxis::eCOUNT; ++axis )
+		{
+			unsigned motion = ( def.motions >> ( axis * 2 ) ) & 3;
+			if ( motion != PxArticulationMotion::eLOCKED )
+			{
+				joint->setMotion( static_cast<PxArticulationAxis::Enum>( axis ),
+								  static_cast<PxArticulationMotion::Enum>( motion ) );
+			}
+		}
+	}
+	world->scene->addArticulation( *tree );
+	if ( tree->getScene() != world->scene )
+	{
+		tree->release();
+		return 0;
+	}
+	world->articulations.push_back( tree );
+	for ( uint32_t i = 0; i < count; ++i )
+	{
+		s_bodies.insert( links[i] );
+		handles[i] = pack( links[i] );
+	}
+	return pack( tree );
+}
+
+UA3_API void ua3_articulation_destroy( uint32_t id, uint64_t handle )
+{
+	World* world = world_of( id );
+	if ( world == nullptr )
+	{
+		return;
+	}
+	auto* tree = reinterpret_cast<PxArticulationReducedCoordinate*>( static_cast<uintptr_t>( handle ) );
+	auto found = std::find( world->articulations.begin(), world->articulations.end(), tree );
+	if ( found != world->articulations.end() )
+	{
+		world->articulations.erase( found );
+		release_articulation( world, tree );
+	}
+}
+
+UA3_API void ua3_articulation_link_mass( uint64_t handle, float mass )
+{
+	auto* actor = body_of( handle );
+	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+	if ( link != nullptr )
+	{
+		PxRigidBodyExt::setMassAndUpdateInertia( *link, mass );
+	}
+}
 
 UA3_API uint64_t ua3_body_create( uint32_t id, const ua3_body_def* def )
 {

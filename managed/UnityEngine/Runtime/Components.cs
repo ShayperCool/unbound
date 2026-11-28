@@ -425,6 +425,7 @@ namespace Unbound.Runtime
             // At its kept world pose, before its messages, its 2D bodies and colliders go to the new
             // scene's physics scene (the 3D ones move at the next physics access).
             if (sceneChanged) Unbound.Runtime.Physics2DWorld.SceneMembershipChanged();
+            PhysicsWorld.ArticulationHierarchyChanged();
 
             // Renderers that changed canvas lose their depth at once (tests/projects/uidepth).
             Unbound.Runtime.CanvasSystem.ReleaseDepths(t);

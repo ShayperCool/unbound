@@ -28,7 +28,7 @@ namespace Unbound.Runtime
     /// reported only there, and only by its PhysicsScene.Simulate. Everything else is in the default
     /// physics scene, whose behaviour is expected to be unchanged (not yet measured).
     /// </summary>
-    internal static unsafe class PhysicsWorld
+    internal static unsafe partial class PhysicsWorld
     {
         static readonly List<Unity.Jobs.JobHandle> s_QueryJobs = new List<Unity.Jobs.JobHandle>();
         internal static void TrackQueryJob(Unity.Jobs.JobHandle handle) => s_QueryJobs.Add(handle);
@@ -79,6 +79,9 @@ namespace Unbound.Runtime
             internal bool SelectiveContactReports;
             internal bool AttachmentDirty;
             internal readonly List<Rigidbody> Rigidbodies = new List<Rigidbody>();
+            internal readonly List<ArticulationBody> Articulations = new List<ArticulationBody>();
+            internal Dictionary<ArticulationBody, ArticulationTree> ArticulationTrees = new Dictionary<ArticulationBody, ArticulationTree>();
+            internal bool ArticulationsDirty, ArticulationMassDirty;
             internal readonly HashSet<Rigidbody> InitiallyKinematic = new HashSet<Rigidbody>();
             internal readonly List<Collider> Colliders = new List<Collider>();
             internal readonly Dictionary<(PairKey Colliders, bool Trigger), Pair> Pairs = new Dictionary<(PairKey, bool), Pair>();
@@ -203,6 +206,7 @@ namespace Unbound.Runtime
             {
                 foreach (var rb in s_Rigidbodies.ToArray()) Remove(rb);
                 foreach (var c in s_Colliders.ToArray()) Remove(c);
+                ClearArticulations(space);
                 // During a step's callbacks the native reports being delivered are the world's:
                 // it goes once the step has ended.
                 if (s_World != 0)
@@ -241,10 +245,11 @@ namespace Unbound.Runtime
         static void Migrate()
         {
             List<Rigidbody> bodies = null;
+            List<ArticulationBody> articulations = null;
             List<Collider> colliders = null;
             Collect(s_Default);
             for (int i = 0; i < s_Locals.Count; i++) Collect(s_Locals[i]);
-            if (bodies == null && colliders == null) return;
+            if (bodies == null && colliders == null && articulations == null) return;
             // Leave the old physics scene (a body takes its shapes along), then join the new one
             // as an activation does: at the current transform, keeping the body's linear and
             // angular velocity (measured: tests/projects/localphysics `p3.into.*`,
@@ -252,6 +257,11 @@ namespace Unbound.Runtime
             // physics access) is Unbound's, not measured.
             if (bodies != null) foreach (var rb in bodies) Remove(rb);
             if (colliders != null) foreach (var c in colliders) Remove(c);
+            if (articulations != null)
+            {
+                foreach (var body in articulations) Remove(body);
+                foreach (var body in articulations) Add(body);
+            }
             if (bodies != null) foreach (var rb in bodies) Add(rb);
             if (colliders != null) foreach (var c in colliders) Add(c);
 
@@ -264,6 +274,9 @@ namespace Unbound.Runtime
                     if (ReferenceEquals(SpaceOf(rb.m_GameObject), space)) rb.m_SceneHandle = scene;
                     else (bodies ??= new List<Rigidbody>()).Add(rb);
                 }
+                foreach (var body in space.Articulations)
+                    if (!ReferenceEquals(SpaceOf(body.m_GameObject), space))
+                        (articulations ??= new List<ArticulationBody>()).Add(body);
                 foreach (var c in space.Colliders)
                 {
                     int scene = c.m_GameObject.m_Scene.Value;
@@ -286,9 +299,9 @@ namespace Unbound.Runtime
         {
             get
             {
-                if (s_Default.Colliders.Count > 0 || s_Default.Rigidbodies.Count > 0) return true;
+                if (s_Default.Colliders.Count > 0 || s_Default.Rigidbodies.Count > 0 || s_Default.Articulations.Count > 0) return true;
                 foreach (var space in s_Locals)
-                    if (space.Colliders.Count > 0 || space.Rigidbodies.Count > 0) return true;
+                    if (space.Colliders.Count > 0 || space.Rigidbodies.Count > 0 || space.Articulations.Count > 0) return true;
                 return false;
             }
         }
@@ -299,7 +312,7 @@ namespace Unbound.Runtime
         internal static bool IsEmpty(Space space)
         {
             SceneMembershipChanged();
-            return space.Rigidbodies.Count == 0 && space.Colliders.Count == 0;
+            return space.Rigidbodies.Count == 0 && space.Colliders.Count == 0 && space.Articulations.Count == 0;
         }
 
         internal static uint World
@@ -409,6 +422,7 @@ namespace Unbound.Runtime
             {
                 if (space.World != 0) B3.ua3_world_destroy(space.World);
                 space.World = 0;
+                ClearArticulations(space);
                 space.Released = true;
             }
             foreach (var space in s_Orphaned) space.Released = true;
@@ -422,6 +436,7 @@ namespace Unbound.Runtime
             if (s_World != 0) B3.ua3_world_destroy(s_World);
             s_World = 0;
             s_Rigidbodies.Clear();
+            ClearArticulations(s_Default);
             s_InitiallyKinematic.Clear();
             s_Colliders.Clear();
             s_ByShape.Clear();
@@ -574,6 +589,8 @@ namespace Unbound.Runtime
             }
             if (c.m_AttachedBody != null) c.m_AttachedBody.m_MassDirty = true;
             c.m_AttachedBody = null;
+            if (c.m_AttachedArticulation != null) s_Space.ArticulationMassDirty = true;
+            c.m_AttachedArticulation = null;
             // As in Unity, a collider leaving the simulation sends no exit messages.
             ForgetPairs(c);
         }
@@ -590,7 +607,7 @@ namespace Unbound.Runtime
         static void MarkShapeDirtyCurrent(Collider c, bool geometryChanged)
         {
             c.m_GeometryDirty |= geometryChanged;
-            if (c is BoxCollider box && c.m_Shape != 0 && ReferenceEquals(FindRigidbody(c), c.m_AttachedBody))
+            if (c is BoxCollider box && c.m_Shape != 0 && c.m_AttachedArticulation == null && ReferenceEquals(FindRigidbody(c), c.m_AttachedBody))
             {
                 var matrix = c.m_ShapeMatrix;
                 var scales = Collider.AxisScales(matrix);
@@ -647,6 +664,7 @@ namespace Unbound.Runtime
         static void FlushCurrent()
         {
             s_StructureDirty = false;
+            FlushArticulations();
             // Triangle meshes can simulate on a static or kinematic actor, but not a dynamic
             // one. Drop them before changing to dynamic and retry previously rejected meshes
             // when changing back to kinematic (physicsccdhinge geometry-controls).
@@ -675,7 +693,12 @@ namespace Unbound.Runtime
                 var owner = FindRigidbody(c);
                 if (owner != null && owner.m_Body == 0) CreateBody(owner);
                 // By reference: a destroyed body is "null" to Unity's operators.
-                if (!c.m_ShapeDirty && attachment && !ReferenceEquals(FindRigidbody(c), c.m_AttachedBody)) c.m_ShapeDirty = true;
+                if (!c.m_ShapeDirty && attachment)
+                {
+                    var art = ArticulationForCollider(c, owner);
+                    c.m_ShapeDirty = !ReferenceEquals(art, c.m_AttachedArticulation)
+                        || !ReferenceEquals(art == null ? owner : null, c.m_AttachedBody);
+                }
                 if (c.m_ShapeDirty) Rebuild(c);
             }
             for (int i = 0; i < s_Rigidbodies.Count; i++)
@@ -688,6 +711,7 @@ namespace Unbound.Runtime
                 rb.m_BodyTypeDirty = false;
                 if (rb.m_MassDirty) rb.ApplyMass();
             }
+            UpdateArticulationMass();
             BuildJoints();
         }
 
@@ -895,12 +919,14 @@ namespace Unbound.Runtime
         static void Rebuild(Collider c, bool syncTransform = false)
         {
             var rb = FindRigidbody(c);
+            var art = ArticulationForCollider(c, rb);
+            if (art != null) rb = null;
             // Contact properties keep the actor pose and collider-to-body frame. Geometry edits
             // use the Transform frame, as do explicit syncs. Keep the version when retaining the
             // frame, so a later sync still sees pending Transform edits.
             bool keepPose = !syncTransform && !c.m_GeometryDirty && !c.m_UseAddedPose && !(c is CharacterController)
-                && ReferenceEquals(rb, c.m_AttachedBody)
-                && (rb != null ? rb.m_Body != 0 : c.m_StaticBody != 0);
+                && ReferenceEquals(rb, c.m_AttachedBody) && ReferenceEquals(art, c.m_AttachedArticulation)
+                && (rb != null ? rb.m_Body != 0 : art != null ? art.m_Link != 0 : c.m_StaticBody != 0);
             c.m_ShapeDirty = false;
             c.m_GeometryDirty = false;
             if (c.m_StaticActorDirty && rb == null && c.m_StaticBody != 0)
@@ -919,6 +945,8 @@ namespace Unbound.Runtime
             if (!keepPose) c.m_TransformVersion = transform.m_Version;
             c.m_Layer = c.m_GameObject.m_Layer;
             c.m_AttachedBody = rb;
+            if (art != null || c.m_AttachedArticulation != null) s_Space.ArticulationMassDirty = true;
+            c.m_AttachedArticulation = art;
             bool addedPose = c.m_UseAddedPose;
             c.m_UseAddedPose = false;
             if (c is CharacterController controller)
@@ -936,16 +964,21 @@ namespace Unbound.Runtime
             ulong body;
             Vector3 framePosition;
             Quaternion frameRotation;
-            if (rb != null)
+            if (rb != null || art != null)
             {
                 if (c.m_StaticBody != 0)
                 {
                     previousStaticBody = c.m_StaticBody;
                     c.m_StaticBody = 0;
                 }
-                body = rb.m_Body;
-                if (body == 0) return;
-                var bodyTransform = rb.m_GameObject.m_Transform;
+                body = rb != null ? rb.m_Body : art.m_Link;
+                if (body == 0)
+                {
+                    DestroyShape(c);
+                    if (previousStaticBody != 0) B3.ua3_body_destroy(previousStaticBody);
+                    return;
+                }
+                var bodyTransform = rb != null ? rb.m_GameObject.m_Transform : art.m_GameObject.m_Transform;
                 framePosition = bodyTransform.position;
                 frameRotation = bodyTransform.rotation;
             }
@@ -983,7 +1016,7 @@ namespace Unbound.Runtime
             var matrix = keepPose ? c.m_ShapeMatrix : PoseMatrix(framePosition, frameRotation).inverseDoublePrecision * world;
             c.m_ShapeMatrix = matrix;
             if (!keepPose)
-                c.m_ShapeRotation = Quaternion.Inverse(frameRotation) * (rb == null && addedPose ? c.m_AddedRotation : transform.rotation);
+                c.m_ShapeRotation = Quaternion.Inverse(frameRotation) * (rb == null && art == null && addedPose ? c.m_AddedRotation : transform.rotation);
             var shapeDef = ShapeDefOf(c, rb);
             shapeDef.ExistingShape = Compat.ColliderLifetimeMeasured ? previousShape : 0;
             try
@@ -1166,12 +1199,20 @@ namespace Unbound.Runtime
                     continue;
                 }
                 var rb = FindRigidbody(c);
-                if (!ReferenceEquals(rb, c.m_AttachedBody))
+                var art = ArticulationForCollider(c, rb);
+                if (art != null) rb = null;
+                if (!ReferenceEquals(rb, c.m_AttachedBody) || !ReferenceEquals(art, c.m_AttachedArticulation))
                 {
                     Rebuild(c, syncTransform: true);
                     continue;
                 }
-                if (rb == null)
+                if (art != null)
+                {
+                    var frame = art.transform;
+                    if (art.m_Link != 0 && !SameShapeMatrix(ToBodyMatrix(t, frame.position, frame.rotation), c.m_ShapeMatrix))
+                        Rebuild(c, syncTransform: true);
+                }
+                else if (rb == null)
                 {
                     if (c.m_StaticBody == 0)
                     {
@@ -1260,6 +1301,7 @@ namespace Unbound.Runtime
         {
             if (s_World == 0 || deltaTime <= 0f) return;
             SyncCurrent();
+            UpdateArticulationMass();
             UpdateContactRequests();
             B3.ua3_world_set_gravity(s_World, Physics.s_Gravity);
 
@@ -1300,6 +1342,7 @@ namespace Unbound.Runtime
                 WriteBack(rb, s_States[i].Position, s_States[i].Rotation);
             }
 
+            WriteBackArticulations();
             CollectEvents();
             s_Stepping = true;
             try { DispatchContactEvents(); }

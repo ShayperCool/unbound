@@ -245,6 +245,8 @@ namespace Unbound.Runtime
         /// <summary>Joint-drive input ranges measured by defaultstate on 6000.0.71f1.
         /// Other releases retain their previous, unmeasured stored drive values.</summary>
         internal static bool PhysicsJointDrivesMeasured => Family == ReleaseFamily.Unity6000_0;
+        /// <summary>Core articulation trees measured on the 6000.0 family.</summary>
+        internal static bool ArticulationPhysicsMeasured => Family == ReleaseFamily.Unity6000_0;
         /// <summary>Removed reverb settings and warnings measured by defaultstate on 6000.0.71f1.
         /// Other releases retain the previous, unmeasured stub response.</summary>
         internal static bool RemovedAudioSettingsMeasured => Family == ReleaseFamily.Unity6000_0;

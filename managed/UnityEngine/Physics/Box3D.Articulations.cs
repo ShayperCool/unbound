@@ -1,0 +1,32 @@
+using System.Runtime.InteropServices;
+using UnityEngine;
+
+namespace Unbound.Box3D
+{
+    internal static unsafe partial class B3
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct ArticulationLinkDef
+        {
+            internal Vector3 Position;
+            internal Quaternion Rotation;
+            internal Vector3 ChildAnchorPosition;
+            internal Quaternion ChildAnchorRotation;
+            internal Vector3 ParentAnchorPosition;
+            internal Quaternion ParentAnchorRotation;
+            internal float Mass, LinearDamping, AngularDamping;
+            internal int Parent, JointType, UseGravity;
+            internal uint Motions;
+        }
+
+        [LibraryImport(Library)]
+        internal static partial ulong ua3_articulation_create(uint world, ArticulationLinkDef* definitions,
+            uint count, int fixedBase, uint positionIterations, uint velocityIterations, ulong* handles);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_destroy(uint world, ulong handle);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_link_mass(ulong handle, float mass);
+    }
+}
