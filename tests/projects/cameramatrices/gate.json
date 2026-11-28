@@ -1,7 +1,8 @@
 {
   "commands": [
     "python3 tests/projects/cameramatrices/run.py gate",
-    "python3 tests/projects/cameramatrices/camera_current.py gate setup-current-$$"
+    "python3 tests/projects/cameramatrices/camera_current.py gate setup-current-$$",
+    "python3 tests/projects/cameramatrices/camera_current.py gate lifecycle-$$ --profile setup-lifecycle"
   ],
   "summary": "cameramatrices: .*",
   "engine_paths": [
@@ -10,6 +11,9 @@
     "managed/UnityEngine/Core/Transform.cs",
     "tests/projects/cameramatrices/",
     "managed/UnityEngine/Graphics/FrameBuilder.cs",
-    "managed/UnityEngine/Runtime/Compat.cs"
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Graphics/ScreenCapture.cs",
+    "managed/UnityEngine/UIElements/Rendering/PanelRendering.cs",
+    "tests/projects/uitkimmediate/Assets/Resources/"
   ]
 }

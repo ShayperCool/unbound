@@ -23,6 +23,7 @@
 {"k":"render/current-null","v":true}
 {"k":"render/restore-second","v":true}
 {"k":"culling/visibility-current","v":false}
+{"k":"culling/visibility-selected","v":true}
 {"k":"culling/visibility-view","v":true}
 {"k":"culling/group-called","v":true}
 {"k":"projection/bound-camera-target","v":true}
@@ -40,6 +41,8 @@
 {"k":"target/multiple-active-first","v":true}
 {"k":"target/multiple-first","v":true}
 {"k":"target/multiple-second","v":true}
+{"k":"target/separate-depth-occludes","v":true}
+{"k":"target/color-depth-visible","v":true}
 {"k":"target/viewport-left","v":true}
 {"k":"target/viewport-center","v":false}
 {"k":"destroyed/current-null","v":true}

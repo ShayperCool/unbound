@@ -54,7 +54,12 @@ selection with null or a destroyed camera preserves the projection used by immed
 
 A culling-group callback can set a new current camera during culling. Unity keeps that choice
 through the subsequent visibility callback. A camera set up with two color buffers clears
-both, and a half-width viewport moves the triangle's written pixels.
+both. A separate depth attachment retains a nearer triangle even when the color texture's own
+depth is empty. A half-width viewport moves the triangle's written pixels.
+
+The windowed `setup-lifecycle` profile covers destroying a selected camera during offscreen
+UI Toolkit repaint and taking a double-size screenshot at the end of a frame with a camera
+selected manually.
 
 ```sh
 python3 tests/projects/cameramatrices/camera_current.py record setup-a
