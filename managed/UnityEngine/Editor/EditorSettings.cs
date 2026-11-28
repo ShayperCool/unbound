@@ -243,7 +243,12 @@ namespace UnityEditor
         public static SpritePackerMode spritePackerMode
         {
             get => (SpritePackerMode)SpritePackerModeValue;
-            set => SpritePackerModeValue = (int)value;
+            set
+            {
+                if (SettingsAssets.ReadBody("EditorSettings") == null)
+                    Stubs.Ignored("UnityEditor.EditorSettings.m_SpritePackerMode", "the project has no readable EditorSettings.asset");
+                SpritePackerModeValue = (int)value;
+            }
         }
 
         public static int spritePackerPaddingPower

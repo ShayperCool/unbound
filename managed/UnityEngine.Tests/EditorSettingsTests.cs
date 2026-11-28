@@ -40,11 +40,24 @@ namespace UnityEngine.Tests
             method.Invoke(null, new object[] { guid, fileId, obj });
         }
 
-        static void RemoveLoadedAsset(string guid, long fileId)
+        static void RemoveLoadedAsset(string guid, long fileId, Object obj)
         {
-            var field = typeof(AssetDatabaseRuntime).GetField("s_Objects", BindingFlags.Static | BindingFlags.NonPublic);
-            var dict = (Dictionary<(string, long), Object>)field.GetValue(null);
-            dict.Remove((guid, fileId));
+            var objects = (Dictionary<(string, long), Object>)typeof(AssetDatabaseRuntime)
+                .GetField("s_Objects", BindingFlags.Static | BindingFlags.NonPublic)
+                .GetValue(null);
+            objects.Remove((guid, fileId));
+            var assetIds = (Dictionary<(string, long), int>)typeof(AssetDatabaseRuntime)
+                .GetField("s_AssetIds", BindingFlags.Static | BindingFlags.NonPublic)
+                .GetValue(null);
+            assetIds.Remove((guid, fileId));
+            var idLocations = (Dictionary<int, (string, long)>)typeof(AssetDatabaseRuntime)
+                .GetField("s_IdLocations", BindingFlags.Static | BindingFlags.NonPublic)
+                .GetValue(null);
+            if (obj != null)
+            {
+                idLocations.Remove(obj.m_InstanceID);
+                Object.DestroyImmediate(obj);
+            }
         }
 
         static string GetVcsSetMode()
@@ -156,12 +169,28 @@ namespace UnityEngine.Tests
                     Assert.Equal(1, EditorSettings.etcTextureNormalCompressor);
                     Assert.Equal(1, EditorSettings.etcTextureBestCompressor);
 
-                    // SerializedObject ApplyModifiedProperties keeps cached SpritePackerModeValue synced.
+                    // SerializedObject ApplyModifiedProperties keeps cached SpritePackerModeValue synced
+                    // without reverting sibling cached fields (enterPlayModeOptionsEnabled/Options/forceAssetUnload).
+                    EditorSettings.enterPlayModeOptionsEnabled = false;
+                    EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
+                    EditorSettings.forceAssetUnloadAndGCOnSceneLoad = false;
                     so.Update();
                     so.FindProperty("m_SpritePackerMode").intValue = (int)SpritePackerMode.Disabled;
+                    so.FindProperty("m_SerializationMode").intValue = (int)SerializationMode.ForceBinary;
                     so.ApplyModifiedProperties();
                     Assert.Equal(0, EditorSettings.SpritePackerModeValue);
                     Assert.False(EditorSettings.IsPlayModeAtlasPackingActive);
+                    Assert.False(EditorSettings.enterPlayModeOptionsEnabled);
+                    Assert.Equal(EnterPlayModeOptions.DisableDomainReload, EditorSettings.enterPlayModeOptions);
+                    Assert.False(EditorSettings.forceAssetUnloadAndGCOnSceneLoad);
+
+                    // SerializedObject ApplyModifiedProperties on m_SpritePackerMode works even before Load().
+                    SettingsAssets.Reset();
+                    var soFresh = new SerializedObject(EditorSettings.GetEditorSettings());
+                    soFresh.FindProperty("m_SpritePackerMode").intValue = (int)SpritePackerMode.SpriteAtlasV2;
+                    soFresh.ApplyModifiedProperties();
+                    Assert.Equal(SpritePackerMode.SpriteAtlasV2, EditorSettings.spritePackerMode);
+                    Assert.True(EditorSettings.IsPlayModeAtlasPackingActive);
 
                     // PPtr<SceneAsset> read/write, Edit-mode SaveAssets YAML persistence (libyaml wraps at col 80),
                     // and cold re-read from disk after SettingsAssets.Reset().
@@ -253,7 +282,7 @@ namespace UnityEngine.Tests
             finally
             {
                 Debug.unityLogger.logHandler = prevHandler;
-                if (fakeScene != null) RemoveLoadedAsset(sceneGuid, sceneFileId);
+                if (fakeScene != null) RemoveLoadedAsset(sceneGuid, sceneFileId, fakeScene);
                 SetVcsSetMode(beforeVcsSetMode);
                 ProjectInfo.ProjectPath = beforeProject;
                 EditorSession.IsPlaying = beforePlaying;
@@ -288,17 +317,22 @@ namespace UnityEngine.Tests
                 SettingsAssets.Reset();
                 int serHits = StubHits("UnityEditor.EditorSettings.m_SerializationMode");
                 int prefabHits = StubHits("UnityEditor.EditorSettings.prefabRegularEnvironment");
+                int packerHits = StubHits("UnityEditor.EditorSettings.m_SpritePackerMode");
                 EditorSettings.serializationMode = SerializationMode.ForceBinary;
                 EditorSettings.prefabRegularEnvironment = null;
+                EditorSettings.spritePackerMode = SpritePackerMode.SpriteAtlasV2;
                 Assert.Equal(serHits + 1, StubHits("UnityEditor.EditorSettings.m_SerializationMode"));
                 Assert.Equal(prefabHits + 1, StubHits("UnityEditor.EditorSettings.prefabRegularEnvironment"));
+                Assert.Equal(packerHits + 1, StubHits("UnityEditor.EditorSettings.m_SpritePackerMode"));
                 if (serHits == 0)
                     Assert.Contains(logs.Entries, e => e.Message.Contains("m_SerializationMode"));
                 if (prefabHits == 0)
                     Assert.Contains(logs.Entries, e => e.Message.Contains("prefabRegularEnvironment"));
+                if (packerHits == 0)
+                    Assert.Contains(logs.Entries, e => e.Message.Contains("m_SpritePackerMode"));
 
-                // Unmeasured release family (6000.3): ETC offsets are not applied and preset helpers
-                // report Stubs.NotImplemented without mutating the file.
+                // Unmeasured release family (6000.3): ETC offsets are not applied on either getters or
+                // setters, and preset helpers report Stubs.NotImplemented without mutating the file.
                 ProjectInfo.ProjectPath = populatedDir;
                 SettingsAssets.Reset();
                 using (TestRelease.Pin(TestRelease.Unmeasured))
@@ -326,6 +360,24 @@ namespace UnityEngine.Tests
                     Assert.Equal(3, EditorSettings.etcTextureBestCompressor);
                     if (legacyHits == 0)
                         Assert.Contains(logs.Entries, e => e.Message.Contains("SetEtcTextureCompressorLegacyBehavior"));
+
+                    // Unmeasured setters emit Stubs.Ignored and write raw values (no +1/+1/+3 offsets).
+                    int fastBeforeSet = StubHits("UnityEditor.EditorSettings.etcTextureFastCompressor");
+                    int normBeforeSet = StubHits("UnityEditor.EditorSettings.etcTextureNormalCompressor");
+                    int bestBeforeSet = StubHits("UnityEditor.EditorSettings.etcTextureBestCompressor");
+                    EditorSettings.etcTextureFastCompressor = 2;
+                    EditorSettings.etcTextureNormalCompressor = 3;
+                    EditorSettings.etcTextureBestCompressor = 4;
+                    Assert.Equal(fastBeforeSet + 1, StubHits("UnityEditor.EditorSettings.etcTextureFastCompressor"));
+                    Assert.Equal(normBeforeSet + 1, StubHits("UnityEditor.EditorSettings.etcTextureNormalCompressor"));
+                    Assert.Equal(bestBeforeSet + 1, StubHits("UnityEditor.EditorSettings.etcTextureBestCompressor"));
+                    var body = SettingsAssets.ReadBody("EditorSettings");
+                    Assert.Equal("2", body.Get("m_EtcTextureFastCompressor").Text);
+                    Assert.Equal("3", body.Get("m_EtcTextureNormalCompressor").Text);
+                    Assert.Equal("4", body.Get("m_EtcTextureBestCompressor").Text);
+                    Assert.Equal(2, EditorSettings.etcTextureFastCompressor);
+                    Assert.Equal(3, EditorSettings.etcTextureNormalCompressor);
+                    Assert.Equal(4, EditorSettings.etcTextureBestCompressor);
                 }
             }
             finally
