@@ -346,8 +346,8 @@ namespace UnityEngine
         public static void DrawProceduralNow(MeshTopology topology, int vertexCount, int instanceCount = 1)
         {
             if (vertexCount <= 0 || instanceCount <= 0) return;
-            if (instanceCount > 1) GfxStream.DrawSetup(new DrawSetup { Instances = (uint)instanceCount });
-            Immediate.DrawNow(ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity);
+            Immediate.DrawNow(ProceduralMeshes.Get(topology, vertexCount), 0, Matrix4x4.identity,
+                instanceCount > 1 ? new DrawSetup { Instances = (uint)instanceCount } : (DrawSetup?)null);
         }
 
         public static void DrawProceduralIndirectNow(MeshTopology topology, ComputeBuffer bufferWithArgs, int argsOffset = 0) =>
@@ -359,8 +359,8 @@ namespace UnityEngine
         static void ProceduralIndirectNow(MeshTopology topology, ulong args, int argsOffset)
         {
             if (ProceduralMeshes.RefusesIndirect(topology)) return;
-            GfxStream.DrawSetup(new DrawSetup { Instances = 1, Args = args, Offset = (uint)argsOffset });
-            Immediate.DrawNow(ProceduralMeshes.Get(topology, ProceduralMeshes.IndirectVertices), 0, Matrix4x4.identity);
+            Immediate.DrawNow(ProceduralMeshes.Get(topology, ProceduralMeshes.IndirectVertices), 0, Matrix4x4.identity,
+                new DrawSetup { Instances = 1, Args = args, Offset = (uint)argsOffset });
         }
 
         // ------------------------------------------------------------ indexed procedural draws
@@ -370,8 +370,8 @@ namespace UnityEngine
             if (indexBuffer == null) throw new ArgumentNullException(nameof(indexBuffer));
             int count = IndexedDraws.Count(indexBuffer, indexCount);
             if (count <= 0 || instanceCount <= 0 || !IndexedDraws.Supported(indexBuffer, topology, "Graphics.DrawProceduralNow")) return;
-            GfxStream.DrawSetup(IndexedDraws.Direct(indexBuffer, 0, count, instanceCount));
-            Immediate.DrawNow(IndexedDraws.StandIn(topology), 0, Matrix4x4.identity);
+            Immediate.DrawNow(IndexedDraws.StandIn(topology), 0, Matrix4x4.identity,
+                IndexedDraws.Direct(indexBuffer, 0, count, instanceCount));
         }
 
         public static void DrawProceduralIndirectNow(MeshTopology topology, GraphicsBuffer indexBuffer, ComputeBuffer bufferWithArgs, int argsOffset = 0) =>
@@ -384,8 +384,8 @@ namespace UnityEngine
             if (indexBuffer == null) throw new ArgumentNullException(nameof(indexBuffer));
             ulong handle = args();
             if (!IndexedDraws.Supported(indexBuffer, topology, "Graphics.DrawProceduralIndirectNow")) return;
-            GfxStream.DrawSetup(IndexedDraws.Indirect(indexBuffer, handle, argsOffset));
-            Immediate.DrawNow(IndexedDraws.StandIn(topology), 0, Matrix4x4.identity);
+            Immediate.DrawNow(IndexedDraws.StandIn(topology), 0, Matrix4x4.identity,
+                IndexedDraws.Indirect(indexBuffer, handle, argsOffset));
         }
 
         /// <summary>Indexed procedural primitives queued for this frame's cameras, culled and

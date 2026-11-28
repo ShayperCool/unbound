@@ -171,7 +171,7 @@ namespace Unbound.Runtime
             if (source != null) material.SetBlitSource(s_MainTex, source);
             if (scale != UnityEngine.Vector2.one || offset != UnityEngine.Vector2.zero)
                 s_BlitProperties[UnityEngine.Shader.PropertyToID("_MainTex_ST")] = new UnityEngine.Vector4(scale.x, scale.y, offset.x, offset.y);
-            BlitWith(destination != null ? destination.EnsureCreated() : 0, material, pass, s_BlitProperties, destinationSlice, profileDraw: false);
+            BlitWith(TargetHandle(destination), material, pass, s_BlitProperties, destinationSlice, profileDraw: false);
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
 
@@ -183,14 +183,21 @@ namespace Unbound.Runtime
             destination ??= UnityEngine.RenderTexture.ScreenStandIn;
             var material = BlitCopy;
             material.SetTexture(s_MainTex, source);
-            BlitWith(destination != null ? destination.EnsureCreated() : 0, material, -1, null, 0, viewport);
+            BlitWith(TargetHandle(destination), material, -1, null, 0, viewport);
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
 
+        static ulong TargetHandle(UnityEngine.RenderTexture destination) =>
+            destination != null
+                ? destination.EnsureCreated()
+                : (GuiRender.Painting && GuiRender.PassTarget == null ? GuiRender.PassGfxTarget : 0);
+
         /// <summary>Flushes pending buffered GUI draws before an immediate operation that targets
         /// the active GUI pass so <c>GUI.*</c>, <c>GL</c>, <c>Graphics.DrawTexture</c>,
-        /// <c>Graphics.DrawMeshNow</c> and <c>Graphics.Blit</c> interleave in strict call order
-        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/onguiimmediate).</summary>
+        /// <c>Graphics.DrawMeshNow</c>, <c>Graphics.DrawProceduralNow</c>, <c>Graphics.Blit</c>,
+        /// <c>Graphics.ExecuteCommandBuffer</c>, <c>GL.Clear</c> and <c>GL.IssuePluginEvent</c>
+        /// interleave in strict call order (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/onguiimmediate).</summary>
         internal static void FlushGuiIfTargeting(ulong target)
         {
             if (GuiRender.Painting && GuiRender.HasBatches && target == GuiRender.PassGfxTarget)
@@ -217,7 +224,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A mesh with the active pass (<c>Material.SetPass</c>) under GL's matrices.</summary>
-        internal static void DrawNow(UnityEngine.Mesh mesh, int submesh, in UnityEngine.Matrix4x4 model)
+        internal static void DrawNow(UnityEngine.Mesh mesh, int submesh, in UnityEngine.Matrix4x4 model, DrawSetup? setup = null)
         {
             if (PassMaterial == null)
             {
@@ -231,17 +238,18 @@ namespace Unbound.Runtime
             if (GfxStream.Current.Color != drawTarget) GfxStream.SetTarget(drawTarget);
             var saved = GfxStream.Current;
             GfxStream.Camera(ModelView, Projection, saved.Flags);
+            if (setup is { } drawSetup) GfxStream.DrawSetup(drawSetup);
             GfxStream.Draw(meshHandle, submesh, material, PassIndex, model, UnityEngine.Color.white, rawWinding: Compat.ImmediateMeshKeepsWinding);
             GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
         }
 
         internal static ulong ActiveTargetHandle()
         {
-            // The screen's stand-in, while a screen camera draws, is the screen.
+            // An explicit non-null RenderTexture.active always targets that texture; null resolves
+            // to the active GUI pass target (the screen stand-in / SRP target when PassTarget is null).
             var active = UnityEngine.RenderTexture.ActiveTarget;
-            return GuiRender.Painting && ReferenceEquals(active, GuiRender.PassTarget)
-                ? GuiRender.PassGfxTarget
-                : (active != null ? active.EnsureCreated() : 0);
+            if (active != null) return active.EnsureCreated();
+            return GuiRender.Painting && GuiRender.PassTarget == null ? GuiRender.PassGfxTarget : 0;
         }
 
         /// <summary>Immediate drawing goes into the active render texture (the screen when none).</summary>
@@ -487,6 +495,7 @@ namespace UnityEngine
         public static void ExecuteCommandBuffer(CommandBuffer buffer)
         {
             if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+            Immediate.FlushGuiIfTargeting(GuiRender.PassGfxTarget);
             var active = RenderTexture.ActiveTarget;
             // Outside a camera's rendering the commands start from GL's matrices, as immediate
             // drawing does (GL.LoadOrtho's inside it; Camera.Render gives back the ones before
@@ -867,6 +876,7 @@ namespace UnityEngine
         {
             if (callback == IntPtr.Zero) throw new ArgumentException("Null callback specified.", "callback");
             // Like every GL call, it finds the active render texture bound.
+            Immediate.FlushGuiIfTargeting(Immediate.ActiveTargetHandle());
             Immediate.EnsureActiveTarget();
             GfxStream.PluginEvent(callback, eventID);
         }
