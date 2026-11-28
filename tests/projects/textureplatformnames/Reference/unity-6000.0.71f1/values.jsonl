@@ -1,0 +1,37 @@
+{"k":"names.importer","v":"DefaultTexturePlatform"}
+{"k":"names.importer.logs","v":""}
+{"k":"names.inspector","v":"DefaultTexturePlatform"}
+{"k":"names.inspector.logs","v":""}
+{"k":"names.settings","v":"DefaultTexturePlatform"}
+{"k":"names.settings.logs","v":""}
+{"k":"names.changed","v":"Custom Name"}
+{"k":"names.changed.logs","v":""}
+{"k":"names.importerIndependent","v":"DefaultTexturePlatform"}
+{"k":"names.importerIndependent.logs","v":""}
+{"k":"names.customSettings","v":"Custom Name|2048|False"}
+{"k":"names.customSettings.logs","v":""}
+{"k":"names.aliasedSettings","v":"Standalone|1024|True"}
+{"k":"names.aliasedSettings.logs","v":""}
+{"k":"names.nullSettings","v":"|2048|False"}
+{"k":"names.nullSettings.logs","v":""}
+{"k":"unattached.get","v":"NullReferenceException|Object reference not set to an instance of an object."}
+{"k":"unattached.get.logs","v":""}
+{"k":"unattached.set","v":"NullReferenceException|Object reference not set to an instance of an object."}
+{"k":"unattached.set.logs","v":""}
+{"k":"alpha.initial","v":"1|False"}
+{"k":"alpha.initial.logs","v":""}
+{"k":"alpha.explicitNone","v":"0|False"}
+{"k":"alpha.explicitNone.logs","v":""}
+{"k":"alpha.falseFromNone","v":"1|False"}
+{"k":"alpha.falseFromNone.logs","v":""}
+{"k":"alpha.true","v":"2|True"}
+{"k":"alpha.true.logs","v":""}
+{"k":"alpha.falseFromGray","v":"1|False"}
+{"k":"alpha.falseFromGray.logs","v":""}
+{"k":"alpha.unwritten","v":"True"}
+{"k":"alpha.unwritten.logs","v":""}
+{"k":"alpha.save","v":"2|True"}
+{"k":"alpha.save.logs","v":""}
+{"k":"alpha.meta","v":"fileFormatVersion: 2\nguid: 9ef24efcf8f2484d807b63ea5ece0b5e\nTextureImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    mipMapMode: 0\n    enableMipMap: 1\n    sRGBTexture: 1\n    linearTexture: 0\n    fadeOut: 0\n    borderMipMap: 0\n    mipMapsPreserveCoverage: 0\n    alphaTestReferenceValue: 0.5\n    mipMapFadeDistanceStart: 1\n    mipMapFadeDistanceEnd: 3\n  bumpmap:\n    convertToNormalMap: 0\n    externalNormalMap: 0\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 0\n  isReadable: 0\n  streamingMipmaps: 0\n  streamingMipmapsPriority: 0\n  vTOnly: 0\n  ignoreMipmapLimit: 0\n  grayScaleToAlpha: 0\n  generateCubemap: 6\n  cubemapConvolution: 0\n  seamlessCubemap: 0\n  textureFormat: 1\n  maxTextureSize: 2048\n  textureSettings:\n    serializedVersion: 2\n    filterMode: 1\n    aniso: 1\n    mipBias: 0\n    wrapU: 0\n    wrapV: 0\n    wrapW: 0\n  nPOTScale: 1\n  lightmap: 0\n  compressionQuality: 50\n  spriteMode: 0\n  spriteExtrude: 1\n  spriteMeshType: 1\n  alignment: 0\n  spritePivot: {x: 0.5, y: 0.5}\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n  spriteGenerateFallbackPhysicsShape: 1\n  alphaUsage: 2\n  alphaIsTransparency: 0\n  spriteTessellationDetail: -1\n  textureType: 0\n  textureShape: 1\n  singleChannelComponent: 0\n  flipbookRows: 1\n  flipbookColumns: 1\n  maxTextureSizeSet: 0\n  compressionQualitySet: 0\n  textureFormatSet: 0\n  ignorePngGamma: 0\n  applyGammaDecoding: 0\n  swizzle: 50462976\n  cookieLightType: 0\n  platformSettings:\n  - serializedVersion: 4\n    buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 0\n  - serializedVersion: 4\n    buildTarget: Standalone\n    maxTextureSize: 1024\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 1\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 0\n  - serializedVersion: 4\n    buildTarget: Android\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 0\n  - serializedVersion: 4\n    buildTarget: iOS\n    maxTextureSize: 2048\n    resizeAlgorithm: 0\n    textureFormat: -1\n    textureCompression: 1\n    compressionQuality: 50\n    crunchedCompression: 0\n    allowsAlphaSplitting: 0\n    overridden: 0\n    ignorePlatformSupport: 0\n    androidETC2FallbackOverride: 0\n    forceMaximumCompressionQuality_BC6H_BC7: 0\n  spriteSheet:\n    serializedVersion: 2\n    sprites: []\n    outline: []\n    customData: \n    physicsShape: []\n    bones: []\n    spriteID: \n    internalID: 0\n    vertices: []\n    indices: \n    edges: []\n    weights: []\n    secondaryTextures: []\n    spriteCustomMetadata:\n      entries: []\n    nameFileIdTable: {}\n  mipmapLimitGroupName: \n  pSDRemoveMatte: 0\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"}
+{"k":"alpha.meta.logs","v":""}
+{"k":"complete","v":true}
