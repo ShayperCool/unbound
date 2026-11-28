@@ -11,11 +11,6 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class Compat
     {
-
-        // The default texture platform binding and legacy alpha receiver are measured in
-        // tests/projects/textureplatformnames on Unity 6000.0.71f1.
-        internal const string TextureImporterLegacyBindingsFamily = "6000.0";
-        internal static bool TextureImporterLegacyBindingsMeasured => Family == ReleaseFamily.Unity6000_0;
         /// <summary>Legacy Input appends SDL hat components to the analog axes (Linux
         /// 6000.0.71f1, tests/projects/gamepad). Other platforms and families are unmeasured.</summary>
         internal static bool LegacyJoystickHatAxes => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
@@ -72,6 +67,11 @@ namespace Unbound.Runtime
         /// (tests/projects/importselfload on Unity 6000.0.71f1). Other releases use the .meta's
         /// importer (unmeasured).</summary>
         internal static bool ScriptedImporterSelectionMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        // The default texture platform binding and legacy alpha receiver are measured in
+        // tests/projects/textureplatformnames on Unity 6000.0.71f1.
+        internal const string TextureImporterLegacyBindingsFamily = "6000.0";
+        internal static bool TextureImporterLegacyBindingsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         // A rename of an asset, a texture's sampler settings and Texture2D.Reinitialize are edits
         // that dirty it, measured on 6000.0.71f1 (tests/projects/tmpatlas op.*). Elsewhere they

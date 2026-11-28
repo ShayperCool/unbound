@@ -7,7 +7,8 @@ and fallback names. The private copy of the texture from `textureplatforms` give
 
 The probe also checks both values of `grayscaleToAlpha` against the underlying
 `alphaSource`, starting from both None and FromGrayScale. It records invalid
-receivers and verifies when the importer's settings reach the complete `.meta`.
+receivers and verifies when the importer's settings reach the complete `.meta`. The save
+is compared as both text and raw bytes.
 The fixture contains entries for Standalone, Android, and iOS.
 
 The managed wrappers agree in the published Unity 6000.0.71f1 and 6000.3.0f1
