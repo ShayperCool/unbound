@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -95,10 +96,10 @@ namespace Unbound.Runtime
             EditorBuildSettings.RefreshOpenSceneIndices();
         }
 
-        internal static void EndEnteringPlayMode()
+        internal static void EndEnteringPlayMode(bool entered = true)
         {
             s_EnteringPlayMode = false;
-            IsPlaying = true;
+            IsPlaying = entered;
         }
 
         internal static void Request(bool play)
@@ -140,31 +141,49 @@ namespace Unbound.Runtime
         }
 
         static SceneSetup[] s_VirtualPlayerEditScenes;
+        // Kept scenes can play with unsaved edits. A Stop that reloads from disk cannot restore them.
+        static string s_VirtualPlayerRestoreProblem;
 
         internal static void RememberInitialVirtualPlayerEditScenes()
         {
-            if (!RememberVirtualPlayerEditScenes())
-                throw new InvalidOperationException("Save the open Edit-mode scenes before starting virtual players.");
+            if (VirtualPlayerActivation.SynchronizesPlayMode)
+                RememberVirtualPlayerEditScenes();
         }
 
-        static bool RememberVirtualPlayerEditScenes()
+        static void RememberVirtualPlayerEditScenes()
         {
-            if (!VirtualPlayerActivation.SynchronizesPlayMode) return true;
-            foreach (var scene in SceneRegistry.Loaded)
-            {
-                if (scene.IsDirty || (string.IsNullOrEmpty(scene.Path) && scene.Roots.Count != 0))
-                {
-                    Stubs.NotImplemented("Multiplayer Play Mode restoration of unsaved Edit-mode scenes");
-                    return false;
-                }
-            }
             s_VirtualPlayerEditScenes = EditorSceneManager.GetSceneManagerSetup();
-            return true;
+            s_VirtualPlayerRestoreProblem = VirtualPlayerEditSetupProblem(s_VirtualPlayerEditScenes);
+        }
+
+        static string VirtualPlayerEditSetupProblem(SceneSetup[] setup)
+        {
+            foreach (var scene in SceneRegistry.Loaded)
+                if (scene.IsDirty || (string.IsNullOrEmpty(scene.Path) && scene.Roots.Count != 0))
+                    return "Save the open Edit-mode scenes to use virtual-player scene restoration.";
+            foreach (var scene in setup)
+                if (!scene.isLoaded && !string.IsNullOrEmpty(scene.path))
+                    return $"Load or close '{scene.path}' to use virtual-player scene restoration.";
+            return MissingVirtualPlayerScene(setup);
+        }
+
+        static string MissingVirtualPlayerScene(SceneSetup[] setup)
+        {
+            foreach (var scene in setup)
+                if (!string.IsNullOrEmpty(scene.path) && !File.Exists(Path.Combine(ProjectInfo.ProjectPath, scene.path)))
+                    return $"Virtual-player scene restoration requires the saved scene '{scene.path}'.";
+            return null;
         }
 
         static void EnterPlayMode()
         {
-            if (!RememberVirtualPlayerEditScenes()) return;
+            bool synchronize = VirtualPlayerActivation.SynchronizesPlayMode;
+            if (synchronize && !KeepsScenesForPlay
+                && VirtualPlayerEditSetupProblem(EditorSceneManager.GetSceneManagerSetup()) is { } editProblem)
+            {
+                Debug.LogWarning(editProblem);
+                return;
+            }
             Application.Internal_PlayModeStarting();
             // As Direct Play enters it with the domain kept (EditorInitialization.LoadForPlayMode):
             // isPlaying false and isPlayingOrWillChangePlaymode true from here, Play mode's atlases
@@ -173,21 +192,33 @@ namespace Unbound.Runtime
             // with the options keeping the scenes, their objects stop in Edit mode
             // (tests/projects/scenereloadoff both.events: the probe enters Play mode from Edit mode).
             BeginEnteringPlayMode();
+            bool entered = true;
             bool keep;
             List<(SceneData Scene, List<YDocument> Documents)> reloads = null;
-            var virtualScenes = s_VirtualPlayerEditScenes;
+            SceneSetup[] reload = null;
             try
             {
                 UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
                 LeaveEditModeForPlay();
                 EditorInitialization.EnterPlayModeMethodsKeepingTheDomain();
                 keep = KeepsScenesForPlay;
+                if (synchronize) RememberVirtualPlayerEditScenes();
                 if (keep) StopOpenScenesForPlay();
-                else if (virtualScenes is { Length: > 0 })
-                    foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
+                else if (synchronize)
+                {
+                    if (s_VirtualPlayerRestoreProblem is { } reloadProblem)
+                    {
+                        Debug.LogWarning(reloadProblem);
+                        entered = false;
+                        return;
+                    }
+                    reload = s_VirtualPlayerEditScenes;
+                    if (reload.Length > 0)
+                        foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
+                }
                 else if (ReloadsOpenScenesForPlay) reloads = PrepareOpenSceneReloads();
             }
-            finally { EndEnteringPlayMode(); }
+            finally { EndEnteringPlayMode(entered); }
             FixPlayModeBuildList();
             Time.ResetForPlayMode();
             Dictionary<SceneData, IReadOnlyList<GameObject>> reloadedRoots = null;
@@ -196,50 +227,53 @@ namespace Unbound.Runtime
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.SubsystemRegistration);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
-                if (reloads != null)
+                if (reload is { Length: > 0 })
+                    EditorSceneManager.OpenSceneSetup(reload, playModeEntry: true);
+                else
                 {
-                    reloadedRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
-                    var toBuild = new List<(SceneData Scene, List<YDocument> Documents)>(reloads.Count);
-                    foreach (var entry in reloads)
+                    if (reloads != null)
                     {
-                        if (entry.Scene.IsLoaded && SceneRegistry.Loaded.Contains(entry.Scene))
-                            toBuild.Add(entry);
+                        reloadedRoots = new Dictionary<SceneData, IReadOnlyList<GameObject>>(ReferenceEqualityComparer.Instance);
+                        var toBuild = new List<(SceneData Scene, List<YDocument> Documents)>(reloads.Count);
+                        foreach (var entry in reloads)
+                        {
+                            if (entry.Scene.IsLoaded && SceneRegistry.Loaded.Contains(entry.Scene))
+                                toBuild.Add(entry);
+                        }
+                        // When this batch rebuilds every currently loaded non-DDOL scene, scene 0
+                        // resets baked lighting/LightProbes/DynamicGI/RealtimeGI once and later
+                        // scenes add onto it (SceneRegistry.Loaded still lists all open scenes).
+                        bool fullBatch = toBuild.Count > 0;
+                        if (fullBatch)
+                        {
+                            var buildSet = new HashSet<SceneData>(ReferenceEqualityComparer.Instance);
+                            foreach (var entry in toBuild) buildSet.Add(entry.Scene);
+                            foreach (var s in SceneRegistry.Loaded)
+                                if (!SceneRegistry.IsDontDestroyOnLoad(s) && s.IsLoaded && !buildSet.Contains(s))
+                                {
+                                    fullBatch = false;
+                                    break;
+                                }
+                        }
+                        for (int i = 0; i < toBuild.Count; i++)
+                        {
+                            var (scene, documents) = toBuild[i];
+                            scene.LoadingState = Scene.LoadingState.Loading;
+                            bool? firstOverride = fullBatch ? (i == 0) : (bool?)null;
+                            var file = SceneLoader.BuildPrepared(scene, documents, firstOverride);
+                            reloadedRoots[scene] = file.Roots;
+                            foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
+                        }
                     }
-                    // When this batch rebuilds every currently loaded non-DDOL scene, scene 0
-                    // resets baked lighting/LightProbes/DynamicGI/RealtimeGI once and later
-                    // scenes add onto it (SceneRegistry.Loaded still lists all open scenes).
-                    bool fullBatch = toBuild.Count > 0;
-                    if (fullBatch)
+                    try { RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad); }
+                    finally
                     {
-                        var buildSet = new HashSet<SceneData>(ReferenceEqualityComparer.Instance);
-                        foreach (var entry in toBuild) buildSet.Add(entry.Scene);
-                        foreach (var s in SceneRegistry.Loaded)
-                            if (!SceneRegistry.IsDontDestroyOnLoad(s) && s.IsLoaded && !buildSet.Contains(s))
-                            {
-                                fullBatch = false;
-                                break;
-                            }
+                        if (reloadedRoots != null)
+                            foreach (var roots in reloadedRoots.Values)
+                                foreach (var root in roots) root.m_AwaitingSceneAwake = false;
                     }
-                    for (int i = 0; i < toBuild.Count; i++)
-                    {
-                        var (scene, documents) = toBuild[i];
-                        scene.LoadingState = Scene.LoadingState.Loading;
-                        bool? firstOverride = fullBatch ? (i == 0) : (bool?)null;
-                        var file = SceneLoader.BuildPrepared(scene, documents, firstOverride);
-                        reloadedRoots[scene] = file.Roots;
-                        foreach (var root in file.Roots) root.m_AwaitingSceneAwake = true;
-                    }
+                    PlayOpenScenes(reloaded: !keep, reloadedRoots);
                 }
-                try { RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad); }
-                finally
-                {
-                    if (reloadedRoots != null)
-                        foreach (var roots in reloadedRoots.Values)
-                            foreach (var root in roots) root.m_AwaitingSceneAwake = false;
-                }
-                if (!keep && virtualScenes is { Length: > 0 })
-                    EditorSceneManager.OpenSceneSetup(virtualScenes, playModeEntry: true);
-                else PlayOpenScenes(reloaded: !keep, reloadedRoots);
             }
             finally
             {
@@ -1334,14 +1368,21 @@ namespace Unbound.Runtime
 
         static void ExitPlayMode()
         {
+            var setup = s_VirtualPlayerEditScenes;
+            if (setup != null
+                && (s_VirtualPlayerRestoreProblem ?? MissingVirtualPlayerScene(setup)) is { } stopProblem)
+            {
+                Debug.LogWarning(stopProblem);
+                return;
+            }
             BeginLeavingPlayMode();
             EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingPlayMode);
             Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
             if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
             DestroyPlayModeObjects();
             EndLeavingPlayMode();
-            var setup = s_VirtualPlayerEditScenes;
             s_VirtualPlayerEditScenes = null;
+            s_VirtualPlayerRestoreProblem = null;
             if (setup is { Length: > 0 })
             {
                 SceneRegistry.ClearPlayModeScenes();

@@ -411,12 +411,20 @@ namespace UnityEditor.SceneManagement
             foreach (var setup in value)
             {
                 Scene scene;
-                if (!string.IsNullOrEmpty(setup.path) && System.IO.File.Exists(System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, setup.path)))
+                if (!string.IsNullOrEmpty(setup.path) && (playModeEntry ||
+                    System.IO.File.Exists(System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, setup.path))))
+                {
+                    // The first Play load runs the startup initializers before Awake.
                     scene = playModeEntry
-                        ? SceneManagerInternal.LoadPath(setup.path, playModeEntry: true, additive: !first)
+                        ? SceneManagerInternal.LoadPath(setup.path, playModeEntry: first, additive: !first)
                         : SceneManagerInternal.OpenPath(setup.path, !first);
+                }
                 else
+                {
                     scene = SceneManagerInternal.NewEmpty(!first);
+                    if (playModeEntry && first)
+                        Unbound.Runtime.RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
+                }
                 first = false;
                 if (setup.isActive) active = scene;
             }
