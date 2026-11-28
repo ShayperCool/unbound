@@ -37,3 +37,25 @@ UNBOUND=/path/to/unbound python3 tests/projects/packageresolve/run.py gate
 ```
 
 Values compare exactly. Unbound on macOS, 2026-11-18: 10/10.
+
+## Built-in features and explicit package versions
+
+`feature_defaults.py` starts with a private copy and requests the installed 2D feature set
+with lower explicit versions for Animation and PSD Importer. With a fresh lock, the Linux
+6000.0.71f1 Editor retains the manifest text, resolves both members on the installation's
+recommended major and minor versions, and writes the feature's concrete requirements. The
+lock gives the two replaced pins depth one. With the feature removed, the original pins
+resolve at depth zero. A direct pin matching the feature's chosen version also has depth zero.
+
+This profile queries the registry and compares every registered package and lock value.
+The reference retains the complete lock text. The gate writes `lock.diff` for byte
+differences. Existing registry packages can list their requirements in a different order
+in the installed tarball and registry metadata. Exact ordering from the registry and
+repair of a stale lock remain separate from fresh resolution.
+
+```sh
+python3 tests/projects/packageresolve/feature_defaults.py record lower-pins feature-native-a
+python3 tests/projects/packageresolve/feature_defaults.py record lower-pins feature-native-b
+python3 tests/projects/packageresolve/feature_defaults.py publish lower-pins feature-native-a feature-native-b
+UNBOUND=/path/to/unbound python3 tests/projects/packageresolve/feature_defaults.py gate lower-pins feature-engine
+```
