@@ -112,7 +112,19 @@ namespace UnityEngine
             var e = local.extents;
             if (e.x == 0f && e.y == 0f && e.z == 0f) return false;
             bounds = Renderer.TransformBounds(local, transform.worldToLocalMatrix * renderer.BoundsMatrix);
+            if (Compat.BoundsTransformMeasured && (!IsFinite(bounds.center) || !IsFinite(bounds.extents)))
+                Log.Engine(LogType.Assert, "Invalid AABB result", this);
             return true;
+        }
+
+        static bool IsFinite(Vector3 value) =>
+            float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z);
+
+        // A size that cannot be expressed by finite dimensions leaves the new collider's default.
+        internal static bool TryFittedSize(Vector3 extents, out Vector2 size)
+        {
+            size = new Vector2(extents.x + extents.x, extents.y + extents.y);
+            return !Compat.BoundsTransformMeasured || (float.IsFinite(size.x) && float.IsFinite(size.y));
         }
 
         /// <summary>The offset an added collider takes from fitted bounds: their centre, zero when it
@@ -758,7 +770,7 @@ namespace UnityEngine
             var sprite = GetComponent<SpriteRenderer>();
             if (sprite != null) b = sprite.SimpleSpriteBounds();
             else if (!RendererLocalBounds(out b)) return;
-            size = new Vector2(b.extents.x + b.extents.x, b.extents.y + b.extents.y);
+            if (TryFittedSize(b.extents, out var fittedSize)) size = fittedSize;
             offset = FittedOffset(b.center);
         }
 
@@ -851,7 +863,7 @@ namespace UnityEngine
         internal override void OnAddedByScript()
         {
             if (!RendererLocalBounds(out var b)) return;
-            size = new Vector2(b.extents.x + b.extents.x, b.extents.y + b.extents.y);
+            if (TryFittedSize(b.extents, out var fittedSize)) size = fittedSize;
             offset = FittedOffset(b.center);
         }
 
@@ -1173,7 +1185,11 @@ namespace UnityEngine
         {
             if (!RendererLocalBounds(out var b)) return;
             Vector2 c = b.center, e = b.extents;
-            if (!(MinimumFittedHalfWidth <= e.x))
+            if (Compat.BoundsTransformMeasured && !float.IsFinite(e.x))
+            {
+                m_Points = new Vector2[2];
+            }
+            else if (!(MinimumFittedHalfWidth <= e.x))
             {
                 m_Points = new[] { new Vector2(-0.5f, 0f), new Vector2(0.5f, 0f) };
             }
