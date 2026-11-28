@@ -3,7 +3,7 @@
 This is the complete source-patch inventory for the vendored PhysX 4.1.2 tree.
 [UNBOUND.md](UNBOUND.md) records its upstream revision,
 `a2c0428acab643e60618c681b501e86f7fd558cc`, and the directories retained at import.
-The local import is `9a4c8ad7`. Relative to that import, twenty-eight SDK source/header
+The local import is `9a4c8ad7`. Relative to that import, twenty-nine SDK source/header
 files have changes and one header is added, listed below. The import's directory exclusions and the
 Unbound build/shim code outside this directory are separate from these patches.
 
@@ -17,6 +17,7 @@ identified separately where relevant.
 
 | Patch | File and function | Introduced in |
 | --- | --- | --- |
+| Articulation link damping | [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `FeatherstoneArticulation::computeD` | Q849 |
 | Free-spinning twist motor | [PxD6Joint.h](include/extensions/PxD6Joint.h), drive flags; [ExtConstraintHelper.h](source/physxextensions/src/ExtConstraintHelper.h), angular drive helper; [ExtD6Joint.cpp](source/physxextensions/src/ExtD6Joint.cpp), twist drive preparation | Q06 |
 | Refresh Discrete bodies moved by CCD | [ScScene.cpp](source/simulationcontroller/src/ScScene.cpp), `Sc::Scene::postCCDPass` | Q145 |
 | Retain breaking force and torque | [ScConstraintCore.h](source/simulationcontroller/include/ScConstraintCore.h), `Sc::ConstraintCore::setBreakingForce`; [ScConstraintCore.cpp](source/simulationcontroller/src/ScConstraintCore.cpp), `Sc::ConstraintCore::getForce`; [ScConstraintSim.cpp](source/simulationcontroller/src/ScConstraintSim.cpp), `Sc::ConstraintSim::checkMaxForceExceeded` | `1b53e844` |
@@ -33,6 +34,16 @@ The comparison against `4724b839e749590151e862695e1e31ad94447151` contains only
 the trigger/trigger filtering, interaction-creation callback and trigger-role
 patches, in `ScNPhaseCore.cpp` and `ScShapeSim.cpp`. The older
 patches remain part of the current SDK and are included here.
+
+## Articulation link damping
+
+`FeatherstoneArticulation::computeD` converts each link's damping impulse to
+force using the inverse step time before adding it to the articulation's
+force accumulator. The Unity 6000.0.71f1 Editor core articulation probe
+in `tests/projects/jointprojection` measures gravity with zero, default
+and increased linear damping. The velocity damping factor per step
+explains the observed displacements at both sample times. The conversion
+uses the SDK's force accumulator and applies to both linear and angular drag.
 
 ## Refresh Discrete bodies moved by CCD
 

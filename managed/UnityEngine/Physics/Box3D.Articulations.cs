@@ -14,7 +14,7 @@ namespace Unbound.Box3D
             internal Quaternion ChildAnchorRotation;
             internal Vector3 ParentAnchorPosition;
             internal Quaternion ParentAnchorRotation;
-            internal float Mass, LinearDamping, AngularDamping;
+            internal float Mass, LinearDamping, AngularDamping, JointFriction;
             internal int Parent, JointType, UseGravity;
             internal uint Motions;
         }
