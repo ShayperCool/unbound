@@ -546,17 +546,48 @@ namespace UnityEngine
             return (ser.GetHashAndReset(), extra.GetHashAndReset());
         }
 
+        /// <summary>The settings in effect when a scene without RenderSettings of its own (loaded
+        /// from a file without the document, or made in Unbound) was loaded or last saved: a save
+        /// writes a RenderSettings document for it, which a reload would put in effect.</summary>
+        sealed class Baseline
+        {
+            internal byte[] Serialized, Extra;
+        }
+
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SceneData, Baseline> s_UnownedBaselines =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<SceneData, Baseline>();
+
+        static void RecordUnowned(SceneData scene)
+        {
+            var (serialized, extra) = SnapshotDigests();
+            s_UnownedBaselines.AddOrUpdate(scene, new Baseline { Serialized = serialized, Extra = extra });
+        }
+
         internal static void RefreshBaseline(SceneData scene)
         {
-            if (scene == null || !s_SceneSettings.TryGetValue(scene, out var entry)) return;
+            if (scene == null) return;
+            if (!s_SceneSettings.TryGetValue(scene, out var entry)) { RecordUnowned(scene); return; }
             if (s_SettingsScene == scene) (entry.BaselineSerialized, entry.BaselineExtra) = SnapshotDigests();
             else if (entry.Saved != null) (entry.BaselineSerialized, entry.BaselineExtra) = SnapshotDigests(entry.Saved);
         }
 
         internal static void MarkSaved(SceneData scene)
         {
-            if (scene != null && s_SettingsScene == scene && s_SceneSettings.TryGetValue(scene, out var entry))
-                entry.BaselineSerialized = SnapshotDigests().Serialized;
+            if (scene == null) return;
+            if (!s_SceneSettings.TryGetValue(scene, out var entry)) RecordUnowned(scene);
+            else if (s_SettingsScene == scene) entry.BaselineSerialized = SnapshotDigests().Serialized;
+        }
+
+        /// <summary>Whether the scene has no RenderSettings of its own and those in effect changed
+        /// since it was loaded or saved (or it never was): a reload reading a RenderSettings
+        /// document of its file would replace them, edits included.</summary>
+        internal static bool UnownedChanged(SceneData scene)
+        {
+            if (scene == null || s_SceneSettings.ContainsKey(scene)) return false;
+            if (!s_UnownedBaselines.TryGetValue(scene, out var baseline)) return true;
+            var (serialized, extra) = SnapshotDigests();
+            return !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(baseline.Serialized, serialized)
+                || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(baseline.Extra, extra);
         }
 
         internal static bool IsModified(SceneData scene)

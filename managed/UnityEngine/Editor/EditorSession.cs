@@ -304,6 +304,9 @@ namespace Unbound.Runtime
         static bool ReloadsOpenScenesForPlay => Compat.SceneFileInstanceIdsMeasured
             && (EditorSettings.ActiveEnterPlayModeOptions & EnterPlayModeOptions.DisableSceneReload) == 0;
 
+        /// <summary>The class id of a scene's RenderSettings document.</summary>
+        const int RenderSettingsClassId = 104;
+
         static readonly Dictionary<Type, FieldInfo[]> s_SnapshotFields = new Dictionary<Type, FieldInfo[]>();
         static readonly Dictionary<Object, long> s_EmptyIds = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
 
@@ -342,127 +345,123 @@ namespace Unbound.Runtime
         {
             var ft = field.FieldType;
             if (ft.IsPointer || ft.IsByRefLike || IsEngineInternalType(ft)) return true;
-            var name = field.Name;
-            // Base classes handled explicitly (Object header, Renderer/Collider Write*Data, Behaviour.m_Enabled).
-            if (declaring == typeof(Object) || declaring == typeof(Component) || declaring == typeof(Renderer) || declaring == typeof(Collider))
+            // The Object header, Behaviour.m_Enabled and the Renderer/Collider base data are fed
+            // explicitly (FeedComponent).
+            if (declaring == typeof(Object) || declaring == typeof(Component) || declaring == typeof(Behaviour)
+                || declaring == typeof(Renderer) || declaring == typeof(Collider))
                 return true;
-            if (declaring == typeof(Behaviour))
-                return name != "m_Enabled";
-            // Engine components with explicit serialized-state sections: allowlist only serialized fields.
-            if (declaring == typeof(Collider2D))
-                return name != "m_Density" && name != "m_IsTrigger" && name != "m_UsedByEffector"
-                    && name != "m_CompositeOperation" && name != "m_CompositeOrder" && name != "m_Offset"
-                    && name != "m_Material" && name != "m_LayerOverridePriority" && name != "m_IncludeLayers"
-                    && name != "m_ExcludeLayers" && name != "m_ForceSendLayers" && name != "m_ForceReceiveLayers"
-                    && name != "m_ContactCaptureLayers" && name != "m_CallbackLayers";
-            if (declaring == typeof(Rigidbody2D))
-                return name != "m_BodyType" && name != "m_Simulated" && name != "m_UseFullKinematicContacts"
-                    && name != "m_UseAutoMass" && name != "m_Mass" && name != "m_LinearDamping"
-                    && name != "m_AngularDamping" && name != "m_GravityScale" && name != "m_Material"
-                    && name != "m_IncludeLayers" && name != "m_ExcludeLayers" && name != "m_Interpolate"
-                    && name != "m_SleepingMode" && name != "m_CollisionDetection" && name != "m_Constraints";
-            if (declaring == typeof(BoxCollider2D))
-                return name == "m_CapturedSkin";
-            if (declaring == typeof(CompositeCollider2D))
-                return name == "m_GeneratedGeometryType" || name == "m_GeneratedUseDelaunayMesh"
-                    || name == "m_GeneratedEdgeRadius" || name == "m_Paths" || name == "m_HavePaths";
-            if (declaring == typeof(UnityEngine.Tilemaps.TilemapCollider2D))
-                return name == "m_Cells" || name == "m_Processed" || name == "m_HashSteps"
-                    || name == "m_HashPending" || name == "m_HashBase";
-            if (declaring == typeof(Cloth))
-                return name != "m_StretchingStiffness" && name != "m_BendingStiffness" && name != "m_UseTethers"
-                    && name != "m_UseGravity" && name != "m_Damping" && name != "m_ExternalAcceleration"
-                    && name != "m_RandomAcceleration" && name != "m_WorldVelocityScale"
-                    && name != "m_WorldAccelerationScale" && name != "m_Friction" && name != "m_CollisionMassScale"
-                    && name != "m_UseContinuousCollision" && name != "m_UseVirtualParticles"
-                    && name != "m_SolverFrequency" && name != "m_StiffnessFrequency" && name != "m_SleepThreshold"
-                    && name != "m_SelfCollisionDistance" && name != "m_SelfCollisionStiffness" && name != "m_Enabled"
-                    && name != "m_Coefficients" && name != "m_CapsuleColliders" && name != "m_SphereColliders"
-                    && name != "m_SelfAndInterCollisionIndices" && name != "m_VirtualParticleIndices"
-                    && name != "m_VirtualParticleWeights";
-            if (declaring == typeof(UnityEngine.AI.NavMeshAgent))
-                return name != "m_AgentTypeID" && name != "m_Radius" && name != "m_Height" && name != "m_BaseOffset"
-                    && name != "m_Speed" && name != "m_AngularSpeed" && name != "m_Acceleration"
-                    && name != "m_StoppingDistance" && name != "m_AutoTraverseOffMeshLink" && name != "m_AutoBraking"
-                    && name != "m_AutoRepath" && name != "m_AreaMask" && name != "m_ObstacleAvoidanceType"
-                    && name != "m_AvoidancePriority" && name != "m_UpdatePosition" && name != "m_UpdateRotation"
-                    && name != "m_UpdateUpAxis" && name != "m_IsStopped" && name != "m_AreaCosts";
-            // Engine components with runtime render/layout/simulation caches beside serialized fields.
-            if (declaring == typeof(Canvas))
-                return name == "m_HasEnabled" || name == "m_AddedActive" || name == "m_DepthPass" || name == "m_NumbersRenderers";
-            if (declaring == typeof(CanvasRenderer))
-                return name == "m_AbsoluteDepth" || name == "m_RelativeDepth" || name == "m_DepthCanvas"
-                    || name == "m_DepthRoot" || name == "m_DepthPass";
-            if (declaring == typeof(Joint))
-                return name == "m_Joint" || name == "m_Body0" || name == "m_Body1" || name == "m_ConnectedAnchorConfigured";
-            if (declaring == typeof(Joint2D))
-                return name == "m_Joint" || name == "m_SuspendedJoint" || name == "m_SuspendedImpulse"
-                    || name == "m_SuspendedTorque" || name == "m_SuspendedMotor" || name == "m_Warned";
-            if (declaring == typeof(LineRenderer) || declaring == typeof(TrailRenderer))
-                return name == "m_Strip" || name == "m_Meshes" || name == "m_Points" || name == "m_Draw"
-                    || name == "m_DrawWidths" || name == "m_LastPosition" || name == "m_HasLastPosition"
-                    || name == "m_LastObserved" || name == "m_HadPoints" || name == "m_StaticPath"
-                    || name == "m_Newest" || name == "m_HasAdded";
-            if (declaring == typeof(ReflectionProbe))
-                return name == "m_CustomFrame" || name == "m_Drawn" || name == "m_HasDrawn";
-            if (declaring == typeof(AudioSource))
-                return name == "m_Handle" || name == "m_StreamBuffers" || name == "m_RolloffReservedKeys"
-                    || name == "m_SpatialBlendReservedKeys" || name == "m_SpreadReservedKeys"
-                    || name == "m_ReverbZoneMixReservedKeys" || name == "m_Paused" || name == "m_KeepOutput"
-                    || name == "m_HasFilter" || name == "m_ComponentsInactive" || name == "m_LastComponentActive"
-                    || name == "m_ActivationPending" || name == "m_ReconnectOnChange" || name == "m_EffectsStopped"
-                    || name == "m_ResetComponents" || name == "m_ReconnectionPending" || name == "m_FilterIdentity"
-                    || name == "m_FilterScripts" || name == "m_NextFilterScripts" || name == "m_HasAudioFrame"
-                    || name == "m_PlaybackDspTime" || name == "m_LastPosition" || name == "m_Velocity"
-                    || name == "m_SampledListenerVelocity" || name == "m_ListenerPose"
-                    || name == "m_DopplerListenerPosition" || name == "m_HasLastPosition"
-                    || name == "m_MotionInFixedStep" || name == "m_RolloffTable" || name == "m_SpatialBlendTable"
-                    || name == "m_SpreadTable" || name == "m_FilterTable" || name == "m_FilterChainError"
-                    || name == "m_PendingPlayOnAwake" || name == "m_VideoAudioClaimed";
-            if (declaring == typeof(ParticleSystem))
-                return name == "m_Particles" || name == "m_Count" || name == "m_Custom" || name == "m_IsPlaying"
-                    || name == "m_IsPaused" || name == "m_StopEmitting" || name == "m_StopPending"
-                    || name == "m_PlaybackRestored" || name == "m_Time" || name == "m_TotalTime"
-                    || name == "m_DelayRemaining" || name == "m_Loop" || name == "m_RateAccumulator"
-                    || name == "m_StepRemainder" || name == "m_DistanceAccumulator" || name == "m_BurstCycles"
-                    || name == "m_RandomState" || name == "m_SubEmitterParent" || name == "m_HasPlayed"
-                    || name == "m_ProceduralLost" || name == "m_StoppedDelayTaken" || name == "m_SlotMarks"
-                    || name == "m_SlotPoints" || name == "m_MarkedSlots" || name == "m_MarkedFrom"
-                    || name == "m_CullingMissed" || name == "m_CullingMissedFrom" || name == "m_CullingGraceFrame"
-                    || name == "m_HasBounds" || name == "m_BoundsFrozen" || name == "m_DrawPending"
-                    || name == "m_BoundsGeneration" || name == "m_CullingRenderer" || name == "m_MostParticles";
-            if (declaring == typeof(UnityEngine.Tilemaps.Tilemap))
-                return name == "m_RenderVersion" || name == "m_ShapeVersion" || name == "m_ShapeChanges"
-                    || name == "m_ITilemap" || name == "m_StartedUp";
-            if (declaring == typeof(UnityEngine.Playables.PlayableDirector))
-                return name == "m_Graph" || name == "m_Root" || name == "m_State" || name == "m_Time"
-                    || name == "m_DeferredEvaluate" || name == "m_StopAtEnd";
-            if (declaring == typeof(UnityEngine.Video.VideoPlayer))
-                return name == "m_Prepared" || name == "m_Preparing" || name == "m_Playing" || name == "m_Paused"
-                    || name == "m_StartPending" || name == "m_Frame" || name == "m_Time" || name == "m_Decoder"
-                    || name == "m_Texture" || name == "m_Planes" || name == "m_Pending" || name == "m_PendingNext"
-                    || name == "m_File" || name == "m_Name" || name == "m_Width" || name == "m_Height"
-                    || name == "m_FrameRate" || name == "m_FrameCount" || name == "m_Length"
-                    || name == "m_SourceAudioTracks" || name == "m_SourceAudioTrackInfo"
-                    || name == "m_TargetDefaulted" || name == "m_UrlProbe" || name == "m_SourceAlpha"
-                    || name == "m_SourceCodec" || name == "m_Composite";
-            if (declaring == typeof(WheelCollider))
-                return name == "m_MotorTorque" || name == "m_BrakeTorque" || name == "m_SteerAngle"
-                    || name == "m_Omega" || name == "m_CorrectedOmega" || name == "m_RotationAngle"
-                    || name == "m_PrevJounce" || name == "m_LowForwardTimer" || name == "m_LowSideTimer"
-                    || name == "m_Jounce" || name == "m_Simulated" || name == "m_PoseSteer" || name == "m_InAir"
-                    || name == "m_Hit" || name == "m_SprungMass";
-            if (declaring == typeof(TerrainCollider))
-                return name == "m_WarnedRigidbody" || name == "m_TreeMaterial" || name == "m_TreeMaterialVersion";
-            if (declaring == typeof(Terrain))
-                return name == "m_Renderer" || name == "m_OwnSplatProperties" || name == "m_RealtimeLightmapFromData";
             if (declaring.Assembly == engineAsm)
             {
                 if (typeof(Delegate).IsAssignableFrom(ft) || ft == typeof(IntPtr) || ft == typeof(UIntPtr)) return true;
-                if (name == "m_Registered" || name.EndsWith("Dirty", StringComparison.Ordinal) || name.StartsWith("m_Cached", StringComparison.Ordinal)) return true;
+                if (field.Name == "m_Registered" || field.Name.EndsWith("Dirty", StringComparison.Ordinal) || field.Name.StartsWith("m_Cached", StringComparison.Ordinal)) return true;
             }
             return false;
         }
+
+        static readonly Dictionary<Type, FieldInfo[]> s_ReadStateFields = new Dictionary<Type, FieldInfo[]>();
+        static readonly Dictionary<ushort, System.Reflection.Emit.OpCode> s_OpCodes = OpCodeTable();
+
+        static Dictionary<ushort, System.Reflection.Emit.OpCode> OpCodeTable()
+        {
+            var table = new Dictionary<ushort, System.Reflection.Emit.OpCode>();
+            foreach (var f in typeof(System.Reflection.Emit.OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+            {
+                var op = (System.Reflection.Emit.OpCode)f.GetValue(null);
+                table[unchecked((ushort)op.Value)] = op;
+            }
+            return table;
+        }
+
+        /// <summary>The state of an engine component Unbound reads but does not write
+        /// (<see cref="SceneFiles.Writable"/> is false): the fields its
+        /// <see cref="Component.ReadSerialized"/> assigns, which is what a reload from the file
+        /// restores. Assigned means stored, used by reference, or (an owned data object: a module,
+        /// a list) filled in place, by the reader itself, the reading helpers and compiler-made
+        /// local functions it calls (<c>Read*</c>, <c>&lt;...&gt;</c>) and the property setters it
+        /// calls (their own stores only). A field the reader does not set (a runtime cache, a
+        /// native handle, per-frame render state) is no state a reload restores.</summary>
+        internal static FieldInfo[] ReadStateFields(Type type)
+        {
+            lock (s_ReadStateFields)
+                if (s_ReadStateFields.TryGetValue(type, out var cached)) return cached;
+            var assigned = new HashSet<FieldInfo>();
+            var reader = type.GetMethod(nameof(Component.ReadSerialized), BindingFlags.Instance | BindingFlags.NonPublic,
+                null, new[] { typeof(YNode), typeof(IReferenceResolver) }, null);
+            if (reader != null) WalkReader(type, reader, true, assigned, new HashSet<MethodBase>());
+            var fields = new List<FieldInfo>();
+            var engineAsm = typeof(Object).Assembly;
+            for (var t = type; t != null && t != typeof(object); t = t.BaseType)
+            {
+                var declared = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                Array.Sort(declared, (a, b) => string.CompareOrdinal(a.Name, b.Name));
+                foreach (var f in declared)
+                    if (assigned.Contains(f) && !SkipSnapshotField(t, f, engineAsm)) fields.Add(f);
+            }
+            var result = fields.ToArray();
+            lock (s_ReadStateFields) s_ReadStateFields[type] = result;
+            return result;
+        }
+
+        /// <summary>Whether a method of <paramref name="declaring"/> works on a <paramref name="type"/>
+        /// instance: declared in its class hierarchy or nested in it (compiler-made closures).</summary>
+        static bool OfHierarchy(Type declaring, Type type)
+        {
+            for (var d = declaring; d != null; d = d.DeclaringType)
+                if (d.IsAssignableFrom(type)) return true;
+            return false;
+        }
+
+        static void WalkReader(Type type, MethodBase method, bool follow, HashSet<FieldInfo> assigned, HashSet<MethodBase> seen)
+        {
+            if (!seen.Add(method)) return;
+            var il = method.GetMethodBody()?.GetILAsByteArray();
+            if (il == null) return;
+            var module = method.Module;
+            var typeArgs = method.DeclaringType != null && method.DeclaringType.IsGenericType ? method.DeclaringType.GetGenericArguments() : null;
+            var methodArgs = method.IsGenericMethod ? method.GetGenericArguments() : null;
+            for (int pos = 0; pos < il.Length;)
+            {
+                ushort code = il[pos++];
+                if (code == 0xFE) code = (ushort)(0xFE00 | il[pos++]);
+                var op = s_OpCodes[code];
+                int token = 0;
+                switch (op.OperandType)
+                {
+                    case System.Reflection.Emit.OperandType.InlineNone: break;
+                    case System.Reflection.Emit.OperandType.ShortInlineBrTarget:
+                    case System.Reflection.Emit.OperandType.ShortInlineI:
+                    case System.Reflection.Emit.OperandType.ShortInlineVar: pos += 1; break;
+                    case System.Reflection.Emit.OperandType.InlineVar: pos += 2; break;
+                    case System.Reflection.Emit.OperandType.InlineI8:
+                    case System.Reflection.Emit.OperandType.InlineR: pos += 8; break;
+                    case System.Reflection.Emit.OperandType.InlineSwitch: pos += 4 + 4 * BitConverter.ToInt32(il, pos); break;
+                    default: token = BitConverter.ToInt32(il, pos); pos += 4; break;
+                }
+                if (op.OperandType == System.Reflection.Emit.OperandType.InlineField)
+                {
+                    var field = module.ResolveField(token, typeArgs, methodArgs);
+                    if (field.IsStatic || !field.DeclaringType.IsAssignableFrom(type)) continue;
+                    if (op == System.Reflection.Emit.OpCodes.Stfld || op == System.Reflection.Emit.OpCodes.Ldflda)
+                        assigned.Add(field);
+                    else if (op == System.Reflection.Emit.OpCodes.Ldfld && OwnedData(field.FieldType))
+                        assigned.Add(field);
+                }
+                else if (op == System.Reflection.Emit.OpCodes.Call || op == System.Reflection.Emit.OpCodes.Callvirt)
+                {
+                    var callee = module.ResolveMethod(token, typeArgs, methodArgs);
+                    if (callee.DeclaringType == null || !OfHierarchy(callee.DeclaringType, type)) continue;
+                    if (follow && (callee.Name.StartsWith("Read", StringComparison.Ordinal) || callee.Name.Contains('<')))
+                        WalkReader(type, callee, true, assigned, seen);
+                    else if (callee.IsSpecialName && callee.Name.StartsWith("set_", StringComparison.Ordinal))
+                        WalkReader(type, callee, false, assigned, seen);
+                }
+            }
+        }
+
+        /// <summary>A field type whose object a reader may fill in place: a class that is no
+        /// Unity object, string or delegate (a module, a list).</summary>
+        static bool OwnedData(Type type) => !type.IsValueType && type != typeof(string)
+            && !typeof(Object).IsAssignableFrom(type) && !typeof(Delegate).IsAssignableFrom(type);
 
         /// <summary>Computes a side-effect-free SHA-256 digest of a scene's serialized/authored
         /// Edit-mode hierarchy and state (excluding <see cref="SceneManagerInternal.KeptBySingleLoad"/>
@@ -471,7 +470,12 @@ namespace Unbound.Runtime
         /// before reloading from disk.</summary>
         internal static byte[] CaptureEditModeSnapshot(SceneData scene)
         {
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using var mainHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using var keptHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            // The Feed* helpers write to the current one: the kept part takes the state of the
+            // components a save keeps as read (see SnapshotAfterSave).
+            IncrementalHash hash = mainHash;
+            int keptCount = 0;
             var visited = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
             var yamlBuffer = new StringBuilder(256);
             var yamlWriter = new UnityYamlWriter.Writer(yamlBuffer, s_EmptyIds, null, SnapshotObjectRef, null);
@@ -786,17 +790,18 @@ namespace Unbound.Runtime
                 FeedInt((int)go.hideFlags);
                 FeedBool(go.m_PendingDestroy);
             }
-            void FeedComponent(Component c)
+            void FeedComponent(Component c, long fileId)
             {
                 var type = c.GetType();
                 FeedString(type.FullName);
                 FeedString(c.m_Name);
                 FeedInt((int)c.hideFlags);
                 FeedBool(c.m_PendingDestroy);
+                // A save writes every behaviour's m_Enabled, written classes or not.
+                if (c is Behaviour behaviour) FeedBool(behaviour.m_Enabled);
                 if (c is MonoBehaviour mb)
                 {
                     FeedByte(1);
-                    FeedBool(mb.m_Enabled);
                     FeedSerializedMembers(mb, type, false);
                     return;
                 }
@@ -809,6 +814,10 @@ namespace Unbound.Runtime
                     return;
                 }
                 FeedByte(3);
+                hash = keptHash;
+                keptCount++;
+                FeedLong(fileId);
+                FeedString(type.FullName);
                 if (c is Renderer r)
                 {
                     yamlBuffer.Clear();
@@ -821,7 +830,8 @@ namespace Unbound.Runtime
                     col.WriteColliderData(yamlWriter);
                     FeedString(yamlBuffer.ToString());
                 }
-                foreach (var f in SnapshotFields(type)) FeedValue(f.GetValue(c));
+                foreach (var f in ReadStateFields(type)) FeedValue(f.GetValue(c));
+                hash = mainHash;
             }
             void Visit(Transform t)
             {
@@ -834,8 +844,9 @@ namespace Unbound.Runtime
                 {
                     if (c == null || c.m_Destroyed) { FeedInt(0); continue; }
                     FeedInt(1);
-                    FeedLong(scene.FileIds.TryGetValue(c, out long cid) ? cid : -1L);
-                    FeedComponent(c);
+                    long cid = scene.FileIds.TryGetValue(c, out long known) ? known : -1L;
+                    FeedLong(cid);
+                    FeedComponent(c, cid);
                 }
                 FeedInt(t.m_Children.Count);
                 foreach (var child in t.m_Children) Visit(child);
@@ -849,7 +860,35 @@ namespace Unbound.Runtime
             }
             FeedInt(rootCount);
             FeedObjectRef(scene.LightingSettings);
-            return hash.GetHashAndReset();
+            keptHash.AppendData(BitConverter.GetBytes(keptCount));
+            var digest = new byte[2 * SnapshotHalf];
+            mainHash.GetHashAndReset().CopyTo(digest, 0);
+            keptHash.GetHashAndReset().CopyTo(digest, SnapshotHalf);
+            return digest;
+        }
+
+        /// <summary>The size of each part of an Edit-mode snapshot (a SHA-256 digest): the scene's
+        /// state a save writes, then that of its components a save keeps as read.</summary>
+        const int SnapshotHalf = 32;
+
+        /// <summary>The kept part of a scene with no component a save keeps as read.</summary>
+        static readonly byte[] s_NothingKept = SHA256.HashData(BitConverter.GetBytes(0));
+
+        /// <summary>The Edit-mode snapshot after a save wrote the scene: what the save writes as it
+        /// is now, and the components a save keeps as read (engine classes Unbound reads but does
+        /// not write, <see cref="SceneFiles.Writable"/>) as the file still holds them, which is how
+        /// the snapshot before the save had them. An edit to such a component is not in the file,
+        /// so the reload that would lose it does not happen. Null (no clean reload) when there was
+        /// no snapshot before and the scene has such components.</summary>
+        internal static byte[] SnapshotAfterSave(SceneData scene, byte[] before)
+        {
+            var now = CaptureEditModeSnapshot(scene);
+            if (before != null && before.Length == now.Length)
+            {
+                Array.Copy(before, SnapshotHalf, now, SnapshotHalf, SnapshotHalf);
+                return now;
+            }
+            return now.AsSpan(SnapshotHalf).SequenceEqual(s_NothingKept) ? now : null;
         }
 
         /// <summary>Whether an open Edit-mode scene matches its file on disk with no unsaved
@@ -913,6 +952,10 @@ namespace Unbound.Runtime
             {
                 var documents = SceneLoader.ReadDocumentsForReload(scene);
                 if (documents == null) return null;
+                // A scene without RenderSettings of its own whose file has them now (a save writes
+                // the document) would put them in effect: not while those in effect were changed
+                // since the scene was loaded or saved.
+                if (RenderSettings.UnownedChanged(scene) && documents.Exists(d => d.ClassId == RenderSettingsClassId)) return null;
                 candidates.Add((scene, documents));
             }
             foreach (var (scene, _) in candidates)

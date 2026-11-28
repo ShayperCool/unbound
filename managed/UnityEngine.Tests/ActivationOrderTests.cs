@@ -2013,5 +2013,329 @@ Transform:
                 Object.DestroyImmediate(lower);
             }
         }
+
+        // ---- the state a clean reload restores: components Unbound reads but does not write ----
+
+        static string[] ReadStateNames(Type type) => Array.ConvertAll(EditorSession.ReadStateFields(type), f => f.Name);
+
+        [Fact]
+        public void ReadStateOfAComponentUnboundDoesNotWriteIsWhatItsReaderAssigns()
+        {
+            // CanvasRenderer's reader reads m_CullTransparentMesh only; its mesh, materials, color,
+            // clipping and depth are set while the canvas draws.
+            Assert.Equal(new[] { "m_CullTransparentMesh" }, ReadStateNames(typeof(CanvasRenderer)));
+            var controller = ReadStateNames(typeof(CharacterController));
+            foreach (var name in new[] { "m_Height", "m_Radius", "m_SlopeLimit", "m_StepOffset", "m_SkinWidth", "m_MinMoveDistance", "m_Center" })
+                Assert.Contains(name, controller);
+            foreach (var name in new[] { "m_Controller", "m_Velocity", "m_CollisionFlags", "m_SimpleVelocity" })
+                Assert.DoesNotContain(name, controller);
+            var text = ReadStateNames(typeof(TextMesh));
+            foreach (var name in new[] { "m_Text", "m_Font", "m_Color", "m_FontSize", "m_Anchor" })
+                Assert.Contains(name, text);
+            Assert.DoesNotContain("m_Dirty", text);
+            // The modules a particle system reader fills in place are its state; playback is not.
+            var particles = ReadStateNames(typeof(ParticleSystem));
+            Assert.Contains("m_Main", particles);
+            Assert.Contains("m_Emission", particles);
+            foreach (var name in new[] { "m_Particles", "m_Time", "m_IsPlaying", "m_Count" })
+                Assert.DoesNotContain(name, particles);
+            // Every engine component class Unbound reads but does not write has its state found.
+            foreach (var type in typeof(Object).Assembly.GetTypes())
+                if (typeof(Component).IsAssignableFrom(type) && !typeof(MonoBehaviour).IsAssignableFrom(type) && !SceneFiles.Writable(type))
+                    _ = EditorSession.ReadStateFields(type);
+        }
+
+        const string UnwrittenComponentsYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  - component: {fileID: 103}
+  - component: {fileID: 104}
+  m_Name: UnwrittenObj
+  m_IsActive: 1
+--- !u!224 &101
+RectTransform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+  m_SizeDelta: {x: 100, y: 100}
+--- !u!222 &102
+CanvasRenderer:
+  m_GameObject: {fileID: 100}
+  m_CullTransparentMesh: 1
+--- !u!102 &103
+TextMesh:
+  serializedVersion: 3
+  m_GameObject: {fileID: 100}
+  m_Text: Hello
+  m_CharacterSize: 1
+--- !u!143 &104
+CharacterController:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_Height: 2
+  m_Radius: 0.5
+";
+
+        /// <summary>Edit mode, a scene's Play-mode entry and the RenderSettings in effect, restored
+        /// after a test.</summary>
+        sealed class PlayEntry : IDisposable
+        {
+            readonly bool m_Playing = EditorSession.IsPlaying, m_StartedInEdit = EditorSession.StartedInEditMode,
+                m_Options = EditorSettings.enterPlayModeOptionsEnabled, m_Fog = RenderSettings.fog;
+            readonly Light m_Sun = RenderSettings.sun;
+            readonly Func<SceneData, List<YDocument>> m_Reload = SceneLoader.ReloadDocuments;
+            readonly string m_Project = ProjectInfo.ProjectPath;
+            internal readonly string Project = Path.Combine(Path.GetTempPath(), "unbound-q844-" + Guid.NewGuid().ToString("N"));
+            internal bool Reloaded;
+
+            internal PlayEntry()
+            {
+                Directory.CreateDirectory(Path.Combine(Project, "Assets", "Scenes"));
+                ProjectInfo.ProjectPath = Project;
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+            }
+
+            internal string File(string relative) => Path.Combine(Project, relative);
+
+            /// <summary>Enters Play mode; a clean reload reads the scene from <paramref name="yaml"/>.</summary>
+            internal void Enter(Func<string> yaml)
+            {
+                SceneLoader.ReloadDocuments = s => { Reloaded = true; return UnityYaml.Parse(yaml()); };
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+            }
+
+            public void Dispose()
+            {
+                SceneLoader.ReloadDocuments = m_Reload;
+                if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
+                AnimationSystem.EndPlayModeEntry();
+                RenderSettings.fog = m_Fog;
+                RenderSettings.sun = m_Sun;
+                EditorSession.IsPlaying = m_Playing;
+                EditorSession.StartedInEditMode = m_StartedInEdit;
+                EditorSettings.enterPlayModeOptionsEnabled = m_Options;
+                ProjectInfo.ProjectPath = m_Project;
+                try { Directory.Delete(Project, true); } catch (IOException) { }
+            }
+        }
+
+        [Fact]
+        public void RuntimeStateOfComponentsUnboundDoesNotWriteStillReloadsCleanly()
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            var scene = scenes.Loaded("Unwritten", "Assets/Scenes/Unwritten.unity");
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(UnwrittenComponentsYaml));
+            var oldGo = scene.Roots[0];
+            // What a drawing canvas sets on its renderers (not in the file, not restored by a reload).
+            var canvasRenderer = oldGo.GetComponent<CanvasRenderer>();
+            canvasRenderer.SetColor(new Color(1f, 0f, 0f, 0.5f));
+            canvasRenderer.absoluteDepth.ToString();
+            play.Enter(() => UnwrittenComponentsYaml);
+            Assert.True(play.Reloaded);
+            Assert.True(oldGo == null);
+        }
+
+        [Theory]
+        [InlineData("CanvasRenderer")]
+        [InlineData("TextMesh")]
+        [InlineData("CharacterController")]
+        public void ReadStateEditsOfComponentsUnboundDoesNotWriteSkipReload(string kind)
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            var scene = scenes.Loaded("UnwrittenEdit", "Assets/Scenes/UnwrittenEdit.unity");
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(UnwrittenComponentsYaml));
+            var go = scene.Roots[0];
+            switch (kind)
+            {
+                case "CanvasRenderer": go.GetComponent<CanvasRenderer>().cullTransparentMesh = false; break;
+                case "TextMesh": go.GetComponent<TextMesh>().text = "Edited"; break;
+                case "CharacterController": go.GetComponent<CharacterController>().radius = 3f; break;
+            }
+            play.Enter(() => UnwrittenComponentsYaml);
+            Assert.False(play.Reloaded);
+            Assert.Same(go, scene.Roots[0]);
+            switch (kind)
+            {
+                case "CanvasRenderer": Assert.False(go.GetComponent<CanvasRenderer>().cullTransparentMesh); break;
+                case "TextMesh": Assert.Equal("Edited", go.GetComponent<TextMesh>().text); break;
+                case "CharacterController": Assert.Equal(3f, go.GetComponent<CharacterController>().radius); break;
+            }
+        }
+
+        sealed class WarningCapture : ILogHandler, IDisposable
+        {
+            readonly ILogHandler m_Inner = Debug.unityLogger.logHandler;
+            internal readonly List<string> Warnings = new List<string>();
+            internal WarningCapture() => Debug.unityLogger.logHandler = this;
+            public void LogFormat(LogType type, Object context, string format, params object[] args)
+            {
+                if (type == LogType.Warning)
+                    Warnings.Add(args == null || args.Length == 0 ? format : string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args));
+                m_Inner.LogFormat(type, context, format, args);
+            }
+            public void LogException(Exception exception, Object context) => m_Inner.LogException(exception, context);
+            public void Dispose() => Debug.unityLogger.logHandler = m_Inner;
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void SaveSceneKeepsEditsOfComponentsItKeepsAsReadOutOfTheCleanReload(bool edit)
+        {
+            const string Relative = "Assets/Scenes/KeptAsRead.unity";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            File.WriteAllText(play.File(Relative), UnwrittenComponentsYaml);
+            var scene = scenes.Loaded("KeptAsRead", Relative);
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(UnwrittenComponentsYaml));
+            var go = scene.Roots[0];
+            if (edit) go.GetComponent<TextMesh>().text = "Edited";
+            using (var log = new WarningCapture())
+            {
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(scene.Handle)));
+                // The save keeps the file's TextMesh (edit or not): Unbound does not write its fields.
+                Assert.Contains(log.Warnings, w => w.Contains("TextMesh") && w.Contains("as they were read"));
+            }
+            Assert.Contains("m_Text: Hello", File.ReadAllText(play.File(Relative)));
+            play.Enter(() => File.ReadAllText(play.File(Relative)));
+            // Unedited, the save leaves memory as the file has it: a clean reload. Edited, the file
+            // misses the edit a reload would lose: the scene is kept.
+            Assert.Equal(!edit, play.Reloaded);
+            if (edit)
+            {
+                Assert.Same(go, scene.Roots[0]);
+                Assert.Equal("Edited", go.GetComponent<TextMesh>().text);
+            }
+        }
+
+        // ---- RenderSettings a clean reload would put in effect ----
+
+        const string NoRenderSettingsYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: Plain
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+";
+
+        [Theory]
+        [InlineData("loaded", false)]
+        [InlineData("loaded", true)]
+        [InlineData("untitled", false)]
+        [InlineData("untitled", true)]
+        public void SceneSavedWithoutItsOwnRenderSettingsKeepsRenderSettingsEditsInPlayMode(string origin, bool edit)
+        {
+            const string Relative = "Assets/Scenes/NoSettings.unity";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            SceneData scene;
+            if (origin == "loaded")
+            {
+                File.WriteAllText(play.File(Relative), NoRenderSettingsYaml);
+                scene = scenes.Loaded("NoSettings", Relative);
+                SceneRegistry.Active = scene;
+                SceneLoader.LoadPrepared(scene, UnityYaml.Parse(NoRenderSettingsYaml));
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(scene.Handle)));
+            }
+            else
+            {
+                scene = scenes.Loaded("Untitled");
+                SceneRegistry.Active = scene;
+                new GameObject("Plain");
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(scene.Handle), Relative));
+            }
+            // The save wrote the release's default RenderSettings document (fog off).
+            var saved = File.ReadAllText(play.File(Relative));
+            Assert.Contains("RenderSettings:", saved);
+            Assert.Contains("m_Fog: 0", saved);
+            Assert.NotNull(scene.EditModeSnapshot);
+            var oldGo = scene.Roots[0];
+            if (edit) RenderSettings.fog = true;
+            play.Enter(() => File.ReadAllText(play.File(Relative)));
+            // Unedited since the save, the settings in effect may become the file's: a clean
+            // reload. Edited, the file's (fog off) would replace the edit: the scene is kept
+            // (its file is read before that is known).
+            Assert.True(play.Reloaded);
+            Assert.Equal(!edit, oldGo == null);
+            if (edit) Assert.True(RenderSettings.fog);
+        }
+
+        [Fact]
+        public void SceneWithoutRenderSettingsReloadsCleanlyAndLeavesThoseInEffect()
+        {
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            var scene = scenes.Loaded("NoSettingsKept", "Assets/Scenes/NoSettingsKept.unity");
+            SceneRegistry.Active = scene;
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(NoRenderSettingsYaml));
+            var oldGo = scene.Roots[0];
+            RenderSettings.fog = true;
+            play.Enter(() => NoRenderSettingsYaml);
+            // The reload reads no RenderSettings: those in effect stay.
+            Assert.True(play.Reloaded);
+            Assert.True(oldGo == null);
+            Assert.True(RenderSettings.fog);
+        }
+
+        [Fact]
+        public void SavedRenderSettingsEditReloadsCleanlyWithTheSavedSettings()
+        {
+            const string Relative = "Assets/Scenes/FogSaved.unity";
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: Plain
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            File.WriteAllText(play.File(Relative), SceneYaml);
+            var scene = scenes.Loaded("FogSaved", Relative);
+            SceneRegistry.Active = scene;
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+            var oldGo = scene.Roots[0];
+            Assert.False(RenderSettings.fog);
+            RenderSettings.fog = true;
+            Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(scene.Handle)));
+            Assert.Contains("m_Fog: 1", File.ReadAllText(play.File(Relative)));
+            play.Enter(() => File.ReadAllText(play.File(Relative)));
+            // The file has the edit: a clean reload, reading the saved fog.
+            Assert.True(play.Reloaded);
+            Assert.True(oldGo == null);
+            Assert.True(RenderSettings.fog);
+        }
     }
 }
