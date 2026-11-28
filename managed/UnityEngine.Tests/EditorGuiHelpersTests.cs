@@ -1,0 +1,353 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using UnityEditor;
+using UnityEngine.UIElements;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public sealed class EditorGuiHelpersTests
+    {
+        sealed class Capture : ILogHandler
+        {
+            public readonly List<string> Lines = new();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Lines.Add(string.Format(format, args));
+            public void LogException(Exception exception, Object context) => Lines.Add(exception.ToString());
+        }
+
+        sealed class SampleShaderGUI : ShaderGUI
+        {
+            public static MaterialProperty CallFind(string name, MaterialProperty[] props) => FindProperty(name, props);
+            public static MaterialProperty CallFind(string name, MaterialProperty[] props, bool mandatory) => FindProperty(name, props, mandatory);
+        }
+
+        abstract class AbstractShaderGUI : ShaderGUI { }
+
+        [Fact]
+        public void ShaderGuiFindPropertyAssignAndUtilityWork()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            static MaterialProperty MakeProp(string name)
+            {
+                var p = new MaterialProperty();
+                typeof(MaterialProperty).GetField("m_Name", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(p, name);
+                return p;
+            }
+            var propA = MakeProp("_Color");
+            var propB = MakeProp("_MainTex");
+            var arr = new[] { null, propA, propB };
+
+            Assert.Same(propA, SampleShaderGUI.CallFind("_Color", arr));
+            Assert.Same(propB, SampleShaderGUI.CallFind("_MainTex", arr, false));
+            Assert.Null(SampleShaderGUI.CallFind("_Missing", arr, false));
+
+            var ex = Assert.Throws<ArgumentException>(() => SampleShaderGUI.CallFind("_Missing", arr));
+            Assert.Equal("Could not find MaterialProperty: '_Missing', Num properties: 3", ex.Message);
+            Assert.Throws<NullReferenceException>(() => SampleShaderGUI.CallFind("_Color", null, false));
+
+            var sh1 = Shader.Create("Test/S1", 2000);
+            var sh2 = Shader.Create("Test/S2", 2000);
+            var mat = new Material(sh1);
+            var gui = new SampleShaderGUI();
+            try
+            {
+                gui.OnClosed(mat);
+                gui.AssignNewShaderToMaterial(mat, sh1, sh2);
+                Assert.Same(sh2, mat.shader);
+
+                Assert.IsType<StandardShaderGUI>(ShaderGUIUtility.CreateShaderGUI("StandardShaderGUI"));
+                Assert.IsType<StandardShaderGUI>(ShaderGUIUtility.CreateShaderGUI("UnityEditor.StandardShaderGUI"));
+
+                var assemblies = (List<Assembly>)typeof(Unbound.Runtime.GameDomain)
+                    .GetField("s_Assemblies", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+                assemblies.Add(typeof(EditorGuiHelpersTests).Assembly);
+                try
+                {
+                    var created = ShaderGUIUtility.CreateShaderGUI(typeof(SampleShaderGUI).FullName);
+                    Assert.IsType<SampleShaderGUI>(created);
+                    Assert.Null(ShaderGUIUtility.CreateShaderGUI(typeof(AbstractShaderGUI).FullName));
+                }
+                finally { assemblies.Remove(typeof(EditorGuiHelpersTests).Assembly); }
+                Assert.Null(ShaderGUIUtility.CreateShaderGUI(null));
+                Assert.Null(ShaderGUIUtility.CreateShaderGUI(""));
+                Assert.Null(ShaderGUIUtility.CreateShaderGUI("NoSuchShaderGUI_Test"));
+
+                // Default virtual methods delegate to MaterialEditor's default GUI methods.
+                var prevHandler = Debug.unityLogger.logHandler;
+                var capture = new Capture();
+                Debug.unityLogger.logHandler = capture;
+                string[] matStubs =
+                {
+                    "UnityEditor.MaterialEditor.PropertiesDefaultGUI",
+                    "UnityEditor.MaterialEditor.DefaultPreviewGUI",
+                    "UnityEditor.MaterialEditor.DefaultPreviewSettingsGUI",
+                };
+                foreach (var s in matStubs) Unbound.Runtime.Stubs.Forget(s);
+                var matEditor = ScriptableObject.CreateInstance<MaterialEditor>();
+                try
+                {
+                    gui.OnGUI(matEditor, arr);
+                    gui.OnMaterialPreviewGUI(matEditor, new Rect(0, 0, 64, 64), GUIStyle.none);
+                    gui.OnMaterialInteractivePreviewGUI(matEditor, new Rect(0, 0, 64, 64), GUIStyle.none);
+                    gui.OnMaterialPreviewSettingsGUI(matEditor);
+                    foreach (var s in matStubs)
+                        Assert.Contains(capture.Lines, l => l.Contains(s + " is not implemented yet"));
+                }
+                finally
+                {
+                    foreach (var s in matStubs) Unbound.Runtime.Stubs.Forget(s);
+                    Debug.unityLogger.logHandler = prevHandler;
+                    Object.DestroyImmediate(matEditor);
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(sh1);
+                Object.DestroyImmediate(sh2);
+            }
+        }
+
+        [Fact]
+        public void L10nAndEditorGuiUtilityIconsAndContentWork()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new Capture();
+            Debug.unityLogger.logHandler = capture;
+            var tex = new Texture2D(2, 2, TextureFormat.RGBA32, false) { name = "UnitTex" };
+            tex.SetPixel(0, 0, new Color(0.8f, 0.2f, 0.1f, 0.5f));
+            tex.Apply();
+            try
+            {
+                // LoadIcon does not log on missing; LoadIconRequired logs Unity's error.
+                Assert.NotNull(EditorGUIUtility.LoadIcon("Transform Icon"));
+                Assert.Null(EditorGUIUtility.LoadIcon("__MissingIcon_NoLog__"));
+                Assert.Empty(capture.Lines);
+
+                Assert.Null(EditorGUIUtility.LoadIconRequired("__MissingIcon_Req__"));
+                Assert.Single(capture.Lines);
+                Assert.StartsWith("Unable to load the icon: '__MissingIcon_Req__'.", capture.Lines[0]);
+
+                // L10n.TextContent caches and loads icons by name.
+                var c1 = L10n.TextContent("UnitL10nA", "TipA");
+                var c2 = L10n.TextContent("UnitL10nA", "TipA");
+                Assert.Same(c1, c2);
+                Assert.Equal("UnitL10nA", c1.text);
+                Assert.Equal("TipA", c1.tooltip);
+
+                var cIcon = L10n.TextContent("UnitL10nIcon", "TipI", "Transform Icon");
+                Assert.NotNull(cIcon.image);
+                Assert.Equal("UnitL10nIcon", cIcon.text);
+                Assert.Equal("TipI", cIcon.tooltip);
+
+                var wiTex = L10n.TextContentWithIcon("WI_Tex", "TipW", tex);
+                Assert.Same(tex, wiTex.image);
+                var wiNone = L10n.TextContentWithIcon("WI_None", MessageType.None);
+                Assert.Null(wiNone.image);
+
+                var ic1 = L10n.IconContent("Transform Icon", "UnitIconTip");
+                var ic2 = L10n.IconContent("Transform Icon", "UnitIconTip");
+                Assert.Same(ic1, ic2);
+                Assert.NotNull(ic1.image);
+                Assert.Equal("UnitIconTip", ic1.tooltip);
+
+                var icTex = L10n.IconContent(tex, "UnitTexTip");
+                Assert.Same(tex, icTex.image);
+                Assert.Equal("UnitTexTip", icTex.tooltip);
+
+                var icGen = EditorGUIUtility.TrIconContent<Transform>("UnitGenTip");
+                Assert.NotNull(icGen.image);
+                Assert.Equal("UnitGenTip", icGen.tooltip);
+
+                var lightened = EditorGUIUtility.LightenTexture(tex);
+                Assert.NotNull(lightened);
+                Assert.NotSame(tex, lightened);
+                Assert.Equal(HideFlags.HideAndDontSave, lightened.hideFlags);
+                var lp = lightened.GetPixel(0, 0);
+                Assert.Equal(0.8f, lp.r, 2);
+                Assert.Equal(0.8f, lp.g, 2);
+                Assert.Equal(0.8f, lp.b, 2);
+                Assert.Equal(0.5f, lp.a, 2);
+                Object.DestroyImmediate(lightened);
+
+                // TempContent(string) reuses a single buffer; L10n.TempContent(texts, tooltips) leaves tooltips empty.
+                var t1 = L10n.TempContent("First");
+                Assert.Equal("First", t1.text);
+                var t2 = L10n.TempContent("Second");
+                Assert.Same(t1, t2);
+                Assert.Equal("Second", t2.text);
+
+                var l10nArr = L10n.TempContent(new[] { "A", "B" }, new[] { "TA", "TB" });
+                Assert.Equal(2, l10nArr.Length);
+                Assert.Equal("A", l10nArr[0].text);
+                Assert.Equal("", l10nArr[0].tooltip);
+
+                var trArr = EditorGUIUtility.TrTempContent(new[] { "A", "B" }, new[] { "TA", "TB" });
+                Assert.Equal("TA", trArr[0].tooltip);
+                Assert.Equal("TB", trArr[1].tooltip);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Object.DestroyImmediate(tex);
+            }
+        }
+
+        [Fact]
+        public void FromToRectNormalizesAllQuadrants()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            Assert.Equal(new Rect(10, 20, 40, 60), EditorGUIExt.FromToRect(new Vector2(10, 20), new Vector2(50, 80)));
+            Assert.Equal(new Rect(10, 20, 40, 60), EditorGUIExt.FromToRect(new Vector2(50, 80), new Vector2(10, 20)));
+            Assert.Equal(new Rect(10, 20, 40, 60), EditorGUIExt.FromToRect(new Vector2(50, 20), new Vector2(10, 80)));
+            Assert.Equal(new Rect(10, 20, 40, 60), EditorGUIExt.FromToRect(new Vector2(10, 80), new Vector2(50, 20)));
+            Assert.Equal(new Rect(10, 20, 0, 0), EditorGUIExt.FromToRect(new Vector2(10, 20), new Vector2(10, 20)));
+            Assert.Equal(new Rect(-40, -10, 25, 15), EditorGUIExt.FromToRect(new Vector2(-15, 5), new Vector2(-40, -10)));
+        }
+
+        [Fact]
+        public void EditorLockTrackerNotifiesAndSyncsWithActiveTracker()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var tracker = new EditorGUIUtility.EditorLockTracker();
+            var seen = new List<bool>();
+            tracker.lockStateChanged.AddListener(seen.Add);
+
+            Assert.False(tracker.isLocked);
+            tracker.isLocked = true;
+            tracker.isLocked = true;
+            tracker.isLocked = false;
+            Assert.Equal(new[] { true, false }, seen);
+
+            var menuEnabled = new GenericMenu();
+            tracker.AddItemsToMenu(menuEnabled, disabled: false);
+            Assert.Equal(1, menuEnabled.GetItemCount());
+
+            var menuDisabled = new GenericMenu();
+            tracker.AddItemsToMenu(menuDisabled, disabled: true);
+            Assert.Equal(1, menuDisabled.GetItemCount());
+
+            // Sync with a focused ActiveEditorTracker (m_FocusedTargets != null).
+            var go = new GameObject("LockedTarget");
+            try
+            {
+                var aet = new ActiveEditorTracker(go);
+                Assert.True(aet.isLocked);
+                var withAet = new EditorGUIUtility.EditorLockTrackerWithActiveEditorTracker();
+                var aetEvents = new List<bool>();
+                withAet.lockStateChanged.AddListener(aetEvents.Add);
+
+                withAet.tracker = aet;
+                Assert.True(withAet.isLocked);
+                Assert.Equal(new[] { true }, aetEvents);
+
+                withAet.isLocked = false;
+                Assert.False(aet.isLocked);
+                Assert.Equal(new[] { true, false }, aetEvents);
+
+                aet.isLocked = true;
+                Assert.True(withAet.isLocked);
+                Assert.Equal(new[] { true, false, true }, aetEvents);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void SplitterStateConstraintsAndLegacyMigrationWork()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var s = new SplitterState(new[] { 0.2f, 0.5f, 0.3f }, new[] { 50, 50, 50 }, new[] { 150, 0, 0 }, 8);
+            Assert.True(s.IsValid());
+            Assert.Equal(8f, s.splitSize);
+            Assert.Equal(-1, s.currentActiveSplitter);
+
+            s.RelativeToRealSizes(300f);
+            Assert.Equal(new[] { 60f, 150f, 90f }, s.realSizes);
+
+            s.DoSplitter(0, 1, 25f);
+            Assert.Equal(new[] { 85f, 125f, 90f }, s.realSizes);
+
+            // Min constraint clamp
+            s.DoSplitter(0, 1, -100f);
+            Assert.Equal(new[] { 50f, 160f, 90f }, s.realSizes);
+
+            // Max constraint + cascade into pane 2
+            s.DoSplitter(0, 1, 200f);
+            Assert.Equal(new[] { 200f, 50f, 50f }, s.realSizes);
+
+            s.RealToRelativeSizes();
+            Assert.Equal(2f / 3f, s.relativeSizes[0], 4);
+            Assert.Equal(1f / 6f, s.relativeSizes[1], 4);
+            Assert.Equal(1f / 6f, s.relativeSizes[2], 4);
+
+            // Zero absolute sizes fall back to equal relative sizes.
+            var z = SplitterState.FromAbsolute(new[] { 0f, 0f }, null, null);
+            Assert.Equal(new[] { 0.5f, 0.5f }, z.relativeSizes);
+
+            // Overflow borrowing when totalSpace < sum of minSizes.
+            var small = SplitterState.FromRelative(new[] { 0.5f, 0.5f }, new[] { 80f, 80f }, null);
+            small.RelativeToRealSizes(120f);
+            Assert.Equal(new[] { 80f, 80f }, small.realSizes);
+
+            // Legacy m_Version == 0 deserialization migrates int[] fields to float[].
+            var legacy = SplitterState.FromRelative(new[] { 0.5f, 0.5f });
+            typeof(SplitterState).GetField("m_Version", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(legacy, 0);
+            typeof(SplitterState).GetField("oldRealSizes", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(legacy, new[] { 120, 180 });
+            typeof(SplitterState).GetField("oldSplitSize", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(legacy, 10);
+            legacy.realSizes = null;
+            legacy.OnAfterDeserialize();
+            Assert.Equal(new[] { 120f, 180f }, legacy.realSizes);
+            Assert.Equal(10f, legacy.splitSize);
+        }
+
+        [Fact]
+        public void ImGuiContainerCullingEnabledTogglesAndUnmeasuredStaysStubbed()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var c = new IMGUIContainer();
+                Assert.False(c.cullingEnabled);
+                c.cullingEnabled = true;
+                Assert.True(c.cullingEnabled);
+                c.cullingEnabled = false;
+                Assert.False(c.cullingEnabled);
+            }
+
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                var prevHandler = Debug.unityLogger.logHandler;
+                var capture = new Capture();
+                Debug.unityLogger.logHandler = capture;
+                string[] keys =
+                {
+                    "UnityEditor.L10n.TextContent",
+                    "UnityEditor.ShaderGUI.FindProperty",
+                    "UnityEditor.EditorGUIExt.FromToRect",
+                    "UnityEditor.SplitterState.FromRelative",
+                    "UnityEngine.UIElements.IMGUIContainer.cullingEnabled",
+                };
+                foreach (var k in keys) Unbound.Runtime.Stubs.Forget(k);
+                try
+                {
+                    Assert.Null(L10n.TextContent("A"));
+                    Assert.Null(SampleShaderGUI.CallFind("_X", Array.Empty<MaterialProperty>(), true));
+                    Assert.Equal(default, EditorGUIExt.FromToRect(Vector2.zero, Vector2.one));
+                    Assert.Null(SplitterState.FromRelative(0.5f, 0.5f));
+                    var c = new IMGUIContainer();
+                    Assert.False(c.cullingEnabled);
+                    foreach (var k in keys)
+                        Assert.Contains(capture.Lines, l => l.Contains(k + " is not implemented yet"));
+                }
+                finally
+                {
+                    foreach (var k in keys) Unbound.Runtime.Stubs.Forget(k);
+                    Debug.unityLogger.logHandler = prevHandler;
+                }
+            }
+        }
+    }
+}
