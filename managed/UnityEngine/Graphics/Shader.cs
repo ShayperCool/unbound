@@ -57,6 +57,40 @@ namespace UnityEngine
         /// asset type.</summary>
         internal string m_CustomEditor;
         internal readonly List<(string Editor, string Pipeline)> m_PipelineEditors = new List<(string, string)>();
+
+        internal string customEditor
+        {
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            get
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Shader.customEditor");
+                    return default;
+                }
+                return m_CustomEditor ?? "";
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal void Internal_GetCustomEditorForRenderPipeline(string renderPipelineType, out string customEditor)
+        {
+            customEditor = null;
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.Shader.Internal_GetCustomEditorForRenderPipeline");
+                return;
+            }
+            if (string.IsNullOrEmpty(renderPipelineType)) return;
+            foreach (var (editor, pipelineType) in m_PipelineEditors)
+            {
+                if (string.Equals(pipelineType, renderPipelineType, StringComparison.Ordinal))
+                {
+                    customEditor = editor;
+                    return;
+                }
+            }
+        }
         int m_MaximumLOD = -1;
 
         static readonly Dictionary<string, Shader> s_ByName = new Dictionary<string, Shader>();

@@ -284,12 +284,113 @@ namespace UnityEditor
 
         [global::System.@ObsoleteAttribute("ClearShaderErrors has been deprecated. Use ClearShaderMessages instead (UnityUpgradable) -> ClearShaderMessages(*)")] [Unbound.EditorFaithful("no compiler errors are kept, so there are none to clear")]
         public static void ClearShaderErrors(Shader s) { }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        public static string GetCustomEditorForRenderPipeline(Shader shader, string renderPipelineType)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ShaderUtil.GetCustomEditorForRenderPipeline");
+                return default;
+            }
+            if (shader == null) return null;
+            shader.Internal_GetCustomEditorForRenderPipeline(renderPipelineType, out var rpEditor);
+            return string.IsNullOrEmpty(rpEditor) ? null : rpEditor;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        public static string GetCustomEditorForRenderPipeline(Shader shader, Type renderPipelineType)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ShaderUtil.GetCustomEditorForRenderPipeline");
+                return default;
+            }
+            return GetCustomEditorForRenderPipeline(shader, renderPipelineType?.FullName);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        public static string GetCurrentCustomEditor(Shader shader)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ShaderUtil.GetCurrentCustomEditor");
+                return default;
+            }
+            if (shader == null) return null;
+            var rpEditor = GetCustomEditorForRenderPipeline(shader, GraphicsSettings.currentRenderPipeline?.GetType());
+            return string.IsNullOrEmpty(rpEditor) ? shader.customEditor : rpEditor;
+        }
     }
 
     /// <summary>Default textures of a shader's texture properties, which materials made with it
     /// start with (Shader Graph sets them from its graph).</summary>
     public sealed partial class EditorMaterialUtility
     {
+        static bool s_DisableApplyMaterialPropertyDrawers;
+
+        internal static bool disableApplyMaterialPropertyDrawers
+        {
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            get
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.disableApplyMaterialPropertyDrawers");
+                    return default;
+                }
+                return s_DisableApplyMaterialPropertyDrawers;
+            }
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            set
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.disableApplyMaterialPropertyDrawers");
+                    return;
+                }
+                s_DisableApplyMaterialPropertyDrawers = value;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal static Texture GetShaderDefaultTexture(Shader shader, string name)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.GetShaderDefaultTexture");
+                return default;
+            }
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            if (string.IsNullOrEmpty(name)) return null;
+            shader.ImportedTextures();
+            if (shader.m_NonModifiableTextures.TryGetValue(name, out var nonMod) && nonMod != null) return nonMod;
+            return shader.m_DefaultTextures.TryGetValue(name, out var tex) && tex != null ? tex : null;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        public static void ResetDefaultTextures(Material material, bool overrideSetTextures)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.ResetDefaultTextures");
+                return;
+            }
+            if (material == null) throw new ArgumentNullException(nameof(material));
+            var shader = material.shader;
+            if (shader == null) return;
+            shader.ImportedTextures();
+            int count = shader.GetPropertyCount();
+            for (int i = 0; i < count; i++)
+            {
+                if (shader.GetPropertyType(i) != UnityEngine.Rendering.ShaderPropertyType.Texture) continue;
+                string propName = shader.GetPropertyName(i);
+                if (!shader.m_DefaultTextures.TryGetValue(propName, out var defTex) || defTex == null) continue;
+                if (overrideSetTextures || material.GetTexture(propName) == null)
+                    material.SetTexture(propName, defTex);
+            }
+        }
+
         public static void SetShaderDefaults(Shader shader, string[] name, Texture[] textures) => Set(shader, name, textures, false);
 
         public static void SetShaderNonModifiableDefaults(Shader shader, string[] name, Texture[] textures) => Set(shader, name, textures, true);
