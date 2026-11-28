@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/textureplatformnames/run.py gate"
+  ],
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetImporterLookup.cs",
+    "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
+    "managed/UnityEngine/Editor/ImporterSettings.cs",
+    "managed/UnityEngine/Editor/TextureImporterInspector.cs",
+    "managed/UnityEngine/Editor/TextureImporterPlatforms.cs",
+    "managed/UnityEngine/Editor/TextureImporterSettings.cs",
+    "tests/projects/analyticssession/ProjectSettings",
+    "tests/projects/imguiskin/Assets/Scenes",
+    "tests/projects/textureplatforms/Assets/Textures/Set.png",
+    "tests/projects/textureplatforms/Assets/Textures/Set.png.meta",
+    "tests/value_probe.py"
+  ]
+}
