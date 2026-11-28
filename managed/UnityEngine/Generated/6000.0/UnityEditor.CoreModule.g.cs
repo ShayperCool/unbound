@@ -22574,8 +22574,7 @@ namespace UnityEditor
         Directional = 1,
         Point = 2,
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class TextureImporterInspector : global::UnityEditor.AssetImporters.AssetImporterEditor
+    unsafe partial class TextureImporterInspector
     {
         [global::Unbound.Stub] internal global::System.Collections.Generic.List<global::UnityEditor.TextureImportPlatformSettings> m_PlatformSettings;
         [global::Unbound.Stub] internal static readonly global::UnityEditor.TextureImporterFormat[] kFormatsWithCompressionSettings;
@@ -22596,7 +22595,6 @@ namespace UnityEditor
         [global::Unbound.Stub] protected override void Apply() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.Apply"); }
         [global::Unbound.Stub] public override void DrawPreview(global::UnityEngine.Rect previewArea) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.DrawPreview"); }
         [global::Unbound.Stub] internal override void PostSerializedObjectCreation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.PostSerializedObjectCreation"); }
-        [global::Unbound.Stub] public TextureImporterInspector() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.ctor"); }
         internal global::UnityEditor.TextureImporterType textureType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.textureType"); return default; } }
         internal bool textureTypeHasMultipleDifferentValues { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.textureTypeHasMultipleDifferentValues"); return default; } }
         public override bool showImportedObject { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.showImportedObject"); return default; } }

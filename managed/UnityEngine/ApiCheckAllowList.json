@@ -72,6 +72,13 @@
   {
     "Release": "6000.0.71f1",
     "Category": "attributes",
+    "Type": "UnityEditor.TextureImporterInspector",
+    "Message": "type attributes is [], Unity's is [UnityEditor.CanEditMultipleObjects:M:.ctor`0():System.Void(){};UnityEditor.CustomEditor:M:.ctor`0(System.Type):System.Void(System.Type:UnityEditor.TextureImporter){}]",
+    "Reason": "Q410-built-in-inspector-registration: TextureImporterInspector provides the default platform field. Its inspector lifecycle remains unsupported. CustomEditor/CanEditMultipleObjects would register that incomplete inspector for single and multiple texture imports."
+  },
+  {
+    "Release": "6000.0.71f1",
+    "Category": "attributes",
     "Type": "UnityEditor.TransformInspector",
     "Message": "type attributes is [], Unity's is [UnityEditor.CanEditMultipleObjects:M:.ctor`0():System.Void(){};UnityEditor.CustomEditor:M:.ctor`0(System.Type):System.Void(System.Type:UnityEngine.Transform){}]",
     "Reason": "Q410-built-in-inspector-registration: UnityEditor.TransformInspector is currently an Editor wrapper without the selected specialized inspector lifecycle. CustomEditor/CanEditMultipleObjects changes registration discovery used by the engine; implement target-specific single/multi-object inspector behavior and distinct registration controls before advertising those annotations."
