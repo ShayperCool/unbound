@@ -148,13 +148,14 @@ namespace UnityEngine
         internal void LogFormat(LogType logType, LogOption options, int skipFrames, Object context, string format, params object[] args)
         {
             string message = args == null || args.Length == 0 ? format : Unbound.MonoNumberFormat.Format(CultureInfo.InvariantCulture, format, args);
-            bool measured = Compat.CapturedStackTracesMeasured && logType is LogType.Log or LogType.Warning or LogType.Error;
+            bool standardLog = logType is LogType.Log or LogType.Warning or LogType.Error;
+            bool measured = Compat.CapturedStackTracesMeasured && standardLog;
             var policy = measured || logType == LogType.Log
                 ? Application.GetStackTraceLogType(logType) : StackTraceLogType.Full;
             var trace = (options & LogOption.NoStacktrace) != 0 || policy == StackTraceLogType.None
                 ? ""
-                : measured && policy == StackTraceLogType.ScriptOnly
-                    ? UnityStackTrace.FormatLogCall(new StackTrace(0, true))
+                : standardLog
+                    ? UnityStackTrace.FormatLogCall(new StackTrace(0, true), measured && policy == StackTraceLogType.ScriptOnly)
                     : new StackTrace(skipFrames, true).ToString();
             Log.Write(logType, message, trace, context);
         }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
@@ -18,7 +19,7 @@ namespace UnityEngine
         static LogCallback s_DeprecatedLogCallback;
         static LogCallback s_LogCallbackHandler;
         static LogCallback s_LogCallbackHandlerThreaded;
-        static readonly Dictionary<LogType, StackTraceLogType> s_StackTraceLogTypes = new Dictionary<LogType, StackTraceLogType>();
+        static readonly ConcurrentDictionary<LogType, StackTraceLogType> s_StackTraceLogTypes = new();
         static CancellationTokenSource s_ExitCancellation = new CancellationTokenSource();
 
         [Obsolete("Application.RegisterLogCallback is deprecated. Use Application.logMessageReceived instead.")]
