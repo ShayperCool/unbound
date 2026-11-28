@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using Unity.Properties;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.UIElements;
@@ -14,6 +15,14 @@ public sealed class ProbeTestShaderGUI : ShaderGUI
 {
     public static MaterialProperty CallFind(string name, MaterialProperty[] props) => FindProperty(name, props);
     public static MaterialProperty CallFind(string name, MaterialProperty[] props, bool mandatory) => FindProperty(name, props, mandatory);
+}
+
+public abstract class ProbeAbstractShaderGUI : ShaderGUI { }
+
+public sealed class ProbeCullingModel
+{
+    [CreateProperty]
+    public bool flag;
 }
 
 /// <summary>
@@ -113,13 +122,31 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
         SendTrigger();
         yield return null;
 
-        for (int i = 0; i < 10 && !m_Done; i++)
-            yield return null;
-        if (!m_Done)
+        // IMGUIContainer.cullingEnabled ToSource DataBinding & same-value no-op check.
+        var model = new ProbeCullingModel();
+        container.dataSource = model;
+        container.SetBinding(nameof(IMGUIContainer.cullingEnabled), new DataBinding
         {
-            Put("error", "IMGUIContainer handler did not finish");
-            Finish();
-        }
+            dataSourcePath = new PropertyPath(nameof(ProbeCullingModel.flag)),
+            bindingMode = BindingMode.ToSource,
+            updateTrigger = BindingUpdateTrigger.OnSourceChanged,
+        });
+        bool initVal = container.cullingEnabled;
+        yield return null;
+        container.cullingEnabled = true;
+        yield return null;
+        bool modelAfterTrue = model.flag;
+        bool afterTrue = container.cullingEnabled;
+        model.flag = false;
+        container.cullingEnabled = true; // same value: should not notify
+        yield return null;
+        bool modelAfterSame = model.flag;
+        model.flag = true;
+        container.cullingEnabled = false;
+        yield return null;
+        bool modelAfterFalse = model.flag;
+        Put("imguiContainer/culling", initVal, afterTrue, container.cullingEnabled, modelAfterTrue, modelAfterSame, modelAfterFalse);
+        Finish();
     }
 
     void Finish()
@@ -162,7 +189,6 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
         RecordFromToRect();
         RecordLockTracker();
         RecordSplitterState();
-        RecordImGuiContainerCulling();
     }
 
     void RecordShaderGui()
@@ -188,6 +214,7 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
         var utilType = typeof(ShaderGUI).Assembly.GetType("UnityEditor.ShaderGUIUtility");
         var createFn = utilType?.GetMethod("CreateShaderGUI", AnyStatic);
         var created = createFn?.Invoke(null, new object[] { nameof(ProbeTestShaderGUI) });
+        var createdAbstract = Try(() => createFn?.Invoke(null, new object[] { nameof(ProbeAbstractShaderGUI) }));
         var createdNull = createFn?.Invoke(null, new object[] { null });
         var createdEmpty = createFn?.Invoke(null, new object[] { "" });
         var createdMissing = createFn?.Invoke(null, new object[] { "NoSuchShaderGUI_XYZ" });
@@ -200,6 +227,7 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
             nullArr,
             shaderSwitched,
             created != null ? created.GetType().Name : "null",
+            createdAbstract,
             createdNull == null,
             createdEmpty == null,
             createdMissing == null);
@@ -212,21 +240,35 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
         var tex = new Texture2D(4, 4) { name = "ProbeTex" };
         var loadIconFn = typeof(EditorGUIUtility).GetMethod("LoadIcon", AnyStatic, null, new[] { typeof(string) }, null);
         var loadReqFn = typeof(EditorGUIUtility).GetMethod("LoadIconRequired", AnyStatic, null, new[] { typeof(string) }, null);
+        var findTexTypeFn = typeof(EditorGUIUtility).GetMethod("FindTexture", AnyStatic, null, new[] { typeof(Type) }, null);
         var trIconLightenFn = typeof(EditorGUIUtility).GetMethod("TrIconContent", AnyStatic, null, new[] { typeof(string), typeof(string), typeof(bool) }, null);
         var trIconGenericFn = typeof(EditorGUIUtility).GetMethods(AnyStatic)
             .FirstOrDefault(m => m.Name == "TrIconContent" && m.IsGenericMethodDefinition);
+        var locDbType = typeof(EditorGUI).Assembly.GetType("UnityEditor.LocalizationDatabase");
+        var enableLocProp = locDbType?.GetProperty("enableEditorLocalization", AnyStatic);
 
         var errLogs = new List<string>();
         Application.LogCallback cap = (msg, _, t) => { if (t == LogType.Error) errLogs.Add(msg); };
         Application.logMessageReceived += cap;
+        bool origLoc = enableLocProp != null && (bool)enableLocProp.GetValue(null);
         try
         {
             var iconOk = (Texture2D)loadIconFn.Invoke(null, new object[] { "Transform Icon" });
+            var iconReadable = (Texture2D)loadIconFn.Invoke(null, new object[] { "SyncSearch On" });
             var iconMiss = (Texture2D)loadIconFn.Invoke(null, new object[] { "__NoSuchIcon_Probe__" });
             int errAfterLoadIcon = errLogs.Count;
             var iconReqMiss = (Texture2D)loadReqFn.Invoke(null, new object[] { "__NoSuchIcon_ProbeReq__" });
             int errAfterLoadReq = errLogs.Count;
             string reqErrFirstLine = errLogs.Count > 0 ? errLogs[errLogs.Count - 1].Split('\n')[0] : "";
+            var iconReqEmpty = (Texture2D)loadReqFn.Invoke(null, new object[] { "" });
+            int errAfterLoadReqEmpty = errLogs.Count;
+            var iconReqNull = (Texture2D)loadReqFn.Invoke(null, new object[] { null });
+            int errAfterLoadReqNull = errLogs.Count;
+
+            var ftNull = Try(() => findTexTypeFn.Invoke(null, new object[] { null }));
+            var ftTransform = (Texture2D)findTexTypeFn.Invoke(null, new object[] { typeof(Transform) });
+            var ftTex2D = (Texture2D)findTexTypeFn.Invoke(null, new object[] { typeof(Texture2D) });
+            var ftProbe = (Texture2D)findTexTypeFn.Invoke(null, new object[] { typeof(EditorGuiHelpersProbe) });
 
             var c1a = L10n.TextContent("ProbeLabelA", "TipA");
             var c1b = L10n.TextContent("ProbeLabelA", "TipA");
@@ -236,6 +278,8 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
 
             var wi1 = L10n.TextContentWithIcon("WI1", tex);
             var wi2 = L10n.TextContentWithIcon("WI2", "Transform Icon");
+            var wi2Pipe = L10n.TextContentWithIcon("Label|Tip", "Transform Icon");
+            var wi2Spaced = L10n.TextContentWithIcon(" Spaced | Tip2 ", "Transform Icon");
             var wi3 = L10n.TextContentWithIcon("WI3", "Tip3", "Transform Icon");
             var wi4 = L10n.TextContentWithIcon("WI4", "Tip4", tex);
             var wi5 = L10n.TextContentWithIcon("WI5", "Tip5", MessageType.Warning);
@@ -251,6 +295,7 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
             var icLightThrow = Try(() => trIconLightenFn.Invoke(null, new object[] { "Transform Icon", "LightTip", true }));
             var icLightFalse = (GUIContent)trIconLightenFn.Invoke(null, new object[] { "Transform Icon", "LightTipFalse", false });
             var lightenFn = typeof(EditorGUIUtility).GetMethod("LightenTexture", AnyStatic, null, new[] { typeof(Texture2D) }, null);
+            var lightenedBuiltIn = iconReadable != null ? Try(() => ((Texture2D)lightenFn.Invoke(null, new object[] { iconReadable })) != null) : "null";
             tex.SetPixel(0, 0, new Color(0.8f, 0.2f, 0.1f, 0.5f));
             tex.Apply();
             var lightened = (Texture2D)lightenFn.Invoke(null, new object[] { tex });
@@ -262,16 +307,27 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
             var tmp2 = L10n.TempContent("TempTwo");
             bool tmpReused = ReferenceEquals(tmp1, tmp2);
             var tmpArr1 = L10n.TempContent(new[] { "A", "B" });
-            var tmpArr2 = L10n.TempContent(new[] { "X", "Y" }, new[] { "TX", "TY" });
+            enableLocProp?.SetValue(null, false);
+            var tmpArr2Off = L10n.TempContent(new[] { "X", "Y" }, new[] { "TX", "TY" });
+            enableLocProp?.SetValue(null, true);
+            var tmpArr2On = L10n.TempContent(new[] { "X", "Y" }, new[] { "TX", "TY" });
             var trArr2 = EditorGUIUtility.TrTempContent(new[] { "X", "Y" }, new[] { "TX", "TY" });
 
             Put("l10n/icons",
                 EditorGUIUtility.isProSkin,
-                iconOk != null, iconMiss == null, errAfterLoadIcon,
+                iconOk != null, iconOk != null && iconOk.isReadable,
+                iconReadable != null, iconReadable != null && iconReadable.isReadable, lightenedBuiltIn,
+                iconMiss == null, errAfterLoadIcon,
                 iconReqMiss == null, errAfterLoadReq, reqErrFirstLine,
+                iconReqEmpty == null, errAfterLoadReqEmpty,
+                iconReqNull == null, errAfterLoadReqNull,
+                ftNull,
+                ftTransform != null ? ftTransform.name : null,
+                ftTex2D != null ? ftTex2D.name : null,
+                ftProbe != null ? ftProbe.name : null,
                 ContentVal(c1a), ReferenceEquals(c1a, c1b),
                 ContentVal(c2), ContentVal(c3), ContentVal(c4),
-                ContentVal(wi1), ContentVal(wi2), ContentVal(wi3), ContentVal(wi4),
+                ContentVal(wi1), ContentVal(wi2), ContentVal(wi2Pipe), ContentVal(wi2Spaced), ContentVal(wi3), ContentVal(wi4),
                 ContentVal(wi5), ContentVal(wi6), ContentVal(wi7),
                 ContentVal(ewi1), ContentVal(ewi2),
                 ContentVal(ic1a), ReferenceEquals(ic1a, ic1b),
@@ -283,11 +339,13 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
                 ContentVal(icGen),
                 tmp1Text, tmp2.text, tmpReused,
                 tmpArr1.Select(c => (object)ContentVal(c)).ToArray(),
-                tmpArr2.Select(c => (object)ContentVal(c)).ToArray(),
+                tmpArr2Off.Select(c => (object)ContentVal(c)).ToArray(),
+                tmpArr2On.Select(c => (object)ContentVal(c)).ToArray(),
                 trArr2.Select(c => (object)ContentVal(c)).ToArray());
         }
         finally
         {
+            enableLocProp?.SetValue(null, origLoc);
             Application.logMessageReceived -= cap;
             UnityEngine.Object.DestroyImmediate(tex);
         }
@@ -418,16 +476,6 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
             SplitterSnapshot(sSmall));
     }
 
-    void RecordImGuiContainerCulling()
-    {
-        var c = new IMGUIContainer();
-        bool initVal = c.cullingEnabled;
-        c.cullingEnabled = true;
-        bool afterTrue = c.cullingEnabled;
-        c.cullingEnabled = false;
-        Put("imguiContainer/culling", initVal, afterTrue, c.cullingEnabled);
-    }
-
     void RunInsideGui()
     {
         if (m_Done) return;
@@ -496,7 +544,7 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
                 m_GuiAnswers.Add(new object[] { R(v0), R(v1), SplitterSnapshot(m_VState) });
                 GUIUtility.hotControl = 0;
                 Put("splitter/gui", m_GuiAnswers.ToArray());
-                Finish();
+                m_Phase = 4;
             }
         }
     }
