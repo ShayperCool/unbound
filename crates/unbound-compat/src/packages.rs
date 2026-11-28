@@ -9,12 +9,15 @@ pub struct PackageResolutionRules {
     /// (`Resources/PackageManager/Editor/manifest.json`) names as its minimum resolves to that
     /// minimum; the project's own dependencies keep the version they name.
     pub editor_minimum_versions: bool,
+    /// Resolve the `default` dependencies of built-in feature sets before numeric requests.
+    pub builtin_feature_defaults: bool,
 }
 
 impl PackageResolutionRules {
     pub fn for_version(version: UnityVersion) -> Self {
         Self {
             editor_minimum_versions: version == UnityVersion::new(6000, 0, 71),
+            builtin_feature_defaults: version.measured_family().is_some(),
         }
     }
 }
@@ -22,6 +25,20 @@ impl PackageResolutionRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_feature_defaults_are_scoped_to_the_measured_family() {
+        for patch in [0, 71, 99] {
+            assert!(
+                PackageResolutionRules::for_version(UnityVersion::new(6000, 0, patch))
+                    .builtin_feature_defaults
+            );
+        }
+        assert!(
+            !PackageResolutionRules::for_version(UnityVersion::new(6000, 3, 0))
+                .builtin_feature_defaults
+        );
+    }
 
     #[test]
     fn editor_minimums_are_scoped_to_the_measured_release() {
