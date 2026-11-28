@@ -187,12 +187,23 @@ namespace Unbound.Runtime
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
 
+        /// <summary>Flushes pending buffered GUI draws before an immediate operation that targets
+        /// the active GUI pass so <c>GUI.*</c>, <c>GL</c>, <c>Graphics.DrawTexture</c>,
+        /// <c>Graphics.DrawMeshNow</c> and <c>Graphics.Blit</c> interleave in strict call order
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/onguiimmediate).</summary>
+        internal static void FlushGuiIfTargeting(ulong target)
+        {
+            if (GuiRender.Painting && GuiRender.HasBatches && target == GuiRender.PassGfxTarget)
+                GuiRender.FlushPending();
+        }
+
         /// <summary>A unit quad over a target (its slice <paramref name="slice"/>; only
         /// <paramref name="viewport"/>, in pixels, when given) with a material. The destination
         /// stays active; the current view and projection are restored after.</summary>
         internal static void BlitWith(ulong target, UnityEngine.Material material, int pass, Dictionary<int, object> properties, int slice = 0,
             UnityEngine.Rect? viewport = null, bool profileDraw = true)
         {
+            FlushGuiIfTargeting(target);
             ulong mesh = BlitQuad.Sync();
             ulong handle = material.Sync(profileDraw);
             var saved = GfxStream.Current;
@@ -213,21 +224,30 @@ namespace Unbound.Runtime
                 UnityEngine.Debug.LogError("Graphics.DrawMeshNow and GL drawing need a pass set with Material.SetPass first.");
                 return;
             }
+            ulong drawTarget = ActiveTargetHandle();
+            FlushGuiIfTargeting(drawTarget);
             ulong meshHandle = mesh.Sync();
             ulong material = PassMaterial.Sync();
-            EnsureActiveTarget();
+            if (GfxStream.Current.Color != drawTarget) GfxStream.SetTarget(drawTarget);
             var saved = GfxStream.Current;
             GfxStream.Camera(ModelView, Projection, saved.Flags);
             GfxStream.Draw(meshHandle, submesh, material, PassIndex, model, UnityEngine.Color.white, rawWinding: Compat.ImmediateMeshKeepsWinding);
             GfxStream.Camera(saved.View, saved.Projection, saved.Flags);
         }
 
-        /// <summary>Immediate drawing goes into the active render texture (the screen when none).</summary>
-        internal static void EnsureActiveTarget()
+        internal static ulong ActiveTargetHandle()
         {
             // The screen's stand-in, while a screen camera draws, is the screen.
             var active = UnityEngine.RenderTexture.ActiveTarget;
-            ulong handle = active != null ? active.EnsureCreated() : 0;
+            return GuiRender.Painting && ReferenceEquals(active, GuiRender.PassTarget)
+                ? GuiRender.PassGfxTarget
+                : (active != null ? active.EnsureCreated() : 0);
+        }
+
+        /// <summary>Immediate drawing goes into the active render texture (the screen when none).</summary>
+        internal static void EnsureActiveTarget()
+        {
+            ulong handle = ActiveTargetHandle();
             if (GfxStream.Current.Color != handle) GfxStream.SetTarget(handle);
         }
 
@@ -894,6 +914,7 @@ namespace UnityEngine
 
         public static void Clear(bool clearDepth, bool clearColor, Color backgroundColor, [Internal.DefaultValue("1.0f")] float depth)
         {
+            Immediate.FlushGuiIfTargeting(Immediate.ActiveTargetHandle());
             Immediate.EnsureActiveTarget();
             byte flags = (byte)((clearColor ? GfxStream.ClearColor : 0) | (clearDepth ? GfxStream.ClearDepth | GfxStream.ClearStencil : 0));
             if (flags != 0) GfxStream.Clear(flags, backgroundColor, depth);

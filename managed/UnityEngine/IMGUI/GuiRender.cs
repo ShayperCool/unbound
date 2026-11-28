@@ -320,6 +320,9 @@ namespace Unbound.Runtime
         /// target the frame's pass began with.</summary>
         internal static Matrix4x4 PassProjection, PassModelView;
         internal static RenderTexture PassTarget;
+        /// <summary>The GfxStream color handle active when the GUI pass began (0 for screen, or the
+        /// active SRP camera target).</summary>
+        internal static ulong PassGfxTarget;
 
         /// <summary>Whether a draw now goes where the GUI pass draws: the frame's GUI pass, with the
         /// target and GL's matrices the pass's own (a script that set another render texture or
@@ -327,11 +330,17 @@ namespace Unbound.Runtime
         internal static bool DrawsIntoGuiPass =>
             Painting && ReferenceEquals(RenderTexture.ActiveTarget, PassTarget)
             && Immediate.Projection.Equals(PassProjection) && Immediate.ModelView.Equals(PassModelView);
-        static Mesh s_Mesh;
 
+        /// <summary>A mesh per flush in a frame: an earlier flush in the same frame may still be
+        /// queued when a later immediate draw interleaves with GUI draws.</summary>
+        static readonly List<Mesh> s_Meshes = new List<Mesh>();
+        static int s_MeshesUsed, s_MeshFrame = -1;
+        static readonly List<FrameBuilder.DrawItem> s_FlushItems = new List<FrameBuilder.DrawItem>();
+
+        internal static bool HasBatches => s_Batches.Count > 0;
         internal static int QuadCount => s_Positions.Count / 4;
 
-        internal static void Clear()
+        static void ClearBatches()
         {
             s_Positions.Clear();
             s_Colors.Clear();
@@ -343,9 +352,14 @@ namespace Unbound.Runtime
                 s_Spare.Push(b.Indices);
             }
             s_Batches.Clear();
-            s_ExtraClips.Clear();
             s_RoundedUsed = 0;
             s_MaterialUsed = 0;
+        }
+
+        internal static void Clear()
+        {
+            ClearBatches();
+            s_ExtraClips.Clear();
         }
 
         /// <summary>Clips further drawing to a rect (in the current coordinates) as well.</summary>
@@ -648,28 +662,66 @@ namespace Unbound.Runtime
             material.SetMatrix("unity_GUIClipTextureMatrix", Matrix4x4.zero);
         }
 
+        /// <summary>Emits any pending GUI batches to the GUI pass target right now and clears the
+        /// batch buffers, keeping clip stacks and temporary release tracking intact for the rest of
+        /// the pass.</summary>
+        internal static void FlushPending()
+        {
+            if (s_Batches.Count == 0) return;
+            s_FlushItems.Clear();
+            try
+            {
+                CollectBatches(s_FlushItems);
+                if (s_FlushItems.Count == 0) return;
+                var saved = GfxStream.Current;
+                if (saved.Color != PassGfxTarget) GfxStream.SetTarget(PassGfxTarget);
+                GfxStream.Viewport(new Rect(0, 0, Screen.width, Screen.height));
+                GfxStream.Camera(Matrix4x4.identity, Matrix4x4.Ortho(0, Screen.width, 0, Screen.height, -100000f, 100000f), GfxStream.CameraOverlay);
+                FrameBuilder.EmitGuiItems(s_FlushItems);
+                GfxStream.Restore(saved);
+            }
+            finally
+            {
+                s_FlushItems.Clear();
+                ClearBatches();
+            }
+        }
+
+        internal static void ReleaseTemporaries()
+        {
+            foreach (var temporary in s_ReleaseAfterCollect) RenderTexture.ReleaseTemporary(temporary);
+            s_ReleaseAfterCollect.Clear();
+        }
+
         /// <summary>The frame's draws, over everything (the overlay camera spans the screen in pixels
         /// from the bottom left).</summary>
         internal static void Collect(List<FrameBuilder.DrawItem> into)
         {
             try { CollectBatches(into); }
-            finally
+            finally { ReleaseTemporaries(); }
+        }
+
+        static Mesh NextMesh()
+        {
+            if (s_MeshFrame != Time.frameCount) { s_MeshFrame = Time.frameCount; s_MeshesUsed = 0; }
+            if (s_MeshesUsed == s_Meshes.Count) s_Meshes.Add(null);
+            var mesh = s_Meshes[s_MeshesUsed];
+            if (mesh == null)
             {
-                foreach (var temporary in s_ReleaseAfterCollect) RenderTexture.ReleaseTemporary(temporary);
-                s_ReleaseAfterCollect.Clear();
+                using (ObjectRegistry.AsAssets())
+                    mesh = new Mesh { name = "IMGUI" };
+                mesh.hideFlags = HideFlags.HideAndDontSave;
+                mesh.IsPersistentAsset = true;
+                s_Meshes[s_MeshesUsed] = mesh;
             }
+            s_MeshesUsed++;
+            return mesh;
         }
 
         static void CollectBatches(List<FrameBuilder.DrawItem> into)
         {
             if (s_Batches.Count == 0) return;
-            if (s_Mesh == null)
-            {
-                using (ObjectRegistry.AsAssets())
-                    s_Mesh = new Mesh { name = "IMGUI" };
-                s_Mesh.hideFlags = HideFlags.HideAndDontSave;
-                s_Mesh.IsPersistentAsset = true;
-            }
+            var guiMesh = NextMesh();
             float height = Screen.height;
             var positions = new Vector3[s_Positions.Count];
             for (int i = 0; i < positions.Length; i++)
@@ -681,16 +733,16 @@ namespace Unbound.Runtime
             foreach (var b in s_Batches)
                 for (int i = b.FirstVertex; i < b.FirstVertex + b.VertexCount; i++)
                     positions[i] = s_Positions[i];
-            s_Mesh.Clear();
-            s_Mesh.vertices = positions;
-            s_Mesh.colors32 = s_Colors.ToArray();
-            s_Mesh.uv = s_Uvs.ToArray();
-            s_Mesh.uv2 = s_Uvs2.ToArray();
-            s_Mesh.subMeshCount = s_Batches.Count;
+            guiMesh.Clear();
+            guiMesh.vertices = positions;
+            guiMesh.colors32 = s_Colors.ToArray();
+            guiMesh.uv = s_Uvs.ToArray();
+            guiMesh.uv2 = s_Uvs2.ToArray();
+            guiMesh.subMeshCount = s_Batches.Count;
             for (int i = 0; i < s_Batches.Count; i++)
-                s_Mesh.SetTriangles(s_Batches[i].Indices, i, true);
-            s_Mesh.UpdateBounds();
-            ulong mesh = s_Mesh.Sync();
+                guiMesh.SetTriangles(s_Batches[i].Indices, i, true);
+            guiMesh.UpdateBounds();
+            ulong mesh = guiMesh.Sync();
             CollectItems(mesh, height, into);
         }
 
@@ -777,9 +829,8 @@ namespace Unbound.Runtime
     /// with is its behaviour's (measured: tests/projects/guidepth, tests/projects/imguicontrolids
     /// order). Its draws go on top of the frame.
     /// </summary>
-    internal sealed class GuiDispatch : FrameBuilder.IDrawSource
+    internal static class GuiDispatch
     {
-        static readonly GuiDispatch s_Instance = new GuiDispatch();
         static readonly Dictionary<MonoBehaviour, int> s_Depth = new Dictionary<MonoBehaviour, int>(ReferenceEqualityComparer.Instance);
         static readonly List<MonoBehaviour> s_Order = new List<MonoBehaviour>();
         static bool s_AtlasRebuilt;
@@ -792,20 +843,25 @@ namespace Unbound.Runtime
         {
             if (s_Registered) return;
             s_Registered = true;
-            FrameBuilder.Sources.Add(s_Instance);
             Font.textureRebuilt += _ => s_AtlasRebuilt = true;
         }
 
-        public void CollectCameraDraws(FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into) { }
+        /// <summary>Whether any active MonoBehaviour currently subscribes to OnGUI.</summary>
+        internal static bool HasBehaviours => CollectOrder();
 
-        public void CollectOverlayDraws(List<FrameBuilder.DrawItem> into)
+        /// <summary>Runs OnGUI and emits all GUI and interleaved immediate draws directly into the
+        /// currently bound overlay target.</summary>
+        internal static void RunAndEmit()
         {
             // What OnGUI draws itself (GL, Graphics.DrawTexture) blends in gamma space in a linear
             // project, as IMGUI's own draws do (tests/projects/urpoverlayui imgui: the GL quad).
             FrameBuilder.GammaImgui(QualitySettings.activeColorSpace == ColorSpace.Linear);
             try { RunFrame(); }
-            finally { FrameBuilder.GammaImgui(false); }
-            GuiRender.Collect(into);
+            finally
+            {
+                GuiRender.ReleaseTemporaries();
+                FrameBuilder.GammaImgui(false);
+            }
         }
 
         /// <summary>The behaviours that get OnGUI calls now, in their order; false if none.</summary>
@@ -827,7 +883,12 @@ namespace Unbound.Runtime
             // The target the pass begins with, once for the frame (a script that leaves another
             // active does not make it the pass's own for later calls).
             GuiRender.PassTarget = RenderTexture.ActiveTarget;
-            try { RunFrameCalls(); }
+            GuiRender.PassGfxTarget = GfxStream.Current.Color;
+            try
+            {
+                RunFrameCalls();
+                GuiRender.FlushPending();
+            }
             finally { GuiRender.Painting = false; }
         }
 

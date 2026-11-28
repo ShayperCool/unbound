@@ -661,50 +661,73 @@ namespace Unbound.Runtime
 
         static readonly Vector4 s_IdentityScaleOffset = new Vector4(1f, 1f, 0f, 0f);
 
-        /// <summary>Screen-space overlay canvases over the screen (with no camera at all, black:
-        /// "No cameras rendering"). A pipeline draws them into its own target
-        /// (<paramref name="camera"/> set), one <see cref="UISubset"/> at a time: uGUI's canvases
-        /// with UI Toolkit's panels, and IMGUI (Unity 6000.0 UISubset: UIToolkit_UGUI "includes
-        /// UI Toolkit and uGUI", LowLevel "includes IMGUI"; URP 17 draws the two in separate
-        /// passes, so a list draws only its subset).</summary>
+        /// <summary>Screen-space overlay canvases over the screen (with no camera at all, the
+        /// screen keeps the previous frame or starts transparent black). A pipeline draws them into
+        /// its own target (<paramref name="camera"/> set), one <see cref="UISubset"/> at a time:
+        /// uGUI's canvases with UI Toolkit's panels, and IMGUI (Unity 6000.0 UISubset:
+        /// UIToolkit_UGUI "includes UI Toolkit and uGUI", LowLevel "includes IMGUI"; URP 17 draws
+        /// the two in separate passes, so a list draws only its subset). In the built-in pipeline
+        /// (<paramref name="camera"/> null), canvases and UI Toolkit panels emit first, then the
+        /// full-screen target and viewport are bound before <c>OnGUI</c> runs so immediate draws
+        /// (<c>GL</c>, <c>Graphics.DrawTexture</c>, <c>Graphics.DrawMeshNow</c>) paint over overlay
+        /// UI and interleave with <c>GUI.*</c> (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/onguiimmediate).</summary>
         internal static void DrawOverlayCanvases(Camera camera, UISubset subset = UISubset.All)
         {
-            s_Items.Clear();
-            int canvasStart = 0, canvasEnd = 0;
             bool ui = (subset & UISubset.UIToolkit_UGUI) != 0, lowLevel = (subset & UISubset.LowLevel) != 0;
-            foreach (var source in Sources)
+            var fullScreen = new Rect(0, 0, Screen.width, Screen.height);
+            var ortho = Matrix4x4.Ortho(0, Screen.width, 0, Screen.height, -100000f, 100000f);
+
+            if (ui)
             {
-                // Only the subset's sources run (IMGUI's collection runs the OnGUI Repaint).
-                if (source is CanvasSystem ? !ui : !lowLevel) continue;
-                int before = s_Items.Count;
-                try { source.CollectOverlayDraws(s_Items); }
-                catch (Exception e) { Debug.LogException(e); }
-                if (source is CanvasSystem)
+                s_Items.Clear();
+                foreach (var source in Sources)
                 {
-                    canvasStart = before;
-                    canvasEnd = s_Items.Count;
+                    if (source is not CanvasSystem) continue;
+                    try { source.CollectOverlayDraws(s_Items); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+                var panels = OverlayPanels;
+                if (Unbound.Runtime.Trace.RenderOn && Time.frameCount % 60 == 1)
+                    Unbound.Runtime.Trace.Render($"overlay canvases for {(camera != null ? camera.name : "the screen")} ({subset}): {s_Items.Count} draws");
+                if (s_Items.Count > 0 || (panels != null && panels.Any))
+                {
+                    if (camera != null)
+                    {
+                        var saved = GfxStream.Current;
+                        GfxStream.Viewport(fullScreen);
+                        GfxStream.Camera(Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
+                        EmitOverlayItems(panels, 0, s_Items.Count, true);
+                        GfxStream.Restore(saved);
+                    }
+                    else
+                    {
+                        SetupCamera(0, fullScreen, CameraClearFlags.Nothing, Color.clear,
+                            Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
+                        EmitOverlayItems(panels, 0, s_Items.Count, false);
+                    }
                 }
             }
-            var panels = ui ? OverlayPanels : null;
-            if (Unbound.Runtime.Trace.RenderOn && Time.frameCount % 60 == 1)
-                Unbound.Runtime.Trace.Render($"overlay canvases for {(camera != null ? camera.name : "the screen")} ({subset}): {s_Items.Count} draws");
-            if (camera != null)
+
+            if (lowLevel && GuiDispatch.HasBehaviours)
             {
-                if (s_Items.Count == 0 && (panels == null || !panels.Any)) return;
-                var saved = GfxStream.Current;
-                GfxStream.Viewport(new Rect(0, 0, Screen.width, Screen.height));
-                GfxStream.Camera(Matrix4x4.identity, Matrix4x4.Ortho(0, Screen.width, 0, Screen.height, -100000f, 100000f), GfxStream.CameraOverlay);
-                EmitOverlayItems(panels, canvasStart, canvasEnd, true);
-                GfxStream.Restore(saved);
-                return;
+                if (camera != null)
+                {
+                    var saved = GfxStream.Current;
+                    GfxStream.Viewport(fullScreen);
+                    GfxStream.Camera(Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
+                    try { GuiDispatch.RunAndEmit(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                    GfxStream.Restore(saved);
+                }
+                else
+                {
+                    SetupCamera(0, fullScreen, CameraClearFlags.Nothing, Color.clear,
+                        Matrix4x4.identity, ortho, GfxStream.CameraOverlay);
+                    try { GuiDispatch.RunAndEmit(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
             }
-            if (s_Items.Count > 0 || s_CameraCount == 0)
-            {
-                SetupCamera(0, new Rect(0, 0, Screen.width, Screen.height),
-                    s_CameraCount == 0 ? CameraClearFlags.SolidColor : CameraClearFlags.Nothing, Color.black,
-                    Matrix4x4.identity, Matrix4x4.Ortho(0, Screen.width, 0, Screen.height, -100000f, 100000f), GfxStream.CameraOverlay);
-            }
-            EmitOverlayItems(panels, canvasStart, canvasEnd, false);
         }
 
         /// <summary>UI Toolkit's screen panels, drawn among the overlay canvases by sorting order (a
@@ -2524,6 +2547,28 @@ namespace Unbound.Runtime
                 for (int i = from; i < to; i++) EmitItem(i, dispatch);
             }
             finally { GammaImgui(false); }
+        }
+
+        /// <summary>Emits a batch of IMGUI draws immediately during an active <c>OnGUI</c> pass,
+        /// preserving the caller's <see cref="GammaImgui"/> state for subsequent immediate draws
+        /// in the same pass.</summary>
+        internal static void EmitGuiItems(List<DrawItem> items)
+        {
+            if (items.Count == 0) return;
+            bool previousGamma = s_GammaImgui;
+            if (s_MaterialHandles.Length < items.Count) Array.Resize(ref s_MaterialHandles, Math.Max(items.Count, s_MaterialHandles.Length * 2));
+            for (int i = 0; i < items.Count; i++) s_MaterialHandles[i] = items[i].Material.Sync(profileDraw: false);
+            try
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var item = items[i];
+                    GammaImgui(item.GammaImgui);
+                    if (item.Material.shader != null && item.Material.shader.IsLodHidden) continue;
+                    EmitForward(item, s_MaterialHandles[i], true, true, null, null, dispatch: RenderDispatchContext.Unknown);
+                }
+            }
+            finally { GammaImgui(previousGamma); }
         }
 
         static bool s_GammaImgui;
