@@ -163,13 +163,7 @@ namespace UnityEngine
                     W.Flush();
                     return m_AttachedBody;
                 }
-                // Not simulated: the rigidbody it would attach to.
-                for (var t = transform; t != null; t = t.parent)
-                {
-                    var rb = t.GetComponent<Rigidbody>();
-                    if (rb != null) return rb;
-                }
-                return null;
+                return W.AuthoredColliderBody(this) as Rigidbody;
             }
         }
 
@@ -182,9 +176,9 @@ namespace UnityEngine
                 if (m_Registered)
                 {
                     W.Flush();
-                    return m_AttachedArticulation;
+                    return m_Shape != 0 ? m_AttachedArticulation : null;
                 }
-                return this is CharacterController ? null : W.FindArticulation(transform);
+                return W.AuthoredColliderBody(this) as ArticulationBody;
             }
         }
 
@@ -682,6 +676,15 @@ namespace UnityEngine
             mesh.EnsureModelLoaded();
             var source = mesh.m_Vertices;
             if (source == null || source.Length == 0) return 0;
+            if (!m_Convex && m_AttachedArticulation != null)
+            {
+                if (!m_WarnedDynamic)
+                {
+                    m_WarnedDynamic = true;
+                    Debug.LogError($"Non-convex MeshCollider cannot simulate on the articulation link '{m_AttachedArticulation.name}'. Enable Convex on '{name}' to use it for collisions.", this);
+                }
+                return 0;
+            }
             bool localFrame = m_Convex && Compat.ConvexColliderFrameMeasured;
             Vector3 hullPosition = Vector3.zero;
             Quaternion hullRotation = Quaternion.identity;

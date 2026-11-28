@@ -46,6 +46,7 @@ namespace UnityEngine
         internal ulong m_Link;
         internal Vector3 m_PreStepVelocity;
         internal bool m_Changed, m_SimulationSettingsDirty;
+        bool m_JointFramesDirty;
 
         public ArticulationBody() { }
 
@@ -63,7 +64,7 @@ namespace UnityEngine
         public bool immovable
         {
             get => m_Immovable;
-            set { if (value != m_Immovable && AllowStructuralChange()) { m_Immovable = value; Changed(); } }
+            set { if (value != m_Immovable) { m_Immovable = value; SimulationSettingsChanged(); } }
         }
         public bool useGravity
         {
@@ -106,27 +107,27 @@ namespace UnityEngine
         public Vector3 anchorPosition
         {
             get => m_Settings.ChildAnchorPosition;
-            set { if (!value.Equals(anchorPosition) && AllowStructuralChange()) { m_Settings.ChildAnchorPosition = value; UpdateAnchors(); } }
+            set { if (!value.Equals(anchorPosition)) { m_Settings.ChildAnchorPosition = value; UpdateAnchors(); } }
         }
         public Quaternion anchorRotation
         {
             get => m_Settings.ChildAnchorRotation;
-            set { value = value.normalized; if (!value.Equals(anchorRotation) && AllowStructuralChange()) { m_Settings.ChildAnchorRotation = value; UpdateAnchors(); } }
+            set { value = value.normalized; if (!value.Equals(anchorRotation)) { m_Settings.ChildAnchorRotation = value; UpdateAnchors(); } }
         }
         public Vector3 parentAnchorPosition
         {
             get => m_Settings.ParentAnchorPosition;
-            set { if (!m_MatchAnchors && !value.Equals(parentAnchorPosition) && AllowStructuralChange()) { m_Settings.ParentAnchorPosition = value; Changed(); } }
+            set { if (!m_MatchAnchors && !value.Equals(parentAnchorPosition)) { m_Settings.ParentAnchorPosition = value; JointFramesChanged(); } }
         }
         public Quaternion parentAnchorRotation
         {
             get => m_Settings.ParentAnchorRotation;
-            set { value = value.normalized; if (!m_MatchAnchors && !value.Equals(parentAnchorRotation) && AllowStructuralChange()) { m_Settings.ParentAnchorRotation = value; Changed(); } }
+            set { value = value.normalized; if (!m_MatchAnchors && !value.Equals(parentAnchorRotation)) { m_Settings.ParentAnchorRotation = value; JointFramesChanged(); } }
         }
         public bool matchAnchors
         {
             get => m_MatchAnchors;
-            set { if (m_MatchAnchors != value && AllowStructuralChange()) { m_MatchAnchors = value; UpdateAnchors(); } }
+            set { if (m_MatchAnchors != value) { m_MatchAnchors = value; UpdateAnchors(); } }
         }
 
         [Obsolete("computeParentAnchor has been renamed to matchAnchors (UnityUpgradable) -> matchAnchors")]
@@ -189,7 +190,7 @@ namespace UnityEngine
         void UpdateAnchors()
         {
             if (m_MatchAnchors && Parent is { } parent) MatchParentAnchors(ref m_Settings, parent);
-            Changed();
+            JointFramesChanged();
         }
 
         void MatchParentAnchors(ref B3.ArticulationLinkDef settings, ArticulationBody parent)
@@ -211,10 +212,21 @@ namespace UnityEngine
                 // Initial construction aligns the physics frames without overwriting the public
                 // anchor fields. An explicit match or anchor edit also updates those fields.
                 if (m_MatchAnchors) MatchParentAnchors(ref def, parent);
-                def.ChildAnchorPosition = Quaternion.Inverse(transform.rotation) * transform.TransformVector(def.ChildAnchorPosition);
-                def.ParentAnchorPosition = Quaternion.Inverse(parent.transform.rotation) * parent.transform.TransformVector(def.ParentAnchorPosition);
+                ScaleJointOffsets(ref def, parent);
             }
             return def;
+        }
+
+        void ScaleJointOffsets(ref B3.ArticulationLinkDef def, ArticulationBody parent)
+        {
+            def.ChildAnchorPosition = Quaternion.Inverse(transform.rotation) * transform.TransformVector(def.ChildAnchorPosition);
+            def.ParentAnchorPosition = Quaternion.Inverse(parent.transform.rotation) * parent.transform.TransformVector(def.ParentAnchorPosition);
+        }
+
+        void JointFramesChanged()
+        {
+            m_JointFramesDirty = true;
+            SimulationSettingsChanged();
         }
 
         bool AllowStructuralChange([CallerMemberName] string property = null)
@@ -252,9 +264,18 @@ namespace UnityEngine
         internal void ApplySimulationSettings()
         {
             m_SimulationSettingsDirty = false;
-            if (m_Link != 0)
-                B3.ua3_articulation_link_settings(m_Link, linearDamping, angularDamping, jointFriction, m_Settings.UseGravity,
-                    m_ParentBody == null ? m_SolverIterations : 0, m_SolverVelocityIterations);
+            bool updateFrames = m_JointFramesDirty;
+            m_JointFramesDirty = false;
+            if (m_Link == 0) return;
+            B3.ua3_articulation_link_settings(m_Link, linearDamping, angularDamping, jointFriction, m_Settings.UseGravity,
+                m_ParentBody == null ? m_SolverIterations : 0, m_SolverVelocityIterations, immovable ? 1 : 0);
+            if (updateFrames && m_ParentBody != null)
+            {
+                var frames = m_Settings;
+                ScaleJointOffsets(ref frames, m_ParentBody);
+                B3.ua3_articulation_joint_frames(m_Link, frames.ParentAnchorPosition, frames.ParentAnchorRotation,
+                    frames.ChildAnchorPosition, frames.ChildAnchorRotation);
+            }
         }
 
         internal void Changed()

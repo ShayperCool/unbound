@@ -32,11 +32,26 @@ namespace Unbound.Runtime
             if (s_Space.Articulations.Count == 0 || collider is CharacterController) return null;
             var attached = FindArticulation(collider.transform, registeredOnly: true);
             if (attached == null || attached.m_Space != s_Space || attached.m_Link == 0) return null;
-            if (rigidbody == null) return attached;
+            return CloserColliderBody(collider, rigidbody, attached) as ArticulationBody;
+        }
+
+        internal static Component AuthoredColliderBody(Collider collider)
+        {
+            bool measured = Compat.ArticulationPhysicsMeasured;
+            if (measured && (!collider.enabled || collider.m_GameObject?.activeInHierarchy != true)) return null;
+            var rigidbody = FindRigidbody(collider, registeredOnly: false);
+            if (!measured || collider is CharacterController) return rigidbody;
+            return CloserColliderBody(collider, rigidbody, FindArticulation(collider.transform));
+        }
+
+        static Component CloserColliderBody(Collider collider, Rigidbody rigidbody, ArticulationBody articulation)
+        {
+            if (articulation == null) return rigidbody;
+            if (rigidbody == null) return articulation;
             for (var t = collider.transform; t != null; t = t.m_Parent)
             {
-                if (t == rigidbody.transform) return null;
-                if (t == attached.transform) return attached;
+                if (t == rigidbody.transform) return rigidbody;
+                if (t == articulation.transform) return articulation;
             }
             return null;
         }
@@ -158,26 +173,26 @@ namespace Unbound.Runtime
             }
 
             var oldTrees = s_Space.ArticulationTrees;
+            bool retiring = false;
             foreach (var pair in oldTrees)
             {
                 var tree = pair.Value;
                 tree.Remove = !groups.TryGetValue(pair.Key, out var members) || members.Count != tree.Members.Count;
-                if (tree.Remove) continue;
-                for (int i = 0; i < members.Count; i++)
-                {
-                    if (members[i].m_Changed || !ReferenceEquals(members[i], tree.Members[i]))
-                    {
-                        tree.Remove = true;
-                        break;
-                    }
-                }
+                if (!tree.Remove)
+                    for (int i = 0; i < members.Count; i++)
+                        if (members[i].m_Changed || !ReferenceEquals(members[i], tree.Members[i]))
+                        {
+                            tree.Remove = true;
+                            break;
+                        }
+                retiring |= tree.Remove;
             }
 
+            if (retiring) ForgetRetiringArticulationPairs();
             foreach (var collider in s_Colliders)
             {
                 if (collider.m_ShapeArticulationTree?.Remove != true) continue;
                 DestroyShape(collider);
-                ForgetPairs(collider);
                 collider.m_AttachedArticulation = null;
                 collider.m_ShapeArticulationTree = null;
                 collider.m_ShapeDirty = true;
@@ -212,6 +227,22 @@ namespace Unbound.Runtime
                 s_Space.ArticulationMassDirty = true;
             }
             s_Space.ArticulationTrees = trees;
+        }
+
+        static void ForgetRetiringArticulationPairs()
+        {
+            int survivors = 0;
+            for (int index = 0; index < s_PairOrder.Count; index++)
+            {
+                var pair = s_PairOrder[index];
+                if (Retiring(pair.A) || Retiring(pair.B)) s_Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger));
+                else s_PairOrder[survivors++] = pair;
+            }
+            s_PairOrder.RemoveRange(survivors, s_PairOrder.Count - survivors);
+            s_PublicContactPairs.RemoveWhere(static pair => RetiringShape(pair.Item1) || RetiringShape(pair.Item2));
+
+            static bool Retiring(Collider collider) => collider.m_ShapeArticulationTree?.Remove == true;
+            static bool RetiringShape(ulong handle) => s_ByShape.TryGetValue(handle, out var collider) && Retiring(collider);
         }
 
         static void BuildArticulation(ArticulationTree tree)

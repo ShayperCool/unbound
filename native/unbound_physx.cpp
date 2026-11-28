@@ -1556,7 +1556,7 @@ UA3_API void ua3_articulation_link_mass( uint64_t handle, float mass )
 }
 
 UA3_API void ua3_articulation_link_settings( uint64_t handle, float linearDamping, float angularDamping,
-	float jointFriction, int useGravity, int positionIterations, int velocityIterations )
+	float jointFriction, int useGravity, int positionIterations, int velocityIterations, int fixedBase )
 {
 	auto* actor = body_of( handle );
 	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
@@ -1567,8 +1567,26 @@ UA3_API void ua3_articulation_link_settings( uint64_t handle, float linearDampin
 	if ( auto* joint = link->getInboundJoint() )
 		static_cast<PxArticulationJointReducedCoordinate*>( joint )->setFrictionCoefficient( jointFriction );
 	if ( positionIterations > 0 )
-		link->getArticulation().setSolverIterationCounts( static_cast<uint32_t>( positionIterations ),
-			static_cast<uint32_t>( velocityIterations ) );
+	{
+		auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+		tree.setSolverIterationCounts( static_cast<uint32_t>( positionIterations ), static_cast<uint32_t>( velocityIterations ) );
+		const bool fixed = fixedBase != 0;
+		if ( tree.getArticulationFlags().isSet( PxArticulationFlag::eFIX_BASE ) != fixed )
+			tree.setArticulationFlag( PxArticulationFlag::eFIX_BASE, fixed );
+	}
+}
+
+UA3_API void ua3_articulation_joint_frames( uint64_t handle, ua3_vec3 parentPosition,
+	ua3_quat parentRotation, ua3_vec3 childPosition, ua3_quat childRotation )
+{
+	auto* actor = body_of( handle );
+	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+	if ( link == nullptr ) return;
+	if ( auto* joint = static_cast<PxArticulationJointReducedCoordinate*>( link->getInboundJoint() ) )
+	{
+		joint->setParentPose( PxTransform( parentPosition, parentRotation ) );
+		joint->setChildPose( PxTransform( childPosition, childRotation ) );
+	}
 }
 
 UA3_API uint64_t ua3_body_create( uint32_t id, const ua3_body_def* def )
