@@ -973,3 +973,11 @@ Editor captures agree on the default struct's null filter and preset and its
 enabled flag. The recorder excludes `Preset` because it has no public
 parameterless constructor. Every earlier reference row and inventory entry
 stays unchanged.
+
+The `TextureImporterInspector` slice adds one `scriptable` inventory entry and
+nine rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. Six
+rows match directly; the three targetless `Editor` property rows (`target`,
+`targets`, `serializedObject`) are queued in `debt.json` beside
+`ScriptedImporterEditor`, and the two queued TextCore `instanceID` entries
+shift by -16 (two per ScriptableObject across its eight property rows). Every
+earlier reference row stays unchanged.
