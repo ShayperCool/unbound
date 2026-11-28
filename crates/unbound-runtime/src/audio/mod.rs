@@ -675,7 +675,7 @@ impl Engine {
     }
 
     pub fn set_spatializer_plugin_name(&self, name: &str) -> bool {
-        self.mixer().plugins.set_spatializer_name(name)
+        self.mixer().set_spatializer_plugin_name(name)
     }
 
     pub fn source_set_spatialize(&self, handle: u64, spatialize: bool) {

@@ -1207,4 +1207,669 @@ mod tests {
         assert!(with_send[2 * 2500..].iter().any(|v| v.abs() > 1e-6));
         assert!(without_send[2 * 2500..].iter().all(|v| *v == 0.0));
     }
+
+    /// A non-looping clip on a spatialized source sounds as long as on a plain source: the
+    /// spatializer's last buffer plays out after the voice ends, and a later one-shot starts
+    /// clean (tests/projects/audiospatializer spat.play_once, spat.one_shot, plain.*).
+    #[test]
+    fn spatialized_non_looping_clip_plays_out_like_a_plain_one() {
+        use super::super::{
+            Clip, Mixer, MixerConfig, SourceParams,
+            protocol::{AudioSourceCommand, command, source_flags},
+        };
+
+        unsafe extern "C" fn create_pass(s: *mut UnityAudioEffectState) -> i32 {
+            unsafe {
+                (*s).effectdata = std::ptr::null_mut();
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_pass(
+            _: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            let n = (len as usize) * (inch.min(outch).max(0) as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(inbuf, outbuf, n);
+            }
+            UNITY_AUDIODSP_OK
+        }
+
+        static mut DEF: UnityAudioEffectDefinition = unsafe { std::mem::zeroed() };
+        static mut PTR: *mut UnityAudioEffectDefinition = std::ptr::null_mut();
+
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                DEF.structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEF.paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEF.flags = definition_flags::IS_SPATIALIZER;
+                DEF.create = Some(create_pass);
+                DEF.process = Some(proc_pass);
+                for (j, &b) in b"PassSpat\0".iter().enumerate() {
+                    DEF.name[j] = b as c_char;
+                }
+                PTR = &raw mut DEF;
+                *out = &raw mut PTR;
+            }
+            1
+        }
+
+        const CLIP_FRAMES: usize = 3000;
+        const CHUNK: usize = 256;
+        // (frames with sound, first, last) of each playback, rendered in device-sized chunks.
+        let spans = |spatialize: bool| {
+            let mut m = Mixer::new(MixerConfig::default());
+            m.plugins = PluginRegistry::new("PassSpat".into(), String::new());
+            assert_eq!(
+                unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+                1
+            );
+            m.add_clip(1, Clip::new(1, 48000, vec![0.5; CLIP_FRAMES]));
+            let mut flags = source_flags::SPATIAL_STEREO;
+            if spatialize {
+                flags |= source_flags::SPATIALIZE;
+            }
+            m.update_source(
+                10,
+                SourceParams {
+                    clip: 1,
+                    volume: 1.0,
+                    spatial_blend: 1.0,
+                    flags,
+                    ..Default::default()
+                },
+            );
+            let mut result = Vec::new();
+            for kind in [
+                command::PLAY,
+                command::PLAY_ONE_SHOT,
+                command::PLAY_ONE_SHOT,
+            ] {
+                assert!(m.command(
+                    10,
+                    &AudioSourceCommand {
+                        kind,
+                        clip: 1,
+                        volume_scale: 1.0,
+                        ..Default::default()
+                    }
+                ));
+                let (mut count, mut first, mut last) = (0usize, None, 0usize);
+                let mut out = vec![0.0; CHUNK * 2];
+                for chunk in 0..(2 * CLIP_FRAMES / CHUNK) {
+                    m.render(&mut out, 2);
+                    for (i, frame) in out.chunks(2).enumerate() {
+                        if frame[0].abs() > 1e-4 || frame[1].abs() > 1e-4 {
+                            let at = chunk * CHUNK + i;
+                            count += 1;
+                            first.get_or_insert(at);
+                            last = at;
+                        }
+                    }
+                }
+                result.push((count, first, last));
+            }
+            result
+        };
+
+        let spatial = spans(true);
+        let plain = spans(false);
+        assert!(plain.iter().all(|&(count, ..)| count + 1 >= CLIP_FRAMES));
+        // Every playback lasts as long as the plain one, and the later ones start as the first.
+        for (s, p) in spatial.iter().zip(&plain) {
+            assert_eq!(s.0, p.0, "spatialized {spatial:?} vs plain {plain:?}");
+        }
+        assert_eq!(spatial[1].1, spatial[2].1, "{spatial:?}");
+    }
+
+    /// Calling Play() on a spatialized source while a previous playback's DSP buffer is still
+    /// draining discards the stale tail so the new clip starts in the next device chunk.
+    #[test]
+    fn spatialized_play_mid_drain_starts_clean_without_stale_tail() {
+        use super::super::{
+            Clip, Mixer, MixerConfig, SourceParams,
+            protocol::{AudioSourceCommand, command, source_flags},
+        };
+
+        unsafe extern "C" fn create_ok(s: *mut UnityAudioEffectState) -> i32 {
+            unsafe {
+                (*s).effectdata = std::ptr::null_mut();
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_copy(
+            _: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            let n = (len as usize) * (inch.min(outch).max(0) as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(inbuf, outbuf, n);
+            }
+            UNITY_AUDIODSP_OK
+        }
+
+        static mut DEF: UnityAudioEffectDefinition = unsafe { std::mem::zeroed() };
+        static mut PTR: *mut UnityAudioEffectDefinition = std::ptr::null_mut();
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                DEF.structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEF.paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEF.flags = definition_flags::IS_SPATIALIZER;
+                DEF.create = Some(create_ok);
+                DEF.process = Some(proc_copy);
+                for (j, &b) in b"MidDrainSpat\0".iter().enumerate() {
+                    DEF.name[j] = b as c_char;
+                }
+                PTR = &raw mut DEF;
+                *out = &raw mut PTR;
+            }
+            1
+        }
+
+        let mut m = Mixer::new(MixerConfig::default());
+        m.plugins = PluginRegistry::new("MidDrainSpat".into(), String::new());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+            1
+        );
+        m.add_clip(1, Clip::new(1, 48000, vec![0.5; 500]));
+        m.add_clip(2, Clip::new(1, 48000, vec![-0.5; 2000]));
+        let mut params = SourceParams {
+            clip: 1,
+            volume: 1.0,
+            spatial_blend: 1.0,
+            flags: source_flags::SPATIAL_STEREO | source_flags::SPATIALIZE,
+            ..Default::default()
+        };
+        m.update_source(10, params.clone());
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+
+        // Render one 256-frame chunk: buffer 0 (1024 frames) is computed and clip 1 finishes
+        // inside it, leaving 768 unread frames (positive tail + silence) in the queue.
+        let mut out = vec![0.0; 256 * 2];
+        m.render(&mut out, 2);
+        assert!(out.iter().any(|&v| v > 0.1), "first clip should be audible");
+
+        // Immediately start clip 2 (negative) with Play() and no Stop().
+        params.clip = 2;
+        m.update_source(10, params);
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        m.render(&mut out, 2);
+        assert!(
+            out.iter().any(|&v| v < -0.1) && out.iter().all(|&v| v <= 1e-4),
+            "new Play() should start immediately without replaying the previous clip's positive tail"
+        );
+    }
+
+    /// A spatialized source with a filter component keeps the measured one-DSP-buffer tail after
+    /// the last voice ends and cuts it after that buffer (tests/projects/audioreverb).
+    #[test]
+    fn spatialized_source_keeps_component_filter_tail() {
+        use super::super::{
+            Clip, Mixer, MixerConfig, SourceParams,
+            protocol::{
+                AudioFilterDescriptor, AudioSourceCommand, command, filter_kind, source_flags,
+            },
+        };
+
+        unsafe extern "C" fn create_ok(s: *mut UnityAudioEffectState) -> i32 {
+            unsafe {
+                (*s).effectdata = std::ptr::null_mut();
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_copy(
+            _: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            let n = (len as usize) * (inch.min(outch).max(0) as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(inbuf, outbuf, n);
+            }
+            UNITY_AUDIODSP_OK
+        }
+
+        static mut DEF: UnityAudioEffectDefinition = unsafe { std::mem::zeroed() };
+        static mut PTR: *mut UnityAudioEffectDefinition = std::ptr::null_mut();
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                DEF.structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEF.paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEF.flags = definition_flags::IS_SPATIALIZER;
+                DEF.create = Some(create_ok);
+                DEF.process = Some(proc_copy);
+                for (j, &b) in b"TailSpat\0".iter().enumerate() {
+                    DEF.name[j] = b as c_char;
+                }
+                PTR = &raw mut DEF;
+                *out = &raw mut PTR;
+            }
+            1
+        }
+
+        let mut m = Mixer::new(MixerConfig::default());
+        m.plugins = PluginRegistry::new("TailSpat".into(), String::new());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+            1
+        );
+        m.add_clip(1, Clip::new(1, 48000, vec![0.5; 1000]));
+        let echo = AudioFilterDescriptor {
+            id: 1,
+            kind: filter_kind::ECHO,
+            stage: 0,
+            cutoff: 1000.0,
+            resonance: 1.0,
+            delay: 10.0, // 480 samples at 48 kHz -> echoes into buffer 1 (1024..2048)
+            decay: 0.6,
+            dry_mix: 0.0,
+            wet_mix: 1.0,
+            reverb: [0.0; 14],
+        };
+        m.update_source(
+            10,
+            SourceParams {
+                clip: 1,
+                volume: 1.0,
+                spatial_blend: 1.0,
+                flags: source_flags::SPATIAL_STEREO
+                    | source_flags::SPATIALIZE
+                    | source_flags::COMPONENT_FILTER_TAIL,
+                filters: vec![echo],
+                ..Default::default()
+            },
+        );
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+
+        let mut rendered = vec![0.0; 3072 * 2];
+        for chunk in rendered.chunks_mut(256 * 2) {
+            m.render(chunk, 2);
+        }
+        let buf1_peak = rendered[1024 * 2..2048 * 2]
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        let buf2_peak = rendered[2048 * 2..3072 * 2]
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            buf1_peak > 0.05,
+            "echo tail must continue through the extra DSP buffer (peak={buf1_peak})"
+        );
+        assert!(
+            buf2_peak < 1e-6,
+            "component tail must be cut after the extra DSP buffer (peak={buf2_peak})"
+        );
+    }
+
+    /// A non-looping ambisonic clip rendered in device chunks plays out all frames of its final
+    /// DSP buffer instead of dropping the unread remainder when the voice completes.
+    #[test]
+    fn ambisonic_non_looping_clip_plays_out_complete() {
+        use super::super::{
+            Clip, Mixer, MixerConfig, SourceParams,
+            protocol::{AudioSourceCommand, command, source_flags},
+        };
+
+        unsafe extern "C" fn create_ok(s: *mut UnityAudioEffectState) -> i32 {
+            unsafe {
+                (*s).effectdata = std::ptr::null_mut();
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_ambi(
+            _: *mut UnityAudioEffectState,
+            inbuf: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            inch: i32,
+            outch: i32,
+        ) -> i32 {
+            let ic = inch.max(1) as usize;
+            let oc = outch.max(1) as usize;
+            unsafe {
+                let inp = std::slice::from_raw_parts(inbuf, len as usize * ic);
+                let out = std::slice::from_raw_parts_mut(outbuf, len as usize * oc);
+                out.fill(0.0);
+                for f in 0..len as usize {
+                    out[f * oc] = inp[f * ic];
+                    if oc > 1 && ic > 1 {
+                        out[f * oc + 1] = inp[f * ic + 1];
+                    }
+                }
+            }
+            UNITY_AUDIODSP_OK
+        }
+
+        static mut DEF: UnityAudioEffectDefinition = unsafe { std::mem::zeroed() };
+        static mut PTR: *mut UnityAudioEffectDefinition = std::ptr::null_mut();
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                DEF.structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEF.paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEF.flags = definition_flags::IS_AMBISONIC_DECODER
+                    | definition_flags::USE_OUTPUT_CHANNEL_COUNT;
+                DEF.create = Some(create_ok);
+                DEF.process = Some(proc_ambi);
+                for (j, &b) in b"PassAmbi\0".iter().enumerate() {
+                    DEF.name[j] = b as c_char;
+                }
+                PTR = &raw mut DEF;
+                *out = &raw mut PTR;
+            }
+            1
+        }
+
+        const CLIP_FRAMES: usize = 3000;
+        let mut m = Mixer::new(MixerConfig::default());
+        m.plugins = PluginRegistry::new(String::new(), "PassAmbi".into());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+            1
+        );
+        let mut clip = Clip::new(4, 48000, vec![0.5; CLIP_FRAMES * 4]);
+        clip.ambisonic = true;
+        m.add_clip(1, clip);
+        m.update_source(
+            10,
+            SourceParams {
+                clip: 1,
+                volume: 1.0,
+                flags: source_flags::SPATIAL_STEREO,
+                ..Default::default()
+            },
+        );
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+
+        let mut audible = 0usize;
+        let mut out = vec![0.0; 256 * 2];
+        for _ in 0..20 {
+            m.render(&mut out, 2);
+            for frame in out.chunks(2) {
+                if frame[0].abs() > 1e-4 || frame[1].abs() > 1e-4 {
+                    audible += 1;
+                }
+            }
+        }
+        assert_eq!(audible, CLIP_FRAMES);
+    }
+
+    /// A plugin whose `create` fails is not retried on every per-frame `update_source` or `Play`;
+    /// it retries only after toggling `spatialize`, changing the selected plugin, or resetting
+    /// audio.
+    #[test]
+    fn failing_plugin_create_is_not_retried_until_toggle_switch_or_reset() {
+        use super::super::{
+            Clip, Mixer, MixerConfig, SourceParams,
+            protocol::{AudioSourceCommand, command, source_flags},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SPAT_CREATES: AtomicUsize = AtomicUsize::new(0);
+        static AMBI_CREATES: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn fail_spat(_: *mut UnityAudioEffectState) -> i32 {
+            SPAT_CREATES.fetch_add(1, Ordering::Relaxed);
+            1 // UNITY_AUDIODSP_ERR_UNSUPPORTED
+        }
+        unsafe extern "C" fn fail_ambi(_: *mut UnityAudioEffectState) -> i32 {
+            AMBI_CREATES.fetch_add(1, Ordering::Relaxed);
+            1 // UNITY_AUDIODSP_ERR_UNSUPPORTED
+        }
+
+        static mut DEFS: [UnityAudioEffectDefinition; 2] = unsafe { std::mem::zeroed() };
+        static mut PTRS: [*mut UnityAudioEffectDefinition; 2] = [std::ptr::null_mut(); 2];
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                DEFS[0].structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEFS[0].paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEFS[0].flags = definition_flags::IS_SPATIALIZER;
+                DEFS[0].create = Some(fail_spat);
+                for (j, &b) in b"FailSpat\0".iter().enumerate() {
+                    DEFS[0].name[j] = b as c_char;
+                }
+                DEFS[1].structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEFS[1].paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEFS[1].flags = definition_flags::IS_AMBISONIC_DECODER;
+                DEFS[1].create = Some(fail_ambi);
+                for (j, &b) in b"FailAmbi\0".iter().enumerate() {
+                    DEFS[1].name[j] = b as c_char;
+                }
+                PTRS[0] = &raw mut DEFS[0];
+                PTRS[1] = &raw mut DEFS[1];
+                *out = &raw mut PTRS[0];
+            }
+            2
+        }
+
+        SPAT_CREATES.store(0, Ordering::Relaxed);
+        AMBI_CREATES.store(0, Ordering::Relaxed);
+
+        let mut m = Mixer::new(MixerConfig::default());
+        m.plugins = PluginRegistry::new("FailSpat".into(), "FailAmbi".into());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+            2
+        );
+        let mut clip = Clip::new(4, 48000, vec![0.25; 1024 * 4]);
+        clip.ambisonic = true;
+        m.add_clip(1, clip);
+        let params = SourceParams {
+            clip: 1,
+            volume: 1.0,
+            flags: source_flags::SPATIAL_STEREO | source_flags::SPATIALIZE,
+            ..Default::default()
+        };
+        for _ in 0..5 {
+            m.update_source(10, params.clone());
+        }
+        assert_eq!(SPAT_CREATES.load(Ordering::Relaxed), 1);
+
+        // Toggling spatialize retries once.
+        m.source_set_spatialize(10, false);
+        m.source_set_spatialize(10, true);
+        for _ in 0..5 {
+            m.update_source(10, params.clone());
+        }
+        assert_eq!(SPAT_CREATES.load(Ordering::Relaxed), 2);
+
+        // Changing plugin selection retries once.
+        assert!(m.set_spatializer_plugin_name(""));
+        assert!(m.set_spatializer_plugin_name("FailSpat"));
+        for _ in 0..5 {
+            m.update_source(10, params.clone());
+        }
+        assert_eq!(SPAT_CREATES.load(Ordering::Relaxed), 3);
+
+        // Ambisonic create is not retried across repeated Play() calls.
+        for _ in 0..5 {
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                }
+            ));
+        }
+        assert_eq!(AMBI_CREATES.load(Ordering::Relaxed), 1);
+
+        // Audio reset retries both.
+        m.reconfigure(MixerConfig::default()).unwrap();
+        m.update_source(10, params);
+        assert_eq!(SPAT_CREATES.load(Ordering::Relaxed), 4);
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(AMBI_CREATES.load(Ordering::Relaxed), 2);
+    }
+
+    /// A clipless OnAudioFilterRead generator with `spatialize = true` keeps its plain distance
+    /// attenuation instead of adopting the spatializer plugin's distanceattenuationcallback.
+    #[test]
+    fn clipless_generator_with_spatialize_keeps_plain_attenuation() {
+        use super::super::{
+            Mixer, MixerConfig, SourceParams,
+            protocol::{AudioSourceCommand, callback, command, source_flags},
+            spatial::Listener,
+        };
+        use crate::render_protocol::Vector3;
+
+        unsafe extern "C" fn create_attn(s: *mut UnityAudioEffectState) -> i32 {
+            unsafe {
+                let sd = (*s).spatializerdata;
+                if !sd.is_null() {
+                    (*sd).distanceattenuationcallback = Some(tiny_attn);
+                }
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn tiny_attn(
+            _: *mut UnityAudioEffectState,
+            _: f32,
+            _: f32,
+            attenuation_out: *mut f32,
+        ) -> i32 {
+            unsafe {
+                *attenuation_out = 0.05;
+            }
+            UNITY_AUDIODSP_OK
+        }
+        unsafe extern "C" fn proc_noop(
+            _: *mut UnityAudioEffectState,
+            _: *mut f32,
+            outbuf: *mut f32,
+            len: u32,
+            _: i32,
+            outch: i32,
+        ) -> i32 {
+            unsafe {
+                std::ptr::write_bytes(outbuf, 0, len as usize * outch.max(0) as usize);
+            }
+            UNITY_AUDIODSP_OK
+        }
+
+        static mut DEF: UnityAudioEffectDefinition = unsafe { std::mem::zeroed() };
+        static mut PTR: *mut UnityAudioEffectDefinition = std::ptr::null_mut();
+        unsafe extern "C" fn get_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            unsafe {
+                DEF.structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEF.paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEF.flags = definition_flags::IS_SPATIALIZER;
+                DEF.create = Some(create_attn);
+                DEF.process = Some(proc_noop);
+                for (j, &b) in b"GenTinyAttn\0".iter().enumerate() {
+                    DEF.name[j] = b as c_char;
+                }
+                PTR = &raw mut DEF;
+                *out = &raw mut PTR;
+            }
+            1
+        }
+
+        extern "C" fn gen_dc(
+            kind: i32,
+            _handle: u64,
+            data: *mut f32,
+            length: i32,
+            _channels: i32,
+            _extra: i64,
+        ) {
+            if kind == callback::SOURCE_FILTER && !data.is_null() && length > 0 {
+                let slice = unsafe { std::slice::from_raw_parts_mut(data, length as usize) };
+                slice.fill(1.0);
+            }
+        }
+
+        let mut m = Mixer::new(MixerConfig::default());
+        m.plugins = PluginRegistry::new("GenTinyAttn".into(), String::new());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_defs as *const c_void) },
+            1
+        );
+        m.set_callback(Some(gen_dc));
+        m.listener = Listener {
+            position: Vector3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+            ..Listener::default()
+        };
+        // Distance 5 with Linear 2..12 -> plain attenuation 0.7 (vs plugin callback 0.05).
+        m.update_source(
+            10,
+            SourceParams {
+                clip: 0,
+                volume: 1.0,
+                spatial_blend: 1.0,
+                rolloff_mode: super::super::spatial::LINEAR,
+                min_distance: 2.0,
+                max_distance: 12.0,
+                position: Vector3 {
+                    x: 6.0,
+                    y: 2.0,
+                    z: 3.0,
+                },
+                flags: source_flags::SPATIAL_STEREO
+                    | source_flags::SPATIALIZE
+                    | source_flags::FILTER,
+                ..Default::default()
+            },
+        );
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            }
+        ));
+        let mut out = vec![0.0; 1024 * 2];
+        for chunk in out.chunks_mut(256 * 2) {
+            m.render(chunk, 2);
+        }
+        let peak = out.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            (peak - 0.7).abs() < 0.02,
+            "generator should keep plain Linear attenuation ~0.7, not plugin's 0.05 (peak={peak})"
+        );
+    }
 }

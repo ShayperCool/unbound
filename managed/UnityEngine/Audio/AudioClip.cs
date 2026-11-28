@@ -522,6 +522,9 @@ namespace UnityEngine
 
         /// <summary>A player clip (an AssetBundle's): its properties, and its FSB5 bank, in the
         /// bundle's stream file, decoded natively.</summary>
+        /// <summary>Marks a bundle clip's key as ambisonic for the native importer.</summary>
+        internal const string AmbisonicKeySuffix = "#ambisonic";
+
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             m_IsAsset = true;
@@ -542,6 +545,8 @@ namespace UnityEngine
                 return;
             }
             var key = $"bundle:{bundle}/{stream.Substring(stream.LastIndexOf('/') + 1)}:{resource.Long("m_Offset")}:{resource.Long("m_Size")}:{body.Int("m_SubsoundIndex")}";
+            // The mixer decodes an ambisonic clip through the selected ambisonic decoder.
+            if (m_Ambisonic) key += AmbisonicKeySuffix;
             m_ImportedFrom = key;
             m_Handle = AudioBackend.NextHandle();
             m_SharedData = new SharedClipData(AudioBackend.Current, m_Handle, key);
