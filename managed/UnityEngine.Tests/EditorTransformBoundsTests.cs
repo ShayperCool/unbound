@@ -28,7 +28,7 @@ namespace UnityEngine.Tests
             using var release = TestRelease.Pin(releaseName);
             var bounds = new Bounds { extents = new Vector3(float.MaxValue, 1, 2) };
 
-            var transformed = Renderer.TransformBounds(bounds, Matrix4x4.identity);
+            var transformed = Renderer.TransformBoundsToWorld(bounds, Matrix4x4.identity);
 
             Assert.Equal(new Vector3(expected, 1, 2), transformed.extents);
         }
@@ -43,11 +43,44 @@ namespace UnityEngine.Tests
             var matrix = Matrix4x4.identity;
             matrix.m00 = float.PositiveInfinity;
 
-            var transformed = Renderer.TransformBounds(bounds, matrix);
+            var transformed = Renderer.TransformBoundsToWorld(bounds, matrix);
 
             Assert.Equal(expectedX, transformed.extents.x);
             Assert.Equal(3, transformed.extents.y);
             Assert.Equal(5, transformed.extents.z);
+        }
+
+        [Fact]
+        public void WorldSpaceLinesAndEmptyTrailsRetainTheirLocalBoundsPath()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var root = new GameObject();
+            try
+            {
+                var target = root.transform;
+                target.localScale = new Vector3(1e-8f, 1, 1);
+                for (int depth = 1; depth < 5; depth++)
+                {
+                    var child = new GameObject().transform;
+                    child.SetParent(target, false);
+                    child.localScale = new Vector3(1e-8f, 1, 1);
+                    target = child;
+                }
+
+                var line = target.gameObject.AddComponent<LineRenderer>();
+                line.useWorldSpace = true;
+                line.widthMultiplier = 1;
+                line.positionCount = 2;
+                line.SetPositions(new[] { new Vector3(2, 1, 1), new Vector3(4, 3, 3) });
+                var trail = target.gameObject.AddComponent<TrailRenderer>();
+                trail.widthMultiplier = 1;
+                trail.emitting = false;
+
+                Assert.Equal(float.PositiveInfinity, target.worldToLocalMatrix.m00);
+                Assert.True(float.IsNaN(line.localBounds.extents.x));
+                Assert.True(float.IsNaN(trail.localBounds.extents.x));
+            }
+            finally { Object.DestroyImmediate(root); }
         }
 
         [Fact]

@@ -18,7 +18,7 @@ namespace UnityEditorInternal
             // The native binding requires a live transform. Invalid inputs fail in managed code.
             if (t is null) throw new ArgumentNullException(nameof(t));
             if (t.m_Destroyed) throw ObjectErrors.Receiver(t);
-            return Renderer.TransformBounds(b, t.localToWorldMatrix);
+            return Renderer.TransformBoundsToWorld(b, t.localToWorldMatrix);
         }
     }
 }

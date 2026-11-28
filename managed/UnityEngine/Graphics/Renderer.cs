@@ -599,14 +599,14 @@ namespace UnityEngine
         internal virtual Bounds GetWorldBounds()
         {
             var local = localBounds;
-            if (m_StaticBatched) return TransformBounds(local, BoundsMatrix);
+            if (m_StaticBatched) return TransformBoundsToWorld(local, BoundsMatrix);
             // Cameras ask every frame: the box is made again only when the local bounds or the
             // transform (or a parent) changed.
             var transform = m_GameObject.m_Transform;
             int version = transform.SyncedVersion;
             if (m_WorldBoundsVersion != version || !ReferenceEquals(m_WorldBoundsTransform, transform) || !(FloatBits.Same(m_WorldBoundsLocal.center, local.center) && FloatBits.Same(m_WorldBoundsLocal.extents, local.extents)))
             {
-                m_WorldBounds = TransformBounds(local, BoundsMatrix);
+                m_WorldBounds = TransformBoundsToWorld(local, BoundsMatrix);
                 m_WorldBoundsLocal = local;
                 m_WorldBoundsVersion = version;
                 m_WorldBoundsTransform = transform;
@@ -620,11 +620,19 @@ namespace UnityEngine
         /// <summary>The transform those were made with (a RectTransform can replace it).</summary>
         Transform m_WorldBoundsTransform;
 
-        internal static Bounds TransformBounds(Bounds local, Matrix4x4 matrix)
+        internal static Bounds TransformBounds(Bounds local, Matrix4x4 matrix) =>
+            TransformBounds(local, matrix, forwardProducts: false);
+
+        // Renderer world bounds and the Editor Transform binding use the forward products.
+        internal static Bounds TransformBoundsToWorld(Bounds local, Matrix4x4 matrix) =>
+            TransformBounds(local, matrix, forwardProducts: true);
+
+        static Bounds TransformBounds(Bounds local, Matrix4x4 matrix, bool forwardProducts)
         {
             var c = matrix.MultiplyPoint3x4(local.center);
             var e = local.extents;
-            if (Compat.BoundsTransformMeasured)
+            bool measured = Compat.BoundsTransformMeasured;
+            if (measured && forwardProducts)
             {
                 // A scaled basis vector contributes one product per row. Multiplying a
                 // sparse vector would also multiply unrelated infinite coefficients by zero.
@@ -642,7 +650,7 @@ namespace UnityEngine
                 Mathf.Abs(x.x) + Mathf.Abs(y.x) + Mathf.Abs(z.x),
                 Mathf.Abs(x.y) + Mathf.Abs(y.y) + Mathf.Abs(z.y),
                 Mathf.Abs(x.z) + Mathf.Abs(y.z) + Mathf.Abs(z.z));
-            return new Bounds(c, extents * 2f);
+            return measured ? new Bounds { center = c, extents = extents } : new Bounds(c, extents * 2f);
         }
 
         internal virtual void PrepareCullingBounds() { }
