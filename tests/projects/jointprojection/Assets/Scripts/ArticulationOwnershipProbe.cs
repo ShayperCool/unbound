@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using Unity.Collections;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -17,6 +18,7 @@ public sealed class ArticulationOwnershipProbe : MonoBehaviour
     Collider m_ExpectedCollider;
     int m_Enters, m_Stays, m_Exits, m_Hits;
     bool m_Body, m_Articulation, m_Collider, m_NoRigid, m_Approaching;
+    Vector3 m_Velocity;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Launch()
@@ -40,7 +42,8 @@ public sealed class ArticulationOwnershipProbe : MonoBehaviour
         m_Articulation = collision.articulationBody == m_ExpectedOwner;
         m_Collider = collision.gameObject == m_ExpectedCollider.gameObject;
         m_NoRigid = collision.rigidbody == null;
-        m_Approaching = collision.relativeVelocity.sqrMagnitude > 0.01f;
+        m_Velocity = collision.relativeVelocity;
+        m_Approaching = m_Velocity.sqrMagnitude > 0.01f;
     }
 
     static BoxCollider Box(string name, Vector3 position, Transform parent = null)
@@ -117,11 +120,55 @@ public sealed class ArticulationOwnershipProbe : MonoBehaviour
             var landingWatcher = landing.gameObject.AddComponent<ArticulationOwnershipProbe>();
             landingWatcher.m_ExpectedOwner = fallingArt;
             landingWatcher.m_ExpectedCollider = sensorWatcher.m_ExpectedCollider;
-            for (int i = 0; i < 65; i++) Physics.Simulate(0.02f);
+            var fallWatcher = fallingArt.gameObject.AddComponent<ArticulationOwnershipProbe>();
+            fallWatcher.m_ExpectedCollider = landing;
+            var fallingShape = sensorWatcher.m_ExpectedCollider;
+            fallingShape.hasModifiableContacts = true;
+            int fallingId = fallingShape.GetInstanceID(), floorId = landing.GetInstanceID();
+            int articulationId = fallingArt.GetInstanceID();
+            bool publicContacts = false, modifiedContacts = false;
+            Physics.ContactEvent += OnContact;
+            Physics.ContactModifyEvent += OnModify;
+            try
+            {
+                for (int i = 0; i < 65; i++) Physics.Simulate(0.02f);
+            }
+            finally
+            {
+                Physics.ContactEvent -= OnContact;
+                Physics.ContactModifyEvent -= OnModify;
+            }
+
+            void OnContact(PhysicsScene _, NativeArray<ContactPairHeader>.ReadOnly headers)
+            {
+                foreach (var header in headers)
+                    for (int i = 0; i < header.pairCount; i++)
+                    {
+                        var pair = header.GetContactPair(i);
+                        publicContacts |= Owners(pair.colliderInstanceID, pair.otherColliderInstanceID,
+                            header.bodyInstanceID, header.otherBodyInstanceID);
+                    }
+            }
+
+            void OnModify(PhysicsScene _, NativeArray<ModifiableContactPair> pairs)
+            {
+                foreach (var pair in pairs)
+                    modifiedContacts |= Owners(pair.colliderInstanceID, pair.otherColliderInstanceID,
+                        pair.bodyInstanceID, pair.otherBodyInstanceID);
+            }
+
+            bool Owners(int left, int right, int leftBody, int rightBody)
+            {
+                if (left == floorId && right == fallingId)
+                    return leftBody == 0 && rightBody == articulationId;
+                return left == fallingId && right == floorId && leftBody == articulationId && rightBody == 0;
+            }
             Row(file, "collision/body", $"[{watcher.m_Hits},{B(watcher.m_Body)},{B(watcher.m_Articulation)},{B(watcher.m_Collider)},{B(watcher.m_NoRigid)},{B(watcher.m_Approaching)}]");
             Row(file, "collision/receiver", $"[{artWatcher.m_Hits},{childWatcher.m_Hits}]");
             Row(file, "trigger/static", $"[{sensorWatcher.m_Enters},{B(sensorWatcher.m_Stays > 0)},{sensorWatcher.m_Exits}]");
             Row(file, "collision/falling-articulation", $"[{landingWatcher.m_Hits},{B(landingWatcher.m_Body)},{B(landingWatcher.m_Approaching)}]");
+            Row(file, "collision/signed-relative-velocity", $"[{V(landingWatcher.m_Velocity)},{V(fallWatcher.m_Velocity)}]");
+            Row(file, "collision/public-owners", $"[{B(publicContacts)},{B(modifiedContacts)}]");
 
             var scaled = Link("Scaled", null, new Vector3(76, 12, 0));
             scaled.transform.localScale = Vector3.one * 2;
