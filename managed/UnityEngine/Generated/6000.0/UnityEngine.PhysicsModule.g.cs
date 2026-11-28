@@ -147,7 +147,6 @@ namespace UnityEngine
     {
         [global::Unbound.Stub] internal Collision(in global::UnityEngine.ContactPairHeader header, in global::UnityEngine.ContactPair pair, bool flipped) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Collision.ctor"); }
         [global::Unbound.Stub] internal void Reuse(in global::UnityEngine.ContactPairHeader header, in global::UnityEngine.ContactPair pair) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Collision.Reuse"); }
-        public global::UnityEngine.ArticulationBody articulationBody { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Collision.articulationBody"); return default; } }
         internal bool Flipped { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Collision.Flipped"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Collision.Flipped"); } }
     }
     [global::System.Runtime.InteropServices.StructLayout(global::System.Runtime.InteropServices.LayoutKind.Explicit)]
@@ -252,10 +251,6 @@ namespace UnityEngine
         [global::Unbound.Stub] public void ReleaseLastSimulationStepBuffers() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.PhysicsScene.ReleaseLastSimulationStepBuffers"); }
         [global::Unbound.Stub] public void InterpolateBodies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.PhysicsScene.InterpolateBodies"); }
         [global::Unbound.Stub] public void ResetInterpolationPoses() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.PhysicsScene.ResetInterpolationPoses"); }
-    }
-    unsafe partial struct RaycastHit
-    {
-        public global::UnityEngine.ArticulationBody articulationBody { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RaycastHit.articulationBody"); return default; } }
     }
     unsafe partial class Rigidbody
     {

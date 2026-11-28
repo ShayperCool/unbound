@@ -62,7 +62,7 @@ namespace Unbound.Runtime
         static bool s_Registered;
         static bool s_Stepping;
         static readonly Dictionary<ulong, Collider> s_ByShape = new Dictionary<ulong, Collider>();
-        static readonly Dictionary<ulong, Rigidbody> s_ByActor = new Dictionary<ulong, Rigidbody>();
+        static readonly Dictionary<ulong, Component> s_ByActor = new Dictionary<ulong, Component>();
 
         // ------------------------------------------------------------------ physics scenes
 
@@ -563,11 +563,18 @@ namespace Unbound.Runtime
             c.m_AddedVersion = t.m_Version;
             s_Colliders.Add(c);
             s_StructureDirty = true;
+            if (c is CharacterController) return;
             bool hasBodyComponent = false;
-            for (var parent = t; parent != null; parent = parent.m_Parent)
+            bool articulation = Compat.ArticulationPhysicsMeasured;
+            for (var parent = t; parent != null && !hasBodyComponent; parent = parent.m_Parent)
                 foreach (var component in parent.m_GameObject.m_Components)
-                    if (component is Rigidbody && !component.m_Destroyed) hasBodyComponent = true;
-            if (!hasBodyComponent && !(c is CharacterController)) Rebuild(c);
+                    if (!component.m_Destroyed && (component is Rigidbody || (articulation && component is ArticulationBody)))
+                    {
+                        hasBodyComponent = true;
+                        break;
+                    }
+            // The structural flush publishes actors for both kinds of body before attaching shapes.
+            if (!hasBodyComponent) Rebuild(c);
         }
 
         internal static void Remove(Collider c)
@@ -591,6 +598,7 @@ namespace Unbound.Runtime
             c.m_AttachedBody = null;
             if (c.m_AttachedArticulation != null) s_Space.ArticulationMassDirty = true;
             c.m_AttachedArticulation = null;
+            c.m_ShapeArticulationTree = null;
             // As in Unity, a collider leaving the simulation sends no exit messages.
             ForgetPairs(c);
         }
@@ -947,6 +955,7 @@ namespace Unbound.Runtime
             c.m_AttachedBody = rb;
             if (art != null || c.m_AttachedArticulation != null) s_Space.ArticulationMassDirty = true;
             c.m_AttachedArticulation = art;
+            c.m_ShapeArticulationTree = art?.m_Tree;
             bool addedPose = c.m_UseAddedPose;
             c.m_UseAddedPose = false;
             if (c is CharacterController controller)
@@ -1316,6 +1325,9 @@ namespace Unbound.Runtime
                 rb.BeginStep(deltaTime);
             }
 
+            foreach (var body in s_Space.Articulations)
+                body.m_PreStepVelocity = body.m_Link != 0 ? B3.ua3_body_get_linear_velocity(body.m_Link) : Vector3.zero;
+
             // Wheels act on their bodies before the step, as PhysX's vehicles do.
             Vehicles.Update(deltaTime);
 
@@ -1415,7 +1427,7 @@ namespace Unbound.Runtime
                     for (int i = 0; i < s_CollisionSnapshotsUsed; i++)
                     {
                         var collision = s_CollisionSnapshots[i];
-                        collision.m_Collider = null; collision.m_Rigidbody = null; collision.m_Self = null;
+                        collision.m_Collider = null; collision.m_Body = null; collision.m_Self = null;
                     }
                     s_Stepping = false;
                     Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle.Release(safety);
@@ -1436,18 +1448,20 @@ namespace Unbound.Runtime
             {
                 int request = collider.m_ProvidesContacts ? ContactEnterExit | ContactStay :
                     (ReceivesColliderMessages(collider) ? ReceiverRequest(collider.m_GameObject) : 0) |
-                    ReceiverRequest(collider.m_AttachedBody?.m_GameObject);
+                    ReceiverRequest(collider.AttachedBody?.m_GameObject);
                 if (request == collider.m_ContactReportFlags) continue;
                 collider.m_ContactReportFlags = request;
                 Refilter(collider);
             }
         }
 
-        // A compound shape reports through its owning Rigidbody, just as a body on the
-        // collider's own GameObject does. Static shapes report through the Collider.
-        static bool ReceivesColliderMessages(Collider collider) => collider.m_AttachedBody == null ||
-            ReferenceEquals(collider.m_AttachedBody.m_GameObject, collider.m_GameObject) ||
-            !(collider.m_Space ?? s_Space).SelectiveContactReports;
+        // A compound shape reports through its owning body. Static shapes report through the Collider.
+        static bool ReceivesColliderMessages(Collider collider)
+        {
+            var body = collider.AttachedBody;
+            return body == null || ReferenceEquals(body.m_GameObject, collider.m_GameObject) ||
+                !(collider.m_Space ?? s_Space).SelectiveContactReports;
+        }
 
         static int ReceiverRequest(GameObject go)
         {
@@ -1545,14 +1559,14 @@ namespace Unbound.Runtime
                 {
                     var go=self.m_GameObject;
                     if (go==null || go.m_Destroyed || !go.activeInHierarchy) return;
-                    var rbGo = self.m_AttachedBody?.m_GameObject;
+                    var bodyGo = self.AttachedBody?.m_GameObject;
                     bool ownReceiver = ReceivesColliderMessages(self) && ReceiverRequest(go) != 0;
-                    bool bodyReceiver = rbGo != null && rbGo != go && rbGo.activeInHierarchy && ReceiverRequest(rbGo) != 0;
+                    bool bodyReceiver = bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy && ReceiverRequest(bodyGo) != 0;
                     if (!ownReceiver && !bodyReceiver) return;
                     var collision=MakeCollision(pair,self,other,phase,flip, snapshot: true);
                     var name=s_CollisionMessages[(int)phase];
                     if (ownReceiver) deliveries.Add(new ContactDelivery(go,name,collision));
-                    if (bodyReceiver) deliveries.Add(new ContactDelivery(rbGo,name,collision));
+                    if (bodyReceiver) deliveries.Add(new ContactDelivery(bodyGo,name,collision));
                 }
             }
         }
@@ -1774,17 +1788,16 @@ namespace Unbound.Runtime
         static Vector3 PreStepVelocity(Collider c)
         {
             var rb = c.m_AttachedBody;
-            return rb != null && rb.m_Body != 0 ? rb.m_PreStepVelocity : Vector3.zero;
+            if (rb != null && rb.m_Body != 0) return rb.m_PreStepVelocity;
+            return c.m_AttachedArticulation?.m_PreStepVelocity ?? Vector3.zero;
         }
 
         static void Begin(Collider a, Collider b, bool trigger)
         {
             // The native scene filters contact pairs according to DynamicsManager. Enabled
-            // kinematic pairs report real contacts too; triggers still need a rigidbody.
-            if (trigger)
-            {
-                if (a.m_AttachedBody == null && b.m_AttachedBody == null && !(a is CharacterController) && !(b is CharacterController)) return;
-            }
+            // kinematic pairs report real contacts too. A trigger needs a body or a controller.
+            if (trigger && a.AttachedBody == null && b.AttachedBody == null &&
+                !(a is CharacterController) && !(b is CharacterController)) return;
             var key = EventKey(a, b, trigger);
             if (!s_Pairs.TryGetValue(key, out var pair))
             {
@@ -1816,13 +1829,14 @@ namespace Unbound.Runtime
         static bool IsDynamic(Collider c)
         {
             var rb = c.m_AttachedBody;
-            return rb != null && !rb.m_IsKinematic && rb.m_Body != 0;
+            return (rb != null && !rb.m_IsKinematic && rb.m_Body != 0) || c.m_AttachedArticulation != null;
         }
 
         static bool IsAwake(Collider c)
         {
             var rb = c.m_AttachedBody;
-            return rb != null && rb.m_Body != 0 && B3.ua3_body_is_awake(rb.m_Body) != 0;
+            ulong actor = rb != null ? rb.m_Body : c.m_AttachedArticulation?.m_Link ?? 0;
+            return actor != 0 && B3.ua3_body_is_awake(actor) != 0;
         }
 
         enum Phase { Enter, Stay, Exit }
@@ -1883,23 +1897,23 @@ namespace Unbound.Runtime
             if (self.m_Destroyed && phase != Phase.Exit) return;
             var go = self.m_GameObject;
             if (go == null || go.m_Destroyed || !go.activeInHierarchy) return;
-            var rb = self.m_AttachedBody;
-            var rbGo = rb != null && !rb.m_Destroyed ? rb.m_GameObject : null;
+            var body = self.AttachedBody;
+            var bodyGo = body != null && !body.m_Destroyed ? body.m_GameObject : null;
             if (pair.IsTrigger)
             {
                 var name = s_TriggerMessages[(int)phase];
                 Physics2DWorld.Deliver(go, name, typeof(Collider), other);
-                if (rbGo != null && rbGo != go && rbGo.activeInHierarchy) Physics2DWorld.Deliver(rbGo, name, typeof(Collider), other);
+                if (bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy) Physics2DWorld.Deliver(bodyGo, name, typeof(Collider), other);
             }
             else
             {
                 var name = s_CollisionMessages[(int)phase];
                 bool ownReceiver = ReceivesColliderMessages(self) && ReceiverRequest(go) != 0;
-                bool bodyReceiver = rbGo != null && rbGo != go && rbGo.activeInHierarchy && ReceiverRequest(rbGo) != 0;
+                bool bodyReceiver = bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy && ReceiverRequest(bodyGo) != 0;
                 if (!ownReceiver && !bodyReceiver) return;
                 var collision = MakeCollision(pair, self, other, phase, flip);
                 if (ownReceiver) DeliverCollision(go, name, collision);
-                if (bodyReceiver) DeliverCollision(rbGo, name, collision);
+                if (bodyReceiver) DeliverCollision(bodyGo, name, collision);
             }
         }
 
@@ -1914,7 +1928,7 @@ namespace Unbound.Runtime
                 collision = s_CollisionSnapshots[s_CollisionSnapshotsUsed++];
             }
             collision.m_Collider = other;
-            collision.m_Rigidbody = other.m_AttachedBody;
+            collision.m_Body = other.AttachedBody;
             collision.m_Self = self;
             collision.m_RelativeVelocity = phase == Phase.Enter
                 ? (flip ? -pair.EnterRelativeVelocity : pair.EnterRelativeVelocity)

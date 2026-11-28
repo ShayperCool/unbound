@@ -41,6 +41,8 @@ namespace UnityEngine
         internal bool m_StaticActorDirty;
         internal Rigidbody m_AttachedBody;
         internal ArticulationBody m_AttachedArticulation;
+        internal W.ArticulationTree m_ShapeArticulationTree;
+        internal Component AttachedBody => (Component)m_AttachedBody ?? m_AttachedArticulation;
         internal ulong m_StaticBody;
         internal ulong m_Shape;
         internal IntPtr m_MeshData;

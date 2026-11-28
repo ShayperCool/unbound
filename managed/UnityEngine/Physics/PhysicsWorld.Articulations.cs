@@ -10,6 +10,7 @@ namespace Unbound.Runtime
         {
             internal readonly List<ArticulationBody> Members;
             internal ulong Handle;
+            internal ulong[] Links;
             internal bool Remove;
 
             internal ArticulationTree(List<ArticulationBody> members) => Members = members;
@@ -30,7 +31,7 @@ namespace Unbound.Runtime
         {
             if (s_Space.Articulations.Count == 0 || collider is CharacterController) return null;
             var attached = FindArticulation(collider.transform, registeredOnly: true);
-            if (attached == null || attached.m_Space != s_Space) return null;
+            if (attached == null || attached.m_Space != s_Space || attached.m_Link == 0) return null;
             if (rigidbody == null) return attached;
             for (var t = collider.transform; t != null; t = t.m_Parent)
             {
@@ -54,12 +55,15 @@ namespace Unbound.Runtime
         static void ClearArticulations(Space space)
         {
             foreach (var tree in space.ArticulationTrees.Values)
+            {
+                foreach (var actor in tree.Links) s_ByActor.Remove(actor);
                 foreach (var body in tree.Members)
                     if (ReferenceEquals(body.m_Tree, tree))
                     {
                         body.m_Tree = null;
                         body.m_Link = 0;
                     }
+            }
             foreach (var body in space.Articulations) body.m_Space = null;
             space.ArticulationTrees.Clear();
             space.Articulations.Clear();
@@ -91,6 +95,11 @@ namespace Unbound.Runtime
             CompleteQueryJobs();
             space.Articulations.Remove(body);
             body.m_Space = null;
+            // The source tree still owns its native handles until its shapes have been retired.
+            // The component can register in another space before the source flush runs.
+            body.m_Tree = null;
+            body.m_Link = 0;
+            body.m_ParentBody = null;
             space.ArticulationsDirty = space.StructureDirty = true;
         }
 
@@ -103,7 +112,7 @@ namespace Unbound.Runtime
                 starts.Add(offset);
                 if (member.m_ParentBody != null) offset += member.CountDofs();
             }
-            return starts.Count;
+            return offset;
         }
 
         static void FlushArticulations()
@@ -165,15 +174,18 @@ namespace Unbound.Runtime
 
             foreach (var collider in s_Colliders)
             {
-                if (collider.m_AttachedArticulation?.m_Tree?.Remove != true) continue;
+                if (collider.m_ShapeArticulationTree?.Remove != true) continue;
                 DestroyShape(collider);
+                ForgetPairs(collider);
                 collider.m_AttachedArticulation = null;
+                collider.m_ShapeArticulationTree = null;
                 collider.m_ShapeDirty = true;
             }
             foreach (var pair in oldTrees)
             {
                 var tree = pair.Value;
                 if (!tree.Remove) continue;
+                foreach (var actor in tree.Links) s_ByActor.Remove(actor);
                 B3.ua3_articulation_destroy(s_World, tree.Handle);
                 foreach (var body in tree.Members)
                     if (ReferenceEquals(body.m_Tree, tree))
@@ -206,7 +218,7 @@ namespace Unbound.Runtime
             var members = tree.Members;
             var root = members[0];
             var definitions = new B3.ArticulationLinkDef[members.Count];
-            var handles = new ulong[members.Count];
+            var handles = tree.Links = new ulong[members.Count];
             for (int i = 0; i < members.Count; i++)
             {
                 var body = members[i];
@@ -230,7 +242,11 @@ namespace Unbound.Runtime
                 Debug.LogError($"Unbound could not create the articulation rooted at '{root.name}'.", root);
                 return;
             }
-            for (int i = 0; i < members.Count; i++) members[i].m_Link = handles[i];
+            for (int i = 0; i < members.Count; i++)
+            {
+                members[i].m_Link = handles[i];
+                s_ByActor[handles[i]] = members[i];
+            }
         }
 
         static void UpdateArticulationMass()
