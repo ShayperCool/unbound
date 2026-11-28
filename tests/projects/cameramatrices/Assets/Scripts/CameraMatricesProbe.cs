@@ -32,6 +32,7 @@ public static class CameraMatricesProbe
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Run()
     {
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("CAMERA_MATRICES_OUT"))) return;
         try
         {
             var go = new GameObject("probe camera");
