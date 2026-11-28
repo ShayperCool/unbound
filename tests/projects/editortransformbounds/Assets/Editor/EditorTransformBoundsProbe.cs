@@ -87,6 +87,17 @@ public static class EditorTransformBoundsProbe
         SampleBounds("hierarchy.collapsed", b, child.transform);
         SampleBounds("hierarchy.point", new Bounds(b.center, Vector3.zero), child.transform);
 
+        root.transform.localPosition = Vector3.zero;
+        root.transform.localRotation = Quaternion.identity;
+        root.transform.localScale = new Vector3(float.MaxValue, 1, 1);
+        child.transform.localPosition = Vector3.zero;
+        child.transform.localRotation = Quaternion.identity;
+        child.transform.localScale = new Vector3(2, 1, 1);
+        var childRenderer = child.AddComponent<MeshRenderer>();
+        childRenderer.localBounds = b;
+        SampleBounds("hierarchy.matrixOverflow", b, child.transform);
+        SampleResult("renderer.world.matrixOverflow", () => childRenderer.bounds);
+
         Object.DestroyImmediate(root);
         if (child != null) Object.DestroyImmediate(child);
         rows.Add("{\"k\":\"complete\",\"v\":true}");
