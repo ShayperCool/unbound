@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -73,39 +74,52 @@ namespace UnityEngine
             };
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void Log(LogType logType, object message)
         {
             if (IsLogTypeAllowed(logType)) logHandler.LogFormat(logType, null, kNoTagFormat, GetString(message));
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void Log(LogType logType, object message, Object context)
         {
             if (IsLogTypeAllowed(logType)) logHandler.LogFormat(logType, context, kNoTagFormat, GetString(message));
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void Log(LogType logType, string tag, object message)
         {
             if (IsLogTypeAllowed(logType)) logHandler.LogFormat(logType, null, kTagFormat, tag, GetString(message));
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void Log(LogType logType, string tag, object message, Object context)
         {
             if (IsLogTypeAllowed(logType)) logHandler.LogFormat(logType, context, kTagFormat, tag, GetString(message));
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void Log(object message) => Log(LogType.Log, message);
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void Log(string tag, object message) => Log(LogType.Log, tag, message);
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void Log(string tag, object message, Object context) => Log(LogType.Log, tag, message, context);
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void LogWarning(string tag, object message) => Log(LogType.Warning, tag, message);
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void LogWarning(string tag, object message, Object context) => Log(LogType.Warning, tag, message, context);
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void LogError(string tag, object message) => Log(LogType.Error, tag, message);
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void LogError(string tag, object message, Object context) => Log(LogType.Error, tag, message, context);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void LogFormat(LogType logType, string format, params object[] args)
         {
             if (IsLogTypeAllowed(logType)) logHandler.LogFormat(logType, null, format, args);
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void LogFormat(LogType logType, Object context, string format, params object[] args)
         {
             if (IsLogTypeAllowed(logType)) logHandler.LogFormat(logType, context, format, args);
@@ -125,6 +139,7 @@ namespace UnityEngine
     /// <summary>The default log handler: the native console and Application.logMessageReceived.</summary>
     internal sealed partial class DebugLogHandler : ILogHandler
     {
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
             LogFormat(logType, LogOption.None, 4, context, format, args);
 
@@ -133,9 +148,14 @@ namespace UnityEngine
         internal void LogFormat(LogType logType, LogOption options, int skipFrames, Object context, string format, params object[] args)
         {
             string message = args == null || args.Length == 0 ? format : Unbound.MonoNumberFormat.Format(CultureInfo.InvariantCulture, format, args);
-            var trace = (options & LogOption.NoStacktrace) != 0 || logType == LogType.Log && Application.GetStackTraceLogType(logType) == StackTraceLogType.None
+            bool measured = Compat.CapturedStackTracesMeasured && logType is LogType.Log or LogType.Warning or LogType.Error;
+            var policy = measured || logType == LogType.Log
+                ? Application.GetStackTraceLogType(logType) : StackTraceLogType.Full;
+            var trace = (options & LogOption.NoStacktrace) != 0 || policy == StackTraceLogType.None
                 ? ""
-                : new StackTrace(skipFrames, true).ToString();
+                : measured && policy == StackTraceLogType.ScriptOnly
+                    ? UnityStackTrace.FormatLogCall(new StackTrace(0, true))
+                    : new StackTrace(skipFrames, true).ToString();
             Log.Write(logType, message, trace, context);
         }
 
@@ -221,17 +241,22 @@ namespace UnityEngine
         [Conditional("UNITY_ASSERTIONS")]
         public static void LogAssertionFormat(Object context, string format, params object[] args) => unityLogger.LogFormat(LogType.Assert, context, format, args);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void Log(object message) => unityLogger.Log(LogType.Log, message);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void Log(object message, Object context) => unityLogger.Log(LogType.Log, message, context);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogFormat(string format, params object[] args) => unityLogger.LogFormat(LogType.Log, format, args);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogFormat(Object context, string format, params object[] args) => unityLogger.LogFormat(LogType.Log, context, format, args);
 
         /// <summary>Through the default handler, the options apply: NoStacktrace gives log
         /// callbacks no stack trace, whatever the type (measured, tests/projects/droppedparams
         /// log.*). Another handler gets the message without them, as in Unity.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogFormat(LogType logType, LogOption logOptions, Object context, string format, params object[] args)
         {
             if (unityLogger.logHandler is DebugLogHandler handler)
@@ -244,20 +269,28 @@ namespace UnityEngine
             }
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogWarning(object message) => unityLogger.Log(LogType.Warning, message);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogWarning(object message, Object context) => unityLogger.Log(LogType.Warning, message, context);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogWarningFormat(string format, params object[] args) => unityLogger.LogFormat(LogType.Warning, format, args);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogWarningFormat(Object context, string format, params object[] args) => unityLogger.LogFormat(LogType.Warning, context, format, args);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogError(object message) => unityLogger.Log(LogType.Error, message);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogError(object message, Object context) => unityLogger.Log(LogType.Error, message, context);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogErrorFormat(string format, params object[] args) => unityLogger.LogFormat(LogType.Error, format, args);
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogErrorFormat(Object context, string format, params object[] args) => unityLogger.LogFormat(LogType.Error, context, format, args);
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]

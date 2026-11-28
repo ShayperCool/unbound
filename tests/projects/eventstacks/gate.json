@@ -1,9 +1,11 @@
 {
   "commands": [
-    "python3 tests/projects/eventstacks/run.py gate"
+    "python3 tests/projects/eventstacks/run.py gate",
+    "python3 tests/projects/eventstacks/log_policy.py gate policy-$$"
   ],
-  "summary": "eventstacks: .*",
+  "summary": "eventstacks(?: log-policy)?: .*",
   "engine_paths": [
+    "managed/UnityEngine/Core/Debug.cs",
     "managed/UnityEngine/Core/Events.cs",
     "managed/UnityEngine/Core/InvokableCalls.cs",
     "managed/UnityEngine/Core/ExceptionStackTraces.cs",
