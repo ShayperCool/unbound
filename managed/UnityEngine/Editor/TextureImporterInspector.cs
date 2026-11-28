@@ -1,6 +1,6 @@
 namespace UnityEditor
 {
-    internal partial class TextureImporterInspector
+    internal partial class TextureImporterInspector : AssetImporters.AssetImporterEditor
     {
         public static string s_DefaultPlatformName = TextureImporterPlatformSettings.DefaultPlatformName;
     }
