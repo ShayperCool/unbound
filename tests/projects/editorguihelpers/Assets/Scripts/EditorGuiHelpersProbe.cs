@@ -268,8 +268,15 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
             var iconReqNull = (Texture2D)loadReqFn.Invoke(null, new object[] { null });
             int errAfterLoadReqNull = errLogs.Count;
             var iconContentProj = EditorGUIUtility.IconContent("Assets/Icons/ProbeProjIcon.png", "|ProjTip");
+            var iconContentProjRepeat = EditorGUIUtility.IconContent("Assets/Icons/ProbeProjIcon.png");
             var iconContentEmpty = EditorGUIUtility.IconContent("");
             int errAfterIconContentEmpty = errLogs.Count;
+            var iconContentEmptyRepeat = EditorGUIUtility.IconContent("");
+            int errAfterIconContentEmptyRepeat = errLogs.Count;
+            var iconContentNull = Try(() => EditorGUIUtility.IconContent((string)null));
+            var iconContentGenericFn = typeof(EditorGUIUtility).GetMethods(AnyStatic)
+                .FirstOrDefault(m => m.Name == "IconContent" && m.IsGenericMethodDefinition);
+            var iconContentGen = (GUIContent)iconContentGenericFn.MakeGenericMethod(typeof(Transform)).Invoke(null, new object[] { "|GenIconTip" });
 
             var ftNull = Try(() => findTexTypeFn.Invoke(null, new object[] { null }));
             var ftTransform = (Texture2D)findTexTypeFn.Invoke(null, new object[] { typeof(Transform) });
@@ -315,8 +322,10 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
             var tmpArr1 = L10n.TempContent(new[] { "A", "B" });
             enableLocProp?.SetValue(null, false);
             var tmpArr2Off = L10n.TempContent(new[] { "X", "Y" }, new[] { "TX", "TY" });
+            var locAsmOff = LocalizedProbeCaller.Record();
             enableLocProp?.SetValue(null, true);
             var tmpArr2On = L10n.TempContent(new[] { "X", "Y" }, new[] { "TX", "TY" });
+            var locAsmOn = LocalizedProbeCaller.Record();
             var trArr2 = EditorGUIUtility.TrTempContent(new[] { "X", "Y" }, new[] { "TX", "TY" });
 
             Put("l10n/icons",
@@ -326,8 +335,10 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
                 iconEdDef != null ? iconEdDef.name : null,
                 iconProj != null ? iconProj.name : null,
                 iconSubDark != null ? iconSubDark.name : null,
-                ContentVal(iconContentProj),
+                ContentVal(iconContentProj), ReferenceEquals(iconContentProj, iconContentProjRepeat),
                 iconContentEmpty != null && iconContentEmpty.image == null, errAfterIconContentEmpty,
+                ReferenceEquals(iconContentEmpty, iconContentEmptyRepeat), errAfterIconContentEmptyRepeat,
+                iconContentNull, ContentVal(iconContentGen),
                 iconMiss == null, errAfterLoadIcon,
                 iconReqMiss == null, errAfterLoadReq, reqErrFirstLine,
                 iconReqEmpty == null, errAfterLoadReqEmpty,
@@ -352,6 +363,8 @@ public sealed class EditorGuiHelpersProbe : MonoBehaviour
                 tmpArr1.Select(c => (object)ContentVal(c)).ToArray(),
                 tmpArr2Off.Select(c => (object)ContentVal(c)).ToArray(),
                 tmpArr2On.Select(c => (object)ContentVal(c)).ToArray(),
+                locAsmOff,
+                locAsmOn,
                 trArr2.Select(c => (object)ContentVal(c)).ToArray());
         }
         finally

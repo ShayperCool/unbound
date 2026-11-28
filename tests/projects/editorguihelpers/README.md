@@ -5,12 +5,14 @@ The Unity 6000.0.71f1 Play mode capture (batch mode, two identical captures) mea
 - `ShaderGUI` (`FindProperty` mandatory/optional/null handling, `AssignNewShaderToMaterial`,
   `OnClosed`) and internal `ShaderGUIUtility.CreateShaderGUI` (concrete, abstract, null/empty/missing);
 - `L10n` GUIContent helpers (`TextContent`, `TextContentWithIcon` including `Label|Tip` splitting,
-  `IconContent`, `TempContent` with `LocalizationDatabase.enableEditorLocalization` off and on)
+  `IconContent`, `TempContent` with `LocalizationDatabase.enableEditorLocalization` off and on, plus
+  an `[assembly: Localization("ProbeGroup")]` asmdef covering grouped uncached/non-splitting behavior
+  and default null tooltips)
   and `EditorGUIUtility` (`LoadIcon` on readable/unreadable built-in icons, `Assets/Editor Default Resources/Icons/`,
   project paths and subfolder `d_` dark-skin variants, `LoadIconRequired` on missing/empty/null,
-  `IconContent` on project paths with tooltip and empty name, `FindTexture(Type)` on null, built-in and
-  script types, `LightenTexture`, `TrTextContentWithIcon` with `MessageType`, `TrIconContent`
-  lighten/generic overloads);
+  `IconContent` caching, project path + tooltip, missing-icon single-log dedup, null key and generic `<T>`,
+  `FindTexture(Type)` on null, built-in and script types, `LightenTexture`, `TrTextContentWithIcon` with
+  `MessageType`, `TrIconContent` lighten/generic overloads);
 - internal `EditorGUIExt.FromToRect`;
 - internal `EditorGUIUtility.EditorLockTracker` and `EditorLockTrackerWithActiveEditorTracker`;
 - internal `SplitterState` (constructors, factories, normalization, `RelativeToRealSizes`,
