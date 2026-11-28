@@ -87,6 +87,19 @@ namespace Unbound.Runtime
             return new StackTrace(new ArraySegment<StackFrame>(frames, start, frames.Length - start)).ToString();
         }
 
+        static readonly MethodInfo s_MethodBaseInvoke =
+            typeof(MethodBase).GetMethod(nameof(MethodBase.Invoke), new[] { typeof(object), typeof(object[]) });
+
+        static bool IsMethodBaseInvokeFrame(MethodBase method) =>
+            method.DeclaringType == typeof(MethodBase) && method.IsPublic && method.Name == nameof(MethodBase.Invoke);
+
+        static bool IsRuntimeReflectionInvokeFrame(MethodBase method)
+        {
+            var type = method.DeclaringType;
+            return type != null && type != typeof(MethodBase) && method.IsPublic
+                && method.Name == nameof(MethodBase.Invoke) && typeof(MethodBase).IsAssignableFrom(type);
+        }
+
         internal static string FormatScriptLog(StackTrace trace)
         {
             int index = FirstLogCaller(trace, out var entry);
@@ -96,6 +109,19 @@ namespace Unbound.Runtime
                 AppendMethod(text, entry);
                 text.Append('\n');
             }
+            int lastVisible = -1;
+            for (int i = trace.FrameCount - 1; i >= index; i--)
+            {
+                var method = trace.GetFrame(i)?.GetMethod();
+                if (method == null) continue;
+                var inner = i > 0 ? trace.GetFrame(i - 1)?.GetMethod() : null;
+                UnitySource(method, inner, out bool unity);
+                if (unity || IsScriptLogFrame(method))
+                {
+                    lastVisible = i;
+                    break;
+                }
+            }
             bool hiddenCallee = false;
             for (; index < trace.FrameCount; index++)
             {
@@ -104,14 +130,29 @@ namespace Unbound.Runtime
                 if (method == null) continue;
                 var inner = index > 0 ? trace.GetFrame(index - 1)?.GetMethod() : null;
                 string unitySource = UnitySource(method, inner, out bool unity);
-                if (!unity && !IsScriptLogFrame(method)) continue;
+                bool reflection = false;
+                if (!unity && index < lastVisible)
+                {
+                    if (IsMethodBaseInvokeFrame(method))
+                    {
+                        reflection = true;
+                    }
+                    else if (IsRuntimeReflectionInvokeFrame(method) && s_MethodBaseInvoke != null)
+                    {
+                        var outer = index + 1 < trace.FrameCount ? trace.GetFrame(index + 1)?.GetMethod() : null;
+                        if (outer != null && IsMethodBaseInvokeFrame(outer)) continue;
+                        method = s_MethodBaseInvoke;
+                        reflection = true;
+                    }
+                }
+                if (!unity && !reflection && !IsScriptLogFrame(method)) continue;
                 bool omitUnitySource = hiddenCallee;
                 hiddenCallee = unity && IsInlined(method);
                 if (hiddenCallee) continue;
 
                 AppendMethod(text, method);
-                if (!unity) AppendSource(text, frame, ProjectFolder);
-                else if (unitySource != null && !omitUnitySource)
+                if (!unity && !reflection) AppendSource(text, frame, ProjectFolder);
+                else if (unity && unitySource != null && !omitUnitySource)
                     text.Append(" (at ").Append(unitySource).Append(')');
                 text.Append('\n');
             }

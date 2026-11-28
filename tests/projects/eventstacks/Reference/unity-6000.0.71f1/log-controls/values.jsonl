@@ -6,8 +6,15 @@
 {"k":"runtimeLoaded.independent","v":true}
 {"k":"runtimeLoaded.inner","v":true}
 {"k":"runtimeLoaded.outer","v":true}
+{"k":"runtimeLoaded.reflectionInvoke","v":false}
+{"k":"runtimeLoaded.methodBaseInvoke","v":true}
+{"k":"runtimeLoaded.anyReflection","v":true}
+{"k":"runtimeLoaded.caller","v":true}
 {"k":"full.handler.stack","v":true}
 {"k":"full.tagged.stack","v":true}
 {"k":"worker.error.callbacks","v":64}
 {"k":"worker.error.stacks","v":32}
+{"k":"worker.error.noneEmpty","v":32}
+{"k":"worker.error.scriptPresent","v":32}
+{"k":"worker.error.mismatches","v":0}
 {"k":"complete","v":true}
