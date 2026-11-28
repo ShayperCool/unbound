@@ -247,9 +247,12 @@ pub const MISSING_PREFAB_NAME: &str = "m_UnboundMissingPrefabName";
 /// hierarchy order.
 pub const MISSING_PREFAB_ROOT: &str = "m_UnboundMissingPrefabRoot";
 /// The Unbound-only field on a flattened GameObject recording each `PrefabInstance` layer's
-/// `m_AddedComponents` (a sequence of sequences of `{fileID: ...}` references, innermost first):
-/// the managed loader uses it to resolve conflicting unique / `[DisallowMultipleComponent]`
-/// components added over a prefab (Unity 6000.0.71f1, tests/projects/prefabdupcomp).
+/// `m_AddedComponents` (a sequence of per-layer sequences, innermost first; each entry is either
+/// `{component: {fileID: ...}, insertIndex: ...}` for a live added component or
+/// `{removed: 1, classId, typeName, m_Script}` for an inner added component pruned by an outer
+/// `m_RemovedComponents`): the managed loader uses it to resolve conflicting unique /
+/// `[DisallowMultipleComponent]` components added over a prefab (Unity 6000.0.71f1,
+/// tests/projects/prefabdupcomp).
 pub const ADDED_COMPONENT_LAYERS: &str = "m_UnboundAddedComponentLayers";
 /// Property paths whose first modification names the instance's root Transform.
 const ROOT_TRANSFORM_PROPERTIES: [&str; 3] = [
