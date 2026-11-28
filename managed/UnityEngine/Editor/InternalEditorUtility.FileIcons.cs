@@ -1,6 +1,5 @@
 using Unbound.Runtime;
 using UnityEditor;
-using UnityEditor.Audio;
 using UnityEngine;
 using UnityEngine.UIElements;
 using UnityEngine.Video;
@@ -43,10 +42,12 @@ namespace UnityEditorInternal
         static string FileIconName(string extension) => extension switch
         {
             "asset" => "GameManager Icon",
+            "asmdef" or "asmref" => "unityeditorinternal/AssemblyDefinitionAsset Icon",
             "cginc" => "CGProgram Icon",
             "cs" => "cs Script Icon",
             "dll" => "Assembly Icon",
             "meta" => "MetaFile Icon",
+            "mixer" => "unityeditor/audio/AudioMixerController Icon",
             "prefab" => "Prefab Icon",
             "scenetemplate" => "UnityEditor/SceneTemplate/SceneTemplateAsset Icon",
             _ => null,
@@ -55,13 +56,11 @@ namespace UnityEditorInternal
         static System.Type FileIconType(string extension) => extension switch
         {
             "anim" => typeof(Animation),
-            "asmdef" or "asmref" => typeof(AssemblyDefinitionAsset),
             "controller" => typeof(UnityEditor.Animations.AnimatorController),
             "guiskin" => typeof(GUISkin),
             "lighting" => typeof(LightingSettings),
             "mask" => typeof(AvatarMask),
             "mat" => typeof(Material),
-            "mixer" => typeof(AudioMixerController),
             "overridecontroller" => typeof(AnimatorOverrideController),
             "physicmaterial" => typeof(PhysicsMaterial),
             "prefs" => typeof(EditorSettings),
