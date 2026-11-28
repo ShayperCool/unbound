@@ -1,0 +1,13 @@
+{"k":"inactive/edited-anchor","v":0}
+{"k":"inactive/first-step","v":[5,4]}
+{"k":"inactive/after-damping","v":[5,4]}
+{"k":"match/displaced","v":0.435199738}
+{"k":"match/parent-before-solve","v":0.435199738}
+{"k":"match/first-step","v":0.921600342}
+{"k":"match/second-step","v":0.9728012}
+{"k":"match/rotated-hinge","v":[true,true]}
+{"k":"retired/contact","v":true}
+{"k":"retired/exit","v":[1,0]}
+{"k":"mesh/articulation-message","v":"Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshArticulation/ControlMesh\", Mesh asset path \"Library/unity default resources\", Mesh name \"Cube\""}
+{"k":"mesh/rigid-message","v":"Concave Mesh Colliders are not supported when used with dynamic Rigidbody GameObjects.\nEither make the Mesh Collider convex, or make the Rigidbody kinematic. Scene hierarchy path \"MeshRigidBody/ControlMesh\", Mesh asset path \"Library/unity default resources\", Mesh name \"Cube\""}
+{"k":"complete","v":true}

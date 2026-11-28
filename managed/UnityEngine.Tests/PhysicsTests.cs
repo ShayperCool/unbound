@@ -103,6 +103,24 @@ namespace UnityEngine.Tests
             Assert.Null(collider.attachedArticulationBody);
         }
 
+        [Fact]
+        public void InactiveArticulationAnchorEditDefersMatchingUntilActivation()
+        {
+            var root = Make("inactive-anchor-root", Vector3.zero);
+            var rootBody = root.AddComponent<ArticulationBody>();
+            rootBody.immovable = true;
+            var child = Make("inactive-anchor-child", Vector3.right * 2f);
+            child.SetActive(false);
+            child.transform.SetParent(root.transform, false);
+            var childBody = child.AddComponent<ArticulationBody>();
+            childBody.anchorPosition = Vector3.right;
+            Assert.Equal(0f, childBody.parentAnchorPosition.x, 4);
+
+            child.transform.localPosition = Vector3.right * 4f;
+            child.SetActive(true);
+            Assert.Equal(5f, childBody.parentAnchorPosition.x, 4);
+        }
+
         GameObject Ground(string name = "ground", float y = 0f)
         {
             var go = Make(name, new Vector3(0f, y, 0f));

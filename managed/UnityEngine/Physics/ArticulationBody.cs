@@ -127,7 +127,7 @@ namespace UnityEngine
         public bool matchAnchors
         {
             get => m_MatchAnchors;
-            set { if (m_MatchAnchors != value) { m_MatchAnchors = value; UpdateAnchors(); } }
+            set { if (m_MatchAnchors != value) { m_MatchAnchors = value; if (value) UpdateAnchors(); } }
         }
 
         [Obsolete("computeParentAnchor has been renamed to matchAnchors (UnityUpgradable) -> matchAnchors")]
@@ -189,6 +189,7 @@ namespace UnityEngine
 
         void UpdateAnchors()
         {
+            if (m_Space == null) return;
             if (m_MatchAnchors && Parent is { } parent) MatchParentAnchors(ref m_Settings, parent);
             JointFramesChanged();
         }
@@ -294,7 +295,22 @@ namespace UnityEngine
             space.ArticulationsDirty = space.StructureDirty = true;
         }
 
-        internal override void OnEngineEnable() => PhysicsWorld.Add(this);
+        internal override void OnEngineEnable()
+        {
+            PhysicsWorld.Add(this);
+            if (m_Space != null && m_MatchAnchors && Parent is { } parent)
+                MatchParentAnchors(ref m_Settings, parent);
+        }
+
+        internal override void OnAddedByScript()
+        {
+            // AddComponent leaves public parent anchors at their default values until an explicit edit
+            // or later activation, while the initial link definition aligns the physics frames
+            // (matches Unity 6000.0.71f1, tests/projects/jointprojection).
+            m_Settings.ParentAnchorPosition = Vector3.zero;
+            m_Settings.ParentAnchorRotation = s_DefaultAnchorRotation;
+        }
+
         internal override void OnEngineDisable() => PhysicsWorld.Remove(this);
         internal override void OnEngineDestroy() => PhysicsWorld.Remove(this);
 
