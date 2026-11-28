@@ -7,6 +7,8 @@
     "crates/unbound-scene/src/flatten.rs",
     "managed/UnityEngine/Runtime/Loading.cs",
     "managed/UnityEngine/Runtime/Components.cs",
+    "managed/UnityEngine/Runtime/PrefabLinks.cs",
+    "managed/UnityEngine/Editor/SceneFiles.cs",
     "tests/projects/prefabdupcomp/"
   ]
 }
