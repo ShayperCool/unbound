@@ -526,12 +526,24 @@ namespace UnityEditor
     {
         static Color s_Color = Color.white;
         static Matrix4x4 s_Matrix = Matrix4x4.identity;
+        static Matrix4x4 s_InverseMatrix = Matrix4x4.identity;
+        static bool s_InverseMatrixDirty;
 
         public static Color color { get => s_Color; set => s_Color = value; }
 
         public delegate void CapFunction(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType);
 
-        public static Matrix4x4 matrix { get => s_Matrix; set => s_Matrix = value; }
+        public static Matrix4x4 matrix
+        {
+            get => s_Matrix;
+            set => SetMatrix(value);
+        }
+
+        static void SetMatrix(Matrix4x4 value)
+        {
+            s_Matrix = value;
+            s_InverseMatrixDirty = true;
+        }
 
         /// <summary>Handles draw into a scene view's GUI: outside one the Editor's throw.</summary>
         static void RequireSceneGUI() => EditorGUI.RequireGUI();
@@ -580,9 +592,6 @@ namespace UnityEditor
             return false;
         }
 
-        public static void CubeHandleCap(int controlID, Vector3 position, Quaternion rotation, float size, EventType eventType) =>
-            Unbound.Runtime.Stubs.Ignored("Handles.CubeHandleCap", "is not drawn (no scene view)");
-
         public partial struct DrawingScope : IDisposable
         {
             bool m_Disposed;
@@ -598,7 +607,7 @@ namespace UnityEditor
                 m_Disposed = false;
                 m_OriginalColor = s_Color;
                 m_OriginalMatrix = s_Matrix;
-                s_Matrix = matrix;
+                SetMatrix(matrix);
                 s_Color = color;
             }
 
@@ -611,19 +620,9 @@ namespace UnityEditor
                 if (m_Disposed) return;
                 m_Disposed = true;
                 s_Color = m_OriginalColor;
-                s_Matrix = m_OriginalMatrix;
+                SetMatrix(m_OriginalMatrix);
             }
         }
-    }
-
-    public sealed partial class HandleUtility
-    {
-        /// <summary>A handle's size at a point: without a scene camera, the Editor's 20.</summary>
-        [Unbound.EditorFaithful("measured: tests/projects/editorui HandleUtility.GetHandleSize")]
-        public static float GetHandleSize(Vector3 position) => 20f;
-
-        [Unbound.EditorFaithful("without a scene camera (measured: tests/projects/editorui HandleUtility.WorldToGUIPoint)")]
-        public static Vector2 WorldToGUIPoint(Vector3 world) => Vector2.zero;
     }
 }
 
