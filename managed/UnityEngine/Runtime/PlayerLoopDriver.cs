@@ -389,6 +389,7 @@ namespace Unbound.Runtime
         internal static void BootEditMode(string firstScene)
         {
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
+            if (UnityEditor.VirtualPlayerActivation.SynchronizesPlayMode) LoadNativePlugins();
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
             FrameBuilder.EnsureRegistered();
             AssetImporters.EnsureRegistered();
@@ -439,9 +440,7 @@ namespace Unbound.Runtime
             CustomRenderTextureManager.BeginPlayMode();
             var initialScene = PrepareStartupScene(firstScene);
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
-            Unbound.Runtime.NativePlugins.Boot();
-            // The Editor loads them before entering Play mode.
-            Unbound.Runtime.NativePlugins.Preload(GameDomain.PreloadedNativePlugins);
+            LoadNativePlugins();
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
             FrameBuilder.EnsureRegistered();
             AssetImporters.EnsureRegistered();
@@ -455,6 +454,7 @@ namespace Unbound.Runtime
             if (s_QuitRequested) return;
             // Activate any Multiplayer Play Mode virtual players requested via --virtual-player.
             UnityEditor.VirtualPlayerActivation.ActivateRequested();
+            EditorSession.RememberVirtualPlayerStartScene(firstScene);
             // Each Play mode is an analytics session, counted in the project's preferences.
             UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
             UnityEngine.Time.PlayStarting();
@@ -484,6 +484,12 @@ namespace Unbound.Runtime
             SendPlayModeStart();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
             s_Booted = true;
+        }
+
+        static void LoadNativePlugins()
+        {
+            NativePlugins.Boot();
+            NativePlugins.Preload(GameDomain.PreloadedNativePlugins);
         }
 
         /// <summary>Entering Play mode, after the first scene's objects woke up and before the

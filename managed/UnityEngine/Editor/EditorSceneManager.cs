@@ -399,6 +399,12 @@ namespace UnityEditor.SceneManagement
         /// <summary>Opens the scenes a setup lists (untitled ones come back empty).</summary>
         public static void RestoreSceneManagerSetup(SceneSetup[] value)
         {
+            OpenSceneSetup(value);
+            sceneManagerSetupRestored?.Invoke(SceneRegistry.Loaded.Select(s => new Scene(s.Handle)).ToArray());
+        }
+
+        internal static void OpenSceneSetup(SceneSetup[] value)
+        {
             if (value == null || value.Length == 0) throw new ArgumentException("Scene Manager Setup cannot be empty.", nameof(value));
             Scene active = default;
             bool first = true;
@@ -413,7 +419,6 @@ namespace UnityEditor.SceneManagement
                 if (setup.isActive) active = scene;
             }
             if (active.IsValid()) SetActiveScene(active);
-            sceneManagerSetupRestored?.Invoke(SceneRegistry.Loaded.Select(s => new Scene(s.Handle)).ToArray());
         }
 
         public static bool DetectCrossSceneReferences(Scene scene)

@@ -43,6 +43,11 @@ impl UnityVersion {
     pub fn measured_family(&self) -> Option<MeasuredFamily> {
         MeasuredFamily::of(*self)
     }
+
+    /// Multiplayer Play Mode 1.5.0 starts the virtual Editor in Edit mode.
+    pub fn virtual_player_edit_mode(&self) -> bool {
+        self.measured_family() == Some(MeasuredFamily::Unity6000_0)
+    }
 }
 
 #[cfg(test)]

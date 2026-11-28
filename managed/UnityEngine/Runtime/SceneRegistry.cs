@@ -205,13 +205,18 @@ namespace Unbound.Runtime
         /// <summary>Back to Edit mode: no scene is loaded but a new untitled one.</summary>
         internal static void ResetToUntitled()
         {
+            ClearPlayModeScenes();
+            EnsureActive();
+        }
+
+        internal static void ClearPlayModeScenes()
+        {
             UnityEngine.SceneManagement.SceneManagerInternal.ResetPending();
             foreach (var scene in Loaded.ToArray()) Forget(scene);
             if (s_DontDestroyOnLoad != null) s_DontDestroyOnLoad.Roots.Clear();
             // Internal unsaved holders survive stopping Play (tests/projects/hiddenroots).
             // Keep them registered until final shutdown rather than orphaning live objects.
             Active = null;
-            EnsureActive();
         }
 
         /// <summary>Before any scene is loaded, objects go to an untitled scene, like the Editor's.</summary>

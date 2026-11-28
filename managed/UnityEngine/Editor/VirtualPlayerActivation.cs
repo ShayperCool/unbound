@@ -21,10 +21,15 @@ namespace UnityEditor
         const string UnityPlayerTypeName = "Unity.Multiplayer.Playmode.Workflow.Editor.UnityPlayer";
 
         static string[] s_Requested = Array.Empty<string>();
+        static bool s_Clone;
 
-        internal static void Configure(string[] requested)
+        internal static bool SynchronizesPlayMode => Compat.VirtualPlayerPlayModeMeasured
+            && (s_Clone || s_Requested.Length > 0);
+
+        internal static void Configure(string[] requested, bool clone = false)
         {
             s_Requested = requested != null && requested.Length > 0 ? (string[])requested.Clone() : Array.Empty<string>();
+            s_Clone = clone;
         }
 
         internal static bool IsSupportedVersion(string version) =>
