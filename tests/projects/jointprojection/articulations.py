@@ -9,7 +9,8 @@ sys.path.insert(0, str(ROOT.parents[1]))
 import value_probe
 
 PROFILES = {"articulation-tree": "ARTICULATION_TREE_OUT", "articulation-axes": "ARTICULATION_AXES_OUT",
-            "articulation-ownership": "ARTICULATION_OWNERSHIP_OUT"}
+            "articulation-ownership": "ARTICULATION_OWNERSHIP_OUT",
+            "articulation-settings": "ARTICULATION_SETTINGS_OUT"}
 
 
 def main():

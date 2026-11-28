@@ -56,3 +56,7 @@ The `articulation-ownership` profile activates a parent body and child collider,
 the pair, and moves the clone across default and local physics scenes in both directions.
 It checks hit and collision ownership, contact placement on the body, trigger phases,
 a fixed tree's total degrees of freedom, and a scaled anchor after re-enabling matching.
+
+The `articulation-settings` profile covers disabled and re-enabled ancestors, reparenting,
+movable-base degrees of freedom, solver iteration settings shared across a tree, live
+changes during a fall and angular damping after a rigidbody impact.

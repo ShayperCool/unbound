@@ -1,0 +1,14 @@
+{"k":"topology/all-enabled","v":[false,2,1,1,[0,0,0]]}
+{"k":"topology/disabled-parent","v":[false,1,1,1,[0,0]]}
+{"k":"topology/no-enabled-ancestor","v":[true,0,0,6,[0]]}
+{"k":"topology/enabled-again","v":[false,2,1,1,[0,0,0]]}
+{"k":"topology/new-parent","v":[false,1,1,1,[0,0]]}
+{"k":"iterations/initial","v":[6,6,1,1]}
+{"k":"iterations/root","v":[2,2,3,3]}
+{"k":"iterations/child","v":[24,24,8,8]}
+{"k":"topology/movable-with-leaf","v":[false,1,1,7,[0,6]]}
+{"k":"live/redundant-mass","v":-0.0431671143}
+{"k":"live/gravity-damping-mass","v":-0.0422973633}
+{"k":"angular/contact-generated","v":[true,true]}
+{"k":"angular/damping-ratio","v":[1,0.9039191]}
+{"k":"complete","v":true}
