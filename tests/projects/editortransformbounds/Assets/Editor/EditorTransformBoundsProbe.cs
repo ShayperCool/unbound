@@ -1,0 +1,97 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using UnityEditor;
+using UnityEditorInternal;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+public static class EditorTransformBoundsProbe
+{
+    const string OutputVariable = "EDITOR_TRANSFORM_BOUNDS_OUT";
+
+    [Serializable]
+    struct NumberRow { public string k; public float[] v; }
+
+    [Serializable]
+    struct TextRow { public string k; public string v; }
+
+    [InitializeOnLoadMethod]
+    static void RecordInEngine()
+    {
+        if (Environment.GetEnvironmentVariable("EDITOR_TRANSFORM_BOUNDS_ENGINE") == "1") Record();
+    }
+
+    public static void Record()
+    {
+        string output = Environment.GetEnvironmentVariable(OutputVariable);
+        if (!string.IsNullOrEmpty(output)) EditorApplication.delayCall += () => Sample(output);
+    }
+
+    static void Sample(string output)
+    {
+        var rows = new List<string>();
+        var root = new GameObject("Bounds parent");
+        var child = new GameObject("Bounds child");
+        var b = new Bounds(new Vector3(2, -3, 5), new Vector3(4, 6, 10));
+
+        void SampleResult(string key, Func<Bounds> read)
+        {
+            try
+            {
+                var value = read();
+                var c = value.center;
+                var e = value.extents;
+                var components = new[] { c.x, c.y, c.z, e.x, e.y, e.z };
+                if (Array.Exists(components, x => float.IsNaN(x) || float.IsInfinity(x)))
+                    rows.Add(JsonUtility.ToJson(new TextRow { k = key,
+                        v = string.Join(",", Array.ConvertAll(components, x => x.ToString("R", CultureInfo.InvariantCulture))) }));
+                else
+                    rows.Add(JsonUtility.ToJson(new NumberRow { k = key, v = components }));
+            }
+            catch (Exception ex)
+            {
+                rows.Add(JsonUtility.ToJson(new TextRow { k = key, v = ex.GetType().Name }));
+            }
+        }
+
+        void SampleBounds(string key, Bounds bounds, Transform target) =>
+            SampleResult(key, () => InternalEditorUtility.TransformBounds(bounds, target));
+
+        SampleBounds("identity", b, root.transform);
+        SampleBounds("identity.negativeExtents", new Bounds(b.center, new Vector3(-4, 6, -10)), root.transform);
+        SampleBounds("identity.zero", new Bounds(b.center, Vector3.zero), root.transform);
+        SampleBounds("identity.nan", new Bounds(new Vector3(float.NaN, 3, 5), b.size), root.transform);
+        SampleBounds("identity.infinity", new Bounds(b.center, new Vector3(float.PositiveInfinity, 6, 10)), root.transform);
+        var huge = b;
+        huge.extents = new Vector3(float.MaxValue, 1, 2);
+        SampleBounds("identity.maxExtent", huge, root.transform);
+        var renderer = root.AddComponent<MeshRenderer>();
+        renderer.localBounds = huge;
+        SampleResult("renderer.local.maxExtent", () => renderer.localBounds);
+        SampleResult("renderer.world.maxExtent", () => renderer.bounds);
+
+        root.transform.localPosition = new Vector3(7, 11, -13);
+        root.transform.localScale = new Vector3(3, -2, 4);
+        SampleBounds("mirrorScale", b, root.transform);
+        root.transform.localRotation = Quaternion.Euler(23, 37, 61);
+        SampleBounds("rotation", b, root.transform);
+        SampleBounds("rotation.negativeExtents", new Bounds(b.center, new Vector3(-4, 6, -10)), root.transform);
+        child.transform.SetParent(root.transform, false);
+        child.transform.localPosition = new Vector3(-5, 3, 9);
+        child.transform.localRotation = Quaternion.Euler(17, -49, 11);
+        child.transform.localScale = new Vector3(0.5f, 4, 2);
+        SampleBounds("hierarchy.shear", b, child.transform);
+        child.transform.localScale = new Vector3(0, 4, -2);
+        SampleBounds("hierarchy.collapsed", b, child.transform);
+        SampleBounds("hierarchy.point", new Bounds(b.center, Vector3.zero), child.transform);
+
+        Object.DestroyImmediate(root);
+        if (child != null) Object.DestroyImmediate(child);
+        rows.Add("{\"k\":\"complete\",\"v\":true}");
+        Directory.CreateDirectory(output);
+        File.WriteAllLines(Path.Combine(output, "values.jsonl"), rows);
+        EditorApplication.Exit(0);
+    }
+}
