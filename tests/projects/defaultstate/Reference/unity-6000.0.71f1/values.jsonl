@@ -17786,4 +17786,13 @@
 {"key":"UnityEditor.PackageManager.Requests.RemoveRequest/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.PackageManager.VersionsInfo/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.AssetSettingsProvider/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.TextureImporterInspector/@factory","status":"value","value":"scriptable"}
+{"key":"UnityEditor.TextureImporterInspector/Property/UnityEditor.Editor/hasUnsavedChanges","status":"value","value":"false"}
+{"key":"UnityEditor.TextureImporterInspector/Property/UnityEditor.Editor/saveChangesMessage","status":"value","value":"null"}
+{"key":"UnityEditor.TextureImporterInspector/Property/UnityEditor.Editor/serializedObject","status":"getter-threw","value":"System.NullReferenceException"}
+{"key":"UnityEditor.TextureImporterInspector/Property/UnityEditor.Editor/target","status":"getter-threw","value":"System.NullReferenceException"}
+{"key":"UnityEditor.TextureImporterInspector/Property/UnityEditor.Editor/targets","status":"value","value":"null"}
+{"key":"UnityEditor.TextureImporterInspector/Property/UnityEditor.TextureImporterInspector/showImportedObject","status":"value","value":"false"}
+{"key":"UnityEditor.TextureImporterInspector/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:0"}
+{"key":"UnityEditor.TextureImporterInspector/Property/UnityEngine.Object/name","status":"value","value":"string:"}
 {"key":"complete","status":"value","value":"1"}
