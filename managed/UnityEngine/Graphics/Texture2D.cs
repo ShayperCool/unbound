@@ -596,7 +596,8 @@ namespace UnityEngine
             int w = x1 - x0, h = y1 - y0;
             // Outside the frame's drawing the Editor reads its window's framebuffer (measured in
             // Update: tests/projects/screencapture read.update), with an error.
-            if (active == null && Camera.current == null && !FrameBuilder.InDrawingFrame)
+            if (active == null && !FrameBuilder.InDrawingFrame
+                && (Compat.CameraSetupCurrentMeasured ? !FrameBuilder.CameraRendering : Camera.current == null))
                 Debug.LogError("ReadPixels was called to read pixels from system frame buffer, while not inside drawing frame.");
             // A screen camera's stand-in is read as the screen it stands for (its texels, the
             // screen's checks: tests/projects/nativegfx screenself.read.pixels).
