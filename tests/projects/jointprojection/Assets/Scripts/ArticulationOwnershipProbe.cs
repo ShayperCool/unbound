@@ -113,10 +113,15 @@ public sealed class ArticulationOwnershipProbe : MonoBehaviour
             sensor.isTrigger = true;
             var sensorWatcher = sensor.gameObject.AddComponent<ArticulationOwnershipProbe>();
             sensorWatcher.m_ExpectedCollider = fallingArt.GetComponent<BoxCollider>();
+            var landing = Box("StaticLanding", new Vector3(63, 2, 0));
+            var landingWatcher = landing.gameObject.AddComponent<ArticulationOwnershipProbe>();
+            landingWatcher.m_ExpectedOwner = fallingArt;
+            landingWatcher.m_ExpectedCollider = sensorWatcher.m_ExpectedCollider;
             for (int i = 0; i < 65; i++) Physics.Simulate(0.02f);
             Row(file, "collision/body", $"[{watcher.m_Hits},{B(watcher.m_Body)},{B(watcher.m_Articulation)},{B(watcher.m_Collider)},{B(watcher.m_NoRigid)},{B(watcher.m_Approaching)}]");
             Row(file, "collision/receiver", $"[{artWatcher.m_Hits},{childWatcher.m_Hits}]");
             Row(file, "trigger/static", $"[{sensorWatcher.m_Enters},{B(sensorWatcher.m_Stays > 0)},{sensorWatcher.m_Exits}]");
+            Row(file, "collision/falling-articulation", $"[{landingWatcher.m_Hits},{B(landingWatcher.m_Body)},{B(landingWatcher.m_Approaching)}]");
 
             var scaled = Link("Scaled", null, new Vector3(76, 12, 0));
             scaled.transform.localScale = Vector3.one * 2;
