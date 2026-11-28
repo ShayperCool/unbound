@@ -144,6 +144,7 @@ namespace Unbound.Runtime
             bool isAsset = kind != Kind.Scene;
             YDocument sceneRoots = null;
             var deleted = new Dictionary<long, Type>();
+            Dictionary<long, List<long>> orderedComponents = null;
             // A built bundle keeps no prefab instances; nor do the scenes Play mode loads, whose
             // objects are plain objects (measured: tests/projects/editorcallbacks).
             var instances = kind == Kind.Bundle || kind == Kind.Scene && EditorSession.IsPlaying ? null : PrefabLinks.Instances(documents, isAsset);
@@ -166,9 +167,9 @@ namespace Unbound.Runtime
                     file.Objects[doc.FileId] = go;
                 }
 
-                var dropped = Compat.ComponentFactoryEligibilityMeasured
-                    ? ResolveAddedComponentConflicts(documents, gameObjects, guid, kind)
-                    : null;
+                HashSet<long> dropped = null;
+                if (Compat.ComponentFactoryEligibilityMeasured)
+                    (dropped, orderedComponents) = ResolveAddedComponentConflicts(documents, gameObjects, guid, kind);
 
                 foreach (var doc in creation)
                 {
@@ -193,7 +194,13 @@ namespace Unbound.Runtime
                     if (!owner.IsNull)
                     {
                         if (!gameObjects.TryGetValue(owner.FileId, out var entry)) continue;
-                        if (dropped != null && dropped.Contains(doc.FileId)) continue;
+                        if (dropped != null && dropped.Contains(doc.FileId))
+                        {
+                            if (header.Link?.Instance != null && header.Link.SourceFileId != 0)
+                                (header.Link.Instance.ConflictDroppedSources ??= new HashSet<(GameObject, long)>())
+                                    .Add((entry.Go, header.Link.SourceFileId));
+                            continue;
+                        }
                         var type = ComponentTypeOf(doc, guid, kind);
                         if (type == null) continue;
                         if (kind == Kind.Scene && EditorSession.IsPlaying && DisabledModules.Contains(type))
@@ -240,12 +247,21 @@ namespace Unbound.Runtime
             }
 
             // Component order as each GameObject lists it, the Transform first.
-            foreach (var (go, doc) in gameObjects.Values)
+            foreach (var (ownerId, (go, doc)) in gameObjects)
             {
-                foreach (var reference in ComponentReferences(doc.Body))
+                if (orderedComponents != null && orderedComponents.TryGetValue(ownerId, out var resolvedOrder))
                 {
-                    if (file.Objects.TryGetValue(reference.FileId, out var o) && o is Component c && c.m_GameObject == go)
-                        go.m_Components.Add(c);
+                    foreach (var cid in resolvedOrder)
+                        if (file.Objects.TryGetValue(cid, out var o) && o is Component c && c.m_GameObject == go)
+                            go.m_Components.Add(c);
+                }
+                else
+                {
+                    foreach (var reference in ComponentReferences(doc.Body))
+                    {
+                        if (file.Objects.TryGetValue(reference.FileId, out var o) && o is Component c && c.m_GameObject == go)
+                            go.m_Components.Add(c);
+                    }
                 }
                 // Components the list does not name (added by prefab overrides) keep document order.
                 foreach (var (c, _) in components)
@@ -546,23 +562,58 @@ namespace Unbound.Runtime
         static void LogDeleted(Type type) =>
             Debug.Log($"{type.Name} component deleted: Component belongs to a disabled built-in package.");
 
-        static Type ResolveComponentType(YDocument doc, string fileGuid)
+        static Type ResolveComponentType(int classId, string typeName, ObjectRef script, string fileGuid)
         {
-            if (doc.ClassId == EngineTypes.MonoBehaviourId)
+            if (classId == EngineTypes.MonoBehaviourId)
             {
-                var type = ScriptOf(doc.Body.Ref("m_Script"), fileGuid);
+                var type = ScriptOf(script, fileGuid);
                 return type != null && typeof(Component).IsAssignableFrom(type) ? type : null;
             }
-            var engine = EngineTypes.ForClassId(doc.ClassId, doc.TypeName, warn: false);
+            var engine = EngineTypes.ForClassId(classId, typeName, warn: false);
             return engine != null && typeof(Component).IsAssignableFrom(engine) ? engine : null;
+        }
+
+        static Type ResolveComponentType(YDocument doc, string fileGuid) =>
+            ResolveComponentType(doc.ClassId, doc.TypeName, doc.ClassId == EngineTypes.MonoBehaviourId ? doc.Body.Ref("m_Script") : default, fileGuid);
+
+        readonly struct AddedLayerEntry
+        {
+            internal readonly long FileId;
+            internal readonly int InsertIndex;
+            internal readonly bool Removed;
+            internal readonly int ClassId;
+            internal readonly string TypeName;
+            internal readonly ObjectRef Script;
+
+            internal AddedLayerEntry(long fileId, int insertIndex)
+            {
+                FileId = fileId;
+                InsertIndex = insertIndex;
+                Removed = false;
+                ClassId = 0;
+                TypeName = null;
+                Script = default;
+            }
+
+            internal AddedLayerEntry(int classId, string typeName, ObjectRef script)
+            {
+                FileId = 0;
+                InsertIndex = -1;
+                Removed = true;
+                ClassId = classId;
+                TypeName = typeName;
+                Script = script;
+            }
         }
 
         /// <summary>When a PrefabInstance adds components via <c>m_AddedComponents</c> onto a
         /// prefab GameObject, Unity 6000.0.71f1 drops conflicting unique or
-        /// <c>[DisallowMultipleComponent]</c> components from lower layers (the added component
-        /// replaces the prefab's) and keeps the first conflicting entry within the same
-        /// <c>m_AddedComponents</c> layer without logging (tests/projects/prefabdupcomp).</summary>
-        static HashSet<long> ResolveAddedComponentConflicts(
+        /// <c>[DisallowMultipleComponent]</c> components from lower layers before inserting the
+        /// added component at <c>insertIndex</c>, keeps the first conflicting entry within the
+        /// same <c>m_AddedComponents</c> layer, and preserves replaced-component drops when an
+        /// outer instance removes an inner variant's replacing component — all without logging
+        /// (tests/projects/prefabdupcomp).</summary>
+        static (HashSet<long> Dropped, Dictionary<long, List<long>> OrderedComponents) ResolveAddedComponentConflicts(
             List<YDocument> documents,
             Dictionary<long, (GameObject Go, YDocument Doc)> gameObjects,
             string fileGuid,
@@ -575,7 +626,7 @@ namespace Unbound.Runtime
                 if (layersNode?.Items is { Length: > 0 })
                     (targets ??= new Dictionary<long, YDocument>())[id] = entry.Doc;
             }
-            if (targets == null) return null;
+            if (targets == null) return (null, null);
 
             bool checkDisabled = kind == Kind.Scene && EditorSession.IsPlaying;
             var typesByOwner = new Dictionary<long, Dictionary<long, Type>>();
@@ -599,55 +650,81 @@ namespace Unbound.Runtime
             }
 
             HashSet<long> dropped = null;
+            Dictionary<long, List<long>> orderedComponents = null;
             foreach (var (ownerId, goDoc) in targets)
             {
-                if (!typesByOwner.TryGetValue(ownerId, out var typeMap)) continue;
+                typesByOwner.TryGetValue(ownerId, out var typeMap);
                 var rawLayers = goDoc.Body.Get(PrefabLinks.AddedComponentLayers)?.Seq();
                 if (rawLayers == null) continue;
 
-                var layers = new List<List<long>>();
+                var layers = new List<List<AddedLayerEntry>>();
                 var inAnyLayer = new HashSet<long>();
                 foreach (var layerNode in rawLayers)
                 {
-                    var layer = new List<long>();
+                    var layer = new List<AddedLayerEntry>();
                     foreach (var item in layerNode.Seq())
                     {
-                        long cid = item.AsRef().FileId;
-                        if (cid != 0 && typeMap.ContainsKey(cid) && inAnyLayer.Add(cid))
-                            layer.Add(cid);
+                        if (item.Int("removed") != 0)
+                        {
+                            int classId = item.Int("classId");
+                            string typeName = item.Str("typeName");
+                            var script = item.Ref("m_Script");
+                            layer.Add(new AddedLayerEntry(classId, typeName, script));
+                            continue;
+                        }
+                        var compNode = item.Get("component");
+                        long cid = compNode != null ? compNode.AsRef().FileId : item.AsRef().FileId;
+                        int at = item.Int("insertIndex", -1);
+                        if (cid != 0 && inAnyLayer.Add(cid))
+                            layer.Add(new AddedLayerEntry(cid, at));
                     }
                     if (layer.Count > 0) layers.Add(layer);
                 }
                 if (layers.Count == 0) continue;
 
                 // Layer 0: base prefab components (not introduced by any m_AddedComponents layer),
-                // in serialized m_Component order then document order.
+                // preserving m_Component order (including Transform and non-typed entries) then doc order.
                 var kept = new List<(long Id, Type Type)>();
                 var seenBase = new HashSet<long>();
                 foreach (var r in ComponentReferences(goDoc.Body))
                 {
                     long cid = r.FileId;
-                    if (!inAnyLayer.Contains(cid) && seenBase.Add(cid) && typeMap.TryGetValue(cid, out var t))
-                        kept.Add((cid, t));
+                    if (cid != 0 && !inAnyLayer.Contains(cid) && seenBase.Add(cid))
+                        kept.Add((cid, typeMap != null && typeMap.TryGetValue(cid, out var t) ? t : null));
                 }
                 if (docsByOwner.TryGetValue(ownerId, out var docList))
                 {
                     foreach (var cid in docList)
-                        if (!inAnyLayer.Contains(cid) && seenBase.Add(cid) && typeMap.TryGetValue(cid, out var t))
-                            kept.Add((cid, t));
+                        if (!inAnyLayer.Contains(cid) && seenBase.Add(cid))
+                            kept.Add((cid, typeMap != null && typeMap.TryGetValue(cid, out var t) ? t : null));
                 }
 
                 // Resolve each m_AddedComponents layer from innermost to outermost.
+                // Conflicting lower-layer components are dropped before inserting at insertIndex.
                 foreach (var layer in layers)
                 {
-                    var layerKept = new List<(long Id, Type Type)>();
-                    foreach (var cid in layer)
+                    var layerKept = new List<Type>();
+                    foreach (var entry in layer)
                     {
-                        var candidate = typeMap[cid];
+                        Type candidate;
+                        if (entry.Removed)
+                        {
+                            candidate = ResolveComponentType(entry.ClassId, entry.TypeName, entry.Script, fileGuid);
+                            if (candidate == null || (checkDisabled && DisabledModules.Contains(candidate)))
+                                continue;
+                        }
+                        else if (typeMap == null || !typeMap.TryGetValue(entry.FileId, out candidate))
+                        {
+                            // Unresolved / missing-script / disabled-module added component: keep its
+                            // position without participating in uniqueness conflicts.
+                            InsertOrdered(kept, (entry.FileId, null), entry.InsertIndex);
+                            continue;
+                        }
+
                         bool sameLayerConflict = false;
                         for (int i = 0; i < layerKept.Count; i++)
                         {
-                            if (ComponentFactory.Conflicts(layerKept[i].Type, candidate))
+                            if (ComponentFactory.Conflicts(layerKept[i], candidate))
                             {
                                 sameLayerConflict = true;
                                 break;
@@ -655,7 +732,8 @@ namespace Unbound.Runtime
                         }
                         if (sameLayerConflict)
                         {
-                            (dropped ??= new HashSet<long>()).Add(cid);
+                            if (!entry.Removed)
+                                (dropped ??= new HashSet<long>()).Add(entry.FileId);
                             continue;
                         }
                         for (int i = kept.Count - 1; i >= 0; i--)
@@ -666,12 +744,25 @@ namespace Unbound.Runtime
                                 kept.RemoveAt(i);
                             }
                         }
-                        layerKept.Add((cid, candidate));
+                        layerKept.Add(candidate);
+                        if (!entry.Removed)
+                            InsertOrdered(kept, (entry.FileId, candidate), entry.InsertIndex);
                     }
-                    kept.AddRange(layerKept);
                 }
+
+                var order = new List<long>(kept.Count);
+                for (int i = 0; i < kept.Count; i++) order.Add(kept[i].Id);
+                (orderedComponents ??= new Dictionary<long, List<long>>())[ownerId] = order;
             }
-            return dropped;
+            return (dropped, orderedComponents);
+        }
+
+        static void InsertOrdered(List<(long Id, Type Type)> list, (long Id, Type Type) item, int at)
+        {
+            if (at >= 0 && at <= list.Count)
+                list.Insert(at, item);
+            else
+                list.Add(item);
         }
 
         static Type ComponentTypeOf(YDocument doc, string fileGuid, Kind kind)

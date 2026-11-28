@@ -81,6 +81,11 @@ namespace Unbound.Runtime
         /// <summary>The stored modifications were changed since the file was read (applied, reverted
         /// or set): a save writes them, not the file's list.</summary>
         internal bool Edited;
+        /// <summary>Base prefab component source file IDs dropped on load due to conflicting
+        /// <c>m_AddedComponents</c> (keyed by owning instance GameObject): reported by
+        /// <c>PrefabUtility.GetRemovedComponents</c> but not synthesized into
+        /// <c>m_RemovedComponents</c> on scene save (Unity 6000.0.71f1).</summary>
+        internal HashSet<(GameObject Owner, long SourceFileId)> ConflictDroppedSources;
         Object m_Handle;
 
         /// <summary>The object PrefabUtility.GetPrefabInstanceHandle answers: an object of no

@@ -576,11 +576,25 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
         collect_subtree(objects, go, &mut removed);
     }
     if !removed.is_empty() {
+        let removed_meta: HashMap<i64, (i32, String, Option<Value>)> = objects
+            .iter()
+            .filter(|d| removed.contains(&d.file_id))
+            .map(|d| {
+                (
+                    d.file_id,
+                    (
+                        d.class_id,
+                        d.type_name.clone(),
+                        d.body.get("m_Script").cloned(),
+                    ),
+                )
+            })
+            .collect();
         objects.retain(|d| !removed.contains(&d.file_id));
         for d in objects.iter_mut() {
             prune_refs(&mut d.body, "m_Component", "component", &removed);
             prune_list(&mut d.body, "m_Children", &removed);
-            prune_added_component_layers(&mut d.body, &removed);
+            prune_added_component_layers(&mut d.body, &removed, &removed_meta);
         }
     }
 
@@ -626,14 +640,14 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
             )
         })
         .collect();
-    let mut added_by_target: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut added_by_target: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
     for (target, added, at) in added_components {
         if let Some(go) = objects.iter_mut().find(|d| d.file_id == target) {
             insert_ref(&mut go.body, "m_Component", Some("component"), added, at);
             if added != 0 {
                 let layer = added_by_target.entry(target).or_default();
-                if !layer.contains(&added) {
-                    layer.push(added);
+                if !layer.iter().any(|&(id, _)| id == added) {
+                    layer.push((added, at));
                 }
             }
         }
@@ -690,7 +704,7 @@ fn prune_list(body: &mut Value, list: &str, removed: &HashSet<i64>) {
     }
 }
 
-fn append_added_component_layer(body: &mut Value, layer: &[i64]) {
+fn append_added_component_layer(body: &mut Value, layer: &[(i64, i64)]) {
     if layer.is_empty() {
         return;
     }
@@ -699,16 +713,51 @@ fn append_added_component_layer(body: &mut Value, layer: &[i64]) {
         map.insert(ADDED_COMPONENT_LAYERS, Value::Seq(Vec::new()));
     }
     if let Some(Value::Seq(layers)) = map.get_mut(ADDED_COMPONENT_LAYERS) {
-        layers.push(Value::Seq(layer.iter().copied().map(object_ref).collect()));
+        layers.push(Value::Seq(
+            layer
+                .iter()
+                .map(|&(id, at)| {
+                    Value::Map(Map::from(vec![
+                        ("component".into(), object_ref(id)),
+                        ("insertIndex".into(), Value::Scalar(at.to_string())),
+                    ]))
+                })
+                .collect(),
+        ));
     }
 }
 
-fn prune_added_component_layers(body: &mut Value, removed: &HashSet<i64>) {
+fn prune_added_component_layers(
+    body: &mut Value,
+    removed: &HashSet<i64>,
+    removed_meta: &HashMap<i64, (i32, String, Option<Value>)>,
+) {
     let Some(map) = body.as_map_mut() else { return };
     let empty = if let Some(Value::Seq(layers)) = map.get_mut(ADDED_COMPONENT_LAYERS) {
         for layer in layers.iter_mut() {
             if let Value::Seq(items) = layer {
-                items.retain(|item| !removed.contains(&file_id(Some(item))));
+                let mut i = 0;
+                while i < items.len() {
+                    let cid = file_id(items[i].get("component"));
+                    if cid != 0 && removed.contains(&cid) {
+                        if let Some((class_id, type_name, script)) = removed_meta.get(&cid) {
+                            let mut fields = vec![
+                                ("removed".into(), Value::Scalar("1".into())),
+                                ("classId".into(), Value::Scalar(class_id.to_string())),
+                                ("typeName".into(), Value::Scalar(type_name.clone())),
+                            ];
+                            if let Some(s) = script {
+                                fields.push(("m_Script".into(), s.clone()));
+                            }
+                            items[i] = Value::Map(Map::from(fields));
+                            i += 1;
+                        } else {
+                            items.remove(i);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
             }
         }
         layers.retain(|layer| !matches!(layer, Value::Seq(items) if items.is_empty()));

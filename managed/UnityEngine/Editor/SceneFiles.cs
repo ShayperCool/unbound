@@ -1078,7 +1078,8 @@ namespace Unbound.Runtime
                     if (o is not GameObject go || PrefabLinks.Source(go) is not GameObject sourceGo) continue;
                     foreach (var sc in sourceGo.m_Components)
                         if (sc != null && !sc.m_Destroyed && PrefabInstances.Counterpart(go, sc, data) == null
-                            && m_Locations.TryGet(sc, out var guid, out var fileId, out _))
+                            && m_Locations.TryGet(sc, out var guid, out var fileId, out _)
+                            && (data.ConflictDroppedSources == null || !data.ConflictDroppedSources.Contains((go, fileId))))
                             removed.Add((fileId, guid));
                 }
                 var list = YText.Seq();

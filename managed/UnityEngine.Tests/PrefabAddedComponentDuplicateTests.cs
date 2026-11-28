@@ -27,9 +27,38 @@ namespace UnityEngine.Tests
         public class DisallowedDerivedA : DisallowedBaseComp { }
         public class DisallowedDerivedB : DisallowedBaseComp { }
 
+        [DisallowMultipleComponent]
+        public class StackedBaseComp : MonoBehaviour { }
+
+        [DisallowMultipleComponent]
+        public class StackedSubA : StackedBaseComp { }
+
+        public class StackedSubB : StackedBaseComp { }
+
         public class AllowedComp : MonoBehaviour
         {
             public string tagValue = "default";
+        }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            readonly ILogHandler m_Inner;
+            public readonly List<(LogType Type, string Message)> WarningsAndErrors = new List<(LogType, string)>();
+
+            public CapturingLogHandler(ILogHandler inner) => m_Inner = inner;
+
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Warning || logType == LogType.Error || logType == LogType.Exception)
+                    WarningsAndErrors.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
+                m_Inner.LogFormat(logType, context, format, args);
+            }
+
+            public void LogException(Exception exception, Object context)
+            {
+                WarningsAndErrors.Add((LogType.Exception, exception.Message));
+                m_Inner.LogException(exception, context);
+            }
         }
 
         const string DisallowedGuid = "11111111111111111111111111111111";
@@ -44,6 +73,8 @@ namespace UnityEngine.Tests
 
         readonly Dictionary<string, Type> m_SavedScripts;
         readonly List<SceneData> m_Scenes = new List<SceneData>();
+        readonly ILogHandler m_PrevLogHandler;
+        readonly CapturingLogHandler m_LogCapture;
 
         public PrefabAddedComponentDuplicateTests()
         {
@@ -52,10 +83,14 @@ namespace UnityEngine.Tests
             s_ScriptsByGuid[DerivedAGuid] = typeof(DisallowedDerivedA);
             s_ScriptsByGuid[DerivedBGuid] = typeof(DisallowedDerivedB);
             s_ScriptsByGuid[AllowedGuid] = typeof(AllowedComp);
+            m_PrevLogHandler = Debug.unityLogger.logHandler;
+            m_LogCapture = new CapturingLogHandler(m_PrevLogHandler);
+            Debug.unityLogger.logHandler = m_LogCapture;
         }
 
         public void Dispose()
         {
+            Debug.unityLogger.logHandler = m_PrevLogHandler;
             foreach (var scene in m_Scenes)
             {
                 foreach (var root in scene.Roots.ToArray())
@@ -73,7 +108,22 @@ namespace UnityEngine.Tests
             return scene;
         }
 
-        static YDocument GameObjectDoc(long id, string name, long[] components, long[][] addedLayers = null)
+        static YNode AddedEntry(long cid, int insertIndex = -1) =>
+            YNode.MakeMap(
+                ("component", YNode.MakeMap(("fileID", YNode.MakeScalar(cid.ToString())))),
+                ("insertIndex", YNode.MakeScalar(insertIndex.ToString())));
+
+        static YNode RemovedScriptEntry(string scriptGuid) =>
+            YNode.MakeMap(
+                ("removed", YNode.MakeScalar("1")),
+                ("classId", YNode.MakeScalar(EngineTypes.MonoBehaviourId.ToString())),
+                ("typeName", YNode.MakeScalar("MonoBehaviour")),
+                ("m_Script", YNode.MakeMap(
+                    ("fileID", YNode.MakeScalar("11500000")),
+                    ("guid", YNode.MakeScalar(scriptGuid)),
+                    ("type", YNode.MakeScalar("3")))));
+
+        static YDocument GameObjectDoc(long id, string name, long[] components, YNode[][] addedLayers = null, long prefabInstanceId = 0, long sourceFileId = 0)
         {
             var entries = new List<(string, YNode)>
             {
@@ -86,6 +136,14 @@ namespace UnityEngine.Tests
                         ("component", YNode.MakeMap(("fileID", YNode.MakeScalar(cid.ToString())))))).ToArray(),
                 }),
             };
+            if (prefabInstanceId != 0 && sourceFileId != 0)
+            {
+                entries.Add(("m_PrefabInstance", YNode.MakeMap(("fileID", YNode.MakeScalar(prefabInstanceId.ToString())))));
+                entries.Add(("m_CorrespondingSourceObject", YNode.MakeMap(
+                    ("fileID", YNode.MakeScalar(sourceFileId.ToString())),
+                    ("guid", YNode.MakeScalar("55555555555555555555555555555555")),
+                    ("type", YNode.MakeScalar("3")))));
+            }
             if (addedLayers != null)
             {
                 entries.Add((PrefabLinks.AddedComponentLayers, new YNode
@@ -94,7 +152,7 @@ namespace UnityEngine.Tests
                     Items = addedLayers.Select(layer => new YNode
                     {
                         Kind = YKind.Seq,
-                        Items = layer.Select(cid => YNode.MakeMap(("fileID", YNode.MakeScalar(cid.ToString())))).ToArray(),
+                        Items = layer,
                     }).ToArray(),
                 }));
             }
@@ -113,20 +171,48 @@ namespace UnityEngine.Tests
                     ("m_Father", YNode.MakeMap(("fileID", YNode.MakeScalar("0"))))),
             };
 
-        static YDocument ScriptDoc(long id, long goId, string scriptGuid, string tagValue) =>
-            new YDocument
+        static YDocument ScriptDoc(long id, long goId, string scriptGuid, string tagValue, long prefabInstanceId = 0, long sourceFileId = 0)
+        {
+            var entries = new List<(string, YNode)>
+            {
+                ("m_GameObject", YNode.MakeMap(("fileID", YNode.MakeScalar(goId.ToString())))),
+                ("m_Enabled", YNode.MakeScalar("1")),
+                ("m_Script", YNode.MakeMap(
+                    ("fileID", YNode.MakeScalar("11500000")),
+                    ("guid", YNode.MakeScalar(scriptGuid)),
+                    ("type", YNode.MakeScalar("3")))),
+                ("tagValue", YNode.MakeScalar(tagValue)),
+            };
+            if (prefabInstanceId != 0 && sourceFileId != 0)
+            {
+                entries.Add(("m_PrefabInstance", YNode.MakeMap(("fileID", YNode.MakeScalar(prefabInstanceId.ToString())))));
+                entries.Add(("m_CorrespondingSourceObject", YNode.MakeMap(
+                    ("fileID", YNode.MakeScalar(sourceFileId.ToString())),
+                    ("guid", YNode.MakeScalar("55555555555555555555555555555555")),
+                    ("type", YNode.MakeScalar("3")))));
+            }
+            return new YDocument
             {
                 ClassId = EngineTypes.MonoBehaviourId,
                 FileId = id,
                 TypeName = "MonoBehaviour",
+                Body = YNode.MakeMap(entries.ToArray()),
+            };
+        }
+
+        static YDocument PrefabInstanceDoc(long id) =>
+            new YDocument
+            {
+                ClassId = EngineTypes.PrefabInstanceId,
+                FileId = id,
+                TypeName = "PrefabInstance",
                 Body = YNode.MakeMap(
-                    ("m_GameObject", YNode.MakeMap(("fileID", YNode.MakeScalar(goId.ToString())))),
-                    ("m_Enabled", YNode.MakeScalar("1")),
-                    ("m_Script", YNode.MakeMap(
-                        ("fileID", YNode.MakeScalar("11500000")),
-                        ("guid", YNode.MakeScalar(scriptGuid)),
+                    ("m_SourcePrefab", YNode.MakeMap(
+                        ("fileID", YNode.MakeScalar("100100000")),
+                        ("guid", YNode.MakeScalar("55555555555555555555555555555555")),
                         ("type", YNode.MakeScalar("3")))),
-                    ("tagValue", YNode.MakeScalar(tagValue))),
+                    ("m_Modification", YNode.MakeMap(
+                        ("m_Modifications", new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() })))),
             };
 
         static YDocument CameraDoc(long id, long goId, float fov) =>
@@ -142,15 +228,17 @@ namespace UnityEngine.Tests
             };
 
         [Fact]
-        public void AddedComponentsReplaceConflictingPrefabComponentsOnMeasuredRelease()
+        public void AddedComponentsReplaceConflictingPrefabComponentsSilentlyOnMeasuredRelease()
         {
             using var _ = TestRelease.Pin(TestRelease.Measured);
             var docs = new List<YDocument>
             {
+                PrefabInstanceDoc(50),
                 GameObjectDoc(100, "Inst", new long[] { 101, 102, 103, 104, 105, 202, 203, 204, 205 },
-                    new[] { new long[] { 202, 203, 204, 205 } }),
+                    new[] { new[] { AddedEntry(202), AddedEntry(203), AddedEntry(204), AddedEntry(205) } },
+                    prefabInstanceId: 50, sourceFileId: 100001),
                 TransformDoc(101, 100),
-                ScriptDoc(102, 100, DisallowedGuid, "from_prefab"),
+                ScriptDoc(102, 100, DisallowedGuid, "from_prefab", prefabInstanceId: 50, sourceFileId: 100003),
                 ScriptDoc(103, 100, DerivedAGuid, "derived_a_prefab"),
                 ScriptDoc(104, 100, AllowedGuid, "allowed_prefab"),
                 CameraDoc(105, 100, 30f),
@@ -161,8 +249,20 @@ namespace UnityEngine.Tests
             };
 
             var scene = MakeScene("DupTest");
-            var file = ObjectGraphBuilder.Build(docs, "Assets/DupTest.unity", "aaaa", ObjectGraphBuilder.Kind.Scene, scene);
+            bool prevPlaying = EditorSession.IsPlaying;
+            EditorSession.IsPlaying = false;
+            LoadedFile file;
+            try
+            {
+                file = ObjectGraphBuilder.Build(docs, "Assets/DupTest.unity", "aaaa", ObjectGraphBuilder.Kind.Scene, scene);
+            }
+            finally
+            {
+                EditorSession.IsPlaying = prevPlaying;
+            }
             var go = Assert.IsType<GameObject>(file.Objects[100]);
+
+            Assert.Empty(m_LogCapture.WarningsAndErrors);
 
             var disallowed = go.GetComponents<DisallowedComp>();
             Assert.Single(disallowed);
@@ -183,43 +283,109 @@ namespace UnityEngine.Tests
             Assert.Single(cameras);
             Assert.Equal(75f, cameras[0].fieldOfView);
             Assert.False(file.Objects.ContainsKey(105));
+
+            // Edit-mode save tracking records the conflict-dropped source component so SaveScene does not synthesize m_RemovedComponents.
+            var instData = PrefabLinks.Of(go)?.Instance;
+            Assert.NotNull(instData);
+            Assert.NotNull(instData.ConflictDroppedSources);
+            Assert.Contains((go, 100003L), instData.ConflictDroppedSources);
         }
 
         [Fact]
-        public void SameLayerDoubleAddKeepsFirstAndOuterLayerWinsOverInnerVariant()
+        public void MidListInsertIndexDropsConflictingBaseBeforeInserting()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            // Base m_Component: [0:Transform, 1:DisallowedComp, 2:DerivedA, 3:Allowed, 4:Camera]
+            // Adding DisallowedComp at insertIndex: 3 drops index 1 first -> [T, DerivedA, Allowed, Camera],
+            // then inserts at 3 -> [T, DerivedA, Allowed, DisallowedComp, Camera].
+            var docs = new List<YDocument>
+            {
+                GameObjectDoc(100, "Mid", new long[] { 101, 102, 103, 202, 104, 105 },
+                    new[] { new[] { AddedEntry(202, insertIndex: 3) } }),
+                TransformDoc(101, 100),
+                ScriptDoc(102, 100, DisallowedGuid, "from_prefab"),
+                ScriptDoc(103, 100, DerivedAGuid, "derived_a"),
+                ScriptDoc(104, 100, AllowedGuid, "allowed"),
+                CameraDoc(105, 100, 30f),
+                ScriptDoc(202, 100, DisallowedGuid, "added_mid"),
+            };
+
+            var scene = MakeScene("MidIndexTest");
+            var file = ObjectGraphBuilder.Build(docs, "Assets/MidIndexTest.unity", "eeee", ObjectGraphBuilder.Kind.Scene, scene);
+            var go = Assert.IsType<GameObject>(file.Objects[100]);
+
+            Assert.Empty(m_LogCapture.WarningsAndErrors);
+            var order = go.GetComponents<Component>().Where(c => !(c is Transform)).Select(c => c.GetType().Name).ToArray();
+            Assert.Equal(new[] { nameof(DisallowedDerivedA), nameof(AllowedComp), nameof(DisallowedComp), nameof(Camera) }, order);
+        }
+
+        [Fact]
+        public void NestedVariantOuterRemovalDoesNotResurrectReplacedBaseOrDroppedSameLayerDuplicate()
         {
             using var _ = TestRelease.Pin(TestRelease.Measured);
             var docs = new List<YDocument>
             {
-                GameObjectDoc(100, "Nested", new long[] { 101, 102, 202, 203, 302 },
-                    new[] { new long[] { 202, 203 }, new long[] { 302 } }),
+                // Root: variant added DisallowedComp over base 102, then outer scene removed variant's component (tombstone).
+                GameObjectDoc(100, "OuterRemoveRoot", new long[] { 101, 102 },
+                    new[] { new[] { RemovedScriptEntry(DisallowedGuid) } }),
                 TransformDoc(101, 100),
-                ScriptDoc(102, 100, DisallowedGuid, "base"),
-                ScriptDoc(202, 100, DisallowedGuid, "variant_first"),
-                ScriptDoc(203, 100, DisallowedGuid, "variant_second"),
-                ScriptDoc(302, 100, DisallowedGuid, "scene_outer"),
-                GameObjectDoc(400, "TwiceSameLayer", new long[] { 401, 402, 403, 404 },
-                    new[] { new long[] { 403, 404 } }),
-                TransformDoc(401, 400),
-                ScriptDoc(402, 400, DisallowedGuid, "base"),
-                ScriptDoc(403, 400, DisallowedGuid, "added_1"),
-                ScriptDoc(404, 400, DisallowedGuid, "added_2"),
+                ScriptDoc(102, 100, DisallowedGuid, "from_base"),
+
+                // Child: variant added [v1 (removed tombstone), v2 (still present)] over base 202; neither base nor v2 resurrects.
+                GameObjectDoc(200, "OuterRemoveChild", new long[] { 201, 202, 203 },
+                    new[] { new[] { RemovedScriptEntry(DisallowedGuid), AddedEntry(203) } }),
+                TransformDoc(201, 200),
+                ScriptDoc(202, 200, DisallowedGuid, "child_base"),
+                ScriptDoc(203, 200, DisallowedGuid, "child_var_2"),
+
+                // Nested outer-over-inner + same-layer double add.
+                GameObjectDoc(300, "NestedOuterAdd", new long[] { 301, 302, 303, 304, 305 },
+                    new[] { new[] { AddedEntry(303), AddedEntry(304) }, new[] { AddedEntry(305) } }),
+                TransformDoc(301, 300),
+                ScriptDoc(302, 300, DisallowedGuid, "base"),
+                ScriptDoc(303, 300, DisallowedGuid, "variant_1"),
+                ScriptDoc(304, 300, DisallowedGuid, "variant_2"),
+                ScriptDoc(305, 300, DisallowedGuid, "scene_outer"),
             };
 
-            var scene = MakeScene("LayerTest");
-            var file = ObjectGraphBuilder.Build(docs, "Assets/LayerTest.unity", "bbbb", ObjectGraphBuilder.Kind.Scene, scene);
+            var scene = MakeScene("VariantRemoveTest");
+            var file = ObjectGraphBuilder.Build(docs, "Assets/VariantRemoveTest.unity", "bbbb", ObjectGraphBuilder.Kind.Scene, scene);
 
-            var nested = Assert.IsType<GameObject>(file.Objects[100]);
-            var nestedDisallowed = nested.GetComponents<DisallowedComp>();
-            Assert.Single(nestedDisallowed);
-            Assert.Equal("scene_outer", nestedDisallowed[0].tagValue);
+            Assert.Empty(m_LogCapture.WarningsAndErrors);
 
-            var twice = Assert.IsType<GameObject>(file.Objects[400]);
-            var twiceDisallowed = twice.GetComponents<DisallowedComp>();
-            Assert.Single(twiceDisallowed);
-            Assert.Equal("added_1", twiceDisallowed[0].tagValue);
-            Assert.False(file.Objects.ContainsKey(402));
-            Assert.False(file.Objects.ContainsKey(404));
+            var root = Assert.IsType<GameObject>(file.Objects[100]);
+            Assert.Empty(root.GetComponents<DisallowedComp>());
+            Assert.False(file.Objects.ContainsKey(102));
+
+            var child = Assert.IsType<GameObject>(file.Objects[200]);
+            Assert.Empty(child.GetComponents<DisallowedComp>());
+            Assert.False(file.Objects.ContainsKey(202));
+            Assert.False(file.Objects.ContainsKey(203));
+
+            var outer = Assert.IsType<GameObject>(file.Objects[300]);
+            var outerDis = outer.GetComponents<DisallowedComp>();
+            Assert.Single(outerDis);
+            Assert.Equal("scene_outer", outerDis[0].tagValue);
+        }
+
+        [Fact]
+        public void StackedDisallowMultipleComponentRefusesSiblingSubclassInAddComponentAndConflicts()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            Assert.True(ComponentFactory.Conflicts(typeof(StackedSubB), typeof(StackedSubA)));
+            Assert.True(ComponentFactory.Conflicts(typeof(StackedSubA), typeof(StackedSubB)));
+
+            var go = new GameObject("Stacked");
+            try
+            {
+                Assert.NotNull(go.AddComponent<StackedSubB>());
+                Assert.Null(go.AddComponent<StackedSubA>());
+                Assert.Single(go.GetComponents<StackedBaseComp>());
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
         }
 
         [Fact]
@@ -244,7 +410,7 @@ namespace UnityEngine.Tests
             {
                 var addedDocs = new List<YDocument>
                 {
-                    GameObjectDoc(100, "Unmeasured", new long[] { 101, 102, 202 }, new[] { new long[] { 202 } }),
+                    GameObjectDoc(100, "Unmeasured", new long[] { 101, 102, 202 }, new[] { new[] { AddedEntry(202) } }),
                     TransformDoc(101, 100),
                     ScriptDoc(102, 100, DisallowedGuid, "from_prefab"),
                     ScriptDoc(202, 100, DisallowedGuid, "from_added"),
