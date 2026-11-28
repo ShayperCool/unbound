@@ -1382,16 +1382,26 @@ namespace UnityEditor
         // GUI starts without one (Unity's HostView.OldOnGUI resets the GUI state).
         internal static float s_CurrentViewWidth;
 
-        public static GUIContent IconContent(string name) => IconContent(name, null, true);
+        public static GUIContent IconContent(string name) => IconContentCore(name, null, true);
 
         /// <summary>A built-in or project editor icon (the pro skin's "d_" ones first; a name none
         /// has logs an error); <paramref name="text"/> is parsed for a "|tooltip" suffix on 6000.0.</summary>
-        public static GUIContent IconContent(string name, string text) => IconContent(name, text, true);
+        public static GUIContent IconContent(string name, string text) => IconContentCore(name, text, true);
 
-        internal static GUIContent IconContent(string name, bool logError) => IconContent(name, null, logError);
+        internal static GUIContent IconContent(string name, bool logError) => IconContentCore(name, null, logError);
 
         [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
         internal static GUIContent IconContent(string name, string text, bool logError)
+        {
+            if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.IconContent");
+                return default;
+            }
+            return IconContentCore(name, text, logError);
+        }
+
+        static GUIContent IconContentCore(string name, string text, bool logError)
         {
             if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
                 return new GUIContent { image = EditorIcons.Load(name, logError) };

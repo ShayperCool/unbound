@@ -288,10 +288,17 @@ namespace UnityEngine.Tests
                 finally { LocalizationDatabase.enableEditorLocalization = origLoc; }
 
                 // IconContent caches by name, logs missing icons once, throws on null key, and supports generic <T>.
-                var icCached1 = EditorGUIUtility.IconContent("Transform Icon", "|CachedTip");
-                var icCached2 = EditorGUIUtility.IconContent("Transform Icon");
-                Assert.Same(icCached1, icCached2);
-                Assert.Equal("CachedTip", icCached2.tooltip);
+                var iconCache = (Dictionary<string, GUIContent>)typeof(EditorGUIUtility)
+                    .GetField("s_IconGUIContents", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+                iconCache.Remove("Transform Icon");
+                try
+                {
+                    var icCached1 = EditorGUIUtility.IconContent("Transform Icon", "|CachedTip");
+                    var icCached2 = EditorGUIUtility.IconContent("Transform Icon");
+                    Assert.Same(icCached1, icCached2);
+                    Assert.Equal("CachedTip", icCached2.tooltip);
+                }
+                finally { iconCache.Remove("Transform Icon"); }
                 Assert.Throws<ArgumentNullException>(() => EditorGUIUtility.IconContent((string)null));
                 int beforeIcMiss = capture.Lines.Count;
                 var icMiss1 = EditorGUIUtility.IconContent("__NoSuchCachedIcon_Test__");
@@ -548,9 +555,17 @@ namespace UnityEngine.Tests
                     Assert.Equal(default, EditorGUIUtility.LightenColor(Color.red));
                     Assert.Null(EditorGUIUtility.TextContentWithIcon("A|B", "Transform Icon"));
                     Assert.Empty(EditorGUIUtility.GetNameAndTooltipString("A|B"));
+                    Assert.Null(EditorGUIUtility.IconContent("Transform Icon", "|Tip", false));
                     Assert.Null(EditorGUIUtility.IconContent<Transform>("|Tip"));
                     foreach (var k in keys)
                         Assert.Contains(capture.Lines, l => l.Contains(k + " is not implemented yet"));
+
+                    // Also check IconContent(string, string, bool) individually logs Stubs.NotImplemented.
+                    Unbound.Runtime.Stubs.Forget("UnityEditor.EditorGUIUtility.IconContent");
+                    int beforeIc3 = capture.Lines.Count;
+                    Assert.Null(EditorGUIUtility.IconContent("Transform Icon", "|Tip", false));
+                    Assert.Contains(capture.Lines.GetRange(beforeIc3, capture.Lines.Count - beforeIc3),
+                        l => l.Contains("UnityEditor.EditorGUIUtility.IconContent is not implemented yet"));
                 }
                 finally
                 {

@@ -224,12 +224,26 @@ namespace UnityEditor
         }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent TempContent(string t) =>
-            GuiHelpersMeasured(nameof(TempContent)) ? EditorGUIUtility.TrTempContent(t) : default;
+        public static GUIContent TempContent(string t)
+        {
+            if (!GuiHelpersMeasured(nameof(TempContent))) return default;
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return EditorGUIUtility.TrTempContent(t ?? "");
+            return EditorGUIUtility.TrTempContent(t);
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent[] TempContent(string[] texts) =>
-            GuiHelpersMeasured(nameof(TempContent)) ? EditorGUIUtility.TrTempContent(texts) : Array.Empty<GUIContent>();
+        public static GUIContent[] TempContent(string[] texts)
+        {
+            if (!GuiHelpersMeasured(nameof(TempContent))) return Array.Empty<GUIContent>();
+            if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+            {
+                var result = new GUIContent[texts.Length];
+                for (int i = 0; i < texts.Length; i++) result[i] = new GUIContent(texts[i] ?? "");
+                return result;
+            }
+            return EditorGUIUtility.TrTempContent(texts);
+        }
 
         // Unity 6000.0 LocalizationDatabase.cs:439-461: preserves tooltips when localization is off
         // or the calling assembly carries [Localization], else forwards to TempContent(texts).
@@ -237,8 +251,14 @@ namespace UnityEditor
         public static GUIContent[] TempContent(string[] texts, string[] tooltips)
         {
             if (!GuiHelpersMeasured(nameof(TempContent))) return Array.Empty<GUIContent>();
-            if (!LocalizationDatabase.enableEditorLocalization || HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+            if (!LocalizationDatabase.enableEditorLocalization)
                 return EditorGUIUtility.TrTempContent(texts, tooltips);
+            if (HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+            {
+                var result = new GUIContent[texts.Length];
+                for (int i = 0; i < texts.Length; i++) result[i] = new GUIContent(texts[i] ?? "", tooltips[i] ?? "");
+                return result;
+            }
             return EditorGUIUtility.TrTempContent(texts);
         }
     }
