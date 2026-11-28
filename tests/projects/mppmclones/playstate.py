@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Record the Editor play-state controls in a private copy of the virtual-player fixture."""
 import argparse
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -16,6 +18,7 @@ import value_probe
 RELEASE = "6000.0.71f1"
 TRACES = ("main.txt", "clone.txt")
 REFERENCE = ROOT / "Reference" / f"unity-{RELEASE}"
+GRAPH_QUEUE = ROOT.parent / "graphqueue"
 
 
 def prepare(label, native):
@@ -28,12 +31,27 @@ def prepare(label, native):
     return out, project_copy(ROOT, out / "project", package_cache=not native)
 
 
-def record(label):
+def configure_pipeline(project):
+    shutil.copytree(GRAPH_QUEUE / "Assets" / "Settings", project / "Assets" / "Settings")
+    for path in ("Assets/UniversalRenderPipelineGlobalSettings.asset",
+                 "Assets/UniversalRenderPipelineGlobalSettings.asset.meta",
+                 "ProjectSettings/GraphicsSettings.asset"):
+        shutil.copyfile(GRAPH_QUEUE / path, project / path)
+    manifest = "Packages/manifest.json"
+    packages = json.loads((project / manifest).read_text())
+    packages["dependencies"].update(json.loads((GRAPH_QUEUE / manifest).read_text())["dependencies"])
+    (project / manifest).write_text(json.dumps(packages, indent=2) + "\n")
+
+
+def record(label, lifecycle=False):
     out, project = prepare(label, native=True)
     capture = out / "editor-controls.txt"
+    env = {"EDITOR_PLAY_CONTROL_PROBE": str(capture)}
+    if lifecycle:
+        env["EDITOR_PLAY_LIFECYCLE_CONTROL"] = "1"
     job = editor_runner.EditorJob(
         project, out / "editor.log", out, batch=True, graphics=True,
-        env={"EDITOR_PLAY_CONTROL_PROBE": str(capture)}, progress_files=[capture],
+        env=env, progress_files=[capture],
         progress_timeout=120, timeout=240, label="mppmclones-playstate-" + label,
     )
     print(editor_runner.summary(editor_runner.run(job)))
@@ -62,6 +80,7 @@ def workflow_traces(out):
 
 def workflow(label, native):
     out, project = prepare(label, native)
+    configure_pipeline(project)
     settings = project / "ProjectSettings/EditorSettings.asset"
     options = settings.read_text()
     original = "  m_EnterPlayModeOptions: 0\n"
@@ -93,12 +112,26 @@ def workflow(label, native):
 def expected_workflow():
     # The paired engine check uses the matching values from the standalone Editor controls.
     # The start/restart handshakes exercise the installed Multiplayer Play Mode package.
-    editor = dict(line.split("=", 1) for line in (REFERENCE / "editor-controls.txt").read_text().splitlines())
+    lines = (REFERENCE / "editor-controls.txt").read_text().splitlines()
+    editor = dict(line.split("=", 1) for line in lines)
     assert editor["complete"] == "True"
+    unpause = lines.index("stop.unpause.scene=" + editor["stop.unpause.scene"])
+    assert lines[unpause - 1] == "pause.event=Unpaused/False"
+    assert lines[unpause + 1] == "play.event=EnteredEditMode"
+    lifecycle = dict(line.split("=", 1) for line in (REFERENCE / "editor-lifecycle-controls.txt").read_text().splitlines())
+    assert lifecycle["complete"] == "True"
+    graph_reference = GRAPH_QUEUE / "Reference" / f"unity-{RELEASE}" / "values.jsonl"
+    graph_rows = [json.loads(line) for line in graph_reference.read_text().splitlines()]
+    pipeline = next(row["v"].split()[1] for row in graph_rows if row["k"] == "early")
     rows = {
         "step_one.frames": editor["play.step.settled.frames"],
         "step_two.frames": editor["play.step.settled.frames"],
         "stop.outgoing.scene": editor["stop.outgoing.scene"],
+        "play.awoke": lifecycle["play.awoke"].lower(),
+        "play.pipeline": pipeline,
+        "stop.unpause.scene": editor["stop.unpause.scene"],
+        "stop.unpause.playing": "false",
+        "stop.edit.hadUnpaused": "true",
         "complete": "true",
     }
     for phase in ("playing", "paused", "resumed", "paused_again", "stopped", "second_playing", "second_stopped"):
@@ -110,7 +143,10 @@ def expected_workflow():
             editor["play.initial.pause"]
         ).lower()
         rows[phase + ".scene"] = editor["stopped.scene"] if stopped else editor["edit.initial.scene"]
-    return {"main.txt": rows, "clone.txt": {"initial.playing": "false", **rows}}
+    return {
+        "main.txt": {**rows, "stop.additive.restored": lifecycle["stop.additive.restored"].lower()},
+        "clone.txt": {"initial.playing": "false", **rows},
+    }
 
 
 def check_workflow(label):
@@ -131,17 +167,41 @@ def check_workflow(label):
     return 1 if differences else 0
 
 
+def check_ordinary_stop(label):
+    out, project = prepare(label, native=False)
+    capture = out / "editor-controls.txt"
+    with (out / "engine.log").open("w") as log:
+        subprocess.run(
+            [str(value_probe.LAUNCHER), "--kind", "engine-cpu", "timeout", "120",
+             value_probe.engine_cli(), "--project-data", str(out / "main-data"), "test",
+             "-p", str(project), "--platform", "editmode"],
+            env=dict(os.environ, EDITOR_PLAY_CONTROL_PROBE=str(capture)),
+            stdout=log, stderr=subprocess.STDOUT, check=True,
+        )
+    rows = capture.read_text().splitlines()
+    begin = rows.index("play.event=ExitingPlayMode")
+    end = rows.index("play.event=EnteredEditMode", begin)
+    checks = (rows[-1] == "complete=True",
+              "pause.event=Unpaused/False" in rows[begin:end],
+              "stopped.pause=False" in rows[end:])
+    failures = checks.count(False)
+    print(f"mppmclones ordinary Stop: {len(checks)} checks, {failures} differences, logs {out}")
+    return 1 if failures else 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["record", "record-workflow", "check-workflow"])
+    parser.add_argument("mode", choices=["record", "record-lifecycle", "record-workflow", "check-workflow", "check-ordinary-stop"])
     parser.add_argument("--label", required=True)
     args = parser.parse_args()
     if Path(args.label).name != args.label or args.label in ("", ".", ".."):
         parser.error("the label must be one directory name")
-    if args.mode == "record":
-        record(args.label)
+    if args.mode in ("record", "record-lifecycle"):
+        record(args.label, lifecycle=args.mode == "record-lifecycle")
     elif args.mode == "record-workflow":
         out, _ = workflow(args.label, native=True)
         print(out)
-    else:
+    elif args.mode == "check-workflow":
         sys.exit(check_workflow(args.label))
+    else:
+        sys.exit(check_ordinary_stop(args.label))

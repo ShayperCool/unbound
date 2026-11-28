@@ -9,16 +9,18 @@ using UnityEngine.SceneManagement;
 internal static class PlayControlProbe
 {
     const string Scene = "Assets/Scenes/Probe.unity";
+    const string AdditiveScene = "Assets/Scenes/RestoreControl.unity";
     static readonly string Output = Environment.GetEnvironmentVariable("EDITOR_PLAY_CONTROL_PROBE");
+    static readonly bool Lifecycle = Environment.GetEnvironmentVariable("EDITOR_PLAY_LIFECYCLE_CONTROL") == "1";
     static int s_Phase;
     static int s_Frame;
     static int s_Ticks;
-    static double s_Start;
+    static DateTime s_Start;
 
     static PlayControlProbe()
     {
         if (string.IsNullOrEmpty(Output)) return;
-        s_Start = EditorApplication.timeSinceStartup;
+        s_Start = DateTime.UtcNow;
         EditorApplication.update += Tick;
         EditorApplication.pauseStateChanged += state =>
         {
@@ -26,7 +28,12 @@ internal static class PlayControlProbe
             if (s_Phase == 4 && state == PauseState.Unpaused)
                 Write("stop.unpause.scene", SceneManager.GetActiveScene().name);
         };
-        EditorApplication.playModeStateChanged += state => Write("play.event", state);
+        EditorApplication.playModeStateChanged += state =>
+        {
+            Write("play.event", state);
+            if (Lifecycle && state == PlayModeStateChange.ExitingEditMode)
+                EditorSceneManager.OpenScene(AdditiveScene, OpenSceneMode.Additive);
+        };
     }
 
     static void Write(string key, object value) => File.AppendAllText(Output, key + "=" + value + "\n");
@@ -35,7 +42,7 @@ internal static class PlayControlProbe
     {
         try
         {
-            if (EditorApplication.timeSinceStartup - s_Start > 90)
+            if ((DateTime.UtcNow - s_Start).TotalSeconds > 90)
                 throw new TimeoutException("phase " + s_Phase);
             if (EditorApplication.isUpdating || EditorApplication.isCompiling) return;
             switch (s_Phase)
@@ -58,6 +65,12 @@ internal static class PlayControlProbe
                 case 1 when EditorApplication.isPlaying && Time.frameCount > 3:
                     s_Phase = 2;
                     Write("play.initial.pause", EditorApplication.isPaused);
+                    if (Lifecycle)
+                    {
+                        var control = UnityEngine.Object.FindFirstObjectByType<MppmLifecycleProbe>();
+                        Write("play.awoke", control != null && control.AwokeInPlay);
+                        Write("play.pipeline", MppmLifecycleProbe.SceneLoadPipelineTag);
+                    }
                     EditorApplication.isPaused = true;
                     s_Frame = Time.frameCount;
                     break;
@@ -81,6 +94,7 @@ internal static class PlayControlProbe
                     s_Phase = 5;
                     Write("stopped.scene", SceneManager.GetActiveScene().path);
                     Write("stopped.pause", EditorApplication.isPaused);
+                    if (Lifecycle) Write("stop.additive.restored", SceneManager.GetSceneByPath(AdditiveScene).isLoaded);
                     Write("complete", true);
                     EditorApplication.Exit(0);
                     break;

@@ -1,10 +1,13 @@
 {
   "commands": [
-    "python3 tests/projects/mppmclones/run.py check"
+    "python3 tests/projects/mppmclones/run.py check",
+    "python3 tests/projects/mppmclones/playstate.py check-workflow --label workflow-$$",
+    "python3 tests/projects/mppmclones/playstate.py check-ordinary-stop --label ordinary-$$"
   ],
-  "summary": "mppmclones: .*",
+  "summary": "mppmclones(?: play state| ordinary Stop)?: .*",
   "engine_paths": [
     "crates/unbound-project/src/lib.rs",
+    "crates/unbound-compat/src/family.rs",
     "crates/unbound-runtime/src/view.rs",
     "crates/unbound-runtime/src/config.rs",
     "crates/unbound-runtime/src/game.rs",
@@ -14,12 +17,19 @@
     "crates/unbound/src/editor_launch.rs",
     "managed/Unbound.Host/Game.cs",
     "managed/UnityEngine/Core/Application.cs",
+    "managed/UnityEngine/Core/SceneManagement.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
     "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
+    "managed/UnityEngine/Runtime/SceneRegistry.cs",
+    "managed/UnityEngine/Editor/EditorApplication.cs",
+    "managed/UnityEngine/Editor/EditorSceneManager.cs",
+    "managed/UnityEngine/Editor/EditorSession.cs",
     "managed/UnityEngine/Editor/VirtualPlayerActivation.cs",
     "managed/UnityEngine/Editor/EditorInitialization.cs",
     "managed/UnityEngine/Editor/AssetFiles.cs",
     "managed/UnityEngine/Editor/SettingsAssets.cs",
     "managed/UnityEngine/Editor/SpriteImports.cs",
-    "managed/UnityEngine/Editor/VFX/VisualEffectWrites.cs"
+    "managed/UnityEngine/Editor/VFX/VisualEffectWrites.cs",
+    "tests/projects/graphqueue/"
   ]
 }
