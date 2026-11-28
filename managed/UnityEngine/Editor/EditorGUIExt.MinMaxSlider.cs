@@ -26,6 +26,30 @@ namespace UnityEditor
             DoMinMaxSlider(position, GUIUtility.GetControlID(s_MinMaxSliderHash, FocusType.Passive), ref value, ref size, visualStart, visualEnd, startLimit, endLimit, slider, thumb, horiz);
         }
 
+        /// <summary>Builds a normalized positive-size rectangle from two corner points,
+        /// matching Unity 6000.0.71f1 (tests/projects/editorguihelpers fromToRect).</summary>
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
+        internal static Rect FromToRect(Vector2 start, Vector2 end)
+        {
+            if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIExt.FromToRect");
+                return default;
+            }
+            var r = new Rect(start.x, start.y, end.x - start.x, end.y - start.y);
+            if (r.width < 0f)
+            {
+                r.x += r.width;
+                r.width = -r.width;
+            }
+            if (r.height < 0f)
+            {
+                r.y += r.height;
+                r.height = -r.height;
+            }
+            return r;
+        }
+
         private static float ThumbSize(bool horiz, GUIStyle thumb)
         {
             if (horiz)

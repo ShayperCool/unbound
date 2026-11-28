@@ -381,7 +381,8 @@ namespace Unbound.UIElements
                 texture.wrapModeV = (TextureWrapMode)Int(settings, "m_WrapV");
                 texture.anisoLevel = Int(settings, "m_Aniso");
             }
-            texture.ApplyQuietly(false, false);
+            bool unreadable = f.TryGetProperty("m_IsReadable", out _) && Int(f, "m_IsReadable") == 0;
+            texture.ApplyQuietly(false, unreadable);
             return texture;
         }
 

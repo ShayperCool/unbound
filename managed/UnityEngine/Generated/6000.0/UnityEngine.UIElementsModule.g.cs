@@ -1386,13 +1386,11 @@ namespace UnityEngine.UIElements
     }
     unsafe partial class IMGUIContainer
     {
-        [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId cullingEnabledProperty;
         [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId contextTypeProperty;
         [global::Unbound.Stub] internal bool useOwnerObjectGUIState;
         [global::Unbound.Stub] protected virtual void Dispose(bool disposeManaged) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.Dispose"); }
         internal global::UnityEngine.ObjectGUIState guiState { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.guiState"); return default; } }
         internal global::UnityEngine.Rect lastWorldClip { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.lastWorldClip"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.lastWorldClip"); } }
-        public bool cullingEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.cullingEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.cullingEnabled"); } }
         [global::System.Serializable]
         [global::Unbound.Stub]
         public unsafe partial class UxmlSerializedData : global::UnityEngine.UIElements.VisualElement.UxmlSerializedData
