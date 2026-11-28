@@ -28,9 +28,6 @@ namespace EditorSettingsProbe
         static void SetStaticProp(Type t, string name, object v) => t.GetProperty(name, AnyStatic).SetValue(null, v);
         static object CallStatic(Type t, string name) => t.GetMethod(name, AnyStatic).Invoke(null, null);
 
-        static string Fmt(float v) => v.ToString("R", CultureInfo.InvariantCulture);
-        static string FmtV3(Vector3 v) => Fmt(v.x) + "," + Fmt(v.y) + "," + Fmt(v.z);
-
         static string Try(Func<string> f)
         {
             try { return f(); }
@@ -184,13 +181,16 @@ namespace EditorSettingsProbe
             EditorSettings.prefabUIEnvironment = null;
             Put("es.prefabNull", (EditorSettings.prefabRegularEnvironment == null) + "|" + (EditorSettings.prefabUIEnvironment == null));
 
-            // ETC compressor behavior helpers & offset checks
+            // ETC compressor behavior helpers & offset checks (vary etcTextureCompressorBehavior
+            // away from 1 so the probe verifies neither helper overwrites it)
+            EditorSettings.etcTextureCompressorBehavior = 0;
             CallStatic(es, "SetEtcTextureCompressorLegacyBehavior");
             Put("es.etc.legacy",
                 EditorSettings.etcTextureCompressorBehavior + "|" +
                 EditorSettings.etcTextureFastCompressor + "|" +
                 EditorSettings.etcTextureNormalCompressor + "|" +
                 EditorSettings.etcTextureBestCompressor);
+            EditorSettings.etcTextureCompressorBehavior = 2;
             CallStatic(es, "SetEtcTextureCompressorDefaultBehavior");
             Put("es.etc.default",
                 EditorSettings.etcTextureCompressorBehavior + "|" +

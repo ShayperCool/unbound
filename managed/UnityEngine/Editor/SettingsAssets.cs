@@ -197,6 +197,7 @@ namespace Unbound.Runtime
         {
             s_Files = null;
             UnityEditor.EditorBuildSettings.Reset();
+            UnityEditor.EditorSettings.ResetCachedSettings();
             s_ByObject.Clear();
             PlayerSettings.Android.s_BundleVersionCode = 1;
             PlayerSettings.iOS.s_BuildNumber = "1";
@@ -274,6 +275,7 @@ namespace Unbound.Runtime
                     case "InputManager": ApplyInput(body); break;
                     case "TagManager": ApplyTags(body); break;
                     case "ProjectSettings": ApplyPlayer(body); break;
+                    case "EditorSettings": UnityEditor.EditorSettings.ApplyCachedSettings(body); break;
                     case "DynamicsManager": Physics.EnsureSettings(); Physics.ReadSettings(body); break;
                     case "Physics2DSettings": Physics2D.EnsureSettings(); Physics2D.ReadSettings(body); break;
                     case "TimeManager": ApplyTime(body); break;
@@ -388,42 +390,29 @@ namespace Unbound.Runtime
         /// <summary>A scalar of a settings file's object ("" when it has none).</summary>
         internal static string Value(string name, string key) => AtPath("ProjectSettings/" + name + ".asset")?.Body?.Get(key)?.Text ?? "";
 
-        /// <summary>Resolves a PPtr field of a settings file (null when absent or fileID 0).</summary>
+        /// <summary>Resolves a PPtr field of a settings file without creating its settings object
+        /// (null when absent or fileID 0).</summary>
         internal static Object ReadObjectRef(string name, string key)
         {
-            var file = AtPath("ProjectSettings/" + name + ".asset");
-            var y = file?.Body?.Get(key);
-            if (y == null || y.Kind != YKind.Map) return null;
-            long.TryParse(y.Get("fileID")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var fileId);
-            var guid = y.Get("guid")?.Text;
-            int.TryParse(y.Get("type")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var type);
-            var r = new ObjectRef(fileId, string.IsNullOrEmpty(guid) ? null : guid, type);
-            return file.Resolve(r);
+            if (!Files.TryGetValue(name, out var file) || !LoadText(file)) return null;
+            var r = TypeTreeSerialized.ToRef(file.Body?.Get(key));
+            return r.IsNull ? null : file.Resolve(r);
         }
 
         /// <summary>Writes a PPtr field of a settings file using the same YAML format as
-        /// <see cref="TypeTreeSerialized"/>.</summary>
-        internal static void WriteObjectRef(string name, string key, Object value)
+        /// <see cref="TypeTreeSerialized"/>; returns false when the settings file is not readable.</summary>
+        internal static bool WriteObjectRef(string name, string key, Object value)
         {
             var file = AtPath("ProjectSettings/" + name + ".asset");
-            if (file?.Body == null) return;
-            var map = YText.Map(flow: true);
-            map.Raw = null;
-            if (value == null)
+            if (file?.Body == null) return false;
+            var map = TypeTreeSerialized.RefMap(value == null ? default : file.Reference(value));
+            file.Body.Set(key, map);
+            if (!EditorApplication.isPlaying)
             {
-                map.Add("fileID", YText.Scalar("0"));
+                file.Dirty = true;
+                if (file.Object != null) EditorUtility.SetDirty(file.Object);
             }
-            else
-            {
-                var r = file.Reference(value);
-                map.Add("fileID", YText.Scalar(r.FileId.ToString(CultureInfo.InvariantCulture)));
-                if (r.Guid != null)
-                {
-                    map.Add("guid", YText.Scalar(r.Guid));
-                    map.Add("type", YText.Scalar(r.Type.ToString(CultureInfo.InvariantCulture)));
-                }
-            }
-            Edit(name, body => body.Set(key, map));
+            return true;
         }
 
         /// <summary>The Editor quits: settings edited in Edit mode and not saved yet are written
@@ -844,13 +833,27 @@ namespace Unbound.Runtime
             return node.TreeTarget;
         }
 
-        static ObjectRef ToRef(YText y)
+        internal static ObjectRef ToRef(YText y)
         {
             if (y == null || y.Kind != YKind.Map) return default;
             long.TryParse(y.Get("fileID")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var fileId);
             var guid = y.Get("guid")?.Text;
             int.TryParse(y.Get("type")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var type);
             return new ObjectRef(fileId, string.IsNullOrEmpty(guid) ? null : guid, type);
+        }
+
+        internal static YText RefMap(ObjectRef r)
+        {
+            var map = YText.Map(flow: true);
+            map.Raw = null;
+            if (r.IsNull) { map.Add("fileID", YText.Scalar("0")); return map; }
+            map.Add("fileID", YText.Scalar(r.FileId.ToString(CultureInfo.InvariantCulture)));
+            if (r.Guid != null)
+            {
+                map.Add("guid", YText.Scalar(r.Guid));
+                map.Add("type", YText.Scalar(r.Type.ToString(CultureInfo.InvariantCulture)));
+            }
+            return map;
         }
 
         static Object Resolve(SerializedNode node, YText y)
@@ -1113,17 +1116,7 @@ namespace Unbound.Runtime
                 {
                     var o = node.Value as Object;
                     if (old != null && old.Kind == YKind.Map && ReferenceEquals(Resolve(node, old), o) && (o != null || ToRef(old).IsNull)) return old;
-                    var map = YText.Map(flow: true);
-                    map.Raw = null;
-                    if (o == null) { map.Add("fileID", YText.Scalar("0")); return map; }
-                    var r = RefOf(node, o);
-                    map.Add("fileID", YText.Scalar(r.FileId.ToString(CultureInfo.InvariantCulture)));
-                    if (r.Guid != null)
-                    {
-                        map.Add("guid", YText.Scalar(r.Guid));
-                        map.Add("type", YText.Scalar(r.Type.ToString(CultureInfo.InvariantCulture)));
-                    }
-                    return map;
+                    return RefMap(o == null ? default : RefOf(node, o));
                 }
                 case Shape.Vector2: case Shape.Vector3: case Shape.Vector4: case Shape.Quaternion: case Shape.Color: case Shape.Rect:
                 case Shape.Vector2Int: case Shape.Vector3Int: case Shape.RectInt:

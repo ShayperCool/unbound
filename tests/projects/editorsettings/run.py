@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EditorSettings, EditorSnapSettings and FileOpenInfo values; see README.md."""
+"""EditorSettings and FileOpenInfo values; see README.md."""
 from pathlib import Path
 import sys
 

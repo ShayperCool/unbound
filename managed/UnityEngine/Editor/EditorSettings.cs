@@ -82,37 +82,62 @@ namespace UnityEditor
 
         static string ReadString(string key, string fallback)
         {
-            var node = SettingsAssets.AtPath("ProjectSettings/EditorSettings.asset")?.Body?.Get(key);
+            var node = SettingsAssets.ReadBody("EditorSettings")?.Get(key);
             return node != null ? node.Text : fallback;
         }
 
-        static void WriteString(string key, string value) =>
+        static void WriteString(string key, string value)
+        {
+            if (SettingsAssets.ReadBody("EditorSettings") == null)
+            {
+                Stubs.Ignored("UnityEditor.EditorSettings." + key, "the project has no readable EditorSettings.asset");
+                return;
+            }
             SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(UnityYamlWriter.Scalar(value ?? ""))));
+        }
 
         static int ReadInt(string key, int fallback) =>
-            int.TryParse(SettingsAssets.Value("EditorSettings", key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+            int.TryParse(SettingsAssets.ReadBody("EditorSettings")?.Get(key)?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
                 ? value : fallback;
 
-        static void WriteInt(string key, int value) =>
+        static void WriteInt(string key, int value)
+        {
+            if (SettingsAssets.ReadBody("EditorSettings") == null)
+            {
+                Stubs.Ignored("UnityEditor.EditorSettings." + key, "the project has no readable EditorSettings.asset");
+                return;
+            }
             SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(value.ToString(CultureInfo.InvariantCulture))));
+        }
 
         static bool ReadBool(string key, bool fallback)
         {
-            var node = SettingsAssets.AtPath("ProjectSettings/EditorSettings.asset")?.Body?.Get(key);
+            var node = SettingsAssets.ReadBody("EditorSettings")?.Get(key);
             if (node == null) return fallback;
             var text = node.Text.Trim();
             return text != "0" && text.Length > 0 && !text.Equals("false", StringComparison.OrdinalIgnoreCase);
         }
 
-        static void WriteBool(string key, bool value) =>
+        static void WriteBool(string key, bool value)
+        {
+            if (SettingsAssets.ReadBody("EditorSettings") == null)
+            {
+                Stubs.Ignored("UnityEditor.EditorSettings." + key, "the project has no readable EditorSettings.asset");
+                return;
+            }
             SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(value ? "1" : "0")));
+        }
 
         internal static EditorSettings GetEditorSettings() =>
             SettingsAssets.AtPath("ProjectSettings/EditorSettings.asset")?.Object as EditorSettings;
 
         internal static void SetEtcTextureCompressorLegacyBehavior()
         {
-            etcTextureCompressorBehavior = 1;
+            if (!Compat.EditorSettingsEtcOffsetsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorSettings.SetEtcTextureCompressorLegacyBehavior");
+                return;
+            }
             etcTextureFastCompressor = 1;
             etcTextureNormalCompressor = 1;
             etcTextureBestCompressor = 2;
@@ -120,7 +145,11 @@ namespace UnityEditor
 
         internal static void SetEtcTextureCompressorDefaultBehavior()
         {
-            etcTextureCompressorBehavior = 1;
+            if (!Compat.EditorSettingsEtcOffsetsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorSettings.SetEtcTextureCompressorDefaultBehavior");
+                return;
+            }
             etcTextureFastCompressor = 0;
             etcTextureNormalCompressor = 1;
             etcTextureBestCompressor = 1;
@@ -188,13 +217,21 @@ namespace UnityEditor
         public static SceneAsset prefabRegularEnvironment
         {
             get => SettingsAssets.ReadObjectRef("EditorSettings", "m_PrefabRegularEnvironment") as SceneAsset;
-            set => SettingsAssets.WriteObjectRef("EditorSettings", "m_PrefabRegularEnvironment", value);
+            set
+            {
+                if (!SettingsAssets.WriteObjectRef("EditorSettings", "m_PrefabRegularEnvironment", value))
+                    Stubs.Ignored("UnityEditor.EditorSettings.prefabRegularEnvironment", "the project has no readable EditorSettings.asset");
+            }
         }
 
         public static SceneAsset prefabUIEnvironment
         {
             get => SettingsAssets.ReadObjectRef("EditorSettings", "m_PrefabUIEnvironment") as SceneAsset;
-            set => SettingsAssets.WriteObjectRef("EditorSettings", "m_PrefabUIEnvironment", value);
+            set
+            {
+                if (!SettingsAssets.WriteObjectRef("EditorSettings", "m_PrefabUIEnvironment", value))
+                    Stubs.Ignored("UnityEditor.EditorSettings.prefabUIEnvironment", "the project has no readable EditorSettings.asset");
+            }
         }
 
         public static bool prefabModeAllowAutoSave
@@ -229,20 +266,74 @@ namespace UnityEditor
 
         public static int etcTextureFastCompressor
         {
-            get => unchecked(ReadInt("m_EtcTextureFastCompressor", 1) - EtcFastNormalOffset);
-            set => WriteInt("m_EtcTextureFastCompressor", unchecked(value + EtcFastNormalOffset));
+            get
+            {
+                int raw = ReadInt("m_EtcTextureFastCompressor", 1);
+                if (!Compat.EditorSettingsEtcOffsetsMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.etcTextureFastCompressor", "ETC texture compressor offsets are not measured for this Unity release family");
+                    return raw;
+                }
+                return unchecked(raw - EtcFastNormalOffset);
+            }
+            set
+            {
+                if (!Compat.EditorSettingsEtcOffsetsMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.etcTextureFastCompressor", "ETC texture compressor offsets are not measured for this Unity release family");
+                    WriteInt("m_EtcTextureFastCompressor", value);
+                    return;
+                }
+                WriteInt("m_EtcTextureFastCompressor", unchecked(value + EtcFastNormalOffset));
+            }
         }
 
         public static int etcTextureNormalCompressor
         {
-            get => unchecked(ReadInt("m_EtcTextureNormalCompressor", 2) - EtcFastNormalOffset);
-            set => WriteInt("m_EtcTextureNormalCompressor", unchecked(value + EtcFastNormalOffset));
+            get
+            {
+                int raw = ReadInt("m_EtcTextureNormalCompressor", 2);
+                if (!Compat.EditorSettingsEtcOffsetsMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.etcTextureNormalCompressor", "ETC texture compressor offsets are not measured for this Unity release family");
+                    return raw;
+                }
+                return unchecked(raw - EtcFastNormalOffset);
+            }
+            set
+            {
+                if (!Compat.EditorSettingsEtcOffsetsMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.etcTextureNormalCompressor", "ETC texture compressor offsets are not measured for this Unity release family");
+                    WriteInt("m_EtcTextureNormalCompressor", value);
+                    return;
+                }
+                WriteInt("m_EtcTextureNormalCompressor", unchecked(value + EtcFastNormalOffset));
+            }
         }
 
         public static int etcTextureBestCompressor
         {
-            get => unchecked(ReadInt("m_EtcTextureBestCompressor", 4) - EtcBestOffset);
-            set => WriteInt("m_EtcTextureBestCompressor", unchecked(value + EtcBestOffset));
+            get
+            {
+                int raw = ReadInt("m_EtcTextureBestCompressor", 4);
+                if (!Compat.EditorSettingsEtcOffsetsMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.etcTextureBestCompressor", "ETC texture compressor offsets are not measured for this Unity release family");
+                    return raw;
+                }
+                return unchecked(raw - EtcBestOffset);
+            }
+            set
+            {
+                if (!Compat.EditorSettingsEtcOffsetsMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.etcTextureBestCompressor", "ETC texture compressor offsets are not measured for this Unity release family");
+                    WriteInt("m_EtcTextureBestCompressor", value);
+                    return;
+                }
+                WriteInt("m_EtcTextureBestCompressor", unchecked(value + EtcBestOffset));
+            }
         }
 
         public static bool enableTextureStreamingInEditMode

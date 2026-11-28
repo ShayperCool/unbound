@@ -118,6 +118,11 @@ namespace Unbound.Runtime
         // Build identity and versions saved through PlayerSettings (scenesave, build-identity).
         internal static bool ProjectBuildIdentityMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>EditorSettings ETC texture compressor serialized offsets (+1 for Fast/Normal,
+        /// +3 for Best) and preset helpers measured on 6000.0.71f1 (tests/projects/editorsettings
+        /// es.etc.*). Other release families are unmeasured.</summary>
+        internal static bool EditorSettingsEtcOffsetsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         // An importer's SerializedObject over its native type tree, measured on 6000.0.71f1
         // (tests/projects/importerserialized). Elsewhere it reflects over the managed importer.
         internal static bool ImporterTypeTreesMeasured => Family == ReleaseFamily.Unity6000_0;
