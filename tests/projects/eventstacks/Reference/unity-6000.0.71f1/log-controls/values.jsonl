@@ -1,0 +1,10 @@
+{"k":"mixed.log.stack","v":true}
+{"k":"mixed.warning.stack","v":false}
+{"k":"mixed.error.stack","v":true}
+{"k":"telemetry.inner","v":true}
+{"k":"telemetry.outer","v":true}
+{"k":"full.handler.stack","v":true}
+{"k":"full.tagged.stack","v":true}
+{"k":"worker.error.callbacks","v":64}
+{"k":"worker.error.stacks","v":0}
+{"k":"complete","v":true}
