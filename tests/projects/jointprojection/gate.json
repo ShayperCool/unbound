@@ -2,14 +2,18 @@
   "commands": [
     "python3 tests/projects/jointprojection/run.py gate",
     "python3 tests/projects/jointprojection/articulations.py gate tree-$$ --profile articulation-tree",
-    "python3 tests/projects/jointprojection/articulations.py gate axes-$$ --profile articulation-axes"
+    "python3 tests/projects/jointprojection/articulations.py gate axes-$$ --profile articulation-axes",
+    "python3 tests/projects/jointprojection/articulations.py gate ownership-$$ --profile articulation-ownership"
   ],
-  "summary": "jointprojection(?: articulation-(?:tree|axes))?: .*",
+  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership))?: .*",
   "engine_paths": [
     "managed/UnityEngine/Physics/Joints.cs",
     "managed/UnityEngine/Physics/ArticulationBody.cs",
     "managed/UnityEngine/Physics/PhysicsWorld.Articulations.cs",
     "native/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp",
-    "native/unbound_physx.cpp"
+    "native/unbound_physx.cpp",
+    "managed/UnityEngine/Physics/Collider.cs",
+    "managed/UnityEngine/Physics/PhysicsTypes.cs",
+    "managed/UnityEngine/Physics/PhysicsWorld.cs"
   ]
 }

@@ -51,3 +51,8 @@ that lands on a floor. The axis profile separates locked axes and checks
 gravity with zero, default and increased damping. Values compare at
 absolute tolerance 1e-4. Record with articulations.py record and select
 articulation-tree or articulation-axes with --profile.
+
+The `articulation-ownership` profile activates a parent body and child collider, clones
+the pair, and moves the clone across default and local physics scenes in both directions.
+It checks hit and collision ownership, contact placement on the body, trigger phases,
+a fixed tree's total degrees of freedom, and a scaled anchor after re-enabling matching.

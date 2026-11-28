@@ -1,0 +1,15 @@
+{"k":"activation","v":[true,true,true,true]}
+{"k":"clone","v":[true,true,true,true]}
+{"k":"migration/default-after-leave","v":[false,false,false,true]}
+{"k":"migration/local","v":[true,true,true,true]}
+{"k":"migration/local-after-leave","v":[false,false,false,true]}
+{"k":"migration/default","v":[true,true,true,true]}
+{"k":"collision/body","v":[1,true,true,false,true,true]}
+{"k":"collision/receiver","v":[1,0]}
+{"k":"trigger/static","v":[1,true,1]}
+{"k":"fixed/dof-count","v":0}
+{"k":"fixed/dof-offsets","v":[0,0]}
+{"k":"scaled/explicit","v":[3,4,5]}
+{"k":"scaled/automatic","v":[1,0.25,0]}
+{"k":"scaled/step","v":[0,0,0]}
+{"k":"complete","v":true}
