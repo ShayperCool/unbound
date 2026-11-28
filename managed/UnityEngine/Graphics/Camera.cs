@@ -136,10 +136,7 @@ namespace UnityEngine
             }
             Immediate.ModelView = cur.worldToCameraMatrix;
             Immediate.Projection = cur.projectionMatrix;
-            if (cur.BufferTarget != null)
-                Graphics.SetRenderTarget(cur.m_TargetColorBuffers, cur.m_TargetDepthBuffer);
-            else
-                RenderTexture.active = cur.targetTexture;
+            cur.BindSetupTargets();
             GfxStream.Viewport(cur.pixelRect);
         }
 
