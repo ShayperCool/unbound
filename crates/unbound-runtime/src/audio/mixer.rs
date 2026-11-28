@@ -1241,6 +1241,23 @@ impl Source {
         self.reserve_plugin_buffers(config);
     }
 
+    /// Creates the source's spatializer instance from `def` when it has none, then sizes the
+    /// plugin buffers.
+    fn attach_spatializer(
+        &mut self,
+        def: Option<std::sync::Arc<plugin::EffectDef>>,
+        config: &MixerConfig,
+    ) {
+        if self.spatializer_dsp.is_none()
+            && let Some(def) = def
+        {
+            self.spatializer_dsp = PluginInstance::new(def, InstanceKind::Spatializer, config);
+        }
+        if self.spatializer_dsp.is_some() {
+            self.reserve_buffers(config);
+        }
+    }
+
     fn reserve_plugin_buffers(&mut self, config: &MixerConfig) {
         if self.spatializer_dsp.is_none() && self.ambisonic_dsp.is_none() {
             return;
@@ -1953,8 +1970,6 @@ impl Mixer {
     /// before attaching the currently selected spatializer plugin.
     pub fn source_set_spatialize(&mut self, handle: u64, spatialize: bool) {
         self.prepare_source(handle);
-        let rate = self.config.sample_rate;
-        let buffer_size = self.config.buffer_size;
         let active_def = spatialize
             .then(|| self.plugins.active_spatializer())
             .flatten();
@@ -1962,15 +1977,7 @@ impl Mixer {
         let source = self.sources.entry(handle).or_default();
         if spatialize {
             source.params.flags |= source_flags::SPATIALIZE;
-            if source.spatializer_dsp.is_none()
-                && let Some(def) = active_def
-            {
-                source.spatializer_dsp =
-                    PluginInstance::new(def, InstanceKind::Spatializer, rate, buffer_size);
-                if source.spatializer_dsp.is_some() {
-                    source.reserve_buffers(&config);
-                }
-            }
+            source.attach_spatializer(active_def, &config);
         } else {
             source.params.flags &= !source_flags::SPATIALIZE;
             source.spatializer_dsp = None;
@@ -1992,15 +1999,10 @@ impl Mixer {
             .is_some_and(|s| s.spatializer_dsp.is_none());
         if needs_create {
             let def = self.plugins.active_spatializer()?;
-            let rate = self.config.sample_rate;
-            let buffer_size = self.config.buffer_size;
             let config = self.config;
-            let source = self.sources.get_mut(&handle)?;
-            source.spatializer_dsp =
-                PluginInstance::new(def, InstanceKind::Spatializer, rate, buffer_size);
-            if source.spatializer_dsp.is_some() {
-                source.reserve_buffers(&config);
-            }
+            self.sources
+                .get_mut(&handle)?
+                .attach_spatializer(Some(def), &config);
         }
         self.sources
             .get_mut(&handle)
@@ -2185,19 +2187,7 @@ impl Mixer {
         );
         source.params = params;
         if source.params.has(source_flags::SPATIALIZE) {
-            if source.spatializer_dsp.is_none()
-                && let Some(def) = self.plugins.active_spatializer()
-            {
-                source.spatializer_dsp = PluginInstance::new(
-                    def,
-                    InstanceKind::Spatializer,
-                    rate,
-                    self.config.buffer_size,
-                );
-            }
-            if source.spatializer_dsp.is_some() {
-                source.reserve_buffers(&self.config);
-            }
+            source.attach_spatializer(self.plugins.active_spatializer(), &self.config);
         } else {
             source.spatializer_dsp = None;
         }
@@ -2672,30 +2662,15 @@ impl Mixer {
                     source.main = None;
                     return false;
                 };
-                if source.params.has(source_flags::SPATIALIZE)
-                    && source.spatializer_dsp.is_none()
-                    && let Some(def) = active_spat_def.clone()
-                {
-                    source.spatializer_dsp = PluginInstance::new(
-                        def,
-                        InstanceKind::Spatializer,
-                        rate,
-                        config.buffer_size,
-                    );
-                    if source.spatializer_dsp.is_some() {
-                        source.reserve_buffers(&config);
-                    }
+                if source.params.has(source_flags::SPATIALIZE) {
+                    source.attach_spatializer(active_spat_def.clone(), &config);
                 }
                 if clip.ambisonic {
                     if source.ambisonic_dsp.is_none()
                         && let Some(def) = active_ambi_def.clone()
                     {
-                        source.ambisonic_dsp = PluginInstance::new(
-                            def,
-                            InstanceKind::Ambisonic,
-                            rate,
-                            config.buffer_size,
-                        );
+                        source.ambisonic_dsp =
+                            PluginInstance::new(def, InstanceKind::Ambisonic, &config);
                     }
                     if let Some(dsp) = source.ambisonic_dsp.as_mut() {
                         for (idx, &val) in source.ambisonic_params.iter().enumerate() {
