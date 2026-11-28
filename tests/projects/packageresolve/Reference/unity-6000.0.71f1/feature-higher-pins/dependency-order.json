@@ -1,0 +1,38 @@
+{
+  "com.unity.2d.aseprite": [
+    "com.unity.2d.sprite",
+    "com.unity.2d.common",
+    "com.unity.mathematics",
+    "com.unity.modules.animation"
+  ],
+  "com.unity.2d.common": [
+    "com.unity.2d.sprite",
+    "com.unity.mathematics",
+    "com.unity.modules.uielements",
+    "com.unity.modules.animation",
+    "com.unity.burst"
+  ],
+  "com.unity.2d.spriteshape": [
+    "com.unity.mathematics",
+    "com.unity.2d.common",
+    "com.unity.modules.physics2d"
+  ],
+  "com.unity.2d.tilemap.extras": [
+    "com.unity.modules.tilemap",
+    "com.unity.2d.tilemap",
+    "com.unity.modules.jsonserialize"
+  ],
+  "com.unity.collections": [
+    "com.unity.burst",
+    "com.unity.mathematics",
+    "com.unity.nuget.mono-cecil",
+    "com.unity.test-framework",
+    "com.unity.test-framework.performance"
+  ],
+  "com.unity.timeline": [
+    "com.unity.modules.director",
+    "com.unity.modules.animation",
+    "com.unity.modules.audio",
+    "com.unity.modules.particlesystem"
+  ]
+}

@@ -45,13 +45,16 @@ with lower explicit versions for Animation and PSD Importer. With a fresh lock, 
 6000.0.71f1 Editor retains the manifest text, resolves both members on the installation's
 recommended major and minor versions, and writes the feature's concrete requirements. The
 lock gives the two replaced pins depth one. With the feature removed, the original pins
-resolve at depth zero. A direct pin matching the feature's chosen version also has depth zero.
+resolve at depth zero. A matching pin has depth zero. Higher compatible pins, an embedded
+package and an explicit local folder keep their sources and versions while the lock still
+records the feature's recommendations.
 
 This profile queries the registry and compares every registered package and lock value.
-The reference retains the complete lock text. The gate writes `lock.diff` for byte
-differences. Existing registry packages can list their requirements in a different order
-in the installed tarball and registry metadata. Exact ordering from the registry and
-repair of a stale lock remain separate from fresh resolution.
+The reference retains the complete lock text. The gate compares bytes with explicit allowances
+for the recorded requirement order of named packages and writes `lock.diff` for differences.
+Registry packages can list their requirements in different orders in the tarball and registry
+metadata. Each published repeat binds its release and scenario to the preserved run artifacts.
+Exact registry ordering and repair of a stale lock remain open.
 
 ```sh
 python3 tests/projects/packageresolve/feature_defaults.py record lower-pins feature-native-a
