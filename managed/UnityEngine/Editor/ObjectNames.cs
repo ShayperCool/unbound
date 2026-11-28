@@ -59,8 +59,9 @@ namespace UnityEditor
 
         /// <summary>Renames an object: a component renames its GameObject, a persistent main asset
         /// renames its file via <see cref="AssetDatabase.RenameAsset"/>, and any other live object
-        /// (including sub-assets) updates its <see cref="Object.name"/> (matches the Unity
-        /// 6000.0.71f1 Editor, tests/projects/editorutils names.smart.*).</summary>
+        /// (including sub-assets) updates its <see cref="Object.name"/> and marks it dirty when the
+        /// name actually changed (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/editorutils names.smart.*).</summary>
         public static void SetNameSmart(Object obj, string name)
         {
             if (obj == null) return;
@@ -68,7 +69,11 @@ namespace UnityEditor
             if (obj is Component comp)
             {
                 var go = comp.gameObject;
-                if (go != null) go.name = targetName;
+                if (go != null && !string.Equals(go.name, targetName, StringComparison.Ordinal))
+                {
+                    go.name = targetName;
+                    EditorUtility.SetDirty(go);
+                }
                 return;
             }
             if (AssetDatabase.IsMainAsset(obj))
@@ -80,7 +85,13 @@ namespace UnityEditor
                     return;
                 }
             }
-            obj.name = targetName;
+            if (!string.Equals(obj.name, targetName, StringComparison.Ordinal))
+            {
+                int dirtyBefore = EditorUtility.GetDirtyCount(obj);
+                obj.name = targetName;
+                if (EditorUtility.GetDirtyCount(obj) == dirtyBefore)
+                    EditorUtility.SetDirty(obj);
+            }
         }
 
         internal static void SetNameSmartWithInstanceID(int instanceID, string name)
@@ -96,7 +107,9 @@ namespace UnityEditor
         {
             var key = name ?? "";
             if (existingNames == null || existingNames.Length == 0) return key;
-            var taken = new HashSet<string>(existingNames, StringComparer.Ordinal);
+            var taken = new HashSet<string>(existingNames.Length, StringComparer.Ordinal);
+            for (int i = 0; i < existingNames.Length; i++)
+                taken.Add(existingNames[i] ?? "");
             return GameObjectUtility.UniqueName(taken, key);
         }
 

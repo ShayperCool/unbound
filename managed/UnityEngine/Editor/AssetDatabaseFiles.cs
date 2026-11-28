@@ -630,21 +630,31 @@ namespace UnityEditor
 
         static readonly Regex s_MainObjectFileId = new Regex("^  mainObjectFileID: (-?[0-9]+)(?=\\r?$)", RegexOptions.Multiline);
 
-        /// <summary>A native asset's main object named after its file, in the file and, when it is
-        /// loaded, in memory: the Editor names it so when it copies, moves or renames the asset
-        /// (tests/projects/projectwrites 05.copy, 05.rename).</summary>
+        /// <summary>An asset's main object named after its file/folder when copied, moved or renamed:
+        /// native assets update their file on disk and, when loaded, their in-memory name; folders and
+        /// foreign assets update their loaded in-memory name without dirtying (matches the Unity
+        /// 6000.0.71f1 Editor, tests/projects/projectwrites 05.copy, 05.rename and
+        /// tests/projects/editorutils names.smart.folder, names.smart.textAsset).</summary>
         static void RenameMainObject(string path)
         {
             var file = FileOf(path);
-            if (!File.Exists(file) || !File.Exists(file + ".meta")) return;
+            bool isDir = Directory.Exists(file);
+            if ((!isDir && !File.Exists(file)) || !File.Exists(file + ".meta")) return;
             var meta = File.ReadAllText(file + ".meta");
-            var main = s_MainObjectFileId.Match(meta);
-            if (!main.Success || main.Groups[1].Value == "0") return;
-            var name = Path.GetFileNameWithoutExtension(path);
-            var renamed = AssetPaths.WithMainObjectName(File.ReadAllText(file), main.Groups[1].Value, name);
-            if (renamed == null) return;
-            File.WriteAllText(file, renamed);
-            ProjectImports.Wrote(file);
+            var name = isDir ? Path.GetFileName(path) : Path.GetFileNameWithoutExtension(path);
+            if (!isDir)
+            {
+                var main = s_MainObjectFileId.Match(meta);
+                if (main.Success && main.Groups[1].Value != "0")
+                {
+                    var renamed = AssetPaths.WithMainObjectName(File.ReadAllText(file), main.Groups[1].Value, name);
+                    if (renamed != null)
+                    {
+                        File.WriteAllText(file, renamed);
+                        ProjectImports.Wrote(file);
+                    }
+                }
+            }
             var guid = s_GuidLine.Match(meta);
             if (guid.Success && AssetDatabaseRuntime.IsMainLoaded(guid.Value.Substring("guid: ".Length)))
                 AssetDatabaseRuntime.LoadMain(guid.Value.Substring("guid: ".Length), null).name = name;

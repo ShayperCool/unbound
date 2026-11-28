@@ -106,6 +106,12 @@ namespace UnityEngine.Tests
                 Assert.Equal(128, (int)GameObjectUtility.GetStaticEditorFlags(go));
                 GameObjectUtility.SetStaticEditorFlags(go, 0);
                 Assert.False(go.isStatic);
+                EditorUtility.ClearDirty(go);
+                GameObjectUtility.SetStaticEditorFlags(go, StaticEditorFlags.ContributeGI);
+                Assert.True(EditorUtility.IsDirty(go));
+                EditorUtility.ClearDirty(go);
+                GameObjectUtility.SetStaticEditorFlags(go, StaticEditorFlags.ContributeGI);
+                Assert.True(EditorUtility.IsDirty(go));
 
                 Assert.Throws<ArgumentNullException>(() => GameObjectUtility.SetStaticEditorFlags(null, StaticEditorFlags.ContributeGI));
                 Assert.Throws<ArgumentNullException>(() => GameObjectUtility.AreStaticEditorFlagsSet(null, StaticEditorFlags.ContributeGI));
@@ -115,6 +121,9 @@ namespace UnityEngine.Tests
                 GameObjectUtility.SetNavMeshArea(go, 2);
                 Assert.Equal(2, GameObjectUtility.GetNavMeshArea(go));
                 Assert.Equal(2, GameObjectUtility.GetNavMeshLayer(go));
+                EditorUtility.ClearDirty(go);
+                GameObjectUtility.SetNavMeshArea(go, 2);
+                Assert.True(EditorUtility.IsDirty(go));
                 GameObjectUtility.SetNavMeshLayer(go, -1);
                 Assert.Equal(-1, GameObjectUtility.GetNavMeshArea(go));
                 GameObjectUtility.SetNavMeshArea(go, 100);
@@ -231,26 +240,58 @@ namespace UnityEngine.Tests
                 EditorSettings.gameObjectNamingDigits = 1;
                 Assert.Equal("Foo", ObjectNames.GetUniqueName(null, "Foo"));
                 Assert.Equal("", ObjectNames.GetUniqueName(new[] { "Foo" }, null));
+                Assert.Equal(" (1)", ObjectNames.GetUniqueName(new string[] { null }, ""));
+                Assert.Equal(" (1)", ObjectNames.GetUniqueName(new string[] { null }, null));
+                Assert.Equal(" (2)", ObjectNames.GetUniqueName(new string[] { null, " (1)" }, ""));
                 Assert.Equal("Foo (1)", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo"));
                 Assert.Equal("Foo (2)", ObjectNames.GetUniqueName(new[] { "Foo", "Foo (1)", "Foo (3)" }, "Foo"));
                 Assert.Equal("Foo (6)", ObjectNames.GetUniqueName(new[] { "Foo (5)" }, "Foo (5)"));
+                Assert.Equal("Foo (02)", ObjectNames.GetUniqueName(new[] { "Foo (01)" }, "Foo (01)"));
+                Assert.Equal("Foo (10)", ObjectNames.GetUniqueName(new[] { "Foo (09)" }, "Foo (09)"));
+                Assert.Equal("Foo (100)", ObjectNames.GetUniqueName(new[] { "Foo (99)" }, "Foo (99)"));
+                Assert.Equal("Foo (01)", ObjectNames.GetUniqueName(new[] { "Foo (00)" }, "Foo (00)"));
+                Assert.Equal("Foo (2147483647) (1)", ObjectNames.GetUniqueName(new[] { "Foo (2147483647)" }, "Foo (2147483647)"));
+                Assert.Equal("Foo (2147483646) (1)", ObjectNames.GetUniqueName(new[] { "Foo (2147483646)", "Foo (2147483647)" }, "Foo (2147483646)"));
+                Assert.Equal("Foo (9999999999) (1)", ObjectNames.GetUniqueName(new[] { "Foo (9999999999)" }, "Foo (9999999999)"));
                 Assert.Equal(" (1)", ObjectNames.GetUniqueName(new[] { "" }, ""));
 
+                EditorSettings.gameObjectNamingDigits = 3;
+                Assert.Equal("Foo (005)", ObjectNames.GetUniqueName(new[] { "Foo (5)" }, "Foo (5)"));
+                Assert.Equal("Foo (006)", ObjectNames.GetUniqueName(new[] { "Foo (5)", "Foo (005)" }, "Foo (5)"));
+                Assert.Equal("Foo (001)", ObjectNames.GetUniqueName(new[] { "Foo (0)" }, "Foo (0)"));
+
                 EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.Dot;
+                EditorSettings.gameObjectNamingDigits = 1;
+                Assert.Equal("Foo.06", ObjectNames.GetUniqueName(new[] { "Foo.05" }, "Foo.05"));
                 EditorSettings.gameObjectNamingDigits = 2;
                 Assert.Equal("Foo.01", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo"));
-                Assert.Equal("Foo.06", ObjectNames.GetUniqueName(new[] { "Foo.5" }, "Foo.5"));
+                Assert.Equal("Foo.05", ObjectNames.GetUniqueName(new[] { "Foo.5" }, "Foo.5"));
+                Assert.Equal("Foo.06", ObjectNames.GetUniqueName(new[] { "Foo.5", "Foo.05" }, "Foo.5"));
 
                 EditorSettings.gameObjectNamingScheme = EditorSettings.NamingScheme.Underscore;
+                EditorSettings.gameObjectNamingDigits = 2;
+                Assert.Equal("Foo_05", ObjectNames.GetUniqueName(new[] { "Foo_5" }, "Foo_5"));
                 EditorSettings.gameObjectNamingDigits = 3;
                 Assert.Equal("Foo_001", ObjectNames.GetUniqueName(new[] { "Foo" }, "Foo"));
 
+                EditorUtility.ClearDirty(go);
+                EditorUtility.ClearDirty(box);
                 ObjectNames.SetNameSmart(box, "Beta");
                 Assert.Equal("Beta", go.name);
+                Assert.True(EditorUtility.IsDirty(go));
+                Assert.False(EditorUtility.IsDirty(box));
+                EditorUtility.ClearDirty(go);
+                ObjectNames.SetNameSmart(box, "Beta");
+                Assert.False(EditorUtility.IsDirty(go));
                 ObjectNames.SetNameSmartWithInstanceID(go.GetInstanceID(), "Gamma");
                 Assert.Equal("Gamma", go.name);
+                Assert.True(EditorUtility.IsDirty(go));
+                EditorUtility.ClearDirty(go);
+                ObjectNames.SetNameSmart(go, "Gamma");
+                Assert.False(EditorUtility.IsDirty(go));
                 ObjectNames.SetNameSmart(go, null);
                 Assert.Equal("", go.name);
+                Assert.True(EditorUtility.IsDirty(go));
                 ObjectNames.SetNameSmart(null, "Ignored");
                 ObjectNames.SetNameSmart(dead, "Ignored");
                 ObjectNames.SetNameSmartWithInstanceID(0, "Ignored");

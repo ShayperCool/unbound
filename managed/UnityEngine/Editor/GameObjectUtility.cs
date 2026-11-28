@@ -19,13 +19,15 @@ namespace UnityEditor
             return (StaticEditorFlags)go.m_StaticEditorFlags;
         }
 
-        /// <summary>Sets the GameObject's StaticEditorFlags bitfield (matches the Unity 6000.0.71f1
-        /// Editor, tests/projects/editorutils go.flags.*: stores the full 32-bit value without
-        /// masking or affecting children).</summary>
+        /// <summary>Sets the GameObject's StaticEditorFlags bitfield and marks it dirty (matches
+        /// the Unity 6000.0.71f1 Editor, tests/projects/editorutils go.flags.*: stores the full
+        /// 32-bit value without masking or affecting children, and dirties even on a same-value
+        /// write).</summary>
         public static void SetStaticEditorFlags(GameObject go, StaticEditorFlags flags)
         {
             if (go == null) throw new ArgumentNullException(nameof(go));
             go.m_StaticEditorFlags = unchecked((uint)flags);
+            EditorUtility.SetDirty(go);
         }
 
         /// <summary>Whether any bit of <paramref name="flags"/> is set on <paramref name="go"/>
@@ -114,6 +116,7 @@ namespace UnityEditor
         {
             if (go == null) throw new ArgumentNullException(nameof(go));
             go.m_NavMeshLayer = unchecked((uint)areaIndex);
+            EditorUtility.SetDirty(go);
         }
 
         [Obsolete("GetNavMeshAreaFromName has been deprecated. Use NavMesh.GetAreaFromName instead. (UnityUpgradable) -> [UnityEngine] UnityEngine.AI.NavMesh.GetAreaFromName(*)")]
@@ -176,13 +179,23 @@ namespace UnityEditor
             if (!taken.Contains(name)) return name;
             var scheme = EditorSettings.gameObjectNamingScheme;
             int digits = Math.Max(1, EditorSettings.gameObjectNamingDigits);
-            var stem = StemOf(name, scheme, out int numbered);
-            // "Item (5)" taken gives "Item (6)": the count goes on after the name's own number
-            // (tests/projects/objectfactory unique.placed).
-            // A number at int.MaxValue counts on from 1 (Unbound's choice; unmeasured).
-            for (int n = numbered == int.MaxValue ? 1 : numbered + 1; n > 0; n++)
+            var stem = StemOf(name, scheme, out int numbered, out int existingWidth, out bool hadSuffix);
+            // A name ending in a scheme suffix keeps at least its own digit width and searches from
+            // max(1, numbered) (so widening gameObjectNamingDigits can keep the number padded, while
+            // 0 advances to 1); exhausting int.MaxValue falls back to appending a fresh suffix to the
+            // original name (matches Unity 6000.0.71f1, tests/projects/editorutils names.unique.*).
+            if (hadSuffix)
             {
-                var candidate = Numbered(stem, n, scheme, digits);
+                int width = Math.Max(digits, existingWidth);
+                for (long n = Math.Max(1, numbered); n <= int.MaxValue; n++)
+                {
+                    var candidate = Numbered(stem, (int)n, scheme, width);
+                    if (!taken.Contains(candidate)) return candidate;
+                }
+            }
+            for (long n = 1; n <= int.MaxValue; n++)
+            {
+                var candidate = Numbered(name, (int)n, scheme, digits);
                 if (!taken.Contains(candidate)) return candidate;
             }
             return name;
@@ -199,11 +212,13 @@ namespace UnityEditor
             };
         }
 
-        /// <summary>The name without a trailing number of the scheme, and that number (0 without
-        /// one).</summary>
-        static string StemOf(string name, EditorSettings.NamingScheme scheme, out int number)
+        /// <summary>The name without a trailing number of the scheme, that number, and its digit
+        /// width (hadSuffix=false without one).</summary>
+        static string StemOf(string name, EditorSettings.NamingScheme scheme, out int number, out int existingWidth, out bool hadSuffix)
         {
             number = 0;
+            existingWidth = 0;
+            hadSuffix = false;
             int end = name.Length;
             if (scheme == EditorSettings.NamingScheme.SpaceParenthesis)
             {
@@ -225,6 +240,8 @@ namespace UnityEditor
                 number = 0;
                 return name;
             }
+            existingWidth = end - digitsStart;
+            hadSuffix = true;
             return name.Substring(0, digitsStart - separator.Length);
         }
     }
