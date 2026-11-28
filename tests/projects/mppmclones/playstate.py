@@ -90,11 +90,34 @@ def workflow(label, native):
     return out, workflow_traces(out)
 
 
+def expected_workflow():
+    # The paired engine check uses the matching values from the standalone Editor controls.
+    # The start/restart handshakes exercise the installed Multiplayer Play Mode package.
+    editor = dict(line.split("=", 1) for line in (REFERENCE / "editor-controls.txt").read_text().splitlines())
+    assert editor["complete"] == "True"
+    rows = {
+        "step_one.frames": editor["play.step.settled.frames"],
+        "step_two.frames": editor["play.step.settled.frames"],
+        "stop.outgoing.scene": editor["stop.outgoing.scene"],
+        "complete": "true",
+    }
+    for phase in ("playing", "paused", "resumed", "paused_again", "stopped", "second_playing", "second_stopped"):
+        stopped = phase in ("stopped", "second_stopped")
+        rows[phase + ".playing"] = "false" if stopped else "true"
+        rows[phase + ".paused"] = (
+            editor["stopped.pause"] if stopped else
+            editor["play.step.settled.pause"] if phase in ("paused", "paused_again") else
+            editor["play.initial.pause"]
+        ).lower()
+        rows[phase + ".scene"] = editor["stopped.scene"] if stopped else editor["edit.initial.scene"]
+    return {"main.txt": rows, "clone.txt": {"initial.playing": "false", **rows}}
+
+
 def check_workflow(label):
     if sys.platform != "linux":
         print("mppmclones play state: --virtual-player is Linux-only")
         return 0
-    expected = workflow_traces(REFERENCE)
+    expected = expected_workflow()
     out, actual = workflow(label, native=False)
     differences = 0
     for name, rows in expected.items():
@@ -104,7 +127,7 @@ def check_workflow(label):
                 print(f"{name} {key}: expected {want!r}, got {got!r}")
                 differences += 1
     total = sum(len(rows) for rows in expected.values())
-    print(f"mppmclones play state: {total} reference rows; {differences} differences; logs {out}")
+    print(f"mppmclones play state: {total} checks, {differences} differences, logs {out}")
     return 1 if differences else 0
 
 
