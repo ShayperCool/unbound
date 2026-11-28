@@ -320,12 +320,6 @@ namespace UnityEditor
 
         [Unbound.EditorFaithful("the material inspector only prepares its drawing (previews, property lists), which no window does")]
         public virtual void Awake() { }
-
-        [Unbound.EditorFaithful("the material inspector only prepares its drawing (previews, property lists), which no window does")]
-        public virtual void OnEnable() { }
-
-        [Unbound.EditorFaithful("the material inspector only releases its drawing state, which no window made")]
-        public virtual void OnDisable() { }
     }
 
     /// <summary>A context or drop-down menu: its items, shown by nothing (Unbound has no editor windows).</summary>

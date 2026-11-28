@@ -201,6 +201,9 @@ namespace UnityEngine
             internal Material m_Parent;
             internal HashSet<int> m_Own;
             internal HashSet<int> m_Locked;
+            internal bool m_AllowLocking = true;
+            internal MaterialSerializedProperty m_OwnSerialized;
+            internal MaterialSerializedProperty m_LockedSerialized;
             internal int m_InheritedVersion = -1;
             internal bool m_Inheriting;
             internal DisabledPassList m_DisabledPasses;
@@ -663,6 +666,7 @@ namespace UnityEngine
             set
             { MainThreadCheck.Check("set_renderQueue");
                 m_CustomRenderQueue = value;
+                if (m_Parent != null) m_State.m_OwnSerialized |= MaterialSerializedProperty.CustomRenderQueue;
                 MarkDirty();
             }
         }
@@ -755,6 +759,7 @@ namespace UnityEngine
                 if (m_GIFlags == value) return;
                 StopMeasuringPropertyStorage();
                 m_GIFlags = value;
+                if (m_Parent != null) m_State.m_OwnSerialized |= MaterialSerializedProperty.LightmapFlags;
                 MarkDirty();
             }
         }
@@ -767,6 +772,7 @@ namespace UnityEngine
                 if (m_DoubleSidedGI == value) return;
                 StopMeasuringPropertyStorage();
                 m_DoubleSidedGI = value;
+                if (m_Parent != null) m_State.m_OwnSerialized |= MaterialSerializedProperty.DoubleSidedGI;
                 MarkDirty();
             }
         }
@@ -779,6 +785,7 @@ namespace UnityEngine
             { MainThreadCheck.Check("set_enableInstancing");
                 if (m_EnableInstancing == value) return;
                 m_EnableInstancing = value;
+                if (m_Parent != null) m_State.m_OwnSerialized |= MaterialSerializedProperty.EnableInstancingVariants;
                 MarkDirty();
             }
         }
@@ -803,9 +810,21 @@ namespace UnityEngine
                 m_Parent = value == this ? null : value;
                 if (m_Parent != null) StopMeasuringPropertyStorage();
                 m_Own = m_Parent != null ? Differences(m_Parent) : null;
+                m_State.m_OwnSerialized = m_Parent != null ? SerializedDifferences(m_Parent) : MaterialSerializedProperty.None;
                 m_InheritQueue = m_InheritFlags = m_InheritKeywords = false;
                 m_InheritedVersion = -1;
             }
+        }
+
+        MaterialSerializedProperty SerializedDifferences(Material other)
+        {
+            other.Inherit();
+            var diff = MaterialSerializedProperty.None;
+            if (m_CustomRenderQueue != other.m_CustomRenderQueue) diff |= MaterialSerializedProperty.CustomRenderQueue;
+            if (m_GIFlags != other.m_GIFlags) diff |= MaterialSerializedProperty.LightmapFlags;
+            if (m_EnableInstancing != other.m_EnableInstancing) diff |= MaterialSerializedProperty.EnableInstancingVariants;
+            if (m_DoubleSidedGI != other.m_DoubleSidedGI) diff |= MaterialSerializedProperty.DoubleSidedGI;
+            return diff;
         }
 
         /// <summary>The properties whose values differ from another material's (a value a material
@@ -954,9 +973,71 @@ namespace UnityEngine
             if (m_Parent == null || m_Own == null) return;
             foreach (var id in m_Own) m_ScriptSet.Remove(id);
             m_Own.Clear();
+            m_State.m_OwnSerialized = MaterialSerializedProperty.None;
             m_InheritQueue = m_InheritFlags = m_InheritKeywords = true;
             m_InheritedVersion = -1;
             Inherit();
+        }
+
+        internal bool allowLocking
+        {
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            get
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Material.allowLocking");
+                    return default;
+                }
+                return m_State.m_AllowLocking;
+            }
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            set
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.Material.allowLocking");
+                    return;
+                }
+                m_State.m_AllowLocking = value;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal void GetPropertyState(int nameID, out bool isOverriden, out bool isLockedInChildren, out bool isLockedByAncestor)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                isOverriden = isLockedInChildren = isLockedByAncestor = default;
+                Stubs.NotImplemented("UnityEngine.Material.GetPropertyState");
+                return;
+            }
+            isLockedInChildren = IsPropertyLocked(nameID);
+            isLockedByAncestor = IsPropertyLockedByAncestor(nameID);
+            isOverriden = IsPropertyOverriden(nameID);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal void GetPropertyState(MaterialSerializedProperty propertyName, out bool isOverriden, out bool isLockedInChildren, out bool isLockedByAncestor)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                isOverriden = isLockedInChildren = isLockedByAncestor = default;
+                Stubs.NotImplemented("UnityEngine.Material.GetPropertyState");
+                return;
+            }
+            isLockedInChildren = (m_State.m_LockedSerialized & propertyName) != 0;
+            bool ancestorLocked = false;
+            foreach (var p in Ancestors())
+            {
+                if ((p.m_State.m_LockedSerialized & propertyName) != 0)
+                {
+                    ancestorLocked = true;
+                    break;
+                }
+            }
+            isLockedByAncestor = ancestorLocked;
+            isOverriden = m_Parent != null && (m_State.m_OwnSerialized & propertyName) != 0 && !ancestorLocked;
         }
 
         /// <summary>A variant takes its parent's values for what it does not override.</summary>
@@ -1898,6 +1979,137 @@ namespace UnityEngine
             parent = null;
         }
 
+        internal sealed class UndoSnapshot
+        {
+            internal Shader Shader;
+            internal int CustomRenderQueue;
+            internal int SerializedQueue;
+            internal Dictionary<int, float> Floats;
+            internal Dictionary<int, int> Ints;
+            internal Dictionary<int, Vector4> Vectors;
+            internal Dictionary<int, Matrix4x4> Matrices;
+            internal Dictionary<int, (Texture Texture, Vector2 Scale, Vector2 Offset)> Textures;
+            internal HashSet<string> Keywords;
+            internal List<string> KeywordExtras;
+            internal Dictionary<string, string> Tags;
+            internal bool EnableInstancing;
+            internal MaterialGlobalIlluminationFlags GIFlags;
+            internal bool DoubleSidedGI;
+            internal Material Parent;
+            internal HashSet<int> Own;
+            internal HashSet<int> Locked;
+            internal MaterialSerializedProperty OwnSerialized;
+            internal MaterialSerializedProperty LockedSerialized;
+            internal bool InheritQueue;
+            internal bool InheritFlags;
+            internal bool InheritKeywords;
+            internal HashSet<int> ScriptSet;
+            internal HashSet<int> RawBindings;
+            internal HashSet<int> TextureNames;
+
+            internal bool SameAs(UndoSnapshot other)
+            {
+                if (other == null) return false;
+                if (Shader != other.Shader || CustomRenderQueue != other.CustomRenderQueue || SerializedQueue != other.SerializedQueue
+                    || EnableInstancing != other.EnableInstancing || GIFlags != other.GIFlags || DoubleSidedGI != other.DoubleSidedGI
+                    || Parent != other.Parent || OwnSerialized != other.OwnSerialized || LockedSerialized != other.LockedSerialized
+                    || InheritQueue != other.InheritQueue || InheritFlags != other.InheritFlags || InheritKeywords != other.InheritKeywords)
+                    return false;
+                return DictEqual(Floats, other.Floats) && DictEqual(Ints, other.Ints) && DictEqual(Vectors, other.Vectors)
+                    && DictEqual(Matrices, other.Matrices) && DictEqual(Textures, other.Textures) && DictEqual(Tags, other.Tags)
+                    && SetEqual(Keywords, other.Keywords) && SetEqual(Own, other.Own) && SetEqual(Locked, other.Locked);
+            }
+
+            static bool DictEqual<TK, TV>(Dictionary<TK, TV> a, Dictionary<TK, TV> b)
+            {
+                if (a.Count != b.Count) return false;
+                foreach (var p in a)
+                    if (!b.TryGetValue(p.Key, out var v) || !EqualityComparer<TV>.Default.Equals(p.Value, v)) return false;
+                return true;
+            }
+
+            static bool SetEqual<T>(HashSet<T> a, HashSet<T> b)
+            {
+                if (a == null && b == null) return true;
+                if (a == null || b == null || a.Count != b.Count) return false;
+                return a.SetEquals(b);
+            }
+        }
+
+        internal UndoSnapshot CaptureUndoSnapshot()
+        {
+            var textures = new Dictionary<int, (Texture, Vector2, Vector2)>(m_Textures.Count);
+            foreach (var p in m_Textures) textures[p.Key] = (p.Value.Texture, p.Value.Scale, p.Value.Offset);
+            return new UndoSnapshot
+            {
+                Shader = m_Shader,
+                CustomRenderQueue = m_CustomRenderQueue,
+                SerializedQueue = m_SerializedQueue,
+                Floats = new Dictionary<int, float>(m_Floats),
+                Ints = new Dictionary<int, int>(m_Ints),
+                Vectors = new Dictionary<int, Vector4>(m_Vectors),
+                Matrices = new Dictionary<int, Matrix4x4>(m_Matrices),
+                Textures = textures,
+                Keywords = new HashSet<string>(m_Keywords),
+                KeywordExtras = new List<string>(m_KeywordExtras),
+                Tags = new Dictionary<string, string>(m_Tags),
+                EnableInstancing = m_EnableInstancing,
+                GIFlags = m_GIFlags,
+                DoubleSidedGI = m_DoubleSidedGI,
+                Parent = m_Parent,
+                Own = m_Own != null ? new HashSet<int>(m_Own) : null,
+                Locked = m_Locked != null ? new HashSet<int>(m_Locked) : null,
+                OwnSerialized = m_State.m_OwnSerialized,
+                LockedSerialized = m_State.m_LockedSerialized,
+                InheritQueue = m_InheritQueue,
+                InheritFlags = m_InheritFlags,
+                InheritKeywords = m_InheritKeywords,
+                ScriptSet = new HashSet<int>(m_ScriptSet),
+                RawBindings = new HashSet<int>(m_RawBindings),
+                TextureNames = new HashSet<int>(m_TextureNames),
+            };
+        }
+
+        internal void RestoreUndoSnapshot(UndoSnapshot s)
+        {
+            if (s == null) return;
+            m_Shader = s.Shader;
+            m_CustomRenderQueue = s.CustomRenderQueue;
+            m_SerializedQueue = s.SerializedQueue;
+            m_Floats.Clear(); foreach (var p in s.Floats) m_Floats[p.Key] = p.Value;
+            m_Ints.Clear(); foreach (var p in s.Ints) m_Ints[p.Key] = p.Value;
+            m_Vectors.Clear(); foreach (var p in s.Vectors) m_Vectors[p.Key] = p.Value;
+            m_Matrices.Clear(); foreach (var p in s.Matrices) m_Matrices[p.Key] = p.Value;
+            m_Textures.Clear();
+            foreach (var p in s.Textures)
+            {
+                var slot = NewSlot();
+                slot.Texture = p.Value.Texture;
+                slot.Scale = p.Value.Scale;
+                slot.Offset = p.Value.Offset;
+                m_Textures[p.Key] = slot;
+            }
+            m_Keywords.Clear(); foreach (var k in s.Keywords) m_Keywords.Add(k);
+            m_KeywordExtras.Clear(); m_KeywordExtras.AddRange(s.KeywordExtras);
+            m_Tags.Clear(); foreach (var t in s.Tags) m_Tags[t.Key] = t.Value;
+            m_EnableInstancing = s.EnableInstancing;
+            m_GIFlags = s.GIFlags;
+            m_DoubleSidedGI = s.DoubleSidedGI;
+            m_Parent = s.Parent;
+            m_Own = s.Own != null ? new HashSet<int>(s.Own) : null;
+            m_Locked = s.Locked != null ? new HashSet<int>(s.Locked) : null;
+            m_State.m_OwnSerialized = s.OwnSerialized;
+            m_State.m_LockedSerialized = s.LockedSerialized;
+            m_InheritQueue = s.InheritQueue;
+            m_InheritFlags = s.InheritFlags;
+            m_InheritKeywords = s.InheritKeywords;
+            m_ScriptSet.Clear(); foreach (var id in s.ScriptSet) m_ScriptSet.Add(id);
+            m_RawBindings.Clear(); foreach (var id in s.RawBindings) m_RawBindings.Add(id);
+            m_TextureNames.Clear(); foreach (var id in s.TextureNames) m_TextureNames.Add(id);
+            m_InheritedVersion = -1;
+            MarkChanged();
+        }
+
         /// <summary>Copies the properties this material's shader declares (measured: a shader
         /// without _MainTex gets no texture slot), the states of the keywords both shaders declare,
         /// and the settings every material has: double-sided GI, instancing, render queue (the
@@ -2395,5 +2607,14 @@ namespace UnityEngine
         BakedEmissive = 2,
         EmissiveIsBlack = 4,
         AnyEmissive = 3,
+    }
+
+    internal enum MaterialSerializedProperty
+    {
+        None = 0,
+        LightmapFlags = 2,
+        EnableInstancingVariants = 4,
+        DoubleSidedGI = 8,
+        CustomRenderQueue = 16,
     }
 }

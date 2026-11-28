@@ -799,6 +799,7 @@ namespace Unbound.Runtime
     internal sealed class ObjectState
     {
         string m_Json;
+        Material.UndoSnapshot m_Material;
         readonly List<(SerializedTree.NativeField Field, object Value)> m_Native = new List<(SerializedTree.NativeField, object)>();
 
         internal static ObjectState Capture(Object target)
@@ -811,6 +812,7 @@ namespace Unbound.Runtime
                 catch (Exception) { }
             }
             if (SerializedTree.IsScript(target)) state.m_Json = JsonUtility.ToJson(target);
+            if (Compat.EditorMaterialEditorMeasured && target is Material mat) state.m_Material = mat.CaptureUndoSnapshot();
             return state;
         }
 
@@ -818,6 +820,7 @@ namespace Unbound.Runtime
         internal bool SameAs(ObjectState other)
         {
             if (other == null || m_Json != other.m_Json || m_Native.Count != other.m_Native.Count) return false;
+            if ((m_Material != null) != (other.m_Material != null) || (m_Material != null && !m_Material.SameAs(other.m_Material))) return false;
             for (int i = 0; i < m_Native.Count; i++)
             {
                 object a = m_Native[i].Value, b = other.m_Native[i].Value;
@@ -838,6 +841,7 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e); }
             }
             if (m_Json != null) JsonUtility.FromJsonOverwrite(m_Json, target);
+            if (m_Material != null && target is Material mat) mat.RestoreUndoSnapshot(m_Material);
         }
     }
 }

@@ -258,6 +258,182 @@ namespace UnityEditor
             var offset = material.GetTextureOffset(name);
             return new Vector4(scale.x, scale.y, offset.x, offset.y);
         }
+
+        // ---- MaterialProperty BeginProperty/EndProperty override & lock scope stack ----
+
+        struct PropertyData
+        {
+            public MaterialProperty property;
+            public MaterialSerializedProperty serializedProperty;
+            public UnityEngine.Object[] targets;
+            public bool wasBoldDefaultFont;
+            public bool allowLocking;
+            public bool isLockedInChildren;
+            public bool isLockedByAncestor;
+            public bool isOverriden;
+            public float startY;
+            public Rect position;
+
+            bool HasMixedValues<T>(Func<Material, T> getter)
+            {
+                if (targets == null || targets.Length == 0 || targets[0] is not Material first) return false;
+                T value = getter(first);
+                for (int i = 1; i < targets.Length; ++i)
+                {
+                    if (targets[i] is Material other && !System.Collections.Generic.EqualityComparer<T>.Default.Equals(value, getter(other)))
+                        return true;
+                }
+                return false;
+            }
+
+            public bool hasMixedValue
+            {
+                get
+                {
+                    if (property != null) return property.hasMixedValue;
+                    return serializedProperty switch
+                    {
+                        MaterialSerializedProperty.EnableInstancingVariants => HasMixedValues(mat => mat.enableInstancing),
+                        MaterialSerializedProperty.LightmapFlags => HasMixedValues(mat => mat.globalIlluminationFlags),
+                        MaterialSerializedProperty.DoubleSidedGI => HasMixedValues(mat => mat.doubleSidedGI),
+                        MaterialSerializedProperty.CustomRenderQueue => HasMixedValues(mat => mat.rawRenderQueue),
+                        _ => false,
+                    };
+                }
+            }
+
+            public void Init()
+            {
+                isLockedInChildren = false;
+                isLockedByAncestor = false;
+                allowLocking = true;
+                isOverriden = true;
+                int nameId = property != null ? Shader.PropertyToID(property.name) : -1;
+                foreach (var obj in targets)
+                {
+                    if (obj is not Material target) continue;
+                    bool o, l, b;
+                    if (property != null)
+                        target.GetPropertyState(nameId, out o, out l, out b);
+                    else
+                        target.GetPropertyState(serializedProperty, out o, out l, out b);
+                    isLockedInChildren |= l;
+                    isLockedByAncestor |= b;
+                    isOverriden &= o;
+                    allowLocking &= target.allowLocking;
+                }
+            }
+        }
+
+        static readonly System.Collections.Generic.List<PropertyData> s_PropertyStack = new System.Collections.Generic.List<PropertyData>();
+
+        static bool IsRegistered(MaterialProperty prop, MaterialSerializedProperty serializedProp)
+        {
+            if (prop != null && (prop.flags & PropFlags.PerRendererData) != 0)
+                return true;
+            for (int i = 0; i < s_PropertyStack.Count; i++)
+            {
+                if (s_PropertyStack[i].property == prop && s_PropertyStack[i].serializedProperty == serializedProp)
+                    return true;
+            }
+            return false;
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static void ClearStack()
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.ClearStack");
+                return;
+            }
+            s_PropertyStack.Clear();
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static void BeginProperty(MaterialProperty prop, UnityEngine.Object[] targets)
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.BeginProperty");
+                return;
+            }
+            BeginProperty(Rect.zero, prop, 0, targets, GUILayoutUtility.GetRect(0, 0).yMax);
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static void BeginProperty(MaterialSerializedProperty prop, UnityEngine.Object[] targets)
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.BeginProperty");
+                return;
+            }
+            BeginProperty(Rect.zero, null, prop, targets, GUILayoutUtility.GetRect(0, 0).yMax);
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static void BeginProperty(Rect totalRect, MaterialProperty prop, MaterialSerializedProperty serializedProp, UnityEngine.Object[] targets, float startY = -1f)
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.BeginProperty");
+                return;
+            }
+            if (targets == null || IsRegistered(prop, serializedProp))
+            {
+                s_PropertyStack.Add(new PropertyData { targets = null });
+                return;
+            }
+
+            var data = new PropertyData
+            {
+                property = prop,
+                serializedProperty = serializedProp,
+                targets = targets,
+                startY = startY,
+                position = totalRect,
+                wasBoldDefaultFont = EditorGUIUtility.GetBoldDefaultFont(),
+            };
+            data.Init();
+            s_PropertyStack.Add(data);
+
+            if (data.isOverriden)
+                EditorGUIUtility.SetBoldDefaultFont(true);
+
+            if (data.isLockedByAncestor)
+                EditorGUI.BeginDisabledGroup(true);
+
+            EditorGUI.showMixedValue = data.hasMixedValue;
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static void EndProperty()
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.EndProperty");
+                return;
+            }
+            if (s_PropertyStack.Count == 0)
+            {
+                Debug.LogError("MaterialProperty stack is empty");
+                return;
+            }
+            var data = s_PropertyStack[s_PropertyStack.Count - 1];
+            if (data.targets == null)
+            {
+                s_PropertyStack.RemoveAt(s_PropertyStack.Count - 1);
+                return;
+            }
+
+            EditorGUI.showMixedValue = false;
+            EditorGUIUtility.SetBoldDefaultFont(data.wasBoldDefaultFont);
+            if (data.isLockedByAncestor)
+                EditorGUI.EndDisabledGroup();
+
+            s_PropertyStack.RemoveAt(s_PropertyStack.Count - 1);
+        }
     }
 
     public partial class MaterialEditor
