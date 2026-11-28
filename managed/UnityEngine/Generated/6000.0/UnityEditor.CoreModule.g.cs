@@ -2731,20 +2731,11 @@ namespace UnityEditor
         [global::Unbound.Stub] public static void Show(global::UnityEngine.Rect buttonRect, string[] classNames, int initialSelectedInstanceID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSelectionPopupMenu.Show"); }
         [global::Unbound.Stub] public AssetSelectionPopupMenu() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSelectionPopupMenu.ctor"); }
     }
-    [global::Unbound.Stub]
-    public unsafe partial class AssetSettingsProvider : global::UnityEditor.SettingsProvider
+    unsafe partial class AssetSettingsProvider
     {
-        [global::Unbound.Stub] public AssetSettingsProvider(string settingsWindowPath, global::System.Func<global::UnityEditor.Editor> editorCreator, global::System.Collections.Generic.IEnumerable<string> keywords = null) : base(default(string), default(global::UnityEditor.SettingsScope), default(global::System.Collections.Generic.IEnumerable<string>)) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.ctor"); }
-        [global::Unbound.Stub] public AssetSettingsProvider(string settingsWindowPath, global::System.Func<global::UnityEngine.Object> settingsGetter) : base(default(string), default(global::UnityEditor.SettingsScope), default(global::System.Collections.Generic.IEnumerable<string>)) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.ctor"); }
-        [global::Unbound.Stub] public static global::UnityEditor.AssetSettingsProvider CreateProviderFromAssetPath(string settingsWindowPath, string assetPath, global::System.Collections.Generic.IEnumerable<string> keywords = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.CreateProviderFromAssetPath"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.AssetSettingsProvider CreateProviderFromObject(string settingsWindowPath, global::UnityEngine.Object settingsObj, global::System.Collections.Generic.IEnumerable<string> keywords = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.CreateProviderFromObject"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.AssetSettingsProvider CreateProviderFromResourcePath(string settingsWindowPath, string resourcePath, global::System.Collections.Generic.IEnumerable<string> keywords = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.CreateProviderFromResourcePath"); return default; }
-        [global::Unbound.Stub] public override void OnActivate(string searchContext, global::UnityEngine.UIElements.VisualElement rootElement) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.OnActivate"); }
-        [global::Unbound.Stub] public override void OnDeactivate() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.OnDeactivate"); }
         [global::Unbound.Stub] public override void OnGUI(string searchContext) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.OnGUI"); }
         [global::Unbound.Stub] public override void OnTitleBarGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.OnTitleBarGUI"); }
         [global::Unbound.Stub] public override void OnFooterBarGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.OnFooterBarGUI"); }
-        public global::UnityEditor.Editor settingsEditor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetSettingsProvider.settingsEditor"); return default; } }
     }
     [global::System.Obsolete("AssetStatus enum is not used anymore (Asset Server has been removed)")]
     public enum AssetStatus
