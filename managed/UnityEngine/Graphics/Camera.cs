@@ -117,7 +117,8 @@ namespace UnityEngine
 
         static Camera s_Current;
         public static Camera current => s_Current;
-        internal static void Internal_SetCurrent(Camera value) => s_Current = value;
+        internal static void Internal_SetCurrent(Camera value) =>
+            s_Current = Compat.CameraSetupCurrentMeasured && value == null ? null : value;
 
         public static void SetupCurrent(Camera cur)
         {
@@ -127,14 +128,19 @@ namespace UnityEngine
                 return;
             }
             MainThreadCheck.Check(nameof(SetupCurrent));
-            cur = cur != null ? cur : null;
             Internal_SetCurrent(cur);
-            if (cur != null)
+            if (cur == null)
             {
-                Immediate.ModelView = cur.worldToCameraMatrix;
-                Immediate.Projection = cur.projectionMatrix;
+                RenderTexture.active = null;
+                return;
             }
-            RenderTexture.active = cur?.targetTexture ?? cur?.BufferTarget;
+            Immediate.ModelView = cur.worldToCameraMatrix;
+            Immediate.Projection = cur.projectionMatrix;
+            if (cur.BufferTarget != null)
+                Graphics.SetRenderTarget(cur.m_TargetColorBuffers, cur.m_TargetDepthBuffer);
+            else
+                RenderTexture.active = cur.targetTexture;
+            GfxStream.Viewport(cur.pixelRect);
         }
 
         public static int allCamerasCount => CollectActive().Count;

@@ -66,20 +66,28 @@ namespace UnityEngine.Tests
         {
             var saved = GfxStream.Current;
             var active = RenderTexture.ActiveTarget;
+            var previousCamera = Camera.current;
+            var selected = new GameObject("Selected camera");
             Texture2D capture = null;
             try
             {
+                var camera = selected.AddComponent<Camera>();
+                camera.enabled = false;
+                if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(camera);
                 SetCallerState();
                 var expected = GfxStream.Current;
                 capture = ScreenCapture.CaptureScreenshotAsTexture(2);
                 EqualState(expected);
                 Assert.Same(active, RenderTexture.ActiveTarget);
+                if (Compat.CameraSetupCurrentMeasured) Assert.Same(camera, Camera.current);
             }
             finally
             {
+                Camera.Internal_SetCurrent(previousCamera);
                 RenderTexture.SetActiveQuietly(active);
                 GfxStream.Restore(saved);
                 if (capture != null) Object.DestroyImmediate(capture);
+                Object.DestroyImmediate(selected);
             }
         }
 
@@ -116,9 +124,10 @@ namespace UnityEngine.Tests
             var saved = GfxStream.Current;
             var previousCamera = Camera.current;
             var go = new GameObject("Nested capture state test");
+            FrameBuilder.BeginCameraRendering();
             try
             {
-                Camera.Internal_SetCurrent(go.AddComponent<Camera>());
+                Camera.Internal_SetCurrent(Compat.CameraSetupCurrentMeasured ? null : go.AddComponent<Camera>());
                 SetCallerState();
                 var expected = GfxStream.Current;
                 Assert.Throws<NotSupportedException>(() => ScreenCapture.CaptureScreenshotAsTexture(2));
@@ -126,6 +135,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                FrameBuilder.EndCameraRendering();
                 Camera.Internal_SetCurrent(previousCamera);
                 GfxStream.Restore(saved);
                 Object.DestroyImmediate(go);
