@@ -347,8 +347,10 @@ namespace Unbound.Runtime
             BindColorTargets((ulong[])colors.Clone(), depth, mip, slice, layers);
         }
 
-        // State owns the array, so replaying a saved binding reuses it.
-        static void BindColorTargets(ulong[] colors, ulong depth, int mip, int slice, int layers)
+        internal const int MaxColorTargets = 8;
+
+        // The array is immutable while saved stream states can still reference it.
+        internal static void BindColorTargets(ulong[] colors, ulong depth, int mip, int slice, int layers)
         {
             s_State.Color = colors[0];
             s_State.Colors = colors;
@@ -358,8 +360,8 @@ namespace Unbound.Runtime
             s_State.Layers = layers;
             s_State.Viewport = new Rect(0, 0, float.MaxValue, float.MaxValue);
             U8(SetTargetsOp);
-            U32((uint)Math.Min(colors.Length, 8));
-            for (int i = 0; i < colors.Length && i < 8; i++) U64(colors[i]);
+            U32((uint)Math.Min(colors.Length, MaxColorTargets));
+            for (int i = 0; i < colors.Length && i < MaxColorTargets; i++) U64(colors[i]);
             U64(depth);
             I32(mip);
             I32(Math.Max(slice, 0));

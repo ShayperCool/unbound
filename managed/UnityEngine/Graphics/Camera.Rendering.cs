@@ -47,6 +47,7 @@ namespace UnityEngine
 
         RenderBuffer[] m_TargetColorBuffers;
         RenderBuffer m_TargetDepthBuffer;
+        ulong[] m_SetupColorHandles;
 
         /// <summary>Renders into a render texture's color and depth buffers instead of the target
         /// texture (which becomes none); the viewport follows the buffers' size.</summary>
@@ -73,9 +74,40 @@ namespace UnityEngine
             if (m_TargetColorBuffers == null || BufferTarget == null) return null;
             var colors = new ulong[m_TargetColorBuffers.Length];
             for (int i = 0; i < colors.Length; i++) colors[i] = m_TargetColorBuffers[i].Handle;
+            return (colors, TargetDepthHandle(BufferTarget));
+        }
+
+        ulong TargetDepthHandle(RenderTexture color)
+        {
             var depth = m_TargetDepthBuffer.Texture;
-            ulong depthHandle = depth == null ? GfxStream.NoTexture : depth == BufferTarget ? 0 : depth.EnsureCreated();
-            return (colors, depthHandle);
+            return depth == null ? GfxStream.NoTexture : depth == color ? 0 : depth.EnsureCreated();
+        }
+
+        void BindSetupTargets()
+        {
+            var color = BufferTarget;
+            if (color == null)
+            {
+                var target = targetTexture;
+                RenderTexture.active = target != null ? target : null;
+                return;
+            }
+            RenderTexture.SetActiveQuietly(color);
+            ulong depth = TargetDepthHandle(color);
+            int layers = GfxStream.LayersOf(color);
+            int count = Math.Min(m_TargetColorBuffers.Length, GfxStream.MaxColorTargets);
+            if (count == 1)
+            {
+                GfxStream.SetTarget(m_TargetColorBuffers[0].Handle, depth, layers: layers);
+                return;
+            }
+
+            Span<ulong> handles = stackalloc ulong[count];
+            for (int i = 0; i < count; i++) handles[i] = m_TargetColorBuffers[i].Handle;
+            // Saved stream state can still refer to the old attachments while this camera rebinds.
+            if (m_SetupColorHandles == null || !handles.SequenceEqual(m_SetupColorHandles))
+                m_SetupColorHandles = handles.ToArray();
+            GfxStream.BindColorTargets(m_SetupColorHandles, depth, 0, 0, layers);
         }
 
         /// <summary>Renders as <see cref="Render"/> does, but leaves the camera's target active

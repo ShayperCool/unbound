@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Unbound.Runtime;
 using UnityEngine.Rendering;
 using Xunit;
 
@@ -50,6 +51,47 @@ namespace UnityEngine.Tests
             {
                 Camera.Internal_SetCurrent(previous);
                 if (selected != null) Object.DestroyImmediate(selected);
+            }
+        }
+
+        [Fact]
+        public void SetupCurrentReusesUnchangedColorAttachmentsAndPreservesSavedBindings()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+            var saved = GfxStream.Current;
+            var previous = Camera.current;
+            var active = RenderTexture.ActiveTarget;
+            var projection = Immediate.Projection;
+            var view = Immediate.ModelView;
+            var camera = new GameObject("Buffer selection camera").AddComponent<Camera>();
+            var first = new RenderTexture(8, 8, 16);
+            var second = new RenderTexture(8, 8, 0);
+            var replacement = new RenderTexture(8, 8, 0);
+            try
+            {
+                camera.SetTargetBuffers(new[] { first.colorBuffer, second.colorBuffer }, first.depthBuffer);
+                Camera.SetupCurrent(camera);
+                var firstBinding = GfxStream.Current.Colors;
+                Assert.Equal(second.EnsureCreated(), firstBinding[1]);
+                Camera.SetupCurrent(camera);
+                Assert.Same(firstBinding, GfxStream.Current.Colors);
+                camera.SetTargetBuffers(new[] { first.colorBuffer, replacement.colorBuffer }, first.depthBuffer);
+                Camera.SetupCurrent(camera);
+                Assert.Equal(replacement.EnsureCreated(), GfxStream.Current.Colors[1]);
+                Assert.Equal(second.EnsureCreated(), firstBinding[1]);
+            }
+            finally
+            {
+                Camera.Internal_SetCurrent(previous);
+                RenderTexture.SetActiveQuietly(active);
+                Immediate.Projection = projection;
+                Immediate.ModelView = view;
+                GfxStream.Restore(saved);
+                UnityEngine.Object.DestroyImmediate(camera.gameObject);
+                UnityEngine.Object.DestroyImmediate(first);
+                UnityEngine.Object.DestroyImmediate(second);
+                UnityEngine.Object.DestroyImmediate(replacement);
             }
         }
 
