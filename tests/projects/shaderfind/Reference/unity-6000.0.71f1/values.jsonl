@@ -1,0 +1,71 @@
+{"k":"builtin_public/Standard","v":["found","Standard"]}
+{"k":"builtin_public/Standard (Specular setup)","v":["found","Standard (Specular setup)"]}
+{"k":"builtin_public/Unlit/Color","v":["found","Unlit/Color"]}
+{"k":"builtin_public/Unlit/Texture","v":["found","Unlit/Texture"]}
+{"k":"builtin_public/Unlit/Transparent","v":["found","Unlit/Transparent"]}
+{"k":"builtin_public/UI/Default","v":["found","UI/Default"]}
+{"k":"builtin_public/UI/Default Font","v":["found","UI/Default Font"]}
+{"k":"builtin_public/Sprites/Default","v":["found","Sprites/Default"]}
+{"k":"builtin_public/Sprites/Mask","v":["found","Sprites/Mask"]}
+{"k":"builtin_public/Sprites/Diffuse","v":["found","Sprites/Diffuse"]}
+{"k":"builtin_public/GUI/Text Shader","v":["found","GUI/Text Shader"]}
+{"k":"builtin_public/Skybox/Procedural","v":["found","Skybox/Procedural"]}
+{"k":"builtin_public/Skybox/Cubemap","v":["found","Skybox/Cubemap"]}
+{"k":"builtin_public/Particles/Standard Unlit","v":["found","Particles/Standard Unlit"]}
+{"k":"builtin_public/Particles/Standard Surface","v":["found","Particles/Standard Surface"]}
+{"k":"builtin_public/Legacy Shaders/Diffuse","v":["found","Legacy Shaders/Diffuse"]}
+{"k":"builtin_public/Mobile/Diffuse","v":["found","Mobile/Diffuse"]}
+{"k":"builtin_public/Nature/SpeedTree8","v":["found","Nature/SpeedTree8"]}
+{"k":"builtin_public/Nature/SpeedTree9","v":["found","Nature/SpeedTree9"]}
+{"k":"builtin_hidden/Hidden/InternalErrorShader","v":["found","Hidden/InternalErrorShader"]}
+{"k":"builtin_hidden/Hidden/Internal-Colored","v":["found","Hidden/Internal-Colored"]}
+{"k":"builtin_hidden/Hidden/Internal-Clear","v":["null",""]}
+{"k":"builtin_hidden/Hidden/Internal-Loading","v":["found","Hidden/Internal-Loading"]}
+{"k":"builtin_hidden/Hidden/FrameDebuggerRenderTargetDisplay","v":["found","Hidden/FrameDebuggerRenderTargetDisplay"]}
+{"k":"builtin_hidden/Hidden/BlitCopy","v":["found","Hidden/BlitCopy"]}
+{"k":"builtin_hidden/Hidden/BlitCopyDepth","v":["found","Hidden/BlitCopyDepth"]}
+{"k":"builtin_hidden/Hidden/BlitCopyWithDepth","v":["found","Hidden/BlitCopyWithDepth"]}
+{"k":"builtin_hidden/Hidden/Internal-UIRDefault","v":["found","Hidden/Internal-UIRDefault"]}
+{"k":"builtin_hidden/Hidden/Internal-UIRDefaultWorld","v":["found","Hidden/Internal-UIRDefaultWorld"]}
+{"k":"builtin_hidden/Hidden/Internal-ScreenSpaceShadows","v":["found","Hidden/Internal-ScreenSpaceShadows"]}
+{"k":"builtin_hidden/Hidden/Internal-StencilWrite","v":["found","Hidden/Internal-StencilWrite"]}
+{"k":"builtin_hidden/Hidden/Internal-DepthNormalsTexture","v":["found","Hidden/Internal-DepthNormalsTexture"]}
+{"k":"builtin_hidden/Hidden/Internal-DeferredShading","v":["found","Hidden/Internal-DeferredShading"]}
+{"k":"builtin_hidden/Hidden/Internal-DeferredReflections","v":["found","Hidden/Internal-DeferredReflections"]}
+{"k":"builtin_hidden/Hidden/Internal-MotionVectors","v":["found","Hidden/Internal-MotionVectors"]}
+{"k":"builtin_hidden/Hidden/CubeBlend","v":["found","Hidden/CubeBlend"]}
+{"k":"builtin_hidden/Hidden/CubeBlur","v":["found","Hidden/CubeBlur"]}
+{"k":"builtin_hidden/Hidden/CubeCopy","v":["found","Hidden/CubeCopy"]}
+{"k":"builtin_hidden/Hidden/VideoDecode","v":["found","Hidden/VideoDecode"]}
+{"k":"builtin_hidden/Hidden/VideoComposite","v":["found","Hidden/VideoComposite"]}
+{"k":"builtin_hidden/Hidden/TerrainEngine/BillboardTree","v":["found","Hidden/TerrainEngine/BillboardTree"]}
+{"k":"builtin_hidden/Hidden/Internal-GUITexture","v":["found","Hidden/Internal-GUITexture"]}
+{"k":"builtin_hidden/Hidden/Internal-GUITextureClip","v":["found","Hidden/Internal-GUITextureClip"]}
+{"k":"builtin_hidden/Hidden/Internal-GUITextureClipText","v":["found","Hidden/Internal-GUITextureClipText"]}
+{"k":"builtin_hidden/Hidden/Internal-GUITextureBlit","v":["found","Hidden/Internal-GUITextureBlit"]}
+{"k":"builtin_hidden/Hidden/Internal-GUIRoundedRect","v":["found","Hidden/Internal-GUIRoundedRect"]}
+{"k":"builtin_hidden/Hidden/Internal-GUIRoundedRectWithColorPerBorder","v":["found","Hidden/Internal-GUIRoundedRectWithColorPerBorder"]}
+{"k":"builtin_hidden/Hidden/Internal-UIE-ColorConversionBlit","v":["found","Hidden/Internal-UIE-ColorConversionBlit"]}
+{"k":"editor_only/Hidden/Preview Color2D","v":["null",""]}
+{"k":"editor_only/Hidden/Preview Alpha","v":["null",""]}
+{"k":"editor_only/Hidden/Preview Transparent","v":["null",""]}
+{"k":"editor_only/Hidden/Preview Encoded Normals","v":["null",""]}
+{"k":"editor_only/Hidden/Editor Gizmo","v":["null",""]}
+{"k":"editor_only/Hidden/Editor Gizmo Lit","v":["null",""]}
+{"k":"editor_only/Hidden/OpaqueSelection","v":["null",""]}
+{"k":"editor_only/Hidden/SceneViewSelectedOutline","v":["null",""]}
+{"k":"editor_only/Hidden/Internal-GUIButton","v":["null",""]}
+{"k":"missing/Hidden/DoesNotExist","v":["null",""]}
+{"k":"missing/Hidden/Unbound/Masked/Hidden/Internal-UIRDefault","v":["null",""]}
+{"k":"missing/Hidden/Preview Fake","v":["null",""]}
+{"k":"missing/DoesNotExist","v":["null",""]}
+{"k":"missing/","v":["null",""]}
+{"k":"non_shader_builtin/Cube","v":["null",""]}
+{"k":"non_shader_builtin/Default-Material","v":["null",""]}
+{"k":"non_shader_builtin/GameSkin","v":["null",""]}
+{"k":"non_shader_builtin/LegacyRuntime","v":["null",""]}
+{"k":"non_shader_builtin/UISprite","v":["null",""]}
+{"k":"non_shader_builtin/Checkmark","v":["null",""]}
+{"k":"project/Hidden/Probe/CustomHidden","v":["found","Hidden/Probe/CustomHidden"]}
+{"k":"project/custom_prop","v":true}
+{"k":"complete","v":true}
