@@ -148,6 +148,9 @@ namespace Unbound.Runtime
         internal const string MissingPrefabName = "m_UnboundMissingPrefabName";
         /// <summary>The PrefabInstance field naming such an instance's root GameObject.</summary>
         internal const string MissingPrefabRoot = "m_UnboundMissingPrefabRoot";
+        /// <summary>The GameObject field listing each PrefabInstance layer's m_AddedComponents
+        /// references (innermost first), used to resolve conflicting unique components.</summary>
+        internal const string AddedComponentLayers = "m_UnboundAddedComponentLayers";
 
         static readonly ConditionalWeakTable<Object, PrefabLink> s_Links = new ConditionalWeakTable<Object, PrefabLink>();
 

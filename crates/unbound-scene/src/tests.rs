@@ -851,3 +851,84 @@ Transform:
     assert_eq!(ops[3].get("index").unwrap().as_i64(), Some(2));
     assert_eq!(ops[3].get("value").unwrap().as_i64(), Some(777));
 }
+
+#[test]
+fn added_component_layers_record_nested_additions_and_prune_removals() {
+    let base_guid = Guid::parse("0000000000000000000000000000abcd").unwrap();
+    let variant_guid = Guid::parse("0000000000000000000000000000beef").unwrap();
+    let variant = "%YAML 1.1
+--- !u!1001 &60
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: 100, guid: 0000000000000000000000000000abcd, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 610}
+    - targetCorrespondingSourceObject: {fileID: 100, guid: 0000000000000000000000000000abcd, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 611}
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000abcd, type: 3}
+--- !u!114 &610
+MonoBehaviour:
+  m_GameObject: {fileID: 600}
+--- !u!114 &611
+MonoBehaviour:
+  m_GameObject: {fileID: 600}
+--- !u!1 &600 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 100, guid: 0000000000000000000000000000abcd, type: 3}
+  m_PrefabInstance: {fileID: 60}
+";
+    let scene = "%YAML 1.1
+--- !u!1001 &70
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications: []
+    m_RemovedComponents:
+    - {fileID: 611, guid: 0000000000000000000000000000beef, type: 3}
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: 600, guid: 0000000000000000000000000000beef, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 720}
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000beef, type: 3}
+--- !u!114 &720
+MonoBehaviour:
+  m_GameObject: {fileID: 700}
+--- !u!1 &700 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 600, guid: 0000000000000000000000000000beef, type: 3}
+  m_PrefabInstance: {fileID: 70}
+";
+    let fixture = Fixture(
+        [
+            (base_guid, parse_documents(PREFAB).unwrap()),
+            (variant_guid, parse_documents(variant).unwrap()),
+        ]
+        .into(),
+    );
+    let docs = flatten(&parse_documents(scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    let go = docs.iter().find(|d| d.file_id == 700).unwrap();
+    let layers: Vec<Vec<i64>> = go
+        .body
+        .get(ADDED_COMPONENT_LAYERS)
+        .unwrap()
+        .as_seq()
+        .unwrap()
+        .iter()
+        .map(|layer| {
+            layer
+                .as_seq()
+                .unwrap()
+                .iter()
+                .map(|r| r.path("fileID").unwrap().as_i64().unwrap())
+                .collect()
+        })
+        .collect();
+    // Layer 0 is the variant's surviving added component (611 was pruned by m_RemovedComponents);
+    // layer 1 is the scene's own added component.
+    assert_eq!(layers, vec![vec![70 ^ 610], vec![720]]);
+}

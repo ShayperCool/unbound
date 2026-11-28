@@ -246,6 +246,11 @@ pub const MISSING_PREFAB_NAME: &str = "m_UnboundMissingPrefabName";
 /// [`MISSING_PREFAB_NAME`]): the scene load names a missing prefab after its first instance in
 /// hierarchy order.
 pub const MISSING_PREFAB_ROOT: &str = "m_UnboundMissingPrefabRoot";
+/// The Unbound-only field on a flattened GameObject recording each `PrefabInstance` layer's
+/// `m_AddedComponents` (a sequence of sequences of `{fileID: ...}` references, innermost first):
+/// the managed loader uses it to resolve conflicting unique / `[DisallowMultipleComponent]`
+/// components added over a prefab (Unity 6000.0.71f1, tests/projects/prefabdupcomp).
+pub const ADDED_COMPONENT_LAYERS: &str = "m_UnboundAddedComponentLayers";
 /// Property paths whose first modification names the instance's root Transform.
 const ROOT_TRANSFORM_PROPERTIES: [&str; 3] = [
     "m_LocalPosition",
@@ -575,6 +580,7 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
         for d in objects.iter_mut() {
             prune_refs(&mut d.body, "m_Component", "component", &removed);
             prune_list(&mut d.body, "m_Children", &removed);
+            prune_added_component_layers(&mut d.body, &removed);
         }
     }
 
@@ -620,9 +626,21 @@ fn apply_instance(objects: &mut Vec<Document>, modification: &Value, map_id: &dy
             )
         })
         .collect();
+    let mut added_by_target: HashMap<i64, Vec<i64>> = HashMap::new();
     for (target, added, at) in added_components {
         if let Some(go) = objects.iter_mut().find(|d| d.file_id == target) {
             insert_ref(&mut go.body, "m_Component", Some("component"), added, at);
+            if added != 0 {
+                let layer = added_by_target.entry(target).or_default();
+                if !layer.contains(&added) {
+                    layer.push(added);
+                }
+            }
+        }
+    }
+    for (target, layer) in added_by_target {
+        if let Some(go) = objects.iter_mut().find(|d| d.file_id == target) {
+            append_added_component_layer(&mut go.body, &layer);
         }
     }
 }
@@ -669,6 +687,37 @@ fn prune_refs(body: &mut Value, list: &str, key: &str, removed: &HashSet<i64>) {
 fn prune_list(body: &mut Value, list: &str, removed: &HashSet<i64>) {
     if let Some(Value::Seq(items)) = body.as_map_mut().and_then(|m| m.get_mut(list)) {
         items.retain(|item| !removed.contains(&file_id(Some(item))));
+    }
+}
+
+fn append_added_component_layer(body: &mut Value, layer: &[i64]) {
+    if layer.is_empty() {
+        return;
+    }
+    let Some(map) = body.as_map_mut() else { return };
+    if map.get(ADDED_COMPONENT_LAYERS).is_none() {
+        map.insert(ADDED_COMPONENT_LAYERS, Value::Seq(Vec::new()));
+    }
+    if let Some(Value::Seq(layers)) = map.get_mut(ADDED_COMPONENT_LAYERS) {
+        layers.push(Value::Seq(layer.iter().copied().map(object_ref).collect()));
+    }
+}
+
+fn prune_added_component_layers(body: &mut Value, removed: &HashSet<i64>) {
+    let Some(map) = body.as_map_mut() else { return };
+    let empty = if let Some(Value::Seq(layers)) = map.get_mut(ADDED_COMPONENT_LAYERS) {
+        for layer in layers.iter_mut() {
+            if let Value::Seq(items) = layer {
+                items.retain(|item| !removed.contains(&file_id(Some(item))));
+            }
+        }
+        layers.retain(|layer| !matches!(layer, Value::Seq(items) if items.is_empty()));
+        layers.is_empty()
+    } else {
+        return;
+    };
+    if empty {
+        map.remove(ADDED_COMPONENT_LAYERS);
     }
 }
 
