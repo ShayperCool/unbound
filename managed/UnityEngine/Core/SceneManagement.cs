@@ -844,13 +844,14 @@ namespace UnityEngine.SceneManagement
 
         /// <summary>Loads a scene by path, also one outside the build settings (as the Editor can);
         /// <paramref name="playModeEntry"/>: the scene Play mode starts with.</summary>
-        internal static Scene LoadPath(string path, bool playModeEntry = false, SceneData prepared = null)
+        internal static Scene LoadPath(string path, bool playModeEntry = false, SceneData prepared = null, bool additive = false)
         {
             int buildIndex = SceneUtility.GetBuildIndexByScenePath(path);
             var data = prepared != null && SceneRegistry.Get(prepared.Handle) == prepared
                 ? prepared : SceneRegistry.Create(Path.GetFileNameWithoutExtension(path), path, buildIndex);
             data.OpenedInEditor = true;
-            Perform(data, new LoadSceneParameters(LoadSceneMode.Single), playModeEntry ? PlayModeEntry : null);
+            Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single),
+                playModeEntry ? PlayModeEntry : null);
             return new Scene(data.Handle);
         }
 

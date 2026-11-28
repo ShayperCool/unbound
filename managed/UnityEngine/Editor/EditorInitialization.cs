@@ -74,6 +74,7 @@ namespace UnityEditor
                     EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingEditMode);
                     // [InitializeOnEnterPlayMode] runs as Play mode is entered, as on the reload path.
                     EnterPlayModeMethodsKeepingTheDomain();
+                    EditorSession.RememberInitialVirtualPlayerEditScenes();
                     // Then the Edit-mode start ends (matches the Unity 6000.0.71f1 Editor,
                     // tests/projects/scenereloadoff domain.events, both.events).
                     EditorSession.EndEditModeStart();
@@ -86,7 +87,11 @@ namespace UnityEditor
             EditorSession.BeginEnteringPlayMode();
             // Play mode's atlases are packed before its domain loads.
             UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
-            try { LoadEditorDomain(enteringPlayMode: true, startScene); }
+            try
+            {
+                LoadEditorDomain(enteringPlayMode: true, startScene);
+                EditorSession.RememberInitialVirtualPlayerEditScenes();
+            }
             finally { EditorSession.EndEnteringPlayMode(); }
         }
 

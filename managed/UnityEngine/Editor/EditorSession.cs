@@ -141,11 +141,10 @@ namespace Unbound.Runtime
 
         static SceneSetup[] s_VirtualPlayerEditScenes;
 
-        internal static void RememberVirtualPlayerStartScene(string path)
+        internal static void RememberInitialVirtualPlayerEditScenes()
         {
-            if (!VirtualPlayerActivation.SynchronizesPlayMode) return;
-            s_VirtualPlayerEditScenes = string.IsNullOrEmpty(path) ? null
-                : new[] { new SceneSetup { path = path, isActive = true, isLoaded = true } };
+            if (!RememberVirtualPlayerEditScenes())
+                throw new InvalidOperationException("Save the open Edit-mode scenes before starting virtual players.");
         }
 
         static bool RememberVirtualPlayerEditScenes()
@@ -176,6 +175,7 @@ namespace Unbound.Runtime
             BeginEnteringPlayMode();
             bool keep;
             List<(SceneData Scene, List<YDocument> Documents)> reloads = null;
+            var virtualScenes = s_VirtualPlayerEditScenes;
             try
             {
                 UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
@@ -183,6 +183,8 @@ namespace Unbound.Runtime
                 EditorInitialization.EnterPlayModeMethodsKeepingTheDomain();
                 keep = KeepsScenesForPlay;
                 if (keep) StopOpenScenesForPlay();
+                else if (virtualScenes is { Length: > 0 })
+                    foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
                 else if (ReloadsOpenScenesForPlay) reloads = PrepareOpenSceneReloads();
             }
             finally { EndEnteringPlayMode(); }
@@ -235,7 +237,9 @@ namespace Unbound.Runtime
                         foreach (var roots in reloadedRoots.Values)
                             foreach (var root in roots) root.m_AwaitingSceneAwake = false;
                 }
-                PlayOpenScenes(reloaded: !keep, reloadedRoots);
+                if (!keep && virtualScenes is { Length: > 0 })
+                    EditorSceneManager.OpenSceneSetup(virtualScenes, playModeEntry: true);
+                else PlayOpenScenes(reloaded: !keep, reloadedRoots);
             }
             finally
             {
@@ -298,9 +302,13 @@ namespace Unbound.Runtime
                 return;
             }
             s_EditModeStartRoots = null;
-            // Roots a scene load keeps (DontSaveInEditor, as an [ExecuteAlways] script's helper
-            // object) stay: the reload moves them out of the scene, as for any Single load.
-            foreach (var root in roots)
+            DestroyRootsForReload(roots);
+        }
+
+        static void DestroyRootsForReload(List<GameObject> roots)
+        {
+            // Single load moves the held DontSaveInEditor roots out of the previous scene.
+            foreach (var root in roots.ToArray())
                 if (root != null && !SceneManagerInternal.KeptBySingleLoad(root)) Object.DestroyImmediate(root);
         }
 
@@ -1341,7 +1349,7 @@ namespace Unbound.Runtime
             }
             else SceneRegistry.ResetToUntitled();
             // The unpause subscriber observes the Edit scene (tests/projects/mppmclones).
-            if (VirtualPlayerActivation.SynchronizesPlayMode) EditorApplication.ClearPlayModePause();
+            if (Compat.EditorPauseEventsMeasured) EditorApplication.ClearPlayModePause();
             EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.EnteredEditMode);
         }
 

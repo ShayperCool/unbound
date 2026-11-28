@@ -389,7 +389,11 @@ namespace Unbound.Runtime
         internal static void BootEditMode(string firstScene)
         {
             s_MainThreadId = Thread.CurrentThread.ManagedThreadId;
-            if (UnityEditor.VirtualPlayerActivation.SynchronizesPlayMode) LoadNativePlugins();
+            if (UnityEditor.VirtualPlayerActivation.SynchronizesPlayMode)
+            {
+                LoadNativePlugins();
+                PrepareEditorPipelineTag();
+            }
             SynchronizationContext.SetSynchronizationContext(MainThreadContext.Instance);
             FrameBuilder.EnsureRegistered();
             AssetImporters.EnsureRegistered();
@@ -447,14 +451,12 @@ namespace Unbound.Runtime
             CanvasSystem.EnsureRegistered();
             // UnityGUI draws after the overlay canvases.
             GuiDispatch.EnsureRegistered();
-            try { UnityEngine.Rendering.RenderPipelineManager.ActivateConfiguredPipelineTag(); }
-            catch (Exception e) { Debug.LogException(e); }
+            PrepareEditorPipelineTag();
             // Play mode runs inside the Editor: its editor code prepares Play mode first.
             UnityEditor.EditorInitialization.BeforePlayMode(initialScene);
             if (s_QuitRequested) return;
             // Activate any Multiplayer Play Mode virtual players requested via --virtual-player.
             UnityEditor.VirtualPlayerActivation.ActivateRequested();
-            EditorSession.RememberVirtualPlayerStartScene(firstScene);
             // Each Play mode is an analytics session, counted in the project's preferences.
             UnityEngine.Analytics.AnalyticsSessionInfo.BeginPlaySession();
             UnityEngine.Time.PlayStarting();
@@ -490,6 +492,12 @@ namespace Unbound.Runtime
         {
             NativePlugins.Boot();
             NativePlugins.Preload(GameDomain.PreloadedNativePlugins);
+        }
+
+        static void PrepareEditorPipelineTag()
+        {
+            try { UnityEngine.Rendering.RenderPipelineManager.ActivateConfiguredPipelineTag(); }
+            catch (Exception e) { Debug.LogException(e); }
         }
 
         /// <summary>Entering Play mode, after the first scene's objects woke up and before the

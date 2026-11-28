@@ -403,7 +403,7 @@ namespace UnityEditor.SceneManagement
             sceneManagerSetupRestored?.Invoke(SceneRegistry.Loaded.Select(s => new Scene(s.Handle)).ToArray());
         }
 
-        internal static void OpenSceneSetup(SceneSetup[] value)
+        internal static void OpenSceneSetup(SceneSetup[] value, bool playModeEntry = false)
         {
             if (value == null || value.Length == 0) throw new ArgumentException("Scene Manager Setup cannot be empty.", nameof(value));
             Scene active = default;
@@ -412,7 +412,9 @@ namespace UnityEditor.SceneManagement
             {
                 Scene scene;
                 if (!string.IsNullOrEmpty(setup.path) && System.IO.File.Exists(System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, setup.path)))
-                    scene = SceneManagerInternal.OpenPath(setup.path, !first);
+                    scene = playModeEntry
+                        ? SceneManagerInternal.LoadPath(setup.path, playModeEntry: true, additive: !first)
+                        : SceneManagerInternal.OpenPath(setup.path, !first);
                 else
                     scene = SceneManagerInternal.NewEmpty(!first);
                 first = false;
