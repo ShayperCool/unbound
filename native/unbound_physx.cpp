@@ -686,8 +686,14 @@ PxFilterFlags shader( PxFilterObjectAttributes attributes0, PxFilterData data0, 
 		pairFlags = PxPairFlag::eTRIGGER_DEFAULT;
 		return ( data0.word2 | data1.word2 ) & FlagIgnores ? PxFilterFlag::eCALLBACK : PxFilterFlag::eDEFAULT;
 	}
-	bool moving0 = PxGetFilterObjectType( attributes0 ) == PxFilterObjectType::eRIGID_DYNAMIC && !PxFilterObjectIsKinematic( attributes0 );
-	bool moving1 = PxGetFilterObjectType( attributes1 ) == PxFilterObjectType::eRIGID_DYNAMIC && !PxFilterObjectIsKinematic( attributes1 );
+	auto moving = []( PxFilterObjectAttributes attributes )
+	{
+		const auto type = PxGetFilterObjectType( attributes );
+		return type == PxFilterObjectType::eARTICULATION ||
+			( type == PxFilterObjectType::eRIGID_DYNAMIC && !PxFilterObjectIsKinematic( attributes ) );
+	};
+	bool moving0 = moving( attributes0 );
+	bool moving1 = moving( attributes1 );
 	pairFlags = PxPairFlag::eDETECT_DISCRETE_CONTACT | PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_LOST |
 				PxPairFlag::eNOTIFY_TOUCH_PERSISTS;
 	if ( ( data0.word2 | data1.word2 ) & FlagContactReports )
@@ -1287,9 +1293,10 @@ UA3_API void ua3_world_step( uint32_t id, float timeStep, int subStepCount )
     }
     // Unity retains removal reports while there is no rigid body in the scene.
     // Preserve the actual SDK reports and append the next fetched batch in order.
-    world->deferredContactReports = world->scene->getNbActors( PxActorTypeFlag::eRIGID_DYNAMIC ) == 0;
+    world->deferredContactReports = world->articulations.empty() &&
+        world->scene->getNbActors( PxActorTypeFlag::eRIGID_DYNAMIC ) == 0;
 	world->broken.clear();
-	if ( world->deferIdleScene && world->scene->getNbActors(
+	if ( world->deferIdleScene && world->articulations.empty() && world->scene->getNbActors(
 		PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC ) == 0 ) return;
 	update_vehicles( world, timeStep );
 	world->scene->simulate( timeStep );
@@ -2067,7 +2074,12 @@ uint64_t attach( uint64_t bodyId, const ua3_shape_def* def, const PxGeometry& ge
 	shape->setQueryFilterData( query_data( static_cast<PxU32>( def->categoryBits ), actor, def->isSensor != 0 ) );
 	if ( !retained || transfer )
 	{
-		actor->attachShape( *shape );
+		if ( !actor->attachShape( *shape ) )
+		{
+			forget_shape( world_of_actor( previousActor ), shape );
+			shape->release();
+			return 0;
+		}
 		shape->release(); // the actor holds it
 	}
 	else if ( filter_changed( before, shape->getSimulationFilterData() ) )
