@@ -7645,7 +7645,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] internal static global::UnityEngine.Material s_GUITextureBlit2SRGBMaterial;
         [global::Unbound.Stub] internal static global::UnityEngine.Material s_GUITextureBlitSceneGUI;
-        [global::Unbound.Stub] internal static int s_FontIsBold;
         [global::Unbound.Stub] internal static int s_LastControlID;
         [global::Unbound.Stub] internal static readonly global::UnityEditor.StyleSheets.SVC<global::UnityEngine.Color> kViewBackgroundColor;
         [global::Unbound.Stub] internal static global::UnityEditor.SliderLabels sliderLabels;
@@ -7706,8 +7705,6 @@ namespace UnityEditor
         [global::System.Obsolete("LookLikeControls and LookLikeInspector modes are deprecated.")] [global::Unbound.Stub] public static void LookLikeInspector() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LookLikeInspector"); }
         [global::Unbound.Stub] internal static void SkinChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.SkinChanged"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Rect DragZoneRect(global::UnityEngine.Rect position, bool hasLabel = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.DragZoneRect"); return default; }
-        [global::Unbound.Stub] internal static void SetBoldDefaultFont(bool isBold) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.SetBoldDefaultFont"); }
-        [global::Unbound.Stub] internal static bool GetBoldDefaultFont() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetBoldDefaultFont"); return default; }
         [global::Unbound.Stub] internal static void DrawRegionSwatch(global::UnityEngine.Rect position, global::UnityEditor.SerializedProperty property, global::UnityEditor.SerializedProperty property2, global::UnityEngine.Color color, global::UnityEngine.Color bgColor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.DrawRegionSwatch"); }
         [global::Unbound.Stub] public static void DrawCurveSwatch(global::UnityEngine.Rect position, global::UnityEngine.AnimationCurve curve, global::UnityEditor.SerializedProperty property, global::UnityEngine.Color color, global::UnityEngine.Color bgColor, global::UnityEngine.Color topFillColor, global::UnityEngine.Color bottomFillColor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.DrawCurveSwatch"); }
         [global::Unbound.Stub] public static void DrawCurveSwatch(global::UnityEngine.Rect position, global::UnityEngine.AnimationCurve curve, global::UnityEditor.SerializedProperty property, global::UnityEngine.Color color, global::UnityEngine.Color bgColor, global::UnityEngine.Color topFillColor, global::UnityEngine.Color bottomFillColor, global::UnityEngine.Rect curveRanges) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.DrawCurveSwatch"); }
@@ -7769,11 +7766,8 @@ namespace UnityEditor
     }
     unsafe partial class EditorMaterialUtility
     {
-        [global::Unbound.Stub] public static void ResetDefaultTextures(global::UnityEngine.Material material, bool overrideSetTextures) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.ResetDefaultTextures"); }
         [global::Unbound.Stub] public static bool IsBackgroundMaterial(global::UnityEngine.Material material) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.IsBackgroundMaterial"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Texture GetShaderDefaultTexture(global::UnityEngine.Shader shader, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.GetShaderDefaultTexture"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.GUID GetMaterialParentFromFile(string assetPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.GetMaterialParentFromFile"); return default; }
-        internal static bool disableApplyMaterialPropertyDrawers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.disableApplyMaterialPropertyDrawers"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorMaterialUtility.disableApplyMaterialPropertyDrawers"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class EditorPluginImporterExtension : global::UnityEditor.Modules.DefaultPluginImporterExtension
@@ -10840,10 +10834,6 @@ namespace UnityEditor
             [global::Unbound.Stub] public Styles() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IHVImageFormatImporterInspector.Styles.ctor"); }
         }
     }
-    unsafe partial interface IHasCustomMenu
-    {
-        [global::Unbound.Stub] void AddItemsToMenu(global::UnityEditor.GenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IHasCustomMenu.AddItemsToMenu"); }
-    }
     internal unsafe partial interface IHierarchyProperty
     {
         void Reset();
@@ -11422,7 +11412,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static global::System.Collections.Generic.List<global::UnityEditor.InspectorWindow> GetInspectors() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetInspectors"); return new global::System.Collections.Generic.List<global::UnityEditor.InspectorWindow>(); }
         [global::Unbound.Stub] internal static void RedrawFromNative() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.RedrawFromNative"); }
         [global::Unbound.Stub] internal static global::UnityEditor.InspectorWindow[] GetAllInspectorWindows() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetAllInspectorWindows"); return global::System.Array.Empty<global::UnityEditor.InspectorWindow>(); }
-        [global::Unbound.Stub] public override void AddItemsToMenu(global::UnityEditor.GenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.AddItemsToMenu"); }
         [global::Unbound.Stub] protected override void RefreshTitle() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.RefreshTitle"); }
         [global::Unbound.Stub] protected override void UpdateWindowObjectNameTitle() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.UpdateWindowObjectNameTitle"); }
         [global::Unbound.Stub] protected override void CreateTracker() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.CreateTracker"); }
@@ -13023,16 +13012,10 @@ namespace UnityEditor
     unsafe partial class MaterialEditor
     {
         [global::Unbound.Stub] internal global::UnityEditor.MaterialEditor.ConvertAction convertState;
-        [global::Unbound.Stub] internal static global::UnityEditor.MaterialEditor.MaterialPropertyCallbackFunction contextualPropertyMenu;
-        public const int kMiniTextureFieldLabelIndentLevel = 2;
-        [global::Unbound.Stub] public void SetShader(global::UnityEngine.Shader shader) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.SetShader"); }
-        [global::Unbound.Stub] public void SetShader(global::UnityEngine.Shader newShader, bool registerUndo) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.SetShader"); }
         [global::Unbound.Stub] internal void OnSelectedShaderPopup(object shaderNameObj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.OnSelectedShaderPopup"); }
         [global::Unbound.Stub] internal void ParentField(global::UnityEngine.Rect rect, bool showMixedValue = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.ParentField"); }
         [global::Unbound.Stub] public override void OnInspectorGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.OnInspectorGUI"); }
         [global::Unbound.Stub] internal override void OnAssetStoreInspectorGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.OnAssetStoreInspectorGUI"); }
-        [global::Unbound.Stub] public void PropertiesChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.PropertiesChanged"); }
-        [global::Unbound.Stub] protected virtual void OnShaderChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.OnShaderChanged"); }
         [global::Unbound.Stub] protected override void OnHeaderGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.OnHeaderGUI"); }
         [global::Unbound.Stub] internal override void OnHeaderControlsGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.OnHeaderControlsGUI"); }
         [global::System.Obsolete("Use GetMaterialProperty instead.")] [global::Unbound.Stub] public float GetFloat(string propertyName, out bool hasMixedValue) { hasMixedValue = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetFloat"); return default; }
@@ -13047,14 +13030,6 @@ namespace UnityEditor
         [global::System.Obsolete("Use MaterialProperty instead.")] [global::Unbound.Stub] public global::UnityEngine.Vector2 GetTextureOffset(string propertyName, out bool hasMixedValueX, out bool hasMixedValueY) { hasMixedValueX = default; hasMixedValueY = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetTextureOffset"); return default; }
         [global::System.Obsolete("Use MaterialProperty instead.")] [global::Unbound.Stub] public void SetTextureScale(string propertyName, global::UnityEngine.Vector2 value, int coord) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.SetTextureScale"); }
         [global::System.Obsolete("Use MaterialProperty instead.")] [global::Unbound.Stub] public void SetTextureOffset(string propertyName, global::UnityEngine.Vector2 value, int coord) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.SetTextureOffset"); }
-        [global::Unbound.Stub] internal static int GetVariantCount(global::UnityEngine.Object[] targets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetVariantCount"); return default; }
-        [global::Unbound.Stub] internal static void BeginProperty(global::UnityEngine.MaterialSerializedProperty property, global::UnityEngine.Object[] targets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginProperty"); }
-        [global::Unbound.Stub] internal static void BeginProperty(global::UnityEngine.Rect rect, global::UnityEngine.MaterialSerializedProperty property, global::UnityEngine.Object[] targets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginProperty"); }
-        [global::Unbound.Stub] public static void BeginProperty(global::UnityEditor.SerializedProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginProperty"); }
-        [global::Unbound.Stub] public static void BeginProperty(global::UnityEngine.Rect rect, global::UnityEditor.SerializedProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginProperty"); }
-        [global::Unbound.Stub] public static void BeginProperty(global::UnityEditor.MaterialProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginProperty"); }
-        [global::Unbound.Stub] public static void BeginProperty(global::UnityEngine.Rect rect, global::UnityEditor.MaterialProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginProperty"); }
-        [global::Unbound.Stub] public static void EndProperty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.EndProperty"); }
         [global::Unbound.Stub] public float RangeProperty(global::UnityEditor.MaterialProperty prop, string label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.RangeProperty"); return default; }
         [global::Unbound.Stub] internal float RangePropertyInternal(global::UnityEditor.MaterialProperty prop, global::UnityEngine.GUIContent label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.RangePropertyInternal"); return default; }
         [global::Unbound.Stub] public float RangeProperty(global::UnityEngine.Rect position, global::UnityEditor.MaterialProperty prop, string label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.RangeProperty"); return default; }
@@ -13086,7 +13061,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public bool HelpBoxWithButton(global::UnityEngine.GUIContent messageContent, global::UnityEngine.GUIContent buttonContent) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.HelpBoxWithButton"); return default; }
         [global::Unbound.Stub] public void TextureCompatibilityWarning(global::UnityEditor.MaterialProperty prop) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureCompatibilityWarning"); }
         [global::Unbound.Stub] public global::UnityEngine.Texture TexturePropertyMiniThumbnail(global::UnityEngine.Rect position, global::UnityEditor.MaterialProperty prop, string label, string tooltip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TexturePropertyMiniThumbnail"); return default; }
-        [global::Unbound.Stub] public global::UnityEngine.Rect GetTexturePropertyCustomArea(global::UnityEngine.Rect position) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetTexturePropertyCustomArea"); return default; }
         [global::Unbound.Stub] public global::UnityEngine.Texture TextureProperty(global::UnityEngine.Rect position, global::UnityEditor.MaterialProperty prop, string label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureProperty"); return default; }
         [global::Unbound.Stub] public global::UnityEngine.Texture TextureProperty(global::UnityEngine.Rect position, global::UnityEditor.MaterialProperty prop, global::UnityEngine.GUIContent label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureProperty"); return default; }
         [global::Unbound.Stub] public global::UnityEngine.Texture TextureProperty(global::UnityEngine.Rect position, global::UnityEditor.MaterialProperty prop, string label, bool scaleOffset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureProperty"); return default; }
@@ -13095,12 +13069,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static global::UnityEngine.Vector4 TextureScaleOffsetProperty(global::UnityEngine.Rect position, global::UnityEngine.Vector4 scaleOffset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureScaleOffsetProperty"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.Vector4 TextureScaleOffsetProperty(global::UnityEngine.Rect position, global::UnityEngine.Vector4 scaleOffset, bool partOfTexturePropertyControl) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureScaleOffsetProperty"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Vector4 TextureScaleOffsetProperty(global::UnityEngine.Rect position, global::UnityEngine.Vector4 scaleOffset, int mixedValueMask, bool partOfTexturePropertyControl) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureScaleOffsetProperty"); return default; }
-        [global::Unbound.Stub] public float GetPropertyHeight(global::UnityEditor.MaterialProperty prop) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetPropertyHeight"); return default; }
-        [global::Unbound.Stub] public float GetPropertyHeight(global::UnityEditor.MaterialProperty prop, string label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetPropertyHeight"); return default; }
-        [global::Unbound.Stub] public static float GetDefaultPropertyHeight(global::UnityEditor.MaterialProperty prop) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetDefaultPropertyHeight"); return default; }
-        [global::Unbound.Stub] public void BeginAnimatedCheck(global::UnityEngine.Rect totalPosition, global::UnityEditor.MaterialProperty prop) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginAnimatedCheck"); }
-        [global::Unbound.Stub] public void BeginAnimatedCheck(global::UnityEditor.MaterialProperty prop) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginAnimatedCheck"); }
-        [global::Unbound.Stub] public void EndAnimatedCheck() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.EndAnimatedCheck"); }
         [global::Unbound.Stub] public void ShaderProperty(global::UnityEditor.MaterialProperty prop, string label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.ShaderProperty"); }
         [global::Unbound.Stub] public void ShaderProperty(global::UnityEditor.MaterialProperty prop, global::UnityEngine.GUIContent label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.ShaderProperty"); }
         [global::Unbound.Stub] public void ShaderProperty(global::UnityEditor.MaterialProperty prop, string label, int labelIndent) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.ShaderProperty"); }
@@ -13126,20 +13094,12 @@ namespace UnityEditor
         [global::System.Obsolete("Use TextureProperty with MaterialProperty instead.")] [global::Unbound.Stub] public global::UnityEngine.Texture TextureProperty(string propertyName, string label, global::UnityEditor.ShaderUtil.ShaderPropertyTexDim texDim) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureProperty"); return default; }
         [global::System.Obsolete("Use TextureProperty with MaterialProperty instead.")] [global::Unbound.Stub] public global::UnityEngine.Texture TextureProperty(string propertyName, string label, global::UnityEditor.ShaderUtil.ShaderPropertyTexDim texDim, bool scaleOffset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TextureProperty"); return default; }
         [global::System.Obsolete("Use ShaderProperty that takes MaterialProperty parameter instead.")] [global::Unbound.Stub] public void ShaderProperty(global::UnityEngine.Shader shader, int propertyIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.ShaderProperty"); }
-        [global::Unbound.Stub] public static string[] GetMaterialPropertyNames(global::UnityEngine.Object[] mats) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetMaterialPropertyNames"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static global::UnityEngine.Renderer[] GetAssociatedRenderersFromEditors(global::System.Collections.Generic.IEnumerable<global::UnityEditor.Editor> editors) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetAssociatedRenderersFromEditors"); return global::System.Array.Empty<global::UnityEngine.Renderer>(); }
         [global::Unbound.Stub] public static global::UnityEngine.Renderer PrepareMaterialPropertiesForAnimationMode(global::UnityEditor.MaterialProperty[] properties, bool isMaterialEditable) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.PrepareMaterialPropertiesForAnimationMode"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Renderer PrepareMaterialPropertiesForAnimationMode(global::UnityEditor.MaterialProperty[] properties, global::UnityEngine.Renderer renderer, bool isMaterialEditable) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.PrepareMaterialPropertiesForAnimationMode"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Renderer[] PrepareMaterialPropertiesForAnimationMode(global::UnityEditor.MaterialProperty[] properties, global::UnityEngine.Renderer[] renderers, bool isMaterialEditable) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.PrepareMaterialPropertiesForAnimationMode"); return global::System.Array.Empty<global::UnityEngine.Renderer>(); }
-        [global::Unbound.Stub] public void SetDefaultGUIWidths() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.SetDefaultGUIWidths"); }
         [global::Unbound.Stub] internal override bool GetOptimizedGUIBlock(bool isDirty, bool isVisible, out float height) { height = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetOptimizedGUIBlock"); return default; }
         [global::Unbound.Stub] public bool PropertiesGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.PropertiesGUI"); return default; }
-        [global::Unbound.Stub] internal static void BeginNoApplyMaterialPropertyDrawers() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.BeginNoApplyMaterialPropertyDrawers"); }
-        [global::Unbound.Stub] internal static void EndNoApplyMaterialPropertyDrawers() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.EndNoApplyMaterialPropertyDrawers"); }
-        [global::Unbound.Stub] public static void ApplyMaterialPropertyDrawers(global::UnityEngine.Material material) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.ApplyMaterialPropertyDrawers"); }
-        [global::Unbound.Stub] internal static void ApplyMaterialPropertyDrawersFromNative(global::UnityEngine.Material material) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.ApplyMaterialPropertyDrawersFromNative"); }
-        [global::Unbound.Stub] public static void ApplyMaterialPropertyDrawers(global::UnityEngine.Object[] targets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.ApplyMaterialPropertyDrawers"); }
-        [global::Unbound.Stub] public void RegisterPropertyChangeUndo(string label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.RegisterPropertyChangeUndo"); }
         [global::Unbound.Stub] public override void OnPreviewSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.OnPreviewSettings"); }
         [global::Unbound.Stub] public sealed override global::UnityEngine.Texture2D RenderStaticPreview(string assetPath, global::UnityEngine.Object[] subAssets, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.RenderStaticPreview"); return default; }
         [global::Unbound.Stub] public sealed override bool HasPreviewGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.HasPreviewGUI"); return default; }
@@ -13168,22 +13128,13 @@ namespace UnityEditor
         [global::System.Obsolete("Use TexturePropertyWithHDRColor(GUIContent label, MaterialProperty textureProp, MaterialProperty colorProperty, bool showAlpha)")] [global::Unbound.Stub] public global::UnityEngine.Rect TexturePropertyWithHDRColor(global::UnityEngine.GUIContent label, global::UnityEditor.MaterialProperty textureProp, global::UnityEditor.MaterialProperty colorProperty, global::UnityEditor.ColorPickerHDRConfig hdrConfig, bool showAlpha) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TexturePropertyWithHDRColor"); return default; }
         [global::Unbound.Stub] public global::UnityEngine.Rect TexturePropertyWithHDRColor(global::UnityEngine.GUIContent label, global::UnityEditor.MaterialProperty textureProp, global::UnityEditor.MaterialProperty colorProperty, bool showAlpha) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TexturePropertyWithHDRColor"); return default; }
         [global::Unbound.Stub] public global::UnityEngine.Rect TexturePropertyTwoLines(global::UnityEngine.GUIContent label, global::UnityEditor.MaterialProperty textureProp, global::UnityEditor.MaterialProperty extraProperty1, global::UnityEngine.GUIContent label2, global::UnityEditor.MaterialProperty extraProperty2) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TexturePropertyTwoLines"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Rect GetRightAlignedFieldRect(global::UnityEngine.Rect r) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetRightAlignedFieldRect"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Rect GetLeftAlignedFieldRect(global::UnityEngine.Rect r) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetLeftAlignedFieldRect"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Rect GetFlexibleRectBetweenLabelAndField(global::UnityEngine.Rect r) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetFlexibleRectBetweenLabelAndField"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Rect GetFlexibleRectBetweenFieldAndRightEdge(global::UnityEngine.Rect r) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetFlexibleRectBetweenFieldAndRightEdge"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Rect GetRectAfterLabelWidth(global::UnityEngine.Rect r) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetRectAfterLabelWidth"); return default; }
-        [global::Unbound.Stub] internal static global::System.Type GetTextureTypeFromDimension(global::UnityEngine.Rendering.TextureDimension dim) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.GetTextureTypeFromDimension"); return default; }
-        internal override string targetTitle { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.targetTitle"); return default; } }
         public bool isVisible { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.isVisible"); return default; } }
-        public global::UnityEditor.ShaderGUI customShaderGUI { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.customShaderGUI"); return default; } }
         internal enum ConvertAction
         {
             None = 0,
             Flatten = 1,
             Convert = 2,
         }
-        internal unsafe delegate void MaterialPropertyCallbackFunction(global::UnityEditor.GenericMenu menu, global::UnityEditor.MaterialProperty property, global::UnityEngine.Renderer[] renderers);
         [global::Unbound.Stub]
         internal unsafe partial class ReflectionProbePicker : global::UnityEditor.PopupWindowContent
         {
@@ -13287,14 +13238,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public MaterialPowerSliderDrawer(float power) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialPowerSliderDrawer.ctor"); }
         [global::Unbound.Stub] public override float GetPropertyHeight(global::UnityEditor.MaterialProperty prop, string label, global::UnityEditor.MaterialEditor editor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialPowerSliderDrawer.GetPropertyHeight"); return default; }
         [global::Unbound.Stub] public override void OnGUI(global::UnityEngine.Rect position, global::UnityEditor.MaterialProperty prop, global::UnityEngine.GUIContent label, global::UnityEditor.MaterialEditor editor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialPowerSliderDrawer.OnGUI"); }
-    }
-    unsafe partial class MaterialProperty
-    {
-        [global::Unbound.Stub] internal static void ClearStack() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.ClearStack"); }
-        [global::Unbound.Stub] internal static void BeginProperty(global::UnityEditor.MaterialProperty prop, global::UnityEngine.Object[] targets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.BeginProperty"); }
-        [global::Unbound.Stub] internal static void BeginProperty(global::UnityEngine.MaterialSerializedProperty prop, global::UnityEngine.Object[] targets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.BeginProperty"); }
-        [global::Unbound.Stub] internal static void BeginProperty(global::UnityEngine.Rect totalRect, global::UnityEditor.MaterialProperty prop, global::UnityEngine.MaterialSerializedProperty serializedProp, global::UnityEngine.Object[] targets, float startY = -1f) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.BeginProperty"); }
-        [global::Unbound.Stub] internal static void EndProperty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialProperty.EndProperty"); }
     }
     [global::Unbound.Stub]
     public unsafe abstract partial class MaterialPropertyDrawer
@@ -18355,7 +18298,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void ClearAndRebuildAll() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.ClearAndRebuildAll"); }
         [global::Unbound.Stub] internal void ClearEditorsAndRebuild() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.ClearEditorsAndRebuild"); }
         [global::Unbound.Stub] public virtual void AddDebugItemsToMenu(global::UnityEditor.GenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.AddDebugItemsToMenu"); }
-        [global::Unbound.Stub] public virtual void AddItemsToMenu(global::UnityEditor.GenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.AddItemsToMenu"); }
         [global::Unbound.Stub] protected void ExpandAllComponents() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.ExpandAllComponents"); }
         [global::Unbound.Stub] protected bool IsAnyComponentCollapsed() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.IsAnyComponentCollapsed"); return default; }
         [global::Unbound.Stub] protected void CollapseAllComponents() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.CollapseAllComponents"); }
@@ -21105,9 +21047,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void ApplyProperty(global::UnityEditor.MaterialProperty prop, int propertyMask, string undoName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.ApplyProperty"); }
         [global::Unbound.Stub] internal static void ApplyMaterialPropertyBlockToMaterialProperty(global::UnityEngine.MaterialPropertyBlock propertyBlock, global::UnityEditor.MaterialProperty materialProperty) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.ApplyMaterialPropertyBlockToMaterialProperty"); }
         [global::Unbound.Stub] internal static void ApplyMaterialPropertyToMaterialPropertyBlock(global::UnityEditor.MaterialProperty materialProperty, int propertyMask, global::UnityEngine.MaterialPropertyBlock propertyBlock) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.ApplyMaterialPropertyToMaterialPropertyBlock"); }
-        [global::Unbound.Stub] public static string GetCustomEditorForRenderPipeline(global::UnityEngine.Shader shader, string renderPipelineType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.GetCustomEditorForRenderPipeline"); return default; }
-        [global::Unbound.Stub] public static string GetCustomEditorForRenderPipeline(global::UnityEngine.Shader shader, global::System.Type renderPipelineType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.GetCustomEditorForRenderPipeline"); return default; }
-        [global::Unbound.Stub] public static string GetCurrentCustomEditor(global::UnityEngine.Shader shader) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.GetCurrentCustomEditor"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.Rendering.BuiltinShaderDefine[] GetShaderPlatformKeywordsForBuildTarget(global::UnityEditor.Rendering.ShaderCompilerPlatform shaderCompilerPlatform, global::UnityEditor.BuildTarget buildTarget, global::UnityEngine.Rendering.GraphicsTier tier) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.GetShaderPlatformKeywordsForBuildTarget"); return global::System.Array.Empty<global::UnityEngine.Rendering.BuiltinShaderDefine>(); }
         [global::Unbound.Stub] public static global::UnityEngine.Rendering.BuiltinShaderDefine[] GetShaderPlatformKeywordsForBuildTarget(global::UnityEditor.Rendering.ShaderCompilerPlatform shaderCompilerPlatform, global::UnityEditor.BuildTarget buildTarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.GetShaderPlatformKeywordsForBuildTarget"); return global::System.Array.Empty<global::UnityEngine.Rendering.BuiltinShaderDefine>(); }
         [global::Unbound.Stub] internal static global::UnityEditor.ShaderData.VariantCompileInfo CompileShaderVariant(global::UnityEngine.Shader shader, int subShaderIndex, int passId, global::UnityEditor.Rendering.ShaderType shaderType, global::UnityEngine.Rendering.BuiltinShaderDefine[] platformKeywords, string[] keywords, global::UnityEditor.Rendering.ShaderCompilerPlatform shaderCompilerPlatform, global::UnityEditor.BuildTarget buildTarget, global::UnityEngine.Rendering.GraphicsTier tier, bool outputForExternalTool) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.CompileShaderVariant"); return default; }

@@ -1081,18 +1081,15 @@ namespace UnityEngine
         [global::Unbound.Stub] public bool HasConstantBuffer(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.HasConstantBuffer"); return default; }
         [global::Unbound.Stub] public bool HasConstantBuffer(int nameID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.HasConstantBuffer"); return default; }
         [global::Unbound.Stub] public void ApplyPropertyOverride(global::UnityEngine.Material destination, int nameID, bool recordUndo = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.ApplyPropertyOverride"); }
-        [global::Unbound.Stub] internal void GetPropertyState(int nameID, out bool isOverriden, out bool isLockedInChildren, out bool isLockedByAncestor) { isOverriden = default; isLockedInChildren = default; isLockedByAncestor = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.GetPropertyState"); }
         [global::Unbound.Stub] public void ApplyPropertyOverride(global::UnityEngine.Material destination, string name, bool recordUndo = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.ApplyPropertyOverride"); }
         [global::Unbound.Stub] internal void SetPropertyLock(global::UnityEngine.MaterialSerializedProperty property, bool value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.SetPropertyLock"); }
         [global::Unbound.Stub] internal void ApplyPropertyOverride(global::UnityEngine.Material destination, global::UnityEngine.MaterialSerializedProperty property, bool recordUndo = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.ApplyPropertyOverride"); }
         [global::Unbound.Stub] internal void RevertPropertyOverride(global::UnityEngine.MaterialSerializedProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.RevertPropertyOverride"); }
-        [global::Unbound.Stub] internal void GetPropertyState(global::UnityEngine.MaterialSerializedProperty propertyName, out bool isOverriden, out bool isLockedInChildren, out bool isLockedByAncestor) { isOverriden = default; isLockedInChildren = default; isLockedByAncestor = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.GetPropertyState"); }
         [global::Unbound.Stub] internal void RemoveUnusedProperties() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.RemoveUnusedProperties"); }
         [global::Unbound.Stub] public global::UnityEngine.GraphicsBufferHandle GetBuffer(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.GetBuffer"); return default; }
         [global::Unbound.Stub] public global::UnityEngine.GraphicsBufferHandle GetConstantBuffer(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.GetConstantBuffer"); return default; }
         internal int overrideCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.overrideCount"); return default; } }
         internal int lockCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.lockCount"); return default; } }
-        internal bool allowLocking { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.allowLocking"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Material.allowLocking"); } }
     }
     unsafe partial class MaterialPropertyBlock
     {
@@ -1126,14 +1123,6 @@ namespace UnityEngine
         {
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.MaterialPropertyBlock materialPropertyBlock) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.MaterialPropertyBlock.BindingsMarshaller.ConvertToNative"); return default; }
         }
-    }
-    internal enum MaterialSerializedProperty
-    {
-        None = 0,
-        LightmapFlags = 2,
-        EnableInstancingVariants = 4,
-        DoubleSidedGI = 8,
-        CustomRenderQueue = 16,
     }
     unsafe partial struct Mathf
     {
@@ -1584,7 +1573,6 @@ namespace UnityEngine
         [global::Unbound.Stub] internal static void DisableKeywordFast(global::UnityEngine.Rendering.GlobalKeyword keyword) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.DisableKeywordFast"); }
         [global::Unbound.Stub] internal static void SetKeywordFast(global::UnityEngine.Rendering.GlobalKeyword keyword, bool value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.SetKeywordFast"); }
         [global::Unbound.Stub] internal static bool IsKeywordEnabledFast(global::UnityEngine.Rendering.GlobalKeyword keyword) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.IsKeywordEnabledFast"); return default; }
-        [global::Unbound.Stub] internal void Internal_GetCustomEditorForRenderPipeline(string renderPipelineType, out string customEditor) { customEditor = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.Internal_GetCustomEditorForRenderPipeline"); }
         [global::Unbound.Stub] public static void SetGlobalTexture(string name, global::UnityEngine.RenderTexture value, global::UnityEngine.Rendering.RenderTextureSubElement element) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.SetGlobalTexture"); }
         [global::Unbound.Stub] public static void SetGlobalTexture(int nameID, global::UnityEngine.RenderTexture value, global::UnityEngine.Rendering.RenderTextureSubElement element) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.SetGlobalTexture"); }
         [global::Unbound.Stub] public static void SetGlobalRayTracingAccelerationStructure(string name, global::UnityEngine.Rendering.RayTracingAccelerationStructure value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.SetGlobalRayTracingAccelerationStructure"); }
@@ -1611,7 +1599,6 @@ namespace UnityEngine
         [global::System.Obsolete("Use Graphics.activeTier instead (UnityUpgradable) -> UnityEngine.Graphics.activeTier")] public static global::UnityEngine.Rendering.ShaderHardwareTier globalShaderHardwareTier { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.globalShaderHardwareTier"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.globalShaderHardwareTier"); } }
         public static int maximumChunksOverride { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.maximumChunksOverride"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.maximumChunksOverride"); } }
         internal global::UnityEngine.DisableBatchingType disableBatching { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.disableBatching"); return default; } }
-        internal string customEditor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Shader.customEditor"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class ShimManager
