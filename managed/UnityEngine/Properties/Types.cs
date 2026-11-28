@@ -440,6 +440,17 @@ namespace Unity.Properties
         static readonly ConcurrentDictionary<Type, string> s_DisplayNames = new ConcurrentDictionary<Type, string>();
         static readonly MethodInfo s_ConstructorOfGeneric = typeof(TypeUtility).GetMethod(nameof(For), BindingFlags.Static | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
 
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            foreach (var key in s_Constructors.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                    s_Constructors.TryRemove(key, out _);
+            foreach (var key in s_DisplayNames.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                    s_DisplayNames.TryRemove(key, out _);
+        }
+
         static TypeUtility() => SetExplicitInstantiationMethod(() => string.Empty);
 
         static ConstructorOf<T> For<T>()

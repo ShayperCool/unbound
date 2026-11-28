@@ -62,6 +62,8 @@ namespace UnityEditor
         /// choice: the Editor's own call stops at the first throw).</summary>
         internal static event CallbackFunction tick;
 
+        static readonly List<(CallbackFunction Wrapper, CallbackFunction Action)> s_Delayed = new List<(CallbackFunction, CallbackFunction)>();
+
         /// <summary>Runs <paramref name="action"/> on the main thread from the first Editor update
         /// at least <paramref name="delaySeconds"/> after the call (0: the next update's tick);
         /// the returned action cancels it. Callable from any thread.</summary>
@@ -73,11 +75,34 @@ namespace UnityEditor
             {
                 if ((DateTime.UtcNow - start).TotalSeconds < delaySeconds) return;
                 tick -= delayed;
+                lock (s_Delayed) s_Delayed.RemoveAll(e => ReferenceEquals(e.Wrapper, delayed));
                 action();
             };
+            lock (s_Delayed) s_Delayed.Add((delayed, action));
             tick += delayed;
             if (delaySeconds == 0d) SignalTick();
-            return () => tick -= delayed;
+            return () =>
+            {
+                tick -= delayed;
+                lock (s_Delayed) s_Delayed.RemoveAll(e => ReferenceEquals(e.Wrapper, delayed));
+            };
+        }
+
+        internal static void RemoveDomainDelayedCallbacks(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            List<CallbackFunction> toRemove = null;
+            lock (s_Delayed)
+            {
+                for (int i = s_Delayed.Count - 1; i >= 0; i--)
+                {
+                    if (!GameDomain.BelongsTo(s_Delayed[i].Action, oldContext)) continue;
+                    (toRemove ??= new List<CallbackFunction>()).Add(s_Delayed[i].Wrapper);
+                    s_Delayed.RemoveAt(i);
+                }
+            }
+            if (toRemove != null)
+                foreach (var wrapper in toRemove) tick -= wrapper;
         }
 
         /// <summary>Wakes an idle Editor for its next tick; Unbound's frames never idle.</summary>

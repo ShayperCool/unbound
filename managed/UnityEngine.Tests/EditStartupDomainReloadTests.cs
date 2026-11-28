@@ -43,6 +43,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void CollectibleDomainReloadUnloadsOldContextResetsStaticsAndDelegatesAndKeepsEngineAssetsAndDirtyScriptedYaml()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             var tempDir = Path.Combine(Path.GetTempPath(), "unbound-domain-reload-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
             var prevProject = ProjectInfo.ProjectPath;
@@ -70,6 +71,7 @@ namespace UnityEngine.Tests
                 gameAsm.Scripts.Add(("StartupProbeAsset", scriptGuid, "", "StartupProbeAsset"));
 
                 GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                GameDomain.SetExecutionOrders(new Dictionary<string, int> { { scriptGuid, -25 } });
 
                 var engineGuid = "22222222222222222222222222222222";
                 var createdGuid = "33333333333333333333333333333333";
@@ -105,18 +107,27 @@ namespace UnityEngine.Tests
                 Assert.NotNull(domain2Asm);
                 Assert.False(AssemblyLoadContext.GetLoadContext(domain2Asm).IsCollectible);
 
+                // Execution orders survive the reload and rebind to Domain 2 types.
+                var domain2AssetType = domain2Asm.GetType("StartupProbeAsset");
+                Assert.True(ScriptMessages.ExecutionOrders.TryGetValue(domain2AssetType, out int order));
+                Assert.Equal(-25, order);
+
                 // Domain 1 static fields reset in Domain 2.
                 var holder = domain2Asm.GetType("StartupHolder");
-                // Domain 2 is non-collectible so Default-context Type.GetType resolves game types normally.
                 Assert.Same(holder, Type.GetType($"StartupHolder, {asmName}", throwOnError: false));
                 Assert.False((bool)holder.GetField("StaticFlag").GetValue(null));
                 Assert.False((bool)holder.GetField("UpdateQueued").GetValue(null));
                 Assert.Equal(0, (int)holder.GetField("UpdateRuns").GetValue(null));
 
-                // Domain 1 EditorApplication.update delegate stripped; host delegate preserved.
+                // Domain 1 EditorApplication.update, CallDelayed, onBeforeRender, and ChannelService delegates were stripped; host delegate preserved.
                 EditorApplication.update?.Invoke();
-                Assert.Equal(1, hostUpdateRuns);
+                BeforeRenderHelper.Invoke();
+                EditorApplication.RunEditorCallbacksNow();
+                Assert.Equal(2, hostUpdateRuns);
                 Assert.Equal(0, (int)holder.GetField("UpdateRuns").GetValue(null));
+                Assert.Equal(0, (int)holder.GetField("DelayedRuns").GetValue(null));
+                Assert.Equal(0, (int)holder.GetField("BeforeRenderRuns").GetValue(null));
+                Assert.DoesNotContain(UnityEditor.MPE.ChannelService.s_Handlers.Values, list => list.Count > 0);
 
                 // SessionState survived the domain reload.
                 Assert.Equal("kept-value", SessionState.GetString("q861.reload.test", ""));
@@ -151,6 +162,164 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void ExistingDirtyYamlAssetRoundTripsAndNonYamlLogsWarningAcrossReload()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-yaml-reload-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var prevLog = Debug.unityLogger.logHandler;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+                GameDomain.ImageFilter = null;
+
+                var asmName = "YamlReloadProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var dllPath = CompileProbeAssembly(tempDir, asmName);
+                var scriptGuid = "44444444444444444444444444444444";
+                var yamlGuid = "55555555555555555555555555555555";
+                var yamlRel = "Assets/ExistingProbe.asset";
+                var yamlDisk = Path.Combine(tempDir, yamlRel);
+                File.WriteAllText(yamlDisk,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n" +
+                    "--- !u!114 &11400000\nMonoBehaviour:\n" +
+                    "  m_ObjectHideFlags: 0\n  m_CorrespondingSourceObject: {fileID: 0}\n" +
+                    "  m_PrefabInstance: {fileID: 0}\n  m_PrefabAsset: {fileID: 0}\n" +
+                    "  m_GameObject: {fileID: 0}\n  m_Enabled: 1\n  m_EditorHideFlags: 0\n" +
+                    $"  m_Script: {{fileID: 11500000, guid: {scriptGuid}, type: 3}}\n" +
+                    "  m_Name: ExistingProbe\n  m_EditorClassIdentifier: \n  Value: 7\n");
+
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/Editor/Probe.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/Editor/Probe.cs" },
+                };
+                gameAsm.Scripts.Add(("StartupProbeAsset", scriptGuid, "", "StartupProbeAsset"));
+
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+
+                var scriptObj = new MonoScript(Array.Empty<byte>(), "StartupProbeAsset", scriptGuid) { IsPersistentAsset = true };
+                var scriptFile = new LoadedFile { Guid = scriptGuid, Path = "Assets/Editor/StartupProbeAsset.cs", MainObject = scriptObj };
+                scriptFile.Objects[11500000] = scriptObj;
+                AssetDatabaseRuntime.AddLoaded(scriptFile);
+
+                var log = new CapturingLogHandler();
+                Debug.unityLogger.logHandler = log;
+
+                var captured = CaptureExistingYamlAndNonYamlInDomain1(asmName, yamlGuid, yamlDisk, yamlRel);
+                Assert.NotNull(captured);
+                Assert.Contains(log.Warnings, w => w.Contains("dirty binary asset 'Assets/ExistingBinary.bin'", StringComparison.Ordinal));
+
+                bool collected = EditStartupDomainReload.Reload();
+                Assert.True(collected);
+
+                EditStartupDomainReload.RestoreCapturedAssets(new List<EditStartupDomainReload.CapturedAsset> { captured });
+
+                var domain2Asm = GameDomain.Find(asmName);
+                var restoredFile = AssetDatabaseRuntime.LoadedOrNull(yamlGuid);
+                Assert.NotNull(restoredFile);
+                var restoredObj = restoredFile.MainObject;
+                Assert.NotNull(restoredObj);
+                Assert.Same(domain2Asm, restoredObj.GetType().Assembly);
+                Assert.Equal(99, (int)restoredObj.GetType().GetField("Value").GetValue(restoredObj));
+                Assert.True(EditorUtility.IsDirty(restoredObj));
+
+                AssetDatabaseRuntime.EvictForDomainReload(yamlGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(scriptGuid);
+                Object.DestroyImmediate(scriptObj);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevLog;
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void IsolatedEditStartupRunsSeparateInitializersBeforePostprocessAllAssetsAndReloads()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-initorder-reload-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevReadOnly = ProjectInfo.ReadOnly;
+            var prevFilter = GameDomain.ImageFilter;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.ReadOnly = true;
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+                GameDomain.ImageFilter = null;
+                SessionState.EraseString("q861.sep.seen");
+
+                var asmName = "SepInitProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var dllPath = CompileSeparateInitAssembly(tempDir, asmName);
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/Editor/SepInit.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/Editor/SepInit.cs" },
+                };
+
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                var changes = new ProjectImports.Changes { Imported = new[] { "Assets/Startup.txt" }, First = false };
+                bool quit = EditorInitialization.RunIsolatedEditStartupImportForStart(changes);
+                Assert.False(quit);
+
+                // Separate [InitializeOnLoad], [InitializeOnLoadMethod], and [DidReloadScripts] all ran in Domain 1 before OnPostprocessAllAssets.
+                Assert.Equal("ctor=True,method=True,reloaded=True,after=True,playing=False", SessionState.GetString("q861.sep.seen", ""));
+
+                // Domain 1 was unloaded and replaced with non-collectible Domain 2 with fresh statics.
+                var domain2Asm = GameDomain.Find(asmName);
+                Assert.NotNull(domain2Asm);
+                Assert.False(AssemblyLoadContext.GetLoadContext(domain2Asm).IsCollectible);
+                Assert.False((bool)domain2Asm.GetType("SeparateInit").GetField("AfterReload").GetValue(null));
+                Assert.False((bool)domain2Asm.GetType("SeparateMethodInit").GetField("Ready").GetValue(null));
+            }
+            finally
+            {
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                ProjectInfo.ReadOnly = prevReadOnly;
+                SessionState.EraseString("q861.sep.seen");
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static EditStartupDomainReload.CapturedAsset CaptureExistingYamlAndNonYamlInDomain1(string asmName, string yamlGuid, string yamlDisk, string yamlRel)
+        {
+            var docs = EditStartupDomainReload.ParseYamlDocuments(File.ReadAllText(yamlDisk));
+            var file = AssetDatabaseRuntime.LoadYamlFromDocuments(yamlGuid, yamlRel, 11400000, docs);
+            Assert.NotNull(file);
+            var asset = file.MainObject;
+            Assert.NotNull(asset);
+            asset.GetType().GetField("Value").SetValue(asset, 99);
+            EditorUtility.SetDirty(asset);
+
+            var binCaptured = EditStartupDomainReload.CaptureExistingDirtyAsset(yamlGuid, file, "binary", yamlDisk, "Assets/ExistingBinary.bin", 11400000);
+            Assert.Null(binCaptured);
+            var yamlCaptured = EditStartupDomainReload.CaptureExistingDirtyAsset(yamlGuid, file, "yaml", yamlDisk, yamlRel, 11400000);
+            AssetDatabaseRuntime.EvictForDomainReload(yamlGuid);
+            return yamlCaptured;
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void RunEditStartupInDomain1(string asmName, string createdGuid, string createdPath)
         {
@@ -158,12 +327,25 @@ namespace UnityEngine.Tests
             Assert.NotNull(domain1Asm);
             Assert.True(AssemblyLoadContext.GetLoadContext(domain1Asm).IsCollectible);
             Assert.NotNull(GameDomain.ResolveType($"StartupHolder, {asmName}"));
+            Assert.NotNull(GameDomain.ResolveType($"System.Collections.Generic.List`1[[StartupHolder, {asmName}]], System.Collections"));
             Assert.Null(Type.GetType($"StartupHolder, {asmName}", throwOnError: false));
 
             var holder = domain1Asm.GetType("StartupHolder");
             holder.GetMethod("RunStartup").Invoke(null, null);
             Assert.True((bool)holder.GetField("StaticFlag").GetValue(null));
             Assert.True((bool)holder.GetField("UpdateQueued").GetValue(null));
+
+            var delayedAction = (EditorApplication.CallbackFunction)Delegate.CreateDelegate(
+                typeof(EditorApplication.CallbackFunction), holder.GetMethod("OnDelayed", BindingFlags.Static | BindingFlags.NonPublic));
+            EditorApplication.CallDelayed(delayedAction, 0d);
+
+            var chanHandler = (Action<int, byte[]>)Delegate.CreateDelegate(
+                typeof(Action<int, byte[]>), holder.GetMethod("OnChannel", BindingFlags.Static | BindingFlags.NonPublic));
+            UnityEditor.MPE.ChannelService.GetOrCreateChannel("q861-test", chanHandler);
+
+            Assert.NotEmpty(Unity.Properties.TypeUtility.GetTypeDisplayName(holder));
+            var uxmlData = Activator.CreateInstance(domain1Asm.GetType("StartupUxmlData"));
+            Assert.NotNull(UnityEngine.UIElements.UxmlSerializedDataUtility.CopySerialized(uxmlData));
 
             var assetType = domain1Asm.GetType("StartupProbeAsset");
             var asset = ScriptableObject.CreateInstance(assetType);
@@ -176,6 +358,7 @@ namespace UnityEngine.Tests
         static string CompileProbeAssembly(string dir, string asmName)
         {
             const string source = @"
+using System;
 using UnityEditor;
 using UnityEngine;
 
@@ -184,11 +367,19 @@ public class StartupProbeAsset : ScriptableObject
     public int Value = 7;
 }
 
+[Serializable]
+public class StartupUxmlData
+{
+    public int Number = 3;
+}
+
 public static class StartupHolder
 {
     public static bool StaticFlag;
     public static bool UpdateQueued;
     public static int UpdateRuns;
+    public static int DelayedRuns;
+    public static int BeforeRenderRuns;
 
     public static void RunStartup()
     {
@@ -196,6 +387,7 @@ public static class StartupHolder
         UpdateQueued = true;
         SessionState.SetString(""q861.reload.test"", ""kept-value"");
         EditorApplication.update += OnUpdate;
+        Application.onBeforeRender += OnBeforeRender;
     }
 
     static void OnUpdate()
@@ -203,7 +395,58 @@ public static class StartupHolder
         UpdateQueued = false;
         UpdateRuns++;
     }
+
+    static void OnDelayed() => DelayedRuns++;
+    static void OnBeforeRender() => BeforeRenderRuns++;
+    static void OnChannel(int id, byte[] data) { }
 }";
+            return EmitAssembly(dir, asmName, source);
+        }
+
+        static string CompileSeparateInitAssembly(string dir, string asmName)
+        {
+            const string source = @"
+using UnityEditor;
+using UnityEditor.Callbacks;
+
+[InitializeOnLoad]
+public static class SeparateInit
+{
+    public static bool Ready;
+    public static bool AfterReload;
+
+    static SeparateInit()
+    {
+        Ready = true;
+        AssemblyReloadEvents.afterAssemblyReload += () => AfterReload = true;
+    }
+}
+
+public static class SeparateMethodInit
+{
+    public static bool Ready;
+    public static bool Reloaded;
+
+    [InitializeOnLoadMethod]
+    static void OnLoad() => Ready = true;
+
+    [DidReloadScripts]
+    static void OnReload() => Reloaded = true;
+}
+
+public class SeparatePostprocessor : AssetPostprocessor
+{
+    static void OnPostprocessAllAssets(string[] imported, string[] deleted, string[] moved, string[] movedFrom, bool didDomainReload)
+    {
+        SessionState.SetString(""q861.sep.seen"",
+            $""ctor={SeparateInit.Ready},method={SeparateMethodInit.Ready},reloaded={SeparateMethodInit.Reloaded},after={SeparateInit.AfterReload},playing={EditorApplication.isPlayingOrWillChangePlaymode}"");
+    }
+}";
+            return EmitAssembly(dir, asmName, source);
+        }
+
+        static string EmitAssembly(string dir, string asmName, string source)
+        {
             var tree = CSharpSyntaxTree.ParseText(source);
             var refs = new List<MetadataReference>
             {
@@ -223,6 +466,16 @@ public static class StartupHolder
             var emit = compilation.Emit(dllPath);
             Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
             return dllPath;
+        }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            internal readonly List<string> Warnings = new List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Warning) Warnings.Add(args.Length == 0 ? format : string.Format(format, args));
+            }
+            public void LogException(Exception exception, Object context) { }
         }
 
         sealed class FourArgPostprocessor : AssetPostprocessor

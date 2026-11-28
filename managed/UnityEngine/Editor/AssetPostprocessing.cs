@@ -318,9 +318,12 @@ namespace UnityEditor
         }
 
         /// <summary>Clears reflection and session caches bound to a departing game domain while
-        /// keeping <see cref="s_Preprocessed"/> intact so already-imported assets are not re-imported.</summary>
+        /// keeping <see cref="s_Preprocessed"/> intact for completed imports (any open session
+        /// whose postprocessing has not finished yet is removed from <see cref="s_Preprocessed"/>
+        /// so its preprocess and postprocess are not split across domains).</summary>
         internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
+            foreach (var open in s_Sessions.Keys) s_Preprocessed.Remove(open);
             s_Hooks.Clear();
             s_Sessions.Clear();
             ForgetOrder();

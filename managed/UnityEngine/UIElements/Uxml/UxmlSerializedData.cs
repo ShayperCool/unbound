@@ -184,6 +184,17 @@ namespace UnityEngine.UIElements
     {
         internal static Dictionary<Type, UxmlSerializableAdapterBase> s_Adapters = new Dictionary<Type, UxmlSerializableAdapterBase>();
 
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_Adapters.Count == 0) return;
+            List<Type> stale = null;
+            foreach (var key in s_Adapters.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                    (stale ??= new List<Type>()).Add(key);
+            if (stale != null)
+                foreach (var key in stale) s_Adapters.Remove(key);
+        }
+
         public static object CopySerialized(object value)
         {
             if (value == null) return null;

@@ -138,7 +138,10 @@ namespace UnityEditor
         internal static void ClearDomainCaches()
         {
             s_Table = null;
+            s_TableGeneration = -1;
             s_DrawerForType.Clear();
+            s_Sets.Clear();
+            s_Checked.Clear();
         }
         static readonly Dictionary<(int, string, int), DrawerSet> s_Sets = new Dictionary<(int, string, int), DrawerSet>();
         static readonly Regex s_ArrayIndex = new Regex(@"\.Array\.data\[[0-9]+\]", RegexOptions.Compiled);

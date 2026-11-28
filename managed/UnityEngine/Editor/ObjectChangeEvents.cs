@@ -43,6 +43,12 @@ namespace UnityEditor
         /// <summary>The frame's changes; one with a condition is published only if it still holds then.</summary>
         static readonly List<(ObjectChangeKind Kind, object Payload, Func<bool> Holds)> s_Pending = new List<(ObjectChangeKind, object, Func<bool>)>();
 
+        internal static void ClearPendingForDomainReload()
+        {
+            s_Pending.Clear();
+            FreeOwned();
+        }
+
         internal static bool Listening => changesPublished != null;
 
         internal static void Note(ObjectChangeKind kind, object payload, Func<bool> holds = null)

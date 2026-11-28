@@ -58,6 +58,7 @@ namespace UnityEditor
             typeof(QualitySettings),
             typeof(PrefabUtility),
             typeof(PrefabStageUtility),
+            typeof(PrefabStage),
             typeof(Lightmapping),
             typeof(SceneView),
             typeof(EditorWindow),
@@ -69,6 +70,15 @@ namespace UnityEditor
             typeof(AssetDatabase),
             typeof(Menu),
             typeof(Editor),
+            typeof(Tools),
+            typeof(UnityEditor.EditorTools.ToolManager),
+            typeof(UnityEditor.Analytics.AnalyticsSettings),
+            typeof(ClipboardUtility),
+            typeof(SpriteUtilityWindow),
+            typeof(UnityEditor.AI.NavMeshEditorHelpers),
+            typeof(Unity.Profiling.Memory.MemoryProfiler),
+            typeof(AnimationMode),
+            typeof(AnimationUtility),
             typeof(Canvas),
             typeof(Font),
             typeof(UnityEngine.U2D.SpriteAtlasManager),
@@ -86,6 +96,15 @@ namespace UnityEditor
             typeof(UnityEditor.ShortcutManagement.ShortcutManager),
             typeof(UnityEditor.MPE.ChannelService),
             typeof(UnityEngine.TextCore.Text.FontAsset),
+            typeof(Camera),
+            typeof(LightProbes),
+            typeof(SortingLayer),
+            typeof(EditorGUI),
+            typeof(UnityEngine.UIElements.UIElementsRuntimeUtility),
+            typeof(CustomRenderTexture),
+            typeof(UnityEngine.Video.VideoPlayer),
+            typeof(Physics),
+            typeof(UnityEngine.XR.InputDevices),
         };
 
         /// <summary>Performs the Edit-startup-to-Play domain reload in process. Returns true when
@@ -169,35 +188,11 @@ namespace UnityEditor
                 }
                 else if (file != null)
                 {
-                    var dirtyObjects = new List<Object>();
-                    foreach (var obj in file.Objects.Values)
-                        if (obj != null && EditorUtility.IsDirty(obj) && AssetFiles.Saved(obj, out _))
-                            dirtyObjects.Add(obj);
-                    if (dirtyObjects.Count > 0)
+                    var info = Native.IsReady ? AssetDatabaseRuntime.Info(guid) : null;
+                    if (info != null && !string.IsNullOrEmpty(info.File) && !AssetDatabase.IsImmutablePackagePath(info.Path))
                     {
-                        var info = Native.IsReady ? AssetDatabaseRuntime.Info(guid) : null;
-                        if (info != null && !string.IsNullOrEmpty(info.File) && !AssetDatabase.IsImmutablePackagePath(info.Path))
-                        {
-                            if (info.Kind != "yaml")
-                            {
-                                Debug.LogWarning($"Unbound: dirty {info.Kind} asset '{info.Path}' from the Edit-mode startup import is not preserved across the Play domain reload.");
-                            }
-                            else if (AssetFiles.SerializeYaml(info.File, info.Path, file, dirtyObjects) is { } yaml)
-                            {
-                                var entry = new CapturedAsset
-                                {
-                                    Guid = guid,
-                                    Path = info.Path,
-                                    Yaml = yaml,
-                                    MainFileId = info.MainFileId,
-                                    Created = false,
-                                };
-                                foreach (var pair in file.Objects)
-                                    if (pair.Value != null && EditorUtility.IsDirty(pair.Value))
-                                        entry.Dirty.Add((pair.Key, EditorUtility.GetDirtyCount(pair.Value)));
-                                captured.Add(entry);
-                            }
-                        }
+                        var entry = CaptureExistingDirtyAsset(guid, file, info.Kind, info.File, info.Path, info.MainFileId);
+                        if (entry != null) captured.Add(entry);
                     }
                 }
                 AssetDatabase.RemoveCreatedForDomainReload(guid);
@@ -205,6 +200,34 @@ namespace UnityEditor
             }
 
             return captured;
+        }
+
+        internal static CapturedAsset CaptureExistingDirtyAsset(string guid, LoadedFile file, string kind, string filePath, string assetPath, long mainFileId)
+        {
+            var dirtyObjects = new List<Object>();
+            foreach (var obj in file.Objects.Values)
+                if (obj != null && EditorUtility.IsDirty(obj) && AssetFiles.Saved(obj, out _))
+                    dirtyObjects.Add(obj);
+            if (dirtyObjects.Count == 0) return null;
+            if (kind != "yaml")
+            {
+                Debug.LogWarning($"Unbound: dirty {kind} asset '{assetPath}' from the Edit-mode startup import is not preserved across the Play domain reload.");
+                return null;
+            }
+            if (AssetFiles.SerializeYaml(filePath, assetPath, file, dirtyObjects, forDomainReload: true) is not { } yaml)
+                return null;
+            var entry = new CapturedAsset
+            {
+                Guid = guid,
+                Path = assetPath,
+                Yaml = yaml,
+                MainFileId = mainFileId,
+                Created = false,
+            };
+            foreach (var pair in file.Objects)
+                if (pair.Value != null && EditorUtility.IsDirty(pair.Value))
+                    entry.Dirty.Add((pair.Key, EditorUtility.GetDirtyCount(pair.Value)));
+            return entry;
         }
 
         static bool ContainsDomainObjects(LoadedFile file, AssemblyLoadContext oldContext)
@@ -249,6 +272,7 @@ namespace UnityEditor
             Unbound.MonoEnumNames.ClearCache();
             ClassCoverage.ClearCache();
             Unity.Properties.Internal.PropertyBagStore.ClearDomainCaches(oldContext);
+            Unity.Properties.TypeUtility.ClearDomainCaches(oldContext);
             Unity.Collections.LowLevel.Unsafe.UnsafeUtility.ClearDomainCaches();
             UnityEngine.EnumDataUtility.ClearCache();
             MaterialValidation.ClearCache();
@@ -256,7 +280,12 @@ namespace UnityEditor
             UnityEditor.Rendering.RenderPipelineEditorUtility.ClearCache();
             DrawerDispatch.ClearDomainCaches();
             ObjectNames.ClearCache();
+            ObjectChangeEvents.ClearPendingForDomainReload();
+            Unbound.UIElements.UxmlTypeIndex.ClearDomainCaches();
+            UnityEngine.UIElements.UxmlSerializedDataUtility.ClearDomainCaches(oldContext);
+            Unbound.UIElements.UxmlBuilder.ClearDomainCaches();
             Unbound.NativeCallbackRoots.RemoveDomainDelegates(oldContext);
+            Unbound.MonoMarshal.RemoveDomainDelegates(oldContext);
         }
 
         internal static void StripAllDomainDelegates(AssemblyLoadContext oldContext)
@@ -265,6 +294,10 @@ namespace UnityEditor
             foreach (var type in s_DelegateOwners)
                 StripStaticDelegates(type, oldContext);
             EditorCompilationInterface.ClearDomainDelegates(oldContext);
+            BeforeRenderHelper.RemoveDomainCallbacks(oldContext);
+            UnityEditor.MPE.ChannelService.RemoveDomainHandlers(oldContext);
+            EditorApplication.RemoveDomainDelayedCallbacks(oldContext);
+            Toolbar.RemoveDomainSubToolbars(oldContext);
         }
 
         static void StripStaticDelegates(Type owner, AssemblyLoadContext oldContext)
