@@ -87,6 +87,7 @@ namespace Unbound.Runtime
             internal readonly Dictionary<(PairKey Colliders, bool Trigger), Pair> Pairs = new Dictionary<(PairKey, bool), Pair>();
             internal readonly List<Pair> PairOrder = new List<Pair>();
             internal readonly HashSet<(ulong, ulong)> PublicContactPairs = new HashSet<(ulong, ulong)>();
+            internal readonly HashSet<(ulong, ulong)> RetiredPublicContactPairs = new HashSet<(ulong, ulong)>();
             /// <summary>The handle of the scene that owns it; 0 for the default physics scene.</summary>
             internal readonly int Scene;
             /// <summary>Its PhysicsScene identity. The default scene is (0, 0) (measured:
@@ -133,6 +134,7 @@ namespace Unbound.Runtime
         static Dictionary<(PairKey Colliders, bool Trigger), Pair> s_Pairs => s_Space.Pairs;
         static List<Pair> s_PairOrder => s_Space.PairOrder;
         static HashSet<(ulong, ulong)> s_PublicContactPairs => s_Space.PublicContactPairs;
+        static HashSet<(ulong, ulong)> s_RetiredPublicContactPairs => s_Space.RetiredPublicContactPairs;
 
         readonly struct Scope : IDisposable
         {
@@ -219,6 +221,7 @@ namespace Unbound.Runtime
                 s_Pairs.Clear();
                 s_PairOrder.Clear();
                 s_PublicContactPairs.Clear();
+                s_RetiredPublicContactPairs.Clear();
                 s_StructureDirty = false;
                 s_AttachmentDirty = false;
             }
@@ -451,6 +454,7 @@ namespace Unbound.Runtime
             s_PairOrder.Clear();
             s_IgnoredPairs.Clear();
             s_PublicContactPairs.Clear();
+            s_RetiredPublicContactPairs.Clear();
             s_StructureDirty = false;
             s_AttachmentDirty = false;
         }
@@ -1382,13 +1386,24 @@ namespace Unbound.Runtime
                     int index=(int)h.Start+j; var p=pairReports[index];
                     var key=p.Shape0<p.Shape1 ? (p.Shape0,p.Shape1) : (p.Shape1,p.Shape0);
                     bool removed=(p.Flags & 3)!=0;
-                    bool wanted=removed ? s_PublicContactPairs.Contains(key) :
+                    // A rebuilt shape may reuse a retired handle before its removal is reported.
+                    bool retired = removed && s_RetiredPublicContactPairs.Contains(key);
+                    bool wanted=removed ? retired || s_PublicContactPairs.Contains(key) :
                         WantsPublicContacts(ColliderOf(p.Shape0), p.Events) || WantsPublicContacts(ColliderOf(p.Shape1), p.Events);
-                    if (wanted) { selected.Add(index); s_PublicContactPairs.Add(key); }
-                    if ((p.Events & (ushort)CollisionPairEventFlags.NotifyTouchLost)!=0) s_PublicContactPairs.Remove(key);
+                    if (wanted)
+                    {
+                        selected.Add(index);
+                        if (!retired) s_PublicContactPairs.Add(key);
+                    }
+                    if ((p.Events & (ushort)CollisionPairEventFlags.NotifyTouchLost) != 0)
+                    {
+                        if (retired) s_RetiredPublicContactPairs.Remove(key);
+                        else s_PublicContactPairs.Remove(key);
+                    }
                 }
                 if (selected.Count!=first) { headerIndices.Add(i); starts.Add(first); }
             }
+            s_RetiredPublicContactPairs.Clear();
             if (!Physics.HasContactEventSubscribers || headerIndices.Count==0) { Dispatch(); return; }
             var headers = new ContactPairHeader[headerIndices.Count];
             var pairs = new ContactPair[selected.Count];

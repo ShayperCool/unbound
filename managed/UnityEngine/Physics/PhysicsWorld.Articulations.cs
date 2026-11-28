@@ -239,7 +239,12 @@ namespace Unbound.Runtime
                 else s_PairOrder[survivors++] = pair;
             }
             s_PairOrder.RemoveRange(survivors, s_PairOrder.Count - survivors);
-            s_PublicContactPairs.RemoveWhere(static pair => RetiringShape(pair.Item1) || RetiringShape(pair.Item2));
+            s_PublicContactPairs.RemoveWhere(static pair =>
+            {
+                if (!RetiringShape(pair.Item1) && !RetiringShape(pair.Item2)) return false;
+                s_RetiredPublicContactPairs.Add(pair);
+                return true;
+            });
 
             static bool Retiring(Collider collider) => collider.m_ShapeArticulationTree?.Remove == true;
             static bool RetiringShape(ulong handle) => s_ByShape.TryGetValue(handle, out var collider) && Retiring(collider);
