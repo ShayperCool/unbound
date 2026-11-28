@@ -33,6 +33,23 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector3(expected, 1, 2), transformed.extents);
         }
 
+        [Theory]
+        [InlineData(TestRelease.Measured, float.PositiveInfinity)]
+        [InlineData(TestRelease.Unmeasured, float.NaN)]
+        public void RendererMatrixOverflowFollowsTheReleaseFamily(string releaseName, float expectedX)
+        {
+            using var release = TestRelease.Pin(releaseName);
+            var bounds = new Bounds { extents = new Vector3(2, 3, 5) };
+            var matrix = Matrix4x4.identity;
+            matrix.m00 = float.PositiveInfinity;
+
+            var transformed = Renderer.TransformBounds(bounds, matrix);
+
+            Assert.Equal(expectedX, transformed.extents.x);
+            Assert.Equal(3, transformed.extents.y);
+            Assert.Equal(5, transformed.extents.z);
+        }
+
         [Fact]
         public void InvalidTransformsFailInManagedCode()
         {

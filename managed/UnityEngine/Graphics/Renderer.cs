@@ -624,6 +624,17 @@ namespace UnityEngine
         {
             var c = matrix.MultiplyPoint3x4(local.center);
             var e = local.extents;
+            if (Compat.BoundsTransformMeasured)
+            {
+                // A scaled basis vector contributes one product per row. Multiplying a
+                // sparse vector would also multiply unrelated infinite coefficients by zero.
+                var transformedExtents = new Vector3(
+                    Mathf.Abs(matrix.m00 * e.x) + Mathf.Abs(matrix.m01 * e.y) + Mathf.Abs(matrix.m02 * e.z),
+                    Mathf.Abs(matrix.m10 * e.x) + Mathf.Abs(matrix.m11 * e.y) + Mathf.Abs(matrix.m12 * e.z),
+                    Mathf.Abs(matrix.m20 * e.x) + Mathf.Abs(matrix.m21 * e.y) + Mathf.Abs(matrix.m22 * e.z));
+                return new Bounds { center = c, extents = transformedExtents };
+            }
+
             var x = matrix.MultiplyVector(new Vector3(e.x, 0, 0));
             var y = matrix.MultiplyVector(new Vector3(0, e.y, 0));
             var z = matrix.MultiplyVector(new Vector3(0, 0, e.z));
@@ -631,9 +642,7 @@ namespace UnityEngine
                 Mathf.Abs(x.x) + Mathf.Abs(y.x) + Mathf.Abs(z.x),
                 Mathf.Abs(x.y) + Mathf.Abs(y.y) + Mathf.Abs(z.y),
                 Mathf.Abs(x.z) + Mathf.Abs(y.z) + Mathf.Abs(z.z));
-            return Compat.BoundsTransformMeasured
-                ? new Bounds { center = c, extents = extents }
-                : new Bounds(c, extents * 2f);
+            return new Bounds(c, extents * 2f);
         }
 
         internal virtual void PrepareCullingBounds() { }
