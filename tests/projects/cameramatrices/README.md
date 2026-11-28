@@ -55,11 +55,16 @@ selection with null or a destroyed camera preserves the projection used by immed
 A culling-group callback can set a new current camera during culling. Unity keeps that choice
 through the subsequent visibility callback. A camera set up with two color buffers clears
 both. A separate depth attachment retains a nearer triangle even when the color texture's own
-depth is empty. A half-width viewport moves the triangle's written pixels.
+depth is empty. The control binds the opposite depth buffer before each selection. A half-width
+viewport moves the triangle's written pixels. Selecting a camera after its target texture has
+been destroyed binds the screen.
 
 The windowed `setup-lifecycle` profile covers destroying a selected camera during offscreen
 UI Toolkit repaint and taking a double-size screenshot at the end of a frame with a camera
-selected manually.
+selected manually. A standalone offscreen render restores the previously selected camera's view
+and the caller's active target. Both ordinary and manually selected screen reads in Update record
+the outside-drawing error. A supersized capture with a scriptable render pipeline restores the
+selected camera after rendering an enabled screen camera.
 
 ```sh
 python3 tests/projects/cameramatrices/camera_current.py record setup-a

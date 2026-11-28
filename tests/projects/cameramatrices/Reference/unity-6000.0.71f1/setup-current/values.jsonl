@@ -45,6 +45,8 @@
 {"k":"target/color-depth-visible","v":true}
 {"k":"target/viewport-left","v":true}
 {"k":"target/viewport-center","v":false}
+{"k":"destroyed-target/camera-current","v":true}
+{"k":"destroyed-target/active-null","v":true}
 {"k":"destroyed/current-null","v":true}
 {"k":"destroyed/assign-null","v":true}
 {"k":"complete","v":true}
