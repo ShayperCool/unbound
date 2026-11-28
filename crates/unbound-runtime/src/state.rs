@@ -639,6 +639,13 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         shaders: RwLock::new(None),
         builtin_shader_roots: builtin_shader_roots(
             project.builtin_shaders().map(|b| b.shader_roots()),
+            || {
+                unbound_assets::builtin_shaders::write_generated(
+                    &project.install.data,
+                    &unbound_project::cache_root(),
+                    &project.version.to_string(),
+                )
+            },
         ),
         builtin_shaders: RwLock::new(None),
         audio_importer: RwLock::new(AudioImporter {
@@ -658,14 +665,27 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
     Ok(self::state())
 }
 
-/// The folders of the release's built-in shader sources, none when they are not available: that
-/// is reported once, with its cause (an `UNBOUND_OFFLINE` cache miss names how to provide them),
-/// since built-in shaders found by name then keep default properties.
-fn builtin_shader_roots(found: Result<Vec<PathBuf>>) -> Vec<PathBuf> {
-    found.unwrap_or_else(|e| {
-        tracing::warn!("{}", builtin_shaders_unavailable(&e));
-        Vec::new()
-    })
+/// The folders of the release's built-in shader sources (including generated UI Toolkit shaders),
+/// none when they are not available: that is reported once, with its cause (an `UNBOUND_OFFLINE`
+/// cache miss names how to provide them), since built-in shaders found by name then keep default
+/// properties.
+fn builtin_shader_roots(
+    found: Result<Vec<PathBuf>>,
+    generated: impl FnOnce() -> Result<PathBuf>,
+) -> Vec<PathBuf> {
+    match found {
+        Ok(mut roots) => {
+            match generated() {
+                Ok(dir) => roots.push(dir),
+                Err(e) => tracing::warn!("UI Toolkit's built-in shaders are not available: {e:#}"),
+            }
+            roots
+        }
+        Err(e) => {
+            tracing::warn!("{}", builtin_shaders_unavailable(&e));
+            Vec::new()
+        }
+    }
 }
 
 fn builtin_shaders_unavailable(e: &anyhow::Error) -> String {
@@ -4922,7 +4942,16 @@ mod tests {
     #[test]
     fn unavailable_builtin_shader_sources_are_reported_with_their_cause() {
         let roots = vec![PathBuf::from("/cache/DefaultResources")];
-        assert_eq!(builtin_shader_roots(Ok(roots.clone())), roots);
+        let generated = PathBuf::from("/cache/generated-shaders");
+        let expected = vec![PathBuf::from("/cache/DefaultResources"), generated.clone()];
+        assert_eq!(
+            builtin_shader_roots(Ok(roots.clone()), || Ok(generated.clone())),
+            expected
+        );
+        assert_eq!(
+            builtin_shader_roots(Ok(roots.clone()), || Err(anyhow::anyhow!("no generated"))),
+            roots
+        );
         let offline =
             anyhow::anyhow!("UNBOUND_OFFLINE forbids downloading; set UNBOUND_BUILTIN_SHADERS")
                 .context("finding built-in shaders");
@@ -4930,7 +4959,7 @@ mod tests {
         assert!(message.contains("built-in shader sources are not available"));
         assert!(message.contains("finding built-in shaders: UNBOUND_OFFLINE forbids downloading"));
         assert!(message.contains("UNBOUND_BUILTIN_SHADERS"));
-        assert!(builtin_shader_roots(Err(offline)).is_empty());
+        assert!(builtin_shader_roots(Err(offline), || Ok(generated)).is_empty());
     }
 
     fn test_runtime_state(root: &Path, read_only: bool) -> RuntimeState {
