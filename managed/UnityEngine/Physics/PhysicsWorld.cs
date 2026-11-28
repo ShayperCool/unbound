@@ -809,15 +809,15 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The Rigidbody a collider attaches to: the nearest one on its GameObject or a parent.</summary>
-        internal static Rigidbody FindRigidbody(Collider c)
+        internal static Rigidbody FindRigidbody(Collider c, bool registeredOnly = true)
         {
             // A character controller is its own (kinematic) body.
-            if (c is CharacterController) return null;
-            for (var t = c.m_GameObject.m_Transform; t != null; t = t.m_Parent)
+            if (registeredOnly && c is CharacterController) return null;
+            for (var t = c.m_GameObject?.m_Transform; t != null; t = t.m_Parent)
             {
                 var components = t.m_GameObject.m_Components;
                 for (int i = 0; i < components.Count; i++)
-                    if (components[i] is Rigidbody rb && rb.m_Registered && !rb.m_Destroyed) return rb;
+                    if (components[i] is Rigidbody rb && !rb.m_Destroyed && (!registeredOnly || rb.m_Registered)) return rb;
             }
             return null;
         }

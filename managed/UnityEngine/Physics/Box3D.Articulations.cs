@@ -31,6 +31,10 @@ namespace Unbound.Box3D
 
         [LibraryImport(Library)]
         internal static partial void ua3_articulation_link_settings(ulong handle, float linearDamping,
-            float angularDamping, float jointFriction, int useGravity, int positionIterations, int velocityIterations);
+            float angularDamping, float jointFriction, int useGravity, int positionIterations, int velocityIterations, int fixedBase);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_joint_frames(ulong handle, Vector3 parentPosition,
+            Quaternion parentRotation, Vector3 childPosition, Quaternion childRotation);
     }
 }
