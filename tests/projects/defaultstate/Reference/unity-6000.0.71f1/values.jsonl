@@ -17785,4 +17785,5 @@
 {"key":"UnityEditor.PackageManager.Requests.EmbedRequest/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.PackageManager.Requests.RemoveRequest/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.PackageManager.VersionsInfo/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.AssetSettingsProvider/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"complete","status":"value","value":"1"}
