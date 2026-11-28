@@ -630,14 +630,16 @@ namespace UnityEditor
 
         static readonly Regex s_MainObjectFileId = new Regex("^  mainObjectFileID: (-?[0-9]+)(?=\\r?$)", RegexOptions.Multiline);
         static readonly Regex s_TextScriptImporter = new Regex("^TextScriptImporter:(?=\\r?$)", RegexOptions.Multiline);
+        static readonly Regex s_ImporterOverride = new Regex("^importerOverride:[ \\t]*(?=\\r?$)", RegexOptions.Multiline);
 
         /// <summary>An asset's main object named after its file/folder when copied, moved or renamed:
         /// native assets (nonzero <c>mainObjectFileID</c>) update their file on disk and loaded
-        /// in-memory name; plain folders and <c>TextScriptImporter</c> text assets update their loaded
-        /// in-memory name without dirtying (matches the Unity 6000.0.71f1 Editor,
+        /// in-memory name; plain folders and non-overridden <c>TextScriptImporter</c> text assets
+        /// update their loaded in-memory name without dirtying (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/projectwrites 05.copy, 05.rename and tests/projects/editorutils
         /// names.smart.folder, names.smart.textAsset). Other non-native asset kinds (shaders,
-        /// plug-ins, prefabs, scripted importers) keep their importer-assigned names.</summary>
+        /// plug-ins, prefabs, scripted importers and importer overrides) keep their importer-assigned
+        /// names.</summary>
         internal static void RenameMainObject(string path)
         {
             var file = FileOf(path);
@@ -653,7 +655,11 @@ namespace UnityEditor
             {
                 var main = s_MainObjectFileId.Match(meta);
                 bool isNative = main.Success && main.Groups[1].Value != "0";
-                bool isTextAsset = !isNative && s_TextScriptImporter.IsMatch(meta);
+                bool isSpecialDefaultFolder =
+                    path.StartsWith("Assets/StreamingAssets/", StringComparison.OrdinalIgnoreCase) ||
+                    path.StartsWith("Assets/WebGLTemplates/", StringComparison.OrdinalIgnoreCase) ||
+                    path.StartsWith("Assets/WebPlayerTemplates/", StringComparison.OrdinalIgnoreCase);
+                bool isTextAsset = !isNative && !isSpecialDefaultFolder && !s_ImporterOverride.IsMatch(meta) && s_TextScriptImporter.IsMatch(meta);
                 if (!isNative && !isTextAsset) return;
                 name = Path.GetFileNameWithoutExtension(path);
                 if (isNative)
