@@ -1,0 +1,13 @@
+{
+  "commands": [
+    "python3 tests/projects/filenamecleaning/run.py gate"
+  ],
+  "engine_paths": [
+    "managed/UnityEngine/Core/Debug.cs",
+    "managed/UnityEngine/Editor/InternalEditorUtility.FileNames.cs",
+    "managed/UnityEngine/Generated/6000.0/UnityEditor.CoreModule.g.cs",
+    "tests/projects/analyticssession/ProjectSettings",
+    "tests/projects/imguiskin/Assets/Scenes",
+    "tests/value_probe.py"
+  ]
+}
