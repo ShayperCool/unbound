@@ -80,7 +80,7 @@ namespace UnityEditor
             return false;
         }
 
-        static Vector3 ProjectSegment(Vector3 point, Vector3 start, Vector3 end)
+        internal static Vector3 ProjectSegment(Vector3 point, Vector3 start, Vector3 end)
         {
             var segment = end - start;
             float length = segment.magnitude;
