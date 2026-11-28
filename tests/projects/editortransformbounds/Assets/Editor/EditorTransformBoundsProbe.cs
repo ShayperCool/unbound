@@ -98,11 +98,68 @@ public static class EditorTransformBoundsProbe
         SampleBounds("hierarchy.matrixOverflow", b, child.transform);
         SampleResult("renderer.world.matrixOverflow", () => childRenderer.bounds);
 
+        root.transform.localScale = Vector3.one;
+        child.transform.localScale = Vector3.one;
         Object.DestroyImmediate(root);
         if (child != null) Object.DestroyImmediate(child);
+
+        RecordFit(rows, "overflow", new Vector3(1e20f, 1, 1), new Vector3(1e20f, 1, 1), b);
+        RecordFit(rows, "overflowY", new Vector3(1, 1e20f, 1), new Vector3(1, 1e20f, 1), b);
+        RecordFit(rows, "localInfinity", Vector3.one, Vector3.one,
+            new Bounds(b.center, new Vector3(float.PositiveInfinity, 6, 10)));
+        RecordFit(rows, "sizeOverflow", Vector3.one, Vector3.one, huge);
+        RecordFit(rows, "nanCenter", Vector3.one, Vector3.one, new Bounds(new Vector3(float.NaN, -3, 5), b.size));
+        RecordFit(rows, "regular", new Vector3(2, 3, 4), new Vector3(-0.5f, 2, 4), b);
+        RecordFit(rows, "zeroWidth", Vector3.one, new Vector3(0, 1, 1), b);
         rows.Add("{\"k\":\"complete\",\"v\":true}");
         Directory.CreateDirectory(output);
         File.WriteAllLines(Path.Combine(output, "values.jsonl"), rows);
         EditorApplication.Exit(0);
+    }
+
+    static string Pair(Vector2 value) =>
+        value.x.ToString("R", CultureInfo.InvariantCulture) + "," + value.y.ToString("R", CultureInfo.InvariantCulture);
+
+    static void RecordFit(List<string> rows, string key, Vector3 parentScale, Vector3 childScale, Bounds local)
+    {
+        var parent = new GameObject("Fitting parent");
+        var target = new GameObject("Fitting target");
+        target.transform.SetParent(parent.transform, false);
+        parent.transform.localScale = parentScale;
+        target.transform.localScale = childScale;
+        target.AddComponent<MeshRenderer>().localBounds = local;
+        try
+        {
+            RecordCollider<BoxCollider2D>("box", collider => Pair(collider.size) + "|" + Pair(collider.offset));
+            RecordCollider<CapsuleCollider2D>("capsule", collider => Pair(collider.size) + "|" + Pair(collider.offset));
+            RecordCollider<EdgeCollider2D>("edge", collider => string.Join("|", Array.ConvertAll(collider.points, Pair)));
+        }
+        finally
+        {
+            parent.transform.localScale = Vector3.one;
+            target.transform.localScale = Vector3.one;
+            Object.DestroyImmediate(parent);
+        }
+
+        void RecordCollider<T>(string shape, Func<T, string> read) where T : Collider2D
+        {
+            int invalidResults = 0;
+            void OnLog(string message, string stackTrace, LogType type)
+            {
+                if (type == LogType.Assert && message == "Invalid AABB result") invalidResults++;
+            }
+
+            Application.logMessageReceived += OnLog;
+            T collider;
+            try { collider = target.AddComponent<T>(); }
+            finally { Application.logMessageReceived -= OnLog; }
+
+            rows.Add(JsonUtility.ToJson(new TextRow
+            {
+                k = "fit." + key + "." + shape,
+                v = read(collider) + "|" + invalidResults,
+            }));
+            Object.DestroyImmediate(collider);
+        }
     }
 }
