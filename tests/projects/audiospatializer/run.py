@@ -63,6 +63,25 @@ def build_plugins(project: Path):
         (plugins / (base_name + ext + '.meta')).write_text(plugin_meta(guid, preloaded))
 
 
+def build_and_import(project: Path):
+    """The plugins, then one Editor session that imports the project and quits: the recorded
+    session opens an already imported project, as a real one is (plugin discovery at startup
+    depends on the plugins' importers)."""
+    build_plugins(project)
+    sys.path.insert(0, str(PROBE.parents[1]))
+    import editor_runner  # noqa: E402
+    out = project.parent / 'import'
+    out.mkdir(parents=True, exist_ok=True)
+    job = editor_runner.EditorJob(project, out / 'editor.log', out, ['-quit'], batch=True, graphics=True,
+                                  timeout=600, label=f'{PROBE.name}-import')
+    print(editor_runner.summary(editor_runner.run(job)))
+    # The import session needs only to finish its import: a crash after the batch-mode quit
+    # (exit 139 in the driver's exit handler) leaves the imported project intact.
+    log = (out / 'editor.log').read_text(errors='replace') if (out / 'editor.log').exists() else ''
+    if 'Batchmode quit successfully invoked' not in log:
+        raise SystemExit(f'{out}: the import session did not finish ({editor_runner.result_problem(out, gpu=True)})')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('record', 'publish', 'gate'))
@@ -74,7 +93,7 @@ def main():
     if args.mode == 'record':
         return value_probe.record(
             PROBE, 'ProbeRunner.Record', 'AUDIO_SPATIALIZER_OUT', label,
-            batch=True, timeout=240, base=base, configure=build_plugins,
+            batch=True, timeout=240, base=base, configure=build_and_import,
         )
     if args.mode == 'publish':
         return value_probe.publish(PROBE, args.labels)

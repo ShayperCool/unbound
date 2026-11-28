@@ -40,4 +40,13 @@
 {"k":"ambi.play_audio","v":[0.4,0.2,0.1,0.3,0.45,0.297]}
 {"k":"ambi.mute","v":[true,0,0,0]}
 {"k":"ambi.with_spatialize","v":[true,true,0.225,0.186]}
+{"k":"spat.post_effects_false_attn","v":[true,0.247,0.247,0.247,0.247]}
+{"k":"spat.post_effects_true_attn","v":[true,0.354,0.354,0.247,0.247]}
+{"k":"spat.stereo_clip","v":[2,0.6,0.2,0.6,0.2]}
+{"k":"spat.play_once","v":[23999,1,23999]}
+{"k":"spat.one_shot","v":[23999,1,23999]}
+{"k":"spat.one_shot_again","v":[23999,1,23999]}
+{"k":"plain.play_once","v":[23999,1,23999]}
+{"k":"plain.one_shot","v":[23999,1,23999]}
+{"k":"plain.one_shot_again","v":[23999,1,23999]}
 {"k":"complete","v":true}
