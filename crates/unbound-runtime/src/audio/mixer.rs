@@ -29,6 +29,20 @@ static GENERATOR_SPATIALIZER_SAID: AtomicBool = AtomicBool::new(false);
 /// Said once: where a plugin source sends to the reverb zones is not measured.
 static PLUGIN_ZONE_SEND_SAID: AtomicBool = AtomicBool::new(false);
 
+/// Says once that a spatialized clipless generator keeps playing without its spatializer.
+fn say_generator_spatializer(source: &Source) {
+    if source.spatializer_dsp.is_some()
+        && source.filter_only()
+        && !GENERATOR_SPATIALIZER_SAID.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(
+            "Unbound: a spatialized AudioSource without a clip whose OnAudioFilterRead \
+             generates its sound plays without the spatializer plugin (not measured \
+             against Unity)"
+        );
+    }
+}
+
 /// Says once that a source run through a spatializer or ambisonic decoder plugin sends to the
 /// reverb zones after the plugin (Unbound's choice; the plain voices' send is measured).
 fn say_plugin_zone_send(source: &Source) {
@@ -2022,6 +2036,7 @@ impl Mixer {
         if spatialize {
             source.params.flags |= source_flags::SPATIALIZE;
             source.attach_spatializer(active_def, &config);
+            say_generator_spatializer(source);
             if zone_exists {
                 say_plugin_zone_send(source);
             }
@@ -2239,17 +2254,7 @@ impl Mixer {
         source.params = params;
         if source.params.has(source_flags::SPATIALIZE) {
             source.attach_spatializer(self.plugins.active_spatializer(), &self.config);
-            if source.spatializer_dsp.is_some()
-                && source.params.clip == 0
-                && source.params.has(source_flags::FILTER)
-                && !GENERATOR_SPATIALIZER_SAID.swap(true, Ordering::Relaxed)
-            {
-                tracing::warn!(
-                    "Unbound: a spatialized AudioSource without a clip whose OnAudioFilterRead \
-                     generates its sound plays without the spatializer plugin (not measured \
-                     against Unity)"
-                );
-            }
+            say_generator_spatializer(source);
         } else {
             source.spatializer_dsp = None;
             source.spatializer_failed = None;
@@ -2734,6 +2739,7 @@ impl Mixer {
                     let mut voice = Voice::new(0, 0.0, now, 1.0);
                     voice.submitted = !deferred;
                     source.main = Some(voice);
+                    say_generator_spatializer(source);
                     return true;
                 }
                 let Some(clip) = clips.get(&clip_handle) else {
@@ -3603,11 +3609,16 @@ impl Mixer {
             // the components run on to the end of the next DSP buffer, then their tail is cut
             // and the next playback starts them empty.
             let tail = !has_voices && source.chain_tail.is_some_and(|end| t0 < end);
+            let voices_running = source
+                .main
+                .as_ref()
+                .is_some_and(|v| v.submitted && !v.paused)
+                || source.one_shots.iter().any(|v| v.submitted && !v.paused);
             // A spatializer's or decoder's buffer, computed a DSP buffer at a time, plays out to
-            // its end after the last voice ended; a pause keeps it (the voice stays).
+            // its end even after the ambisonic/spatialized voice finishes (or while a one-shot
+            // continues); a pause keeps it while voices exist and none are running.
             let plugin_queued = !filter
-                && !has_voices
-                && (source.spatializer_dsp.is_some() || source.ambisonic_dsp.is_some())
+                && (!has_voices || voices_running)
                 && source.filtered_offset < source.filtered.len();
             if !has_voices && !tail && !(filter && source.filter_started) && !plugin_queued {
                 source.chain_tail = None;
@@ -3707,11 +3718,7 @@ impl Mixer {
             // Unity 6000.0.71f1, tests/projects/audiodistortion live bypass controls.
             let inactive = separate_return && flags & source_flags::COMPONENTS_INACTIVE != 0;
             let last_active = inactive && flags & source_flags::LAST_COMPONENT_ACTIVE != 0;
-            let voices_running = source
-                .main
-                .as_ref()
-                .is_some_and(|v| v.submitted && !v.paused)
-                || source.one_shots.iter().any(|v| v.submitted && !v.paused);
+            let mut decoded_start: Option<usize> = None;
             if generator {
                 // The main generator receives zeros. One-shots retain their own gain
                 // and are accumulated downstream of its callback/read-ahead queue.
@@ -3810,6 +3817,23 @@ impl Mixer {
                             let voices_live = source.main.is_some() || !source.one_shots.is_empty();
                             let live_tail =
                                 !voices_live && source.chain_tail.is_some_and(|end| block_t0 < end);
+                            let ambi_live = source.ambisonic_dsp.is_some()
+                                && source
+                                    .main
+                                    .as_ref()
+                                    .and_then(|v| clips.get(&v.clip))
+                                    .is_some_and(|c| c.ambisonic);
+                            if !filter && !has_spat && !ambi_live {
+                                // The queued plugin buffer finished draining; hand any remaining
+                                // non-plugin voices or component tail in this chunk to the decoded
+                                // path without dropping frames.
+                                source.filtered.clear();
+                                source.filtered_offset = 0;
+                                if voices_live || live_tail {
+                                    decoded_start = Some(written / 2);
+                                }
+                                break;
+                            }
                             if !filter && !voices_live && !live_tail {
                                 // The plugin's last buffer has played: the rest of this chunk
                                 // is silent and the next playback starts a buffer of its own.
@@ -3837,7 +3861,7 @@ impl Mixer {
                             } else {
                                 source.params.source_matrix
                             };
-                            if has_ambi {
+                            if ambi_live {
                                 let ambi_ch = source
                                     .main
                                     .as_ref()
@@ -4154,15 +4178,56 @@ impl Mixer {
                         source.filtered_offset += count;
                         written += count;
                     }
+                    let ambi_live_now = source.ambisonic_dsp.is_some()
+                        && source
+                            .main
+                            .as_ref()
+                            .and_then(|v| clips.get(&v.clip))
+                            .is_some_and(|c| c.ambisonic);
+                    if !filter
+                        && !has_spat
+                        && !ambi_live_now
+                        && source.filtered_offset >= source.filtered.len()
+                    {
+                        source.filtered.clear();
+                        source.filtered_offset = 0;
+                    }
+                    if !filter
+                        && decoded_start.is_none()
+                        && flags & source_flags::COMPONENT_FILTER_TAIL != 0
+                        && let Some(end) = source.chain_tail
+                        && source.main.is_none()
+                        && source.one_shots.is_empty()
+                        && t0 + n as u64 >= end
+                    {
+                        source.reset_chains();
+                        source.chain_tail = None;
+                        source.filtered.clear();
+                        source.filtered_offset = 0;
+                    }
                 }
             } else {
+                decoded_start = Some(0);
+            }
+            if let Some(start) = decoded_start {
+                let rem_n = n - start;
+                let rem_t0 = t0 + start as u64;
+                let rem_buf = &mut buffer[start * 2..n * 2];
+                let mut rem_lanes = lanes.as_mut().map(|l| l.advanced(start));
+                let rem_voices_running = source
+                    .main
+                    .as_ref()
+                    .is_some_and(|v| v.submitted && !v.paused)
+                    || source.one_shots.iter().any(|v| v.submitted && !v.paused);
+                let rem_tail = !(source.main.is_some() || !source.one_shots.is_empty())
+                    && source.chain_tail.is_some_and(|end| rem_t0 < end);
                 let mut zone_send = ZoneSend {
                     return_id: zone_id,
-                    samples: &mut zone_input[..n * 2],
+                    samples: &mut zone_input[start * 2..n * 2],
                     extra: (*surround_effects && pairs > 0).then(|| Lanes {
                         samples: zone_extra,
                         stride: BLOCK * 2,
-                        offset: 0,
+                        offset: start * 2,
                         channels: layout - 2,
                     }),
                     gain: source.params.reverb_zone_mix,
@@ -4172,9 +4237,9 @@ impl Mixer {
                 let finished_at = render_source_voices(
                     source,
                     clips,
-                    buffer,
-                    n,
-                    t0,
+                    rem_buf,
+                    rem_n,
+                    rem_t0,
                     pitch,
                     out_rate,
                     gains,
@@ -4182,9 +4247,9 @@ impl Mixer {
                     audible,
                     callback,
                     measured_send.then_some(&mut zone_send),
-                    lanes.as_mut(),
+                    rem_lanes.as_mut(),
                 );
-                if voices_running
+                if rem_voices_running
                     && source.main.is_none()
                     && source.one_shots.is_empty()
                     && !source.chain.filters.is_empty()
@@ -4192,7 +4257,7 @@ impl Mixer {
                     let frontier = if flags & source_flags::COMPONENT_FILTER_TAIL != 0 {
                         // Device periods may straddle a DSP boundary. Round the last voice's
                         // actual ending sample, not the end of the containing render chunk.
-                        finished_at.unwrap_or(t0).div_ceil(dsp_frames) * dsp_frames
+                        finished_at.unwrap_or(rem_t0).div_ceil(dsp_frames) * dsp_frames
                     } else {
                         source.completion_frontier
                     };
@@ -4200,22 +4265,29 @@ impl Mixer {
                 }
                 // Unbound's choice (unmeasured): components see the source's voices after its
                 // volume, mute and panning, the signal OnAudioFilterRead receives here.
-                if voices_running || tail {
+                if rem_voices_running || rem_tail {
                     if !separate_return {
-                        source.process_components(buffer, lanes.as_mut(), None, bypass, false);
+                        source.process_components(rem_buf, rem_lanes.as_mut(), None, bypass, false);
                     } else if !inactive || last_active {
-                        source.run_bypassed_components(buffer, lanes.as_mut(), None, last_active);
+                        source.run_bypassed_components(
+                            rem_buf,
+                            rem_lanes.as_mut(),
+                            None,
+                            last_active,
+                        );
                     }
                 }
-                if let Some(end) = source.chain_tail.filter(|_| tail) {
-                    let keep = (end.saturating_sub(t0) as usize).min(n);
-                    buffer[keep * 2..].fill(0.0);
-                    if let Some(lanes) = lanes.as_mut() {
+                if let Some(end) = source.chain_tail.filter(|_| rem_tail) {
+                    let keep = (end.saturating_sub(rem_t0) as usize).min(rem_n);
+                    rem_buf[keep * 2..].fill(0.0);
+                    if let Some(lanes) = rem_lanes.as_mut() {
                         for pair in 0..pairs {
-                            lanes.pair(pair, n)[keep * 2..].fill(0.0);
+                            lanes.pair(pair, rem_n)[keep * 2..].fill(0.0);
                         }
                     }
-                    if flags & source_flags::COMPONENT_FILTER_TAIL != 0 && t0 + n as u64 >= end {
+                    if flags & source_flags::COMPONENT_FILTER_TAIL != 0
+                        && rem_t0 + rem_n as u64 >= end
+                    {
                         source.reset_chains();
                         source.chain_tail = None;
                     }
@@ -4227,21 +4299,24 @@ impl Mixer {
             // Scripted sources and unmeasured releases retain their earlier send placement.
             // Decoded voices on the measured profile have already sent before components.
             let send = source.params.reverb_zone_mix;
-            if zone_on
-                && send > 0.0
-                && (filter
-                    || has_spat
-                    || has_ambi
-                    || plugin_queued
-                    || flags & source_flags::ZONE_VOICE_SEND == 0)
-            {
-                for (z, b) in zone_input.iter_mut().zip(buffer.iter()) {
+            let send_frames = match decoded_start {
+                None => n,
+                Some(_) if flags & source_flags::ZONE_VOICE_SEND == 0 => n,
+                Some(start) => start,
+            };
+            if zone_on && send > 0.0 && send_frames > 0 {
+                let send_samples = send_frames * 2;
+                for (z, b) in zone_input[..send_samples]
+                    .iter_mut()
+                    .zip(buffer[..send_samples].iter())
+                {
                     *z += *b * send;
                 }
                 if *surround_effects && let Some(lanes) = lanes.as_mut() {
                     for pair in 0..pairs {
-                        let target = &mut zone_extra[pair * BLOCK * 2..pair * BLOCK * 2 + n * 2];
-                        for (z, b) in target.iter_mut().zip(lanes.pair(pair, n).iter()) {
+                        let target =
+                            &mut zone_extra[pair * BLOCK * 2..pair * BLOCK * 2 + send_samples];
+                        for (z, b) in target.iter_mut().zip(lanes.pair(pair, send_frames).iter()) {
                             *z += *b * send;
                         }
                     }
