@@ -15,6 +15,7 @@
 {"k":"getter.target","v":"1|True"}
 {"k":"null.creator","v":"ok"}
 {"k":"null.creatorEmpty","v":"True"}
+{"k":"null.getter.construct","v":"ok"}
 {"k":"null.getter","v":"NullReferenceException"}
 {"k":"null.path","v":"NullReferenceException"}
 {"k":"factories.object.initial","v":"True"}
