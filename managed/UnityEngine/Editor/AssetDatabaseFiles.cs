@@ -629,30 +629,39 @@ namespace UnityEditor
         }
 
         static readonly Regex s_MainObjectFileId = new Regex("^  mainObjectFileID: (-?[0-9]+)(?=\\r?$)", RegexOptions.Multiline);
+        static readonly Regex s_TextScriptImporter = new Regex("^TextScriptImporter:(?=\\r?$)", RegexOptions.Multiline);
 
         /// <summary>An asset's main object named after its file/folder when copied, moved or renamed:
-        /// native assets update their file on disk and, when loaded, their in-memory name; folders and
-        /// foreign assets update their loaded in-memory name without dirtying (matches the Unity
-        /// 6000.0.71f1 Editor, tests/projects/projectwrites 05.copy, 05.rename and
-        /// tests/projects/editorutils names.smart.folder, names.smart.textAsset).</summary>
-        static void RenameMainObject(string path)
+        /// native assets (nonzero <c>mainObjectFileID</c>) update their file on disk and loaded
+        /// in-memory name; plain folders and <c>TextScriptImporter</c> text assets update their loaded
+        /// in-memory name without dirtying (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/projectwrites 05.copy, 05.rename and tests/projects/editorutils
+        /// names.smart.folder, names.smart.textAsset). Other non-native asset kinds (shaders,
+        /// plug-ins, prefabs, scripted importers) keep their importer-assigned names.</summary>
+        internal static void RenameMainObject(string path)
         {
             var file = FileOf(path);
-            bool isDir = Directory.Exists(file);
-            if ((!isDir && !File.Exists(file)) || !File.Exists(file + ".meta")) return;
+            bool isPlainFolder = Directory.Exists(file) && !AssetPaths.FolderPlugin(path);
+            if ((!isPlainFolder && !File.Exists(file)) || !File.Exists(file + ".meta")) return;
             var meta = File.ReadAllText(file + ".meta");
-            var name = isDir ? Path.GetFileName(path) : Path.GetFileNameWithoutExtension(path);
-            if (!isDir)
+            string name;
+            if (isPlainFolder)
+            {
+                name = Path.GetFileName(path);
+            }
+            else
             {
                 var main = s_MainObjectFileId.Match(meta);
-                if (main.Success && main.Groups[1].Value != "0")
+                bool isNative = main.Success && main.Groups[1].Value != "0";
+                bool isTextAsset = !isNative && s_TextScriptImporter.IsMatch(meta);
+                if (!isNative && !isTextAsset) return;
+                name = Path.GetFileNameWithoutExtension(path);
+                if (isNative)
                 {
                     var renamed = AssetPaths.WithMainObjectName(File.ReadAllText(file), main.Groups[1].Value, name);
-                    if (renamed != null)
-                    {
-                        File.WriteAllText(file, renamed);
-                        ProjectImports.Wrote(file);
-                    }
+                    if (renamed == null) return;
+                    File.WriteAllText(file, renamed);
+                    ProjectImports.Wrote(file);
                 }
             }
             var guid = s_GuidLine.Match(meta);
