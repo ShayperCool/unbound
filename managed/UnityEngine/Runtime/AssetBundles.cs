@@ -731,9 +731,6 @@ namespace Unbound.Runtime
         internal static void Register(UnityEngine.AssetBundle bundle, string file) =>
             s_Files["bundle:" + file] = new Entry { Bundle = bundle, File = file };
 
-        internal static void UnregisterForTests(string file) =>
-            s_Files.Remove("bundle:" + file);
-
         /// <summary>An object of a bundle file, its objects made on first use.</summary>
         internal static UnityEngine.Object Load(string guid, long fileId)
         {

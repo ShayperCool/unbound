@@ -3615,12 +3615,11 @@ impl Mixer {
                 .is_some_and(|v| v.submitted && !v.paused)
                 || source.one_shots.iter().any(|v| v.submitted && !v.paused);
             // A spatializer's or decoder's buffer, computed a DSP buffer at a time, plays out to
-            // its end even after the ambisonic/spatialized voice finishes (or while a one-shot
-            // continues); a pause keeps it while voices exist and none are running.
-            let plugin_queued = !filter
-                && (!has_voices || voices_running)
-                && source.filtered_offset < source.filtered.len();
-            if !has_voices && !tail && !(filter && source.filter_started) && !plugin_queued {
+            // its end even after the ambisonic/spatialized voice finishes or while an unsubmitted
+            // one-shot awaits frame-end submission; a Pause() keeps the queued buffer intact.
+            let has_queued = !filter && source.filtered_offset < source.filtered.len();
+            let plugin_queued = has_queued && !source.filter_paused;
+            if !has_voices && !tail && !(filter && source.filter_started) && !has_queued {
                 source.chain_tail = None;
                 if !filter {
                     source.filtered.clear();
@@ -3815,6 +3814,11 @@ impl Mixer {
                         if source.filtered.len() != length || source.filtered_offset == length {
                             let block_t0 = t0 + (written / 2) as u64;
                             let voices_live = source.main.is_some() || !source.one_shots.is_empty();
+                            let voices_running_now = source
+                                .main
+                                .as_ref()
+                                .is_some_and(|v| v.submitted && !v.paused)
+                                || source.one_shots.iter().any(|v| v.submitted && !v.paused);
                             let live_tail =
                                 !voices_live && source.chain_tail.is_some_and(|end| block_t0 < end);
                             let ambi_live = source.ambisonic_dsp.is_some()
@@ -3825,23 +3829,23 @@ impl Mixer {
                                     .is_some_and(|c| c.ambisonic);
                             if !filter && !has_spat && !ambi_live {
                                 // The queued plugin buffer finished draining; hand any remaining
-                                // non-plugin voices or component tail in this chunk to the decoded
-                                // path without dropping frames.
+                                // running non-plugin voices or component tail in this chunk to the
+                                // decoded path without dropping frames.
                                 source.filtered.clear();
                                 source.filtered_offset = 0;
-                                if voices_live || live_tail {
+                                if voices_running_now || live_tail {
                                     decoded_start = Some(written / 2);
                                 }
                                 break;
                             }
-                            if !filter && !voices_live && !live_tail {
+                            if !filter && !voices_running_now && !live_tail {
                                 // The plugin's last buffer has played: the rest of this chunk
                                 // is silent and the next playback starts a buffer of its own.
                                 source.filtered.clear();
                                 source.filtered_offset = 0;
                                 break;
                             }
-                            let had_voices = voices_live && voices_running;
+                            let had_voices = voices_running_now;
                             let mut input = std::mem::take(&mut source.filtered);
                             input.resize(length, 0.0);
                             input.fill(0.0);

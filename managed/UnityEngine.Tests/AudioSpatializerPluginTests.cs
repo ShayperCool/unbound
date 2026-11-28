@@ -271,7 +271,7 @@ AudioClip:
             {
                 if (ambiClip != null) Object.DestroyImmediate(ambiClip);
                 if (plainClip != null) Object.DestroyImmediate(plainClip);
-                BundleFiles.UnregisterForTests(file);
+                BundleFiles.Unregister(file, false);
             }
         }
 
