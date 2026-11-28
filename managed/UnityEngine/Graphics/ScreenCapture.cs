@@ -232,7 +232,7 @@ namespace UnityEngine
                 }
                 return Native.ReadPixels(ScreenHandle, 0, 0, width, height, false);
             }
-            if (Camera.current != null)
+            if (Compat.CameraSetupCurrentMeasured ? FrameBuilder.CameraRendering : Camera.current != null)
                 throw new NotSupportedException("Unbound: supersized screen capture inside a camera callback is not supported; capture after the camera finishes rendering.");
             WarnOverlays();
             var tile = RenderTexture.GetTemporary(screenWidth, screenHeight, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Default);
