@@ -254,6 +254,8 @@ namespace UnityEditor.AssetImporters
 
         public abstract void OnImportAsset(AssetImportContext ctx);
 
+        public new virtual bool SupportsRemappedAssetType(Type type) => false;
+
         /// <summary>A scripted importer's settings are its own fields: the .meta is written when
         /// the importer is dirty, the fields whole, each where the file has it or after the last
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/importereditor
