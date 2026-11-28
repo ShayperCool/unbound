@@ -448,6 +448,7 @@ namespace UnityEditor
                 foreach (var o in objects) s.Forget(o, path => !IsDefaultOverrideProperty(o, path));
                 s.Removed.Clear();
             }, instanceRoot, action);
+            data.ConflictDroppedSources?.Clear();
             var root = PrefabInstances.RootOf(data);
             if (root != null)
                 ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy, new ChangeGameObjectStructureHierarchyEventArgs(root.GetInstanceID(), root.scene));

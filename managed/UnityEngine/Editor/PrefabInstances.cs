@@ -308,6 +308,7 @@ namespace Unbound.Runtime
                     var made = go.AddComponent(sc.GetType());
                     if (made == null) continue;
                     PrefabLinks.Set(made, new PrefabLink { SourceGuid = guid, SourceFileId = fileId, Instance = data });
+                    data.ConflictDroppedSources?.Remove((go, fileId));
                     IdentityLists.Remove(go.m_Components, made);
                     go.m_Components.Insert(Math.Min(i, go.m_Components.Count), made);
                 }

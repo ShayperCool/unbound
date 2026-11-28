@@ -220,7 +220,7 @@ namespace Unbound.Runtime
             if (typeof(Effector2D).IsAssignableFrom(candidate) && typeof(Effector2D).IsAssignableFrom(existing))
                 return DuplicateKind.Effector;
             for (var t = candidate; t != null && t != typeof(MonoBehaviour) && t != typeof(Component); t = t.BaseType)
-                if (t.GetCustomAttribute<DisallowMultipleComponent>(inherit: false) != null && t.IsAssignableFrom(existing))
+                if (t.IsAssignableFrom(existing) && t.IsDefined(typeof(DisallowMultipleComponent), inherit: false))
                     return DuplicateKind.DisallowMultiple;
             return DuplicateKind.None;
         }

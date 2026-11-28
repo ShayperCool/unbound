@@ -28,8 +28,7 @@ public static class DupCompProbe
 
     static void OnLog(string message, string stack, LogType type)
     {
-        if (type == LogType.Warning || type == LogType.Error || type == LogType.Exception)
-            s_Logs.Add(type + ":" + message.Replace("\r", "").Replace("\n", "\\n"));
+        s_Logs.Add(type + ":" + message.Replace("\r", "").Replace("\n", "\\n"));
     }
 
     public static void RecordEvent(string kind, string goName, string label)
@@ -37,7 +36,7 @@ public static class DupCompProbe
         s_Events.Add($"{kind}:{goName}:{label}");
     }
 
-    static void InspectGameObject(List<(string K, string V)> rows, string prefix, GameObject go)
+    public static void InspectGameObject(List<(string K, string V)> rows, string prefix, GameObject go)
     {
         if (go == null)
         {
@@ -70,6 +69,16 @@ public static class DupCompProbe
         rows.Add((prefix + ".all_order", string.Join(",", all.Select(c => c == null ? "null" : c.GetType().Name))));
     }
 
+    public static void WriteValues(string directory, List<(string K, string V)> rows)
+    {
+        var sb = new StringBuilder();
+        foreach (var (k, v) in rows)
+            sb.Append("{\"k\":\"").Append(Escape(k)).Append("\",\"v\":\"").Append(Escape(v)).Append("\"}\n");
+        sb.Append("{\"k\":\"complete\",\"v\":true}\n");
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "values.jsonl"), sb.ToString());
+    }
+
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Record()
     {
@@ -77,12 +86,15 @@ public static class DupCompProbe
         if (string.IsNullOrEmpty(s_Directory)) return;
 
         var rows = new List<(string K, string V)>();
+        rows.Add(("editor.isPlaying", Application.isPlaying.ToString()));
         var targets = new[]
         {
             "InstAddedEnd",
             "InstAddedEnd/BaseChild",
             "InstAddedFront",
             "InstAddedMid",
+            "InstAddedMidAfter",
+            "InstAddedMidNonConflict",
             "InstAddedTwice",
             "InstRemovedAndAdded",
             "DirectSceneDup",
@@ -112,28 +124,30 @@ public static class DupCompProbe
             var evs = s_Events.Where(e => e.Split(':')[1] == path).ToList();
             rows.Add((path + ".lifecycle", string.Join(",", evs)));
         }
-        rows.Add(("warnings_and_errors", string.Join("||", s_Logs)));
+        rows.Add(("logs", string.Join("||", s_Logs)));
 
         // Stacked [DisallowMultipleComponent] runtime AddComponent probe.
         var stackGo = new GameObject("StackedRuntime");
         stackGo.AddComponent<DupStackSubB>().label = "sub_b";
+        s_Logs.Clear();
         var addedA = stackGo.AddComponent<DupStackSubA>();
         rows.Add(("stacked.add_returned_null", (addedA == null).ToString().ToLowerInvariant()));
+        rows.Add(("stacked.add_logs_count", s_Logs.Count.ToString(CultureInfo.InvariantCulture)));
         var stackBases = stackGo.GetComponents<DupStackBase>();
         rows.Add(("stacked.count", stackBases.Length.ToString(CultureInfo.InvariantCulture)));
         rows.Add(("stacked.types", string.Join(",", stackBases.Select(c => c.GetType().Name))));
         UnityEngine.Object.DestroyImmediate(stackGo);
 
 #if UNITY_EDITOR
-        // Standalone Prefab Variant asset load (while log hook is active).
+        // Standalone Prefab Variant asset load (all LogTypes captured).
         s_Logs.Clear();
         var variantAsset = AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Prefabs/VariantPrefab.prefab");
         InspectGameObject(rows, "AssetVariant", variantAsset);
         InspectGameObject(rows, "AssetVariant/BaseChild", variantAsset != null ? variantAsset.transform.Find("BaseChild")?.gameObject : null);
-        rows.Add(("AssetVariant.warnings_and_errors", string.Join("||", s_Logs)));
+        rows.Add(("AssetVariant.logs", string.Join("||", s_Logs)));
 #endif
 
-        // Reload Probe.unity with Application.logMessageReceived already active to observe any logs emitted during scene load.
+        // Reload Probe.unity with Application.logMessageReceived already active to observe all LogTypes emitted during scene load.
         s_Rows = rows;
         s_Logs.Clear();
         s_Events.Clear();
@@ -146,17 +160,12 @@ public static class DupCompProbe
         SceneManager.sceneLoaded -= OnReloaded;
         Application.logMessageReceived -= OnLog;
 
-        s_Rows.Add(("reload.warnings_and_errors", string.Join("||", s_Logs)));
+        s_Rows.Add(("reload.logs", string.Join("||", s_Logs)));
         var inst = GameObject.Find("InstAddedEnd");
         var dis = inst != null ? inst.GetComponents<DupDisallowed>() : Array.Empty<DupDisallowed>();
         s_Rows.Add(("reload.InstAddedEnd.disallowed.labels", string.Join(",", dis.Select(c => c.label))));
 
-        var sb = new StringBuilder();
-        foreach (var (k, v) in s_Rows)
-            sb.Append("{\"k\":\"").Append(Escape(k)).Append("\",\"v\":\"").Append(Escape(v)).Append("\"}\n");
-        sb.Append("{\"k\":\"complete\",\"v\":true}\n");
-        Directory.CreateDirectory(s_Directory);
-        File.WriteAllText(Path.Combine(s_Directory, "values.jsonl"), sb.ToString());
+        WriteValues(s_Directory, s_Rows);
 #if UNITY_EDITOR
         EditorApplication.delayCall += () => EditorApplication.Exit(0);
 #else

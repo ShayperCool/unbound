@@ -1079,7 +1079,7 @@ namespace Unbound.Runtime
                     foreach (var sc in sourceGo.m_Components)
                         if (sc != null && !sc.m_Destroyed && PrefabInstances.Counterpart(go, sc, data) == null
                             && m_Locations.TryGet(sc, out var guid, out var fileId, out _)
-                            && (data.ConflictDroppedSources == null || !data.ConflictDroppedSources.Contains((go, fileId))))
+                            && (m_Target.Prefab || data.ConflictDroppedSources == null || !data.ConflictDroppedSources.Contains((go, fileId))))
                             removed.Add((fileId, guid));
                 }
                 var list = YText.Seq();
@@ -1189,7 +1189,10 @@ namespace Unbound.Runtime
                         if (!entries.Exists(e => ReferenceEquals(e.Added, o))) placed.Add(o);
                     foreach (var (added, index) in entries)
                     {
-                        if (index >= 0 && index <= placed.Count) placed.Insert(index, added);
+                        int pos = !gameObjects && index >= 0 && placed.Count > 0 && placed[0] is Transform
+                            ? Math.Max(1, index)
+                            : index;
+                        if (pos >= 0 && pos <= placed.Count) placed.Insert(pos, added);
                         else placed.Add(added);
                     }
                     if (placed.Count != current.Count) return false;

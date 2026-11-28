@@ -43,20 +43,19 @@ namespace UnityEngine.Tests
         sealed class CapturingLogHandler : ILogHandler
         {
             readonly ILogHandler m_Inner;
-            public readonly List<(LogType Type, string Message)> WarningsAndErrors = new List<(LogType, string)>();
+            public readonly List<(LogType Type, string Message)> Logs = new List<(LogType, string)>();
 
             public CapturingLogHandler(ILogHandler inner) => m_Inner = inner;
 
             public void LogFormat(LogType logType, Object context, string format, params object[] args)
             {
-                if (logType == LogType.Warning || logType == LogType.Error || logType == LogType.Exception)
-                    WarningsAndErrors.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
+                Logs.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
                 m_Inner.LogFormat(logType, context, format, args);
             }
 
             public void LogException(Exception exception, Object context)
             {
-                WarningsAndErrors.Add((LogType.Exception, exception.Message));
+                Logs.Add((LogType.Exception, exception.Message));
                 m_Inner.LogException(exception, context);
             }
         }
@@ -75,6 +74,9 @@ namespace UnityEngine.Tests
         readonly List<SceneData> m_Scenes = new List<SceneData>();
         readonly ILogHandler m_PrevLogHandler;
         readonly CapturingLogHandler m_LogCapture;
+        readonly List<(LogType Type, string Message)> m_AppLogs = new List<(LogType, string)>();
+
+        void OnApplicationLog(string message, string stack, LogType type) => m_AppLogs.Add((type, message));
 
         public PrefabAddedComponentDuplicateTests()
         {
@@ -86,10 +88,12 @@ namespace UnityEngine.Tests
             m_PrevLogHandler = Debug.unityLogger.logHandler;
             m_LogCapture = new CapturingLogHandler(m_PrevLogHandler);
             Debug.unityLogger.logHandler = m_LogCapture;
+            Application.logMessageReceived += OnApplicationLog;
         }
 
         public void Dispose()
         {
+            Application.logMessageReceived -= OnApplicationLog;
             Debug.unityLogger.logHandler = m_PrevLogHandler;
             foreach (var scene in m_Scenes)
             {
@@ -159,17 +163,30 @@ namespace UnityEngine.Tests
             return new YDocument { ClassId = EngineTypes.GameObjectId, FileId = id, TypeName = "GameObject", Body = YNode.MakeMap(entries.ToArray()) };
         }
 
-        static YDocument TransformDoc(long id, long goId) =>
-            new YDocument
+        static YDocument TransformDoc(long id, long goId, long prefabInstanceId = 0, long sourceFileId = 0)
+        {
+            var entries = new List<(string, YNode)>
+            {
+                ("m_GameObject", YNode.MakeMap(("fileID", YNode.MakeScalar(goId.ToString())))),
+                ("m_Children", new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() }),
+                ("m_Father", YNode.MakeMap(("fileID", YNode.MakeScalar("0")))),
+            };
+            if (prefabInstanceId != 0 && sourceFileId != 0)
+            {
+                entries.Add(("m_PrefabInstance", YNode.MakeMap(("fileID", YNode.MakeScalar(prefabInstanceId.ToString())))));
+                entries.Add(("m_CorrespondingSourceObject", YNode.MakeMap(
+                    ("fileID", YNode.MakeScalar(sourceFileId.ToString())),
+                    ("guid", YNode.MakeScalar("55555555555555555555555555555555")),
+                    ("type", YNode.MakeScalar("3")))));
+            }
+            return new YDocument
             {
                 ClassId = EngineTypes.TransformId,
                 FileId = id,
                 TypeName = "Transform",
-                Body = YNode.MakeMap(
-                    ("m_GameObject", YNode.MakeMap(("fileID", YNode.MakeScalar(goId.ToString())))),
-                    ("m_Children", new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() }),
-                    ("m_Father", YNode.MakeMap(("fileID", YNode.MakeScalar("0"))))),
+                Body = YNode.MakeMap(entries.ToArray()),
             };
+        }
 
         static YDocument ScriptDoc(long id, long goId, string scriptGuid, string tagValue, long prefabInstanceId = 0, long sourceFileId = 0)
         {
@@ -237,7 +254,7 @@ namespace UnityEngine.Tests
                 GameObjectDoc(100, "Inst", new long[] { 101, 102, 103, 104, 105, 202, 203, 204, 205 },
                     new[] { new[] { AddedEntry(202), AddedEntry(203), AddedEntry(204), AddedEntry(205) } },
                     prefabInstanceId: 50, sourceFileId: 100001),
-                TransformDoc(101, 100),
+                TransformDoc(101, 100, prefabInstanceId: 50, sourceFileId: 100002),
                 ScriptDoc(102, 100, DisallowedGuid, "from_prefab", prefabInstanceId: 50, sourceFileId: 100003),
                 ScriptDoc(103, 100, DerivedAGuid, "derived_a_prefab"),
                 ScriptDoc(104, 100, AllowedGuid, "allowed_prefab"),
@@ -262,7 +279,8 @@ namespace UnityEngine.Tests
             }
             var go = Assert.IsType<GameObject>(file.Objects[100]);
 
-            Assert.Empty(m_LogCapture.WarningsAndErrors);
+            Assert.Empty(m_LogCapture.Logs);
+            Assert.Empty(m_AppLogs);
 
             var disallowed = go.GetComponents<DisallowedComp>();
             Assert.Single(disallowed);
@@ -292,15 +310,16 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void MidListInsertIndexDropsConflictingBaseBeforeInserting()
+        public void MidListInsertIndexCountsTransformAndDropsBeforeInserting()
         {
             using var _ = TestRelease.Pin(TestRelease.Measured);
             // Base m_Component: [0:Transform, 1:DisallowedComp, 2:DerivedA, 3:Allowed, 4:Camera]
-            // Adding DisallowedComp at insertIndex: 3 drops index 1 first -> [T, DerivedA, Allowed, Camera],
-            // then inserts at 3 -> [T, DerivedA, Allowed, DisallowedComp, Camera].
+            // 1. Replacing index 1 (before insertIndex 3) -> [T, DerivedA, Allowed, DisallowedComp, Camera]
+            // 2. Replacing index 4 (after insertIndex 2) -> [T, DisallowedComp, Camera, DerivedA, Allowed]
+            // 3. Non-conflicting Allowed at insertIndex 2 -> [T, DisallowedComp, Allowed, DerivedA, Allowed, Camera]
             var docs = new List<YDocument>
             {
-                GameObjectDoc(100, "Mid", new long[] { 101, 102, 103, 202, 104, 105 },
+                GameObjectDoc(100, "MidBefore", new long[] { 101, 102, 103, 202, 104, 105 },
                     new[] { new[] { AddedEntry(202, insertIndex: 3) } }),
                 TransformDoc(101, 100),
                 ScriptDoc(102, 100, DisallowedGuid, "from_prefab"),
@@ -308,15 +327,38 @@ namespace UnityEngine.Tests
                 ScriptDoc(104, 100, AllowedGuid, "allowed"),
                 CameraDoc(105, 100, 30f),
                 ScriptDoc(202, 100, DisallowedGuid, "added_mid"),
+
+                GameObjectDoc(300, "MidAfter", new long[] { 301, 302, 405, 303, 304, 305 },
+                    new[] { new[] { AddedEntry(405, insertIndex: 2) } }),
+                TransformDoc(301, 300),
+                ScriptDoc(302, 300, DisallowedGuid, "from_prefab"),
+                ScriptDoc(303, 300, DerivedAGuid, "derived_a"),
+                ScriptDoc(304, 300, AllowedGuid, "allowed"),
+                CameraDoc(305, 300, 30f),
+                CameraDoc(405, 300, 88f),
+
+                GameObjectDoc(500, "MidNonConflict", new long[] { 501, 502, 604, 503, 504, 505 },
+                    new[] { new[] { AddedEntry(604, insertIndex: 2) } }),
+                TransformDoc(501, 500),
+                ScriptDoc(502, 500, DisallowedGuid, "from_prefab"),
+                ScriptDoc(503, 500, DerivedAGuid, "derived_a"),
+                ScriptDoc(504, 500, AllowedGuid, "allowed_prefab"),
+                CameraDoc(505, 500, 30f),
+                ScriptDoc(604, 500, AllowedGuid, "added_mid_allowed"),
             };
 
             var scene = MakeScene("MidIndexTest");
             var file = ObjectGraphBuilder.Build(docs, "Assets/MidIndexTest.unity", "eeee", ObjectGraphBuilder.Kind.Scene, scene);
-            var go = Assert.IsType<GameObject>(file.Objects[100]);
 
-            Assert.Empty(m_LogCapture.WarningsAndErrors);
-            var order = go.GetComponents<Component>().Where(c => !(c is Transform)).Select(c => c.GetType().Name).ToArray();
-            Assert.Equal(new[] { nameof(DisallowedDerivedA), nameof(AllowedComp), nameof(DisallowedComp), nameof(Camera) }, order);
+            Assert.Empty(m_LogCapture.Logs);
+            Assert.Empty(m_AppLogs);
+
+            string[] OrderOf(long id) => Assert.IsType<GameObject>(file.Objects[id])
+                .GetComponents<Component>().Where(c => !(c is Transform)).Select(c => c.GetType().Name).ToArray();
+
+            Assert.Equal(new[] { nameof(DisallowedDerivedA), nameof(AllowedComp), nameof(DisallowedComp), nameof(Camera) }, OrderOf(100));
+            Assert.Equal(new[] { nameof(DisallowedComp), nameof(Camera), nameof(DisallowedDerivedA), nameof(AllowedComp) }, OrderOf(300));
+            Assert.Equal(new[] { nameof(DisallowedComp), nameof(AllowedComp), nameof(DisallowedDerivedA), nameof(AllowedComp), nameof(Camera) }, OrderOf(500));
         }
 
         [Fact]
@@ -351,7 +393,8 @@ namespace UnityEngine.Tests
             var scene = MakeScene("VariantRemoveTest");
             var file = ObjectGraphBuilder.Build(docs, "Assets/VariantRemoveTest.unity", "bbbb", ObjectGraphBuilder.Kind.Scene, scene);
 
-            Assert.Empty(m_LogCapture.WarningsAndErrors);
+            Assert.Empty(m_LogCapture.Logs);
+            Assert.Empty(m_AppLogs);
 
             var root = Assert.IsType<GameObject>(file.Objects[100]);
             Assert.Empty(root.GetComponents<DisallowedComp>());
@@ -379,12 +422,134 @@ namespace UnityEngine.Tests
             try
             {
                 Assert.NotNull(go.AddComponent<StackedSubB>());
+                m_AppLogs.Clear();
                 Assert.Null(go.AddComponent<StackedSubA>());
                 Assert.Single(go.GetComponents<StackedBaseComp>());
+                // Verify Application.logMessageReceived observes the LogType.Log refusal diagnostic.
+                Assert.Contains(m_AppLogs, l => l.Type == LogType.Log && l.Message.Contains("StackedSubA"));
             }
             finally
             {
                 Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void EditModeSceneSaveOmitsConflictDroppedSourcesUntilRevertedAndExplicitlyRemoved()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            const string prefabGuid = "55555555555555555555555555555555";
+            var tempProject = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-dupcomp-test-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(tempProject, "Assets"));
+            var prevProject = ProjectInfo.ProjectPath;
+            ProjectInfo.ProjectPath = tempProject;
+
+            var prefabDocs = new List<YDocument>
+            {
+                GameObjectDoc(100001, "Base", new long[] { 100002, 100003 }),
+                TransformDoc(100002, 100001),
+                ScriptDoc(100003, 100001, DisallowedGuid, "from_prefab"),
+            };
+            var prefabFile = ObjectGraphBuilder.Build(prefabDocs, "Assets/Base.prefab", prefabGuid, ObjectGraphBuilder.Kind.PrefabAsset, null);
+            AssetDatabaseRuntime.AddLoaded(prefabFile);
+
+            var scene = MakeScene("EditSaveDup");
+            var sceneFile = System.IO.Path.Combine(tempProject, scene.Path);
+            System.IO.File.WriteAllText(sceneFile,
+@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &50
+PrefabInstance:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Modification:
+    serializedVersion: 3
+    m_TransformParent: {fileID: 0}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: 100001, guid: 55555555555555555555555555555555, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 202}
+  m_SourcePrefab: {fileID: 100100000, guid: 55555555555555555555555555555555, type: 3}
+--- !u!1 &100 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 100001, guid: 55555555555555555555555555555555, type: 3}
+  m_PrefabInstance: {fileID: 50}
+  m_PrefabAsset: {fileID: 0}
+--- !u!114 &202
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: 
+  tagValue: from_added
+");
+            var sceneDocs = new List<YDocument>
+            {
+                PrefabInstanceDoc(50),
+                GameObjectDoc(100, "Inst", new long[] { 101, 102, 202 },
+                    new[] { new[] { AddedEntry(202) } },
+                    prefabInstanceId: 50, sourceFileId: 100001),
+                TransformDoc(101, 100, prefabInstanceId: 50, sourceFileId: 100002),
+                ScriptDoc(102, 100, DisallowedGuid, "from_prefab", prefabInstanceId: 50, sourceFileId: 100003),
+                ScriptDoc(202, 100, DisallowedGuid, "from_added"),
+            };
+
+            bool prevPlaying = EditorSession.IsPlaying;
+            EditorSession.IsPlaying = false;
+            try
+            {
+                var file = ObjectGraphBuilder.Build(sceneDocs, scene.Path, "ffff", ObjectGraphBuilder.Kind.Scene, scene);
+                scene.IsLoaded = true;
+                SceneRegistry.Loaded.Add(scene);
+                var go = Assert.IsType<GameObject>(file.Objects[100]);
+                scene.Roots.Add(go);
+                scene.FileIds[go] = 100;
+                scene.StrippedIds[go] = 100;
+                scene.FileIds[go.transform] = 101;
+                var addedComp = go.GetComponent<DisallowedComp>();
+                Assert.Equal("from_added", addedComp.tagValue);
+                scene.FileIds[addedComp] = 202;
+
+                // PrefabUtility.GetRemovedComponents reports the conflict-dropped source component...
+                var removedBeforeSave = UnityEditor.PrefabUtility.GetRemovedComponents(go);
+                Assert.Single(removedBeforeSave);
+                Assert.Same(prefabFile.Objects[100003], removedBeforeSave[0].assetComponent);
+
+                // ...while SceneFiles.Write keeps m_RemovedComponents empty (matching Unity 6000.0.71f1).
+                var savedWithoutEdits = SceneFiles.Write(scene);
+                Assert.NotNull(savedWithoutEdits);
+                Assert.Contains("m_RemovedComponents: []", savedWithoutEdits);
+
+                // After RevertPrefabInstance restores 100003 and the user explicitly destroys it,
+                // SceneFiles.Write MUST record fileID 100003 in m_RemovedComponents.
+                UnityEditor.PrefabUtility.RevertPrefabInstance(go, UnityEditor.InteractionMode.AutomatedAction);
+                var restored = go.GetComponent<DisallowedComp>();
+                Assert.NotNull(restored);
+                Assert.Equal("from_prefab", restored.tagValue);
+                Object.DestroyImmediate(restored);
+                var savedAfterExplicitRemove = SceneFiles.Write(scene);
+                Assert.NotNull(savedAfterExplicitRemove);
+                Assert.DoesNotContain("m_RemovedComponents: []", savedAfterExplicitRemove);
+                Assert.Contains("{fileID: 100003, guid: " + prefabGuid + ", type: 3}", savedAfterExplicitRemove);
+            }
+            finally
+            {
+                EditorSession.IsPlaying = prevPlaying;
+                ProjectInfo.ProjectPath = prevProject;
+                AssetDatabaseRuntime.Invalidate(prefabGuid);
+                foreach (var o in prefabFile.Objects.Values.ToArray())
+                    if (o is GameObject pgo) Object.DestroyImmediate(pgo);
+                try { System.IO.Directory.Delete(tempProject, true); } catch { }
             }
         }
 
