@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Threading.Tasks;
 using UnityEditor;
 using UnityEditorInternal;
 using UnityEngine;
@@ -56,9 +57,30 @@ public static class EditorFileIconsProbe
         }
         finally { CultureInfo.CurrentCulture = previous; }
 
+        var worker = Task.Run(() => new (string Key, string Value)[]
+        {
+            ("unknown", ThreadResult(() => InternalEditorUtility.FindIconForFile("File.x"))),
+            ("unknownDefault", ThreadResult(() => InternalEditorUtility.GetIconForFile("File.x"))),
+            ("name", ThreadResult(() => InternalEditorUtility.FindIconForFile("Warm.cs"))),
+            ("type", ThreadResult(() => InternalEditorUtility.FindIconForFile("File.mat"))),
+            ("classResource", ThreadResult(() => InternalEditorUtility.FindIconForFile("File.asmdef"))),
+            ("asset", ThreadResult(() => InternalEditorUtility.FindIconForFile("Assets/Missing.asset"))),
+            ("video", ThreadResult(() => InternalEditorUtility.FindIconForFile("Assets/Missing.mp4"))),
+            ("null", ThreadResult(() => InternalEditorUtility.FindIconForFile(null))),
+        });
+        if (!worker.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("File icon worker did not complete");
+        foreach (var (key, value) in worker.Result) Add("thread." + key, value);
+
         rows.Add("{\"k\":\"complete\",\"v\":true}");
         Directory.CreateDirectory(output);
         File.WriteAllLines(Path.Combine(output, "values.jsonl"), rows);
         EditorApplication.Exit(0);
+    }
+
+    static string ThreadResult(Func<Texture> action)
+    {
+        try { return ReferenceEquals(action(), null) ? "<null>" : "texture"; }
+        catch (NullReferenceException) { return nameof(NullReferenceException); }
+        catch (Exception ex) { return ex.GetType().Name + "|" + ex.Message; }
     }
 }
