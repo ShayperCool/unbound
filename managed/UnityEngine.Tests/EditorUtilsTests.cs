@@ -311,5 +311,109 @@ namespace UnityEngine.Tests
                 Directory.Delete(project, true);
             }
         }
+
+        [Fact]
+        public void RenameMainObjectUpdatesFoldersAndTextAssetsWithoutOverwritingShadersPluginsPrefabsOrScriptedImporters()
+        {
+            var project = Path.Combine(Path.GetTempPath(), "unbound-rename-main-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(project, "Assets"));
+            var beforeProject = ProjectInfo.ProjectPath;
+            ProjectInfo.ProjectPath = project;
+            var guids = new List<string>();
+            var objects = new List<Object>();
+
+            void Register(string guid, string assetPath, Object obj, long fileId)
+            {
+                guids.Add(guid);
+                objects.Add(obj);
+                obj.IsPersistentAsset = true;
+                var loaded = new LoadedFile { Guid = guid, Path = assetPath, MainObject = obj };
+                loaded.Objects[fileId] = obj;
+                AssetDatabaseRuntime.AddLoaded(loaded);
+            }
+
+            try
+            {
+                // Plain folder (including dot in folder name): updates to full folder name without dirtying.
+                const string folderGuid = "11111111111111111111111111111101";
+                Directory.CreateDirectory(Path.Combine(project, "Assets", "Folder.B"));
+                File.WriteAllText(Path.Combine(project, "Assets", "Folder.B.meta"),
+                    $"fileFormatVersion: 2\nguid: {folderGuid}\nfolderAsset: yes\nDefaultImporter:\n");
+                var folderObj = DefaultAsset.Create("Folder.A", HideFlags.NotEditable);
+                Register(folderGuid, "Assets/Folder.B", folderObj, DefaultAsset.FileId);
+                AssetDatabase.RenameMainObject("Assets/Folder.B");
+                Assert.Equal("Folder.B", folderObj.name);
+                Assert.False(EditorUtility.IsDirty(folderObj));
+
+                // TextScriptImporter text asset: updates to filename stem without dirtying.
+                const string textGuid = "11111111111111111111111111111102";
+                File.WriteAllText(Path.Combine(project, "Assets", "DocB.txt"), "hello");
+                File.WriteAllText(Path.Combine(project, "Assets", "DocB.txt.meta"),
+                    $"fileFormatVersion: 2\nguid: {textGuid}\nTextScriptImporter:\n");
+                var textObj = new TextAsset("hello") { name = "DocA" };
+                Register(textGuid, "Assets/DocB.txt", textObj, 4900000);
+                AssetDatabase.RenameMainObject("Assets/DocB.txt");
+                Assert.Equal("DocB", textObj.name);
+                Assert.False(EditorUtility.IsDirty(textObj));
+
+                // Shader (.shader): keeps declared ShaderLab name.
+                const string shaderGuid = "11111111111111111111111111111103";
+                File.WriteAllText(Path.Combine(project, "Assets", "Dup.shader"), "Shader \"Unbound/Dup\" {}");
+                File.WriteAllText(Path.Combine(project, "Assets", "Dup.shader.meta"),
+                    $"fileFormatVersion: 2\nguid: {shaderGuid}\nShaderImporter:\n");
+                var shaderObj = Shader.Create("Unbound/Dup", 2000);
+                Register(shaderGuid, "Assets/Dup.shader", shaderObj, 4800000);
+                AssetDatabase.RenameMainObject("Assets/Dup.shader");
+                Assert.Equal("Unbound/Dup", shaderObj.name);
+
+                // Managed plug-in (.dll): keeps empty name.
+                const string dllGuid = "11111111111111111111111111111104";
+                File.WriteAllBytes(Path.Combine(project, "Assets", "ProbeSame.dll"), Array.Empty<byte>());
+                File.WriteAllText(Path.Combine(project, "Assets", "ProbeSame.dll.meta"),
+                    $"fileFormatVersion: 2\nguid: {dllGuid}\nPluginImporter:\n");
+                var dllObj = DefaultAsset.Create("", HideFlags.None);
+                Register(dllGuid, "Assets/ProbeSame.dll", dllObj, DefaultAsset.FileId);
+                AssetDatabase.RenameMainObject("Assets/ProbeSame.dll");
+                Assert.Equal("", dllObj.name);
+
+                // Folder plug-in (.bundle): not treated as a plain folder, keeps stem name without extension.
+                const string bundleGuid = "11111111111111111111111111111105";
+                Directory.CreateDirectory(Path.Combine(project, "Assets", "Kit.bundle"));
+                File.WriteAllText(Path.Combine(project, "Assets", "Kit.bundle.meta"),
+                    $"fileFormatVersion: 2\nguid: {bundleGuid}\nPluginImporter:\n");
+                var bundleObj = DefaultAsset.Create("Kit", HideFlags.None);
+                Register(bundleGuid, "Assets/Kit.bundle", bundleObj, DefaultAsset.FileId);
+                AssetDatabase.RenameMainObject("Assets/Kit.bundle");
+                Assert.Equal("Kit", bundleObj.name);
+
+                // Prefab (.prefab): not mutated in memory without rewriting disk YAML.
+                const string prefabGuid = "11111111111111111111111111111106";
+                File.WriteAllText(Path.Combine(project, "Assets", "Bar.prefab"), "%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Foo\n");
+                File.WriteAllText(Path.Combine(project, "Assets", "Bar.prefab.meta"),
+                    $"fileFormatVersion: 2\nguid: {prefabGuid}\nPrefabImporter:\n");
+                var prefabObj = new GameObject("Foo");
+                Register(prefabGuid, "Assets/Bar.prefab", prefabObj, 1);
+                AssetDatabase.RenameMainObject("Assets/Bar.prefab");
+                Assert.Equal("Foo", prefabObj.name);
+
+                // ScriptedImporter asset (even with a TextAsset main object): keeps custom importer name.
+                const string scriptedGuid = "11111111111111111111111111111107";
+                File.WriteAllText(Path.Combine(project, "Assets", "OtherStem.custom"), "data");
+                File.WriteAllText(Path.Combine(project, "Assets", "OtherStem.custom.meta"),
+                    $"fileFormatVersion: 2\nguid: {scriptedGuid}\nScriptedImporter:\n");
+                var scriptedObj = new TextAsset("data") { name = "CustomMain" };
+                Register(scriptedGuid, "Assets/OtherStem.custom", scriptedObj, 4900000);
+                AssetDatabase.RenameMainObject("Assets/OtherStem.custom");
+                Assert.Equal("CustomMain", scriptedObj.name);
+            }
+            finally
+            {
+                foreach (var g in guids) AssetDatabaseRuntime.Invalidate(g);
+                foreach (var o in objects)
+                    if (o != null) Object.DestroyImmediate(o, allowDestroyingAssets: true);
+                ProjectInfo.ProjectPath = beforeProject;
+                Directory.Delete(project, true);
+            }
+        }
     }
 }
