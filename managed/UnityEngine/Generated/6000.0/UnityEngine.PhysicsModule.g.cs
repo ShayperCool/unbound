@@ -84,7 +84,6 @@ namespace UnityEngine
         public global::UnityEngine.ArticulationReducedSpace driveForce { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.driveForce"); return default; } }
         public global::UnityEngine.CollisionDetectionMode collisionDetectionMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode"); } }
         [global::System.Obsolete("Please use ArticulationBody.linearVelocity instead. (UnityUpgradable) -> linearVelocity")] public global::UnityEngine.Vector3 velocity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.velocity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.velocity"); } }
-        [global::System.Obsolete("computeParentAnchor has been renamed to matchAnchors (UnityUpgradable) -> matchAnchors")] public bool computeParentAnchor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.computeParentAnchor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.computeParentAnchor"); } }
     }
     [global::Unbound.Stub]
     public unsafe partial struct ArticulationDrive
