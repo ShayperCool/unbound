@@ -20,6 +20,19 @@ namespace UnityEngine.Tests
             Assert.Contains(logs.Logged, message => message.Contains(reason));
         }
 
+        [Theory]
+        [InlineData(TestRelease.Measured, float.MaxValue)]
+        [InlineData(TestRelease.Unmeasured, float.PositiveInfinity)]
+        public void RendererExtentFollowsTheReleaseFamily(string releaseName, float expected)
+        {
+            using var release = TestRelease.Pin(releaseName);
+            var bounds = new Bounds { extents = new Vector3(float.MaxValue, 1, 2) };
+
+            var transformed = Renderer.TransformBounds(bounds, Matrix4x4.identity);
+
+            Assert.Equal(new Vector3(expected, 1, 2), transformed.extents);
+        }
+
         [Fact]
         public void InvalidTransformsFailInManagedCode()
         {
