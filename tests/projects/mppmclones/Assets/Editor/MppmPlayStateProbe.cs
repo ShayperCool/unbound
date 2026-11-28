@@ -11,18 +11,44 @@ using UnityEngine.SceneManagement;
 internal static class MppmPlayStateProbe
 {
     const string ScenePath = "Assets/Scenes/Probe.unity";
+    const string AdditiveScenePath = "Assets/Scenes/RestoreControl.unity";
     static readonly string Root = Environment.GetEnvironmentVariable("MPPM_PLAYSTATE_OUT");
     static readonly bool IsClone = Environment.GetCommandLineArgs().Contains("--virtual-project-clone");
     static string Role => IsClone ? "clone" : "main";
     static DateTime s_Started;
     static int s_Phase;
     static int s_Frame;
+    static bool s_OpenedEditSetup;
+    static bool s_UnpausedAtStop;
+    static bool s_FirstStopObserved;
 
     static MppmPlayStateProbe()
     {
         if (string.IsNullOrEmpty(Root)) return;
         s_Started = DateTime.UtcNow;
         EditorApplication.update += Tick;
+        EditorApplication.pauseStateChanged += ObservePause;
+        EditorApplication.playModeStateChanged += ObservePlayState;
+    }
+
+    static void ObservePause(PauseState state)
+    {
+        if (state != PauseState.Unpaused || s_FirstStopObserved || !Seen("main", "stop_requested")) return;
+        s_UnpausedAtStop = true;
+        Record("stop.unpause.scene", SceneManager.GetActiveScene().name);
+        Record("stop.unpause.playing", EditorApplication.isPlaying ? "true" : "false");
+    }
+
+    static void ObservePlayState(PlayModeStateChange state)
+    {
+        if (!IsClone && !s_OpenedEditSetup && state == PlayModeStateChange.ExitingEditMode)
+        {
+            s_OpenedEditSetup = true;
+            EditorSceneManager.OpenScene(AdditiveScenePath, OpenSceneMode.Additive);
+        }
+        if (state != PlayModeStateChange.EnteredEditMode || s_FirstStopObserved || !Seen("main", "stop_requested")) return;
+        s_FirstStopObserved = true;
+        Record("stop.edit.hadUnpaused", s_UnpausedAtStop ? "true" : "false");
     }
 
     static string Marker(string role, string phase) => Path.Combine(Root, role + "." + phase);
@@ -42,6 +68,13 @@ internal static class MppmPlayStateProbe
         Record(phase + ".playing", EditorApplication.isPlaying ? "true" : "false");
         Record(phase + ".paused", EditorApplication.isPaused ? "true" : "false");
         Record(phase + ".scene", SceneManager.GetActiveScene().path);
+    }
+
+    static void PlayEntry()
+    {
+        var control = UnityEngine.Object.FindFirstObjectByType<MppmLifecycleProbe>();
+        Record("play.awoke", control != null && control.AwokeInPlay ? "true" : "false");
+        Record("play.pipeline", MppmLifecycleProbe.SceneLoadPipelineTag ?? "");
     }
 
     static void Tick()
@@ -82,6 +115,7 @@ internal static class MppmPlayStateProbe
                 break;
             case 2 when EditorApplication.isPlaying && Seen("clone", "playing"):
                 State("playing");
+                PlayEntry();
                 EditorApplication.isPaused = true;
                 Mark("pause_requested");
                 break;
@@ -115,6 +149,7 @@ internal static class MppmPlayStateProbe
                 break;
             case 8 when !EditorApplication.isPlaying && Seen("clone", "stopped"):
                 State("stopped");
+                Record("stop.additive.restored", SceneManager.GetSceneByPath(AdditiveScenePath).isLoaded ? "true" : "false");
                 Mark("second_play_requested");
                 EditorApplication.EnterPlaymode();
                 break;
@@ -142,6 +177,7 @@ internal static class MppmPlayStateProbe
                 break;
             case 1 when EditorApplication.isPlaying:
                 State("playing");
+                PlayEntry();
                 Mark("playing");
                 break;
             case 2 when EditorApplication.isPaused && Seen("main", "pause_requested"):

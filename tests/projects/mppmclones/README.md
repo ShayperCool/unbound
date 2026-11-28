@@ -54,3 +54,16 @@ python3 tests/projects/mppmclones/playstate.py check-workflow --label playstate
 This check uses two Unbound processes and the Editor controls above. The
 package lists Windows and macOS as supported Editor platforms. The paired
 Editor recording mode is available for supported hosts.
+
+The lifecycle controls cover a fresh `Awake` on entry to Play and an additive
+scene opened from `ExitingEditMode` that returns after Stop. The paired check
+also samples the pipeline tag before the scene loads, using the URP assets
+and the `early` reference row from [graphqueue](../graphqueue/README.md).
+It reads the unpause callback before `EnteredEditMode` in both processes.
+The ordinary Edit-start check exercises pause reset with `unbound test`.
+
+```sh
+python3 tests/projects/mppmclones/playstate.py record-lifecycle --label lifecycle-a
+python3 tests/projects/mppmclones/playstate.py record-lifecycle --label lifecycle-b
+python3 tests/projects/mppmclones/playstate.py check-ordinary-stop --label ordinary-stop
+```
