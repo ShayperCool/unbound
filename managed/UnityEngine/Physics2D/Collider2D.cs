@@ -120,11 +120,13 @@ namespace UnityEngine
         static bool IsFinite(Vector3 value) =>
             float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z);
 
-        // A size that cannot be expressed by finite dimensions leaves the new collider's default.
-        internal static bool TryFittedSize(Vector3 extents, out Vector2 size)
+        // Box and capsule fittings use a unit size if either dimension is nonfinite.
+        internal static Vector2 FittedSize(Vector3 extents)
         {
-            size = new Vector2(extents.x + extents.x, extents.y + extents.y);
-            return !Compat.BoundsTransformMeasured || (float.IsFinite(size.x) && float.IsFinite(size.y));
+            var size = new Vector2(extents.x + extents.x, extents.y + extents.y);
+            return Compat.BoundsTransformMeasured && (!float.IsFinite(size.x) || !float.IsFinite(size.y))
+                ? Vector2.one
+                : size;
         }
 
         /// <summary>The offset an added collider takes from fitted bounds: their centre, zero when it
@@ -770,7 +772,7 @@ namespace UnityEngine
             var sprite = GetComponent<SpriteRenderer>();
             if (sprite != null) b = sprite.SimpleSpriteBounds();
             else if (!RendererLocalBounds(out b)) return;
-            if (TryFittedSize(b.extents, out var fittedSize)) size = fittedSize;
+            size = FittedSize(b.extents);
             offset = FittedOffset(b.center);
         }
 
@@ -863,7 +865,7 @@ namespace UnityEngine
         internal override void OnAddedByScript()
         {
             if (!RendererLocalBounds(out var b)) return;
-            if (TryFittedSize(b.extents, out var fittedSize)) size = fittedSize;
+            size = FittedSize(b.extents);
             offset = FittedOffset(b.center);
         }
 
