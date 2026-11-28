@@ -12,10 +12,10 @@ use crate::install::UnityInstall;
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
-use unbound_compat::PackageResolutionRules;
+use unbound_compat::{PackageResolutionRules, UnityVersion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageSource {
@@ -102,6 +102,8 @@ impl Manifest {
 #[derive(Deserialize)]
 struct PackageJson {
     name: String,
+    #[serde(default, rename = "type")]
+    kind: String,
     #[serde(default)]
     version: String,
     #[serde(default)]
@@ -156,7 +158,11 @@ fn package_dependencies(root: &Path) -> Vec<(String, String)> {
 /// `exit.Packages/packages-lock.json`, and the locks the Editor wrote in tests/projects). A
 /// project with a Git or local tarball package gets none: the lock records what was fetched (a
 /// commit, a hash), which Unbound does not know when there was no lock.
-pub fn lock_text(project: &Path, packages: &[Package]) -> Result<Option<String>> {
+pub fn lock_text(
+    project: &Path,
+    packages: &[Package],
+    rules: PackageResolutionRules,
+) -> Result<Option<String>> {
     let manifest: Manifest = serde_json::from_slice(
         &std::fs::read(project.join("Packages/manifest.json")).context("Packages/manifest.json")?,
     )?;
@@ -167,15 +173,38 @@ pub fn lock_text(project: &Path, packages: &[Package]) -> Result<Option<String>>
         return Ok(None);
     }
     let by_name: BTreeMap<&str, &Package> = packages.iter().map(|p| (p.name.as_str(), p)).collect();
-    // Depths: the manifest's dependencies and the embedded packages (the project's own, named by
-    // the manifest or not) at 0, then what each asks for, breadth first. What only an embedded
-    // package asks for is at depth 1 (no Editor lock measured with such a package).
+    let feature_members: BTreeMap<&str, BTreeSet<String>> = packages
+        .iter()
+        .filter(|package| {
+            rules.builtin_feature_defaults && package.source == PackageSource::BuiltIn
+        })
+        .filter_map(|package| {
+            let members: BTreeSet<_> = feature_default_members(&package.root).collect();
+            (!members.is_empty()).then_some((package.name.as_str(), members))
+        })
+        .collect();
+    let displaced_pins: BTreeMap<_, _> = manifest
+        .dependencies
+        .iter()
+        .filter_map(|(name, request)| {
+            let package = by_name.get(name.as_str())?;
+            let displaced = package.source == PackageSource::Registry
+                && package.version != *request
+                && feature_members
+                    .values()
+                    .any(|members| members.contains(name));
+            displaced.then_some((name.as_str(), request.as_str()))
+        })
+        .collect();
+    // The manifest dependencies and embedded packages start at depth zero. A feature
+    // supplies the depth of a displaced pin's replacement. Unchanged requirements shared
+    // by the pin and the replacement still come from the manifest at depth one.
     let mut depth: BTreeMap<&str, usize> = BTreeMap::new();
     let mut level: Vec<&str> = manifest
         .dependencies
         .keys()
         .map(String::as_str)
-        .filter(|name| by_name.contains_key(name))
+        .filter(|name| by_name.contains_key(name) && !displaced_pins.contains_key(name))
         .chain(
             packages
                 .iter()
@@ -194,6 +223,18 @@ pub fn lock_text(project: &Path, packages: &[Package]) -> Result<Option<String>>
             for (dependency, _) in package_dependencies(&by_name[name].root) {
                 if let Some((key, _)) = by_name.get_key_value(dependency.as_str()) {
                     next.push(*key);
+                }
+            }
+        }
+        if d == 0 && !displaced_pins.is_empty() {
+            let caches = package_caches(project);
+            for (name, version) in &displaced_pins {
+                for dependency in
+                    shared_pin_dependencies(&manifest, &caches, by_name[name], version)?
+                {
+                    if let Some((key, _)) = by_name.get_key_value(dependency.as_str()) {
+                        next.push(*key);
+                    }
                 }
             }
         }
@@ -246,7 +287,16 @@ pub fn lock_text(project: &Path, packages: &[Package]) -> Result<Option<String>>
         let dependencies = package_dependencies(&package.root);
         for (i, (dependency, wanted)) in dependencies.iter().enumerate() {
             out.push_str(if i == 0 { "\n" } else { ",\n" });
-            out.push_str(&format!("        {}: {}", quote(dependency), quote(wanted)));
+            let selected = feature_members
+                .get(name)
+                .filter(|members| members.contains(dependency))
+                .and_then(|_| by_name.get(dependency.as_str()));
+            let version = selected.map_or(wanted.as_str(), |p| p.version.as_str());
+            out.push_str(&format!(
+                "        {}: {}",
+                quote(dependency),
+                quote(version)
+            ));
         }
         out.push_str(if dependencies.is_empty() {
             "}"
@@ -348,11 +398,31 @@ pub fn resolve(
     let bundled = install.data.join("Resources/PackageManager/Editor");
     let store = crate::cache_root().join("packages");
     let has_lock = std::fs::metadata(packages_dir.join("packages-lock.json")).is_ok();
-    let minimums = if !has_lock && rules.editor_minimum_versions {
-        editor_minimum_versions(&bundled)
-    } else {
-        BTreeMap::new()
-    };
+    let editor_packages =
+        if !has_lock && (rules.editor_minimum_versions || rules.builtin_feature_defaults) {
+            editor_package_versions(&bundled)
+        } else {
+            BTreeMap::new()
+        };
+    let mut feature_versions = BTreeMap::new();
+    if !has_lock && rules.builtin_feature_defaults {
+        let mut members = BTreeSet::new();
+        for (name, (_, source, _)) in &wanted {
+            if source == "builtin" {
+                members.extend(feature_default_members(&builtin.join(name)));
+            }
+        }
+        for name in members {
+            let recommended = editor_packages
+                .get(&name)
+                .and_then(|entry| entry.version.as_deref());
+            if let Some(version) =
+                feature_default_version(&manifest, install, &builtin, &name, recommended)
+            {
+                feature_versions.insert(name, version);
+            }
+        }
+    }
     let mut resolution = Resolution::default();
     // Each entry: the package, what is asked for, and whether a package (not the project) asks.
     let mut queue: Vec<(String, (String, String, Option<String>), bool)> = wanted
@@ -361,13 +431,21 @@ pub fn resolve(
         .collect();
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     while let Some((name, (mut version, source, hash), indirect)) = queue.pop() {
+        if let Some(default) = feature_versions.get(&name)
+            && (version == "default" || (source == "registry" && newer(default, &version)))
+        {
+            version.clone_from(default);
+        }
         // Without a lock, a package asking for a registry package below the Editor's minimum gets
         // the minimum; the project's own dependencies keep the version they name (also when a
         // package asks for them too: unmeasured).
         if indirect
             && source == "registry"
             && !manifest.dependencies.contains_key(&name)
-            && let Some(minimum) = minimums.get(&name)
+            && rules.editor_minimum_versions
+            && let Some(minimum) = editor_packages
+                .get(&name)
+                .and_then(|entry| entry.minimum_version.as_ref())
             && newer(minimum, &version)
         {
             version = minimum.clone();
@@ -548,38 +626,154 @@ pub fn module_packages(
     names
 }
 
-/// The minimum version of each package the installation's own manifest names
-/// (`Resources/PackageManager/Editor/manifest.json`: `packages.<name>.minimumVersion`); empty when
-/// the installation has none.
-fn editor_minimum_versions(bundled: &Path) -> BTreeMap<String, String> {
+#[derive(Deserialize)]
+struct EditorPackageVersions {
+    #[serde(default, rename = "minimumVersion")]
+    minimum_version: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// The minimum and recommended versions named by the installed Editor's package catalog.
+fn editor_package_versions(bundled: &Path) -> BTreeMap<String, EditorPackageVersions> {
     #[derive(Deserialize)]
     struct EditorManifest {
         #[serde(default)]
-        packages: BTreeMap<String, EditorPackage>,
-    }
-    #[derive(Deserialize)]
-    struct EditorPackage {
-        #[serde(default, rename = "minimumVersion")]
-        minimum_version: Option<String>,
+        packages: BTreeMap<String, EditorPackageVersions>,
     }
     let path = bundled.join("manifest.json");
     let Ok(bytes) = std::fs::read(&path) else {
         return BTreeMap::new();
     };
     match serde_json::from_slice::<EditorManifest>(&bytes) {
-        Ok(manifest) => manifest
-            .packages
-            .into_iter()
-            .filter_map(|(name, p)| p.minimum_version.map(|v| (name, v)))
-            .collect(),
+        Ok(manifest) => manifest.packages,
         Err(e) => {
             tracing::warn!(
-                "{}: {e}; packages resolve without the Editor's minimum versions",
+                "{}: {e}; package versions from the Editor are unavailable",
                 path.display()
             );
             BTreeMap::new()
         }
     }
+}
+
+/// A built-in feature set's `default` members are selected for the installed Editor.
+fn feature_default_members(root: &Path) -> impl Iterator<Item = String> {
+    read_package_json(root)
+        .filter(|package| package.kind == "feature")
+        .into_iter()
+        .flat_map(|package| package.dependencies)
+        .filter_map(|(name, selector)| (selector == "default").then_some(name))
+}
+
+fn feature_default_version(
+    manifest: &Manifest,
+    install: &UnityInstall,
+    builtin: &Path,
+    name: &str,
+    recommended: Option<&str>,
+) -> Option<String> {
+    if let Some(package) = read_package_json(&builtin.join(name)) {
+        return Some(package.version);
+    }
+    if std::env::var_os("UNBOUND_OFFLINE").is_some() {
+        return None;
+    }
+    let recommended = recommended?;
+    let registry = manifest.registry_for(name);
+    match registry_document(registry, name, crate::upm_config::user()) {
+        Ok(Some(document)) => latest_feature_version(&document, install.version, recommended),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!("feature package {name}: {error:#}");
+            None
+        }
+    }
+}
+
+fn shared_pin_dependencies(
+    manifest: &Manifest,
+    caches: &[PathBuf],
+    selected: &Package,
+    pin: &str,
+) -> Result<Vec<String>> {
+    let dependencies = package_dependencies(&selected.root);
+    if dependencies.is_empty() {
+        return Ok(Vec::new());
+    }
+    let name = &selected.name;
+    let original = if let Some((root, _)) = find_exact(caches, name, pin) {
+        read_package_json(&root).map(|package| package.dependencies)
+    } else if std::env::var_os("UNBOUND_OFFLINE").is_some() {
+        None
+    } else {
+        registry_document(manifest.registry_for(name), name, crate::upm_config::user())?.and_then(
+            |document| {
+                document["versions"][pin].as_object().map(|entry| {
+                    entry
+                        .get("dependencies")
+                        .and_then(serde_json::Value::as_object)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(dependency, version)| {
+                            version
+                                .as_str()
+                                .map(|version| (dependency.clone(), version.to_owned()))
+                        })
+                        .collect()
+                })
+            },
+        )
+    };
+    let original = original
+        .with_context(|| format!("cannot find the requirements of manifest pin {name}@{pin}"))?;
+    Ok(dependencies
+        .into_iter()
+        .filter_map(|(dependency, version)| {
+            (original.get(&dependency) == Some(&version)).then_some(dependency)
+        })
+        .collect())
+}
+
+fn latest_feature_version(
+    document: &serde_json::Value,
+    editor: UnityVersion,
+    recommended: &str,
+) -> Option<String> {
+    let mut line = recommended.split('.');
+    let recommended_line = [
+        line.next()?.parse::<u64>().ok()?,
+        line.next()?.parse::<u64>().ok()?,
+    ];
+    document["versions"]
+        .as_object()?
+        .iter()
+        .filter_map(|(version, entry)| {
+            // The feature selects a stable version compatible with the installed release.
+            // A package without a Unity minimum supports any Editor.
+            let mut parts = version.split('.');
+            let numbers = [
+                parts.next()?.parse::<u64>().ok()?,
+                parts.next()?.parse::<u64>().ok()?,
+                parts.next()?.parse::<u64>().ok()?,
+            ];
+            if parts.next().is_some()
+                || numbers[..2] != recommended_line
+                || newer(recommended, version)
+            {
+                return None;
+            }
+            if let Some(family) = entry["unity"].as_str() {
+                let release = entry["unityRelease"].as_str().unwrap_or("0f1");
+                let minimum = format!("{family}.{release}").parse::<UnityVersion>().ok()?;
+                if minimum > editor {
+                    return None;
+                }
+            }
+            Some((numbers, version))
+        })
+        .max_by_key(|(numbers, _)| *numbers)
+        .map(|(_, version)| version.clone())
 }
 
 /// Whether version `a` is higher than `b` (dotted numbers, a pre-release lower than its release).
@@ -636,8 +830,35 @@ fn download_package(
     if std::env::var_os("UNBOUND_OFFLINE").is_some() {
         return Ok(None);
     }
-    let url = format!("{}/{name}", registry.trim_end_matches('/'));
     let credentials = crate::upm_config::user();
+    let Some(document) = registry_document(registry, name, credentials)? else {
+        return Ok(None);
+    };
+    let Some(tarball) = document["versions"][version]["dist"]["tarball"].as_str() else {
+        return Ok(None);
+    };
+    tracing::info!("package {name}@{version}: downloading {tarball}");
+    let bytes = crate::net::get_authorized(
+        tarball,
+        credentials.tarball_authorization(registry, tarball),
+        |mut response| {
+            Ok(response
+                .body_mut()
+                .with_config()
+                .limit(1 << 30)
+                .read_to_vec()?)
+        },
+    )
+    .with_context(|| format!("downloading {tarball}"))?;
+    unpack_tarball(&bytes, store, name, version, registry).map(Some)
+}
+
+fn registry_document(
+    registry: &str,
+    name: &str,
+    credentials: &crate::upm_config::UpmConfig,
+) -> Result<Option<serde_json::Value>> {
+    let url = format!("{}/{name}", registry.trim_end_matches('/'));
     let text = match crate::net::get_authorized(
         &url,
         credentials.document_authorization(registry),
@@ -665,25 +886,9 @@ fn download_package(
             return Err(e).with_context(|| format!("querying {url}{hint}"));
         }
     };
-    let document: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("reading {url}"))?;
-    let Some(tarball) = document["versions"][version]["dist"]["tarball"].as_str() else {
-        return Ok(None);
-    };
-    tracing::info!("package {name}@{version}: downloading {tarball}");
-    let bytes = crate::net::get_authorized(
-        tarball,
-        credentials.tarball_authorization(registry, tarball),
-        |mut response| {
-            Ok(response
-                .body_mut()
-                .with_config()
-                .limit(1 << 30)
-                .read_to_vec()?)
-        },
-    )
-    .with_context(|| format!("downloading {tarball}"))?;
-    unpack_tarball(&bytes, store, name, version, registry).map(Some)
+    Ok(Some(
+        serde_json::from_str(&text).with_context(|| format!("reading {url}"))?,
+    ))
 }
 
 /// A package's gzipped npm tarball unpacked into the store as `name@version` (the contents of its
@@ -1017,6 +1222,116 @@ fn find_in_caches(
 mod tests {
     use super::*;
 
+    #[test]
+    fn builtin_feature_defaults_select_stable_compatible_registry_versions() {
+        let metadata = serde_json::json!({
+            "dist-tags": {"latest": "18.0.1"},
+            "versions": {
+                "10.1.4": {"unity": "6000.0"},
+                "10.2.4": {"unity": "6000.0"},
+                "10.2.5-pre.1": {"unity": "6000.0"},
+                "10.2.6": {"unity": "6000.0", "unityRelease": "80f1"},
+                "10.3.0": {"unity": "6000.0"},
+                "13.0.6": {"unity": "6000.3"},
+                "18.0.1": {"unity": "7000.0", "unityRelease": "0a1"}
+            }
+        });
+        let editor = UnityVersion::new(6000, 0, 71);
+        assert_eq!(
+            latest_feature_version(&metadata, editor, "10.2.2").as_deref(),
+            Some("10.2.4")
+        );
+        assert_eq!(
+            latest_feature_version(&metadata, UnityVersion::new(6000, 0, 80), "10.2.2").as_deref(),
+            Some("10.2.6")
+        );
+        assert_eq!(
+            latest_feature_version(&metadata, UnityVersion::new(6000, 3, 0), "13.0.0").as_deref(),
+            Some("13.0.6")
+        );
+    }
+
+    #[test]
+    fn feature_lock_depth_reflects_displaced_and_matching_manifest_versions() {
+        let project =
+            std::env::temp_dir().join(format!("unbound-feature-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&project);
+        let manifest = project.join("Packages/manifest.json");
+        let feature = project.join("feature");
+        let member = project.join("member");
+        write(
+            &feature.join("package.json"),
+            r#"{"name":"com.probe.feature","type":"feature","version":"1.0.0","dependencies":{"com.probe.member":"default"}}"#,
+        );
+        let previous = project.join("Library/PackageCache/com.probe.member@1.0.0");
+        let shared = project.join("shared");
+        let changed = project.join("changed");
+        package(
+            &previous,
+            "com.probe.member",
+            "1.0.0",
+            r#""com.probe.shared": "1.0.0", "com.probe.changed": "1.0.0""#,
+        );
+        package(
+            &member,
+            "com.probe.member",
+            "2.0.0",
+            r#""com.probe.shared": "1.0.0", "com.probe.changed": "2.0.0""#,
+        );
+        package(&shared, "com.probe.shared", "1.0.0", "");
+        package(&changed, "com.probe.changed", "2.0.0", "");
+        let packages = [
+            Package {
+                name: "com.probe.feature".into(),
+                root: feature,
+                source: PackageSource::BuiltIn,
+                version: "1.0.0".into(),
+                testable: false,
+            },
+            Package {
+                name: "com.probe.member".into(),
+                root: member,
+                source: PackageSource::Registry,
+                version: "2.0.0".into(),
+                testable: false,
+            },
+            Package {
+                name: "com.probe.shared".into(),
+                root: shared,
+                source: PackageSource::Registry,
+                version: "1.0.0".into(),
+                testable: false,
+            },
+            Package {
+                name: "com.probe.changed".into(),
+                root: changed,
+                source: PackageSource::Registry,
+                version: "2.0.0".into(),
+                testable: false,
+            },
+        ];
+        let rules = PackageResolutionRules::for_version(UnityVersion::new(6000, 0, 71));
+        for (pin, expected_depth) in [("1.0.0", 1), ("2.0.0", 0)] {
+            write(
+                &manifest,
+                &format!(
+                    r#"{{"dependencies":{{"com.probe.feature":"1.0.0","com.probe.member":"{pin}"}}}}"#
+                ),
+            );
+            let text = lock_text(&project, &packages, rules).unwrap().unwrap();
+            let lock: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let deps = &lock["dependencies"];
+            assert_eq!(
+                deps["com.probe.feature"]["dependencies"]["com.probe.member"],
+                "2.0.0"
+            );
+            assert_eq!(deps["com.probe.member"]["depth"], expected_depth);
+            assert_eq!(deps["com.probe.shared"]["depth"], 1);
+            assert_eq!(deps["com.probe.changed"]["depth"], expected_depth + 1);
+        }
+        std::fs::remove_dir_all(&project).unwrap();
+    }
+
     /// Rewrites each lock the Editor wrote for a probe project from that project's manifest and
     /// packages (each package's `package.json` asking for what its lock entry lists), and expects
     /// the Editor's bytes: entry order, depths, sources, registries and layout.
@@ -1082,7 +1397,9 @@ mod tests {
             // Resolution order is not the lock's.
             packages.reverse();
             assert_eq!(
-                lock_text(&scratch, &packages).unwrap().as_deref(),
+                lock_text(&scratch, &packages, PackageResolutionRules::default())
+                    .unwrap()
+                    .as_deref(),
                 Some(committed.as_str()),
                 "{probe}"
             );
@@ -1106,7 +1423,10 @@ mod tests {
             root: scratch.join("a"),
             testable: false,
         };
-        assert_eq!(lock_text(&scratch, &[git]).unwrap(), None);
+        assert_eq!(
+            lock_text(&scratch, &[git], PackageResolutionRules::default()).unwrap(),
+            None
+        );
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 
@@ -1153,7 +1473,9 @@ mod tests {
             ),
             package("com.probe.own", "1.0.0", PackageSource::Embedded, &embedded),
         ];
-        let text = lock_text(&scratch, &packages).unwrap().unwrap();
+        let text = lock_text(&scratch, &packages, PackageResolutionRules::default())
+            .unwrap()
+            .unwrap();
         let lock: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(lock["dependencies"]["com.probe.own"]["depth"], 0);
         assert_eq!(
@@ -1268,6 +1590,7 @@ mod tests {
         let (project, install) = minimum_project(&root);
         let measured = PackageResolutionRules {
             editor_minimum_versions: true,
+            ..PackageResolutionRules::default()
         };
         let raised = versions(&resolve(&project, &install, measured).unwrap());
         assert_eq!(raised["com.example.dep"], "2.0.0");
