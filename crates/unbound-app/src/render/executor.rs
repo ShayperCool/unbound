@@ -4504,13 +4504,12 @@ impl UnityRenderer {
                         self.copy_depth(&mut passes, depth_mark);
                         self.depth_target = None;
                         if !self.screen_touched {
-                            // Nothing drew on the screen: it shows black.
+                            // Nothing drew on the screen: keep the previous frame when one exists
+                            // at this size, else transparent black (matches the Unity 6000.0.71f1
+                            // Editor, tests/projects/onguiimmediate nocam.*, tests/projects/screenread).
                             self.switch_msaa_targets(Default::default(), &mut passes);
                             let target = self.screen_target(self.color_space);
-                            let mut pass = self.new_pass(target);
-                            pass.seed = None;
-                            pass.color_load = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-                            pass.depth_clear = Some((self.conventions.depth(1.0), 0));
+                            let pass = self.new_pass(target);
                             passes.push(Op::Pass(pass));
                         }
                         open = false;
