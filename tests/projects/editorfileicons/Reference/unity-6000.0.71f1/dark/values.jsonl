@@ -1,0 +1,112 @@
+{"k":"skin","v":"True"}
+{"k":"find.cginc","v":"<null>"}
+{"k":"get.cginc","v":"d_DefaultAsset Icon|64x64"}
+{"k":"find.cs","v":"d_cs Script Icon|256x256"}
+{"k":"get.cs","v":"d_cs Script Icon|256x256"}
+{"k":"find.guiskin","v":"d_GUISkin Icon|256x256"}
+{"k":"get.guiskin","v":"d_GUISkin Icon|256x256"}
+{"k":"find.dll","v":"d_Assembly Icon|256x256"}
+{"k":"get.dll","v":"d_Assembly Icon|256x256"}
+{"k":"find.asmdef","v":"d_AssemblyDefinitionAsset Icon|256x256"}
+{"k":"get.asmdef","v":"d_AssemblyDefinitionAsset Icon|256x256"}
+{"k":"find.asmref","v":"d_AssemblyDefinitionAsset Icon|256x256"}
+{"k":"get.asmref","v":"d_AssemblyDefinitionAsset Icon|256x256"}
+{"k":"find.mat","v":"d_Material Icon|64x64"}
+{"k":"get.mat","v":"d_Material Icon|64x64"}
+{"k":"find.physicmaterial","v":"d_PhysicMaterial Icon|256x256"}
+{"k":"get.physicmaterial","v":"d_PhysicMaterial Icon|256x256"}
+{"k":"find.prefab","v":"d_Prefab Icon|128x128"}
+{"k":"get.prefab","v":"d_Prefab Icon|128x128"}
+{"k":"find.shader","v":"d_Shader Icon|256x256"}
+{"k":"get.shader","v":"d_Shader Icon|256x256"}
+{"k":"find.txt","v":"d_TextAsset Icon|256x256"}
+{"k":"get.txt","v":"d_TextAsset Icon|256x256"}
+{"k":"find.unity","v":"d_SceneAsset Icon|256x256"}
+{"k":"get.unity","v":"d_SceneAsset Icon|256x256"}
+{"k":"find.prefs","v":"EditorSettings Icon|64x64"}
+{"k":"get.prefs","v":"EditorSettings Icon|64x64"}
+{"k":"find.anim","v":"d_Animation Icon|256x256"}
+{"k":"get.anim","v":"d_Animation Icon|256x256"}
+{"k":"find.meta","v":"MetaFile Icon|64x64"}
+{"k":"get.meta","v":"MetaFile Icon|64x64"}
+{"k":"find.mixer","v":"d_AudioMixerController Icon|256x256"}
+{"k":"get.mixer","v":"d_AudioMixerController Icon|256x256"}
+{"k":"find.uxml","v":"d_VisualTreeAsset Icon|256x256"}
+{"k":"get.uxml","v":"d_VisualTreeAsset Icon|256x256"}
+{"k":"find.uss","v":"d_StyleSheet Icon|256x256"}
+{"k":"get.uss","v":"d_StyleSheet Icon|256x256"}
+{"k":"find.lighting","v":"d_LightingSettings Icon|256x256"}
+{"k":"get.lighting","v":"d_LightingSettings Icon|256x256"}
+{"k":"find.controller","v":"d_AnimatorController Icon|256x256"}
+{"k":"get.controller","v":"d_AnimatorController Icon|256x256"}
+{"k":"find.overridecontroller","v":"d_AnimatorOverrideController Icon|256x256"}
+{"k":"get.overridecontroller","v":"d_AnimatorOverrideController Icon|256x256"}
+{"k":"find.mask","v":"d_AvatarMask Icon|256x256"}
+{"k":"get.mask","v":"d_AvatarMask Icon|256x256"}
+{"k":"find.scenetemplate","v":"SceneTemplateAsset Icon|64x64"}
+{"k":"get.scenetemplate","v":"SceneTemplateAsset Icon|64x64"}
+{"k":"find.ttf","v":"d_Font Icon|256x256"}
+{"k":"get.ttf","v":"d_Font Icon|256x256"}
+{"k":"find.otf","v":"d_Font Icon|256x256"}
+{"k":"get.otf","v":"d_Font Icon|256x256"}
+{"k":"find.aac","v":"d_AudioClip Icon|64x64"}
+{"k":"get.aac","v":"d_AudioClip Icon|64x64"}
+{"k":"find.flac","v":"d_AudioClip Icon|64x64"}
+{"k":"get.flac","v":"d_AudioClip Icon|64x64"}
+{"k":"find.png","v":"d_Texture Icon|64x64"}
+{"k":"get.png","v":"d_Texture Icon|64x64"}
+{"k":"find.jps","v":"<null>"}
+{"k":"get.jps","v":"d_DefaultAsset Icon|64x64"}
+{"k":"find.ico","v":"d_Texture Icon|64x64"}
+{"k":"get.ico","v":"d_Texture Icon|64x64"}
+{"k":"find.omf","v":"d_Texture Icon|64x64"}
+{"k":"get.omf","v":"d_Texture Icon|64x64"}
+{"k":"find.hdr","v":"d_Texture Icon|64x64"}
+{"k":"get.hdr","v":"d_Texture Icon|64x64"}
+{"k":"find.fbx","v":"d_Mesh Icon|64x64"}
+{"k":"get.fbx","v":"d_Mesh Icon|64x64"}
+{"k":"find.c4d","v":"d_Mesh Icon|64x64"}
+{"k":"get.c4d","v":"d_Mesh Icon|64x64"}
+{"k":"find.mesh","v":"d_Mesh Icon|64x64"}
+{"k":"get.mesh","v":"d_Mesh Icon|64x64"}
+{"k":"find.3df","v":"d_Mesh Icon|64x64"}
+{"k":"get.3df","v":"d_Mesh Icon|64x64"}
+{"k":"find.mp4","v":"VideoClip Icon|128x128"}
+{"k":"get.mp4","v":"VideoClip Icon|128x128"}
+{"k":"find.dat","v":"VideoClip Icon|128x128"}
+{"k":"get.dat","v":"VideoClip Icon|128x128"}
+{"k":"find.colors","v":"d_ScriptableObject Icon|64x64"}
+{"k":"get.colors","v":"d_ScriptableObject Icon|64x64"}
+{"k":"find.particledoublecurvessigned","v":"d_ScriptableObject Icon|64x64"}
+{"k":"get.particledoublecurvessigned","v":"d_ScriptableObject Icon|64x64"}
+{"k":"find.vulkandevicefilter","v":"<null>"}
+{"k":"get.vulkandevicefilter","v":"d_DefaultAsset Icon|64x64"}
+{"k":"find.d3d12devicefilter","v":"<null>"}
+{"k":"get.d3d12devicefilter","v":"d_DefaultAsset Icon|64x64"}
+{"k":"find.asset","v":"GameManager Icon|64x64"}
+{"k":"get.asset","v":"GameManager Icon|64x64"}
+{"k":"find.json","v":"<null>"}
+{"k":"get.json","v":"d_DefaultAsset Icon|64x64"}
+{"k":"find.uabundle","v":"<null>"}
+{"k":"get.uabundle","v":"d_DefaultAsset Icon|64x64"}
+{"k":"syntax.find.<null>","v":"NullReferenceException"}
+{"k":"syntax.get.<null>","v":"NullReferenceException"}
+{"k":"syntax.find.","v":"<null>"}
+{"k":"syntax.get.","v":"d_DefaultAsset Icon|64x64"}
+{"k":"syntax.find.cs","v":"<null>"}
+{"k":"syntax.get.cs","v":"d_DefaultAsset Icon|64x64"}
+{"k":"syntax.find..CS","v":"d_cs Script Icon|256x256"}
+{"k":"syntax.get..CS","v":"d_cs Script Icon|256x256"}
+{"k":"syntax.find.a.cs/","v":"<null>"}
+{"k":"syntax.get.a.cs/","v":"d_DefaultAsset Icon|64x64"}
+{"k":"syntax.find.A.PREFAB","v":"d_Prefab Icon|128x128"}
+{"k":"syntax.get.A.PREFAB","v":"d_Prefab Icon|128x128"}
+{"k":"syntax.find.A.PREFAB ","v":"<null>"}
+{"k":"syntax.get.A.PREFAB ","v":"d_DefaultAsset Icon|64x64"}
+{"k":"syntax.find.missing.CGINC","v":"<null>"}
+{"k":"syntax.get.missing.CGINC","v":"d_DefaultAsset Icon|64x64"}
+{"k":"syntax.find.dir.cs/file","v":"<null>"}
+{"k":"syntax.get.dir.cs/file","v":"d_DefaultAsset Icon|64x64"}
+{"k":"turkish.TIF","v":"<null>"}
+{"k":"turkish.tif","v":"d_Texture Icon|64x64"}
+{"k":"complete","v":true}
