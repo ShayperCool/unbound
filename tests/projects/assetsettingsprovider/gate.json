@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/assetsettingsprovider/run.py gate"
+  ],
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetSettingsProvider.cs",
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/CustomEditorAttributes.cs",
+    "managed/UnityEngine/Editor/Editors.cs",
+    "managed/UnityEngine/Editor/SettingsProvider.cs",
+    "managed/UnityEngine/Editor/SettingsService.cs",
+    "managed/UnityEngine/Core/Resources.cs",
+    "tests/projects/analyticssession/ProjectSettings",
+    "tests/projects/imguiskin/Assets/Editor",
+    "tests/projects/imguiskin/Assets/Scenes",
+    "tests/value_probe.py"
+  ]
+}
