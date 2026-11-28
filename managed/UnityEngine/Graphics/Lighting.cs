@@ -574,8 +574,11 @@ namespace UnityEngine
         internal static void MarkSaved(SceneData scene)
         {
             if (scene == null) return;
-            if (!s_SceneSettings.TryGetValue(scene, out var entry)) RecordUnowned(scene);
-            else if (s_SettingsScene == scene) entry.BaselineSerialized = SnapshotDigests().Serialized;
+            // Only a scene whose own RenderSettings are in effect has them overlaid onto the saved
+            // file (SceneFiles.Settings); an unowned scene's baseline stays as captured at load/new
+            // so pre-save RenderSettings edits are not discarded on reload.
+            if (s_SceneSettings.TryGetValue(scene, out var entry) && s_SettingsScene == scene)
+                entry.BaselineSerialized = SnapshotDigests().Serialized;
         }
 
         /// <summary>Whether the scene has no RenderSettings of its own and those in effect changed
