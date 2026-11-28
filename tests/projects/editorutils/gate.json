@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/editorutils/run.py gate"
+  ],
+  "summary": "editorutils: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/ImportTimeApis.cs",
+    "managed/UnityEngine/Editor/GameObjectUtility.cs",
+    "managed/UnityEngine/Editor/ObjectNames.cs",
+    "managed/UnityEngine/AI/NavMesh.cs",
+    "tests/projects/editorutils/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
