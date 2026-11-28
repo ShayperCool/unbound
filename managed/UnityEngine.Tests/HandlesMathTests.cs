@@ -73,6 +73,11 @@ namespace UnityEngine.Tests
             Assert.Equal(0f, HandleUtility.DistancePointBezier(b0, b0, b1, t0, t1), 5);
             Assert.Equal(0f, HandleUtility.DistancePointBezier(b1, b0, b1, t0, t1), 5);
             Assert.Equal(Mathf.Sqrt(5f), HandleUtility.DistancePointBezier(new Vector3(2, 1, 0), b0, b0, b0, b0), 5);
+            // Measured short-curve threshold (tests/projects/handlesmath bezierDistance):
+            // 39 segments of length ~7.25e-6 (< 1e-5f) do not normalize, stopping at samples[38] (0.9998047 vs 0.9998000).
+            float shortDist = HandleUtility.DistancePointBezier(new Vector3(1e-4f, 1f, 0f),
+                Vector3.zero, new Vector3(2e-4f, 2e-4f, 0f), new Vector3(6e-5f, 6e-5f, 0f), new Vector3(1.4e-4f, 1.4e-4f, 0f));
+            Assert.True(Mathf.Abs(shortDist - 0.9998047f) < 2e-6f, $"Expected 0.9998047, got {shortDist}");
 
             // Worker thread checks on native-backed members.
             bool invThrew = false, bezThrew = false, distThrew = false, discThrew = false;
@@ -112,6 +117,19 @@ namespace UnityEngine.Tests
             var zeroFrom = new Vector3[3];
             Handles.SetDiscSectionPoints(zeroFrom, Vector3.one, Vector3.up, Vector3.zero, 90f, 2f);
             for (int i = 0; i < 3; i++) Assert.Equal(Vector3.one, zeroFrom[i]);
+
+            // Measured cutoffs (tests/projects/handlesmath discPoints): from uses 1e-5f, normal uses 1e-6f.
+            var smallFrom = new Vector3[3];
+            Handles.SetDiscSectionPoints(smallFrom, Vector3.zero, Vector3.up, new Vector3(5e-6f, 0, 0), 90f, 10f);
+            for (int i = 0; i < 3; i++) Assert.Equal(Vector3.zero, smallFrom[i]);
+
+            var smallNormRot = new Vector3[3];
+            Handles.SetDiscSectionPoints(smallNormRot, Vector3.zero, new Vector3(0, 5e-6f, 0), Vector3.right, 90f, 10f);
+            Assert.True(Vector3.Distance(new Vector3(0, 0, -10f), smallNormRot[2]) < 1e-4f);
+
+            var tinyNormStatic = new Vector3[3];
+            Handles.SetDiscSectionPoints(tinyNormStatic, Vector3.zero, new Vector3(0, 5e-7f, 0), Vector3.right, 90f, 10f);
+            for (int i = 0; i < 3; i++) Assert.Equal(new Vector3(10f, 0, 0), tinyNormStatic[i]);
         }
 
         [Fact]
@@ -323,6 +341,167 @@ namespace UnityEngine.Tests
                 Unbound.Runtime.Stubs.Forget("UnityEditor.HandleUtility.DistancePointBezier");
                 Unbound.Runtime.Stubs.Forget("Handles.CubeHandleCap");
                 Debug.unityLogger.logHandler = prevHandler;
+            }
+        }
+
+        [Fact]
+        public void EveryHandleCapIndividuallyPicksOnLayoutAndMouseMove()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+            var prevEvt = Event.current;
+            var prevCam = Camera.current;
+            var prevMatrix = Handles.matrix;
+            var rt = new RenderTexture(320, 180, 16, RenderTextureFormat.ARGB32);
+            var go = new GameObject("capCam");
+            var cam = go.AddComponent<Camera>();
+            cam.transform.SetPositionAndRotation(new Vector3(0, 0, -10), Quaternion.identity);
+            cam.fieldOfView = 60f;
+            cam.nearClipPlane = 0.3f;
+            cam.farClipPlane = 100f;
+            cam.targetTexture = rt;
+            try
+            {
+                Handles.matrix = Matrix4x4.identity;
+                var pos = Vector3.zero;
+                var rot = Quaternion.identity;
+                // Push a 320x180 GUIClip so ProjectionCache matches the RenderTexture camera.
+                GUIClip.Push(new Rect(0, 0, 320, 180), Vector2.zero, Vector2.zero, false);
+                try
+                {
+                    var centerGui = HandleUtility.WorldToGUIPointWithDepth(cam, pos);
+                    var hitPos = new Vector2(centerGui.x, centerGui.y);
+                    var missPos = new Vector2(5f, 5f);
+
+                    void AssertCapPicks(int id, Action<EventType> invokeCap, Vector2 at, Vector2 far)
+                    {
+                        foreach (var evtType in new[] { EventType.Layout, EventType.MouseMove })
+                        {
+                            // Reset picking state via a Layout BeginHandles, then run the tested event type.
+                            Event.current = new Event { type = EventType.Layout, mousePosition = at };
+                            Handles.SetCamera(cam);
+                            HandleUtility.BeginHandles();
+                            Handles.SetCamera(cam);
+                            Event.current = new Event { type = evtType, mousePosition = at };
+                            invokeCap(evtType);
+                            Assert.Equal(id, HandleUtility.nearestControl);
+                            HandleUtility.EndHandles();
+                        }
+
+                        // Far mouse position must not pick the cap.
+                        Event.current = new Event { type = EventType.Layout, mousePosition = far };
+                        Handles.SetCamera(cam);
+                        HandleUtility.BeginHandles();
+                        Handles.SetCamera(cam);
+                        invokeCap(EventType.Layout);
+                        Assert.Equal(0, HandleUtility.nearestControl);
+                        HandleUtility.EndHandles();
+                    }
+
+                    AssertCapPicks(101, t => Handles.CubeHandleCap(101, pos, rot, 0.8f, t), hitPos, missPos);
+                    AssertCapPicks(102, t => Handles.SphereHandleCap(102, pos, rot, 0.8f, t), hitPos, missPos);
+                    AssertCapPicks(103, t => Handles.ConeHandleCap(103, pos, rot, 0.8f, t), hitPos, missPos);
+                    AssertCapPicks(104, t => Handles.CylinderHandleCap(104, pos, rot, 0.8f, t), hitPos, missPos);
+                    AssertCapPicks(105, t => Handles.RectangleHandleCap(105, pos, rot, 0.8f, t), hitPos, missPos);
+                    AssertCapPicks(106, t => Handles.DotHandleCap(106, pos, rot, 0.8f, t), hitPos, missPos);
+                    AssertCapPicks(107, t => Handles.CircleHandleCap(107, pos, rot, 0.8f, t), hitPos, missPos);
+                    AssertCapPicks(108, t => Handles.ArrowHandleCap(108, pos, rot, 1.5f, t), hitPos, missPos);
+
+                    // Internal RectangleHandleCap(Vector2): wide horizontal rectangle picks horizontal offset, misses vertical offset.
+                    var wideHit = HandleUtility.WorldToGUIPointWithDepth(cam, new Vector3(1.2f, 0f, 0f));
+                    var wideMiss = HandleUtility.WorldToGUIPointWithDepth(cam, new Vector3(0f, 1.2f, 0f));
+                    AssertCapPicks(109, t => Handles.RectangleHandleCap(109, pos, rot, new Vector2(1.5f, 0.1f), t),
+                        new Vector2(wideHit.x, wideHit.y), new Vector2(wideMiss.x, wideMiss.y));
+
+                    // Internal ArrowHandleCap(..., coneOffset): coneOffset shifts the tip off-axis so the offset point hits only with coneOffset.
+                    var offsetTip = new Vector3(2.5f, 0f, 1f);
+                    var offsetTipGui = HandleUtility.WorldToGUIPointWithDepth(cam, offsetTip);
+                    var offsetPoint = new Vector2(offsetTipGui.x, offsetTipGui.y);
+                    AssertCapPicks(110, t => Handles.ArrowHandleCap(110, pos, rot, 1f, t, new Vector3(2.5f, 0f, 0f)), offsetPoint, missPos);
+
+                    // Without coneOffset, the same offset point must not pick the arrow.
+                    Event.current = new Event { type = EventType.Layout, mousePosition = offsetPoint };
+                    Handles.SetCamera(cam);
+                    HandleUtility.BeginHandles();
+                    Handles.SetCamera(cam);
+                    Handles.ArrowHandleCap(111, pos, rot, 1f, EventType.Layout, Vector3.zero);
+                    Assert.Equal(0, HandleUtility.nearestControl);
+                    HandleUtility.EndHandles();
+                }
+                finally { GUIClip.Pop(); }
+            }
+            finally
+            {
+                Handles.matrix = prevMatrix;
+                Event.current = prevEvt;
+                Camera.Internal_SetCurrent(prevCam);
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(rt);
+            }
+        }
+
+        [Fact]
+        public void DistanceToPolyLineLoopAndCustomPickDistanceAndEmptyClosestPoint()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+            var prevEvt = Event.current;
+            var prevCam = Camera.current;
+            var prevMatrix = Handles.matrix;
+            var rt = new RenderTexture(320, 180, 16, RenderTextureFormat.ARGB32);
+            var go = new GameObject("polyCam");
+            var cam = go.AddComponent<Camera>();
+            cam.transform.SetPositionAndRotation(new Vector3(0, 0, -10), Quaternion.identity);
+            cam.fieldOfView = 60f;
+            cam.nearClipPlane = 0.3f;
+            cam.farClipPlane = 100f;
+            cam.targetTexture = rt;
+            try
+            {
+                Handles.matrix = Matrix4x4.identity;
+                // ClosestPointToPolyLine indexes vertices before reading Event.current.
+                Event.current = null;
+                Assert.Throws<IndexOutOfRangeException>(() => HandleUtility.ClosestPointToPolyLine(Array.Empty<Vector3>()));
+
+                // DistanceToPolyLine(points, loop, out index): midpoint of closing edge (tri[2] -> tri[0]).
+                var tri = new[] { new Vector3(-2, -2, 0), new Vector3(2, -2, 0), new Vector3(0, 2, 0) };
+                GUIClip.Push(new Rect(0, 0, 320, 180), Vector2.zero, Vector2.zero, false);
+                try
+                {
+                    var closingMid = HandleUtility.WorldToGUIPointWithDepth(cam, new Vector3(-1, 0, 0));
+                    Event.current = new Event { type = EventType.Layout, mousePosition = new Vector2(closingMid.x, closingMid.y) };
+                    Handles.SetCamera(cam);
+
+                    float closedDist = HandleUtility.DistanceToPolyLine(tri, loop: true, out int closedIdx);
+                    Assert.Equal(2, closedIdx);
+                    Assert.True(closedDist < 1e-3f, $"Expected near-zero distance on closing edge, got {closedDist}");
+
+                    float openDist = HandleUtility.DistanceToPolyLine(tri, loop: false, out int openIdx);
+                    Assert.NotEqual(2, openIdx);
+                    Assert.True(openDist > 5f, $"Expected > 5px distance without loop, got {openDist}");
+
+                    // s_CustomPickDistance clamps distances in (kPickDistance, s_CustomPickDistance) to kPickDistance and resets on BeginHandles.
+                    HandleUtility.BeginHandles();
+                    HandleUtility.s_CustomPickDistance = 12f;
+                    HandleUtility.AddControl(99, 8f);
+                    Assert.Equal(99, HandleUtility.nearestControl);
+                    HandleUtility.EndHandles();
+
+                    HandleUtility.BeginHandles();
+                    Assert.Equal(HandleUtility.kPickDistance, HandleUtility.s_CustomPickDistance);
+                    HandleUtility.AddControl(99, 8f);
+                    Assert.Equal(0, HandleUtility.nearestControl);
+                    HandleUtility.EndHandles();
+                }
+                finally { GUIClip.Pop(); }
+            }
+            finally
+            {
+                Handles.matrix = prevMatrix;
+                Event.current = prevEvt;
+                Camera.Internal_SetCurrent(prevCam);
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(rt);
             }
         }
     }

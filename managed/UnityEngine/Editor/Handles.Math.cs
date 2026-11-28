@@ -14,7 +14,10 @@ namespace UnityEditor
     /// </summary>
     public sealed partial class Handles
     {
-        // Normalization epsilon for 3D vectors in disc and Bezier segment geometry.
+        // Normalization epsilons for 3D vectors in disc and Bezier segment geometry,
+        // measured by tests/projects/handlesmath (discPoints, bezierDistance):
+        // SetDiscSectionPoints uses 1e-5f for `from` and 1e-6f for `normal`;
+        // DistancePointBezier's segment helper uses 1e-5f (distinct from ProjectSegment's 1e-6f).
         internal const float kVectorEpsilon = 1e-5f;
         const float kNormalEpsilon = 1e-6f;
         const int kBezierDistanceSamples = 40;
@@ -120,17 +123,17 @@ namespace UnityEditor
                     float invDet = 1f / det;
                     Vector3 cross20 = Vector3.Cross(n2, n0);
                     Vector3 cross01 = Vector3.Cross(n0, n1);
-                    ic0 = new Vector3(cross12.x, cross20.x, cross01.x) * (invDet * invScale);
-                    ic1 = new Vector3(cross12.y, cross20.y, cross01.y) * (invDet * invScale);
-                    ic2 = new Vector3(cross12.z, cross20.z, cross01.z) * (invDet * invScale);
+                    ic0 = new Vector3(cross12.x, cross20.x, cross01.x) * invDet;
+                    ic1 = new Vector3(cross12.y, cross20.y, cross01.y) * invDet;
+                    ic2 = new Vector3(cross12.z, cross20.z, cross01.z) * invDet;
                 }
                 else
                 {
                     PseudoInvert3x3(n0, n1, n2, out ic0, out ic1, out ic2);
-                    ic0 *= invScale;
-                    ic1 *= invScale;
-                    ic2 *= invScale;
                 }
+                ic0 *= invScale;
+                ic1 *= invScale;
+                ic2 *= invScale;
             }
 
             Vector3 invT = -(ic0 * t.x + ic1 * t.y + ic2 * t.z);
@@ -785,9 +788,11 @@ namespace UnityEditor
 
         static Vector3 ClosestPointToPolyLineInternal(Vector3[] vertices)
         {
+            Vector3 v0 = vertices[0];
+            Vector3 v1 = vertices[1];
             var camera = Camera.current;
             Vector2 mouse = Event.current.mousePosition;
-            float dist = SegmentDistance(camera, mouse, vertices[0], vertices[1]);
+            float dist = SegmentDistance(camera, mouse, v0, v1);
             int nearest = 0;
             for (int i = 2; i < vertices.Length; i++)
             {
