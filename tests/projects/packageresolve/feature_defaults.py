@@ -7,17 +7,22 @@ import json
 from pathlib import Path
 import shutil
 import sys
+import tarfile
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parents[1]))
 import value_probe
-from probe_paths import run_root
+from probe_paths import editor_path, run_root
 
 FEATURE = 'com.unity.feature.2d'
 PINS = {'com.unity.2d.animation': '10.1.4', 'com.unity.2d.psdimporter': '9.0.3'}
-SCENARIOS = ('lower-pins', 'pins-only', 'matching-pins', 'higher-pins', 'nonregistry')
+SCENARIOS = ('lower-pins', 'pins-only', 'matching-pins', 'higher-pins', 'nonregistry', 'transitive-local')
 LOCAL_PACKAGES = {'Packages/com.unity.2d.pixel-perfect': ('com.unity.2d.pixel-perfect', '5.0.0'),
                   'ShapeStub': ('com.unity.2d.spriteshape', '10.0.0')}
+COMMON_NAME = 'com.unity.2d.common'
+COMMON_VERSION = '9.1.1'
+COMMON_DIR = 'FeatureCommon'
 
 
 def lock_path(run):
@@ -39,6 +44,8 @@ def manifest_for(scenario):
         dependencies.update({'com.unity.2d.spriteshape': '10.1.1', 'com.unity.2d.pixel-perfect': '5.1.1'})
     if scenario == 'nonregistry':
         dependencies.update({'com.unity.2d.pixel-perfect': '5.0.3', 'com.unity.2d.spriteshape': 'file:../ShapeStub'})
+    if scenario == 'transitive-local':
+        dependencies[COMMON_NAME] = f'file:../{COMMON_DIR}'
     manifest['dependencies'] = dependencies
     return (json.dumps(manifest, indent=2) + '\n').encode()
 
@@ -50,14 +57,23 @@ def stamp(run, scenario):
     release = value_probe.unity_version()
     if manifest.read_bytes() != expected_manifest or f'm_EditorVersion: {release}' not in settings.read_text().splitlines():
         raise SystemExit(f'{run.name}: manifest or release does not match {scenario}')
-    inputs = [manifest, settings, lock_path(run), run / 'capture/values.jsonl',
-              run / value_probe.editor_runner.RESULT]
+    result_path = run / value_probe.editor_runner.RESULT
+    result = json.loads(result_path.read_text())
+    if Path(result['project']).resolve() != (run / 'project').resolve():
+        raise SystemExit(f'{run.name}: Editor launch belongs to a different project copy')
+    inputs = [manifest, settings, lock_path(run), run / 'capture/values.jsonl', result_path]
     if scenario == 'nonregistry':
         for directory, (name, version) in LOCAL_PACKAGES.items():
             path = run / 'project' / directory / 'package.json'
             if json.loads(path.read_text()) != {'name': name, 'version': version}:
                 raise SystemExit(f'{run.name}: {directory} does not match the package fixture')
             inputs.append(path)
+    if scenario == 'transitive-local':
+        path = run / 'project' / COMMON_DIR / 'package.json'
+        package = json.loads(path.read_text())
+        if (package['name'], package['version']) != (COMMON_NAME, COMMON_VERSION):
+            raise SystemExit(f'{run.name}: {COMMON_DIR} does not match the package fixture')
+        inputs.append(path)
     return {'scenario': scenario, 'release': release,
             'files': {str(path.relative_to(run)): hashlib.sha256(path.read_bytes()).hexdigest()
                       for path in inputs}}
@@ -69,12 +85,28 @@ def allowed_lock_bytes(expected, orders, actual):
     if not orders.is_file():
         return False
     adjusted = json.loads(expected)
+    if expected != formatted_lock(adjusted):
+        return False
     for name, order in json.loads(orders.read_text()).items():
         original = adjusted['dependencies'][name]['dependencies']
         if set(order) != set(original) or len(order) != len(original):
             raise ValueError(f'{orders}: invalid recorded key order for {name}')
         adjusted['dependencies'][name]['dependencies'] = {key: original[key] for key in order}
-    return actual == (json.dumps(adjusted, indent=2, ensure_ascii=False) + '\n').encode()
+    return actual == formatted_lock(adjusted)
+
+
+def formatted_lock(lock):
+    return (json.dumps(lock, indent=2, ensure_ascii=False) + '\n').encode()
+
+
+def install_local_common(project):
+    editor = editor_path()
+    data = editor.parents[1] if sys.platform == 'darwin' else editor.parent / 'Data'
+    tarball = data / 'Resources/PackageManager/Editor' / f'{COMMON_NAME}-{COMMON_VERSION}.tgz'
+    with TemporaryDirectory(dir=project.parent) as temporary:
+        with tarfile.open(tarball, 'r:gz') as archive:
+            archive.extractall(temporary, filter='data')
+        shutil.move(Path(temporary) / 'package', project / COMMON_DIR)
 
 
 def main():
@@ -87,12 +119,17 @@ def main():
     reference = value_probe.reference_dir(ROOT, profile=profile)
     if args.mode == 'publish':
         runs = [run_root(ROOT, label) for label in args.labels]
-        if len(set(runs)) < 2:
+        if len(runs) < 2 or len(set(runs)) != len(runs):
             raise SystemExit('publish requires two independent Editor runs')
+        launches = set()
         for run in runs:
             recorded = json.loads((run / 'feature-capture.json').read_text())
             if stamp(run, args.scenario) != recorded:
                 raise SystemExit(f'{run.name}: capture does not match its recorded scenario')
+            launch = recorded['files'][value_probe.editor_runner.RESULT]
+            if launch in launches:
+                raise SystemExit(f'{run.name}: Editor launch was already counted')
+            launches.add(launch)
         locks = [lock_path(run) for run in runs]
         first = locks[0].read_bytes()
         if any(path.read_bytes() != first for path in locks[1:]):
@@ -114,6 +151,8 @@ def main():
                 target = project / directory
                 target.mkdir(parents=True)
                 (target / 'package.json').write_text(json.dumps({'name': name, 'version': version}) + '\n')
+        if args.scenario == 'transitive-local':
+            install_local_common(project)
 
     if args.mode == 'record':
         value_probe.record(ROOT, 'PackageResolveProbe.Record', 'PACKAGE_RESOLVE_OUT', label,

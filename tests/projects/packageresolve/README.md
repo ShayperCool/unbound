@@ -47,13 +47,16 @@ recommended major and minor versions, and writes the feature's concrete requirem
 lock gives the two replaced pins depth one. With the feature removed, the original pins
 resolve at depth zero. A matching pin has depth zero. Higher compatible pins, an embedded
 package and an explicit local folder keep their sources and versions while the lock still
-records the feature's recommendations.
+records the feature's recommendations. The `transitive-local` profile uses the installed Common
+9.1.1 package as a local folder. The Editor selects that folder while Animation's lock entry still
+requests Common 9.1.2.
 
 This profile queries the registry and compares every registered package and lock value.
 The reference retains the complete lock text. The gate compares bytes with explicit allowances
 for the recorded requirement order of named packages and writes `lock.diff` for differences.
 Registry packages can list their requirements in different orders in the tarball and registry
-metadata. Each published repeat binds its release and scenario to the preserved run artifacts.
+metadata. Each published repeat binds a distinct Editor launch and project copy to its release,
+scenario and preserved run artifacts.
 Exact registry ordering and repair of a stale lock remain open.
 
 ```sh
