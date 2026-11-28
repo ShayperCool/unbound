@@ -50,3 +50,9 @@ paths for Log, Warning and Error. Record it with log_policy.py record and
 use log_policy.py publish with both run labels. The same profile is checked
 by the suite. Live generic UnityEvent frames still show the declaring-type
 definition in the engine, while the Editor reports a closed type.
+
+The log-controls profile tests mixed severity settings, a project assembly
+named System.GameTelemetry, and logging from a worker thread during policy
+changes. It checks that Full returns a trace. The managed regression test
+checks that the engine's Full fallback keeps its script callers in both
+families.
