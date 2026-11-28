@@ -7,6 +7,7 @@
     "managed/UnityEngine/Editor/ImportTimeApis.cs",
     "managed/UnityEngine/Editor/GameObjectUtility.cs",
     "managed/UnityEngine/Editor/ObjectNames.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
     "managed/UnityEngine/AI/NavMesh.cs",
     "tests/projects/editorutils/",
     "tests/projects/analyticssession/ProjectSettings/",

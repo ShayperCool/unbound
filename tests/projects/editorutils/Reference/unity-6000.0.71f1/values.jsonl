@@ -58,6 +58,7 @@
 {"k":"go.flags.setBit128","v":"128|True"}
 {"k":"go.flags.isStaticTrue","v":"2147483647"}
 {"k":"go.flags.clear","v":"0|False"}
+{"k":"go.flags.dirty","v":"True|True"}
 {"k":"go.align.transform","v":"True|0,0,0|True|1,1,1|5|5"}
 {"k":"go.align.rect","v":"True|0,0|0|True|1,1,1|5"}
 {"k":"go.align.nullParent","v":"True|1,2,3"}
@@ -69,6 +70,7 @@
 {"k":"go.nav.setNeg1","v":"-1"}
 {"k":"go.nav.set32","v":"32"}
 {"k":"go.nav.set100","v":"100"}
+{"k":"go.nav.dirty","v":"True|True"}
 {"k":"go.nav.fromName","v":"0|1|2|-1|3|2"}
 {"k":"go.nav.fromNull","v":"3"}
 {"k":"go.nav.navMeshEmptyNull","v":"3|3"}
@@ -92,14 +94,21 @@
 {"k":"names.unique.noSpaceNum","v":"Foo1 (1)"}
 {"k":"names.unique.nullArr","v":"Foo"}
 {"k":"names.unique.nullName","v":""}
-{"k":"names.unique.schemeDot","v":"Foo.1|Foo.6"}
+{"k":"names.unique.nullElem","v":" (1)| (1)| (2)"}
+{"k":"names.unique.padKeep","v":"Foo (02)|Foo (10)|Foo (100)|Foo (01)"}
+{"k":"names.unique.maxInt","v":"Foo (2147483647) (1)|Foo (2147483646) (1)|Foo (9999999999) (1)"}
+{"k":"names.unique.siblingPad","v":"Foo (02)"}
+{"k":"names.unique.schemeDot","v":"Foo.1|Foo.6|Foo.06"}
+{"k":"names.unique.dotDigits2","v":"Foo.05|Foo.06"}
 {"k":"names.unique.schemeUnderscore","v":"Foo_1|Foo_6"}
-{"k":"names.unique.digits3","v":"Foo (001)"}
+{"k":"names.unique.underscoreDigits2","v":"Foo_05"}
+{"k":"names.unique.digits3","v":"Foo (001)|Foo (005)|Foo (006)|Foo (001)"}
 {"k":"names.smart.go","v":"RenamedGo|RenamedGo|RenamedGo"}
 {"k":"names.smart.comp","v":"ViaComp|ViaComp"}
 {"k":"names.smart.transform","v":"ViaTransform"}
 {"k":"names.smart.mat","v":"RenamedMat"}
 {"k":"names.smart.so","v":"RenamedSO"}
+{"k":"names.smart.dirty","v":"True|False|True|False|False|True|False"}
 {"k":"names.smart.byId","v":"ByIdGo"}
 {"k":"names.smart.byIdBad","v":"ok"}
 {"k":"names.smart.nullObj","v":"ok"}
@@ -107,6 +116,8 @@
 {"k":"names.smart.dead","v":"ok"}
 {"k":"names.smart.subAsset","v":"SubRenamed|Assets/SmartRenameOrig.mat"}
 {"k":"names.smart.asset","v":"refAlive=True|afterExists=True|afterName=SmartRenameAfter|afterPath=Assets/SmartRenameAfter.mat|origExists=False"}
+{"k":"names.smart.folder","v":"name=SmartFolderB|path=Assets/SmartFolderB|validB=True|dirty=False"}
+{"k":"names.smart.textAsset","v":"name=SmartTextB|path=Assets/SmartTextB.txt|dirty=False"}
 {"k":"names.dnd.null","v":"Nothing Selected"}
 {"k":"names.dnd.dead","v":"Nothing Selected"}
 {"k":"names.dnd.go","v":"DragGo (GameObject)"}
