@@ -178,6 +178,8 @@ namespace UnityEngine
                     W.Flush();
                     return m_Shape != 0 ? m_AttachedArticulation : null;
                 }
+                if (!Compat.ArticulationPhysicsMeasured)
+                    return this is CharacterController ? null : W.FindArticulation(transform);
                 return W.AuthoredColliderBody(this) as ArticulationBody;
             }
         }

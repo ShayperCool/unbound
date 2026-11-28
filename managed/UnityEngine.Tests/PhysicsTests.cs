@@ -85,6 +85,24 @@ namespace UnityEngine.Tests
             for (int i = 0; i < steps; i++) Physics.Simulate(Dt);
         }
 
+        [Fact]
+        public void UnmeasuredFamilyRetainsAuthoredArticulationOwner()
+        {
+            using var release = TestRelease.Pin(TestRelease.Unmeasured);
+            var owner = Make("unmeasured articulation", Vector3.zero);
+            owner.SetActive(false);
+            var articulation = owner.AddComponent<ArticulationBody>();
+            var child = Make("unmeasured collider", Vector3.right);
+            child.SetActive(false);
+            child.transform.SetParent(owner.transform);
+            var collider = child.AddComponent<BoxCollider>();
+            collider.enabled = false;
+
+            Assert.Same(articulation, collider.attachedArticulationBody);
+            child.transform.SetParent(null);
+            Assert.Null(collider.attachedArticulationBody);
+        }
+
         GameObject Ground(string name = "ground", float y = 0f)
         {
             var go = Make(name, new Vector3(0f, y, 0f));
