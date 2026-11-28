@@ -42,14 +42,19 @@ python3 tests/projects/cameramatrices/run.py gate
 
 The `setup-current` profile measures `Camera.SetupCurrent` on the Unity 6000.0.71f1 Linux
 Editor with the built-in render pipeline. Selecting a camera sets `Camera.current`, binds its
-render target and sets the GL view and projection. Clearing it unbinds the target and leaves
+render target and sets the viewport, GL view and projection. Clearing it unbinds the target and leaves
 the GL matrices in place. The probe draws the same off-centre triangle with two orthographic
 sizes and reads a pixel to distinguish the projections.
 
 An explicit render restores the previous camera. Pre-cull code can select another camera.
 A visibility callback sees the rendering camera and the GL view set before culling.
 A selection during pre-render stays current through post-render. The probe also checks the
-main-thread restriction and the null result when assigning a destroyed camera.
+main-thread restriction and the null result when assigning a destroyed camera. Clearing a live
+selection with null or a destroyed camera preserves the projection used by immediate drawing.
+
+A culling-group callback can set a new current camera during culling. Unity keeps that choice
+through the subsequent visibility callback. A camera set up with two color buffers clears
+both, and a half-width viewport moves the triangle's written pixels.
 
 ```sh
 python3 tests/projects/cameramatrices/camera_current.py record setup-a
