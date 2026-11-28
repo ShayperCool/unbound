@@ -1,0 +1,27 @@
+{"k":"default.material","v":"False"}
+{"k":"default.material.logs","v":""}
+{"k":"default.null","v":"False"}
+{"k":"default.null.logs","v":""}
+{"k":"default.valueType","v":"False"}
+{"k":"default.valueType.logs","v":""}
+{"k":"default.thread","v":"False"}
+{"k":"default.thread.logs","v":""}
+{"k":"custom.material","v":"True"}
+{"k":"custom.material.logs","v":""}
+{"k":"custom.null","v":"True"}
+{"k":"custom.null.logs","v":""}
+{"k":"custom.baseFallback","v":"False"}
+{"k":"custom.baseFallback.logs","v":""}
+{"k":"custom.throw","v":"InvalidOperationException|test remap override failed"}
+{"k":"custom.throw.logs","v":""}
+{"k":"custom.calls","v":"4"}
+{"k":"custom.calls.logs","v":""}
+{"k":"unattached.default","v":"False"}
+{"k":"unattached.default.logs","v":""}
+{"k":"speedtree.material","v":"True"}
+{"k":"speedtree.material.logs","v":""}
+{"k":"speedtree.mesh","v":"True"}
+{"k":"speedtree.mesh.logs","v":""}
+{"k":"speedtree.null","v":"True"}
+{"k":"speedtree.null.logs","v":""}
+{"k":"complete","v":true}
