@@ -607,6 +607,7 @@ namespace UnityEngine
         internal bool m_Convex;
         internal MeshColliderCookingOptions m_CookingOptions = (MeshColliderCookingOptions)30;
         bool m_WarnedDynamic;
+        bool m_WarnedArticulation;
 
         public MeshCollider() { }
 
@@ -680,9 +681,9 @@ namespace UnityEngine
             if (source == null || source.Length == 0) return 0;
             if (!m_Convex && m_AttachedArticulation != null)
             {
-                if (!m_WarnedDynamic)
+                if (!m_WarnedArticulation)
                 {
-                    m_WarnedDynamic = true;
+                    m_WarnedArticulation = true;
                     Debug.LogError($"Non-convex MeshCollider cannot simulate on the articulation link '{m_AttachedArticulation.name}'. Enable Convex on '{name}' to use it for collisions.", this);
                 }
                 return 0;
