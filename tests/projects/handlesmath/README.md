@@ -5,11 +5,13 @@ RenderTexture-backed perspective and orthographic cameras and an IMGUIContainer 
 RenderTexture panel:
 
 - outside `OnGUI`: the 11 handle colours, `lineThickness`, `inverseMatrix` (default, TRS,
-  `DrawingScope`, singular, zero), `nearestControl`, `GetHandleSize` and `WorldToGUIPoint(WithDepth)`
+  `DrawingScope`, singular with and without translation, zero, non-affine/perspective,
+  near-singular and tiny scales), `nearestControl`, `GetHandleSize` and `WorldToGUIPoint(WithDepth)`
   without a camera, through `Handles.matrix`, and with an explicit camera; 2D line math
   (`DistancePointToLine`, `DistancePointToLineSegment`), `EncodeSelectionId` / `DecodeSelectionId`,
-  `Handles.MakeBezierPoints`, `HandleUtility.DistancePointBezier`, internal
-  `Handles.SetDiscSectionPoints`, `CalcLineTranslation`, `WorldPointToSizedRect` across all 9
+  `Handles.MakeBezierPoints`, `HandleUtility.DistancePointBezier` (including short-curve segment
+  thresholds), internal `Handles.SetDiscSectionPoints` (including `from` and `normal` threshold
+  controls), `CalcLineTranslation`, `WorldPointToSizedRect` across all 9
   `TextAnchor` values, outside-GUI behaviour of `SetCamera` / `BeginGUI` / `EndGUI` / mouse-dependent
   members, and worker-thread checks on native bindings;
 - inside an `IMGUIContainer` `Layout` pass: `EditorGUIUtility.pixelsPerPoint`, `GUIClip.visibleRect`,
