@@ -631,7 +631,9 @@ namespace UnityEngine
                 Mathf.Abs(x.x) + Mathf.Abs(y.x) + Mathf.Abs(z.x),
                 Mathf.Abs(x.y) + Mathf.Abs(y.y) + Mathf.Abs(z.y),
                 Mathf.Abs(x.z) + Mathf.Abs(y.z) + Mathf.Abs(z.z));
-            return new Bounds(c, extents * 2f);
+            return Compat.BoundsTransformMeasured
+                ? new Bounds { center = c, extents = extents }
+                : new Bounds(c, extents * 2f);
         }
 
         internal virtual void PrepareCullingBounds() { }

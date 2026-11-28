@@ -1229,6 +1229,10 @@ namespace Unbound.Runtime
         /// bounds measured by skinnedbounds in the Linux 6000.0.71f1 Editor.</summary>
         internal static bool SkinnedBoundsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        // The Editor and renderer both preserve the extents of transformed bounds directly.
+        internal const string BoundsTransformFamily = "6000.0";
+        internal static bool BoundsTransformMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Birth sub-emitter origins, emission intervals and ages measured by
         /// tests/projects/particlerandom (Simulate) and tests/projects/particlerender birthstart/*
         /// (the frame's update). Other releases retain their previous path.</summary>
