@@ -848,8 +848,11 @@ namespace UnityEditor
                 if (s_Loaded) return;
                 try
                 {
-                    string path = System.IO.Path.Combine(ProjectInfo.ProjectPath ?? "", "ProjectSettings", "EditorSettings.asset");
-                    if (System.IO.File.Exists(path))
+                    string projectPath = ProjectInfo.ProjectPath;
+                    string path = string.IsNullOrEmpty(projectPath)
+                        ? null
+                        : System.IO.Path.Combine(projectPath, "ProjectSettings", "EditorSettings.asset");
+                    if (path != null && System.IO.File.Exists(path))
                     {
                         if (Unbound.Runtime.Native.IsReady)
                         {
@@ -899,14 +902,15 @@ namespace UnityEditor
             s_ForceAssetUnloadAndGCOnSceneLoad = ForceAssetUnloadAndGCOnSceneLoadDefault;
         }
 
+        /// <summary>Keeps cached <see cref="s_SpritePackerMode"/> synchronized when a
+        /// <see cref="SerializedObject"/> applies changes to EditorSettings.asset without
+        /// clobbering sibling cached fields whose setters do not write through to SettingsAssets.</summary>
         internal static void ApplyCachedSettings(YNode body)
         {
             if (body == null) return;
+            Load();
             lock (s_LoadLock)
-            {
-                ApplyCachedFields(body);
-                s_Loaded = true;
-            }
+                s_SpritePackerMode = body.Int("m_SpritePackerMode", s_SpritePackerMode);
         }
 
         internal static void ResetCachedSettings()
