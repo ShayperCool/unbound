@@ -195,6 +195,31 @@ public sealed class AudioSpatializerProbe : MonoBehaviour
         }
     }
 
+    /// <summary>Renders <paramref name="blocks"/> blocks and returns how many frames carry
+    /// sound (either channel above 1e-4), the first and the last of them (-1 when none), counted
+    /// from the first rendered frame.</summary>
+    static object[] RenderSpan(int blocks, int blockFrames)
+    {
+        const int ch = 2;
+        int count = 0, first = -1, last = -1;
+        using (var buf = new NativeArray<float>(blockFrames * ch, Allocator.Temp))
+        {
+            for (int b = 0; b < blocks; b++)
+            {
+                AudioRenderer.Render(buf);
+                for (int i = 0; i < blockFrames; i++)
+                {
+                    if (Mathf.Abs(buf[i * ch]) <= 1e-4f && Mathf.Abs(buf[i * ch + 1]) <= 1e-4f) continue;
+                    int frame = b * blockFrames + i;
+                    count++;
+                    if (first < 0) first = frame;
+                    last = frame;
+                }
+            }
+        }
+        return new object[] { count, first, last };
+    }
+
     IEnumerator Start()
     {
         yield return null;
@@ -502,8 +527,79 @@ public sealed class AudioSpatializerProbe : MonoBehaviour
             R(bothL, 3), R(bothR, 3));
 
         ambiSrc.Stop();
-        AudioRenderer.Stop();
         DestroyImmediate(ambiGo);
+        yield return null;
+        RenderBlocks(2, blockFrames, out _, out _, out _, out _);
+
+        // 7. Distance attenuation with spatializePostEffects (distance 5, Linear 2..12:
+        // attenuation 0.7), a stereo clip, and where a non-looping clip's samples start and end
+        // on a spatialized and a plain source (Play, PlayOneShot, a second PlayOneShot).
+        AudioSettings.SetSpatializerPluginName("ProbeSpatializer");
+        var exGo = new GameObject("ExtraSource");
+        exGo.transform.position = new Vector3(6f, 2f, 3f);
+        var ex = exGo.AddComponent<AudioSource>();
+        ex.clip = monoDc;
+        ex.loop = true;
+        ex.volume = 1f;
+        ex.spatialBlend = 1f;
+        ex.minDistance = 2f;
+        ex.maxDistance = 12f;
+        ex.rolloffMode = AudioRolloffMode.Linear;
+        ex.spatialize = true;
+        ex.SetSpatializerFloat(0, 1f);
+        ex.SetSpatializerFloat(1, 0f);
+        var exSpy = exGo.AddComponent<FilterSpy>();
+        exSpy.Scale = 1f;
+        foreach (bool post in new[] { false, true })
+        {
+            exSpy.Clear();
+            ex.spatializePostEffects = post;
+            ex.Play();
+            yield return null;
+            RenderBlocks(5, blockFrames, out float attnSpyL, out float attnSpyR, out _, out _);
+            PutArr(post ? "spat.post_effects_true_attn" : "spat.post_effects_false_attn", exSpy.Calls > 0,
+                R(exSpy.MaxAbsL, 3), R(exSpy.MaxAbsR, 3), R(attnSpyL, 3), R(attnSpyR, 3));
+            ex.Stop();
+            yield return null;
+            RenderBlocks(2, blockFrames, out _, out _, out _, out _);
+        }
+        DestroyImmediate(exSpy);
+
+        ex.spatializePostEffects = false;
+        ex.minDistance = 100f;
+        ex.maxDistance = 200f;
+        ex.clip = stereoDc;
+        probe_reset_stats(0);
+        ex.Play();
+        yield return null;
+        RenderBlocks(5, blockFrames, out float stereoL, out float stereoR, out _, out _);
+        var stStereo = ReadStats(0);
+        PutArr("spat.stereo_clip", stStereo.inchannels, R(stStereo.in_ch_max[0], 3), R(stStereo.in_ch_max[1], 3),
+            R(stereoL, 3), R(stereoR, 3));
+        ex.Stop();
+        yield return null;
+        RenderBlocks(2, blockFrames, out _, out _, out _, out _);
+
+        ex.clip = monoDc;
+        ex.loop = false;
+        foreach (bool spatial in new[] { true, false })
+        {
+            ex.spatialize = spatial;
+            string prefix = spatial ? "spat" : "plain";
+            ex.Play();
+            yield return null;
+            PutArr(prefix + ".play_once", RenderSpan(30, blockFrames));
+            ex.PlayOneShot(monoDc);
+            yield return null;
+            PutArr(prefix + ".one_shot", RenderSpan(30, blockFrames));
+            ex.PlayOneShot(monoDc);
+            yield return null;
+            PutArr(prefix + ".one_shot_again", RenderSpan(30, blockFrames));
+        }
+        DestroyImmediate(exGo);
+        yield return null;
+
+        AudioRenderer.Stop();
         DestroyImmediate(listenerGo);
 
         m_Output.Append("{\"k\":\"complete\",\"v\":true}\n");
