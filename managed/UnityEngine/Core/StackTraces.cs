@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.Loader;
 using System.Text;
 using UnityEngine;
 
@@ -42,9 +43,9 @@ namespace Unbound.Runtime
             return text.ToString();
         }
 
-        /// <summary>The ScriptOnly trace of Debug log callbacks. The user-facing logging
-        /// overload starts the trace, followed by script and visible Unity frames.</summary>
-        internal static string FormatLogCall(StackTrace trace)
+        /// <summary>A Debug log callback's callers, starting outside the logging methods.
+        /// The measured ScriptOnly format also lists the public logging overload.</summary>
+        internal static string FormatLogCall(StackTrace trace, bool scriptOnly)
         {
             MethodBase entry = null;
             int index = 0;
@@ -54,6 +55,12 @@ namespace Unbound.Runtime
                 var owner = method?.DeclaringType;
                 if (owner != typeof(UnityEngine.Debug) && owner != typeof(Logger) && owner != typeof(DebugLogHandler)) break;
                 if (method.IsPublic) entry = method;
+            }
+
+            if (!scriptOnly)
+            {
+                var frames = trace.GetFrames();
+                return new StackTrace(new ArraySegment<StackFrame>(frames, index, frames.Length - index)).ToString();
             }
 
             var text = new StringBuilder();
@@ -70,7 +77,10 @@ namespace Unbound.Runtime
                 if (method == null) continue;
                 var inner = index > 0 ? trace.GetFrame(index - 1)?.GetMethod() : null;
                 string unitySource = UnitySource(method, inner, out bool unity);
-                if (!unity && !IsGameMethod(method)) continue;
+                var type = method.DeclaringType;
+                // Script and plugin assemblies share a load context, regardless of their names.
+                if (!unity && (type == null || type.Name == Lifetime.CallsType
+                    || AssemblyLoadContext.GetLoadContext(type.Assembly) is not GameDomain.GameLoadContext)) continue;
                 bool omitUnitySource = hiddenCallee;
                 hiddenCallee = unity && IsInlined(method);
                 if (hiddenCallee) continue;
