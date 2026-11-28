@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/editorfileicons/run.py gate"
+  ],
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/EditorGUIState.cs",
+    "managed/UnityEngine/Editor/EditorPrefs.cs",
+    "managed/UnityEngine/Editor/InternalEditorUtility.FileIcons.cs",
+    "managed/UnityEngine/Generated/6000.0/UnityEditor.CoreModule.g.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/UIElements/Assets/UiAssets.cs",
+    "tests/projects/analyticssession/ProjectSettings",
+    "tests/projects/analyticssession/Packages",
+    "tests/projects/imguiskin/Assets/Scenes",
+    "tests/value_probe.py"
+  ]
+}
