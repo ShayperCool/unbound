@@ -120,6 +120,17 @@ namespace UnityEngine
         internal static void Internal_SetCurrent(Camera value) =>
             s_Current = Compat.CameraSetupCurrentMeasured && value == null ? null : value;
 
+        /// <summary>Restores <see cref="current"/> and immediate-mode matrices after an offscreen
+        /// UI Toolkit panel finishes rendering, without overwriting the caller's render targets
+        /// or viewport (which <see cref="GfxStream.Restore"/> puts back).</summary>
+        internal static void RestoreCurrentAfterPanel(Camera cur)
+        {
+            Internal_SetCurrent(cur);
+            if (cur == null) return;
+            Immediate.ModelView = cur.worldToCameraMatrix;
+            Immediate.Projection = cur.projectionMatrix;
+        }
+
         public static void SetupCurrent(Camera cur)
         {
             if (!Compat.CameraSetupCurrentMeasured)

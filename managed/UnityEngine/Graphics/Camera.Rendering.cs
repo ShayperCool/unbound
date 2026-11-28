@@ -68,13 +68,27 @@ namespace UnityEngine
         /// <summary>Whether the camera draws into a texture (its target texture or buffers).</summary>
         internal bool RendersOffscreen => m_TargetTexture != null || BufferTarget != null;
 
+        const string RetiredSecondaryColorBufferDetail =
+            "binding a retired or screen secondary color buffer alongside live render targets is not supported; binding only the first target";
+
         /// <summary>The target buffers' color and depth handles (null when none are set).</summary>
         internal (ulong[] Colors, ulong Depth)? TargetBufferHandles()
         {
-            if (m_TargetColorBuffers == null || BufferTarget == null) return null;
-            var colors = new ulong[m_TargetColorBuffers.Length];
-            for (int i = 0; i < colors.Length; i++) colors[i] = m_TargetColorBuffers[i].Handle;
-            return (colors, TargetDepthHandle(BufferTarget));
+            var color = BufferTarget;
+            if (m_TargetColorBuffers == null || color == null) return null;
+            int count = Math.Min(m_TargetColorBuffers.Length, GfxStream.MaxColorTargets);
+            var colors = new ulong[count];
+            for (int i = 0; i < count; i++)
+            {
+                var rt = m_TargetColorBuffers[i].Texture;
+                if (rt == null)
+                {
+                    Stubs.Ignored("UnityEngine.Camera.SetTargetBuffers", RetiredSecondaryColorBufferDetail);
+                    return (new[] { color.EnsureCreated() }, TargetDepthHandle(color));
+                }
+                colors[i] = rt.EnsureCreated();
+            }
+            return (colors, TargetDepthHandle(color));
         }
 
         ulong TargetDepthHandle(RenderTexture color)
@@ -98,12 +112,22 @@ namespace UnityEngine
             int count = Math.Min(m_TargetColorBuffers.Length, GfxStream.MaxColorTargets);
             if (count == 1)
             {
-                GfxStream.SetTarget(m_TargetColorBuffers[0].Handle, depth, layers: layers);
+                GfxStream.SetTarget(color.EnsureCreated(), depth, layers: layers);
                 return;
             }
 
             Span<ulong> handles = stackalloc ulong[count];
-            for (int i = 0; i < count; i++) handles[i] = m_TargetColorBuffers[i].Handle;
+            for (int i = 0; i < count; i++)
+            {
+                var rt = m_TargetColorBuffers[i].Texture;
+                if (rt == null)
+                {
+                    Stubs.Ignored("UnityEngine.Camera.SetTargetBuffers", RetiredSecondaryColorBufferDetail);
+                    GfxStream.SetTarget(color.EnsureCreated(), depth, layers: layers);
+                    return;
+                }
+                handles[i] = rt.EnsureCreated();
+            }
             // Saved stream state can still refer to the old attachments while this camera rebinds.
             if (m_SetupColorHandles == null || !handles.SequenceEqual(m_SetupColorHandles))
                 m_SetupColorHandles = handles.ToArray();

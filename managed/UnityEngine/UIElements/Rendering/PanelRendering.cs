@@ -57,21 +57,7 @@ namespace Unbound.UIElements
         {
             try
             {
-                var camera = Camera.current;
-                if (Compat.CameraSetupCurrentMeasured && camera != null && panel.targetTexture != null
-                    && !panel.disposed && !panel.drawsInCameras)
-                {
-                    var active = RenderTexture.active;
-                    Camera.SetupCurrent(null);
-                    RenderTexture.active = panel.targetTexture;
-                    try { RenderPanel(panel); }
-                    finally
-                    {
-                        Camera.SetupCurrent(camera);
-                        RenderTexture.active = active;
-                    }
-                }
-                else RenderPanel(panel);
+                RenderPanel(panel);
             }
             catch (Exception e)
             {
@@ -143,22 +129,9 @@ namespace Unbound.UIElements
             if (panel.disposed || panel.drawsInCameras) return;
             var material = MaterialFor(panel.uaForceGamma);
             if (material == null) return;
-            var saved = GfxStream.Current;
             var rt = panel.targetTexture;
-            ulong target;
-            int width, height;
-            if (rt != null)
-            {
-                target = rt.EnsureCreated();
-                width = rt.width;
-                height = rt.height;
-            }
-            else
-            {
-                target = s_IntoCurrentTarget ? saved.Color : 0;
-                width = Screen.width;
-                height = Screen.height;
-            }
+            int width = rt != null ? rt.width : Screen.width;
+            int height = rt != null ? rt.height : Screen.height;
 
             s_Painter.Paint(panel, height);
             if (!s_Gpu.TryGetValue(panel, out var gpu))
@@ -172,45 +145,66 @@ namespace Unbound.UIElements
             UploadShaderInfo(gpu);
             UploadGradientSettings(gpu);
 
-            if (rt != null || !s_IntoCurrentTarget) GfxStream.SetTarget(target);
-            GfxStream.Viewport(new Rect(0, 0, width, height));
-            var clear = panel.uaClear;
-            byte flags = 0;
-            if (clear.clearColor) flags |= GfxStream.ClearColor;
-            if (clear.clearDepthStencil) flags |= GfxStream.ClearDepth | GfxStream.ClearStencil;
-            if (flags != 0) GfxStream.Clear(flags, clear.color);
-            GfxStream.Camera(Matrix4x4.identity, Matrix4x4.Ortho(0f, width, height, 0f, -0.001f, 1.001f));
-            Exception immediateException = null;
-            if (s_Painter.Batches.Count > 0)
+            var saved = GfxStream.Current;
+            ulong target = rt != null ? rt.EnsureCreated() : (s_IntoCurrentTarget ? saved.Color : 0);
+            bool isolateCamera = Compat.CameraSetupCurrentMeasured && rt != null;
+            var savedCamera = isolateCamera ? Camera.current : null;
+            var savedActive = isolateCamera ? RenderTexture.ActiveTarget : null;
+            if (isolateCamera)
             {
-                ulong mesh = gpu.Mesh.Sync();
-                ulong materialHandle = material.Sync();
-                bool forceGamma = panel.uaForceGamma;
-                float ppp = panel.scaledPixelsPerPoint;
-                var model = Matrix4x4.Scale(new Vector3(ppp, ppp, 1f));
-                for (int i = 0; i < s_Painter.Batches.Count; i++)
+                Camera.Internal_SetCurrent(null);
+                RenderTexture.SetActiveQuietly(rt);
+            }
+            Exception immediateException = null;
+            try
+            {
+                if (rt != null || !s_IntoCurrentTarget) GfxStream.SetTarget(target);
+                GfxStream.Viewport(new Rect(0, 0, width, height));
+                var clear = panel.uaClear;
+                byte flags = 0;
+                if (clear.clearColor) flags |= GfxStream.ClearColor;
+                if (clear.clearDepthStencil) flags |= GfxStream.ClearDepth | GfxStream.ClearStencil;
+                if (flags != 0) GfxStream.Clear(flags, clear.color);
+                GfxStream.Camera(Matrix4x4.identity, Matrix4x4.Ortho(0f, width, height, 0f, -0.001f, 1.001f));
+                if (s_Painter.Batches.Count > 0)
                 {
-                    var batch = s_Painter.Batches[i];
-                    if (batch.Immediate != null)
+                    ulong mesh = gpu.Mesh.Sync();
+                    ulong materialHandle = material.Sync();
+                    bool forceGamma = panel.uaForceGamma;
+                    float ppp = panel.scaledPixelsPerPoint;
+                    var model = Matrix4x4.Scale(new Vector3(ppp, ppp, 1f));
+                    for (int i = 0; i < s_Painter.Batches.Count; i++)
                     {
-                        if (immediateException == null) RunImmediate(batch, rt, width, height, ppp, ref immediateException);
-                        continue;
+                        var batch = s_Painter.Batches[i];
+                        if (batch.Immediate != null)
+                        {
+                            if (immediateException == null) RunImmediate(batch, rt, width, height, ppp, ref immediateException);
+                            continue;
+                        }
+                        if (batch.IndexCount == 0) continue;
+                        BatchProperties(batch, gpu.ShaderInfo, gpu.GradientSettings, s_Painter.Atlas);
+                        Rect? scissor = batch.Scissor.HasValue
+                            ? new Rect(batch.Scissor.Value.x, batch.Scissor.Value.y, batch.Scissor.Value.width, batch.Scissor.Value.height)
+                            : (Rect?)null;
+                        ulong handle = materialHandle;
+                        if (s_Painter.UsesStencil)
+                        {
+                            var masked = MaskedMaterial(forceGamma, batch.Stencil, batch.StencilRef);
+                            if (masked != null) handle = masked.Sync();
+                        }
+                        GfxStream.Draw(mesh, i, handle, 0, model, Color.white, 0, scissor, s_Properties);
                     }
-                    if (batch.IndexCount == 0) continue;
-                    BatchProperties(batch, gpu.ShaderInfo, gpu.GradientSettings, s_Painter.Atlas);
-                    Rect? scissor = batch.Scissor.HasValue
-                        ? new Rect(batch.Scissor.Value.x, batch.Scissor.Value.y, batch.Scissor.Value.width, batch.Scissor.Value.height)
-                        : (Rect?)null;
-                    ulong handle = materialHandle;
-                    if (s_Painter.UsesStencil)
-                    {
-                        var masked = MaskedMaterial(forceGamma, batch.Stencil, batch.StencilRef);
-                        if (masked != null) handle = masked.Sync();
-                    }
-                    GfxStream.Draw(mesh, i, handle, 0, model, Color.white, 0, scissor, s_Properties);
                 }
             }
-            GfxStream.Restore(saved);
+            finally
+            {
+                if (isolateCamera)
+                {
+                    Camera.RestoreCurrentAfterPanel(savedCamera);
+                    RenderTexture.SetActiveQuietly(savedActive != null ? savedActive : null);
+                }
+                GfxStream.Restore(saved);
+            }
             // The first exception of an ImmediateRepaint, once the panel is drawn.
             if (immediateException != null)
             {

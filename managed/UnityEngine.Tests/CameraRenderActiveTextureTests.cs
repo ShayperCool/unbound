@@ -1,6 +1,8 @@
+using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine.Rendering;
+using UnityEngine.UIElements;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -92,6 +94,196 @@ namespace UnityEngine.Tests
                 UnityEngine.Object.DestroyImmediate(first);
                 UnityEngine.Object.DestroyImmediate(second);
                 UnityEngine.Object.DestroyImmediate(replacement);
+            }
+        }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            readonly ILogHandler m_Inner;
+            internal readonly List<string> Messages = new List<string>();
+            internal CapturingLogHandler(ILogHandler inner) => m_Inner = inner;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                Messages.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+                m_Inner.LogFormat(logType, context, format, args);
+            }
+            public void LogException(Exception exception, Object context) => m_Inner.LogException(exception, context);
+        }
+
+        sealed class ProbeImmediateElement : ImmediateModeElement
+        {
+            readonly Action m_Action;
+            internal ProbeImmediateElement(Action action)
+            {
+                m_Action = action;
+                style.width = 16;
+                style.height = 16;
+            }
+            protected override void ImmediateRepaint() => m_Action();
+        }
+
+        [Fact]
+        public void SetupCurrentWithRetiredSecondaryColorBufferNeverBindsScreen()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+            var saved = GfxStream.Current;
+            var previous = Camera.current;
+            var active = RenderTexture.ActiveTarget;
+            var projection = Immediate.Projection;
+            var view = Immediate.ModelView;
+            var originalLogger = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler(originalLogger);
+            var camera = new GameObject("Retired secondary MRT camera").AddComponent<Camera>();
+            var first = new RenderTexture(8, 8, 0);
+            var second = new RenderTexture(8, 8, 0);
+            var depth = new RenderTexture(8, 8, 24, RenderTextureFormat.Depth);
+            try
+            {
+                camera.SetTargetBuffers(new[] { first.colorBuffer, second.colorBuffer }, depth.depthBuffer);
+                Object.DestroyImmediate(second);
+                second = null;
+                Debug.unityLogger.logHandler = capture;
+
+                Camera.SetupCurrent(camera);
+                Assert.Same(first, RenderTexture.active);
+                Assert.Null(GfxStream.Current.Colors);
+                Assert.Equal(first.EnsureCreated(), GfxStream.Current.Color);
+                Assert.Equal(depth.EnsureCreated(), GfxStream.Current.Depth);
+
+                var handles = camera.TargetBufferHandles();
+                Assert.True(handles.HasValue);
+                Assert.Equal(new[] { first.EnsureCreated() }, handles.Value.Colors);
+                Assert.Equal(depth.EnsureCreated(), handles.Value.Depth);
+                Assert.Contains(capture.Messages, m => m.Contains("SetTargetBuffers"));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = originalLogger;
+                Camera.Internal_SetCurrent(previous);
+                RenderTexture.SetActiveQuietly(active);
+                Immediate.Projection = projection;
+                Immediate.ModelView = view;
+                GfxStream.Restore(saved);
+                Object.DestroyImmediate(camera.gameObject);
+                Object.DestroyImmediate(first);
+                if (second != null) Object.DestroyImmediate(second);
+                Object.DestroyImmediate(depth);
+            }
+        }
+
+        [Fact]
+        public void OffscreenPanelGenerateVisualContentSeesCallerStateAndRestoresMrtDepthViewport()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+            if (Shader.Find("Hidden/Internal-UIRDefault") == null)
+                Shader.Register(Shader.Create("Hidden/Internal-UIRDefault", 2000));
+            var saved = GfxStream.Current;
+            var previous = Camera.current;
+            var active = RenderTexture.ActiveTarget;
+            var projection = Immediate.Projection;
+            var view = Immediate.ModelView;
+
+            var camera = new GameObject("Panel caller camera").AddComponent<Camera>();
+            camera.enabled = false;
+            camera.transform.position = new Vector3(1f, 2f, -5f);
+            var mrt0 = new RenderTexture(32, 32, 0);
+            var mrt1 = new RenderTexture(32, 32, 0);
+            var depth = new RenderTexture(32, 32, 24, RenderTextureFormat.Depth);
+            var panelTarget = new RenderTexture(64, 64, 16);
+            var settings = ScriptableObject.CreateInstance<PanelSettings>();
+            settings.targetTexture = panelTarget;
+            var document = new GameObject("Offscreen panel doc").AddComponent<UIDocument>();
+            document.panelSettings = settings;
+            try
+            {
+                Camera gvcCamera = null;
+                RenderTexture gvcActive = null;
+                ulong[] gvcColors = null;
+                ulong gvcDepth = 0;
+                Rect gvcViewport = default;
+                bool gvcRan = false;
+                bool immRan = false;
+                Camera immCamera = camera;
+                RenderTexture immActive = null;
+                bool destroyOnImmediate = false;
+
+                var gvcElement = new VisualElement();
+                gvcElement.style.width = 16;
+                gvcElement.style.height = 16;
+                gvcElement.generateVisualContent += _ =>
+                {
+                    gvcRan = true;
+                    gvcCamera = Camera.current;
+                    gvcActive = RenderTexture.active;
+                    gvcColors = GfxStream.Current.Colors;
+                    gvcDepth = GfxStream.Current.Depth;
+                    gvcViewport = GfxStream.Current.Viewport;
+                };
+                document.rootVisualElement.Add(gvcElement);
+                document.rootVisualElement.Add(new ProbeImmediateElement(() =>
+                {
+                    immRan = true;
+                    immCamera = Camera.current;
+                    immActive = RenderTexture.active;
+                    if (destroyOnImmediate) Object.DestroyImmediate(camera.gameObject);
+                }));
+
+                var panel = Assert.IsAssignableFrom<BaseRuntimePanel>(document.rootVisualElement.panel);
+                panel.ValidateLayout();
+
+                var customViewport = new Rect(3f, 5f, 17f, 19f);
+                Camera.SetupCurrent(camera);
+                Graphics.SetRenderTarget(new[] { mrt0.colorBuffer, mrt1.colorBuffer }, depth.depthBuffer);
+                GL.Viewport(customViewport);
+                GL.modelview = Matrix4x4.Translate(new Vector3(10f, 20f, 30f));
+
+                panel.Render();
+
+                Assert.True(gvcRan);
+                Assert.Same(camera, gvcCamera);
+                Assert.Same(mrt0, gvcActive);
+                Assert.Equal(new[] { mrt0.EnsureCreated(), mrt1.EnsureCreated() }, gvcColors);
+                Assert.Equal(depth.EnsureCreated(), gvcDepth);
+                Assert.Equal(customViewport, gvcViewport);
+
+                Assert.True(immRan);
+                Assert.Null(immCamera);
+                Assert.Same(panelTarget, immActive);
+
+                Assert.Same(camera, Camera.current);
+                Assert.Equal(camera.worldToCameraMatrix, GL.modelview);
+                Assert.Same(mrt0, RenderTexture.active);
+                Assert.Equal(new[] { mrt0.EnsureCreated(), mrt1.EnsureCreated() }, GfxStream.Current.Colors);
+                Assert.Equal(depth.EnsureCreated(), GfxStream.Current.Depth);
+                Assert.Equal(customViewport, GfxStream.Current.Viewport);
+
+                // Also verify destroyed camera during ImmediateRepaint restores null camera + full MRT/depth/viewport.
+                destroyOnImmediate = true;
+                immRan = false;
+                panel.Render();
+                Assert.True(immRan);
+                Assert.True(ReferenceEquals(Camera.current, null));
+                Assert.Same(mrt0, RenderTexture.active);
+                Assert.Equal(new[] { mrt0.EnsureCreated(), mrt1.EnsureCreated() }, GfxStream.Current.Colors);
+                Assert.Equal(depth.EnsureCreated(), GfxStream.Current.Depth);
+                Assert.Equal(customViewport, GfxStream.Current.Viewport);
+            }
+            finally
+            {
+                Camera.Internal_SetCurrent(previous);
+                RenderTexture.SetActiveQuietly(active);
+                Immediate.Projection = projection;
+                Immediate.ModelView = view;
+                GfxStream.Restore(saved);
+                if (camera != null) Object.DestroyImmediate(camera.gameObject);
+                Object.DestroyImmediate(document.gameObject);
+                Object.DestroyImmediate(settings);
+                Object.DestroyImmediate(panelTarget);
+                Object.DestroyImmediate(mrt0);
+                Object.DestroyImmediate(mrt1);
+                Object.DestroyImmediate(depth);
             }
         }
 
