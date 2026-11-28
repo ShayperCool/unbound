@@ -2325,11 +2325,6 @@ namespace UnityEditor
             [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.AssetEditingScope.Dispose"); }
             [global::Unbound.Stub] protected virtual void Dispose(bool disposing) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetDatabase.AssetEditingScope.Dispose"); }
         }
-        public enum RefreshImportMode
-        {
-            InProcess = 0,
-            OutOfProcessPerQueue = 1,
-        }
         [global::Unbound.Stub]
         internal unsafe partial struct WorkerStats
         {
@@ -2608,11 +2603,6 @@ namespace UnityEditor
         Disabled = 0,
         Enabled = 1,
         EnabledOutsidePlaymode = 2,
-    }
-    public enum AssetPipelineMode
-    {
-        Version1 = 0,
-        Version2 = 1,
     }
     [global::Unbound.Stub]
     internal unsafe partial class AssetPipelinePreferences : global::UnityEditor.PreferencesProvider
@@ -4948,24 +4938,11 @@ namespace UnityEditor
     public unsafe partial struct CacheServerConnectionChangedParameters
     {
     }
-    public enum CacheServerMode
-    {
-        AsPreferences = 0,
-        Enabled = 1,
-        Disabled = 2,
-    }
     [global::Unbound.Stub]
     internal unsafe partial class CacheServerToggle
     {
         [global::Unbound.Stub] public CacheServerToggle() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.CacheServerToggle.ctor"); }
         [global::Unbound.Stub] public void OnGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.CacheServerToggle.OnGUI"); }
-    }
-    public enum CacheServerValidationMode
-    {
-        Disabled = 0,
-        UploadOnly = 1,
-        Enabled = 2,
-        Required = 3,
     }
     [global::Unbound.Stub]
     internal unsafe partial class CacheServerWindow : global::UnityEditor.PopupWindowContent
@@ -7270,11 +7247,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static string[] GetUnchangedAssemblyNames() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAssemblies.GetUnchangedAssemblyNames"); return global::System.Array.Empty<string>(); }
         internal static bool AllAssembliesAreUnchanged { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAssemblies.AllAssembliesAreUnchanged"); return default; } }
     }
-    public enum EditorBehaviorMode
-    {
-        Mode3D = 0,
-        Mode2D = 1,
-    }
     unsafe partial class EditorBuildSettings
     {
         [global::Unbound.Stub] internal static void SceneListChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorBuildSettings.SceneListChanged"); }
@@ -7882,62 +7854,6 @@ namespace UnityEditor
         Hidden = 0,
         Wireframe = 1,
         Highlight = 2,
-    }
-    unsafe partial class EditorSettings
-    {
-        [global::Unbound.Stub] internal static global::UnityEditor.EditorSettings GetEditorSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.GetEditorSettings"); return default; }
-        [global::Unbound.Stub] internal static void SetEtcTextureCompressorLegacyBehavior() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.SetEtcTextureCompressorLegacyBehavior"); }
-        [global::Unbound.Stub] internal static void SetEtcTextureCompressorDefaultBehavior() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.SetEtcTextureCompressorDefaultBehavior"); }
-        public static string unityRemoteDevice { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.unityRemoteDevice"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.unityRemoteDevice"); } }
-        public static string unityRemoteCompression { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.unityRemoteCompression"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.unityRemoteCompression"); } }
-        public static string unityRemoteResolution { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.unityRemoteResolution"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.unityRemoteResolution"); } }
-        public static string unityRemoteJoystickSource { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.unityRemoteJoystickSource"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.unityRemoteJoystickSource"); } }
-        [global::System.Obsolete("Use VersionControlSettings.mode instead.")] public static string externalVersionControl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.externalVersionControl"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.externalVersionControl"); } }
-        public static global::UnityEditor.SerializationMode serializationMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.serializationMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.serializationMode"); } }
-        [global::System.Obsolete("EditorSettings.webSecurityEmulationEnabled is no longer supported, since the Unity Web Player is no longer supported by Unity.")] public static bool webSecurityEmulationEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.webSecurityEmulationEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.webSecurityEmulationEnabled"); } }
-        [global::System.Obsolete("EditorSettings.webSecurityEmulationHostUrl is no longer supported, since the Unity Web Player is no longer supported by Unity.")] public static string webSecurityEmulationHostUrl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.webSecurityEmulationHostUrl"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.webSecurityEmulationHostUrl"); } }
-        public static global::UnityEditor.EditorBehaviorMode defaultBehaviorMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.defaultBehaviorMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.defaultBehaviorMode"); } }
-        public static global::UnityEditor.SceneAsset prefabRegularEnvironment { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.prefabRegularEnvironment"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.prefabRegularEnvironment"); } }
-        public static global::UnityEditor.SceneAsset prefabUIEnvironment { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.prefabUIEnvironment"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.prefabUIEnvironment"); } }
-        public static bool prefabModeAllowAutoSave { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.prefabModeAllowAutoSave"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.prefabModeAllowAutoSave"); } }
-        public static global::UnityEditor.SpritePackerMode spritePackerMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.spritePackerMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.spritePackerMode"); } }
-        public static int spritePackerPaddingPower { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.spritePackerPaddingPower"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.spritePackerPaddingPower"); } }
-        internal static global::UnityEditor.EditorSettings.Bc7TextureCompressor bc7TextureCompressor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.bc7TextureCompressor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.bc7TextureCompressor"); } }
-        public static int etcTextureCompressorBehavior { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.etcTextureCompressorBehavior"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.etcTextureCompressorBehavior"); } }
-        public static int etcTextureFastCompressor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.etcTextureFastCompressor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.etcTextureFastCompressor"); } }
-        public static int etcTextureNormalCompressor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.etcTextureNormalCompressor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.etcTextureNormalCompressor"); } }
-        public static int etcTextureBestCompressor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.etcTextureBestCompressor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.etcTextureBestCompressor"); } }
-        public static bool enableTextureStreamingInEditMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.enableTextureStreamingInEditMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.enableTextureStreamingInEditMode"); } }
-        public static bool enableTextureStreamingInPlayMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.enableTextureStreamingInPlayMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.enableTextureStreamingInPlayMode"); } }
-        public static bool asyncShaderCompilation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.asyncShaderCompilation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.asyncShaderCompilation"); } }
-        public static bool cachingShaderPreprocessor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cachingShaderPreprocessor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cachingShaderPreprocessor"); } }
-        public static string[] projectGenerationUserExtensions { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.projectGenerationUserExtensions"); return global::System.Array.Empty<string>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.projectGenerationUserExtensions"); } }
-        public static string[] projectGenerationBuiltinExtensions { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.projectGenerationBuiltinExtensions"); return global::System.Array.Empty<string>(); } }
-        internal static string Internal_ProjectGenerationUserExtensions { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.Internal_ProjectGenerationUserExtensions"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.Internal_ProjectGenerationUserExtensions"); } }
-        public static bool useLegacyProbeSampleCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.useLegacyProbeSampleCount"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.useLegacyProbeSampleCount"); } }
-        [global::System.Obsolete("The disableCookiesInLightmapper setting is no longer supported. Cookies are always enabled in the Progressive Lightmapper.")] public static bool disableCookiesInLightmapper { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.disableCookiesInLightmapper"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.disableCookiesInLightmapper"); } }
-        [global::System.Obsolete("The enableCookiesInLightmapper setting is no longer supported. Cookies are always enabled in the Progressive Lightmapper.")] public static bool enableCookiesInLightmapper { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.enableCookiesInLightmapper"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.enableCookiesInLightmapper"); } }
-        [global::System.Obsolete("Bake with the Progressive Lightmapper.The backend that uses Enlighten to bake is obsolete.")] public static bool enableEnlightenBakedGI { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.enableEnlightenBakedGI"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.enableEnlightenBakedGI"); } }
-        public static bool serializeInlineMappingsOnOneLine { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.serializeInlineMappingsOnOneLine"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.serializeInlineMappingsOnOneLine"); } }
-        public static global::UnityEditor.AssetPipelineMode assetPipelineMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.assetPipelineMode"); return default; } }
-        public static global::UnityEditor.CacheServerMode cacheServerMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerMode"); } }
-        public static global::UnityEditor.AssetDatabase.RefreshImportMode refreshImportMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.refreshImportMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.refreshImportMode"); } }
-        public static string cacheServerEndpoint { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEndpoint"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEndpoint"); } }
-        public static string cacheServerNamespacePrefix { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerNamespacePrefix"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerNamespacePrefix"); } }
-        public static bool cacheServerEnableDownload { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEnableDownload"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEnableDownload"); } }
-        public static bool cacheServerEnableUpload { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEnableUpload"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEnableUpload"); } }
-        public static bool cacheServerEnableAuth { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEnableAuth"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEnableAuth"); } }
-        public static bool cacheServerEnableTls { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEnableTls"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerEnableTls"); } }
-        public static global::UnityEditor.CacheServerValidationMode cacheServerValidationMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerValidationMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerValidationMode"); } }
-        public static int cacheServerDownloadBatchSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerDownloadBatchSize"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.cacheServerDownloadBatchSize"); } }
-        public static bool assetNamingUsesSpace { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.assetNamingUsesSpace"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.assetNamingUsesSpace"); } }
-        public static bool referencedClipsExactNaming { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.referencedClipsExactNaming"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettings.referencedClipsExactNaming"); } }
-        internal enum Bc7TextureCompressor
-        {
-            Default = 0,
-            Ispc = 1,
-            Bc7e = 2,
-        }
     }
     [global::Unbound.Stub]
     internal unsafe partial class EditorSettingsInspector : global::UnityEditorInternal.ProjectSettingsBaseEditor
@@ -8844,13 +8760,6 @@ namespace UnityEditor
     {
         Accesses = 0,
         FileSummary = 1,
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class FileOpenInfo : global::UnityEditor.IFileOpenInfo
-    {
-        [global::Unbound.Stub] public FileOpenInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileOpenInfo.ctor"); }
-        public string FilePath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileOpenInfo.FilePath"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileOpenInfo.FilePath"); } }
-        public int LineNumber { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileOpenInfo.LineNumber"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileOpenInfo.LineNumber"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class FileSummary
@@ -10920,11 +10829,6 @@ namespace UnityEditor
         bool notificationVisible { get; }
         global::System.Action onSplitterGUIHandler { get; set; }
         global::UnityEditor.IEditorWindowBackend editorWindowBackend { get; set; }
-    }
-    internal unsafe partial interface IFileOpenInfo
-    {
-        string FilePath { get; set; }
-        int LineNumber { get; set; }
     }
     internal unsafe partial interface IFlexibleMenuItemProvider
     {
@@ -20654,12 +20558,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static string GetLogString(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializationDebug.GetLogString"); return default; }
         [global::Unbound.Stub] public SerializationDebug() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializationDebug.ctor"); }
     }
-    public enum SerializationMode
-    {
-        Mixed = 0,
-        ForceBinary = 1,
-        ForceText = 2,
-    }
     [global::Unbound.Stub]
     public unsafe sealed partial class SerializationUtility
     {
@@ -21709,16 +21607,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public global::UnityEngine.Vector2 pivot;
         [global::Unbound.Stub] public global::UnityEngine.Vector4 border;
         [global::Unbound.Stub] internal string customData;
-    }
-    public enum SpritePackerMode
-    {
-        Disabled = 0,
-        [global::System.Obsolete("Sprite Packing Tags are deprecated. Please use Sprite Atlas asset.")] BuildTimeOnly = 1,
-        [global::System.Obsolete("Sprite Packing Tags are deprecated. Please use Sprite Atlas asset.")] AlwaysOn = 2,
-        BuildTimeOnlyAtlas = 3,
-        AlwaysOnAtlas = 4,
-        SpriteAtlasV2 = 5,
-        SpriteAtlasV2Build = 6,
     }
     [global::Unbound.Stub]
     internal unsafe partial class SpriteRendererEditor : global::UnityEditor.RendererEditorBase

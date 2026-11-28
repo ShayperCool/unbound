@@ -388,6 +388,44 @@ namespace Unbound.Runtime
         /// <summary>A scalar of a settings file's object ("" when it has none).</summary>
         internal static string Value(string name, string key) => AtPath("ProjectSettings/" + name + ".asset")?.Body?.Get(key)?.Text ?? "";
 
+        /// <summary>Resolves a PPtr field of a settings file (null when absent or fileID 0).</summary>
+        internal static Object ReadObjectRef(string name, string key)
+        {
+            var file = AtPath("ProjectSettings/" + name + ".asset");
+            var y = file?.Body?.Get(key);
+            if (y == null || y.Kind != YKind.Map) return null;
+            long.TryParse(y.Get("fileID")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var fileId);
+            var guid = y.Get("guid")?.Text;
+            int.TryParse(y.Get("type")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var type);
+            var r = new ObjectRef(fileId, string.IsNullOrEmpty(guid) ? null : guid, type);
+            return file.Resolve(r);
+        }
+
+        /// <summary>Writes a PPtr field of a settings file using the same YAML format as
+        /// <see cref="TypeTreeSerialized"/>.</summary>
+        internal static void WriteObjectRef(string name, string key, Object value)
+        {
+            var file = AtPath("ProjectSettings/" + name + ".asset");
+            if (file?.Body == null) return;
+            var map = YText.Map(flow: true);
+            map.Raw = null;
+            if (value == null)
+            {
+                map.Add("fileID", YText.Scalar("0"));
+            }
+            else
+            {
+                var r = file.Reference(value);
+                map.Add("fileID", YText.Scalar(r.FileId.ToString(CultureInfo.InvariantCulture)));
+                if (r.Guid != null)
+                {
+                    map.Add("guid", YText.Scalar(r.Guid));
+                    map.Add("type", YText.Scalar(r.Type.ToString(CultureInfo.InvariantCulture)));
+                }
+            }
+            Edit(name, body => body.Set(key, map));
+        }
+
         /// <summary>The Editor quits: settings edited in Edit mode and not saved yet are written
         /// (tests/projects/projectwrites 14.unsaved).</summary>
         internal static void SaveOnQuit()
