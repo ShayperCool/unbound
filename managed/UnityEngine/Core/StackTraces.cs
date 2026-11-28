@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
+using UnityEngine;
 
 namespace Unbound.Runtime
 {
@@ -36,6 +37,48 @@ namespace Unbound.Runtime
                     if (unitySource != null) text.Append(" (at ").Append(unitySource).Append(')');
                 }
                 else AppendSource(text, frame, projectFolder);
+                text.Append('\n');
+            }
+            return text.ToString();
+        }
+
+        /// <summary>The ScriptOnly trace of Debug log callbacks. The user-facing logging
+        /// overload starts the trace, followed by script and visible Unity frames.</summary>
+        internal static string FormatLogCall(StackTrace trace)
+        {
+            MethodBase entry = null;
+            int index = 0;
+            for (; index < trace.FrameCount; index++)
+            {
+                var method = trace.GetFrame(index)?.GetMethod();
+                var owner = method?.DeclaringType;
+                if (owner != typeof(UnityEngine.Debug) && owner != typeof(Logger) && owner != typeof(DebugLogHandler)) break;
+                if (method.IsPublic) entry = method;
+            }
+
+            var text = new StringBuilder();
+            if (entry != null)
+            {
+                AppendMethod(text, entry);
+                text.Append('\n');
+            }
+            bool hiddenCallee = false;
+            for (; index < trace.FrameCount; index++)
+            {
+                var frame = trace.GetFrame(index);
+                var method = frame?.GetMethod();
+                if (method == null) continue;
+                var inner = index > 0 ? trace.GetFrame(index - 1)?.GetMethod() : null;
+                string unitySource = UnitySource(method, inner, out bool unity);
+                if (!unity && !IsGameMethod(method)) continue;
+                bool omitUnitySource = hiddenCallee;
+                hiddenCallee = unity && IsInlined(method);
+                if (hiddenCallee) continue;
+
+                AppendMethod(text, method);
+                if (!unity) AppendSource(text, frame, ProjectFolder);
+                else if (unitySource != null && !omitUnitySource)
+                    text.Append(" (at ").Append(unitySource).Append(')');
                 text.Append('\n');
             }
             return text.ToString();
