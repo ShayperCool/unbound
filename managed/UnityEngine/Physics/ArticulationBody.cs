@@ -42,6 +42,7 @@ namespace UnityEngine
         internal ArticulationBody m_ParentBody;
         internal int m_Index;
         internal ulong m_Link;
+        internal Vector3 m_PreStepVelocity;
         internal bool m_Changed;
 
         public ArticulationBody() { }
@@ -159,10 +160,16 @@ namespace UnityEngine
             def.Parent = parent != null ? parent.m_Index : -1;
             def.Motions = parent != null ? ActiveAxes() : 0;
             if (def.Motions == 0) def.JointType = (int)ArticulationJointType.FixedJoint;
-            if (m_MatchAnchors && parent != null)
+            if (parent != null)
             {
-                def.ParentAnchorPosition = parent.transform.InverseTransformPoint(transform.TransformPoint(def.ChildAnchorPosition));
-                def.ParentAnchorRotation = Quaternion.Inverse(parent.transform.rotation) * transform.rotation * def.ChildAnchorRotation;
+                if (m_MatchAnchors)
+                {
+                    m_Settings.ParentAnchorPosition = parent.transform.InverseTransformPoint(transform.TransformPoint(anchorPosition));
+                    m_Settings.ParentAnchorRotation = Quaternion.Inverse(parent.transform.rotation) * transform.rotation * anchorRotation;
+                }
+                def.ChildAnchorPosition = Quaternion.Inverse(transform.rotation) * transform.TransformVector(anchorPosition);
+                def.ParentAnchorPosition = Quaternion.Inverse(parent.transform.rotation) * parent.transform.TransformVector(parentAnchorPosition);
+                def.ParentAnchorRotation = parentAnchorRotation;
             }
             return def;
         }

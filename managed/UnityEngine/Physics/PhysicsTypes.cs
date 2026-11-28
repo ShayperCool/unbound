@@ -210,6 +210,15 @@ namespace UnityEngine
             }
         }
 
+        public ArticulationBody articulationBody
+        {
+            get
+            {
+                var c = HitCollider;
+                return c != null ? c.attachedArticulationBody : null;
+            }
+        }
+
         public Rigidbody rigidbody
         {
             get
@@ -259,7 +268,7 @@ namespace UnityEngine
     public partial class Collision
     {
         internal Collider m_Collider;
-        internal Rigidbody m_Rigidbody;
+        internal Component m_Body;
         internal Collider m_Self;
         internal Vector3 m_RelativeVelocity;
         internal Vector3 m_Impulse;
@@ -271,7 +280,7 @@ namespace UnityEngine
         internal void CopyFrom(Collision source, bool copyContacts = false)
         {
             m_Collider = source.m_Collider;
-            m_Rigidbody = source.m_Rigidbody;
+            m_Body = source.m_Body;
             m_Self = source.m_Self;
             m_RelativeVelocity = source.m_RelativeVelocity;
             m_Impulse = source.m_Impulse;
@@ -289,16 +298,18 @@ namespace UnityEngine
 
         public Vector3 relativeVelocity => m_RelativeVelocity;
 
-        public Rigidbody rigidbody => m_Rigidbody;
+        public Rigidbody rigidbody => m_Body as Rigidbody;
+
+        public ArticulationBody articulationBody => m_Body as ArticulationBody;
 
 
-        public Component body => m_Rigidbody;
+        public Component body => m_Body;
 
         public Collider collider => m_Collider;
 
-        public Transform transform => m_Rigidbody != null ? m_Rigidbody.transform : (Compat.PhysicsCallbackPayloadsMeasured || m_Collider != null) ? m_Collider.transform : null;
+        public Transform transform => rigidbody != null ? rigidbody.transform : (Compat.PhysicsCallbackPayloadsMeasured || m_Collider != null) ? m_Collider.transform : null;
 
-        public GameObject gameObject => m_Rigidbody != null ? m_Rigidbody.gameObject : (Compat.PhysicsCallbackPayloadsMeasured || m_Collider != null) ? m_Collider.gameObject : null;
+        public GameObject gameObject => m_Body != null ? m_Body.gameObject : (Compat.PhysicsCallbackPayloadsMeasured || m_Collider != null) ? m_Collider.gameObject : null;
 
         public int contactCount => m_ContactCount;
 
@@ -346,6 +357,6 @@ namespace UnityEngine
         public Vector3 frictionForceSum => Vector3.zero;
 
         [global::System.@ObsoleteAttribute("Please use Collision.rigidbody, Collision.transform or Collision.collider instead", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)]
-        public Component other => m_Rigidbody != null ? m_Rigidbody : m_Collider;
+        public Component other => m_Body != null ? m_Body : m_Collider;
     }
 }

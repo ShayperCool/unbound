@@ -1739,7 +1739,8 @@ UA3_API void ua3_body_set_target_transform( uint64_t id, ua3_vec3 positionIn, ua
 
 UA3_API ua3_vec3 ua3_body_get_linear_velocity( uint64_t id )
 {
-	PxRigidDynamic* body = dynamic_of( id );
+	PxRigidActor* actor = body_of( id );
+	PxRigidBody* body = actor != nullptr ? actor->is<PxRigidBody>() : nullptr;
 	return body != nullptr ? body->getLinearVelocity() : PxVec3( 0.0f );
 }
 
@@ -1901,8 +1902,11 @@ UA3_API void ua3_body_set_gravity_scale( uint64_t id, float scale )
 
 UA3_API int ua3_body_is_awake( uint64_t id )
 {
-	PxRigidDynamic* body = dynamic_of( id );
-	return body != nullptr && body->getScene() != nullptr && !body->isSleeping();
+	PxRigidActor* actor = body_of( id );
+	if ( actor == nullptr || actor->getScene() == nullptr ) return 0;
+	if ( auto* link = actor->is<PxArticulationLink>() ) return !link->getArticulation().isSleeping();
+	if ( auto* body = actor->is<PxRigidDynamic>() ) return !body->isSleeping();
+	return 0;
 }
 
 UA3_API void ua3_body_set_awake( uint64_t id, int awake )
