@@ -36,3 +36,21 @@ sees the restored Edit scene after Play mode makes a different scene active.
 python3 tests/projects/mppmclones/playstate.py record --label controls-a
 python3 tests/projects/mppmclones/playstate.py record --label controls-b
 ```
+
+## Multiplayer Play Mode workflow
+
+The main uses the package's normal Play, Pause, Step, Resume and Stop messages
+with the virtual player. The engine check waits for each player to acknowledge
+the transition. Both players change to a different active scene before Stop,
+return to the saved Edit scene and complete another Play and Stop cycle.
+The step check observes the frame count after the package has received the
+transition. Unbound services a Step on the next update, so this check uses the
+settled frame count measured in the standalone Editor controls.
+
+```sh
+python3 tests/projects/mppmclones/playstate.py check-workflow --label playstate
+```
+
+This check uses two Unbound processes and the Editor controls above. The
+package lists Windows and macOS as supported Editor platforms. The paired
+Editor recording mode is available for supported hosts.
