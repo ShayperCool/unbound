@@ -219,7 +219,12 @@ namespace Unbound.UIElements
             var modelView = Immediate.ModelView;
             var camera = Camera.current;
             var active = RenderTexture.active;
-            if (target != null) RenderTexture.active = target;
+            if (target != null)
+            {
+                // Offscreen panel repaint has its own target and no current camera.
+                if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(null);
+                RenderTexture.active = target;
+            }
             Immediate.Projection = Matrix4x4.Ortho(0f, width, height, 0f, -0.001f, 1.001f) * Matrix4x4.Scale(new Vector3(pixelsPerPoint, pixelsPerPoint, 1f));
             Immediate.ModelView = owner.worldTransform;
             if (batch.ImmediateScissor is RectInt scissor) GfxStream.Scissor(new Rect(scissor.x, scissor.y, scissor.width, scissor.height));

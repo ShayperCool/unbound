@@ -29,6 +29,31 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void RestoringASelectedCameraDropsItsDestroyedReference()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var previous = Camera.current;
+            var selected = new GameObject("Selected during repaint");
+            try
+            {
+                var camera = selected.AddComponent<Camera>();
+                camera.enabled = false;
+                Camera.Internal_SetCurrent(camera);
+                var saved = Camera.current;
+                Assert.Same(camera, saved);
+                Camera.Internal_SetCurrent(null);
+                Object.DestroyImmediate(selected);
+                Camera.Internal_SetCurrent(saved);
+                Assert.Null(Camera.current);
+            }
+            finally
+            {
+                Camera.Internal_SetCurrent(previous);
+                if (selected != null) Object.DestroyImmediate(selected);
+            }
+        }
+
+        [Fact]
         public void APipelineThatSetsTheTargetLeavesTheTextureActiveBefore()
         {
             var camera = new GameObject("Camera").AddComponent<Camera>();
