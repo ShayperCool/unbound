@@ -9,6 +9,7 @@
     "managed/UnityEngine/Editor/TextureImporterInspector.cs",
     "managed/UnityEngine/Editor/TextureImporterPlatforms.cs",
     "managed/UnityEngine/Editor/TextureImporterSettings.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
     "tests/projects/analyticssession/ProjectSettings",
     "tests/projects/imguiskin/Assets/Scenes",
     "tests/projects/textureplatforms/Assets/Textures/Set.png",
