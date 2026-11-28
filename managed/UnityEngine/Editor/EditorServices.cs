@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -110,23 +111,25 @@ namespace UnityEditor
             return false;
         }
 
-        static bool HasLocalizationAttribute(Assembly assembly)
-        {
-            if (assembly == null) return false;
-            foreach (var data in assembly.GetCustomAttributesData())
+        static readonly ConcurrentDictionary<Assembly, bool> s_HasLocalizationAttribute = new();
+
+        static bool HasLocalizationAttribute(Assembly assembly) =>
+            assembly != null && s_HasLocalizationAttribute.GetOrAdd(assembly, static asm =>
             {
-                if (data.AttributeType.FullName == "UnityEditor.LocalizationAttribute")
-                    return true;
-            }
-            return false;
-        }
+                foreach (var data in asm.GetCustomAttributesData())
+                {
+                    if (data.AttributeType.FullName == "UnityEditor.LocalizationAttribute")
+                        return true;
+                }
+                return false;
+            });
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
         public static GUIContent TextContent(string text, string tooltip = null, Texture icon = null)
         {
             if (!GuiHelpersMeasured(nameof(TextContent))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { tooltip = tooltip, image = icon };
+                return new GUIContent(text ?? "") { tooltip = tooltip ?? "", image = icon };
             return EditorGUIUtility.TrTextContent(text, tooltip, icon);
         }
 
@@ -135,7 +138,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(TextContent))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { tooltip = tooltip, image = EditorGUIUtility.LoadIconRequired(iconName) };
+                return new GUIContent(text ?? "") { tooltip = tooltip ?? "", image = EditorGUIUtility.LoadIconRequired(iconName) };
             return EditorGUIUtility.TrTextContent(text, tooltip, iconName);
         }
 
@@ -144,7 +147,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(TextContent))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { image = icon };
+                return new GUIContent(text ?? "") { image = icon };
             return EditorGUIUtility.TrTextContentWithIcon(text, icon);
         }
 
@@ -153,7 +156,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { image = icon };
+                return new GUIContent(text ?? "") { image = icon };
             return EditorGUIUtility.TrTextContentWithIcon(text, icon);
         }
 
@@ -162,7 +165,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { image = EditorGUIUtility.LoadIconRequired(iconName) };
+                return new GUIContent(text ?? "") { image = EditorGUIUtility.LoadIconRequired(iconName) };
             return EditorGUIUtility.TextContentWithIcon(text, iconName);
         }
 
@@ -171,7 +174,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { tooltip = tooltip, image = EditorGUIUtility.LoadIconRequired(iconName) };
+                return new GUIContent(text ?? "") { tooltip = tooltip ?? "", image = EditorGUIUtility.LoadIconRequired(iconName) };
             return EditorGUIUtility.TrTextContentWithIcon(text, tooltip, iconName);
         }
 
@@ -180,7 +183,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { tooltip = tooltip, image = icon };
+                return new GUIContent(text ?? "") { tooltip = tooltip ?? "", image = icon };
             return EditorGUIUtility.TrTextContentWithIcon(text, tooltip, icon);
         }
 
@@ -189,7 +192,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { tooltip = tooltip, image = EditorGUIUtility.GetHelpIcon(messageType) };
+                return new GUIContent(text ?? "") { tooltip = tooltip ?? "", image = EditorGUIUtility.GetHelpIcon(messageType) };
             return EditorGUIUtility.TrTextContentWithIcon(text, tooltip, messageType);
         }
 
@@ -198,7 +201,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(TextContentWithIcon))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent(text) { image = EditorGUIUtility.GetHelpIcon(messageType) };
+                return new GUIContent(text ?? "") { image = EditorGUIUtility.GetHelpIcon(messageType) };
             return EditorGUIUtility.TrTextContentWithIcon(text, messageType);
         }
 
@@ -207,7 +210,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(IconContent))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent { tooltip = tooltip, image = EditorGUIUtility.LoadIconRequired(iconName) };
+                return new GUIContent { tooltip = tooltip ?? "", image = EditorGUIUtility.LoadIconRequired(iconName) };
             return EditorGUIUtility.TrIconContent(iconName, tooltip);
         }
 
@@ -216,7 +219,7 @@ namespace UnityEditor
         {
             if (!GuiHelpersMeasured(nameof(IconContent))) return default;
             if (LocalizationDatabase.enableEditorLocalization && HasLocalizationAttribute(Assembly.GetCallingAssembly()))
-                return new GUIContent { tooltip = tooltip, image = icon };
+                return new GUIContent { tooltip = tooltip ?? "", image = icon };
             return EditorGUIUtility.TrIconContent(icon, tooltip);
         }
 
