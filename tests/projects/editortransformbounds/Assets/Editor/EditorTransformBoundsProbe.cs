@@ -110,7 +110,7 @@ public static class EditorTransformBoundsProbe
             new Bounds(b.center, new Vector3(float.PositiveInfinity, 6, 10)));
         RecordFit(rows, "sizeOverflow", Vector3.one, Vector3.one, huge);
         RecordFit(rows, "nanCenter", Vector3.one, Vector3.one, new Bounds(new Vector3(float.NaN, -3, 5), b.size));
-        RecordFit(rows, "regular", new Vector3(2, 3, 4), new Vector3(-0.5f, 2, 4), b);
+        RecordFit(rows, "regular", new Vector3(2, 4, 8), new Vector3(-0.5f, 2, 4), b);
         RecordFit(rows, "zeroWidth", Vector3.one, new Vector3(0, 1, 1), b);
         rows.Add("{\"k\":\"complete\",\"v\":true}");
         Directory.CreateDirectory(output);
