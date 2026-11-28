@@ -3363,8 +3363,9 @@ namespace Dy
 				const PxReal angDamp = PxMin(core.angularDamping*dt, 1.f);
 
 				
-				ZAForces[linkID].top += (v.bottom * linDamp*m) -ZAForces[linkID].top * linDamp;
-				ZAForces[linkID].bottom += core.body2World.rotate(I.multiply(core.body2World.rotateInv(v.top)* angDamp)) -ZAForces[linkID].bottom * angDamp;
+				// Damping removes momentum during a step. ZAForces stores the equivalent force.
+				ZAForces[linkID].top += (v.bottom * (linDamp * m * invDt)) -ZAForces[linkID].top * linDamp;
+				ZAForces[linkID].bottom += core.body2World.rotate(I.multiply(core.body2World.rotateInv(v.top)* (angDamp * invDt))) -ZAForces[linkID].bottom * angDamp;
 			}
 
 			const PxReal maxAng = core.maxAngularVelocitySq;

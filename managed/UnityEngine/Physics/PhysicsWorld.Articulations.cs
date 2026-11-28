@@ -215,6 +215,12 @@ namespace Unbound.Runtime
                 body.m_Changed = false;
                 definitions[i] = body.Definition(body.m_ParentBody);
             }
+            foreach (var body in members)
+                if (body.m_ParentBody != null && body.HasUnsupportedJointSettings)
+                {
+                    Stubs.NotImplemented($"ArticulationBody joint drives or limits on '{body.name}'");
+                    return;
+                }
             fixed (B3.ArticulationLinkDef* data = definitions)
             fixed (ulong* links = handles)
                 tree.Handle = B3.ua3_articulation_create(s_World, data, (uint)members.Count, root.immovable ? 1 : 0,

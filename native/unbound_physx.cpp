@@ -1447,12 +1447,13 @@ struct ua3_articulation_link_def
 	float mass;
 	float linearDamping;
 	float angularDamping;
+	float jointFriction;
 	int32_t parent;
 	int32_t jointType;
 	int32_t useGravity;
 	uint32_t motions; // two bits per PxArticulationAxis
 };
-static_assert( sizeof( ua3_articulation_link_def ) == 112, "articulation link ABI" );
+static_assert( sizeof( ua3_articulation_link_def ) == 116, "articulation link ABI" );
 
 UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_link_def* definitions,
 										uint32_t count, int fixedBase, uint32_t positionIterations,
@@ -1502,6 +1503,7 @@ UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_li
 		joint->setParentPose( PxTransform( def.parentAnchorPosition, def.parentAnchorRotation ) );
 		joint->setChildPose( PxTransform( def.childAnchorPosition, def.childAnchorRotation ) );
 		joint->setJointType( static_cast<PxArticulationJointType::Enum>( def.jointType ) );
+		joint->setFrictionCoefficient( def.jointFriction );
 		for ( unsigned axis = 0; axis < PxArticulationAxis::eCOUNT; ++axis )
 		{
 			unsigned motion = ( def.motions >> ( axis * 2 ) ) & 3;
