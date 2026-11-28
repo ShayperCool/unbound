@@ -155,7 +155,9 @@ namespace UnityEngine
             var trace = (options & LogOption.NoStacktrace) != 0 || policy == StackTraceLogType.None
                 ? ""
                 : standardLog
-                    ? UnityStackTrace.FormatLogCall(new StackTrace(0, true), measured && policy == StackTraceLogType.ScriptOnly)
+                    ? measured && policy == StackTraceLogType.ScriptOnly
+                        ? UnityStackTrace.FormatScriptLog(new StackTrace(0, true))
+                        : UnityStackTrace.FormatManagedLogFallback(new StackTrace(0, true))
                     : new StackTrace(skipFrames, true).ToString();
             Log.Write(logType, message, trace, context);
         }

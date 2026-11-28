@@ -6,7 +6,9 @@
   ],
   "summary": "eventstacks(?: log-(?:policy|controls))?: .*",
   "engine_paths": [
+    "managed/UnityEngine/Core/Application.cs",
     "managed/UnityEngine/Core/Debug.cs",
+    "managed/UnityEngine/Runtime/GameDomain.cs",
     "managed/UnityEngine/Core/Events.cs",
     "managed/UnityEngine/Core/InvokableCalls.cs",
     "managed/UnityEngine/Core/ExceptionStackTraces.cs",

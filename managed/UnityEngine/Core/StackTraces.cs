@@ -1,7 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Reflection;
-using System.Runtime.Loader;
 using System.Text;
 using UnityEngine;
 
@@ -43,11 +44,29 @@ namespace Unbound.Runtime
             return text.ToString();
         }
 
-        /// <summary>A Debug log callback's callers, starting outside the logging methods.
-        /// The measured ScriptOnly format also lists the public logging overload.</summary>
-        internal static string FormatLogCall(StackTrace trace, bool scriptOnly)
+        // Framework and host assemblies come from the process's trusted load paths. Byte-loaded
+        // game assemblies have no location. They can still supply ordinary script call frames.
+        static readonly HashSet<string> s_TrustedAssemblyPaths = new(
+            (AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string ?? "").Split(Path.PathSeparator,
+                StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal);
+
+        static bool IsScriptLogFrame(MethodBase method)
         {
-            MethodBase entry = null;
+            var type = method.DeclaringType;
+            if (type == null || type.Name == Lifetime.CallsType) return false;
+            var assembly = type.Assembly;
+            if (assembly == s_Engine || assembly == s_CoreLib) return false;
+            string path = assembly.Location;
+            if (string.IsNullOrEmpty(path)) return true;
+            var directory = Path.GetDirectoryName(path.AsSpan());
+            return !s_TrustedAssemblyPaths.Contains(path)
+                && !directory.Equals(GameDomain.FrameworkDir.AsSpan(), StringComparison.Ordinal)
+                && !directory.Equals(s_EngineDirectory.AsSpan(), StringComparison.Ordinal);
+        }
+
+        static int FirstLogCaller(StackTrace trace, out MethodBase entry)
+        {
+            entry = null;
             int index = 0;
             for (; index < trace.FrameCount; index++)
             {
@@ -56,13 +75,21 @@ namespace Unbound.Runtime
                 if (owner != typeof(UnityEngine.Debug) && owner != typeof(Logger) && owner != typeof(DebugLogHandler)) break;
                 if (method.IsPublic) entry = method;
             }
+            return index;
+        }
 
-            if (!scriptOnly)
-            {
-                var frames = trace.GetFrames();
-                return new StackTrace(new ArraySegment<StackFrame>(frames, index, frames.Length - index)).ToString();
-            }
+        /// <summary>Full and unmeasured policies expose the managed .NET fallback with script
+        /// callers present. Full does not yet include unmanaged frames here.</summary>
+        internal static string FormatManagedLogFallback(StackTrace trace)
+        {
+            int start = FirstLogCaller(trace, out _);
+            var frames = trace.GetFrames();
+            return new StackTrace(new ArraySegment<StackFrame>(frames, start, frames.Length - start)).ToString();
+        }
 
+        internal static string FormatScriptLog(StackTrace trace)
+        {
+            int index = FirstLogCaller(trace, out var entry);
             var text = new StringBuilder();
             if (entry != null)
             {
@@ -77,10 +104,7 @@ namespace Unbound.Runtime
                 if (method == null) continue;
                 var inner = index > 0 ? trace.GetFrame(index - 1)?.GetMethod() : null;
                 string unitySource = UnitySource(method, inner, out bool unity);
-                var type = method.DeclaringType;
-                // Script and plugin assemblies share a load context, regardless of their names.
-                if (!unity && (type == null || type.Name == Lifetime.CallsType
-                    || AssemblyLoadContext.GetLoadContext(type.Assembly) is not GameDomain.GameLoadContext)) continue;
+                if (!unity && !IsScriptLogFrame(method)) continue;
                 bool omitUnitySource = hiddenCallee;
                 hiddenCallee = unity && IsInlined(method);
                 if (hiddenCallee) continue;
@@ -95,6 +119,7 @@ namespace Unbound.Runtime
         }
 
         static readonly Assembly s_Engine = typeof(UnityStackTrace).Assembly;
+        static readonly string s_EngineDirectory = Path.GetDirectoryName(s_Engine.Location);
 
         /// <summary>Whether the frame stands for a Unity method the Editor's native stacks leave out
         /// (<see cref="Unbound.UnityFrameAttribute.Inlined"/>).</summary>
