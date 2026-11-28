@@ -41,3 +41,13 @@ FixedJoint (no such API).
     python3 tests/projects/jointprojection/run.py record --label L     # twice, then publish
     python3 tests/projects/jointprojection/run.py publish L1 L2
     UNBOUND=<binary> python3 tests/projects/jointprojection/run.py gate
+
+### Articulation trees
+
+The articulation profiles measure Unity 6000.0.71f1 on Linux. The tree
+profile covers fixed, prismatic, revolute and spherical links, a plain
+Transform between links, degree indices, gravity, and a falling tree
+that lands on a floor. The axis profile separates locked axes and checks
+gravity with zero, default and increased damping. Values compare at
+absolute tolerance 1e-4. Record with articulations.py record and select
+articulation-tree or articulation-axes with --profile.
