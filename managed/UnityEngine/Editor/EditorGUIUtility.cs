@@ -73,7 +73,19 @@ namespace UnityEditor
         }
 
         static readonly Dictionary<string, GUIContent> s_TrContents = new Dictionary<string, GUIContent>();
+        static readonly Dictionary<string, GUIContent> s_TextGUIContents = new Dictionary<string, GUIContent>();
         static readonly Dictionary<string, GUIContent> s_IconGUIContents = new Dictionary<string, GUIContent>();
+
+        static Texture2D InnerLoadIcon(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            if (!Unbound.Runtime.Native.IsReady) return EditorIcons.LoadNamed(name);
+            var tex = Load("icons/processed/" + name + ".asset") as Texture2D;
+            if (!tex) tex = Load("icons/" + name + ".png") as Texture2D;
+            if (!tex) tex = Load(name) as Texture2D;
+            if (!tex) tex = EditorIcons.LoadNamed(name);
+            return tex;
+        }
 
         [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
         internal static Texture2D LoadIcon(string name)
@@ -83,7 +95,13 @@ namespace UnityEditor
                 Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LoadIcon");
                 return default;
             }
-            return EditorIcons.Load(name, logError: false);
+            if (string.IsNullOrEmpty(name)) return null;
+            if (!isProSkin) return InnerLoadIcon(name);
+            int slash = name.LastIndexOf('/');
+            string darkName = slash < 0 ? "d_" + name : name.Substring(0, slash + 1) + "d_" + name.Substring(slash + 1);
+            var tex = InnerLoadIcon(darkName);
+            if (!tex) tex = InnerLoadIcon(name);
+            return tex;
         }
 
         [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
@@ -94,7 +112,67 @@ namespace UnityEditor
                 Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LoadIconRequired");
                 return default;
             }
-            return EditorIcons.Load(name, logError: true);
+            var tex = LoadIcon(name);
+            if (!tex)
+                Debug.LogErrorFormat(
+                    "Unable to load the icon: '{0}'.\nNote that either full project path should be used (with extension) " +
+                    "or just the icon name if the icon is located in the following location: 'Assets/Editor Default Resources/Icons/' (without extension, since png is assumed)",
+                    name);
+            return tex;
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
+        internal static GUIContent TextContentWithIcon(string textAndTooltip, string icon)
+        {
+            if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TextContentWithIcon");
+                return default;
+            }
+            textAndTooltip ??= "";
+            icon ??= "";
+            string key = $"{textAndTooltip}|{icon}|{pixelsPerPoint}";
+            if (!s_TextGUIContents.TryGetValue(key, out var gc))
+            {
+                string[] strings = GetNameAndTooltipString(textAndTooltip);
+                gc = new GUIContent(strings[1]) { image = LoadIconRequired(icon) };
+                if (strings[2] != null)
+                    gc.tooltip = strings[2];
+                s_TextGUIContents[key] = gc;
+            }
+            return gc;
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
+        internal static string[] GetNameAndTooltipString(string nameAndTooltip)
+        {
+            if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetNameAndTooltipString");
+                return System.Array.Empty<string>();
+            }
+            var retval = new string[3];
+            string[] s1 = nameAndTooltip.Split('|');
+            switch (s1.Length)
+            {
+                case 0:
+                    retval[0] = "";
+                    retval[1] = "";
+                    break;
+                case 1:
+                    retval[0] = s1[0].Trim();
+                    retval[1] = retval[0];
+                    break;
+                case 2:
+                    retval[0] = s1[0].Trim();
+                    retval[1] = retval[0];
+                    retval[2] = s1[1].Trim();
+                    break;
+                default:
+                    Debug.LogError("Error in Tooltips: Too many strings in line beginning with '" + s1[0] + "'");
+                    break;
+            }
+            return retval;
         }
 
         [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
@@ -105,11 +183,18 @@ namespace UnityEditor
                 Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.FindTexture");
                 return default;
             }
-            return type == null ? null : EditorIcons.ClassIcon(type);
+            if (type == null) throw new System.ArgumentNullException(nameof(type));
+            return EditorIcons.ClassIcon(type);
         }
 
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
         internal static Texture2D LightenTexture(Texture2D texture)
         {
+            if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LightenTexture");
+                return default;
+            }
             if (!texture) return texture;
             var outTexture = new Texture2D(texture.width, texture.height);
             var outColorArray = outTexture.GetPixels();
@@ -122,8 +207,14 @@ namespace UnityEditor
             return outTexture;
         }
 
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
         internal static Color LightenColor(Color color)
         {
+            if (!Unbound.Runtime.Compat.EditorGuiHelpersMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LightenColor");
+                return default;
+            }
             Color.RGBToHSV(color, out float h, out _, out _);
             var outColor = Color.HSVToRGB((h + 0.5f) % 1f, 0f, 0.8f);
             outColor.a = color.a;

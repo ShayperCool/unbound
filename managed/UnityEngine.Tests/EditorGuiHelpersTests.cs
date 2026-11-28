@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using Unity.Properties;
 using UnityEditor;
 using UnityEngine.UIElements;
 using Xunit;
@@ -68,7 +69,7 @@ namespace UnityEngine.Tests
                 {
                     var created = ShaderGUIUtility.CreateShaderGUI(typeof(SampleShaderGUI).FullName);
                     Assert.IsType<SampleShaderGUI>(created);
-                    Assert.Null(ShaderGUIUtility.CreateShaderGUI(typeof(AbstractShaderGUI).FullName));
+                    Assert.Throws<MissingMethodException>(() => ShaderGUIUtility.CreateShaderGUI(typeof(AbstractShaderGUI).FullName));
                 }
                 finally { assemblies.Remove(typeof(EditorGuiHelpersTests).Assembly); }
                 Assert.Null(ShaderGUIUtility.CreateShaderGUI(null));
@@ -174,17 +175,52 @@ namespace UnityEngine.Tests
                 Assert.Equal(0.5f, lp.a, 2);
                 Object.DestroyImmediate(lightened);
 
-                // TempContent(string) reuses a single buffer; L10n.TempContent(texts, tooltips) leaves tooltips empty.
+                Assert.Throws<ArgumentNullException>(() => EditorGUIUtility.FindTexture((Type)null));
+
+                // LoadIconRequired logs error for missing, empty, and null names.
+                int beforeEmpty = capture.Lines.Count;
+                Assert.Null(EditorGUIUtility.LoadIconRequired(""));
+                Assert.Equal(beforeEmpty + 1, capture.Lines.Count);
+                Assert.Contains("Unable to load the icon: ''", capture.Lines[^1]);
+                Assert.Null(EditorGUIUtility.LoadIconRequired(null));
+                Assert.Equal(beforeEmpty + 2, capture.Lines.Count);
+
+                // L10n.TextContentWithIcon(string, string) splits "Label|Tip" and trims.
+                var piped = L10n.TextContentWithIcon(" Label | Tip ", "Transform Icon");
+                Assert.Equal("Label", piped.text);
+                Assert.Equal("Tip", piped.tooltip);
+                Assert.NotNull(piped.image);
+                var parts = EditorGUIUtility.GetNameAndTooltipString("A | B");
+                Assert.Equal(new[] { "A", "A", "B" }, parts);
+                int beforeTooMany = capture.Lines.Count;
+                EditorGUIUtility.GetNameAndTooltipString("A|B|C");
+                Assert.Equal(beforeTooMany + 1, capture.Lines.Count);
+                Assert.Contains("Too many strings", capture.Lines[^1]);
+
+                // TempContent(string) reuses a single buffer; L10n.TempContent(texts, tooltips) follows enableEditorLocalization.
                 var t1 = L10n.TempContent("First");
                 Assert.Equal("First", t1.text);
                 var t2 = L10n.TempContent("Second");
                 Assert.Same(t1, t2);
                 Assert.Equal("Second", t2.text);
 
-                var l10nArr = L10n.TempContent(new[] { "A", "B" }, new[] { "TA", "TB" });
-                Assert.Equal(2, l10nArr.Length);
-                Assert.Equal("A", l10nArr[0].text);
-                Assert.Equal("", l10nArr[0].tooltip);
+                bool origLoc = LocalizationDatabase.enableEditorLocalization;
+                try
+                {
+                    LocalizationDatabase.enableEditorLocalization = false;
+                    var l10nArrOff = L10n.TempContent(new[] { "A", "B" }, new[] { "TA", "TB" });
+                    Assert.Equal(2, l10nArrOff.Length);
+                    Assert.Equal("A", l10nArrOff[0].text);
+                    Assert.Equal("TA", l10nArrOff[0].tooltip);
+                    Assert.Equal("TB", l10nArrOff[1].tooltip);
+
+                    LocalizationDatabase.enableEditorLocalization = true;
+                    var l10nArrOn = L10n.TempContent(new[] { "A", "B" }, new[] { "TA", "TB" });
+                    Assert.Equal(2, l10nArrOn.Length);
+                    Assert.Equal("A", l10nArrOn[0].text);
+                    Assert.Equal("", l10nArrOn[0].tooltip);
+                }
+                finally { LocalizationDatabase.enableEditorLocalization = origLoc; }
 
                 var trArr = EditorGUIUtility.TrTempContent(new[] { "A", "B" }, new[] { "TA", "TB" });
                 Assert.Equal("TA", trArr[0].tooltip);
@@ -302,19 +338,87 @@ namespace UnityEngine.Tests
             legacy.OnAfterDeserialize();
             Assert.Equal(new[] { 120f, 180f }, legacy.realSizes);
             Assert.Equal(10f, legacy.splitSize);
+
+            typeof(SplitterState).GetField("m_Version", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(legacy, 0);
+            legacy.OnBeforeSerialize();
+            Assert.Equal(1, (int)typeof(SplitterState).GetField("m_Version", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(legacy)!);
+        }
+
+        sealed class CullingModel
+        {
+            [CreateProperty]
+            public bool flag;
         }
 
         [Fact]
-        public void ImGuiContainerCullingEnabledTogglesAndUnmeasuredStaysStubbed()
+        public void ImGuiContainerCullingEnabledNotifiesRepaintAndBindingAndUnmeasuredStaysStubbed()
         {
             using (TestRelease.Pin(TestRelease.Measured))
             {
-                var c = new IMGUIContainer();
+                using var panel = new Panel(null, ContextType.Player, EventDispatcher.CreateDefault(), null);
+                var model = new CullingModel();
+                var c = new IMGUIContainer { dataSource = model };
+                c.SetBinding(nameof(IMGUIContainer.cullingEnabled), new DataBinding
+                {
+                    dataSourcePath = new PropertyPath(nameof(CullingModel.flag)),
+                    bindingMode = BindingMode.ToSource,
+                    updateTrigger = BindingUpdateTrigger.OnSourceChanged,
+                });
+                panel.visualTree.Add(c);
+                panel.uaDataBinding.Update();
+
                 Assert.False(c.cullingEnabled);
+                Assert.False(model.flag);
+
+                uint v0 = panel.uaVersion;
                 c.cullingEnabled = true;
                 Assert.True(c.cullingEnabled);
+                Assert.True(panel.uaVersion > v0, "cullingEnabled setter must increment repaint version");
+                panel.uaDataBinding.Update();
+                Assert.True(model.flag, "cullingEnabled setter must call NotifyPropertyChanged");
+
+                // Same-value assignment must not increment version or notify bindings.
+                uint v1 = panel.uaVersion;
+                model.flag = false;
+                c.cullingEnabled = true;
+                Assert.Equal(v1, panel.uaVersion);
+                panel.uaDataBinding.Update();
+                Assert.False(model.flag);
+
+                model.flag = true;
                 c.cullingEnabled = false;
                 Assert.False(c.cullingEnabled);
+                Assert.True(panel.uaVersion > v1);
+                panel.uaDataBinding.Update();
+                Assert.False(model.flag);
+
+                // Unmeasured helpers kept as stubs even on 6000.0.
+                var prevHandler = Debug.unityLogger.logHandler;
+                var cap = new Capture();
+                Debug.unityLogger.logHandler = cap;
+                string[] keptStubs =
+                {
+                    "UnityEditor.ShaderGUIUtility.ValidateMaterial",
+                    "UnityEditor.EditorGUIUtility.EditorLockTracker.ShowButton",
+                    "UnityEditor.EditorGUIUtility.EditorLockTracker.PingIcon",
+                    "UnityEditor.EditorGUIUtility.EditorLockTracker.StopPingIcon",
+                };
+                foreach (var k in keptStubs) Unbound.Runtime.Stubs.Forget(k);
+                try
+                {
+                    ShaderGUIUtility.ValidateMaterial(null);
+                    var lt = new EditorGUIUtility.EditorLockTracker();
+                    lt.PingIcon();
+                    lt.StopPingIcon();
+                    lt.ShowButton(Rect.zero, GUIStyle.none);
+                    foreach (var k in keptStubs)
+                        Assert.Contains(cap.Lines, l => l.Contains(k + " is not implemented yet"));
+                }
+                finally
+                {
+                    foreach (var k in keptStubs) Unbound.Runtime.Stubs.Forget(k);
+                    Debug.unityLogger.logHandler = prevHandler;
+                }
             }
 
             using (TestRelease.Pin(TestRelease.Unmeasured))
@@ -329,6 +433,10 @@ namespace UnityEngine.Tests
                     "UnityEditor.EditorGUIExt.FromToRect",
                     "UnityEditor.SplitterState.FromRelative",
                     "UnityEngine.UIElements.IMGUIContainer.cullingEnabled",
+                    "UnityEditor.EditorGUIUtility.LightenTexture",
+                    "UnityEditor.EditorGUIUtility.LightenColor",
+                    "UnityEditor.EditorGUIUtility.TextContentWithIcon",
+                    "UnityEditor.EditorGUIUtility.GetNameAndTooltipString",
                 };
                 foreach (var k in keys) Unbound.Runtime.Stubs.Forget(k);
                 try
@@ -339,6 +447,10 @@ namespace UnityEngine.Tests
                     Assert.Null(SplitterState.FromRelative(0.5f, 0.5f));
                     var c = new IMGUIContainer();
                     Assert.False(c.cullingEnabled);
+                    Assert.Null(EditorGUIUtility.LightenTexture(null));
+                    Assert.Equal(default, EditorGUIUtility.LightenColor(Color.red));
+                    Assert.Null(EditorGUIUtility.TextContentWithIcon("A|B", "Transform Icon"));
+                    Assert.Empty(EditorGUIUtility.GetNameAndTooltipString("A|B"));
                     foreach (var k in keys)
                         Assert.Contains(capture.Lines, l => l.Contains(k + " is not implemented yet"));
                 }

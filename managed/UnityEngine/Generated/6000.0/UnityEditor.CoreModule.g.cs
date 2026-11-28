@@ -7741,8 +7741,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void RepaintCurrentWindow() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.RepaintCurrentWindow"); }
         [global::Unbound.Stub] public static global::System.Collections.Generic.List<global::UnityEngine.Rect> GetFlowLayoutedRects(global::UnityEngine.Rect rect, global::UnityEngine.GUIStyle style, float horizontalSpacing, float verticalSpacing, global::System.Collections.Generic.List<string> items) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetFlowLayoutedRects"); return new global::System.Collections.Generic.List<global::UnityEngine.Rect>(); }
         [global::Unbound.Stub] internal static global::UnityEngine.GUIContent TextContent(string textAndTooltip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TextContent"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.GUIContent TextContentWithIcon(string textAndTooltip, string icon) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TextContentWithIcon"); return default; }
-        [global::Unbound.Stub] internal static string[] GetNameAndTooltipString(string nameAndTooltip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetNameAndTooltipString"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static global::UnityEngine.Texture2D LoadGeneratedIconOrNormalIcon(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LoadGeneratedIconOrNormalIcon"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Texture2D LoadIconForSkin(string name, int in_SkinIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LoadIconForSkin"); return default; }
         [global::Unbound.Stub] internal static string GetIconPathFromAttribute(global::System.Type type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetIconPathFromAttribute"); return default; }
@@ -7804,6 +7802,12 @@ namespace UnityEditor
         {
             [global::Unbound.Stub] public IconSizeScope(global::UnityEngine.Vector2 iconSizeWithinScope) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.IconSizeScope.ctor"); }
             [global::Unbound.Stub] protected override void CloseScope() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.IconSizeScope.CloseScope"); }
+        }
+        unsafe partial class EditorLockTracker
+        {
+            [global::Unbound.Stub] internal virtual void PingIcon() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.EditorLockTracker.PingIcon"); }
+            [global::Unbound.Stub] internal virtual void StopPingIcon() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.EditorLockTracker.StopPingIcon"); }
+            [global::Unbound.Stub] internal bool ShowButton(global::UnityEngine.Rect position, global::UnityEngine.GUIStyle lockButtonStyle, bool disabled = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.EditorLockTracker.ShowButton"); return default; }
         }
         internal enum ComparisonViewMode
         {
@@ -21202,6 +21206,10 @@ namespace UnityEditor
             public int ArraySize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderData.TextureBindingInfo.ArraySize"); return default; } }
             public global::UnityEngine.Rendering.TextureDimension Dim { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderData.TextureBindingInfo.Dim"); return default; } }
         }
+    }
+    unsafe static partial class ShaderGUIUtility
+    {
+        [global::Unbound.Stub] internal static void ValidateMaterial(global::UnityEngine.Material material) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderGUIUtility.ValidateMaterial"); }
     }
     unsafe partial class ShaderImporter
     {

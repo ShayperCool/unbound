@@ -126,9 +126,21 @@ namespace UnityEditor
         public static GUIContent TextContentWithIcon(string text, Texture icon) =>
             GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, icon) : default;
 
+        static bool HasLocalizationAttribute(Assembly assembly)
+        {
+            if (assembly == null) return false;
+            foreach (var data in assembly.GetCustomAttributesData())
+            {
+                var full = data.AttributeType.FullName;
+                if (full == "UnityEditor.LocalizationAttribute" || full == "UnityEditor.Localization.Editor.LocalizationAttribute")
+                    return true;
+            }
+            return false;
+        }
+
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
         public static GUIContent TextContentWithIcon(string text, string iconName) =>
-            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TrTextContentWithIcon(text, iconName) : default;
+            GuiHelpersMeasured(nameof(TextContentWithIcon)) ? EditorGUIUtility.TextContentWithIcon(text, iconName) : default;
 
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
         public static GUIContent TextContentWithIcon(string text, string tooltip, string iconName) =>
@@ -162,11 +174,16 @@ namespace UnityEditor
         public static GUIContent[] TempContent(string[] texts) =>
             GuiHelpersMeasured(nameof(TempContent)) ? EditorGUIUtility.TrTempContent(texts) : Array.Empty<GUIContent>();
 
-        // Unity 6000.0.71f1 L10n.TempContent(string[], string[]) forwards to TrTempContent(texts),
-        // leaving tooltips empty (measured: tests/projects/editorguihelpers l10n/icons).
+        // Unity 6000.0 LocalizationDatabase.cs:439-461: preserves tooltips when localization is off
+        // or the calling assembly carries [Localization], else forwards to TempContent(texts).
         [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        public static GUIContent[] TempContent(string[] texts, string[] tooltips) =>
-            GuiHelpersMeasured(nameof(TempContent)) ? EditorGUIUtility.TrTempContent(texts) : Array.Empty<GUIContent>();
+        public static GUIContent[] TempContent(string[] texts, string[] tooltips)
+        {
+            if (!GuiHelpersMeasured(nameof(TempContent))) return Array.Empty<GUIContent>();
+            if (!LocalizationDatabase.enableEditorLocalization || HasLocalizationAttribute(Assembly.GetCallingAssembly()))
+                return EditorGUIUtility.TrTempContent(texts, tooltips);
+            return EditorGUIUtility.TrTempContent(texts);
+        }
     }
 
     public sealed partial class EditorApplication

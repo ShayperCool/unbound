@@ -92,9 +92,8 @@ namespace UnityEditor
             string unityEditorFullName = "UnityEditor." + customEditorName;
             foreach (var type in TypeCache.GetTypesDerivedFrom<ShaderGUI>())
             {
-                if (!type.IsAbstract &&
-                    (type.FullName.Equals(customEditorName, StringComparison.Ordinal) ||
-                     type.FullName.Equals(unityEditorFullName, StringComparison.Ordinal)))
+                if (type.FullName.Equals(customEditorName, StringComparison.Ordinal) ||
+                    type.FullName.Equals(unityEditorFullName, StringComparison.Ordinal))
                     return typeof(ShaderGUI).IsAssignableFrom(type) ? type : null;
             }
             return null;
@@ -109,19 +108,7 @@ namespace UnityEditor
                 return default;
             }
             Type customEditorType = ExtractCustomEditorType(customEditorName);
-            return customEditorType != null ? Activator.CreateInstance(customEditorType, nonPublic: true) as ShaderGUI : null;
-        }
-
-        [Unbound.ImplementedIn(Compat.EditorGuiHelpersFamily)]
-        internal static void ValidateMaterial(Material material)
-        {
-            if (!Compat.EditorGuiHelpersMeasured)
-            {
-                Stubs.NotImplemented("UnityEditor.ShaderGUIUtility.ValidateMaterial");
-                return;
-            }
-            if (material != null)
-                MaterialValidation.Validate(material);
+            return customEditorType != null ? Activator.CreateInstance(customEditorType) as ShaderGUI : null;
         }
     }
 }
