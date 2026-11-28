@@ -24,6 +24,8 @@ namespace Unbound.Runtime
     {
         static readonly Dictionary<string, Type> s_Editors = new Dictionary<string, Type>(StringComparer.Ordinal);
 
+        internal static void ClearCache() => s_Editors.Clear();
+
         internal static void DeferImportedEditor(Material material)
         {
             if (Compat.DeferredMaterialValidationMeasured && material != null)

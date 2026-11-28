@@ -82,6 +82,19 @@ namespace UnityEditor
             s_ByPath.Remove(path.Replace('\\', '/'));
         }
 
+        internal static void EvictDomainImporters(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            var remove = new List<string>();
+            foreach (var pair in s_ByPath)
+                if (pair.Value != null && GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+            foreach (var key in remove) s_ByPath.Remove(key);
+            remove.Clear();
+            foreach (var pair in s_Importing)
+                if (pair.Value != null && GameDomain.BelongsTo(pair.Value.GetType(), oldContext)) remove.Add(pair.Key);
+            foreach (var key in remove) s_Importing.Remove(key);
+        }
+
         static AssetImporter Create(string path, string guid)
         {
             // A project settings file has no .meta: it is a native-format file of default settings

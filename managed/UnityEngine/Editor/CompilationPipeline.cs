@@ -174,6 +174,13 @@ namespace UnityEditor.Compilation
         static int s_Generation = -1;
         static int s_DefinesVersion = -1;
 
+        internal static void ClearDomainCaches()
+        {
+            s_Assemblies = null;
+            s_PlayerAssemblies = null;
+            s_Generation = -1;
+        }
+
         /// <summary>The release's compiler language version, compiler arguments and analyzers (the
         /// compatibility profile's), and whether the project's API compatibility level for its
         /// target is .NET Standard. The game's configuration always sets it; the initial value

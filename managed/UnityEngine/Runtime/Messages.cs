@@ -36,7 +36,11 @@ namespace Unbound.Runtime
 
         internal static ScriptMessages For(Type type) => s_Cache.GetOrAdd(type, Build);
 
-        internal static void ClearCache() => s_Cache.Clear();
+        internal static void ClearCache()
+        {
+            s_Cache.Clear();
+            s_OnValidate.Clear();
+        }
 
         static readonly ConcurrentDictionary<Type, System.Reflection.MethodInfo> s_OnValidate = new ConcurrentDictionary<Type, System.Reflection.MethodInfo>();
 

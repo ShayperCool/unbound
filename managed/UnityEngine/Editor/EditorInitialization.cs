@@ -81,11 +81,55 @@ namespace UnityEditor
                 finally { EditorSession.EndEnteringPlayMode(); }
                 return;
             }
+            if (Compat.StartupImportDomainReloadMeasured && RunIsolatedEditStartupImport())
+                return;
             EditorSession.BeginEnteringPlayMode();
             // Play mode's atlases are packed before its domain loads.
             UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
             try { LoadEditorDomain(enteringPlayMode: true, startScene); }
             finally { EditorSession.EndEnteringPlayMode(); }
+        }
+
+        /// <summary>When Direct Play reloads the domain on entering Play mode (Unity 6000.0,
+        /// tests/projects/startupeditorupdates), runs the Edit-mode startup import in the initial
+        /// collectible game domain first and reloads into a fresh Play domain when any
+        /// OnPostprocessAllAssets callback runs, so static fields, delegates and scripted state
+        /// from the Edit import do not leak into Play mode while imported engine assets stay
+        /// loaded. Returns true only when startup import requested Editor exit.</summary>
+        static bool RunIsolatedEditStartupImport()
+        {
+            if (ContinuesScriptReload())
+            {
+                EditStartupDomainReload.Reload();
+                return false;
+            }
+            var start = ProjectImports.TakeStart();
+            if (start == null)
+            {
+                EditStartupDomainReload.Reload();
+                return false;
+            }
+            Unbound.Runtime.ScriptedImports.RegisterExtensions(rewriteStale: !s_ExtensionsRegistered && !ProjectInfo.ReadOnly);
+            s_ExtensionsRegistered = true;
+            if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
+            if (!AssetPostprocessing.HasProjectOpenedCallbacks(start))
+            {
+                ProjectImports.CommitStart();
+                EditStartupDomainReload.Reload();
+                return false;
+            }
+            MainView.Open();
+            EditorSession.AsEditMode(() => ProjectOpened(start, null));
+            if (PlayerLoopDriver.QuitRequested) return true;
+            EditStartupDomainReload.Reload();
+            return false;
+        }
+
+        internal static void ClearDomainCaches()
+        {
+            s_SceneProcessors = null;
+            s_Deferred.Clear();
+            s_DeferredImported.Clear();
         }
 
         /// <summary>The editor domain loads: the main window, then [InitializeOnLoad] classes,
@@ -188,15 +232,8 @@ namespace UnityEditor
             else if (!enteringPlayMode) ProjectOpened(start, deferred);
             else
             {
-                // Direct Play uses the Play domain for the Edit domain's startup import. The
-                // Editor reloads the domain before Play, so changes to its update delegate
-                // during the Edit import do not carry across (startupeditorupdates).
-                var playUpdate = EditorApplication.update;
-                try { EditorSession.AsEditMode(() => ProjectOpened(start, null)); }
-                finally
-                {
-                    if (Compat.StartupImportUpdatesReloadMeasured) EditorApplication.update = playUpdate;
-                }
+                // Unmeasured release families keep the single-domain Direct Play path.
+                EditorSession.AsEditMode(() => ProjectOpened(start, null));
                 AssetPostprocessing.DomainLoaded(deferred);
             }
         }

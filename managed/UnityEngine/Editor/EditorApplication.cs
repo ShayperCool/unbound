@@ -385,6 +385,7 @@ namespace UnityEditor
 
         internal static List<(string Guid, long FileId)> s_PreloadedRefs = new List<(string, long)>();
         internal static Object[] s_Preloaded;
+        internal static void ClearPreloadedCache() => s_Preloaded = null;
 
         /// <summary>The assets PlayerSettings preloads (loaded on first use). A new list is saved into
         /// ProjectSettings.asset as the Editor saves settings: by SaveAssets and at the Editor's exit

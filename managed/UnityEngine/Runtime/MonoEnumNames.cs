@@ -68,6 +68,7 @@ namespace Unbound
         }
 
         static readonly ConcurrentDictionary<Type, Info> s_Infos = new();
+        internal static void ClearCache() => s_Infos.Clear();
         static readonly Func<Type, Info> s_Create = type => new Info(type);
 
         internal static Info Of(Type type) => s_Infos.GetOrAdd(type, s_Create);

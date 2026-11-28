@@ -158,6 +158,11 @@ namespace UnityEditor
 
         internal static void Rebuild() => instance.Initialize();
 
+        internal static void ClearForDomainReload()
+        {
+            if (k_Instance.IsValueCreated) k_Instance.Value.m_Cache.Clear();
+        }
+
         void Initialize()
         {
             m_Cache.Clear();

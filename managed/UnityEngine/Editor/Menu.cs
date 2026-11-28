@@ -19,6 +19,14 @@ namespace UnityEditor
         static object s_Assemblies;
         static int s_Generation = -1;
         static int s_AssemblyCount;
+
+        internal static void Clear()
+        {
+            s_Items.Clear();
+            s_Assemblies = null;
+            s_Generation = -1;
+            s_AssemblyCount = 0;
+        }
         internal static event Action menuChanged;
 
         public static void SetChecked(string menuPath, bool isChecked)

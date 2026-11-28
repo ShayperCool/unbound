@@ -87,6 +87,14 @@ namespace Unity.Collections.LowLevel.Unsafe
 
         static readonly ConcurrentDictionary<Type, int> s_Sizes = new ConcurrentDictionary<Type, int>();
 
+        internal static void ClearDomainCaches()
+        {
+            s_Sizes.Clear();
+            s_Blittable.Clear();
+            s_TypeFlags.Clear();
+            s_FieldOffsets.Clear();
+        }
+
         public static int SizeOf(Type type)
         {
             if (type == null) throw new ArgumentNullException(nameof(type));

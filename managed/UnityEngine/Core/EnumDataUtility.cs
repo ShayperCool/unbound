@@ -32,6 +32,8 @@ namespace UnityEngine
 
         static readonly Dictionary<(CachedType, Type), EnumData> s_EnumData = new Dictionary<(CachedType, Type), EnumData>();
 
+        internal static void ClearCache() => s_EnumData.Clear();
+
         public static EnumData GetCachedEnumData(Type enumType, CachedType cachedType = CachedType.IncludeObsoleteExceptErrors, Func<string, string> nicifyName = null)
         {
             var key = (cachedType, enumType);

@@ -328,16 +328,16 @@ public static unsafe class Game
             searchDirectories.Add(settings.FrameworkDir);
             searchDirectories.Add(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
             AccessChecks.SetSearchDirectories(searchDirectories.Distinct(), assemblies.GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Dll));
-            GameDomain.Load(assemblies, settings.FacadeDir);
+            bool collectibleStart = !settings.EditMode
+                && Unbound.Runtime.Compat.StartupImportDomainReloadMeasured
+                && (UnityEditor.EditorSettings.ActiveEnterPlayModeOptions & UnityEditor.EnterPlayModeOptions.DisableDomainReload) == 0
+                && !UnityEditor.EditorInitialization.ContinuesScriptReload();
+            GameDomain.SetExecutionOrders(settings.ExecutionOrders);
+            GameDomain.Load(assemblies, settings.FacadeDir, collectible: collectibleStart);
             HotReload.Loaded.Clear();
             HotReload.ResetSessions();
             foreach (var a in settings.Assemblies)
                 if (a.PluginGuid == null) HotReload.Loaded[a.Name] = a.Dll;
-            foreach (var (guid, order) in settings.ExecutionOrders)
-            {
-                var type = GameDomain.ResolveScript(guid, 11500000);
-                if (type != null) ScriptMessages.ExecutionOrders[type] = order;
-            }
             PlayerLoopDriver.HandleTerminationSignals();
             UnityEditor.EditorApplication.s_EditModeSession = settings.EditMode;
             if (settings.EditMode) PlayerLoopDriver.BootEditMode(settings.FirstScene);

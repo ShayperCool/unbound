@@ -17,6 +17,12 @@ namespace Unbound.Runtime
             [System.Text.Json.Serialization.JsonPropertyName("returns")] public string[] Returns { get; set; }
         }
         static readonly ConcurrentDictionary<Assembly, Dictionary<string, Declaration>> s_Tables = new();
+
+        internal static void ClearCache()
+        {
+            s_Tables.Clear();
+            s_Fields.Clear();
+        }
         static readonly ConcurrentDictionary<string, Regex> s_Patterns = new(StringComparer.Ordinal);
 
         static Dictionary<string, Declaration> Table(Assembly assembly) => s_Tables.GetOrAdd(assembly, a =>

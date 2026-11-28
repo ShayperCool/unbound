@@ -304,6 +304,89 @@ namespace UnityEditor
             return guids;
         }
 
+        internal static bool HasCreated(string guid) => !string.IsNullOrEmpty(guid) && s_Created.ContainsKey(guid);
+
+        internal static List<string> CreatedGuidsForDomain(System.Runtime.Loader.AssemblyLoadContext context)
+        {
+            var result = new List<string>();
+            foreach (var pair in s_Created)
+            {
+                if (pair.Value == null) continue;
+                bool matches = false;
+                foreach (var obj in pair.Value.Objects.Keys)
+                    if (obj != null && GameDomain.BelongsTo(obj.GetType(), context)) { matches = true; break; }
+                if (matches) result.Add(pair.Key);
+            }
+            return result;
+        }
+
+        internal static void RemoveCreatedForDomainReload(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            s_Created.Remove(guid);
+            s_Refused.Remove(guid);
+        }
+
+        internal static bool TryCaptureCreated(string guid, out string path, out string yaml, out long mainFileId, out bool unsaved,
+            out bool mainRemoved, out List<long> addedFileIds, out List<(long FileId, int DirtyCount)> dirty)
+        {
+            path = null;
+            yaml = null;
+            mainFileId = 0;
+            unsaved = false;
+            mainRemoved = false;
+            addedFileIds = null;
+            dirty = null;
+            if (!s_Created.TryGetValue(guid, out var created) || !Live(created) || !HasChanges(created)) return false;
+            try { yaml = created.Text(); }
+            catch (NotSupportedException e)
+            {
+                Debug.LogWarning($"Unbound: {created.Path} is not preserved across the Edit-to-Play startup reload: {e.Message}");
+                return false;
+            }
+            path = created.Path;
+            mainFileId = created.Main != null && created.Objects.TryGetValue(created.Main, out long mid) ? mid : 0;
+            unsaved = created.Unsaved;
+            mainRemoved = created.MainRemoved;
+            addedFileIds = new List<long>();
+            foreach (var added in created.Added)
+                if (added != null && created.Objects.TryGetValue(added, out long aid)) addedFileIds.Add(aid);
+            dirty = new List<(long, int)>();
+            foreach (var pair in created.Objects)
+                if (pair.Key != null && EditorUtility.IsDirty(pair.Key))
+                    dirty.Add((pair.Value, EditorUtility.GetDirtyCount(pair.Key)));
+            return true;
+        }
+
+        internal static void RestoreCreated(string guid, string path, LoadedFile file, long mainFileId, bool unsaved,
+            bool mainRemoved, IReadOnlyList<long> addedFileIds)
+        {
+            if (file == null) return;
+            Object main = null;
+            if (!mainRemoved)
+            {
+                if (mainFileId != 0 && file.Objects.TryGetValue(mainFileId, out var byId)) main = byId;
+                else main = file.MainObject;
+            }
+            file.MainObject = mainRemoved ? null : main;
+            var created = new CreatedAsset
+            {
+                Path = path,
+                Main = main,
+                File = file,
+                Unsaved = unsaved,
+                MainRemoved = mainRemoved,
+            };
+            foreach (var pair in file.Objects)
+                if (pair.Value is not null) created.Objects[pair.Value] = pair.Key;
+            if (addedFileIds != null)
+            {
+                foreach (long id in addedFileIds)
+                    if (file.Objects.TryGetValue(id, out var o) && o != null) created.Added.Add(o);
+            }
+            s_Created[guid] = created;
+        }
+
         /// <summary>The asset still has a main object (or one to give it) and its file.</summary>
         static bool Live(CreatedAsset created) => (created.Main != null || created.MainRemoved) && System.IO.File.Exists(FileOf(created.Path));
 

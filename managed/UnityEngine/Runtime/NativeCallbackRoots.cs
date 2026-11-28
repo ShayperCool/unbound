@@ -14,5 +14,11 @@ namespace Unbound
             if (callback == null) return;
             lock (s_Roots) s_Roots.Add(callback);
         }
+
+        internal static void RemoveDomainDelegates(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            lock (s_Roots) s_Roots.RemoveWhere(d => Unbound.Runtime.GameDomain.BelongsTo(d, oldContext));
+        }
     }
 }

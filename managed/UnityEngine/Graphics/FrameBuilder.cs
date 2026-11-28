@@ -2893,6 +2893,8 @@ namespace UnityEngine
 
         static readonly Dictionary<int, RenderPipelineAsset> s_Pipelines = new Dictionary<int, RenderPipelineAsset>();
 
+        internal static void ClearPipelineCache() => s_Pipelines.Clear();
+
         /// <summary>The current level's pipeline asset (null: the default one).</summary>
         public static RenderPipelineAsset renderPipeline
         {

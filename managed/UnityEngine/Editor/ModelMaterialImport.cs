@@ -23,6 +23,8 @@ namespace Unbound.Runtime
         static readonly int s_MainTex = Shader.PropertyToID("_MainTex");
         static List<(int Order, Type Type, MethodInfo Method)> s_Preprocessors;
 
+        internal static void ClearDomainCache() => s_Preprocessors = null;
+
         /// <summary>The model whose materials' description preprocessors wait for its
         /// postprocessors' pass (<see cref="UnityEditor.HierarchyPostprocessing"/>), while it is
         /// read.</summary>

@@ -623,6 +623,15 @@ namespace Unity.Properties.Internal
 
         static readonly ConcurrentDictionary<Type, IPropertyBag> s_Bags = new ConcurrentDictionary<Type, IPropertyBag>();
         static readonly List<Type> s_Types = new List<Type>();
+
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            foreach (var key in s_Bags.Keys)
+                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext)) s_Bags.TryRemove(key, out _);
+            lock (s_Types)
+                s_Types.RemoveAll(t => Unbound.Runtime.GameDomain.BelongsTo(t, oldContext));
+        }
         static ReflectedPropertyBagProvider s_Provider;
         static int s_Initialized;
 

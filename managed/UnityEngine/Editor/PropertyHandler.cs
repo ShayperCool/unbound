@@ -134,6 +134,12 @@ namespace UnityEditor
         static Dictionary<Type, DrawerEntry[]> s_Table;
         static int s_TableGeneration = -1;
         static readonly Dictionary<(Type, Type, Type, bool), Type> s_DrawerForType = new Dictionary<(Type, Type, Type, bool), Type>();
+
+        internal static void ClearDomainCaches()
+        {
+            s_Table = null;
+            s_DrawerForType.Clear();
+        }
         static readonly Dictionary<(int, string, int), DrawerSet> s_Sets = new Dictionary<(int, string, int), DrawerSet>();
         static readonly Regex s_ArrayIndex = new Regex(@"\.Array\.data\[[0-9]+\]", RegexOptions.Compiled);
 

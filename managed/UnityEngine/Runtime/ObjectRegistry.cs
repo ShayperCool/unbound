@@ -96,6 +96,24 @@ namespace Unbound.Runtime
             lock (s_Objects) s_Objects.Remove(obj.m_InstanceID);
         }
 
+        internal static void UnregisterDomainObjects(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            var toRemove = new List<(int Id, Object Obj)>();
+            lock (s_Objects)
+            {
+                foreach (var pair in s_Objects)
+                    if (pair.Value.TryGetTarget(out var obj) && GameDomain.BelongsTo(obj.GetType(), oldContext))
+                        toRemove.Add((pair.Key, obj));
+                foreach (var (id, _) in toRemove) s_Objects.Remove(id);
+            }
+            foreach (var (_, obj) in toRemove)
+            {
+                UnityEditor.EditorUtility.ClearDirty(obj);
+                Gizmos.Untrack(obj);
+            }
+        }
+
         internal static Object FindById(int id)
         {
             lock (s_Objects)

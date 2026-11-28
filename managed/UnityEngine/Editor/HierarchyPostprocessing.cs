@@ -168,6 +168,8 @@ namespace UnityEditor
 
         static readonly HashSet<Type> s_Unkept = new HashSet<Type>();
 
+        internal static void ClearDomainCaches() => s_Unkept.Clear();
+
         /// <summary>The values of an object's fields (and of the arrays and lists they hold), to
         /// compare an object before and after the callbacks: references by identity.</summary>
         internal static string Fields(Object o)
