@@ -36,8 +36,11 @@ fn write_package_lock(project: &Project) {
         );
         return;
     }
-    let rules = unbound_compat::PackageResolutionRules::for_version(project.version);
-    match unbound_project::packages::lock_text(&project.root, &project.packages, rules) {
+    match unbound_project::packages::lock_text(
+        &project.root,
+        &project.packages,
+        &project.package_feature_lock,
+    ) {
         Ok(Some(text)) => {
             if let Err(e) = std::fs::write(&lock, text) {
                 tracing::warn!("writing {}: {e}", lock.display());

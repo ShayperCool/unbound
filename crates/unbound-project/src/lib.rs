@@ -108,6 +108,7 @@ pub struct Project {
     pub missing_packages: Vec<(String, String, String)>,
     /// Registry packages resolved at another version than asked for (`Resolution::inexact`).
     pub inexact_packages: Vec<(String, String)>,
+    pub package_feature_lock: packages::FeatureLock,
 }
 
 /// The name of Unbound's own directory in a project's root, where nothing else is asked for:
@@ -474,6 +475,7 @@ impl Project {
             packages: resolution.packages,
             missing_packages: resolution.missing,
             inexact_packages: resolution.inexact,
+            package_feature_lock: resolution.feature_lock,
         })
     }
 
@@ -1296,6 +1298,7 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_feature_lock: packages::FeatureLock::default(),
         };
         let file = root.join("ProjectSettings/ProjectVersion.txt");
         std::fs::write(
@@ -1346,6 +1349,7 @@ mod tests {
                 packages: Vec::new(),
                 missing_packages: Vec::new(),
                 inexact_packages: Vec::new(),
+                package_feature_lock: packages::FeatureLock::default(),
             };
             let graph = project
                 .script_graph(CompileMode::EditorPlayMode, "Android")
@@ -1422,6 +1426,7 @@ mod tests {
             ],
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_feature_lock: packages::FeatureLock::default(),
         };
         let paths: Vec<String> = project.plugins().into_iter().map(|p| p.path).collect();
         let _ = std::fs::remove_dir_all(&scratch);
@@ -1479,6 +1484,7 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_feature_lock: packages::FeatureLock::default(),
         };
         let managed: Vec<String> = project.plugins().into_iter().map(|p| p.path).collect();
         let natives = project.native_plugins();
@@ -1535,6 +1541,7 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_feature_lock: packages::FeatureLock::default(),
         };
         let editor = project
             .script_graph(CompileMode::EditorPlayMode, "Standalone")
@@ -1612,6 +1619,7 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_feature_lock: packages::FeatureLock::default(),
         };
         let editor = project
             .script_graph(CompileMode::EditorPlayMode, "Android")
@@ -1700,6 +1708,7 @@ mod tests {
             packages: Vec::new(),
             missing_packages: Vec::new(),
             inexact_packages: Vec::new(),
+            package_feature_lock: packages::FeatureLock::default(),
         };
         let graph = project
             .script_graph(CompileMode::EditorPlayMode, "Standalone")
