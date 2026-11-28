@@ -32,8 +32,6 @@ internal static class MppmEditEntryProbe
     {
         if (state != PlayModeStateChange.ExitingEditMode) return;
         s_ExitingEdit = true;
-        if (Mode == "missing")
-            File.Move(Path.Combine(Application.dataPath, "Scenes/Probe.unity"), Output + ".scene");
         if (Mode == "dirty")
         {
             _ = new GameObject(UnsavedObject);
@@ -69,10 +67,11 @@ internal static class MppmEditEntryProbe
                     if (!s_Requested)
                     {
                         s_Requested = true;
+                        File.Move(Path.Combine(Application.dataPath, "Scenes/Probe.unity"), Output + ".scene");
                         EditorApplication.EnterPlaymode();
                         return;
                     }
-                    if (!s_ExitingEdit) return;
+                    Write("missing.exitingEdit", s_ExitingEdit);
                     Write("missing.playing", EditorApplication.isPlaying);
                     Write("missing.scene", SceneManager.GetActiveScene().path);
                     Write("missing.sceneObject", UnityEngine.Object.FindFirstObjectByType<MppmLifecycleProbe>() != null);

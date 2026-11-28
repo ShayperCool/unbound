@@ -403,21 +403,106 @@ namespace UnityEditor.SceneManagement
             sceneManagerSetupRestored?.Invoke(SceneRegistry.Loaded.Select(s => new Scene(s.Handle)).ToArray());
         }
 
-        internal static void OpenSceneSetup(SceneSetup[] value, bool playModeEntry = false)
+        internal readonly struct PreparedSceneSetup
+        {
+            internal readonly SceneSetup Setup;
+            internal readonly List<YDocument> Documents;
+            internal readonly bool HasDocuments;
+            internal readonly DateTime FileTimestampUtc;
+            internal readonly long FileLength;
+
+            internal PreparedSceneSetup(SceneSetup setup, List<YDocument> documents, bool hasDocuments,
+                DateTime fileTimestampUtc = default, long fileLength = -1)
+            {
+                Setup = setup;
+                Documents = documents;
+                HasDocuments = hasDocuments;
+                FileTimestampUtc = fileTimestampUtc;
+                FileLength = fileLength;
+            }
+        }
+
+        internal static bool TryPrepareSceneSetup(SceneSetup[] setup, out PreparedSceneSetup[] prepared, out string problem,
+            Dictionary<string, PreparedSceneSetup> reuse = null)
+        {
+            if (setup == null || setup.Length == 0)
+            {
+                prepared = Array.Empty<PreparedSceneSetup>();
+                problem = null;
+                return true;
+            }
+            var staged = new PreparedSceneSetup[setup.Length];
+            for (int i = 0; i < setup.Length; i++)
+            {
+                var item = setup[i];
+                if (!item.isLoaded && !string.IsNullOrEmpty(item.path))
+                {
+                    prepared = null;
+                    problem = $"Load or close '{item.path}' to use virtual-player scene restoration.";
+                    return false;
+                }
+                if (string.IsNullOrEmpty(item.path))
+                {
+                    staged[i] = new PreparedSceneSetup(item, null, false);
+                    continue;
+                }
+                var fullPath = System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, item.path);
+                bool exists = System.IO.File.Exists(fullPath);
+                DateTime writeTime = default;
+                long fileLength = -1;
+                if (exists)
+                {
+                    var info = new System.IO.FileInfo(fullPath);
+                    writeTime = info.LastWriteTimeUtc;
+                    fileLength = info.Length;
+                }
+                if (reuse != null && reuse.TryGetValue(item.path, out var reused) && reused.HasDocuments
+                    && (!exists || (writeTime == reused.FileTimestampUtc && fileLength == reused.FileLength)))
+                {
+                    staged[i] = new PreparedSceneSetup(item, reused.Documents, true, reused.FileTimestampUtc, reused.FileLength);
+                    continue;
+                }
+                if (!exists)
+                {
+                    prepared = null;
+                    problem = $"Virtual-player scene restoration requires the saved scene '{item.path}'.";
+                    return false;
+                }
+                if (!SceneLoader.TryReadDocuments(item.path, out var docs, out var readError))
+                {
+                    prepared = null;
+                    problem = $"Virtual-player scene restoration could not read '{item.path}': {readError}";
+                    return false;
+                }
+                staged[i] = new PreparedSceneSetup(item, docs, true, writeTime, fileLength);
+            }
+            prepared = staged;
+            problem = null;
+            return true;
+        }
+
+        internal static void OpenPreparedSceneSetup(PreparedSceneSetup[] value, bool playModeEntry = false)
         {
             if (value == null || value.Length == 0) throw new ArgumentException("Scene Manager Setup cannot be empty.", nameof(value));
             Scene active = default;
             bool first = true;
-            foreach (var setup in value)
+            foreach (var entry in value)
             {
+                var setup = entry.Setup;
                 Scene scene;
-                if (!string.IsNullOrEmpty(setup.path) && (playModeEntry ||
+                if (!string.IsNullOrEmpty(setup.path) && (entry.HasDocuments || playModeEntry ||
                     System.IO.File.Exists(System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, setup.path))))
                 {
-                    // The first Play load runs the startup initializers before Awake.
+                    // Measured (Unity 6000.0.71f1, tests/projects/mppmclones editor-lifecycle-controls.txt):
+                    // first Play-entry scene runs startup initializers and reports PlayModeEntry (4);
+                    // additional startup scenes report LoadSceneMode.Additive (1) without re-running them.
                     scene = playModeEntry
-                        ? SceneManagerInternal.LoadPath(setup.path, playModeEntry: first, additive: !first)
-                        : SceneManagerInternal.OpenPath(setup.path, !first);
+                        ? SceneManagerInternal.LoadPath(setup.path, playModeEntry: true, additive: !first,
+                            documents: entry.Documents, hasDocuments: entry.HasDocuments,
+                            reportedMode: first ? SceneManagerInternal.PlayModeEntry : LoadSceneMode.Additive,
+                            playModeInitializers: first)
+                        : SceneManagerInternal.OpenPath(setup.path, !first,
+                            documents: entry.Documents, hasDocuments: entry.HasDocuments);
                 }
                 else
                 {
@@ -429,6 +514,14 @@ namespace UnityEditor.SceneManagement
                 if (setup.isActive) active = scene;
             }
             if (active.IsValid()) SetActiveScene(active);
+        }
+
+        internal static void OpenSceneSetup(SceneSetup[] value, bool playModeEntry = false)
+        {
+            if (value == null || value.Length == 0) throw new ArgumentException("Scene Manager Setup cannot be empty.", nameof(value));
+            var entries = new PreparedSceneSetup[value.Length];
+            for (int i = 0; i < value.Length; i++) entries[i] = new PreparedSceneSetup(value[i], null, false);
+            OpenPreparedSceneSetup(entries, playModeEntry);
         }
 
         public static bool DetectCrossSceneReferences(Scene scene)

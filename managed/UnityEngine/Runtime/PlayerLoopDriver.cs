@@ -455,6 +455,14 @@ namespace Unbound.Runtime
             // Play mode runs inside the Editor: its editor code prepares Play mode first.
             UnityEditor.EditorInitialization.BeforePlayMode(initialScene);
             if (s_QuitRequested) return;
+            if (!EditorSession.IsPlaying)
+            {
+                // Direct Play refused entry (for example unsaved edits with scene reload enabled);
+                // preserve the open Edit-mode scene and stay in Edit mode without launching clones.
+                EditorSession.StartedInEditMode = true;
+                s_Booted = true;
+                return;
+            }
             // Activate any Multiplayer Play Mode virtual players requested via --virtual-player.
             UnityEditor.VirtualPlayerActivation.ActivateRequested();
             // Each Play mode is an analytics session, counted in the project's preferences.

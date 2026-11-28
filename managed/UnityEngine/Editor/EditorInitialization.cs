@@ -69,17 +69,24 @@ namespace UnityEditor
                 EditorSession.OpenStartSceneInEditMode(startScene);
                 EditorSession.BeginEnteringPlayMode();
                 UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
+                bool entered = true;
                 try
                 {
                     EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.ExitingEditMode);
                     // [InitializeOnEnterPlayMode] runs as Play mode is entered, as on the reload path.
                     EnterPlayModeMethodsKeepingTheDomain();
                     EditorSession.RememberInitialVirtualPlayerEditScenes();
+                    if (!EditorSession.CanFinishDirectPlayStartup(out var problem))
+                    {
+                        Debug.LogWarning(problem);
+                        entered = false;
+                        return;
+                    }
                     // Then the Edit-mode start ends (matches the Unity 6000.0.71f1 Editor,
                     // tests/projects/scenereloadoff domain.events, both.events).
                     EditorSession.EndEditModeStart();
                 }
-                finally { EditorSession.EndEnteringPlayMode(); }
+                finally { EditorSession.EndEnteringPlayMode(entered); }
                 return;
             }
             if (Compat.StartupImportDomainReloadMeasured && RunIsolatedEditStartupImport())
@@ -87,12 +94,12 @@ namespace UnityEditor
             EditorSession.BeginEnteringPlayMode();
             // Play mode's atlases are packed before its domain loads.
             UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
+            bool enteredReload = true;
             try
             {
-                LoadEditorDomain(enteringPlayMode: true, startScene);
-                EditorSession.RememberInitialVirtualPlayerEditScenes();
+                LoadEditorDomain(enteringPlayMode: true, startScene, out enteredReload);
             }
-            finally { EditorSession.EndEnteringPlayMode(); }
+            finally { EditorSession.EndEnteringPlayMode(enteredReload); }
         }
 
         /// <summary>When Direct Play reloads the domain on entering Play mode (Unity 6000.0,
@@ -195,8 +202,12 @@ namespace UnityEditor
         /// <paramref name="startScene"/> (entering Play mode with the scene kept): the start scene,
         /// which Unbound's one domain load for the Editor's start and its reload for Play mode
         /// opens in Edit mode before ExitingEditMode (EditorSession.OpenStartSceneInEditMode).
-        internal static void LoadEditorDomain(bool enteringPlayMode = false, SceneData startScene = null)
+        internal static void LoadEditorDomain(bool enteringPlayMode = false, SceneData startScene = null) =>
+            LoadEditorDomain(enteringPlayMode, startScene, out _);
+
+        static void LoadEditorDomain(bool enteringPlayMode, SceneData startScene, out bool enteredPlayMode)
         {
+            enteredPlayMode = enteringPlayMode;
             // A new domain orders its OnPostprocessAllAssets callbacks anew, as Unity's does.
             AssetPostprocessing.ForgetOrder();
             // The project's ScriptedImporters pick their files by extension; the first load writes
@@ -233,9 +244,18 @@ namespace UnityEditor
                 // A session restarted for a script edit continues that reload (its old session raised
                 // beforeAssemblyReload). Options that keep the domain do not come here (BeforePlayMode).
                 if (!ContinuesScriptReload()) UnityEditor.AssemblyReloadEvents.RaiseBefore();
-                // The reload stops the Edit-mode objects: the kept scene's scripts get OnDisable
-                // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenereloadoff scene.events).
-                EditorSession.EndEditModeStart();
+                EditorSession.RememberInitialVirtualPlayerEditScenes();
+                if (!EditorSession.CanFinishDirectPlayStartup(out var problem))
+                {
+                    Debug.LogWarning(problem);
+                    enteredPlayMode = false;
+                }
+                else
+                {
+                    // The reload stops the Edit-mode objects: the kept scene's scripts get OnDisable
+                    // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenereloadoff scene.events).
+                    EditorSession.EndEditModeStart();
+                }
             }
             try
             {
