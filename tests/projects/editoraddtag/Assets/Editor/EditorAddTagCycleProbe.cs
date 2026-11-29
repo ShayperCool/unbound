@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEditor.Rendering;
@@ -14,6 +15,9 @@ public static class EditorAddTagCycleProbe
     const string Tag = "Play tag boundary";
     const string EditTag = "Pending Edit tag";
     const string Layer = "Play layer boundary";
+    const string PlaySortingLayer = "Play sorting boundary";
+    const int SortingId = 861107;
+    const int ReplacedSortingId = 861109;
     const string RenderingLayer = "Play rendering layer boundary";
     const string RenamedRenderingLayer = "Renamed Play rendering layer";
 
@@ -59,6 +63,19 @@ public static class EditorAddTagCycleProbe
             LayerSnapshot(output, "play.renderingLayerRename", RenderPipelineEditorUtility.TrySetRenderingLayerName(index, RenamedRenderingLayer));
             LayerSnapshot(output, "play.renderingLayerRemove", RenderPipelineEditorUtility.TryRemoveLastRenderingLayerName());
             LayerSnapshot(output, "play.renderingLayerRetained", RenderPipelineEditorUtility.TryAddRenderingLayerName(RenderingLayer));
+            settings.Update();
+            var sortingLayers = settings.FindProperty("m_SortingLayers");
+            int slot = sortingLayers.arraySize;
+            sortingLayers.arraySize++;
+            var added = sortingLayers.GetArrayElementAtIndex(slot);
+            added.FindPropertyRelative("name").stringValue = PlaySortingLayer;
+            added.FindPropertyRelative("uniqueID").intValue = SortingId;
+            SortSnapshot(output, "play.sortingAdded", settings.ApplyModifiedProperties());
+
+            var id = settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(slot).FindPropertyRelative("uniqueID");
+            typeof(SerializedProperty).GetProperty("allLongValues", BindingFlags.Instance | BindingFlags.NonPublic)
+                .SetValue(id, new long[] { ReplacedSortingId });
+            SortSnapshot(output, "play.sortingPerTarget", true);
             File.WriteAllText(Path.Combine(output, "leaving"), "");
             EditorApplication.ExitPlaymode();
         };
@@ -69,6 +86,7 @@ public static class EditorAddTagCycleProbe
                 AssetDatabase.SaveAssets();
                 Snapshot(output, "edit.saved");
                 LayerSnapshot(output, "edit.layers", true);
+                SortSnapshot(output, "edit.sorting", true);
                 File.AppendAllLines(Path.Combine(output, "values.jsonl"), new[] { "{\"k\":\"complete\",\"v\":true}" });
                 EditorApplication.Exit(0);
             };
@@ -93,6 +111,19 @@ public static class EditorAddTagCycleProbe
             + "|" + RenderingLayerMask.NameToRenderingLayer(RenamedRenderingLayer)
             + "|" + EditorUtility.GetDirtyCount(obj)
             + "|" + file.Contains(Layer) + "|" + file.Contains(RenderingLayer) + "|" + file.Contains(RenamedRenderingLayer);
+        Write(output, key, result);
+    }
+
+    static void SortSnapshot(string output, string key, bool applied)
+    {
+        var obj = AssetDatabase.LoadMainAssetAtPath(SettingsPath);
+        using var settings = new SerializedObject(obj);
+        var layers = settings.FindProperty("m_SortingLayers");
+        var ids = Enumerable.Range(0, layers.arraySize)
+            .Select(i => layers.GetArrayElementAtIndex(i).FindPropertyRelative("uniqueID").longValue);
+        string result = applied + "|" + SortingLayer.NameToID(PlaySortingLayer) + "|" + SortingLayer.IsValid(SortingId)
+            + "|" + SortingLayer.IsValid(ReplacedSortingId) + "|" + string.Join(",", ids)
+            + "|" + EditorUtility.GetDirtyCount(obj) + "|" + File.ReadAllText(SettingsPath).Contains(PlaySortingLayer);
         Write(output, key, result);
     }
 
