@@ -823,18 +823,9 @@ namespace UnityEditor.Presets
             }
             // Validate target-dependent unmeasured forms before short-circuiting so unsupported
             // filters always report loudly.
-            var plainTokens = new List<string>();
             foreach (var token in tokens)
             {
-                if (token.IsGlob)
-                {
-                    if (IsUnsupportedGlobForTarget(token.Value, target))
-                    {
-                        Stubs.NotImplemented(UnsupportedFilterNotice);
-                        return false;
-                    }
-                }
-                else
+                if (!token.IsGlob)
                 {
                     if ((target is AssetImporter || (target is ScriptableObject so && IsAssetScriptableObject(so)))
                         && token.Value.IndexOf('.') >= 0)
@@ -842,7 +833,6 @@ namespace UnityEditor.Presets
                         Stubs.NotImplemented(UnsupportedFilterNotice);
                         return false;
                     }
-                    plainTokens.Add(token.Value);
                 }
             }
             foreach (var token in tokens)
@@ -855,11 +845,6 @@ namespace UnityEditor.Presets
                 {
                     if (!MatchesName(token.Value, target)) return false;
                 }
-            }
-            if (plainTokens.Count > 1 && !MatchesNamesInOrder(plainTokens, target))
-            {
-                Stubs.NotImplemented(UnsupportedFilterNotice);
-                return false;
             }
             return true;
         }
@@ -917,18 +902,8 @@ namespace UnityEditor.Presets
             so.IsPersistentAsset
             || (Native.IsReady && !string.IsNullOrEmpty(AssetDatabase.GetAssetPath(so)));
 
-        static bool IsUnsupportedGlobForTarget(string pattern, Object target)
-        {
-            bool hasSlash = pattern.IndexOf('/') >= 0;
-            if (target is Component && hasSlash) return true;
-            if (target is ScriptableObject so && !hasSlash && pattern.IndexOf('.') >= 0 && IsAssetScriptableObject(so))
-                return true;
-            return false;
-        }
-
         static bool MatchesGlob(string pattern, Object target)
         {
-            bool hasSlash = pattern.IndexOf('/') >= 0;
             string candidate;
             if (target is Component component)
             {
@@ -936,27 +911,20 @@ namespace UnityEditor.Presets
             }
             else if (target is AssetImporter importer)
             {
-                var path = (importer.assetPath ?? "").Replace('\\', '/');
-                candidate = hasSlash ? path : System.IO.Path.GetFileName(path);
+                candidate = (importer.assetPath ?? "").Replace('\\', '/');
             }
             else if (target is ScriptableObject so)
             {
-                if (hasSlash)
-                {
-                    var path = (AssetDatabase.GetAssetPath(so) ?? "").Replace('\\', '/');
-                    if (string.IsNullOrEmpty(path)) return false;
-                    candidate = path;
-                }
-                else
-                {
-                    candidate = so.name ?? "";
-                }
+                var path = (AssetDatabase.GetAssetPath(so) ?? "").Replace('\\', '/');
+                candidate = !string.IsNullOrEmpty(path) ? path : (so.name ?? "");
             }
             else
             {
                 return false;
             }
-            return Regex.IsMatch(candidate, @"\A" + GlobToRegex(pattern) + @"\z");
+            // Matches Unity's GlobSearchUtilities.GlobToRegex ("^(.+/)?{regex}/?$"), confirmed in
+            // Unity 6000.0.71f1 (tests/projects/defaultpresets edit.filter.*).
+            return Regex.IsMatch(candidate, @"\A(?:.+/)?" + GlobToRegex(pattern) + @"/?\z");
         }
 
         static string TargetNameForPlainFilter(Object target)
@@ -971,20 +939,6 @@ namespace UnityEditor.Presets
         {
             var name = TargetNameForPlainFilter(target);
             return name != null && name.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0;
-        }
-
-        static bool MatchesNamesInOrder(List<string> tokens, Object target)
-        {
-            var name = TargetNameForPlainFilter(target);
-            if (name == null) return false;
-            int offset = 0;
-            foreach (var token in tokens)
-            {
-                int found = name.IndexOf(token, offset, StringComparison.OrdinalIgnoreCase);
-                if (found < 0) return false;
-                offset = found + token.Length;
-            }
-            return true;
         }
 
         /// <summary>References to assets, as a settings file holds them.</summary>
@@ -1006,9 +960,9 @@ namespace UnityEditor.Presets
                 char c = pattern[i];
                 if (c == '*' && i + 1 < pattern.Length && pattern[i + 1] == '*')
                 {
-                    if (i + 2 < pattern.Length && pattern[i + 2] == '/' && (i == 0 || pattern[i - 1] == '/'))
+                    if (i + 2 < pattern.Length && pattern[i + 2] == '/')
                     {
-                        sb.Append("(?:.*/)?");
+                        sb.Append("(?:.+/)?");
                         i += 2;
                     }
                     else

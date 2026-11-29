@@ -100,6 +100,7 @@ public static class DefaultPresetAuthor
         var spGlobStar2 = SavePreset("Assets/Presets/SphereGlobStar2.preset", new Preset(sphere));
         var spNameHero = SavePreset("Assets/Presets/SphereNameHero.preset", new Preset(sphere));
         var spNameMulti = SavePreset("Assets/Presets/SphereNameMulti.preset", new Preset(sphere));
+        var spGlobSubHero = SavePreset("Assets/Presets/SphereGlobSubHero.preset", new Preset(sphere));
 
         // 5. PresetScriptable presets (base + overlay with exclusion + filter tests)
         var so = ScriptableObject.CreateInstance<PresetScriptable>();
@@ -114,6 +115,8 @@ public static class DefaultPresetAuthor
         var soGlobMy = SavePreset("Assets/Presets/ScriptableGlobMy.preset", new Preset(so));
         var soGlobPath = SavePreset("Assets/Presets/ScriptableGlobPath.preset", new Preset(so));
         var soNameMy = SavePreset("Assets/Presets/ScriptableNameMy.preset", new Preset(so));
+        var soGlobRelData = SavePreset("Assets/Presets/ScriptableGlobRelData.preset", new Preset(so));
+        var soGlobFileExt = SavePreset("Assets/Presets/ScriptableGlobFileExt.preset", new Preset(so));
 
         // 6. TextureImporter presets (create from a temp texture, then delete temp)
         File.WriteAllBytes("Assets/Textures/TempTex.png", PngBytes);
@@ -165,6 +168,10 @@ public static class DefaultPresetAuthor
         var fpCompound = SavePreset("Assets/Presets/FpCompound.preset", new Preset(fp));
         var fpSubStar = SavePreset("Assets/Presets/FpSubStar.preset", new Preset(fp));
         var fpDirPlain = SavePreset("Assets/Presets/FpDirPlain.preset", new Preset(fp));
+        var fpRelSub = SavePreset("Assets/Presets/FpRelSub.preset", new Preset(fp));
+        var fpRelFilters = SavePreset("Assets/Presets/FpRelFilters.preset", new Preset(fp));
+        var fpMidDstar = SavePreset("Assets/Presets/FpMidDstar.preset", new Preset(fp));
+        var fpTrailingSlash = SavePreset("Assets/Presets/FpTrailingSlash.preset", new Preset(fp));
 
         // Configure PresetManager.asset
         Preset.SetDefaultPresetsForType(new PresetType(go.transform), new[]
@@ -193,6 +200,7 @@ public static class DefaultPresetAuthor
             new DefaultPreset("glob:\"Hero**\"", spGlobStar2, true),
             new DefaultPreset("Hero", spNameHero, true),
             new DefaultPreset("Hero Sub", spNameMulti, true),
+            new DefaultPreset("glob:\"Sub/Hero*\"", spGlobSubHero, true),
         });
         Preset.SetDefaultPresetsForType(new PresetType(so), new[]
         {
@@ -201,6 +209,8 @@ public static class DefaultPresetAuthor
             new DefaultPreset("glob:\"My*\"", soGlobMy, true),
             new DefaultPreset("glob:\"Assets/Data/**\"", soGlobPath, true),
             new DefaultPreset("My", soNameMy, true),
+            new DefaultPreset("glob:\"Data/*.asset\"", soGlobRelData, true),
+            new DefaultPreset("glob:\"MyData.asset\"", soGlobFileExt, true),
         });
         Preset.SetDefaultPresetsForType(new PresetType(AssetImporter.GetAtPath("Assets/Textures/Existing.png")), new[]
         {
@@ -226,6 +236,10 @@ public static class DefaultPresetAuthor
             new DefaultPreset("glob:\"Assets/Filters/**\" Hero", fpCompound, true),
             new DefaultPreset("glob:\"Assets/Filters/Sub/*\"", fpSubStar, true),
             new DefaultPreset("Assets/Filters/Sub", fpDirPlain, true),
+            new DefaultPreset("glob:\"Sub/*.fp\"", fpRelSub, true),
+            new DefaultPreset("glob:\"Filters/**.fp\"", fpRelFilters, true),
+            new DefaultPreset("glob:\"Fil**/Sub/*.fp\"", fpMidDstar, true),
+            new DefaultPreset("glob:\"Assets/Filters/Sub/Icon.fp/\"", fpTrailingSlash, true),
         });
 
         UnityEngine.Object.DestroyImmediate(go);
