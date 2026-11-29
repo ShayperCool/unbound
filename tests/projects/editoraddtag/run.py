@@ -23,14 +23,21 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'continuations': 'EditorAddTagReopenProbe.ReadContinuations',
             'dash': 'EditorAddTagReopenProbe.ReadDashName',
             'apostrophe': 'EditorAddTagReopenProbe.ReadApostropheName',
-            'quoted-markers': 'EditorAddTagReopenProbe.RecordQuotedMarkers'}
+            'quoted-markers': 'EditorAddTagReopenProbe.RecordQuotedMarkers',
+            'quoted-layout': 'EditorAddTagReopenProbe.RecordQuotedLayout',
+            'trailing-separator': 'EditorAddTagReopenProbe.RecordTrailingSeparator',
+            'untagged-settings': 'EditorAddTagReopenProbe.RecordUntaggedSettings',
+            'tagged-boundary': 'EditorAddTagReopenProbe.RecordTaggedBoundary'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
            'apostrophe': 'EditorAddTagReopenProbe.WriteApostropheName'}
 
-COLD_READS = ('layers', 'quoted-markers')
-TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt'}
+COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings', 'tagged-boundary')
+TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
+                'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt'}
+SETTINGS_TAILS = {'trailing-separator': b'--- # trailing separator\n',
+                  'untagged-settings': b'--- &2\nTagManager:\n  tags:\n  - Second\n'}
 
 
 def verify_method(root, method):
@@ -61,11 +68,14 @@ def verify_profile(root, profile):
 
 def assemble_editor_session(root, profile):
     project = value_probe.assemble(PROBE, root, BASE)
-    if profile in ('layers', 'continuations', 'dash', 'apostrophe', 'quoted-markers'):
+    if profile in COLD_READS or profile in ('continuations', 'dash', 'apostrophe'):
         fixture = (PROBE/'Fixtures'/'TagManager.asset').read_bytes()
         if profile in TAG_FIXTURES:
             names = (PROBE/'Fixtures'/TAG_FIXTURES[profile]).read_bytes()
+            if profile == 'quoted-layout':
+                names = names.replace(b"--- Tail'\n", b"--- Tail'  \n", 1)
             fixture = fixture.replace(b'  - Ordinary\n', names, 1)
+        fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
 
@@ -94,7 +104,7 @@ def gate_editor_session(profile, label):
     project = assemble_editor_session(root, profile)
     if profile in COLD_READS:
         result = gate_editor_process(project, root, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': profile})
-        if result == 0 and profile == 'quoted-markers':
+        if result == 0 and profile != 'layers':
             return check_settings_audit(project, root, profile)
         return result
     if profile in WRITERS:
@@ -179,8 +189,8 @@ def main():
             verify_profile(root, args.profile)
         return value_probe.publish(PROBE, args.labels, profile=args.profile)
     results = []
-    for profile in ('edit', 'cycle', 'reopen', 'layers', 'continuations', 'dash', 'apostrophe', 'quoted-markers'):
-        if args.profile in (profile, None):
+    for profile in PROFILES:
+        if profile != 'play' and args.profile in (profile, None):
             results.append(gate_editor_session(profile, f'{args.label}-{profile}'))
     if args.profile in ('play', None):
         results.append(value_probe.gate(PROBE, VARIABLE, f'{args.label}-play', 0, ['--headless','120'],

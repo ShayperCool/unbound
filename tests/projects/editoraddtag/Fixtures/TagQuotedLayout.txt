@@ -1,0 +1,15 @@
+  - "Escaped\
+%Tail"
+  - 'Padded
+--- Tail'
+  - 'Literal
+--- !u!literal'
+  - 'Numeric
+--- !u!78 literal'
+  - 'Anchor
+--- !u!78 &bad'
+  - 'Other
+--- &2 !u!78'
+  - 'Comment
+--- # text'
+  - Following
