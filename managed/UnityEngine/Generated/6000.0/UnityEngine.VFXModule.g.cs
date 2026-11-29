@@ -39,6 +39,8 @@ namespace UnityEngine.VFX
     }
     unsafe static partial class VFXManager
     {
+        [global::Unbound.Stub] internal static void ResyncMaterials(global::UnityEngine.VFX.VisualEffectAsset asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.ResyncMaterials"); }
+        [global::Unbound.Stub] internal static global::UnityEngine.VFX.VFXBatchInfo GetBatchInfo(global::UnityEngine.VFX.VisualEffectAsset vfx, uint batchIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.GetBatchInfo"); return default; }
         [global::Unbound.Stub] public static void SetRayTracingEnabled(bool enabled) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.SetRayTracingEnabled"); }
         [global::Unbound.Stub] public static void RequestRtasAabbConstruction() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.RequestRtasAabbConstruction"); }
     }

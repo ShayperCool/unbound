@@ -64,7 +64,7 @@ namespace UnityEditor.VFX
     }
 
     /// <summary>
-    /// Editor VFX Graph texture expression helpers (measured: tests/projects/vfxprof, vfx.expr.tex.fmt).
+    /// Editor VFX Graph texture expression helpers (measured: tests/projects/vfxprof, vfx.expr.tex.*).
     /// </summary>
     internal partial class VFXExpressionTexture
     {
@@ -78,8 +78,9 @@ namespace UnityEditor.VFX
             if (texture is Cubemap cm) return (uint)cm.format;
             if (texture is Texture2DArray t2da) return (uint)t2da.format;
             if (texture is CubemapArray cma) return (uint)cma.format;
-            var gf = texture.graphicsFormat;
-            return gf == GraphicsFormat.None ? uint.MaxValue : (uint)GraphicsFormatUtility.GetTextureFormat(gf);
+            // RenderTexture (UNorm/SNorm/Depth) and other non-TextureFormat textures return uint.MaxValue
+            // in Unity 6000.0 (measured: tests/projects/vfxprof vfx.expr.tex.extra).
+            return uint.MaxValue;
         }
     }
 

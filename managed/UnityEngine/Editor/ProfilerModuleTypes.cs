@@ -53,19 +53,14 @@ namespace Unity.Profiling.Editor
 
         internal ProfilerModuleMetadataAttribute(string displayNameKey, Type localizationResourceType)
         {
-            if (localizationResourceType != null && typeof(IResource).IsAssignableFrom(localizationResourceType))
-            {
-                var resource = (IResource)Activator.CreateInstance(localizationResourceType);
-                DisplayName = resource?.GetLocalizedString(displayNameKey) ?? displayNameKey;
-            }
-            else
-            {
-                DisplayName = displayNameKey;
-            }
+            var resource = Activator.CreateInstance(localizationResourceType) as IResource;
+            if (resource == null)
+                throw new ArgumentException($"Resource type must implement {nameof(IResource)}.", "resourceType");
+            DisplayName = resource.GetLocalizedString(displayNameKey);
         }
 
         public string DisplayName { get; }
-        public string IconPath { get; set; }
+        public string IconPath { get; set; } = "Profiler.Custom";
 
         internal partial interface IResource
         {
@@ -79,73 +74,113 @@ namespace UnityEditor.Profiling
     [Serializable]
     public sealed partial class ProfilerTimeSampleSelection
     {
-        [SerializeField] long m_FrameIndex;
-        [SerializeField] string m_ThreadGroupName;
-        [SerializeField] string m_ThreadName;
-        [SerializeField] ulong m_ThreadId;
-        [SerializeField] string m_SampleDisplayName;
-        [SerializeField] string m_LegacyMarkerPath;
-        [SerializeField] string[] m_MarkerNamePath = Array.Empty<string>();
-        [SerializeField] int[] m_MarkerIdPath = Array.Empty<int>();
-        [SerializeField] int m_MarkerPathDepth;
-        [SerializeField] int[] m_RawSampleIndices = Array.Empty<int>();
+        [field: SerializeField]
+        public long frameIndex { get; private set; }
 
         [NonSerialized]
         internal bool frameIndexIsSafe;
 
+        internal long safeFrameIndex => frameIndexIsSafe ? frameIndex : -1;
+
+        [field: SerializeField]
+        public string threadGroupName { get; private set; }
+
+        [field: SerializeField]
+        public string threadName { get; private set; }
+
+        [field: SerializeField]
+        public ulong threadId { get; private set; }
+
+        [field: SerializeField]
+        public string sampleDisplayName { get; private set; }
+
+        [field: SerializeField]
+        internal string legacyMarkerPath { get; private set; }
+
+        [SerializeField]
+        List<string> m_MarkerNamePath;
+
+        public ReadOnlyCollection<string> markerNamePath => m_MarkerNamePath?.AsReadOnly();
+
+        [SerializeField]
+        List<int> m_MarkerIdPath;
+
+        internal ReadOnlyCollection<int> markerIdPath => m_MarkerIdPath?.AsReadOnly();
+
+        [field: SerializeField]
+        public int markerPathDepth { get; private set; }
+
+        [SerializeField]
+        List<int> m_RawSampleIndices;
+
+        public ReadOnlyCollection<int> rawSampleIndices => m_RawSampleIndices?.AsReadOnly();
+
+        public int rawSampleIndex => m_RawSampleIndices != null && m_RawSampleIndices.Count > 0 ? m_RawSampleIndices[0] : -1;
+
         public ProfilerTimeSampleSelection(long frameIndex, string threadGroupName, string threadName, ulong threadId, int rawSampleIndex, string sampleName = null)
         {
-            m_FrameIndex = frameIndex;
-            m_ThreadGroupName = threadGroupName;
-            m_ThreadName = threadName;
-            m_ThreadId = threadId;
-            m_RawSampleIndices = new[] { rawSampleIndex };
-            m_SampleDisplayName = sampleName;
+            if (frameIndex < 0)
+                throw new ArgumentOutOfRangeException(nameof(frameIndex), "Frame index must be non-negative.");
+            if (threadName == null)
+                throw new ArgumentNullException(nameof(threadName));
+            if (threadName.Length == 0)
+                throw new ArgumentException("Thread name cannot be empty.", nameof(threadName));
+            if (rawSampleIndex < 0)
+                throw new ArgumentOutOfRangeException(nameof(rawSampleIndex), "Sample index must be non-negative.");
+
+            this.frameIndex = frameIndex;
+            this.threadGroupName = threadGroupName ?? string.Empty;
+            this.threadName = threadName;
+            this.threadId = threadId;
+            m_RawSampleIndices = new List<int>(1) { rawSampleIndex };
+            sampleDisplayName = sampleName;
         }
 
         public ProfilerTimeSampleSelection(long frameIndex, string threadGroupName, string threadName, ulong threadId, IList<int> rawSampleIndices, string sampleName = null)
         {
-            if (rawSampleIndices == null) throw new ArgumentNullException(nameof(rawSampleIndices));
-            if (rawSampleIndices.Count == 0) throw new ArgumentException("rawSampleIndices must contain at least one index.", nameof(rawSampleIndices));
+            if (frameIndex < 0)
+                throw new ArgumentOutOfRangeException(nameof(frameIndex), "Frame index must be non-negative.");
+            if (threadName == null)
+                throw new ArgumentNullException(nameof(threadName));
+            if (threadName.Length == 0)
+                throw new ArgumentException("Thread name cannot be empty.", nameof(threadName));
+            if (rawSampleIndices == null)
+                throw new ArgumentNullException(nameof(rawSampleIndices));
+            if (rawSampleIndices.Count == 0)
+                throw new ArgumentException("rawSampleIndices must contain at least one index.", nameof(rawSampleIndices));
 
-            m_FrameIndex = frameIndex;
-            m_ThreadGroupName = threadGroupName;
-            m_ThreadName = threadName;
-            m_ThreadId = threadId;
-            m_RawSampleIndices = new int[rawSampleIndices.Count];
+            var copy = new List<int>(rawSampleIndices.Count);
             for (int i = 0; i < rawSampleIndices.Count; i++)
-                m_RawSampleIndices[i] = rawSampleIndices[i];
-            m_SampleDisplayName = sampleName;
+            {
+                int idx = rawSampleIndices[i];
+                if (idx < 0)
+                    throw new ArgumentOutOfRangeException(nameof(rawSampleIndices), "Sample indices must be non-negative.");
+                copy.Add(idx);
+            }
+
+            this.frameIndex = frameIndex;
+            this.threadGroupName = threadGroupName ?? string.Empty;
+            this.threadName = threadName;
+            this.threadId = threadId;
+            m_RawSampleIndices = copy;
+            sampleDisplayName = sampleName;
         }
 
         public ProfilerTimeSampleSelection(ProfilerTimeSampleSelection selection)
         {
             if (selection == null) throw new ArgumentNullException(nameof(selection));
 
-            m_FrameIndex = selection.m_FrameIndex;
-            frameIndexIsSafe = selection.frameIndexIsSafe;
-            m_ThreadGroupName = selection.m_ThreadGroupName;
-            m_ThreadName = selection.m_ThreadName;
-            m_ThreadId = selection.m_ThreadId;
-            m_SampleDisplayName = selection.m_SampleDisplayName;
-            m_LegacyMarkerPath = selection.m_LegacyMarkerPath;
-            m_MarkerNamePath = (string[])(selection.m_MarkerNamePath?.Clone() ?? Array.Empty<string>());
-            m_MarkerIdPath = (int[])(selection.m_MarkerIdPath?.Clone() ?? Array.Empty<int>());
-            m_MarkerPathDepth = selection.m_MarkerPathDepth;
-            m_RawSampleIndices = (int[])(selection.m_RawSampleIndices?.Clone() ?? Array.Empty<int>());
+            frameIndex = selection.frameIndex;
+            frameIndexIsSafe = false;
+            threadGroupName = selection.threadGroupName;
+            threadName = selection.threadName;
+            threadId = selection.threadId;
+            sampleDisplayName = selection.sampleDisplayName;
+            legacyMarkerPath = selection.legacyMarkerPath;
+            m_MarkerNamePath = selection.m_MarkerNamePath != null ? new List<string>(selection.m_MarkerNamePath) : null;
+            m_MarkerIdPath = selection.m_MarkerIdPath != null ? new List<int>(selection.m_MarkerIdPath) : null;
+            markerPathDepth = selection.markerPathDepth;
+            m_RawSampleIndices = selection.m_RawSampleIndices != null ? new List<int>(selection.m_RawSampleIndices) : null;
         }
-
-        public long frameIndex { get => m_FrameIndex; private set => m_FrameIndex = value; }
-        internal long safeFrameIndex => frameIndexIsSafe ? m_FrameIndex : -1;
-        public string threadGroupName { get => m_ThreadGroupName; private set => m_ThreadGroupName = value; }
-        public string threadName { get => m_ThreadName; private set => m_ThreadName = value; }
-        public ulong threadId { get => m_ThreadId; private set => m_ThreadId = value; }
-        public string sampleDisplayName { get => m_SampleDisplayName; private set => m_SampleDisplayName = value; }
-        internal string legacyMarkerPath { get => m_LegacyMarkerPath; private set => m_LegacyMarkerPath = value; }
-        public ReadOnlyCollection<string> markerNamePath => Array.AsReadOnly(m_MarkerNamePath ?? Array.Empty<string>());
-        internal ReadOnlyCollection<int> markerIdPath => Array.AsReadOnly(m_MarkerIdPath ?? Array.Empty<int>());
-        public int markerPathDepth { get => m_MarkerPathDepth; private set => m_MarkerPathDepth = value; }
-        public ReadOnlyCollection<int> rawSampleIndices => Array.AsReadOnly(m_RawSampleIndices ?? Array.Empty<int>());
-        public int rawSampleIndex => m_RawSampleIndices != null && m_RawSampleIndices.Length > 0 ? m_RawSampleIndices[0] : -1;
     }
 }
