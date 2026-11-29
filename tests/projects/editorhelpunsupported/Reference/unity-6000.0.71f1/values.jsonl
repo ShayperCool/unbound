@@ -153,6 +153,17 @@
 {"k":"ap.miniType.comp","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.beh","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.so","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.guiskin","v":"d_GUISkin Icon"}
+{"k":"ap.miniType.uidocument","v":"d_UIDocument Icon"}
+{"k":"ap.miniType.stylesheet","v":"d_StyleSheet Icon"}
+{"k":"ap.miniType.themestylesheet","v":"d_ThemeStyleSheet Icon"}
+{"k":"ap.miniType.derived_stylesheet","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.vta","v":"d_VisualTreeAsset Icon"}
+{"k":"ap.miniType.panelsettings","v":"d_PanelSettings Icon"}
+{"k":"ap.miniType.buildprofile","v":"d_BuildProfile Icon"}
+{"k":"ap.miniType.scriptablewizard","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.rpasset","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.derived_rpasset","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.material","v":"d_Material Icon"}
 {"k":"ap.miniType.audioclip","v":"d_AudioClip Icon"}
 {"k":"ap.miniType.default_asset","v":"d_DefaultAsset Icon"}

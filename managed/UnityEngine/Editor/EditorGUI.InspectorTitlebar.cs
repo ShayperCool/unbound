@@ -13,8 +13,7 @@ namespace UnityEditor
     /// the title and the settings button. Measured against the Unity 6000.0.71f1 Editor in Play mode
     /// (tests/projects/editortitlebar): returned values, control ids, GUI.changed, layout rects and
     /// the scripted clicks and keys. Menus and windows the titlebar opens (an object's context menu,
-    /// the preset selector, the help page) and drags into other views are reported, as Unbound has
-    /// no editor views.
+    /// the preset selector) and drags into other views are reported, as Unbound has no editor views.
     /// </summary>
     public sealed partial class EditorGUI
     {
@@ -475,10 +474,18 @@ namespace UnityEditor
 
         static readonly Dictionary<Type, Texture2D>[] s_TypeThumbnails = { new Dictionary<Type, Texture2D>(), new Dictionary<Type, Texture2D>() };
 
+        internal static void ClearTypeThumbnailCache()
+        {
+            s_TypeThumbnails[0].Clear();
+            s_TypeThumbnails[1].Clear();
+        }
+
         /// <summary>A class's small icon (measured on Unity 6000.0.71f1,
         /// tests/projects/editorhelpunsupported ap.miniType.*: null for null or non-UnityEngine.Object
-        /// types; walks native engine classes up to Object/ScriptableObject/MonoBehaviour and falls
-        /// back to "DefaultAsset Icon").</summary>
+        /// types; native engine Object classes walk their native base chain, built-in concrete
+        /// ScriptableObject/MonoBehaviour classes use only their own icon without walking bases,
+        /// abstract ScriptableObject/MonoBehaviour classes and user scripts fall back to
+        /// "DefaultAsset Icon").</summary>
         public static Texture2D GetMiniTypeThumbnail(Type type)
         {
             if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnail"); return null; }
@@ -498,14 +505,24 @@ namespace UnityEditor
             if (cache.TryGetValue(type, out var cached)) return cached;
             Texture2D icon = null;
             var engineAssembly = typeof(Object).Assembly;
-            for (var t = type; t != null && t != typeof(Object) && t != typeof(ScriptableObject) && t != typeof(MonoBehaviour); t = t.BaseType)
+            if (typeof(ScriptableObject).IsAssignableFrom(type) || typeof(MonoBehaviour).IsAssignableFrom(type))
             {
-                if (t.Assembly != engineAssembly) continue;
-                icon = EditorIcons.OwnClassIcon(t);
-                if (icon != null) break;
+                if (type != typeof(ScriptableObject) && type != typeof(MonoBehaviour)
+                    && !type.IsAbstract && !type.ContainsGenericParameters && type.Assembly == engineAssembly)
+                    icon = EditorIcons.OwnClassIcon(type);
+            }
+            else
+            {
+                for (var t = type; t != null && t != typeof(Object); t = t.BaseType)
+                {
+                    if (t.Assembly != engineAssembly) continue;
+                    icon = EditorIcons.OwnClassIcon(t);
+                    if (icon != null) break;
+                }
             }
             icon ??= EditorIcons.OwnClassIcon(typeof(DefaultAsset));
-            cache[type] = icon;
+            if (!type.Assembly.IsCollectible)
+                cache[type] = icon;
             return icon;
         }
 

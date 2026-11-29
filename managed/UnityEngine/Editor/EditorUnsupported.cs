@@ -118,6 +118,7 @@ namespace UnityEditor
             string clrName = fullName.IndexOf('/') >= 0 ? fullName.Replace('/', '+') : fullName;
             foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
             {
+                if (GameDomain.IsStaleCollectible(asm)) continue;
                 var t = asm.GetType(clrName, throwOnError: false);
                 if (t != null)
                     return t;

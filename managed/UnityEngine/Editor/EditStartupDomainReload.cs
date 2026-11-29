@@ -293,6 +293,7 @@ namespace UnityEditor
             UnityEditor.Rendering.RenderPipelineEditorUtility.ClearCache();
             DrawerDispatch.ClearDomainCaches();
             ObjectNames.ClearCache();
+            AssetPreview.ClearTypeThumbnailCache();
             ObjectChangeEvents.ClearPendingForDomainReload();
             Unbound.UIElements.UxmlTypeIndex.ClearDomainCaches();
             UnityEngine.UIElements.UxmlSerializedDataUtility.ClearDomainCaches(oldContext);
