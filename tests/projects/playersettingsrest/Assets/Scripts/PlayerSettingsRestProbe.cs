@@ -99,10 +99,10 @@ namespace PlayerSettingsRestProbe
         void Start()
         {
             var dir = Environment.GetEnvironmentVariable(Variable);
+            RecordAndroid();
             RecordPerPlatformMaps();
             RecordScalarsAndStackTrace();
             RecordBatchingJobsAndGraphicsApis();
-            RecordAndroid();
 
             var beforeText = File.ReadAllText("ProjectSettings/ProjectSettings.asset");
             AssetDatabase.SaveAssets();
@@ -159,11 +159,17 @@ namespace PlayerSettingsRestProbe
             }));
 
             PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.IL2CPP);
+            PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.Mono2x);
+            Put("map.stripFollowsBackend",
+                PlayerSettings.GetManagedStrippingLevel(NamedBuildTarget.Standalone) + "|" +
+                PlayerSettings.GetManagedStrippingLevel(NamedBuildTarget.Android));
             PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
             PlayerSettings.SetApiCompatibilityLevel(NamedBuildTarget.Standalone, ApiCompatibilityLevel.NET_Unity_4_8);
             PlayerSettings.SetApiCompatibilityLevel(NamedBuildTarget.Android, ApiCompatibilityLevel.NET_Standard);
             PlayerSettings.SetIl2CppCompilerConfiguration(NamedBuildTarget.Standalone, Il2CppCompilerConfiguration.Master);
             PlayerSettings.SetIl2CppCompilerConfiguration(NamedBuildTarget.Android, Il2CppCompilerConfiguration.Debug);
+            PlayerSettings.SetIl2CppCompilerConfiguration(NamedBuildTarget.iOS, Il2CppCompilerConfiguration.Debug);
+            Put("map.il2cppCfgIos", PlayerSettings.GetIl2CppCompilerConfiguration(NamedBuildTarget.iOS).ToString());
             PlayerSettings.SetIl2CppCodeGeneration(NamedBuildTarget.Standalone, Il2CppCodeGeneration.OptimizeSize);
             PlayerSettings.SetIl2CppCodeGeneration(NamedBuildTarget.Android, Il2CppCodeGeneration.OptimizeSize);
             PlayerSettings.SetIl2CppStacktraceInformation(NamedBuildTarget.Standalone, Il2CppStacktraceInformation.MethodFileLineNumber);
@@ -221,6 +227,7 @@ namespace PlayerSettingsRestProbe
             PlayerSettings.enableCrashReportAPI = true;
 #pragma warning restore CS0618
             Put("scalar.afterSet", ScalarSnapshot());
+            Put("scalar.cloudAppSync", PlayerSettings.cloudProjectId + "|" + (Application.cloudProjectId ?? "<null>"));
 
             var logTypes = new[] { LogType.Error, LogType.Assert, LogType.Warning, LogType.Log, LogType.Exception };
             Put("stacktrace.init", string.Join("|", logTypes.Select(lt => lt + "=" + PlayerSettings.GetStackTraceLogType(lt) + "/" + Application.GetStackTraceLogType(lt))));
@@ -282,6 +289,16 @@ namespace PlayerSettingsRestProbe
             Put("gfxApi.afterAuto",
                 PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.Android) + ":" +
                 string.Join(",", PlayerSettings.GetGraphicsAPIs(BuildTarget.Android)));
+
+            // Calling SetGraphicsAPIs while automatic is true: fresh platform (StandaloneLinux64) vs
+            // toggled-back-to-auto platform (Android).
+            PlayerSettings.SetGraphicsAPIs(BuildTarget.StandaloneLinux64, new[] { GraphicsDeviceType.Vulkan });
+            var linuxAfterSetWhileAuto = PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.StandaloneLinux64) + ":" +
+                string.Join(",", PlayerSettings.GetGraphicsAPIs(BuildTarget.StandaloneLinux64));
+            PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.OpenGLES3 });
+            var androidAfterSetWhileAuto = PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.Android) + ":" +
+                string.Join(",", PlayerSettings.GetGraphicsAPIs(BuildTarget.Android));
+            Put("gfxApi.setWhileAuto", "Linux=" + linuxAfterSetWhileAuto + "|Android=" + androidAfterSetWhileAuto);
         }
 
         void RecordAndroid()
@@ -305,6 +322,13 @@ namespace PlayerSettingsRestProbe
             PlayerSettings.Android.minifyDebug = true;
             PlayerSettings.Android.minifyRelease = true;
             Put("android.afterSet", AndroidSnapshot());
+
+            var insideAbs = Path.Combine(Directory.GetCurrentDirectory(), "Keys", "release.keystore");
+            PlayerSettings.Android.keystoreName = insideAbs;
+            var insideRead = PlayerSettings.Android.keystoreName ?? "<null>";
+            PlayerSettings.Android.keystoreName = "/tmp/unbound-external.keystore";
+            var outsideRead = PlayerSettings.Android.keystoreName ?? "<null>";
+            Put("android.keystorePaths", insideRead + "|" + outsideRead);
 
             PlayerSettings.Android.keystoreName = null;
             PlayerSettings.Android.keystorePass = null;

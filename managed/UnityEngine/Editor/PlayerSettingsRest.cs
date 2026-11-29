@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Globalization;
+using System.IO;
 using System.Text;
 using Unbound.Runtime;
 using UnityEditor.Build;
@@ -146,7 +147,9 @@ namespace UnityEditor
         }
 
         static uint StoredUInt(string key, uint fallback) =>
-            uint.TryParse(SettingsAssets.Value("ProjectSettings", key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : fallback;
+            long.TryParse(SettingsAssets.Value("ProjectSettings", key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+                ? unchecked((uint)value)
+                : fallback;
 
         static void StoreChecked(string member, string key, int value) =>
             EditProjectSettings(member, body => body.Set(key, YText.Scalar(value.ToString(CultureInfo.InvariantCulture))));
@@ -157,10 +160,31 @@ namespace UnityEditor
         static void SaveChecked(string member, string key, string value) =>
             EditProjectSettings(member, body => body.Set(key, YText.Scalar(UnityYamlWriter.Scalar(value ?? ""))));
 
-        static void NoteUnmeasuredDefault(string member)
+        static bool IsMeasuredNamedTarget(NamedBuildTarget buildTarget) =>
+            buildTarget == NamedBuildTarget.Standalone
+            || buildTarget == NamedBuildTarget.Android
+            || buildTarget == NamedBuildTarget.iOS
+            || buildTarget == NamedBuildTarget.WebGL
+            || buildTarget == NamedBuildTarget.Server
+            || buildTarget == NamedBuildTarget.Unknown;
+
+        static bool IsMeasuredBuildTarget(BuildTarget platform) => platform switch
+        {
+            BuildTarget.StandaloneWindows64 => true,
+            BuildTarget.StandaloneOSX => true,
+            BuildTarget.StandaloneLinux64 => true,
+            BuildTarget.Android => true,
+            BuildTarget.iOS => true,
+            BuildTarget.WebGL => true,
+            _ => false,
+        };
+
+        static void NoteUnmeasuredDefault(string member, bool platformMeasured = true)
         {
             if (!Compat.PlayerSettingsDefaultsMeasured)
                 Stubs.Ignored(member, "per-platform PlayerSettings defaults are only measured for Unity 6000.0");
+            else if (!platformMeasured)
+                Stubs.Ignored(member, "per-platform PlayerSettings defaults are only measured for Standalone, Android, iOS, WebGL, and Server");
         }
 
         static ScriptingImplementation DefaultScriptingBackendForGroup(BuildTargetGroup group) => group switch
@@ -185,7 +209,7 @@ namespace UnityEditor
 
         public static ScriptingImplementation GetDefaultScriptingBackend(NamedBuildTarget buildTarget)
         {
-            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetDefaultScriptingBackend");
+            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetDefaultScriptingBackend", IsMeasuredNamedTarget(buildTarget));
             return DefaultScriptingBackendForGroup(buildTarget.ToBuildTargetGroup());
         }
 
@@ -197,7 +221,7 @@ namespace UnityEditor
         {
             if (TryReadTargetInt("scriptingBackend", buildTarget, out var value))
                 return (ScriptingImplementation)value;
-            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetScriptingBackend");
+            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetScriptingBackend", IsMeasuredNamedTarget(buildTarget));
             return DefaultScriptingBackendForGroup(buildTarget.ToBuildTargetGroup());
         }
 
@@ -282,8 +306,11 @@ namespace UnityEditor
         {
             if (TryReadTargetInt("managedStrippingLevel", buildTarget, out var value))
                 return (ManagedStrippingLevel)value;
-            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetManagedStrippingLevel");
-            return DefaultScriptingBackendForGroup(buildTarget.ToBuildTargetGroup()) == ScriptingImplementation.IL2CPP
+            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetManagedStrippingLevel", IsMeasuredNamedTarget(buildTarget));
+            var backend = TryReadTargetInt("scriptingBackend", buildTarget, out var storedBackend)
+                ? (ScriptingImplementation)storedBackend
+                : DefaultScriptingBackendForGroup(buildTarget.ToBuildTargetGroup());
+            return backend == ScriptingImplementation.IL2CPP
                 ? ManagedStrippingLevel.Minimal
                 : ManagedStrippingLevel.Disabled;
         }
@@ -303,7 +330,7 @@ namespace UnityEditor
         {
             if (TryReadTargetInt("platformArchitecture", buildTarget, out var value))
                 return value;
-            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetArchitecture");
+            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetArchitecture", IsMeasuredNamedTarget(buildTarget));
             return buildTarget == NamedBuildTarget.iOS ? 1 : 0;
         }
 
@@ -327,7 +354,7 @@ namespace UnityEditor
                 var text = map.Get(buildTarget.TargetName)?.Text;
                 return text != null && int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value != 0;
             }
-            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetMobileMTRendering");
+            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetMobileMTRendering", IsMeasuredNamedTarget(buildTarget));
             return buildTarget == NamedBuildTarget.Android
                 || buildTarget == NamedBuildTarget.iOS
                 || buildTarget == NamedBuildTarget.tvOS
@@ -417,8 +444,13 @@ namespace UnityEditor
         [global::System.Obsolete("cloudProjectId is deprecated, use CloudProjectSettings.projectId instead")]
         public static string cloudProjectId => StoredText("cloudProjectId");
 
-        internal static void SetCloudProjectId(string projectId) =>
-            SaveChecked("UnityEditor.PlayerSettings.SetCloudProjectId", "cloudProjectId", projectId);
+        internal static void SetCloudProjectId(string projectId)
+        {
+            var value = projectId ?? "";
+            if (EditProjectSettings("UnityEditor.PlayerSettings.SetCloudProjectId",
+                body => body.Set("cloudProjectId", YText.Scalar(UnityYamlWriter.Scalar(value)))))
+                ProjectInfo.CloudProjectId = value;
+        }
 
         public static UIOrientation defaultInterfaceOrientation
         {
@@ -505,7 +537,11 @@ namespace UnityEditor
         internal static void SyncStackTraceTypesToApplication()
         {
             var body = SettingsAssets.ReadBody("ProjectSettings");
-            if (string.IsNullOrEmpty(body?.Get("m_StackTraceTypes")?.Text)) return;
+            if (body == null) return;
+            var cloud = body.Get("cloudProjectId");
+            if (cloud != null && cloud.Kind == YKind.Scalar)
+                ProjectInfo.CloudProjectId = cloud.Text;
+            if (string.IsNullOrEmpty(body.Get("m_StackTraceTypes")?.Text)) return;
             var slots = ReadStackTraceSlots(body);
             for (int i = 0; i < 5; i++)
                 Application.SetStackTraceLogType((LogType)i, (StackTraceLogType)slots[i]);
@@ -565,7 +601,7 @@ namespace UnityEditor
             return group == BuildTargetGroup.Unknown ? platform.ToString() : NamedBuildTarget.FromBuildTargetGroup(group).TargetName;
         }
 
-        static string GraphicsTargetKey(BuildTarget platform) => platform switch
+        static string GraphicsTargetKey(BuildTarget platform, string member) => platform switch
         {
             BuildTarget.Android => "AndroidPlayer",
             BuildTarget.iOS => "iOSSupport",
@@ -573,8 +609,14 @@ namespace UnityEditor
             BuildTarget.StandaloneLinux64 => "LinuxStandaloneSupport",
             BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => "WindowsStandaloneSupport",
             BuildTarget.StandaloneOSX => "MacStandaloneSupport",
-            _ => platform.ToString(),
+            _ => UnmappedGraphicsTargetKey(platform, member),
         };
+
+        static string UnmappedGraphicsTargetKey(BuildTarget platform, string member)
+        {
+            Stubs.Ignored(member, $"ProjectSettings graphics target key is not measured for {platform}");
+            return platform.ToString();
+        }
 
         static YText FindTargetEntry(YText seq, string targetKey)
         {
@@ -610,7 +652,7 @@ namespace UnityEditor
                 dynamicBatching = int.TryParse(entry.Get("m_DynamicBatching")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var d) && d != 0 ? 1 : 0;
                 return;
             }
-            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetBatchingForPlatform");
+            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetBatchingForPlatform", IsMeasuredBuildTarget(platform));
             staticBatching = platform == BuildTarget.WebGL ? 0 : 1;
             dynamicBatching = 1;
         }
@@ -667,11 +709,11 @@ namespace UnityEditor
 
         internal static bool GetGraphicsJobsForPlatform(BuildTarget platform)
         {
-            var key = GraphicsTargetKey(platform);
+            var key = GraphicsTargetKey(platform, "UnityEditor.PlayerSettings.GetGraphicsJobsForPlatform");
             var entry = FindTargetEntry(SettingsAssets.ReadBody("ProjectSettings")?.Get("m_BuildTargetGraphicsJobs"), key);
             if (entry != null)
                 return int.TryParse(entry.Get("m_GraphicsJobs")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) && v != 0;
-            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetGraphicsJobsForPlatform");
+            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetGraphicsJobsForPlatform", IsMeasuredBuildTarget(platform));
             return platform == BuildTarget.StandaloneWindows
                 || platform == BuildTarget.StandaloneWindows64
                 || platform == BuildTarget.StandaloneLinux64;
@@ -679,7 +721,7 @@ namespace UnityEditor
 
         internal static void SetGraphicsJobsForPlatform(BuildTarget platform, bool graphicsJobs)
         {
-            var key = GraphicsTargetKey(platform);
+            var key = GraphicsTargetKey(platform, "UnityEditor.PlayerSettings.SetGraphicsJobsForPlatform");
             EditProjectSettings("UnityEditor.PlayerSettings.SetGraphicsJobsForPlatform", body =>
             {
                 var seq = EnsureSeq(body, "m_BuildTargetGraphicsJobs");
@@ -709,7 +751,7 @@ namespace UnityEditor
 
         public static bool GetUseDefaultGraphicsAPIs(BuildTarget platform)
         {
-            var key = GraphicsTargetKey(platform);
+            var key = GraphicsTargetKey(platform, "UnityEditor.PlayerSettings.GetUseDefaultGraphicsAPIs");
             var entry = FindTargetEntry(SettingsAssets.ReadBody("ProjectSettings")?.Get("m_BuildTargetGraphicsAPIs"), key);
             if (entry == null) return true;
             return !int.TryParse(entry.Get("m_Automatic")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) || v != 0;
@@ -724,13 +766,15 @@ namespace UnityEditor
 
         public static void SetUseDefaultGraphicsAPIs(BuildTarget platform, bool automatic)
         {
-            var key = GraphicsTargetKey(platform);
+            var key = GraphicsTargetKey(platform, "UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs");
             if (!EditProjectSettings("UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs", body =>
             {
                 var seq = EnsureSeq(body, "m_BuildTargetGraphicsAPIs");
                 var entry = FindTargetEntry(seq, key);
                 if (entry == null)
                 {
+                    if (!automatic)
+                        NoteUnmeasuredDefault("UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs", IsMeasuredBuildTarget(platform));
                     var initialHex = automatic ? "" : EncodeGraphicsAPIs(DefaultGraphicsAPIsForPlatform(platform));
                     entry = YText.Map();
                     entry.Add("m_BuildTarget", YText.Scalar(key));
@@ -743,7 +787,10 @@ namespace UnityEditor
                     entry.Flow = false;
                     entry.Raw = null;
                     if (!automatic && string.IsNullOrEmpty(entry.Get("m_APIs")?.Text))
+                    {
+                        NoteUnmeasuredDefault("UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs", IsMeasuredBuildTarget(platform));
                         entry.Set("m_APIs", YText.Scalar(EncodeGraphicsAPIs(DefaultGraphicsAPIsForPlatform(platform))));
+                    }
                     entry.Set("m_Automatic", YText.Scalar(automatic ? "1" : "0"));
                 }
             }))
@@ -753,7 +800,7 @@ namespace UnityEditor
 
         public static GraphicsDeviceType[] GetGraphicsAPIs(BuildTarget platform)
         {
-            var key = GraphicsTargetKey(platform);
+            var key = GraphicsTargetKey(platform, "UnityEditor.PlayerSettings.GetGraphicsAPIs");
             var entry = FindTargetEntry(SettingsAssets.ReadBody("ProjectSettings")?.Get("m_BuildTargetGraphicsAPIs"), key);
             if (entry != null && int.TryParse(entry.Get("m_Automatic")?.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var autoVal) && autoVal == 0)
             {
@@ -769,13 +816,16 @@ namespace UnityEditor
                 }
                 return list;
             }
-            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetGraphicsAPIs");
+            NoteUnmeasuredDefault("UnityEditor.PlayerSettings.GetGraphicsAPIs", IsMeasuredBuildTarget(platform));
             return DefaultGraphicsAPIsForPlatform(platform);
         }
 
+        /// <summary>Matches Unity 6000.0.71f1 (tests/projects/playersettingsrest gfxApi.setWhileAuto):
+        /// when no entry exists yet, creates one with m_Automatic = 0; when an entry already exists
+        /// (including m_Automatic = 1), updates m_APIs and preserves its m_Automatic flag.</summary>
         public static void SetGraphicsAPIs(BuildTarget platform, GraphicsDeviceType[] apis)
         {
-            var key = GraphicsTargetKey(platform);
+            var key = GraphicsTargetKey(platform, "UnityEditor.PlayerSettings.SetGraphicsAPIs");
             var hex = EncodeGraphicsAPIs(apis);
             if (!EditProjectSettings("UnityEditor.PlayerSettings.SetGraphicsAPIs", body =>
             {
@@ -850,10 +900,42 @@ namespace UnityEditor
                 set => StoreChecked("UnityEditor.PlayerSettings.Android.useCustomKeystore", "androidUseCustomKeystore", value ? 1 : 0);
             }
 
+            static string CanonicalDir(string path)
+            {
+                var full = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (OperatingSystem.IsMacOS())
+                {
+                    if (full == "/tmp" || full.StartsWith("/tmp/", StringComparison.Ordinal))
+                        full = "/private" + full;
+                    else if (full == "/var" || full.StartsWith("/var/", StringComparison.Ordinal))
+                        full = "/private" + full;
+                }
+                return full;
+            }
+
+            static string NormalizeKeystorePath(string value)
+            {
+                if (string.IsNullOrEmpty(value)) return "";
+                var project = ProjectInfo.ProjectPath;
+                if (!string.IsNullOrEmpty(project) && Path.IsPathRooted(value))
+                {
+                    try
+                    {
+                        var fullProject = CanonicalDir(project);
+                        var fullValue = CanonicalDir(value);
+                        var cmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+                        if (fullValue.StartsWith(fullProject + Path.DirectorySeparatorChar, cmp))
+                            return fullValue.Substring(fullProject.Length + 1).Replace('\\', '/');
+                    }
+                    catch (Exception e) when (e is ArgumentException || e is PathTooLongException || e is NotSupportedException) { }
+                }
+                return value;
+            }
+
             public static string keystoreName
             {
                 get => StoredText("AndroidKeystoreName");
-                set => SaveChecked("UnityEditor.PlayerSettings.Android.keystoreName", "AndroidKeystoreName", value);
+                set => SaveChecked("UnityEditor.PlayerSettings.Android.keystoreName", "AndroidKeystoreName", NormalizeKeystorePath(value));
             }
 
             public static string keystorePass

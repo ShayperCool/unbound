@@ -1,9 +1,16 @@
+{"k":"android.project","v":"arch=ARM64|split=False|minTarget=23|entry=GameActivity|armv9=False|useKs=False|ksName=|ksPass=|kaName=|kaPass=|safeArea=True|fullscreen=True|sdCard=False|tv=False|minDbg=False|minRel=False"}
+{"k":"android.afterSet","v":"arch=ARMv7, ARM64|split=True|minTarget=23|entry=Activity, GameActivity|armv9=True|useKs=True|ksName=my.keystore|ksPass=ks-secret|kaName=my-alias|kaPass=ka-secret|safeArea=False|fullscreen=False|sdCard=True|tv=True|minDbg=True|minRel=True"}
+{"k":"android.keystorePaths","v":"Keys/release.keystore|/tmp/unbound-external.keystore"}
+{"k":"android.nullStrings","v":"|||"}
 {"k":"map.defaults","v":"Standalone=Mono2x,Mono2x,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Disabled,0,False;Android=IL2CPP,IL2CPP,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Minimal,0,True;iPhone=IL2CPP,IL2CPP,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Minimal,1,True;WebGL=IL2CPP,IL2CPP,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Minimal,0,False;Server=Mono2x,Mono2x,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Disabled,0,False"}
 {"k":"map.unknown","v":"defBack=Mono2x|getBack=Mono2x|setBack=EX:ArgumentException|getApi=NET_Standard_2_0|setApi=EX:ArgumentException|getCfg=Release|setCfg=EX:ArgumentException|getGen=OptimizeSpeed|setGen=EX:ArgumentException|getSt=MethodOnly|setSt=EX:ArgumentException|getStrip=Disabled|setStrip=EX:ArgumentException|getArch=0|setArch=EX:ArgumentException|getMobMt=False|setMobMt=EX:ArgumentException"}
-{"k":"map.afterSet","v":"Standalone=IL2CPP,NET_Unity_4_8,Master,OptimizeSize,MethodFileLineNumber,High,2,False;Android=IL2CPP,NET_Standard_2_0,Debug,OptimizeSize,MethodOnly,Medium,0,False;iPhone=IL2CPP,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Minimal,1,False;WebGL=IL2CPP,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Minimal,0,False;Server=Mono2x,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Disabled,0,False"}
+{"k":"map.stripFollowsBackend","v":"Minimal|Disabled"}
+{"k":"map.il2cppCfgIos","v":"Debug"}
+{"k":"map.afterSet","v":"Standalone=IL2CPP,NET_Unity_4_8,Master,OptimizeSize,MethodFileLineNumber,High,2,False;Android=IL2CPP,NET_Standard_2_0,Debug,OptimizeSize,MethodOnly,Medium,0,False;iPhone=IL2CPP,NET_Standard_2_0,Debug,OptimizeSpeed,MethodOnly,Minimal,1,False;WebGL=IL2CPP,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Minimal,0,False;Server=Mono2x,NET_Standard_2_0,Release,OptimizeSpeed,MethodOnly,Disabled,0,False"}
 {"k":"map.groupOverloads","v":"IL2CPP|NET_Unity_4_8|Master|Medium|1|False"}
 {"k":"scalar.project","v":"mt=True|gpuSkin=False|stereo=MultiPass|resDlg=Disabled|useHdr=False|allowHdr=False|supWarn=True|stripMesh=False|bakeCol=False|http=NotAllowed|mipStrip=False|cloudId=|orient=AutoRotation|crashApi=False"}
 {"k":"scalar.afterSet","v":"mt=False|gpuSkin=True|stereo=Instancing|resDlg=Enabled|useHdr=True|allowHdr=True|supWarn=False|stripMesh=True|bakeCol=True|http=AlwaysAllowed|mipStrip=True|cloudId=proj-123|orient=LandscapeLeft|crashApi=True"}
+{"k":"scalar.cloudAppSync","v":"proj-123|proj-123"}
 {"k":"stacktrace.init","v":"Error=ScriptOnly/ScriptOnly|Assert=ScriptOnly/ScriptOnly|Warning=ScriptOnly/ScriptOnly|Log=ScriptOnly/ScriptOnly|Exception=ScriptOnly/ScriptOnly"}
 {"k":"stacktrace.afterSet","v":"Error=ScriptOnly/ScriptOnly|Assert=ScriptOnly/ScriptOnly|Warning=Full/Full|Log=None/None|Exception=ScriptOnly/ScriptOnly"}
 {"k":"batching.defaults","v":"StandaloneWindows64:1,1/True,True|StandaloneOSX:1,1/True,True|StandaloneLinux64:1,1/True,True|Android:1,1/True,True|iOS:1,1/True,True|WebGL:0,1/False,True"}
@@ -14,8 +21,6 @@
 {"k":"gfxApi.defaults","v":"StandaloneWindows64=True:Direct3D11|StandaloneOSX=True:Metal|StandaloneLinux64=True:OpenGLCore,Vulkan|Android=True:Vulkan,OpenGLES3|iOS=True:Metal|WebGL=True:OpenGLES3"}
 {"k":"gfxApi.afterManual","v":"False:OpenGLES3"}
 {"k":"gfxApi.afterAuto","v":"True:Vulkan,OpenGLES3"}
-{"k":"android.project","v":"arch=ARM64|split=False|minTarget=23|entry=GameActivity|armv9=False|useKs=False|ksName=|ksPass=|kaName=|kaPass=|safeArea=True|fullscreen=True|sdCard=False|tv=False|minDbg=False|minRel=False"}
-{"k":"android.afterSet","v":"arch=ARMv7, ARM64|split=True|minTarget=23|entry=Activity, GameActivity|armv9=True|useKs=True|ksName=my.keystore|ksPass=ks-secret|kaName=my-alias|kaPass=ka-secret|safeArea=False|fullscreen=False|sdCard=True|tv=True|minDbg=True|minRel=True"}
-{"k":"android.nullStrings","v":"|||"}
+{"k":"gfxApi.setWhileAuto","v":"Linux=False:Vulkan|Android=True:Vulkan,OpenGLES3"}
 {"k":"playNoSave","v":"True"}
 {"k":"complete","v":true}

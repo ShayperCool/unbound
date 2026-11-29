@@ -122,6 +122,22 @@ namespace UnityEditor
         /// as an empty one.</summary>
         internal static int[] GraphicsApis(string buildTarget)
         {
+            var loaded = SettingsAssets.LoadedBody("ProjectSettings");
+            if (loaded != null)
+            {
+                var seq = loaded.Get("m_BuildTargetGraphicsAPIs");
+                if (seq != null && seq.Kind == YKind.Seq)
+                {
+                    foreach (var entry in seq.Items)
+                    {
+                        if (entry.Kind != YKind.Map || entry.Get("m_BuildTarget")?.Text != buildTarget) continue;
+                        if (entry.Get("m_Automatic")?.Text != "0") return null;
+                        string hex = entry.Get("m_APIs")?.Text ?? "";
+                        return ParseGraphicsApiHex(hex);
+                    }
+                }
+                return null;
+            }
             if (s_GraphicsApis == null)
             {
                 var lists = new Dictionary<string, int[]>(StringComparer.Ordinal);
@@ -136,6 +152,19 @@ namespace UnityEditor
             return s_GraphicsApis.TryGetValue(buildTarget, out var apis) ? apis : null;
         }
 
+        static int[] ParseGraphicsApiHex(string hex)
+        {
+            if (hex.Length % 8 != 0) return Array.Empty<int>();
+            var apis = new int[hex.Length / 8];
+            try
+            {
+                for (int i = 0; i < apis.Length; i++)
+                    apis[i] = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(Convert.FromHexString(hex.Substring(i * 8, 8)));
+            }
+            catch (FormatException) { return Array.Empty<int>(); }
+            return apis;
+        }
+
         static void ReadGraphicsApis(string text, Dictionary<string, int[]> into)
         {
             var section = Regex.Match(text, @"^  m_BuildTargetGraphicsAPIs:\s*\n((?:  - .*\n|    .*\n)*)", RegexOptions.Multiline);
@@ -144,11 +173,7 @@ namespace UnityEditor
                          @"^  - m_BuildTarget: (\w+)\s*\n    m_APIs: ([0-9a-fA-F]*)\s*\n    m_Automatic: (\d+)", RegexOptions.Multiline))
             {
                 if (entry.Groups[3].Value != "0") continue;
-                string hex = entry.Groups[2].Value;
-                var apis = new int[hex.Length % 8 == 0 ? hex.Length / 8 : 0];
-                for (int i = 0; i < apis.Length; i++)
-                    apis[i] = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(Convert.FromHexString(hex.Substring(i * 8, 8)));
-                into.TryAdd(entry.Groups[1].Value, apis);
+                into.TryAdd(entry.Groups[1].Value, ParseGraphicsApiHex(entry.Groups[2].Value));
             }
         }
     }
