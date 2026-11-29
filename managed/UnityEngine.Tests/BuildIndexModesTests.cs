@@ -213,6 +213,16 @@ namespace UnityEngine.Tests
             finally { Close(runner, third); }
         });
 
+        sealed class WarningCapture : ILogHandler
+        {
+            internal readonly List<string> Warnings = new List<string>();
+            public void LogException(Exception exception, Object context) { }
+            public void LogFormat(LogType type, Object context, string format, params object[] args)
+            {
+                if (type == LogType.Warning) Warnings.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args));
+            }
+        }
+
         [Fact]
         public void DirectPlaysListIsTheOneTheStartsEditorCodeLeaves() =>
             WithList(true, new List<EditorBuildSettingsScene> { Entry(Base, BaseGuid, true) }, () =>
@@ -224,12 +234,17 @@ namespace UnityEngine.Tests
                     if (change == PlayModeStateChange.ExitingEditMode)
                         EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(Second, true), new EditorBuildSettingsScene(Base, true) };
                 };
+                var prevLog = Debug.unityLogger.logHandler;
+                var logs = new WarningCapture();
+                Debug.unityLogger.logHandler = logs;
                 EditorApplication.playModeStateChanged += set;
                 try
                 {
                     Assert.Equal(0, scene.BuildIndex);
                     EditorInitialization.BeforePlayMode();
                     Assert.True(EditorSession.IsPlaying);
+                    Assert.DoesNotContain(logs.Warnings, w => w.Contains("Virtual-player scene restoration", StringComparison.Ordinal));
+                    Assert.False(EditorSession.TakeDirectPlayReload(out _, out _));
                     Assert.Equal("," + Second + "," + Base + ",", Paths());
                     Assert.Equal(1, scene.BuildIndex);
                     Assert.Equal(0, SceneUtility.GetBuildIndexByScenePath("Second"));
@@ -237,6 +252,7 @@ namespace UnityEngine.Tests
                 finally
                 {
                     EditorApplication.playModeStateChanged -= set;
+                    Debug.unityLogger.logHandler = prevLog;
                     Close(scene);
                 }
             });

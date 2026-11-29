@@ -878,6 +878,92 @@ namespace UnityEngine.Tests
                 try { System.IO.Directory.Delete(tempProject, true); } catch { }
             }
         }
+
+        sealed class WarningCapture : ILogHandler
+        {
+            internal readonly List<string> Warnings = new List<string>();
+            public void LogException(Exception exception, Object context) { }
+            public void LogFormat(LogType type, Object context, string format, params object[] args)
+            {
+                if (type == LogType.Warning) Warnings.Add(string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args));
+            }
+        }
+
+        [Fact]
+        public void EndEditModeStart_NullStartScene_WithMultipleLoadedScenes_DoesNotWarnOrStageReloadOrTearDownRoots()
+        {
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            var prevLog = Debug.unityLogger.logHandler;
+            var originalReader = SceneLoader.DocumentReader;
+            string tempProject = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-null-start-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(tempProject, "Assets", "Scenes"));
+            string relA = "Assets/Scenes/ExistingA.unity";
+            string relB = "Assets/Scenes/ExistingB.unity";
+            string relMissing = "Assets/Scenes/MissingOnDisk.unity";
+            System.IO.File.WriteAllText(System.IO.Path.Combine(tempProject, relA), "%YAML 1.1\n");
+            System.IO.File.WriteAllText(System.IO.Path.Combine(tempProject, relB), "%YAML 1.1\n");
+            var logs = new WarningCapture();
+            GameObject missingCaseRoot = null;
+            GameObject existingRootA = null;
+            GameObject existingRootB = null;
+            try
+            {
+                ProjectInfo.ProjectPath = tempProject;
+                VirtualPlayerActivation.Configure(null);
+                EditorSession.ClearVirtualPlayerEditScenes();
+                EditorSession.StartedInEditMode = false;
+                SceneLoader.DocumentReader = _ => new List<YDocument>();
+                Debug.unityLogger.logHandler = logs;
+
+                // Case 1: 2+ loaded scenes where one scene file does not exist on disk (as in BuildIndexModesTests).
+                EditorSession.IsPlaying = false;
+                SceneRegistry.ClearPlayModeScenes();
+                var untitled = UnityEngine.SceneManagement.SceneManagerInternal.PrepareUntitledPlayModeScene();
+                var missingScene = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relMissing);
+                missingCaseRoot = new GameObject("KeptInMissingCase");
+                SceneRegistry.MoveToScene(missingCaseRoot, missingScene);
+                Assert.True(SceneRegistry.Loaded.Count >= 2);
+                EditorSession.EndEditModeStart(null);
+                Assert.Empty(logs.Warnings);
+                Assert.False(EditorSession.TakeDirectPlayReload(out _, out _));
+                Assert.False(missingCaseRoot.m_Destroyed);
+                Assert.Contains(missingCaseRoot, missingScene.Roots);
+
+                // Case 2: 2+ loaded scenes whose files exist on disk — must neither stage a reload nor tear down roots.
+                EditorSession.IsPlaying = false;
+                SceneRegistry.ClearPlayModeScenes();
+                var sceneA = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relA);
+                var sceneB = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relB);
+                existingRootA = new GameObject("KeptRootA");
+                SceneRegistry.MoveToScene(existingRootA, sceneA);
+                existingRootB = new GameObject("KeptRootB");
+                SceneRegistry.MoveToScene(existingRootB, sceneB);
+                Assert.True(SceneRegistry.Loaded.Count >= 2);
+                EditorSession.EndEditModeStart(null);
+                Assert.Empty(logs.Warnings);
+                Assert.False(EditorSession.TakeDirectPlayReload(out _, out _));
+                Assert.False(existingRootA.m_Destroyed);
+                Assert.False(existingRootB.m_Destroyed);
+                Assert.Contains(existingRootA, sceneA.Roots);
+                Assert.Contains(existingRootB, sceneB.Roots);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevLog;
+                SceneLoader.DocumentReader = originalReader;
+                if (missingCaseRoot != null) Object.DestroyImmediate(missingCaseRoot);
+                if (existingRootA != null) Object.DestroyImmediate(existingRootA);
+                if (existingRootB != null) Object.DestroyImmediate(existingRootB);
+                SceneRegistry.ClearPlayModeScenes();
+                EditorSession.ClearVirtualPlayerEditScenes();
+                ProjectInfo.ProjectPath = prevProjectPath;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSession.IsPlaying = wasPlaying;
+                try { System.IO.Directory.Delete(tempProject, true); } catch { }
+            }
+        }
     }
     public sealed class ChangeData : ScriptableObject
     {
