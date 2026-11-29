@@ -187,6 +187,51 @@ pub fn shadowmask(
     dilate(&out, &marks, b.used, b.width, b.height, padding, filtered)
 }
 
+/// The extracted ambient occlusion image of a lightmap (`LightingSettings.extractAO`,
+/// `Lightmap-N_ao.exr`, matches the Unity 6000.0.71f1 Editor, tests/projects/bakedbuffers
+/// `AoExtract*`): each texel's ambient occlusion raised to 1 via [`composite::ao_power`],
+/// optionally denoised and filtered as the ambient occlusion target is (`filtered`), and dilated
+/// over invalid texels and `padding` rings around charts. Seam stitching runs on the returned
+/// buffer before [`finish_extracted_ao`].
+pub fn extracted_ao_dilated(
+    b: &Buffers,
+    ambient_occlusion: &[f32],
+    backface_tolerance: f32,
+    padding: u32,
+    filtered: Option<(PartFiltering, &Post)>,
+) -> Result<Vec<[f32; 4]>> {
+    let mut ao: Vec<[f32; 4]> = ambient_occlusion
+        .iter()
+        .map(|&v| {
+            let a = composite::ao_power(v, 1.0);
+            [a, a, a, 1.0]
+        })
+        .collect();
+    let marks = markers(b, backface_tolerance, &ao);
+    for (texel, &mark) in ao.iter_mut().zip(&marks) {
+        texel[3] = mark;
+    }
+    if let Some((with, post)) = filtered {
+        composite::process(&mut ao, with, post)?;
+    }
+    Ok(dilate::fill(ao, b.used, b.width, b.height, padding))
+}
+
+/// Completes an extracted ambient occlusion image after seam stitching: clears untouched
+/// background texels (`w == 0`), fills them from the halved pyramid (`fill_background`), and
+/// writes the final RGBA layout `[1, 1, 1, ao]`.
+pub fn finish_extracted_ao(image: &mut [[f32; 4]], width: usize, height: usize) {
+    for texel in image.iter_mut() {
+        if texel[3] == 0.0 {
+            *texel = [0.0; 4];
+        }
+    }
+    fill_background(image, width, height);
+    for texel in image.iter_mut() {
+        *texel = [1.0, 1.0, 1.0, texel[0]];
+    }
+}
+
 /// The fill of a four-channel image: its first three channels and its fourth apart (each with
 /// the markers as its weights), each first processed as `process` says where given.
 fn dilate(
@@ -590,5 +635,33 @@ mod tests {
         // Unfiltered, the texels keep their own.
         let plain = shadowmask(&b, &mask, 0.9, 0, None).unwrap();
         assert_eq!(plain[0], [1.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn extracted_ao_applies_power_one_fills_background_and_swizzles_to_alpha() {
+        let used = [true, false, false, false];
+        let b = Buffers {
+            width: 2,
+            height: 2,
+            used: &used,
+            validity: Some(&[0.0; 4]),
+            direct: &[[0.0; 4]; 4],
+            indirect: None,
+            environment: None,
+        };
+        let raw_ao = [45.0 / 64.0, 0.0, 0.0, 0.0];
+        let mut out = extracted_ao_dilated(&b, &raw_ao, 0.9, 0, None).unwrap();
+        let expected = composite::ao_power(45.0 / 64.0, 1.0);
+        // Before finish: used texel holds [ao, ao, ao, 1], unused holds weight 0.
+        assert!((out[0][0] - expected).abs() < 1e-6);
+        assert_eq!(out[0][3], 1.0);
+        assert_eq!(out[3][3], 0.0);
+
+        finish_extracted_ao(&mut out, 2, 2);
+        // After finish: background pyramid fills every texel and final layout is [1, 1, 1, ao].
+        for texel in &out {
+            assert_eq!([texel[0], texel[1], texel[2]], [1.0, 1.0, 1.0]);
+            assert!((texel[3] - expected).abs() < 1e-6, "{out:?}");
+        }
     }
 }

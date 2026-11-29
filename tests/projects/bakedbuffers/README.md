@@ -297,7 +297,19 @@ from their first surface on whatever the Min Bounces.
   ambient occlusion multiplied, filtered or not); `AoNoBounce`: Max Bounces 0 (with ambient
   occlusion on, the texels' rays are still sent: the ambient occlusion and the back faces they
   meet are as with bounces, the indirect light none; under a sky with light it is said and not
-  written: whether the sky's light then reaches the texels is not measured).
+  written: whether the sky's light then reaches the texels is not measured). `AoExtract`,
+  `AoExtractAuto`, `AoExtractAtrous`, `AoExtractDirectional`, `AoExtractShadowmask`,
+  `AoExtractCompressed`, `AoExtractZeroExponents`: `Extract Ambient Occlusion` enabled (`ao` on,
+  `extractAO` on) unfiltered, under Auto filtering, under an Advanced A-Trous AO filter, with
+  directional lightmaps, in Shadowmask mode, with normal lightmap compression, and with zero AO
+  exponents (`aoExponentIndirect = 0`, `aoExponentDirect = 0`) under Auto filtering. Each writes
+  `Lightmap-N_ao.exr` (32-bit float RGBA ZIP EXR with `RGB = 1` and `A` holding the extracted AO
+  processed with `ao_power(..., 1.0)`, AO-target filtering/denoising, dilation, seam stitching,
+  and background fill, even when both exponents are zero), imports it as `Default` / `Alpha8`
+  (`aniso: 3`, `streamingMipmaps: 0`, `alphaUsage: 1`, compression following
+  `lightmapCompression`), and lists it in `LightingData.asset` `m_AOTextures` right after
+  `m_Lightmaps` and before `m_BakedReflectionProbeCubemaps`, while leaving
+  `Lightmap-N_comp_light.exr`, `_comp_dir.png` and `_comp_shadowmask.png` unchanged.
 - `ShadowmaskNone`, `ShadowmaskUnstitched` (the coloured scene, Shadowmask Lighting Mode):
   a baked sun alone (no mixed light on a shadowmask channel: no shadowmask image is written, and
   `m_ShadowMask` is null), and mixed and baked lights with `EditorSettings.shadowmaskStitching`
@@ -457,8 +469,7 @@ than 2 (the runner refuses another Backface Tolerance), the OptiX denoiser (the 
 it only on Windows), the Editor's denoiser on macOS (another build of the library, on another
 processor), the texels beyond the padding; of the filters: the A-Trous filter with 4 x 4 samples a texel (only 2 x
 2 measured; it reads each texel's first sample's normal), charts reaching the lightmap's border, filter radii
-and sigmas other than those above; of ambient occlusion: Extract Ambient Occlusion (said and not
-written), and its buffer of lower-LOD renderers (said).
+and sigmas other than those above; of ambient occlusion: its buffer of lower-LOD renderers (said).
 
 `residuals.json` names the known differences, each with the exact text the comparison gives it
 (another text, or none, fails the run); the lightmap made of a buffer with a residual differs

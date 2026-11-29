@@ -332,17 +332,16 @@ namespace UnityEngine.Tests
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.filteringMode = LightingSettings.FilterMode.None;
                     Assert.Null(RealtimeGI.Filtering(environment));
-                    // Ambient occlusion is made across all Lighting Modes and Advanced targets
-                    // (Gaussian, A-Trous, Open Image Denoise; tests/projects/bakedbuffers Ao*):
-                    // OptiX / Radeon Pro on the AO target still decline when AO is enabled, and
-                    // Extract Ambient Occlusion is not made yet.
+                    // Ambient occlusion (including Extract Ambient Occlusion) is made across all Lighting Modes
+                    // and Advanced targets (Gaussian, A-Trous, Open Image Denoise; tests/projects/bakedbuffers Ao*):
+                    // OptiX / Radeon Pro on the AO target still decline when AO is enabled.
                     environment.ao = true;
                     environment.aoExponentIndirect = 2.5f;
                     environment.aoExponentDirect = 0.7f;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
-                    Assert.Equal("{\"indirectExponent\":2.5,\"directExponent\":0.7,\"filtering\":null}", Json(RealtimeGI.AmbientOcclusion(environment)));
+                    Assert.Equal("{\"indirectExponent\":2.5,\"directExponent\":0.7,\"extract\":false,\"filtering\":null}", Json(RealtimeGI.AmbientOcclusion(environment)));
                     environment.filteringMode = LightingSettings.FilterMode.Auto;
-                    Assert.Equal("{\"indirectExponent\":2.5,\"directExponent\":0.7,\"filtering\":{\"denoise\":true,\"filter\":{\"gaussian\":1}}}", Json(RealtimeGI.AmbientOcclusion(environment)));
+                    Assert.Equal("{\"indirectExponent\":2.5,\"directExponent\":0.7,\"extract\":false,\"filtering\":{\"denoise\":true,\"filter\":{\"gaussian\":1}}}", Json(RealtimeGI.AmbientOcclusion(environment)));
                     environment.filteringMode = LightingSettings.FilterMode.Advanced;
                     environment.denoiserTypeDirect = environment.denoiserTypeIndirect = LightingSettings.DenoiserType.None;
                     environment.denoiserTypeAO = LightingSettings.DenoiserType.None;
@@ -365,7 +364,26 @@ namespace UnityEngine.Tests
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.mixedBakeMode = MixedLightingMode.IndirectOnly;
                     environment.extractAO = true;
-                    Assert.Contains("Extract Ambient Occlusion", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Equal("{\"indirectExponent\":2.5,\"directExponent\":0.7,\"extract\":true,\"filtering\":null}", Json(RealtimeGI.AmbientOcclusion(environment)));
+                    // Extracting AO denoises with Open Image Denoise even when both exponents are 0.
+                    environment.filteringMode = LightingSettings.FilterMode.Advanced;
+                    environment.denoiserTypeDirect = environment.denoiserTypeIndirect = LightingSettings.DenoiserType.None;
+                    environment.denoiserTypeAO = LightingSettings.DenoiserType.OpenImage;
+                    environment.aoExponentIndirect = 0f;
+                    environment.aoExponentDirect = 0f;
+                    var prevUnavailable = RealtimeGI.DenoiserUnavailable;
+                    try
+                    {
+                        RealtimeGI.DenoiserUnavailable = () => "missing-oidn";
+                        Assert.Contains("missing-oidn", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    }
+                    finally { RealtimeGI.DenoiserUnavailable = prevUnavailable; }
+                    environment.filteringMode = LightingSettings.FilterMode.None;
+                    environment.denoiserTypeAO = LightingSettings.DenoiserType.None;
+                    environment.aoExponentIndirect = 1f;
+                    Assert.False(RealtimeGI.Stale(0, RealtimeGI.AoImageSuffix, 1, 0, 0, 1));
+                    Assert.True(RealtimeGI.Stale(0, RealtimeGI.AoImageSuffix, 1, 0, 0, 0));
                     environment.ao = false;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.extractAO = false;

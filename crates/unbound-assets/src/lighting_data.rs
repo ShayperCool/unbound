@@ -147,6 +147,9 @@ pub struct Environment {
 pub struct Baked {
     /// Each lightmap's images, in order.
     pub lightmaps: Vec<LightmapImages>,
+    /// Extracted ambient occlusion images (`Lightmap-N_ao.exr`), in lightmap order, where
+    /// `LightingSettings.extractAO` is enabled.
+    pub ao_textures: Vec<[u8; 16]>,
     /// The renderers with a lightmap, in the bake's order.
     pub renderers: Vec<LightmappedRenderer>,
     /// The bake's lights, in its order.
@@ -307,6 +310,18 @@ pub fn baked(environment: &Environment, baked: &Baked) -> Result<Vec<u8>> {
         lightmaps.push(entry);
     }
     set(&mut data, "m_Lightmaps", Value::Seq(lightmaps))?;
+    // Extracted ambient occlusion textures follow the lightmaps' images and precede the
+    // reflection cubemap (tests/projects/bakedbuffers AoExtract*).
+    let mut ao_textures = Vec::with_capacity(baked.ao_textures.len());
+    for &guid in &baked.ao_textures {
+        externals.push(ExternalFile {
+            guid,
+            kind: ASSET_FILE,
+            path: String::new(),
+        });
+        ao_textures.push(pptr(externals.len() as i32, TEXTURE_PATH_ID));
+    }
+    set(&mut data, "m_AOTextures", Value::Seq(ao_textures))?;
     let mut renderers = Vec::new();
     let mut renderer_ids = Vec::new();
     for r in &baked.renderers {
@@ -681,6 +696,7 @@ mod tests {
                         shadowmask: Some([6; 16]),
                     },
                 ],
+                ao_textures: Vec::new(),
                 renderers: vec![
                     LightmappedRenderer {
                         file_id: 1161936178,
@@ -933,5 +949,52 @@ mod tests {
             let written = documents.iter().find(|d| d.class_id == 258).unwrap();
             assert_eq!(json(&written.body), want, "{scene}");
         }
+    }
+
+    #[test]
+    fn extracted_ao_textures_follow_lightmaps_and_precede_reflections() {
+        let scene_guid = [0x11; 16];
+        let light_guid = [0x22; 16];
+        let dir_guid = [0x33; 16];
+        let ao_guid = [0x44; 16];
+        let refl_guid = [0x55; 16];
+        let made = baked(
+            &Environment {
+                unity_version: "6000.0.71f1".into(),
+                scene_guid,
+                lightmaps_mode: 1,
+                ambient_probe: [0.0; 27],
+                reflection_guid: Some(refl_guid),
+            },
+            &Baked {
+                lightmaps: vec![LightmapImages {
+                    light: light_guid,
+                    directions: Some(dir_guid),
+                    shadowmask: None,
+                }],
+                ao_textures: vec![ao_guid],
+                ..Baked::default()
+            },
+        )
+        .unwrap();
+        let externals = serialized_writer::raw_externals(&made).unwrap();
+        assert_eq!(
+            externals.iter().map(|e| e.guid[0]).collect::<Vec<_>>(),
+            [0x11, 0x22, 0x33, 0x44, 0x55]
+        );
+        let file = SerializedFile::parse(&made).unwrap();
+        let data = file.read(LIGHTING_DATA_PATH_ID).unwrap();
+        let ao = data.get("m_AOTextures").unwrap().as_seq().unwrap();
+        assert_eq!(ao.len(), 1);
+        assert_eq!(ao[0].get("m_FileID").unwrap().as_str(), Some("4"));
+        assert_eq!(ao[0].get("m_PathID").unwrap().as_str(), Some("2800000"));
+        let refl = data
+            .get("m_BakedReflectionProbeCubemaps")
+            .unwrap()
+            .as_seq()
+            .unwrap();
+        assert_eq!(refl.len(), 1);
+        assert_eq!(refl[0].get("m_FileID").unwrap().as_str(), Some("5"));
+        assert_eq!(refl[0].get("m_PathID").unwrap().as_str(), Some("8900000"));
     }
 }

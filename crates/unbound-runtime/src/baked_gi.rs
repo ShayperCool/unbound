@@ -91,13 +91,16 @@ fn default_indirect_scale() -> f32 {
     1.0
 }
 
-/// The ambient occlusion: the indirect and the direct light's exponents, and how the ambient
-/// occlusion target is denoised and filtered (read where the lightmaps are filtered).
+/// The ambient occlusion: the indirect and the direct light's exponents, whether to extract
+/// ambient occlusion into its own texture (`Lightmap-N_ao.exr`), and how the ambient occlusion
+/// target is denoised and filtered (read where the lightmaps are filtered).
 #[derive(serde::Deserialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 struct AmbientOcclusionData {
     indirect_exponent: f32,
     direct_exponent: f32,
+    #[serde(default)]
+    extract: bool,
     #[serde(default)]
     filtering: Option<PartFilteringData>,
 }
@@ -693,10 +696,12 @@ struct Buffers<'a> {
     folder: Option<&'a Path>,
     lightmaps: Vec<Json>,
     /// The lightmaps' images (EXR, base64), when asked for, and their directions' and
-    /// shadowmasks' (PNG, base64) where the bake makes them.
+    /// shadowmasks' (PNG, base64) and extracted ambient occlusion (EXR, base64) where the bake
+    /// makes them.
     images: Option<Vec<String>>,
     directions: Vec<String>,
     shadowmasks: Vec<String>,
+    ao_textures: Vec<String>,
 }
 
 impl<'a> Buffers<'a> {
@@ -737,6 +742,7 @@ impl<'a> Buffers<'a> {
                 images,
                 directions: Vec::new(),
                 shadowmasks: Vec::new(),
+                ao_textures: Vec::new(),
             });
         };
         std::fs::create_dir_all(folder)
@@ -769,6 +775,7 @@ impl<'a> Buffers<'a> {
             images,
             directions: Vec::new(),
             shadowmasks: Vec::new(),
+            ao_textures: Vec::new(),
         })
     }
 
@@ -947,6 +954,7 @@ impl<'a> Buffers<'a> {
             indirect: f.indirect.part(),
         });
         // (Ambient occlusion only where the indirect light, which holds its buffer, is baked.)
+        let extract_ao = ambient_occlusion.is_some_and(|ao| ao.extract && bounced.is_some());
         let ambient_occlusion =
             ambient_occlusion
                 .filter(|_| bounced.is_some())
@@ -960,7 +968,9 @@ impl<'a> Buffers<'a> {
         let denoises = filtering.is_some_and(|f| f.denoises())
             || ambient_occlusion.is_some_and(|ao| {
                 ao.with.denoise
-                    && (ao.indirect_exponent > f32::EPSILON || ao.direct_exponent > f32::EPSILON)
+                    && (extract_ao
+                        || ao.indirect_exponent > f32::EPSILON
+                        || ao.direct_exponent > f32::EPSILON)
             });
         let denoiser =
             match denoises.then_some(()) {
@@ -1076,6 +1086,23 @@ impl<'a> Buffers<'a> {
                 }
                 self.shadowmasks.push(png(&image));
             }
+            if extract_ao && let (Some(ao_cfg), Some(bounced)) = (ambient_occlusion, bounced) {
+                let mut image = images::extracted_ao_dilated(
+                    &made,
+                    &bounced.ambient_occlusion,
+                    backface_tolerance,
+                    padding,
+                    filtering.map(|_| (ao_cfg.with, &post)),
+                )?;
+                for (pairs, scale_offset) in stitched {
+                    seams::stitch(&mut image, g.width, g.height, pairs, *scale_offset, 3, 1.0);
+                }
+                images::finish_extracted_ao(&mut image, g.width, g.height);
+                self.ao_textures.push(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(lightmap_image(g.width, g.height, &image)),
+                );
+            }
         }
         self.write(
             format!("lightmap{index}.f32"),
@@ -1101,7 +1128,7 @@ impl<'a> Buffers<'a> {
         lights: Json,
         indirect: Json,
         probes: Json,
-    ) -> Result<Option<(Vec<String>, Vec<String>, Vec<String>)>> {
+    ) -> Result<Option<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)>> {
         self.write(
             Self::DESCRIPTION.into(),
             serde_json::to_vec_pretty(&json!({
@@ -1109,7 +1136,9 @@ impl<'a> Buffers<'a> {
                 "probes": probes,
             }))?,
         )?;
-        Ok(self.images.map(|i| (i, self.directions, self.shadowmasks)))
+        Ok(self
+            .images
+            .map(|i| (i, self.directions, self.shadowmasks, self.ao_textures)))
     }
 }
 
@@ -1735,6 +1764,7 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
         "images": images.as_ref().map(|i| &i.0),
         "directionImages": images.as_ref().map(|i| &i.1),
         "shadowmaskImages": images.as_ref().map(|i| &i.2),
+        "aoImages": images.as_ref().map(|i| &i.3),
         "lights": light_outputs,
         "lightProbes": light_probes,
     }))
@@ -1872,10 +1902,13 @@ pub struct LightingDataRequest {
     lightmaps_mode: i32,
     ambient_probe: Vec<f32>,
     reflection_guid: Option<String>,
-    /// A bake with baked GI: its lightmaps' images (their GUIDs), its lightmapped renderers
+    /// A bake with baked GI: its lightmaps' images (their GUIDs), its extracted ambient
+    /// occlusion textures (where Extract Ambient Occlusion is on), its lightmapped renderers
     /// and its lights (as the bake's reply gives them).
     #[serde(default)]
     lightmaps: Vec<LightmapImagesData>,
+    #[serde(default)]
+    ao_textures: Vec<String>,
     #[serde(default)]
     renderers: Vec<LightmappedRendererData>,
     #[serde(default)]
@@ -1973,6 +2006,11 @@ pub fn lighting_data_file(request: LightingDataRequest) -> Result<Json> {
                     shadowmask: guid(&images.shadowmask)?,
                 })
             })
+            .collect::<Result<_>>()?,
+        ao_textures: request
+            .ao_textures
+            .iter()
+            .map(|g| lighting_data::guid_bytes(g))
             .collect::<Result<_>>()?,
         renderers: request
             .renderers
@@ -3184,10 +3222,11 @@ mod tests {
                 filter: None,
             },
         });
-        let ao_with = |indirect_exponent, direct_exponent| {
+        let ao_with = |indirect_exponent, direct_exponent, extract| {
             Some(AmbientOcclusionData {
                 indirect_exponent,
                 direct_exponent,
+                extract,
                 filtering: Some(PartFilteringData {
                     denoise: true,
                     filter: None,
@@ -3213,9 +3252,10 @@ mod tests {
                 || anyhow::bail!("denoiser unavailable"),
             )
         };
-        assert!(run(ao_with(0.0, 0.0)).is_ok());
-        assert!(run(ao_with(0.0, 0.5)).is_err());
-        assert!(run(ao_with(0.5, 0.0)).is_err());
+        assert!(run(ao_with(0.0, 0.0, false)).is_ok());
+        assert!(run(ao_with(0.0, 0.0, true)).is_err());
+        assert!(run(ao_with(0.0, 0.5, false)).is_err());
+        assert!(run(ao_with(0.5, 0.0, false)).is_err());
     }
 
     #[test]
