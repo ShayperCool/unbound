@@ -199,19 +199,17 @@ namespace Unbound.Runtime
             foreach (var raw in text.Split('\n'))
             {
                 if (!tagManagerScalars && Continues(lines, raw, ref quote)) continue;
-                // TagManager has one settings document. Its quoted values can span
-                // physical lines starting with a directive or document prefix.
-                if (!tagManagerScalars || current == null)
+                // TagManager quoted values can start physical lines with percent signs or
+                // dashes. Tagged Unity headers still delimit the settings documents.
+                bool insideTagManager = tagManagerScalars && current != null;
+                if (!insideTagManager && raw.StartsWith("%", StringComparison.Ordinal)) continue;
+                if (raw.StartsWith(insideTagManager ? "--- !u!" : "--- ", StringComparison.Ordinal))
                 {
-                    if (raw.StartsWith("%", StringComparison.Ordinal)) continue;
-                    if (raw.StartsWith("--- ", StringComparison.Ordinal))
-                    {
-                        Flush();
-                        emptyLines = 0;
-                        current = new YTextDocument { Header = raw };
-                        ParseHeader(raw, current);
-                        continue;
-                    }
+                    Flush();
+                    emptyLines = 0;
+                    current = new YTextDocument { Header = raw };
+                    ParseHeader(raw, current);
+                    continue;
                 }
                 if (current == null) continue;
                 if (!tagManagerScalars) Add(lines, raw, ref quote);
