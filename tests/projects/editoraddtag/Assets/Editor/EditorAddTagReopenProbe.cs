@@ -37,6 +37,7 @@ public static class EditorAddTagReopenProbe
             case "dash-read": ReadDashName(); break;
             case "apostrophe-write": WriteApostropheName(); break;
             case "apostrophe-read": ReadApostropheName(); break;
+            case "quoted-markers": RecordQuotedMarkers(); break;
         }
     }
 
@@ -139,6 +140,24 @@ public static class EditorAddTagReopenProbe
             Debug.LogException(error);
             EditorApplication.Exit(1);
         }
+    };
+
+    public static void RecordQuotedMarkers() => EditorApplication.delayCall += () =>
+    {
+        using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
+        var live = InternalEditorUtility.tags;
+        var expected = new[] { "A %B", "With --- !u!78 &42", "Double %Tail", "Following" };
+        var sorting = settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(1);
+        var rendering = settings.FindProperty("m_RenderingLayers");
+        var renderingNames = Enumerable.Range(0, rendering.arraySize).Select(i => rendering.GetArrayElementAtIndex(i).stringValue);
+        Finish(new[] {
+            Encode("tags.serialized", string.Join("|", ReadTags(settings))),
+            Encode("tags.live", string.Join("|", expected.Select(live.Contains))),
+            Encode("sorting.serialized", sorting.FindPropertyRelative("name").stringValue + "|" + sorting.FindPropertyRelative("uniqueID").longValue),
+            Encode("sorting.live", SortingLayer.IDToName(42) + "|" + SortingLayer.NameToID("null")),
+            Encode("rendering.serialized", string.Join("|", renderingNames)),
+            Encode("rendering.live", RenderingLayerMask.RenderingLayerToName(1) + "|" + RenderingLayerMask.NameToRenderingLayer("~")),
+        });
     };
 
     static void Capture()

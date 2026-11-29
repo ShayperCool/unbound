@@ -1,0 +1,7 @@
+  - 'A
+%B'
+  - 'With
+--- !u!78 &42'
+  - "Double
+%Tail"
+  - Following

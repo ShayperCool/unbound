@@ -22,11 +22,15 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'layers': 'EditorAddTagReopenProbe.RecordLayerNames',
             'continuations': 'EditorAddTagReopenProbe.ReadContinuations',
             'dash': 'EditorAddTagReopenProbe.ReadDashName',
-            'apostrophe': 'EditorAddTagReopenProbe.ReadApostropheName'}
+            'apostrophe': 'EditorAddTagReopenProbe.ReadApostropheName',
+            'quoted-markers': 'EditorAddTagReopenProbe.RecordQuotedMarkers'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
            'apostrophe': 'EditorAddTagReopenProbe.WriteApostropheName'}
+
+COLD_READS = ('layers', 'quoted-markers')
+TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt'}
 
 
 def verify_method(root, method):
@@ -57,10 +61,10 @@ def verify_profile(root, profile):
 
 def assemble_editor_session(root, profile):
     project = value_probe.assemble(PROBE, root, BASE)
-    if profile in ('layers', 'continuations', 'dash', 'apostrophe'):
+    if profile in ('layers', 'continuations', 'dash', 'apostrophe', 'quoted-markers'):
         fixture = (PROBE/'Fixtures'/'TagManager.asset').read_bytes()
-        if profile == 'continuations':
-            names = (PROBE/'Fixtures'/'TagContinuations.txt').read_bytes()
+        if profile in TAG_FIXTURES:
+            names = (PROBE/'Fixtures'/TAG_FIXTURES[profile]).read_bytes()
             fixture = fixture.replace(b'  - Ordinary\n', names, 1)
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
@@ -88,20 +92,23 @@ def record_editor_session(root, label, profile):
 def gate_editor_session(profile, label):
     root = value_probe.run_root(PROBE, label)
     project = assemble_editor_session(root, profile)
-    if profile == 'layers':
-        return gate_editor_process(project, root, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': 'layers'})
+    if profile in COLD_READS:
+        result = gate_editor_process(project, root, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': profile})
+        if result == 0 and profile == 'quoted-markers':
+            return check_settings_audit(project, root, profile)
+        return result
     if profile in WRITERS:
         for phase, out in (('write', root/'write'), ('read', root)):
             trigger = phase if profile == 'reopen' else f'{profile}-{phase}'
             if gate_editor_process(project, out, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': trigger}):
                 return 1
-        return check_settings_audit(project, root) if profile == 'reopen' else 0
+        return check_settings_audit(project, root, profile) if profile == 'reopen' else 0
     variable, trigger = ((CYCLE_VARIABLE, 'EDITOR_ADD_TAG_CYCLE_ENGINE') if profile == 'cycle'
                          else (VARIABLE, 'EDITOR_ADD_TAG_ENGINE_EDIT'))
     return gate_editor_process(project, root, profile, variable, {trigger: '1'})
 
 
-def check_settings_audit(project, root):
+def check_settings_audit(project, root, profile):
     report = root/'doctor.json'
     log_path = root/'doctor.log'
     command = [str(value_probe.LAUNCHER), '--kind', 'tool', 'timeout', '120',
@@ -109,13 +116,13 @@ def check_settings_audit(project, root):
     with report.open('w') as output, log_path.open('w') as log:
         code = subprocess.run(command, stdout=output, stderr=log).returncode
     if code:
-        print(f'{PROBE.name} reopen: doctor exit {code}, log {log_path}')
+        print(f'{PROBE.name} {profile}: doctor exit {code}, log {log_path}')
         return 1
     incomplete = json.loads(report.read_text())['projectSettingsFields']['incomplete']
     failures = [row for row in incomplete if row.get('asset') == 'ProjectSettings/TagManager.asset']
     for failure in failures:
         print(json.dumps(failure))
-    print(f'{PROBE.name} reopen: {len(failures)} TagManager audit errors, report {report}')
+    print(f'{PROBE.name} {profile}: {len(failures)} TagManager audit errors, report {report}')
     return int(bool(failures))
 
 
@@ -155,7 +162,7 @@ def main():
         parser.error('record and publish require a profile')
     if args.mode == 'record':
         root = value_probe.run_root(PROBE, args.label).resolve()
-        if args.profile in WRITERS or args.profile == 'layers':
+        if args.profile in WRITERS or args.profile in COLD_READS:
             record_editor_session(root, args.label, args.profile)
         else:
             variable = CYCLE_VARIABLE if args.profile == 'cycle' else VARIABLE
@@ -172,7 +179,7 @@ def main():
             verify_profile(root, args.profile)
         return value_probe.publish(PROBE, args.labels, profile=args.profile)
     results = []
-    for profile in ('edit', 'cycle', 'reopen', 'layers', 'continuations', 'dash', 'apostrophe'):
+    for profile in ('edit', 'cycle', 'reopen', 'layers', 'continuations', 'dash', 'apostrophe', 'quoted-markers'):
         if args.profile in (profile, None):
             results.append(gate_editor_session(profile, f'{args.label}-{profile}'))
     if args.profile in ('play', None):
