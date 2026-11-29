@@ -64,6 +64,11 @@ public static class EditorAddTagReopenProbe
             case "missing-tag-field":
             case "compact-rendering-name":
             case "compact-rendering-boundary":
+            case "compact-rendering-dash-map":
+            case "compact-rendering-padding":
+            case "compact-rendering-comment":
+            case "compact-rendering-blank":
+            case "compact-rendering-block":
             case "tabbed-tag-body":
             case "empty-sorting-map":
             case "tag-body-boundary":
