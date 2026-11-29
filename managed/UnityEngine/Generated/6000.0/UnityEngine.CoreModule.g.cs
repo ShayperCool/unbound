@@ -952,13 +952,6 @@ namespace UnityEngine
         BitDepth10 = 0,
         BitDepth16 = 1,
     }
-    unsafe partial class HelpURLAttribute
-    {
-        [global::Unbound.Stub] internal readonly string m_Url;
-        [global::Unbound.Stub] internal readonly bool m_Dispatcher;
-        [global::Unbound.Stub] internal readonly string m_DispatchingFieldName;
-        [global::Unbound.Stub] internal HelpURLAttribute(string defaultURL, string dispatchingFieldName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.HelpURLAttribute.ctor"); }
-    }
     [global::Unbound.Stub]
     public unsafe partial class HmiPlatform
     {
@@ -1371,7 +1364,6 @@ namespace UnityEngine
     }
     unsafe partial class RenderSettings
     {
-        [global::Unbound.Stub] internal static global::UnityEngine.Object GetRenderSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderSettings.GetRenderSettings"); return default; }
         [global::Unbound.Stub] internal static void Reset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderSettings.Reset"); }
         [global::Unbound.Stub] internal static bool WasUsingAutoEnvironmentBakingWithNonDefaultSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderSettings.WasUsingAutoEnvironmentBakingWithNonDefaultSettings"); return default; }
         [global::System.Obsolete("Use RenderSettings.ambientIntensity instead (UnityUpgradable) -> ambientIntensity")] public static float ambientSkyboxAmount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderSettings.ambientSkyboxAmount"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderSettings.ambientSkyboxAmount"); } }

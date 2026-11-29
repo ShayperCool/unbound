@@ -473,6 +473,22 @@ namespace UnityEditor
             return MiniThumbnail(obj);
         }
 
+        /// <summary>A class's small icon (measured on Unity 6000.0.71f1,
+        /// tests/projects/editorhelpunsupported ap.miniType.*: null for null or non-UnityEngine.Object
+        /// types; walks base classes up to Object/ScriptableObject/MonoBehaviour for a class icon and
+        /// falls back to "DefaultAsset Icon").</summary>
+        public static Texture2D GetMiniTypeThumbnail(Type type)
+        {
+            if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnail"); return null; }
+            if (type == null || !typeof(Object).IsAssignableFrom(type)) return null;
+            for (var t = type; t != null && t != typeof(Object) && t != typeof(ScriptableObject) && t != typeof(MonoBehaviour); t = t.BaseType)
+            {
+                var icon = EditorIcons.OwnClassIcon(t);
+                if (icon != null) return icon;
+            }
+            return EditorIcons.OwnClassIcon(typeof(DefaultAsset));
+        }
+
         internal static Texture2D MiniThumbnail(Object obj)
         {
             if (obj == null) return null;
@@ -579,19 +595,5 @@ namespace UnityEditor
 
         public static void InspectorTitlebar(Object[] targetObjs) =>
             EditorGUI.InspectorTitlebar(GUILayoutUtility.GetRect(GUIContent.none, EditorStyles.inspectorTitlebar), targetObjs);
-    }
-
-    public partial class Help
-    {
-        /// <summary>Whether an object has a reference page: every live object but a DefaultAsset has
-        /// one, its class's or the scripting manual's MonoBehaviour page (matches the Unity
-        /// 6000.0.71f1 Editor with its online documentation, tests/projects/editortitlebar hasHelp,
-        /// hasHelp/more). Unmeasured: [HelpURL] classes, a local documentation module.</summary>
-        public static bool HasHelpForObject(Object obj)
-        {
-            if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.Help.HasHelpForObject"); return false; }
-            // Unity's C#: a DefaultAsset (a folder) has no page name (hasHelp/more).
-            return obj != null && obj is not DefaultAsset;
-        }
     }
 }

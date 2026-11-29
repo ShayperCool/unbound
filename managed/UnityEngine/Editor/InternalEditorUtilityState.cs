@@ -39,6 +39,13 @@ namespace UnityEditorInternal
             return version;
         }
 
+        /// <summary>The release digits and build revision as a <see cref="Version"/>.</summary>
+        public static Version GetUnityVersion()
+        {
+            var version = new Version(GetUnityVersionDigits());
+            return new Version(version.Major, version.Minor, version.Build, GetUnityRevision());
+        }
+
         /// <summary>The release without its stage and build ("6000.0.71").</summary>
         public static string GetUnityVersionDigits()
         {

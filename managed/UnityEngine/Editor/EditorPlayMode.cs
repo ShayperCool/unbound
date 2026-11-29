@@ -35,13 +35,6 @@ namespace UnityEditor
         public static event Action<GameObject[]> pastedGameObjects;
         public static event Action<GameObject[]> duplicatedGameObjects;
     }
-    public static partial class Unsupported
-    {
-        [Unbound.EditorFaithful("retail Editor profile, tests/projects/editorapi")]
-        public static bool IsDeveloperMode() => false;
-        [Unbound.EditorFaithful("retail Editor profile, tests/projects/editorapi")]
-        public static bool IsDeveloperBuild() => false;
-    }
     [ExcludeFromPreset]
     internal partial class PrefabImporter : AssetImporter { public PrefabImporter() { } }
     public sealed partial class ShaderImporter : AssetImporter { public ShaderImporter() { } }
