@@ -294,7 +294,11 @@ namespace UnityEditor
         static MethodInfo[] s_OrderedResult;
 
         /// <summary>Forgets the order (a new editor domain).</summary>
-        internal static void ForgetOrder() => s_OrderedFor = s_OrderedResult = null;
+        internal static void ForgetOrder()
+        {
+            s_OrderedFor = s_OrderedResult = null;
+            UnityEditor.Presets.Preset.ResetDefaultsCache();
+        }
 
         static List<MethodInfo> OrderedUncached(List<MethodInfo> callbacks)
         {
@@ -477,7 +481,10 @@ namespace UnityEditor
                     var native = JsonSerializer.Deserialize<string[]>(Native.Call("startup-new-metas", "{}"));
                     if (native != null) paths.AddRange(native);
                 }
-                catch (Exception) { }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: startup-new-metas failed ({e.Message})");
+                }
             }
             if (s_StartupNewMetas.Count > 0)
             {
@@ -533,7 +540,7 @@ namespace UnityEditor
         /// <summary>Runs an asset's preprocessors once per session, before its import.</summary>
         internal static void EnsurePreprocessed(string path, string kind, string guid = null)
         {
-            if (path == null || !s_Preprocessed.Add(path)) return;
+            if (path == null || s_Preprocessed.Contains(path)) return;
             // A prefab and a text asset have no preprocessor of their own: OnPreprocessAsset alone
             // (a TextScriptImporter's, measured: tests/projects/refreshchanged refresh/events,
             // import/txt/events).
@@ -545,6 +552,7 @@ namespace UnityEditor
             if (kind == "text" && Unbound.Runtime.Native.IsReady && AssetDatabase.ImporterOf(path) != "TextScriptImporter") return;
             if (!HasUserOnPreprocessAsset() && (own == null || Hooks(own).Count == 0) && (kind != "model" || Hooks("OnPreprocessAnimation").Count == 0))
                 return;
+            if (!s_Preprocessed.Add(path)) return;
             Preprocess(path, kind, guid);
             // A text asset's import has no other callback: it ends here, so the next import makes
             // new postprocessors (as every import does: ImportSession).
@@ -563,6 +571,7 @@ namespace UnityEditor
             // (a stub) does not import them.
             var session = Session(path);
             var importer = session.Importer;
+            string scriptedBefore = importer is ScriptedImporter scriptedImporter ? scriptedImporter.SnapshotCustomFields() : null;
             if (importer != null && importSettingsMissing) importer.m_ImportSettingsMissing = true;
             try
             {
@@ -591,8 +600,9 @@ namespace UnityEditor
             if (importer == null) return;
             if (importer.UsesDirtyFlagForWrite)
             {
-                if (EditorUtility.IsDirty(importer) || importer.m_SettingsChanged)
-                    ImporterMeta.Write(importer);
+                bool fieldsChanged = importer is ScriptedImporter afterScripted && afterScripted.SnapshotCustomFields() != scriptedBefore;
+                if (EditorUtility.IsDirty(importer) || importer.m_SettingsChanged || fieldsChanged)
+                    ImporterMeta.Write(importer, forceCustomWrite: fieldsChanged);
                 return;
             }
             if (!importer.m_SettingsChanged || importer.m_Settings == null) return;

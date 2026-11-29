@@ -216,6 +216,7 @@ namespace Unbound.Runtime
             s_Files = null;
             UnityEditor.EditorBuildSettings.Reset();
             UnityEditor.EditorSettings.ResetCachedSettings();
+            UnityEditor.Presets.Preset.ResetDefaultsCache();
             s_ByObject.Clear();
             PlayerSettings.Android.s_BundleVersionCode = 1;
             PlayerSettings.iOS.s_BuildNumber = "1";

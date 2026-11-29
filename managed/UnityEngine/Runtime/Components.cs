@@ -110,7 +110,9 @@ namespace Unbound.Runtime
                         Log.Engine(LogType.Log, $"Changing Transform on a Prefab instance ({go.name}) is not allowed.", go);
                         return null;
                     }
-                    return ReplaceTransform(go);
+                    var rect = ReplaceTransform(go);
+                    beforeLifecycle?.Invoke(rect);
+                    return rect;
                 }
                 Debug.LogError("A GameObject can only contain one 'Transform' component.", go);
                 return null;
