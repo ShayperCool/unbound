@@ -482,7 +482,7 @@ fn flow_balanced(text: &str, tag_manager: bool) -> bool {
                     b'{' | b'[' => {
                         depth += 1;
                         if tag_manager {
-                            collections.push(c);
+                            collections.push((c == b'{').then_some(true));
                         }
                     }
                     b'}' | b']' => {
@@ -497,8 +497,17 @@ fn flow_balanced(text: &str, tag_manager: bool) -> bool {
                 }
                 if tag_manager {
                     match c {
-                        b'{' | b'[' | b',' => scalar_start = true,
-                        b':' if collections.last() == Some(&b'{') => scalar_start = true,
+                        b'{' | b'[' => scalar_start = true,
+                        b',' => {
+                            if let Some(Some(key)) = collections.last_mut() {
+                                *key = true;
+                            }
+                            scalar_start = true;
+                        }
+                        b':' if matches!(collections.last(), Some(Some(true))) => {
+                            *collections.last_mut().unwrap() = Some(false);
+                            scalar_start = true;
+                        }
                         b' ' | b'\t' | b'\n' => {}
                         _ => scalar_start = false,
                     }
@@ -676,6 +685,7 @@ impl Flow<'_> {
             Some(b'[') => {
                 self.pos += 1;
                 let mut items = Vec::new();
+                let mut implicit_items = false;
                 loop {
                     self.skip_ws();
                     match self.chars.get(self.pos) {
@@ -695,7 +705,10 @@ impl Flow<'_> {
                                 bail!("expected a flow sequence item");
                             }
                             let plain = &self.text[start..self.pos];
-                            read_tag_manager_flow_names(plain, &mut items);
+                            let terminal = self.chars.get(self.pos) == Some(&b']');
+                            let count = items.len();
+                            read_tag_manager_flow_names(plain, &mut items, !(terminal && implicit_items));
+                            implicit_items |= items.len() - count > 1;
                         }
                         _ => {
                             let at = self.pos;
@@ -750,7 +763,7 @@ impl Flow<'_> {
     }
 }
 
-fn read_tag_manager_flow_names(plain: &str, items: &mut Vec<Value>) {
+fn read_tag_manager_flow_names(plain: &str, items: &mut Vec<Value>, keep_invalid_slot: bool) {
     let mut name = String::new();
     for line in plain.trim_end_matches([' ', '\t', '\n']).split('\n').map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -762,8 +775,12 @@ fn read_tag_manager_flow_names(plain: &str, items: &mut Vec<Value>) {
                 return;
             }
             items.push(Value::Scalar(line.to_owned()));
-        } else if line.contains(":\t") {
-            items.push(Value::Null);
+        } else if line.contains(":\t") || line.contains(": ") {
+            // A map read as a string has an empty slot. An invalid tail after implicit
+            // items ends the sequence without adding another slot.
+            if keep_invalid_slot {
+                items.push(Value::Null);
+            }
             return;
         } else {
             if !name.is_empty() {
