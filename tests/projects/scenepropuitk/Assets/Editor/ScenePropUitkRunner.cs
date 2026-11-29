@@ -169,6 +169,14 @@ public static class ScenePropUitkRunner
             Emit("esm.unloaded.missing", $"{missingRes}|cb={string.Join(";", cbEvents)}");
 
             cbEvents.Clear();
+            var nonSceneRes = TryEval(() => EditorSceneManager.OpenScene("Assets/Resources/ProbeStyles.uss", OpenSceneMode.AdditiveWithoutLoading));
+            Emit("esm.unloaded.nonScene", $"{nonSceneRes}|cb={string.Join(";", cbEvents)}");
+
+            cbEvents.Clear();
+            var folderRes = TryEval(() => EditorSceneManager.OpenScene("Assets", OpenSceneMode.AdditiveWithoutLoading));
+            Emit("esm.unloaded.folder", $"{folderRes}|cb={string.Join(";", cbEvents)}");
+
+            cbEvents.Clear();
             var dLoaded = EditorSceneManager.OpenScene("Assets/Scenes/OrderD.unity", OpenSceneMode.Additive);
             Emit("esm.unloaded.loadInPlace", $"{dLoaded.handle == d.handle}|loaded={dLoaded.isLoaded}|scenes={SceneNames()}|cb={string.Join(";", cbEvents)}");
         }
@@ -182,6 +190,10 @@ public static class ScenePropUitkRunner
         var sOnly = EditorSceneManager.OpenScene("Assets/Scenes/OrderA.unity", OpenSceneMode.Single);
         var sUnl = EditorSceneManager.OpenScene("Assets/Scenes/OrderD.unity", OpenSceneMode.AdditiveWithoutLoading);
         EditorSceneManager.MoveSceneBefore(sUnl, sOnly);
+        bool markUnl = EditorSceneManager.MarkSceneDirty(sUnl);
+        Emit("esm.unloaded.markDirty", $"{markUnl}|dirty={sUnl.isDirty}");
+        EditorSceneManager.MarkAllScenesDirty();
+        Emit("esm.unloaded.markAllDirty", $"unl={sUnl.isDirty}|loaded={sOnly.isDirty}");
         bool closedLast = EditorSceneManager.CloseScene(sOnly, true);
         Emit("esm.unloaded.closeLastLoaded", $"{closedLast}|active={SceneManager.GetActiveScene().name}|activeLoaded={SceneManager.GetActiveScene().isLoaded}|scenes={SceneNames()}");
         var setup = EditorSceneManager.GetSceneManagerSetup();
@@ -271,6 +283,8 @@ public static class ScenePropUitkRunner
         Emit("sp.exp.nameBoxedType", expNameProp.boxedValue?.GetType().Name ?? "null");
         expNameProp.boxedValue = "custom-boxed-name";
         Emit("sp.exp.nameBoxedSet", expNameProp.stringValue);
+        Emit("sp.exp.boxedWrongType", TryEval(() => { goProp.boxedValue = "not-an-object"; return "ok"; }));
+        Emit("sp.exp.nameBoxedWrongType", TryEval(() => { expNameProp.boxedValue = 123; return "ok"; }));
 
         // DefaultValue fallback when context has no entry
         holder.goRef.defaultValue = defaultGo;

@@ -64,18 +64,48 @@ namespace UnityEngine.Tests
                 EditorSceneManager.MoveSceneAfter(new Scene(a.Handle), default);
                 Assert.Equal(new[] { a, b, c }, Unbound.Runtime.SceneRegistry.Loaded);
 
-                // Unloaded scene at index 0: MarkAllScenesDirty skips it; CloseScene refuses closing the last loaded scene.
+                // Unloaded scene at index 0: MarkSceneDirty returns false; MarkAllScenesDirty skips it; CloseScene refuses closing the last loaded scene.
                 EditorSceneManager.MoveSceneBefore(new Scene(c.Handle), new Scene(a.Handle));
+                Assert.False(EditorSceneManager.MarkSceneDirty(new Scene(c.Handle)));
+                Assert.False(c.IsDirty);
                 EditorSceneManager.MarkAllScenesDirty();
                 Assert.False(c.IsDirty);
                 Assert.True(a.IsDirty);
                 Assert.True(b.IsDirty);
+
+                // SceneAssetExists rejects non-.unity paths, folders, and unrooted paths outside ProjectPath.
+                Assert.False(SceneManagerInternal.SceneAssetExists("Assets"));
+                Assert.False(SceneManagerInternal.SceneAssetExists("Assets/Resources/ProbeStyles.uss"));
+                Assert.False(SceneManagerInternal.SceneAssetExists("NonExistent/DoesNotExist.unity"));
 
                 Assert.True(EditorSceneManager.CloseScene(new Scene(b.Handle), true));
                 Assert.Same(a, Unbound.Runtime.SceneRegistry.Active);
                 Assert.False(EditorSceneManager.CloseScene(new Scene(a.Handle), true));
                 Assert.Same(a, Unbound.Runtime.SceneRegistry.Active);
                 Assert.True(a.IsLoaded);
+
+                // ClearLoadedForSetup in Edit mode preserves DontSaveInEditor roots, fires sceneClosed, and does not fire sceneUnloaded.
+                var keepRoot = new GameObject("DontSaveRoot") { hideFlags = HideFlags.DontSaveInEditor };
+                SceneManager.MoveGameObjectToScene(keepRoot, new Scene(a.Handle));
+                int closedCount = 0;
+                int unloadedCount = 0;
+                EditorSceneManager.SceneClosedCallback onClosed = _ => closedCount++;
+                UnityEngine.Events.UnityAction<Scene> onUnloaded = _ => unloadedCount++;
+                EditorSceneManager.sceneClosed += onClosed;
+                SceneManager.sceneUnloaded += onUnloaded;
+                try
+                {
+                    SceneManagerInternal.ClearLoadedForSetup();
+                    Assert.Equal(1, closedCount);
+                    Assert.Equal(0, unloadedCount);
+                    Assert.True(keepRoot != null);
+                }
+                finally
+                {
+                    EditorSceneManager.sceneClosed -= onClosed;
+                    SceneManager.sceneUnloaded -= onUnloaded;
+                    if (keepRoot != null) Object.DestroyImmediate(keepRoot);
+                }
             }
             finally
             {
@@ -136,7 +166,7 @@ namespace UnityEngine.Tests
                 so.ApplyModifiedPropertiesWithoutUndo();
                 so.Update();
                 Assert.Null(prop.boxedValue);
-                Assert.Throws<ArgumentException>(() => prop.boxedValue = "not-an-object");
+                Assert.Throws<InvalidCastException>(() => prop.boxedValue = "not-an-object");
 
                 var nameProp = prop.FindPropertyRelative("exposedName");
                 Assert.IsType<string>(nameProp.boxedValue);
@@ -144,7 +174,7 @@ namespace UnityEngine.Tests
                 Assert.Equal("boxed-key", nameProp.stringValue);
                 nameProp.boxedValue = null;
                 Assert.Equal("", nameProp.stringValue);
-                Assert.Throws<ArgumentException>(() => nameProp.boxedValue = 123);
+                Assert.Throws<InvalidCastException>(() => nameProp.boxedValue = 123);
 
                 // Fallback to defaultValue when context has no matching key or no context is set.
                 holder.goRef.defaultValue = def;
@@ -212,6 +242,7 @@ namespace UnityEngine.Tests
             Debug.unityLogger.logHandler = capture;
             try
             {
+                Assert.Throws<ArgumentNullException>(() => child.AddStyleSheetPath(null));
                 child.AddStyleSheetPath("");
                 Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message == "Style sheet not found for path \"\"");
                 capture.Entries.Clear();

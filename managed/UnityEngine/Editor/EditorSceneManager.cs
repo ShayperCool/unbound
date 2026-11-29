@@ -405,7 +405,7 @@ namespace UnityEditor.SceneManagement
         {
             if (UnityEngine.Application.isPlaying) throw new InvalidOperationException(PlayModeRefusal);
             var data = scene.Data;
-            if (data == null) return false;
+            if (data == null || !data.IsLoaded) return false;
             data.IsDirty = true;
             sceneDirtied?.Invoke(scene);
             // A change of the scene (measured: tests/projects/scenesave prefab-writes reload.event,
@@ -523,6 +523,7 @@ namespace UnityEditor.SceneManagement
             if (value == null || value.Length == 0) throw new ArgumentException("Scene Manager Setup cannot be empty.", nameof(value));
             Scene active = default;
             bool first = true;
+            bool pendingSingleNote = false;
             foreach (var entry in value)
             {
                 var setup = entry.Setup;
@@ -543,13 +544,22 @@ namespace UnityEditor.SceneManagement
                     }
                     else if (!setup.isLoaded)
                     {
-                        if (first) SceneManagerInternal.ClearLoadedForSetup();
+                        if (first)
+                        {
+                            SceneManagerInternal.ClearLoadedForSetup();
+                            pendingSingleNote = true;
+                        }
                         scene = SceneManagerInternal.OpenPathWithoutLoading(setup.path);
                     }
                     else
                     {
                         scene = SceneManagerInternal.OpenPath(setup.path, !first,
                             documents: entry.Documents, hasDocuments: entry.HasDocuments);
+                        if (pendingSingleNote && scene.isLoaded)
+                        {
+                            EditorSession.NoteSingleSceneOpened();
+                            pendingSingleNote = false;
+                        }
                     }
                 }
                 else
