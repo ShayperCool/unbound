@@ -2393,6 +2393,7 @@
 {"key":"UnityEngine.Accessibility.VisionUtility/@factory","status":"excluded","value":"static"}
 {"key":"UnityEngine.AddComponentMenu/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEngine.Analytics.AnalyticInfoAttribute/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEngine.Analytics.IAnalytic+DataList`1/@factory","status":"excluded","value":"open-generic"}
 {"key":"UnityEngine.AnchoredJoint2D/@factory","status":"factory-null","value":""}
 {"key":"UnityEngine.Android.AndroidApplication/@factory","status":"excluded","value":"static"}
 {"key":"UnityEngine.Android.AndroidConfiguration/@factory","status":"value","value":"class"}
@@ -2466,6 +2467,9 @@
 {"key":"UnityEngine.Networking.PlayerConnection.PlayerConnection/Property/UnityEngine.Networking.PlayerConnection.PlayerConnection/isConnected","status":"value","value":"false"}
 {"key":"UnityEngine.Networking.PlayerConnection.PlayerConnection/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:0"}
 {"key":"UnityEngine.Networking.PlayerConnection.PlayerConnection/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"UnityEngine.Snapping/@factory","status":"excluded","value":"static"}
+{"key":"UnityEngine.TestTools.ExcludeFromCoverageAttribute/@factory","status":"value","value":"class"}
+{"key":"UnityEngine.TestTools.ExcludeFromCoverageAttribute/Property/System.Attribute/TypeId","status":"value","value":"type:UnityEngine.TestTools.ExcludeFromCoverageAttribute"}
 {"key":"UnityEngine.UIElements.BaseField`1+UxmlSerializedData/@factory","status":"excluded","value":"open-generic"}
 {"key":"UnityEngine.UIElements.BindableElement+UxmlSerializedData/@factory","status":"value","value":"class"}
 {"key":"UnityEngine.UIElements.Binding+UxmlSerializedData/@factory","status":"excluded","value":"abstract"}
