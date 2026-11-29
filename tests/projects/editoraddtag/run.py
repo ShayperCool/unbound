@@ -17,6 +17,15 @@ BASE = [(PROBE.parent/'imguiskin', ('Assets/Scenes', 'Assets/Editor')),
 VARIABLE = 'EDITOR_ADD_TAG_OUT'
 CYCLE_VARIABLE = 'EDITOR_ADD_TAG_CYCLE_OUT'
 REOPEN_VARIABLE = 'EDITOR_ADD_TAG_REOPEN_OUT'
+COMPACT_RENDERING_ITEMS = {
+    'compact-rendering-name': b'  - - [First,\n    ]\n',
+    'compact-rendering-boundary': b'  - - [First,\n]\n',
+    'compact-rendering-dash-map': b'  - - First\n    - Nested: Value\n',
+    'compact-rendering-padding': b'  - - First  \n    Second  \n',
+    'compact-rendering-comment': b'  - - First\n  # comment\n  - After\n',
+    'compact-rendering-blank': b'  - - First\n   \n    Second\n',
+    'compact-rendering-block': b'  - - First\n    | # Label: text\n      Body\n',
+}
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
             'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read',
             'layers': 'EditorAddTagReopenProbe.RecordLayerNames',
@@ -45,8 +54,6 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'empty-layer-entries': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'first-tag': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'missing-tag-field': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'compact-rendering-name': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'compact-rendering-boundary': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-tag-body': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'empty-sorting-map': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tag-body-boundary': 'EditorAddTagReopenProbe.RecordSettingsEdits',
@@ -80,6 +87,7 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'tabbed-block-resumed-bare': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-block-resumed-zero': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-block-resumed-header': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+PROFILES.update(dict.fromkeys(COMPACT_RENDERING_ITEMS, 'EditorAddTagReopenProbe.RecordSettingsEdits'))
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -99,12 +107,11 @@ COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
               'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
               'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag', 'missing-tag-field',
-              'compact-rendering-name', 'compact-rendering-boundary',
               'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary', 'sorting-tab-field', 'tabbed-tag-hash',
               'nested-rendering-item', 'sorting-map', 'sorting-map-values', 'sorting-default-removal',
               'block-sorting-maps', 'block-structured-names', 'quoted-sorting-fields', 'numeric-sorting-fields',
               'block-collection-break', 'sorting-tab-name', 'sorting-item-padding', 'quoted-tab-key',
-              'tabbed-block-scalar') + TABBED_BLOCK_BODIES
+              'tabbed-block-scalar') + TABBED_BLOCK_BODIES + tuple(COMPACT_RENDERING_ITEMS)
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -198,10 +205,9 @@ def assemble_editor_session(root, profile):
             fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'  tags:  \n', 1)
         if profile == 'missing-tag-field':
             fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'', 1)
-        if profile in ('compact-rendering-name', 'compact-rendering-boundary'):
-            closer_indent = b'' if profile == 'compact-rendering-boundary' else b'    '
+        if profile in COMPACT_RENDERING_ITEMS:
             fixture = fixture[:fixture.index(b'  tags:\n')] + (
-                b'  m_RenderingLayers:\n  - Default\n  - - [First,\n' + closer_indent + b']\n  - Tail\n'
+                b'  m_RenderingLayers:\n  - Default\n' + COMPACT_RENDERING_ITEMS[profile] + b'  - Tail\n'
                 b'  tags: [Following]\n  m_SortingLayers:\n'
                 b'  - {name: Default, uniqueID: 0, locked: 0}\n'
                 b'  - {name: Later, uniqueID: 42, locked: 0}\n'
