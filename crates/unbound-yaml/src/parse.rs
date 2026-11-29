@@ -153,7 +153,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let physical = self.tag_manager_lines.as_ref().map(|lines| lines[self.pos]);
-            let Some((key, rest)) = split_key(line.text, physical.is_some()) else {
+            let Some((key, raw_value)) = split_key(line.text, physical.is_some()) else {
                 bail!(
                     "line {}: expected `key:` in `{}`",
                     line.number + 1,
@@ -162,11 +162,12 @@ impl<'a> Parser<'a> {
             };
             self.pos += 1;
             let tag_list = physical.is_some() && is_tag_manager_list(&key);
-            let tabbed_list = tag_list && physical.is_some_and(|raw| {
-                raw.trim_start_matches(' ')
-                    .strip_prefix(key.as_str())
-                    .is_some_and(|tail| tail.starts_with(":\t"))
-            });
+            // The decoded key can differ from the spelling on disk. Inspect the byte after
+            // the physical separator, where a trailing tab is still present.
+            let value_start = line.indent + line.text.len() - raw_value.len();
+            let tabbed_list = tag_list
+                && physical.and_then(|raw| raw.as_bytes().get(value_start)) == Some(&b'\t');
+            let rest = raw_value.trim_start();
             if tag_list && (tabbed_list || rest.is_empty()) && self.discard_body_at_list_comment(indent) {
                 map.0.push((key, Value::Seq(Vec::new())));
                 break;
@@ -239,12 +240,6 @@ impl<'a> Parser<'a> {
                     ..line
                 };
                 self.parse_block(column)?
-            } else if self.tag_manager_lines.is_some()
-                && !content.starts_with(['\'', '"'])
-                && content.contains(":\t")
-            {
-                self.pos += 1;
-                Value::Null
             } else {
                 self.pos += 1;
                 if self.tag_manager_lines.is_some() && content.starts_with(['\'', '"']) {
@@ -363,6 +358,12 @@ impl<'a> Parser<'a> {
                 Ok(Value::Scalar(value))
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
+            _ if self.tag_manager_lines.is_some()
+                && sequence_indent.is_some()
+                && rest.contains(":\t") =>
+            {
+                Ok(Value::Null)
+            }
             _ => Ok(self.parse_plain_value(rest.to_owned(), parent_indent, sequence_indent)),
         }
     }
@@ -470,21 +471,21 @@ fn is_tag_manager_list(key: &str) -> bool {
     matches!(key, "tags" | "layers" | "m_SortingLayers" | "m_RenderingLayers")
 }
 
-/// `key: value` or `key:`; quoted keys are unquoted. Plain scalars on a mapping line never start
-/// with a flow or quote character, so the first `: ` outside quotes ends the key.
+/// A decoded key and the slice immediately after its separator. The value's leading whitespace
+/// remains available to the TagManager reader.
 fn split_key(text: &str, tab_separator: bool) -> Option<(String, &str)> {
     let bytes = text.as_bytes();
     if bytes[0] == b'\'' || bytes[0] == b'"' {
         let (key, end) = read_quoted(text, 0, bytes[0], false).ok()?;
         let rest = text[end..].trim_start();
         let rest = rest.strip_prefix(':')?;
-        return Some((key, rest.trim_start()));
+        return Some((key, rest));
     }
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b':' && (i + 1 == bytes.len() || bytes[i + 1] == b' '
             || (tab_separator && bytes[i + 1] == b'\t')) {
-            return Some((text[..i].to_string(), text[i + 1..].trim_start()));
+            return Some((text[..i].to_string(), &text[i + 1..]));
         }
         i += 1;
     }
