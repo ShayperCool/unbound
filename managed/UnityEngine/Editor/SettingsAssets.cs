@@ -287,8 +287,11 @@ namespace Unbound.Runtime
 
         // ---------------------------------------------------------------- edits
 
-        /// <summary>Whether edits to the named settings asset made during Play mode are kept after
-        /// leaving Play mode (written on exit / next Edit-mode SaveAssets).</summary>
+        /// <summary>Whether SerializedObject edits to the named settings asset made during Play mode
+        /// are kept after leaving Play mode (written on exit / next Edit-mode SaveAssets).
+        /// Direct API setters pass <c>keptFromPlayMode</c> explicitly to <see cref="Edit"/>
+        /// (<c>EditorBuildSettings.scenes</c> is measured kept; <c>UseParallelAssetBundleBuilding</c>
+        /// and config-object edits stay unmeasured non-kept).</summary>
         internal static bool IsKeptFromPlayMode(string name) =>
             name == "EditorBuildSettings"
             || (Compat.SettingsPersistenceMeasured && (name == "EditorSettings" || name == "VersionControlSettings"));
@@ -437,6 +440,7 @@ namespace Unbound.Runtime
                 if (f.PrePlayText == null) continue;
                 f.Documents = UnityYamlText.Parse(f.PrePlayText);
                 f.PrePlayText = null;
+                if (!f.Dirty && f.Object != null) EditorUtility.ClearDirty(f.Object);
                 if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
                 ApplyBody(f);
             }

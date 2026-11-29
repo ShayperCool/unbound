@@ -241,18 +241,35 @@ namespace UnityEngine.Tests
                 EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene { path = "Assets/Scenes/Base.unity", enabled = true } };
 
                 // Play-mode SerializedObject edit on ProjectSettings must revert and stay clean; on EditorSettings it must persist.
-                var psSo = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset")[0]);
+                var psObj = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset")[0];
+                EditorUtility.ClearDirty(psObj);
+                var psSo = new SerializedObject(psObj);
                 psSo.FindProperty("defaultScreenWidth").intValue = 640;
                 psSo.FindProperty("runInBackground").boolValue = !preRunInBg;
                 Assert.True(psSo.ApplyModifiedProperties());
+                Assert.False(EditorUtility.IsDirty(psObj));
                 Assert.Equal(640, PlayerSettings.defaultScreenWidth);
                 Assert.Equal(!preRunInBg, Application.runInBackground);
 
-                var esSo = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/EditorSettings.asset")[0]);
+                var esObj = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/EditorSettings.asset")[0];
+                EditorUtility.ClearDirty(esObj);
+                var esSo = new SerializedObject(esObj);
                 esSo.FindProperty("m_ForceAssetUnloadAndGCOnSceneLoad").boolValue = false;
                 Assert.True(esSo.ApplyModifiedProperties());
+                Assert.True(EditorUtility.IsDirty(esObj));
 
-                // Sibling PlayerSettings static caches mutated in Play mode must revert when EndLeavingPlayMode runs.
+                // Sibling PlayerSettings static caches (including defines & activeInputHandler) mutated in Play mode must revert when EndLeavingPlayMode runs.
+                var preDefines = PlayerSettings.GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.Standalone);
+                try { PlayerSettings.SetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.Standalone, "PLAY_ONLY_DEFINE"); }
+                catch (InvalidOperationException) when (!Native.IsReady) { }
+                Assert.Equal("PLAY_ONLY_DEFINE", PlayerSettings.GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.Standalone));
+
+                var psDirectSo = PlayerSettings.GetSerializedObject();
+                var preInputHandler = psDirectSo.FindProperty("activeInputHandler").intValue;
+                psDirectSo.FindProperty("activeInputHandler").intValue = preInputHandler == 2 ? 1 : 2;
+                Assert.True(psDirectSo.ApplyModifiedProperties());
+                Assert.Equal(preInputHandler == 2 ? 1 : 2, PlayerSettings.s_ActiveInputHandler);
+
                 PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel30;
                 PlayerSettings.iOS.targetOSVersionString = "17.0";
                 PlayerSettings.Android.bundleVersionCode = 99;
@@ -263,9 +280,12 @@ namespace UnityEngine.Tests
                 // EndLeavingPlayMode (used by both ExitPlayMode and PlayerLoopDriver.FinishQuit) reverts non-kept settings.
                 EditorSession.EndLeavingPlayMode();
                 Assert.False(EditorSession.IsPlaying);
+                Assert.False(EditorUtility.IsDirty(psObj));
                 Assert.Equal(1920, PlayerSettings.defaultScreenWidth);
                 Assert.Equal(preRunInBg, Application.runInBackground);
                 Assert.Equal(preRunInBg, PlayerSettings.runInBackground);
+                Assert.Equal(preDefines, PlayerSettings.GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.Standalone));
+                Assert.Equal(preInputHandler, PlayerSettings.s_ActiveInputHandler);
                 Assert.Equal(preMinSdk, PlayerSettings.Android.minSdkVersion);
                 Assert.Equal(preIosVer, PlayerSettings.iOS.targetOSVersionString);
                 Assert.Equal(preCode, PlayerSettings.Android.bundleVersionCode);
@@ -276,6 +296,21 @@ namespace UnityEngine.Tests
                 Assert.Equal(psBeforePlay, File.ReadAllText(psPath));
                 Assert.Contains("Assets/Scenes/Base.unity", File.ReadAllText(ebsPath));
                 Assert.Contains("m_ForceAssetUnloadAndGCOnSceneLoad: 0", File.ReadAllText(esPath));
+
+                // Standalone non-kept EditorBuildSettings edit in Play mode reverts both file and cached getter on exit,
+                // and Edit-mode SerializedObject edit on EditorBuildSettings invalidates the cached getter.
+                bool preParallel = EditorBuildSettings.UseParallelAssetBundleBuilding;
+                EditorSession.IsPlaying = true;
+                EditorBuildSettings.UseParallelAssetBundleBuilding = !preParallel;
+                Assert.Equal(!preParallel, EditorBuildSettings.UseParallelAssetBundleBuilding);
+                EditorSession.EndLeavingPlayMode();
+                Assert.Equal(preParallel, EditorBuildSettings.UseParallelAssetBundleBuilding);
+
+                var ebsObj = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/EditorBuildSettings.asset")[0];
+                var ebsSo = new SerializedObject(ebsObj);
+                ebsSo.FindProperty("m_UseUCBPForAssetBundles").boolValue = !preParallel;
+                Assert.True(ebsSo.ApplyModifiedProperties());
+                Assert.Equal(!preParallel, EditorBuildSettings.UseParallelAssetBundleBuilding);
             }
             finally
             {
