@@ -1133,9 +1133,9 @@ namespace UnityEngine
                     made++;
                 }
             }
-            // An authored polygon can hold coincident paths without producing a physics shape.
+            // A coincident first path can produce no shapes without a shape error.
             bool coincident = made == 0 && dropped == 0 && Compat.PolygonCoincidentPathsMeasured
-                && m_Paths.Count > 0 && m_Paths.TrueForAll(IsCoincidentPath);
+                && m_Paths.Count > 0 && IsCoincidentPath(m_Paths[0]);
             m_ErrorState = made == 0 && !coincident ? ColliderErrorState2D.NoShapes
                 : dropped > 0 ? ColliderErrorState2D.RemovedShapes : ColliderErrorState2D.None;
         }

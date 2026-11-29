@@ -821,8 +821,8 @@ namespace Unbound.Runtime
         /// on Unity 6000.0.71f1.</summary>
         internal static bool Physics2DSimulationMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Coincident polygon paths remain attached without a physics shape or shape
-        /// error, measured by editortransformbounds on Unity 6000.0.71f1.</summary>
+        /// <summary>A coincident first polygon path can yield no shapes and no error,
+        /// measured by editortransformbounds on Unity 6000.0.71f1.</summary>
         internal static bool PolygonCoincidentPathsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Generated 2D collider frames, partitions, manual settings and outline point tests, measured by
