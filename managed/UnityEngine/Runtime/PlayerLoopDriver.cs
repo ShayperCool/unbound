@@ -106,7 +106,11 @@ namespace Unbound.Runtime
             set => s_Current = value;
         }
 
-        internal static void ResetForDomainReload() => s_Current = null;
+        internal static void ResetForDomainReload(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            s_Current = null;
+            MainThreadContext.Instance.RemoveDomainItems(oldContext);
+        }
 
         /// <summary>The measured manual Destroy delivery uses these three scripting points.
         /// Custom loops omitting one retain the prior end-of-frame drain instead of stranding
@@ -879,6 +883,23 @@ namespace Unbound.Runtime
         }
 
         public override SynchronizationContext CreateCopy() => this;
+
+        internal void RemoveDomainItems(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            lock (m_Lock)
+            {
+                int count = m_Queue.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    var item = m_Queue.Dequeue();
+                    bool belongs = GameDomain.BelongsTo(item.Callback, oldContext)
+                        || (item.State is Delegate del && GameDomain.BelongsTo(del, oldContext))
+                        || (item.State != null && GameDomain.BelongsTo(item.State.GetType(), oldContext));
+                    if (!belongs) m_Queue.Enqueue(item);
+                }
+            }
+        }
 
         internal void RunPending()
         {

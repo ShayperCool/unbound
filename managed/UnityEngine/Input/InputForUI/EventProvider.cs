@@ -171,9 +171,13 @@ namespace UnityEngine.InputForUI
                 s_implMockBackup = null;
             if (s_impl != null && Unbound.Runtime.GameDomain.BelongsTo(s_impl.GetType(), oldContext))
             {
+                bool wasInitialized = m_IsInitialized;
                 Shutdown();
                 s_impl = new InputManagerProvider();
+                if (wasInitialized && _registrations.Count > 0) Initialize();
             }
+            if (_registrations.Count == 0)
+                m_IsEnabled = true;
         }
     }
 

@@ -241,9 +241,7 @@ namespace UnityEngine.UIElements
                 {
                     if (UxmlAttributeValues.TryReadTypeName(value, null, out var resolved, out _) && resolved is Type found)
                         return found;
-                    var direct = Type.GetType(value, throwOnError: false);
-                    if (direct != null) return direct;
-                    return Type.GetType(value, throwOnError: true);
+                    throw new TypeLoadException($"Could not load type '{value}'.");
                 }
             }
             catch (Exception exception)
