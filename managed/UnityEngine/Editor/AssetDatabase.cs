@@ -109,9 +109,17 @@ namespace UnityEditor
         static string ExistingGuid(string path)
         {
             if (SettingsAssets.AtPath(path) is SettingsFile settings) return settings.Guid;
+            return ListedEntry(path)?.Guid ?? "";
+        }
+
+        internal static bool HasIndexedIconPath(string path) =>
+            SettingsAssets.HasFileAtPath(path) || ListedEntry(path) != null;
+
+        static Entry ListedEntry(string path)
+        {
             var normalized = path?.Replace('\\', '/').TrimEnd('/');
             _ = Entries;
-            return normalized != null && s_ByPath.TryGetValue(normalized, out var e) ? e.Guid : "";
+            return normalized != null && s_ByPath.TryGetValue(normalized, out var e) ? e : null;
         }
 
         public static GUID GUIDFromAssetPath(string path) => new GUID(AssetPathToGUID(path));

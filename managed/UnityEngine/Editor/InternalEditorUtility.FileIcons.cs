@@ -31,7 +31,7 @@ namespace UnityEditorInternal
             if (extension == "asset" || type == typeof(VideoClip))
             {
                 MainThreadCheck.Check("GetCachedIcon");
-                if (AssetDatabase.AssetPathToGUID(fileName, AssetPathToGUIDOptions.OnlyExistingAssets).Length != 0)
+                if (AssetDatabase.HasIndexedIconPath(fileName))
                 {
                     Stubs.NotImplemented(apiPrefix + method + ": per-asset cached icons");
                     return null;
