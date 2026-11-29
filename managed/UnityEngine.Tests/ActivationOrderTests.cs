@@ -2953,7 +2953,93 @@ CanvasRenderer:
         }
 
         [Fact]
-        public void UnownedNewScenePreservesInheritedIndirectSpecularAndEnvironmentProbe()
+        public void EditModeSnapshotMatchesFailsClosedWhenUnfiledKeptPresent()
+        {
+            const string Relative = "Assets/Scenes/UnfiledKept.unity";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            var scene = scenes.Loaded("UnfiledKept", Relative);
+            SceneRegistry.Active = scene;
+            var go = new GameObject("UnfiledRoot");
+            go.AddComponent<CanvasRenderer>();
+            var snapA = EditorSession.CaptureEditModeSnapshot(scene);
+            var snapB = EditorSession.CaptureEditModeSnapshot(scene);
+            Assert.True(snapA.HasUnfiledKept);
+            Assert.True(snapB.HasUnfiledKept);
+            Assert.False(snapA.Matches(snapB));
+        }
+
+        [Theory]
+        [InlineData("environmentProbe")]
+        [InlineData("ambientSkybox")]
+        public void OwnedSceneRenderSettingsIsModifiedTracksEnvironmentProbeAndAmbientSkybox(string kind)
+        {
+            const string Relative = "Assets/Scenes/OwnedExtra.unity";
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: OwnedExtraRoot
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            Material tempMat = null;
+            try
+            {
+                File.WriteAllText(play.File(Relative), SceneYaml);
+                var scene = scenes.Loaded("OwnedExtra", Relative);
+                SceneRegistry.Active = scene;
+                SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+                Assert.False(RenderSettings.IsModified(scene));
+                var oldGo = scene.Roots[0];
+                if (kind == "environmentProbe")
+                {
+                    var sh = new UnityEngine.Rendering.SphericalHarmonicsL2();
+                    sh[0, 0] = 0.75f;
+                    RenderSettings.SetEnvironmentProbe(sh);
+                }
+                else
+                {
+                    tempMat = new Material();
+                    RenderSettings.skybox = tempMat;
+                    RenderSettings.ambientIntensity = 1f;
+                    RenderSettings.skybox = null;
+                }
+                Assert.True(RenderSettings.IsModified(scene));
+                play.Enter(() => SceneYaml);
+                Assert.False(oldGo == null);
+            }
+            finally
+            {
+                if (tempMat != null) Object.DestroyImmediate(tempMat);
+                var reset = scenes.Loaded("ResetRs", "Assets/Scenes/ResetRs.unity");
+                SceneRegistry.Active = reset;
+                RenderSettings.SceneLoaded(reset, UnityYaml.Parse("--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n")[0].Body, null);
+                SceneRegistry.Forget(reset);
+            }
+        }
+
+        [Theory]
+        [InlineData("indirectSpecular")]
+        [InlineData("environmentProbe")]
+        [InlineData("bakedProbe")]
+        [InlineData("serializedProbe")]
+        [InlineData("bakedReflection")]
+        [InlineData("serializedReflection")]
+        [InlineData("ambientSkybox")]
+        public void UnownedNewScenePreservesInheritedRenderSettingsState(string kind)
         {
             const string PathPreV10 = "Assets/Scenes/PreV10.unity";
             const string PathNew = "Assets/Scenes/NewAfterPreV10.unity";
@@ -2978,29 +3064,80 @@ Transform:
             using var assets = AssetDatabase.ListForTests("[]");
             using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
             using var play = new PlayEntry();
-            File.WriteAllText(play.File(PathPreV10), PreV10Yaml);
-            var preV10 = scenes.Loaded("PreV10", PathPreV10);
-            SceneRegistry.Active = preV10;
-            SceneLoader.LoadPrepared(preV10, UnityYaml.Parse(PreV10Yaml));
-            var created = UnityEditor.SceneManagement.EditorSceneManager.NewScene(
-                UnityEditor.SceneManagement.NewSceneSetup.EmptyScene,
-                UnityEditor.SceneManagement.NewSceneMode.Single);
+            Material tempMat = null;
+            Cubemap tempCube = null;
+            Scene created = default;
             try
             {
-                new GameObject("AfterPreV10");
+                if (kind == "indirectSpecular")
+                {
+                    File.WriteAllText(play.File(PathPreV10), PreV10Yaml);
+                    var preV10 = scenes.Loaded("PreV10", PathPreV10);
+                    SceneRegistry.Active = preV10;
+                    SceneLoader.LoadPrepared(preV10, UnityYaml.Parse(PreV10Yaml));
+                }
+                else
+                {
+                    var reset = scenes.Loaded("CleanRs", "Assets/Scenes/CleanRs.unity");
+                    SceneRegistry.Active = reset;
+                    RenderSettings.SceneLoaded(reset, UnityYaml.Parse("--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n")[0].Body, null);
+                    var sh = new UnityEngine.Rendering.SphericalHarmonicsL2();
+                    sh[0, 0] = 0.5f;
+                    switch (kind)
+                    {
+                        case "environmentProbe":
+                            RenderSettings.SetEnvironmentProbe(sh);
+                            break;
+                        case "bakedProbe":
+                            RenderSettings.s_BakedProbe = sh;
+                            break;
+                        case "serializedProbe":
+                            RenderSettings.s_SerializedProbe = sh;
+                            break;
+                        case "bakedReflection":
+                            tempCube = new Cubemap(4, TextureFormat.RGBA32, false);
+                            RenderSettings.s_BakedReflection = tempCube;
+                            break;
+                        case "serializedReflection":
+                            tempCube = new Cubemap(4, TextureFormat.RGBA32, false);
+                            RenderSettings.s_SerializedReflection = tempCube;
+                            break;
+                        case "ambientSkybox":
+                            tempMat = new Material();
+                            RenderSettings.skybox = tempMat;
+                            RenderSettings.ambientIntensity = 1f;
+                            RenderSettings.skybox = null;
+                            break;
+                    }
+                }
+                created = UnityEditor.SceneManagement.EditorSceneManager.NewScene(
+                    UnityEditor.SceneManagement.NewSceneSetup.EmptyScene,
+                    UnityEditor.SceneManagement.NewSceneMode.Single);
+                new GameObject("AfterInherited");
                 Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(created, PathNew));
                 var oldGo = created.Data.Roots[0];
                 play.Enter(() => File.ReadAllText(play.File(PathNew)));
-                // Reloading would wipe inherited m_IndirectSpecularColor; scene is kept instead.
+                // Reloading would wipe the inherited RenderSettings state; scene is kept instead.
                 Assert.False(oldGo == null);
             }
             finally
             {
-                foreach (var root in created.Data.Roots.ToArray())
-                    if (root != null) Object.DestroyImmediate(root);
-                SceneRegistry.Forget(created.Data);
-                // Reset inherited RenderSettings state so subsequent tests start clean.
-                RenderSettings.Read(UnityYaml.Parse("--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n")[0].Body, null);
+                if (created.Data != null)
+                {
+                    foreach (var root in created.Data.Roots.ToArray())
+                        if (root != null) Object.DestroyImmediate(root);
+                    SceneRegistry.Forget(created.Data);
+                }
+                if (tempMat != null) Object.DestroyImmediate(tempMat);
+                if (tempCube != null) Object.DestroyImmediate(tempCube);
+                RenderSettings.s_BakedProbe = null;
+                RenderSettings.s_BakedReflection = null;
+                RenderSettings.s_SerializedProbe = null;
+                RenderSettings.s_SerializedReflection = null;
+                var reset = scenes.Loaded("ResetRsAfter", "Assets/Scenes/ResetRsAfter.unity");
+                SceneRegistry.Active = reset;
+                RenderSettings.SceneLoaded(reset, UnityYaml.Parse("--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n")[0].Body, null);
+                SceneRegistry.Forget(reset);
             }
         }
     }
