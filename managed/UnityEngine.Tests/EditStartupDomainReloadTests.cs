@@ -961,9 +961,79 @@ public sealed class DomainReloadTestStage : PreviewSceneStage
                     typeof(DomainStageCallbackHolder<>).MakeGenericType(t).GetMethod("OnChanged"));
             snm.stageChanged += stageCb;
 
-            UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(alc);
+            typeof(EditStartupDomainReload).GetMethod("ClearDomainState", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { alc });
             EditStartupDomainReload.StripAllDomainDelegates(alc);
-            ObjectRegistry.UnregisterDomainObjects(alc);
+            ScriptMessages.ClearCache();
+            alc.Unload();
+            return weak;
+        }
+
+        [Fact]
+        public void DomainReloadClosesOpenPrefabStageHoldingDomainBehaviour()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var project = Path.Combine(Path.GetTempPath(), "unbound-prefabstage-reload-" + Guid.NewGuid().ToString("N"));
+            var guid = "prefab-reload-domain-guid";
+            GameObject assetRoot = null;
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(project, "Assets"));
+                ProjectInfo.ProjectPath = project;
+                const string pfPath = "Assets/DomainBehaviour.prefab";
+                var file = new LoadedFile { Path = pfPath, Guid = guid };
+                using (ObjectRegistry.AsAssets())
+                {
+                    assetRoot = new GameObject("DomainPrefabRoot") { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    file.MainObject = assetRoot;
+                    file.Roots.Add(assetRoot);
+                    file.Objects[100] = assetRoot;
+                }
+                AssetDatabaseRuntime.AddLoaded(file);
+                using var listing = UnityEditor.AssetDatabase.ListForTests(
+                    "[{\"guid\":\"prefab-reload-domain-guid\",\"path\":\"Assets/DomainBehaviour.prefab\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}]");
+
+                var weakAlc = RunOpenPrefabStageReloadScenario(pfPath);
+                for (int i = 0; i < 20 && weakAlc.IsAlive; i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+                Assert.Null(UnityEditor.SceneManagement.PrefabStageUtility.GetCurrentPrefabStage());
+                Assert.IsType<UnityEditor.SceneManagement.MainStage>(UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage);
+                Assert.False(weakAlc.IsAlive);
+            }
+            finally
+            {
+                UnityEditor.SceneManagement.StageUtility.GoToMainStage();
+                if (assetRoot != null) Object.DestroyImmediate(assetRoot, true);
+                AssetDatabaseRuntime.Invalidate(guid);
+                ProjectInfo.ProjectPath = prevProject;
+                try { Directory.Delete(project, true); } catch { }
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference RunOpenPrefabStageReloadScenario(string pfPath)
+        {
+            var alc = new System.Runtime.Loader.AssemblyLoadContext("PrefabStageReloadTestAlc", isCollectible: true);
+            var weak = new WeakReference(alc, trackResurrection: true);
+            var source = @"
+using UnityEngine;
+public sealed class DomainPrefabMarker : MonoBehaviour { }
+";
+            var bytes = CompileCollectibleAssembly("PrefabStageReloadTestAsm", source);
+            using var ms = new MemoryStream(bytes);
+            var asm = alc.LoadFromStream(ms);
+            var markerType = asm.GetType("DomainPrefabMarker");
+
+            var stage = UnityEditor.SceneManagement.PrefabStageUtility.OpenPrefab(pfPath);
+            Assert.NotNull(stage);
+            stage.prefabContentsRoot.AddComponent(markerType);
+
+            typeof(EditStartupDomainReload).GetMethod("ClearDomainState", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { alc });
+            EditStartupDomainReload.StripAllDomainDelegates(alc);
+            ScriptMessages.ClearCache();
             alc.Unload();
             return weak;
         }

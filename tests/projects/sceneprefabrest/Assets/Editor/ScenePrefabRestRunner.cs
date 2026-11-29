@@ -270,6 +270,18 @@ public static class ScenePrefabRestRunner
         var handleFound = stIso.stageHandle.FindComponentsOfType<Transform>();
         Emit("stage.handle.find", $"stage={stageFound.Length}|handle={handleFound.Length}|firstNonNull={stIso.stageHandle.FindComponentOfType<Transform>() != null}");
         Emit("stage.handle.invalid", TryEval(() => default(StageHandle).FindComponentsOfType<Transform>()));
+        var mainH = StageUtility.GetMainStageHandle();
+        Emit("stage.handle.contains", $"defAsset={TryEval(() => default(StageHandle).Contains(pfAsset))}|defGo={TryEval(() => default(StageHandle).Contains(plainGo))}|mainAsset={mainH.Contains(pfAsset)}|mainGo={mainH.Contains(plainGo)}|mainPrev={mainH.Contains(stIso.prefabContentsRoot)}|prevRoot={stIso.stageHandle.Contains(stIso.prefabContentsRoot)}");
+        var defSceneH = StageUtility.GetStageHandle(default(Scene));
+        var assetH = StageUtility.GetStageHandle(pfAsset);
+        var defSceneStage = StageUtility.GetStage(default(Scene));
+        var unopenedPrev = ScriptableObject.CreateInstance<ProbePreviewStage>();
+        var unopenedH = unopenedPrev.stageHandle;
+        UnityEngine.Object.DestroyImmediate(unopenedPrev);
+        Emit("stage.handle.defaultScene", $"defValid={defSceneH.IsValid()}|defIsMain={defSceneH == mainH}|assetValid={assetH.IsValid()}|assetIsMain={assetH == mainH}|defStageIsMain={defSceneStage == main0}|defStageNull={defSceneStage == null}|unopenedValid={unopenedH.IsValid()}|unopenedIsMain={unopenedH == mainH}");
+        var getErrMethod = typeof(Stage).GetMethod("GetErrorMessage", BindingFlags.Instance | BindingFlags.NonPublic);
+        var saveCurMethod = snmType?.GetMethod("Internal_SaveCurrentStage", BindingFlags.Static | BindingFlags.NonPublic);
+        Emit("stage.base.saveDiscard", $"mainErrNull={getErrMethod?.Invoke(main0, null) == null}|saveUnmodPrefab={TryEval(() => { saveCurMethod?.Invoke(null, null); return "ok"; })}");
 
         // PlaceGameObjectInCurrentStage preserves world position (worldPositionStays: true)
         stIso.prefabContentsRoot.transform.position = new Vector3(10f, 0f, 0f);

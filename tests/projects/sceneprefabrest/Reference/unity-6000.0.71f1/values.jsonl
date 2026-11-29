@@ -31,6 +31,9 @@
 {"k":"stage.open.iso","v":"path=Assets/StageTest.prefab|mode=InIsolation|rootName=StageTest|childCount=1|sceneValid=True|isCur=True|byGo=True|snmCur=True|utilCur=True|partOf=True|plainPartOf=False"}
 {"k":"stage.handle.find","v":"stage=2|handle=2|firstNonNull=True"}
 {"k":"stage.handle.invalid","v":"ERR:Exception"}
+{"k":"stage.handle.contains","v":"defAsset=ERR:Exception|defGo=ERR:Exception|mainAsset=True|mainGo=True|mainPrev=False|prevRoot=True"}
+{"k":"stage.handle.defaultScene","v":"defValid=True|defIsMain=True|assetValid=True|assetIsMain=True|defStageIsMain=True|defStageNull=False|unopenedValid=True|unopenedIsMain=True"}
+{"k":"stage.base.saveDiscard","v":"mainErrNull=True|saveUnmodPrefab=ok"}
 {"k":"stage.place.worldPos","v":"parented=True|world=3,4,5|local=-7,4,5"}
 {"k":"stage.open.unrelated","v":"ERR:ArgumentException"}
 {"k":"stage.open.clampIso","v":"mode=InIsolation|same=True"}

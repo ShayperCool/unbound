@@ -25,8 +25,7 @@ namespace UnityEditor.SceneManagement
 
         internal static StageHandle GetStageHandle(Scene scene)
         {
-            if (!scene.IsValid()) return default;
-            if (scene.Data?.IsPreview == true) return Custom(scene);
+            if (scene.IsValid() && EditorSceneManager.IsPreviewScene(scene)) return Custom(scene);
             return Main;
         }
 
@@ -34,9 +33,13 @@ namespace UnityEditor.SceneManagement
 
         public bool Contains(GameObject gameObject)
         {
+            if (!IsValid())
+                throw new Exception("Stage is not valid.");
             if (gameObject == null) throw new ArgumentNullException(nameof(gameObject));
-            if (m_IsMainStage) return gameObject.scene.IsValid() && gameObject.scene.Data?.IsPreview != true;
-            return gameObject.scene == m_CustomScene;
+            var goScene = gameObject.scene;
+            if (goScene.IsValid() && EditorSceneManager.IsPreviewScene(goScene))
+                return goScene == m_CustomScene;
+            return m_IsMainStage;
         }
 
         public T FindComponentOfType<T>() where T : Component
