@@ -142,6 +142,8 @@ namespace Unbound.Runtime
         /// <summary>The shader's editor for the active render pipeline, else its own.</summary>
         static string CurrentEditor(Shader shader)
         {
+            if (Compat.EditorMaterialEditorMeasured)
+                return ShaderUtil.GetCurrentCustomEditor(shader);
             var pipeline = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline;
             if (pipeline != null)
                 foreach (var (editor, pipelineType) in shader.m_PipelineEditors)

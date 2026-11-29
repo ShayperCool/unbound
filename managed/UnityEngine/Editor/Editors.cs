@@ -16,7 +16,7 @@ namespace UnityEditor
     /// </summary>
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class Editor : ScriptableObject
     {
-        Object[] m_Targets = Array.Empty<Object>();
+        internal Object[] m_Targets = Array.Empty<Object>();
         internal Object m_Context;
         internal SerializedObject m_SerializedObject;
 
