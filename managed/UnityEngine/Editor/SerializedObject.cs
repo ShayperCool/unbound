@@ -791,7 +791,10 @@ namespace UnityEditor
                 var n = N;
                 if (n.Kind == SerializedNodeKind.Array) return m_SerializedObject.isEditingMultipleObjects ? minArraySize : n.ArrayCount;
                 if (n.TypeTree && n.Kind == SerializedNodeKind.ArrayContainer) return n.Children.Count - 1;
-                if (n.PropertyType == SerializedPropertyType.String && n.Kind == SerializedNodeKind.Leaf) return ((string)n.Value).Length;
+                if (n.PropertyType == SerializedPropertyType.String && n.Kind == SerializedNodeKind.Leaf)
+                    return n.Shape == Shape.PropertyName
+                        ? PropertyNameUtils.StringFromPropertyName((PropertyName)n.Value).Length
+                        : ((string)n.Value).Length;
                 return 0;
             }
             set
@@ -1122,7 +1125,13 @@ namespace UnityEditor
             get
             {
                 var n = N;
-                if (n.PropertyType == SerializedPropertyType.String) return (string)SerializedTree.GetValue(n) ?? "";
+                if (n.PropertyType == SerializedPropertyType.String)
+                {
+                    var raw = SerializedTree.GetValue(n);
+                    return n.Shape == Shape.PropertyName
+                        ? PropertyNameUtils.StringFromPropertyName(raw is PropertyName pn ? pn : default)
+                        : (string)raw ?? "";
+                }
                 if (n.PropertyType == SerializedPropertyType.Character) return ((char)SerializedTree.GetValue(n)).ToString();
                 Unsupported("string");
                 return null;
@@ -1130,7 +1139,8 @@ namespace UnityEditor
             set
             {
                 var n = N;
-                if (n.PropertyType == SerializedPropertyType.String) Write(n, value ?? "");
+                if (n.PropertyType == SerializedPropertyType.String)
+                    Write(n, n.Shape == Shape.PropertyName ? (object)new PropertyName(value ?? "") : value ?? "");
                 else if (n.PropertyType == SerializedPropertyType.Character) Write(n, string.IsNullOrEmpty(value) ? '\0' : value[0]);
                 else Unsupported("string");
             }
@@ -1310,6 +1320,51 @@ namespace UnityEditor
                     : 0;
             }
             set => objectReferenceValue = value == 0 ? null : AssetDatabaseRuntime.FindOrReloadById(value);
+        }
+
+        /// <summary>The resolved object of an <see cref="ExposedReference{T}"/> property through
+        /// <see cref="SerializedObject.context"/> when it implements <see cref="IExposedPropertyTable"/>,
+        /// falling back to <c>defaultValue</c> (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/scenepropuitk).</summary>
+        public Object exposedReferenceValue
+        {
+            get
+            {
+                var n = N;
+                if (n.PropertyType != SerializedPropertyType.ExposedReference) return null;
+                var nameProp = FindPropertyRelative("exposedName");
+                var defaultProp = FindPropertyRelative("defaultValue");
+                if (serializedObject.context is IExposedPropertyTable table && nameProp != null)
+                {
+                    var resolved = table.GetReferenceValue(new PropertyName(nameProp.stringValue), out bool idValid);
+                    if (idValid) return resolved != null ? resolved : null;
+                }
+                return defaultProp?.objectReferenceValue;
+            }
+            set
+            {
+                var n = N;
+                if (n.PropertyType != SerializedPropertyType.ExposedReference)
+                    throw new InvalidOperationException("property is not an ExposedReference");
+                var nameProp = FindPropertyRelative("exposedName");
+                var defaultProp = FindPropertyRelative("defaultValue");
+                if (serializedObject.context is IExposedPropertyTable table)
+                {
+                    string name = nameProp?.stringValue ?? "";
+                    var id = new PropertyName(name);
+                    if (PropertyName.IsNullOrEmpty(id))
+                    {
+                        name = GUID.Generate().ToString();
+                        if (nameProp != null) nameProp.stringValue = name;
+                        id = new PropertyName(name);
+                    }
+                    table.SetReferenceValue(id, value);
+                }
+                else if (defaultProp != null)
+                {
+                    defaultProp.objectReferenceValue = value;
+                }
+            }
         }
 
         internal string objectReferenceStringValue
