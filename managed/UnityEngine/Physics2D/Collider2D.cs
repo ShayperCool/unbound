@@ -1133,7 +1133,21 @@ namespace UnityEngine
                     made++;
                 }
             }
-            m_ErrorState = made == 0 ? ColliderErrorState2D.NoShapes : dropped > 0 ? ColliderErrorState2D.RemovedShapes : ColliderErrorState2D.None;
+            // An authored polygon can hold coincident paths without producing a physics shape.
+            bool coincident = made == 0 && dropped == 0 && Compat.PolygonCoincidentPathsMeasured
+                && m_Paths.Count > 0 && m_Paths.TrueForAll(IsCoincidentPath);
+            m_ErrorState = made == 0 && !coincident ? ColliderErrorState2D.NoShapes
+                : dropped > 0 ? ColliderErrorState2D.RemovedShapes : ColliderErrorState2D.None;
+        }
+
+        static bool IsCoincidentPath(Vector2[] path)
+        {
+            if (path == null || path.Length < 3) return false;
+            var first = path[0];
+            if (!float.IsFinite(first.x) || !float.IsFinite(first.y)) return false;
+            for (int i = 1; i < path.Length; i++)
+                if (!path[i].Equals(first)) return false;
+            return true;
         }
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
