@@ -34,6 +34,10 @@
 {"k":"bump/fixTarget.after","v":false}
 {"k":"bump/fixTarget.importerTypeAfter","v":"NormalMap"}
 {"k":"bump/fixNullMat","v":"ArgumentNullException"}
+{"k":"bump/fixProp.before","v":true}
+{"k":"bump/fixProp.importerTypeBefore","v":"Default"}
+{"k":"bump/fixProp.after","v":false}
+{"k":"bump/fixProp.importerTypeAfter","v":"NormalMap"}
 {"k":"emissive/blackBaked","v":"BakedEmissive, EmissiveIsBlack"}
 {"k":"emissive/whiteBakedBlack","v":"BakedEmissive"}
 {"k":"emissive/blackRealtime","v":"RealtimeEmissive"}
@@ -122,18 +126,19 @@
 {"k":"gui/obs.range","v":4}
 {"k":"gui/obs.color","v":"0.25,0.5,0.75,1"}
 {"k":"gui/obs.vec","v":"1,2,3,4"}
-{"k":"gui/rq.layoutRect","v":"3,640,394,20"}
+{"k":"gui/obs.shaderPropRect","v":"3,640,394,18"}
+{"k":"gui/rq.layoutRect","v":"3,660,394,20"}
 {"k":"gui/rq.widthsRestored","v":true}
 {"k":"gui/rq.custom2050Name","v":"Geometry+50"}
 {"k":"gui/rq.custom2950Name","v":"Transparent-50"}
 {"k":"gui/inst.plainField","v":false}
 {"k":"gui/inst.plainEnabled","v":false}
 {"k":"gui/inst.instField","v":true}
-{"k":"gui/inst.instRect","v":"3,662,394,20"}
+{"k":"gui/inst.instRect","v":"3,682,394,20"}
 {"k":"gui/inst.instEnabledFalse","v":false}
 {"k":"gui/inst.instEnabledTrue","v":true}
 {"k":"gui/dsgi.ret","v":true}
-{"k":"gui/dsgi.rect","v":"3,684,394,20"}
+{"k":"gui/dsgi.rect","v":"3,704,394,20"}
 {"k":"gui/emit.singleEnabled","v":true}
 {"k":"gui/emit.multiMixed","v":false}
 {"k":"gui/emit.lmPropIndentRestored","v":1}
@@ -142,8 +147,13 @@
 {"k":"gui/helpBox.clicked","v":false}
 {"k":"gui/bumpWarn.rectHeight","v":25}
 {"k":"gui/propsDefault.fieldWidthAfter","v":64}
+{"k":"gui/propsDefault.heightWithRq","v":80}
+{"k":"gui/propsDefault.heightNoRq","v":58}
+{"k":"gui/propsDefault.heightInst","v":102}
 {"k":"gui/propsGui.customCalls","v":1}
 {"k":"gui/propsGui.customPropCount","v":2}
 {"k":"gui/propsGui.changed","v":false}
 {"k":"gui/propsGui.recursiveWarn","v":"PropertiesGUI() is being called recursively. If you want to render the default gui for shader properties then call PropertiesDefaultGUI() instead"}
+{"k":"gui/propsGui.notFirst.styleName","v":"HelpBox"}
+{"k":"gui/propsGui.notFirst.yDelta","v":8}
 {"k":"complete","v":true}

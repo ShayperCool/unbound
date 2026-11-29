@@ -91,8 +91,13 @@ ENDCG } }
             var inst = ShaderUtil.CreateShaderAsset(InstancedSrc, false);
             var procOnly = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEProc\" { SubShader { Pass { CGPROGRAM\n#pragma instancing_options procedural:Setup\nENDCG } } }", false);
             var surfDef = ShaderUtil.CreateShaderAsset("Shader \"Tests/MESurf\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert\nENDCG } }", false);
-            var surfNoInst = ShaderUtil.CreateShaderAsset("Shader \"Tests/MESurfNo\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert noinstancing\nENDCG } }", false);
+            var surfNoInst = ShaderUtil.CreateShaderAsset("Shader \"Tests/MESurfNo\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert noinstancing // off\nENDCG } }", false);
             var inc = ShaderUtil.CreateShaderAsset(IncludePragmaSrc, false);
+            var usePass = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEUsePass\" { SubShader { UsePass \"Standard/FORWARD\" } }", false);
+            var fallback = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEFallback\" { SubShader { Pass { } } Fallback \"Standard\" }", false);
+            var multiSub = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEMultiSub\" { SubShader { Tags { \"RenderPipeline\"=\"UniversalPipeline\" } Pass { CGPROGRAM\n#pragma multi_compile_instancing\nENDCG } } SubShader { Pass { } } }", false);
+            var excl = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEExcl\" { SubShader { Pass { CGPROGRAM\n#pragma exclude_renderers d3d11\n#pragma multi_compile_instancing\nENDCG } } }", false);
+            var diskStyle = Shader.Create("Tests/MEDiskUnreadable", 2000);
 
             Assert.False(ShaderUtil.HasInstancing(plain));
             Assert.True(ShaderUtil.HasInstancing(inst));
@@ -101,14 +106,18 @@ ENDCG } }
             Assert.False(ShaderUtil.HasInstancing(surfNoInst));
 
             const string unknownKey = "ShaderUtil.HasInstancing of a shader Unbound cannot read";
-            Stubs.Forget(unknownKey);
             var capture = new LogCapture();
             var prev = Debug.unityLogger.logHandler;
             Debug.unityLogger.logHandler = capture;
             try
             {
-                Assert.False(ShaderUtil.HasInstancing(inc));
-                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains(unknownKey, StringComparison.Ordinal));
+                foreach (var unknownShader in new[] { inc, usePass, fallback, multiSub, excl, diskStyle })
+                {
+                    capture.Entries.Clear();
+                    Stubs.Forget(unknownKey);
+                    Assert.False(ShaderUtil.HasInstancing(unknownShader));
+                    Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains(unknownKey, StringComparison.Ordinal));
+                }
             }
             finally
             {
@@ -172,11 +181,13 @@ ENDCG } }
             instMat.enableInstancing = true;
             Assert.True(meInst.IsInstancingEnabled());
 
-            // ShaderProperty with [Toggle] drawer logs Stubs.Ignored; PropertiesGUI with external VC logs Stubs.Ignored.
+            // ShaderProperty with [Toggle] drawer logs Stubs.Ignored; PropertiesGUI with external VC & AnimationMode log Stubs.Ignored.
             const string drawerKey = "UnityEditor.MaterialEditor.ShaderProperty.MaterialPropertyDrawer";
             const string vcKey = "UnityEditor.PropertyEditor.VersionControlBar";
+            const string animKey = "UnityEditor.MaterialEditor.PropertiesGUI.AnimationMode";
             Stubs.Forget(drawerKey);
             Stubs.Forget(vcKey);
+            Stubs.Forget(animKey);
 
             var capture = new LogCapture();
             var prevLog = Debug.unityLogger.logHandler;
@@ -199,7 +210,7 @@ ENDCG } }
                 var toggledProp = MaterialEditor.GetMaterialProperty(new Object[] { mat }, "_Toggled");
                 var valProp = MaterialEditor.GetMaterialProperty(new Object[] { mat }, "_Val");
 
-                GUIUtility.BeginGUI(1, 901, 0);
+                GUIUtility.BeginGUI(0, 911, 1);
                 try
                 {
                     Event.current = new Event { type = EventType.Repaint };
@@ -218,14 +229,71 @@ ENDCG } }
                     Assert.Equal(2, MaterialEditor.CalculateClosestQueueIndexToValue(2600));
                     Assert.Equal(3, MaterialEditor.CalculateClosestQueueIndexToValue(3000));
                     Assert.Equal(3, MaterialEditor.CalculateClosestQueueIndexToValue(4000));
+                }
+                finally
+                {
+                    GUIUtility.EndGUI(1);
+                }
 
-                    // PropertiesGUI with external VC mode logs VersionControlBar ignored notice, dispatches custom ShaderGUI, and guards recursion.
-                    VersionControlSettings.mode = "Perforce";
-                    var customGui = (TestMaterialEditorFieldsNoOpShaderGUI)meCustom.customShaderGUI;
+                // PropertiesGUI with !firstInspectedEditor splits/restores BeginVertical, logs VersionControlBar notice, and dispatches custom ShaderGUI.
+                VersionControlSettings.mode = "Perforce";
+                var customGui = (TestMaterialEditorFieldsNoOpShaderGUI)meCustom.customShaderGUI;
+                var markerStyle = new GUIStyle { name = "TestVerticalStyle" };
+                foreach (var evType in new[] { EventType.Layout, EventType.Repaint })
+                {
+                    Event.current = new Event { type = evType };
+                    GUIUtility.BeginGUI(0, 915, 1);
+                    try
+                    {
+                        GUILayout.BeginArea(new Rect(0, 0, 400, 400));
+                        EditorGUILayout.BeginVertical(markerStyle);
+                        meCustom.PropertiesGUI();
+                        Assert.Same(markerStyle, GUILayoutUtility.topLevel.style);
+                        EditorGUILayout.EndVertical();
+                        GUILayout.EndArea();
+                    }
+                    finally
+                    {
+                        GUIUtility.EndGUI(1);
+                    }
+                }
+                Assert.Equal(2, customGui.Calls);
+
+                // Recursive PropertiesGUI guard + AnimationMode.InAnimationMode() loud notice.
+                GUIUtility.BeginGUI(0, 916, 1);
+                try
+                {
+                    meCustom.firstInspectedEditor = true;
                     customGui.RecurseOnce = true;
+                    Event.current = new Event { type = EventType.Repaint };
                     meCustom.PropertiesGUI();
-                    Assert.Equal(1, customGui.Calls);
+                    Assert.Equal(3, customGui.Calls);
                     Assert.False(customGui.RecursiveResult);
+
+                    AnimationMode.StartAnimationMode();
+                    try
+                    {
+                        Event.current = new Event { type = EventType.Repaint };
+                        meCustom.PropertiesGUI();
+                    }
+                    finally
+                    {
+                        AnimationMode.StopAnimationMode();
+                    }
+
+                    // EnableInstancingField() and IsInstancingEnabled() throw ArgumentNullException when m_Shader is null (matching Unity 6000.0).
+                    var nullShaderField = typeof(MaterialEditor).GetField("m_Shader", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    var savedShader = nullShaderField.GetValue(me);
+                    nullShaderField.SetValue(me, null);
+                    try
+                    {
+                        Assert.Throws<ArgumentNullException>(() => me.EnableInstancingField());
+                        Assert.Throws<ArgumentNullException>(() => me.IsInstancingEnabled());
+                    }
+                    finally
+                    {
+                        nullShaderField.SetValue(me, savedShader);
+                    }
                 }
                 finally
                 {
@@ -234,6 +302,7 @@ ENDCG } }
 
                 Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains(drawerKey, StringComparison.Ordinal));
                 Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains(vcKey, StringComparison.Ordinal));
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains(animKey, StringComparison.Ordinal));
                 Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("PropertiesGUI() is being called recursively", StringComparison.Ordinal));
             }
             finally
@@ -266,6 +335,7 @@ ENDCG } }
                 "UnityEditor.ShaderUtil.HasInstancing",
                 "UnityEditorInternal.InternalEditorUtility.BumpMapTextureNeedsFixingInternal",
                 "UnityEditorInternal.InternalEditorUtility.FixNormalmapTextureInternal",
+                "UnityEditorInternal.InternalEditorUtility.FixNormalmapTexture",
                 "UnityEditor.MaterialEditor.isVisible",
                 "UnityEditor.MaterialEditor.RangeProperty",
                 "UnityEditor.MaterialEditor.IntegerProperty",
@@ -306,6 +376,7 @@ ENDCG } }
                 _ = ShaderUtil.HasInstancing(plain);
                 _ = InternalEditorUtility.BumpMapTextureNeedsFixingInternal(mat, "_BumpMap", true);
                 InternalEditorUtility.FixNormalmapTextureInternal(mat, "_BumpMap");
+                InternalEditorUtility.FixNormalmapTexture(texProp);
                 _ = me.isVisible;
                 _ = me.RangeProperty(new Rect(0, 0, 100, 18), prop, "R");
                 _ = me.IntegerProperty(new Rect(0, 0, 100, 18), prop, "I");
@@ -319,6 +390,9 @@ ENDCG } }
                 _ = me.TexturePropertyWithHDRColor(new GUIContent("H"), texProp, prop, true);
                 _ = me.TexturePropertyTwoLines(new GUIContent("2"), texProp, prop, new GUIContent("B"), prop);
                 me.ShaderProperty(new Rect(0, 0, 100, 18), prop, "S");
+#pragma warning disable 0618
+                me.ShaderProperty(plain, 0);
+#pragma warning restore 0618
                 me.DefaultShaderProperty(new Rect(0, 0, 100, 18), prop, "D");
                 me.RenderQueueField(new Rect(0, 0, 100, 18));
                 _ = me.EnableInstancingField();
@@ -339,6 +413,201 @@ ENDCG } }
             {
                 Debug.unityLogger.logHandler = prev;
                 Object.DestroyImmediate(me);
+            }
+        }
+
+        [Fact]
+        public void InteractiveWriteBacksAndTextureValidatorWorkAsExpected()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+
+            var plain = ShaderUtil.CreateShaderAsset(PlainSrc, false);
+            var inst = ShaderUtil.CreateShaderAsset(InstancedSrc, false);
+            var mat1 = new Material(plain) { name = "WBMat1", doubleSidedGI = false };
+            var mat2 = new Material(plain) { name = "WBMat2", doubleSidedGI = false };
+            mat1.SetFloat("_Val", 1f);
+            mat2.SetFloat("_Val", 1f);
+            mat1.SetInteger("_IntVal", 3);
+            mat2.SetInteger("_IntVal", 3);
+            mat1.SetColor("_EmissionColor", Color.black);
+            mat2.SetColor("_EmissionColor", Color.black);
+            mat1.globalIlluminationFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+            mat2.globalIlluminationFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+
+            var inst1 = new Material(inst) { name = "WBInst1", enableInstancing = false };
+            var inst2 = new Material(inst) { name = "WBInst2", enableInstancing = false };
+
+            var meMulti = (MaterialEditor)Editor.CreateEditor(new Object[] { mat1, mat2 });
+            var meInst = (MaterialEditor)Editor.CreateEditor(new Object[] { inst1, inst2 });
+            var tex2d = new Texture2D(2, 2) { name = "Val2D" };
+            var cube = new Cubemap(2, TextureFormat.RGBA32, false) { name = "ValCube" };
+
+            var darkPopupField = typeof(EditorStyles).GetField("s_DarkPopup", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var lightPopupField = typeof(EditorStyles).GetField("s_LightPopup", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var savedDarkPopup = darkPopupField.GetValue(null);
+            var savedLightPopup = lightPopupField.GetValue(null);
+            var fakePopup = new GUIStyle { name = "MiniPopup", fixedHeight = 18 };
+            darkPopupField.SetValue(null, fakePopup);
+            lightPopupField.SetValue(null, fakePopup);
+            EditorStyles.SetToggleForTests(new GUIStyle { name = "toggle", fixedWidth = 14, fixedHeight = 14 });
+            var prevEvent = Event.current;
+            float savedLw = EditorGUIUtility.labelWidth;
+            float savedFw = EditorGUIUtility.fieldWidth;
+            EditorGUIUtility.labelWidth = 100f;
+            EditorGUIUtility.fieldWidth = 64f;
+
+            GUI.ResetState();
+            GUIUtility.hotControl = 0;
+            GUIUtility.keyboardControl = 0;
+
+            void Pass(Event e, Action body, int instance = 912)
+            {
+                Event.current = e;
+                GUIUtility.BeginGUI(0, instance, 1);
+                try { body(); }
+                finally { GUIUtility.EndGUI(1); }
+            }
+
+            try
+            {
+                // 1. TextureValidator dimension filtering
+                var desiredField = typeof(MaterialEditor).GetField("m_DesiredTexdim", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var validatorMethod = typeof(MaterialEditor).GetMethod("TextureValidator", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                Object Validate(TextureDimension dim, Object[] refs)
+                {
+                    desiredField.SetValue(meMulti, dim);
+                    return (Object)validatorMethod.Invoke(meMulti, new object[] { refs, typeof(Texture), null, (EditorGUI.ObjectFieldValidatorOptions)0 });
+                }
+                Assert.Same(tex2d, Validate(TextureDimension.Tex2D, new Object[] { mat1, cube, tex2d }));
+                Assert.Null(Validate(TextureDimension.Tex2D, new Object[] { mat1, cube }));
+                Assert.Same(cube, Validate(TextureDimension.Cube, new Object[] { tex2d, cube }));
+                Assert.Same(cube, Validate(TextureDimension.Any, new Object[] { mat1, cube, tex2d }));
+
+                // 2. EnableInstancingField(Rect) click write-back across multiple targets
+                var toggleRect = new Rect(0, 0, 200, 18);
+                var clickPos = new Vector2(106f, 9f);
+                Pass(new Event { type = EventType.MouseDown, button = 0, mousePosition = clickPos }, () => meInst.EnableInstancingField(toggleRect));
+                Pass(new Event { type = EventType.MouseUp, button = 0, mousePosition = clickPos }, () => meInst.EnableInstancingField(toggleRect));
+                Assert.True(inst1.enableInstancing);
+                Assert.True(inst2.enableInstancing);
+
+                // 3. DoubleSidedGIField() click write-back across multiple targets
+                Rect dsRect = default;
+                void DrawDs(Event e) => Pass(e, () =>
+                {
+                    GUILayout.BeginArea(new Rect(0, 0, 300, 100));
+                    meMulti.DoubleSidedGIField();
+                    dsRect = GUILayoutUtility.GetLastRect();
+                    GUILayout.EndArea();
+                }, instance: 913);
+                DrawDs(new Event { type = EventType.Layout });
+                DrawDs(new Event { type = EventType.Repaint });
+                var dsClick = new Vector2(dsRect.x + 106f, dsRect.center.y);
+                DrawDs(new Event { type = EventType.Layout });
+                DrawDs(new Event { type = EventType.MouseDown, button = 0, mousePosition = dsClick });
+                DrawDs(new Event { type = EventType.Layout });
+                DrawDs(new Event { type = EventType.MouseUp, button = 0, mousePosition = dsClick });
+                Assert.True(mat1.doubleSidedGI);
+                Assert.True(mat2.doubleSidedGI);
+
+                // 4. EmissionEnabledProperty() click write-back toggles EmissiveIsBlack -> defaultEnabled + Undo
+                Undo.IncrementCurrentGroup();
+                Rect emitRect = default;
+                bool emitRet = false;
+                void DrawEmit(Event e) => Pass(e, () =>
+                {
+                    GUILayout.BeginArea(new Rect(0, 0, 300, 100));
+                    emitRet = meMulti.EmissionEnabledProperty();
+                    emitRect = GUILayoutUtility.GetLastRect();
+                    GUILayout.EndArea();
+                }, instance: 914);
+                DrawEmit(new Event { type = EventType.Layout });
+                DrawEmit(new Event { type = EventType.Repaint });
+                var emitClick = new Vector2(emitRect.x + 106f, emitRect.center.y);
+                DrawEmit(new Event { type = EventType.Layout });
+                DrawEmit(new Event { type = EventType.MouseDown, button = 0, mousePosition = emitClick });
+                DrawEmit(new Event { type = EventType.Layout });
+                DrawEmit(new Event { type = EventType.MouseUp, button = 0, mousePosition = emitClick });
+                Undo.FlushUndoRecordObjects();
+                Assert.True(emitRet);
+                Assert.NotEqual(MaterialGlobalIlluminationFlags.EmissiveIsBlack, mat1.globalIlluminationFlags);
+                Assert.Equal(mat1.globalIlluminationFlags, mat2.globalIlluminationFlags);
+                Assert.Contains("Emission Flags", Undo.GetCurrentGroupName(), StringComparison.Ordinal);
+
+                // 5. FloatProperty & IntegerProperty text-field commit write-backs across 2 targets
+                var pVal = MaterialEditor.GetMaterialProperty(new Object[] { mat1, mat2 }, "_Val");
+                var pInt = MaterialEditor.GetMaterialProperty(new Object[] { mat1, mat2 }, "_IntVal");
+                var fieldRect = new Rect(0, 0, 200, 18);
+                var fieldClick = new Vector2(150f, 9f);
+                void ResetFocus() { GUIUtility.hotControl = 0; GUIUtility.keyboardControl = 0; EditorGUIUtility.editingTextField = false; }
+                ResetFocus();
+                void DrawFloat(Event e) => Pass(e, () => meMulti.FloatProperty(fieldRect, pVal, "Val"), instance: 915);
+                DrawFloat(new Event { type = EventType.MouseDown, button = 0, mousePosition = fieldClick });
+                DrawFloat(new Event { type = EventType.MouseUp, button = 0, mousePosition = fieldClick });
+                DrawFloat(new Event { type = EventType.KeyDown, character = '4' });
+                DrawFloat(new Event { type = EventType.KeyDown, character = '2' });
+                DrawFloat(new Event { type = EventType.KeyDown, keyCode = KeyCode.Return });
+                Assert.Equal(42f, mat1.GetFloat("_Val"));
+                Assert.Equal(42f, mat2.GetFloat("_Val"));
+
+                ResetFocus();
+                void DrawInt(Event e) => Pass(e, () => meMulti.IntegerProperty(fieldRect, pInt, "Int"), instance: 916);
+                DrawInt(new Event { type = EventType.MouseDown, button = 0, mousePosition = fieldClick });
+                DrawInt(new Event { type = EventType.MouseUp, button = 0, mousePosition = fieldClick });
+                DrawInt(new Event { type = EventType.KeyDown, character = '1' });
+                DrawInt(new Event { type = EventType.KeyDown, character = '9' });
+                DrawInt(new Event { type = EventType.KeyDown, keyCode = KeyCode.Return });
+                Assert.Equal(19, mat1.GetInteger("_IntVal"));
+                Assert.Equal(19, mat2.GetInteger("_IntVal"));
+
+                // 6. RenderQueueField DelayedIntField commit clamps [-1, 5000] across 2 targets + Undo
+                ResetFocus();
+                var rqRect = new Rect(0, 0, 300, 18);
+                var rqNumClick = new Vector2(280f, 9f);
+                Undo.IncrementCurrentGroup();
+                void DrawRq(Event e) => Pass(e, () =>
+                {
+                    GUI.BeginGroup(new Rect(0, 0, 400, 100));
+                    try { meMulti.RenderQueueField(rqRect); }
+                    finally { GUI.EndGroup(); }
+                }, instance: 917);
+                DrawRq(new Event { type = EventType.MouseDown, button = 0, clickCount = 1, mousePosition = rqNumClick });
+                DrawRq(new Event { type = EventType.MouseUp, button = 0, clickCount = 1, mousePosition = rqNumClick });
+                foreach (char c in "9999")
+                    DrawRq(new Event { type = EventType.KeyDown, character = c });
+                DrawRq(new Event { type = EventType.KeyDown, keyCode = KeyCode.Return, character = '\n' });
+                Undo.FlushUndoRecordObjects();
+                Assert.Equal(5000, mat1.renderQueue);
+                Assert.Equal(5000, mat2.renderQueue);
+                Assert.Contains("Render Queue", Undo.GetCurrentGroupName(), StringComparison.Ordinal);
+
+                // 7. LightmapEmissionProperty PopupMenuChanged preserves EmissiveIsBlack bit while updating Realtime/Baked
+                mat1.globalIlluminationFlags = MaterialGlobalIlluminationFlags.BakedEmissive | MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+                mat2.globalIlluminationFlags = MaterialGlobalIlluminationFlags.BakedEmissive | MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+                Pass(new Event { type = EventType.ExecuteCommand, commandName = "PopupMenuChanged" }, () =>
+                {
+                    int before = GUIUtility.GetControlID(FocusType.Passive);
+                    // IntPopup inside LightmapEmissionProperty takes 1 label ID + 1 popup ID (before + 2) or popup ID directly; probe first via info on before + 1 and before + 2
+                    var info = new EditorGUI.PopupCallbackInfo(before + 1);
+                    info.SetEnumValueDelegate(null, null, 0); // index 0 = RealtimeEmissive
+                    EditorGUI.PopupCallbackInfo.instance = info;
+                    meMulti.LightmapEmissionProperty(new Rect(0, 0, 260, 18), 0);
+                });
+                Assert.Equal(MaterialGlobalIlluminationFlags.RealtimeEmissive | MaterialGlobalIlluminationFlags.EmissiveIsBlack, mat1.globalIlluminationFlags);
+                Assert.Equal(MaterialGlobalIlluminationFlags.RealtimeEmissive | MaterialGlobalIlluminationFlags.EmissiveIsBlack, mat2.globalIlluminationFlags);
+            }
+            finally
+            {
+                Event.current = prevEvent;
+                EditorGUIUtility.labelWidth = savedLw;
+                EditorGUIUtility.fieldWidth = savedFw;
+                EditorStyles.SetToggleForTests(null);
+                darkPopupField.SetValue(null, savedDarkPopup);
+                lightPopupField.SetValue(null, savedLightPopup);
+                Object.DestroyImmediate(meMulti);
+                Object.DestroyImmediate(meInst);
+                Object.DestroyImmediate(tex2d);
+                Object.DestroyImmediate(cube);
             }
         }
     }

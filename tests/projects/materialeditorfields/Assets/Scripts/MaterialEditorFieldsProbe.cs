@@ -39,9 +39,9 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
     bool m_GuiCaptured;
 
     Shader m_PlainShader, m_InstShader, m_ProcShader, m_SurfDefShader, m_SurfNoInstShader, m_CustomShader;
-    Texture2D m_DefaultTex, m_NormalTex, m_FixTex, m_MemTex;
+    Texture2D m_DefaultTex, m_NormalTex, m_FixTex, m_FixPropTex, m_MemTex;
     Material m_Mat1, m_Mat2, m_InstMat, m_CustomMat, m_EmitMatA, m_EmitMatB;
-    MaterialEditor m_Me1, m_MeMulti, m_MeInst, m_MeCustom, m_MeEmitSingle, m_MeEmitMulti;
+    MaterialEditor m_Me1, m_MeMulti, m_MeInst, m_MeCustom, m_MeCustomNotFirst, m_MeEmitSingle, m_MeEmitMulti;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void StartProbe()
@@ -120,6 +120,7 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
         m_DefaultTex = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Textures/DefaultTex.png");
         m_NormalTex = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Textures/NormalTex.png");
         m_FixTex = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Textures/FixTargetTex.png");
+        m_FixPropTex = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/Textures/FixTargetPropTex.png");
         m_MemTex = new Texture2D(2, 2) { name = "MemTex" };
 
         // 1. ShaderUtil.HasInstancing
@@ -197,6 +198,17 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
         var impAfter = AssetImporter.GetAtPath("Assets/Textures/FixTargetTex.png") as TextureImporter;
         Record("bump/fixTarget.importerTypeAfter", impAfter != null ? impAfter.textureType.ToString() : "null");
         Record("bump/fixNullMat", CatchType(() => InternalEditorUtility.FixNormalmapTextureInternal(null, "_BumpMap")));
+
+        // FixNormalmapTexture(MaterialProperty) on FixTargetPropTex.png
+        bumpMat.SetTexture("_BumpMap", m_FixPropTex);
+        var fixPropMp = MaterialEditor.GetMaterialProperty(new Object[] { bumpMat }, "_BumpMap");
+        Record("bump/fixProp.before", (bool)bumpNeedsProp.Invoke(null, new object[] { fixPropMp }));
+        var impPropBefore = AssetImporter.GetAtPath("Assets/Textures/FixTargetPropTex.png") as TextureImporter;
+        Record("bump/fixProp.importerTypeBefore", impPropBefore != null ? impPropBefore.textureType.ToString() : "null");
+        fixNormProp.Invoke(null, new object[] { fixPropMp });
+        Record("bump/fixProp.after", (bool)bumpNeedsProp.Invoke(null, new object[] { fixPropMp }));
+        var impPropAfter = AssetImporter.GetAtPath("Assets/Textures/FixTargetPropTex.png") as TextureImporter;
+        Record("bump/fixProp.importerTypeAfter", impPropAfter != null ? impPropAfter.textureType.ToString() : "null");
 
         // 3. FixupEmissiveFlag (both overloads)
         Record("emissive/blackBaked", MaterialEditor.FixupEmissiveFlag(Color.black, MaterialGlobalIlluminationFlags.BakedEmissive).ToString());
@@ -355,6 +367,7 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
         m_MeInst = (MaterialEditor)Editor.CreateEditor(m_InstMat);
         m_MeCustom = (MaterialEditor)Editor.CreateEditor(m_CustomMat);
         typeof(Editor).GetProperty("firstInspectedEditor", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(m_MeCustom, true);
+        m_MeCustomNotFirst = (MaterialEditor)Editor.CreateEditor(m_CustomMat);
         m_MeEmitSingle = (MaterialEditor)Editor.CreateEditor(m_EmitMatA);
         m_MeEmitMulti = (MaterialEditor)Editor.CreateEditor(new Object[] { m_EmitMatA, m_EmitMatB });
     }
@@ -390,6 +403,7 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
         Object.DestroyImmediate(m_MeMulti);
         Object.DestroyImmediate(m_MeInst);
         Object.DestroyImmediate(m_MeCustom);
+        Object.DestroyImmediate(m_MeCustomNotFirst);
         Object.DestroyImmediate(m_MeEmitSingle);
         Object.DestroyImmediate(m_MeEmitMulti);
         Object.DestroyImmediate(m_Mat1);
@@ -406,7 +420,7 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
     {
         void Rec(string k, object v) { if (capture) Record(k, v); }
 
-        GUILayout.BeginArea(new Rect(0, 0, 400, 1200));
+        GUILayout.BeginArea(new Rect(0, 0, 400, 4000));
         EditorGUIUtility.labelWidth = 150f;
         EditorGUIUtility.fieldWidth = 64f;
         EditorGUI.indentLevel = 0;
@@ -426,6 +440,7 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
         var pBump = Find("_BumpMap");
         var pNonMod = Find("_NonModTex");
         var pPerRend = Find("_PerRend");
+        var pHidden = Find("_Hidden");
 
         // PowerSlider (6-arg internal overloads)
         var psStr = typeof(EditorGUI).GetMethod("PowerSlider", BindingFlags.Static | BindingFlags.NonPublic, null,
@@ -538,6 +553,8 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
         Rec("gui/obs.range", m_Me1.RangeProperty("_InvRange", "OR", 0f, 10f));
         Rec("gui/obs.color", FmtColor(m_Me1.ColorProperty("_Color", "OC")));
         Rec("gui/obs.vec", FmtVec4(m_Me1.VectorProperty("_Vec", "OV")));
+        m_Me1.ShaderProperty(m_PlainShader, 3); // _Val
+        Rec("gui/obs.shaderPropRect", GUILayoutUtility.GetLastRect());
 #pragma warning restore 0618
 
         // RenderQueueField (From Shader, Geometry, Custom 2050, Custom 2950)
@@ -594,11 +611,29 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
         m_Me1.TextureCompatibilityWarning(pBump);
         Rec("gui/bumpWarn.rectHeight", GUILayoutUtility.GetLastRect().height);
 
-        // PropertiesDefaultGUI
-        m_Me1.PropertiesDefaultGUI(props);
+        // PropertiesDefaultGUI: measure height with HideInInspector filter, editableMaterialRenderQueue true vs false, and instancing shader
+        var defSubset = new[] { pVal, pHidden };
+        Rect beforeDef = GUILayoutUtility.GetRect(1f, 1f);
+        m_Me1.PropertiesDefaultGUI(defSubset);
+        Rect afterDef = GUILayoutUtility.GetRect(1f, 1f);
         Rec("gui/propsDefault.fieldWidthAfter", EditorGUIUtility.fieldWidth);
+        Rec("gui/propsDefault.heightWithRq", afterDef.y - beforeDef.yMax);
 
-        // PropertiesGUI (custom ShaderGUI + recursive warning guard)
+        bool prevEditableRq = SupportedRenderingFeatures.active.editableMaterialRenderQueue;
+        SupportedRenderingFeatures.active.editableMaterialRenderQueue = false;
+        Rect beforeNoRq = GUILayoutUtility.GetRect(1f, 1f);
+        m_Me1.PropertiesDefaultGUI(defSubset);
+        Rect afterNoRq = GUILayoutUtility.GetRect(1f, 1f);
+        SupportedRenderingFeatures.active.editableMaterialRenderQueue = prevEditableRq;
+        Rec("gui/propsDefault.heightNoRq", afterNoRq.y - beforeNoRq.yMax);
+
+        var instProps = MaterialEditor.GetMaterialProperties(new Object[] { m_InstMat });
+        Rect beforeInstDef = GUILayoutUtility.GetRect(1f, 1f);
+        m_MeInst.PropertiesDefaultGUI(instProps);
+        Rect afterInstDef = GUILayoutUtility.GetRect(1f, 1f);
+        Rec("gui/propsDefault.heightInst", afterInstDef.y - beforeInstDef.yMax);
+
+        // PropertiesGUI (custom ShaderGUI + recursive warning guard + !firstInspectedEditor vertical split)
         if (capture)
         {
             ProbeFieldsShaderGUI.OnGuiCalls = 0;
@@ -617,6 +652,19 @@ public sealed class MaterialEditorFieldsProbe : MonoBehaviour
         {
             m_MeCustom.PropertiesGUI();
         }
+
+        // !firstInspectedEditor inside BeginVertical(EditorStyles.helpBox) splits and restores the vertical group style
+        EditorGUILayout.BeginVertical(EditorStyles.helpBox);
+        Rect nfBefore = GUILayoutUtility.GetRect(10f, 18f);
+        m_MeCustomNotFirst.PropertiesGUI();
+        Rect nfAfter = GUILayoutUtility.GetRect(10f, 18f);
+        var topLevelProp = typeof(GUILayoutUtility).GetProperty("topLevel", BindingFlags.Static | BindingFlags.NonPublic);
+        var topGroup = topLevelProp.GetValue(null);
+        var styleProp = topGroup.GetType().GetProperty("style", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        var topStyle = (GUIStyle)styleProp.GetValue(topGroup);
+        Rec("gui/propsGui.notFirst.styleName", topStyle != null ? topStyle.name : "<null>");
+        Rec("gui/propsGui.notFirst.yDelta", nfAfter.y - nfBefore.yMax);
+        EditorGUILayout.EndVertical();
 
         GUILayout.EndArea();
     }
