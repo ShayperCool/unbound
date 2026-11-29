@@ -1,5 +1,8 @@
+using System;
 using System.Collections.Generic;
+using Unbound.Runtime;
 using UnityEngine;
+using Object = UnityEngine.Object;
 
 namespace UnityEditor
 {
@@ -55,9 +58,57 @@ namespace UnityEditor
 
         public static bool hierarchyMode { get; set; }
 
+        static int? s_SkinIndexOverride;
+
+        internal static void ClearSkinIndexOverride() => s_SkinIndexOverride = null;
+
         /// <summary>The dark (Pro) skin is the Editor's: the user's choice in its preferences
-        /// (<c>UserSkin</c>), dark when never chosen.</summary>
-        public static bool isProSkin => EditorPrefs.GetInt("UserSkin", 1) == 1;
+        /// (<c>UserSkin</c>), dark when never chosen, or the active <see cref="skinIndex"/> override.</summary>
+        public static bool isProSkin => Compat.EditorGuiPrefsHelpersMeasured
+            ? skinIndex == 1
+            : EditorPrefs.GetInt("UserSkin", 1) == 1;
+
+        internal static int skinIndex
+        {
+            get
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.skinIndex");
+                    return default;
+                }
+                return s_SkinIndexOverride ?? EditorPrefs.GetInt("UserSkin", 1);
+            }
+            set
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.skinIndex");
+                    return;
+                }
+                s_SkinIndexOverride = value;
+            }
+        }
+
+        internal static void Internal_SwitchSkin()
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.Internal_SwitchSkin");
+                return;
+            }
+            skinIndex = 1 - skinIndex;
+        }
+
+        internal static string GetHyperlinkColorForSkin()
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetHyperlinkColorForSkin");
+                return default;
+            }
+            return skinIndex == 1 ? "#40a0ff" : "#0000FF";
+        }
 
         /// <summary>A built-in skin: the game's, the Editor's light one (Inspector) or its dark
         /// one (Scene) (matches the Unity 6000.0.71f1 Editor with the dark theme,
@@ -463,6 +514,434 @@ namespace UnityEditor
         {
             get => s_FieldWidth > 0f ? s_FieldWidth : 50f;
             set => s_FieldWidth = value;
+        }
+
+        [Obsolete("This field is no longer used by any builtin controls. If passing this field to GetControlID, explicitly use the FocusType enum instead.", false)]
+        public static FocusType native = FocusType.Keyboard;
+
+        internal enum ComparisonViewMode
+        {
+            None = 0,
+            Original = 1,
+            Modified = 2,
+        }
+
+        static readonly GUIContent s_Image = new GUIContent();
+        static readonly GUIContent s_TextImage = new GUIContent();
+        static GUIStyle s_BasicTextureStyle;
+        static ComparisonViewMode s_ComparisonViewMode = ComparisonViewMode.None;
+        static float s_LeftMarginCoord;
+        static Action<GenericMenu, SerializedProperty> s_ContextualPropertyMenu;
+
+        internal static event Action<GenericMenu, SerializedProperty> contextualPropertyMenu
+        {
+            add
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.contextualPropertyMenu");
+                    return;
+                }
+                s_ContextualPropertyMenu += value;
+            }
+            remove
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured) return;
+                s_ContextualPropertyMenu -= value;
+            }
+        }
+
+        internal static void BeginPropertyCallback(Rect totalRect, SerializedProperty property)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.BeginPropertyCallback");
+                return;
+            }
+            NotifyBeginProperty(totalRect, property);
+        }
+
+        internal static void ContextualPropertyMenuCallback(GenericMenu gm, SerializedProperty prop)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.ContextualPropertyMenuCallback");
+                return;
+            }
+            if (s_ContextualPropertyMenu != null)
+            {
+                if (gm.GetItemCount() > 0)
+                    gm.AddSeparator("");
+                s_ContextualPropertyMenu(gm, prop);
+            }
+        }
+
+        internal static string FormatObjectNameWithInfo(Object obj)
+        {
+            if (!obj) return string.Empty;
+            var objType = obj.GetType();
+            return (obj is Component || obj is ScriptableObject)
+                ? $"{obj.name} ({ObjectNames.NicifyVariableName(objType.Name)})"
+                : obj.name;
+        }
+
+        internal static string GetObjectNameWithInfo(Object obj)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetObjectNameWithInfo");
+                return default;
+            }
+            return FormatObjectNameWithInfo(obj);
+        }
+
+        public static Rect GetMainWindowPosition()
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetMainWindowPosition");
+                return default;
+            }
+            return new Rect(0f, 0f, 1000f, 600f);
+        }
+
+        internal static Rect GetCenteredWindowPosition(Rect parentWindowPosition, Vector2 size)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetCenteredWindowPosition");
+                return default;
+            }
+            var pos = new Rect
+            {
+                x = 0f,
+                y = 0f,
+                width = Mathf.Min(size.x, parentWindowPosition.width * 0.90f),
+                height = Mathf.Min(size.y, parentWindowPosition.height * 0.90f),
+            };
+            pos.x = parentWindowPosition.x + (parentWindowPosition.width - pos.width) * 0.5f;
+            pos.y = parentWindowPosition.y + (parentWindowPosition.height - pos.height) * 0.5f;
+            return pos;
+        }
+
+        public static List<Rect> GetFlowLayoutedRects(Rect rect, GUIStyle style, float horizontalSpacing, float verticalSpacing, List<string> items)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetFlowLayoutedRects");
+                return new List<Rect>();
+            }
+            var result = new List<Rect>(items.Count);
+            var curPos = rect.position;
+            foreach (string item in items)
+            {
+                var gc = TempContent(item);
+                var itemSize = style.CalcSize(gc);
+                var itemRect = new Rect(curPos, itemSize);
+                if (curPos.x + itemSize.x + horizontalSpacing >= rect.xMax)
+                {
+                    curPos.x = rect.x;
+                    curPos.y += itemSize.y + verticalSpacing;
+                    itemRect.position = curPos;
+                }
+                result.Add(itemRect);
+                curPos.x += itemSize.x + horizontalSpacing;
+            }
+            return result;
+        }
+
+        internal static GUIContent TextContent(string textAndTooltip)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TextContent");
+                return default;
+            }
+            textAndTooltip ??= "";
+            if (!s_TextGUIContents.TryGetValue(textAndTooltip, out var gc))
+            {
+                string[] strings = GetNameAndTooltipString(textAndTooltip);
+                gc = new GUIContent(strings[1]);
+                if (strings[2] != null)
+                    gc.tooltip = strings[2];
+                s_TextGUIContents[textAndTooltip] = gc;
+            }
+            return gc;
+        }
+
+        internal static string GetIconPathFromAttribute(Type type)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetIconPathFromAttribute");
+                return default;
+            }
+            if (Attribute.IsDefined(type, typeof(IconAttribute)))
+            {
+                var attributes = type.GetCustomAttributes(typeof(IconAttribute), true);
+                for (int i = 0; i < attributes.Length; i++)
+                    if (attributes[i] is IconAttribute iconAttr)
+                        return iconAttr.path;
+            }
+            return null;
+        }
+
+        internal static GUIContent TempContent(string text, string tip)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TempContent");
+                return default;
+            }
+            s_Text.image = null;
+            s_Text.text = text;
+            s_Text.tooltip = tip;
+            return s_Text;
+        }
+
+        internal static GUIContent TempContent(Texture i)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TempContent");
+                return default;
+            }
+            s_Image.image = i;
+            s_Image.text = null;
+            s_Image.tooltip = null;
+            return s_Image;
+        }
+
+        internal static GUIContent TempContent(string t, Texture i)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TempContent");
+                return default;
+            }
+            s_TextImage.image = i;
+            s_TextImage.text = t;
+            s_TextImage.tooltip = null;
+            return s_TextImage;
+        }
+
+        internal static GUIContent[] TempContent(string[] texts)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TempContent");
+                return Array.Empty<GUIContent>();
+            }
+            var retval = new GUIContent[texts.Length];
+            for (int i = 0; i < texts.Length; i++)
+                retval[i] = new GUIContent(texts[i]);
+            return retval;
+        }
+
+        internal static GUIContent[] TempContent(string[] texts, string[] tooltips)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.TempContent");
+                return Array.Empty<GUIContent>();
+            }
+            var retval = new GUIContent[texts.Length];
+            for (int i = 0; i < texts.Length; i++)
+                retval[i] = new GUIContent(texts[i], tooltips[i]);
+            return retval;
+        }
+
+        internal static GUIStyle GetBasicTextureStyle(Texture2D tex)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GetBasicTextureStyle");
+                return default;
+            }
+            s_BasicTextureStyle ??= new GUIStyle();
+            s_BasicTextureStyle.normal.background = tex;
+            return s_BasicTextureStyle;
+        }
+
+        const string k_LookLikeControlsObsoleteMessage =
+            "LookLikeControls and LookLikeInspector modes are deprecated.Use EditorGUIUtility.labelWidth and EditorGUIUtility.fieldWidth to control label and field widths.";
+
+        [Obsolete(k_LookLikeControlsObsoleteMessage, false)]
+        public static void LookLikeControls(float _labelWidth, float _fieldWidth)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LookLikeControls");
+                return;
+            }
+            fieldWidth = _fieldWidth;
+            labelWidth = _labelWidth;
+        }
+
+        [Obsolete(k_LookLikeControlsObsoleteMessage, false)]
+        public static void LookLikeControls(float _labelWidth)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LookLikeControls");
+                return;
+            }
+            LookLikeControls(_labelWidth, 0f);
+        }
+
+        [Obsolete(k_LookLikeControlsObsoleteMessage, false)]
+        public static void LookLikeControls()
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LookLikeControls");
+                return;
+            }
+            LookLikeControls(0f, 0f);
+        }
+
+        [Obsolete("LookLikeControls and LookLikeInspector modes are deprecated.", false)]
+        public static void LookLikeInspector()
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LookLikeInspector");
+                return;
+            }
+            fieldWidth = 0f;
+            labelWidth = 0f;
+        }
+
+        internal static Rect DragZoneRect(Rect position, bool hasLabel = true)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.DragZoneRect");
+                return default;
+            }
+            return new Rect(position.x, position.y, hasLabel ? labelWidth : 0f, position.height);
+        }
+
+        [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+        [Obsolete("EditorGUIUtility.RGBToHSV is obsolete. Use Color.RGBToHSV instead (UnityUpgradable) -> [UnityEngine] UnityEngine.Color.RGBToHSV(*)", true)]
+        public static void RGBToHSV(Color rgbColor, out float H, out float S, out float V)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                H = default;
+                S = default;
+                V = default;
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.RGBToHSV");
+                return;
+            }
+            Color.RGBToHSV(rgbColor, out H, out S, out V);
+        }
+
+        [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+        [Obsolete("EditorGUIUtility.HSVToRGB is obsolete. Use Color.HSVToRGB instead (UnityUpgradable) -> [UnityEngine] UnityEngine.Color.HSVToRGB(*)", true)]
+        public static Color HSVToRGB(float H, float S, float V)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.HSVToRGB");
+                return default;
+            }
+            return Color.HSVToRGB(H, S, V);
+        }
+
+        [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+        [Obsolete("EditorGUIUtility.HSVToRGB is obsolete. Use Color.HSVToRGB instead (UnityUpgradable) -> [UnityEngine] UnityEngine.Color.HSVToRGB(*)", true)]
+        public static Color HSVToRGB(float H, float S, float V, bool hdr)
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.HSVToRGB");
+                return default;
+            }
+            return Color.HSVToRGB(H, S, V, hdr);
+        }
+
+        internal static ComparisonViewMode comparisonViewMode
+        {
+            get
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.comparisonViewMode");
+                    return default;
+                }
+                return s_ComparisonViewMode;
+            }
+            set
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.comparisonViewMode");
+                    return;
+                }
+                s_ComparisonViewMode = value;
+            }
+        }
+
+        internal static float leftMarginCoord
+        {
+            get
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.leftMarginCoord");
+                    return default;
+                }
+                return s_LeftMarginCoord;
+            }
+            set
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.leftMarginCoord");
+                    return;
+                }
+                s_LeftMarginCoord = value;
+            }
+        }
+
+        internal static EventType magnifyGestureEventType
+        {
+            get
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.magnifyGestureEventType");
+                    return default;
+                }
+                return (EventType)1000;
+            }
+        }
+
+        internal static EventType swipeGestureEventType
+        {
+            get
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.swipeGestureEventType");
+                    return default;
+                }
+                return (EventType)1001;
+            }
+        }
+
+        internal static EventType rotateGestureEventType
+        {
+            get
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.rotateGestureEventType");
+                    return default;
+                }
+                return (EventType)1002;
+            }
         }
     }
 }

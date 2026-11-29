@@ -166,6 +166,15 @@ namespace Unbound.Runtime
         /// Stubs.NotImplemented.</summary>
         internal static bool EditorJsonBuildHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>EditorGUIUtility helpers (TextContent, TempContent overloads, GetFlowLayoutedRects,
+        /// GetIconPathFromAttribute, GetBasicTextureStyle, LookLikeControls/Inspector, DragZoneRect,
+        /// RGBToHSV/HSVToRGB, GetCenteredWindowPosition, GetMainWindowPosition, skinIndex/Internal_SwitchSkin,
+        /// GetHyperlinkColorForSkin, comparisonViewMode, leftMarginCoord, gesture EventTypes,
+        /// BeginPropertyCallback, contextualPropertyMenu, GetObjectNameWithInfo) and EditorPrefs
+        /// Sync/onValueWasUpdated measured on Unity 6000.0.71f1 (tests/projects/editorguiprefs).
+        /// Other families keep reporting Stubs.NotImplemented.</summary>
+        internal static bool EditorGuiPrefsHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>VersionControlSettings.mode validation and persistence, EditorSettings unified
         /// enterPlayModeOptionsEnabled/enterPlayModeOptions and persistence after leaving Play mode,
         /// and PlayerSettings runInBackground/defaultScreenWidth/defaultScreenHeight/allowUnsafeCode/

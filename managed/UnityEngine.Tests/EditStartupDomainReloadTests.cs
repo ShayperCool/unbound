@@ -139,6 +139,9 @@ namespace UnityEngine.Tests
                 EditorUserBuildSettings.Internal_ActiveBuildTargetChanged();
                 EditorUtility.audioMasterMute = !EditorUtility.audioMasterMute;
                 EditorUtility.audioMasterMute = !EditorUtility.audioMasterMute;
+                EditorGUIUtility.ContextualPropertyMenuCallback(new GenericMenu(), null);
+                EditorPrefs.SetInt("q861.reload.pref", 1);
+                EditorPrefs.DeleteKey("q861.reload.pref");
                 BeforeRenderHelper.Invoke();
                 EditorApplication.RunEditorCallbacksNow();
                 UnityEngine.Rendering.GraphicsSettings.CallOnIRenderPipelineGraphicsSettingsChange(
@@ -575,6 +578,19 @@ public static class StartupHolder
         var pbpType = typeof(EditorUtility).Assembly.GetType(""UnityEditor.PostprocessBuildPlayer"");
         pbpType?.GetMethod(""AddProjectBootConfigKeyValue"", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
             ?.Invoke(null, new object[] { ""domain1-key"", ""1"" });
+        var ctxEvt = typeof(EditorGUIUtility).GetEvent(""contextualPropertyMenu"", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        if (ctxEvt != null)
+        {
+            Action<GenericMenu, SerializedProperty> ctxCb = (gm, p) => OnUpdate();
+            ctxEvt.GetAddMethod(true).Invoke(null, new object[] { ctxCb });
+        }
+        var prefEvt = typeof(EditorPrefs).GetEvent(""onValueWasUpdated"", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        if (prefEvt != null)
+        {
+            Action<string> prefCb = k => OnUpdate();
+            var prefDel = Delegate.CreateDelegate(prefEvt.EventHandlerType, prefCb.Target, prefCb.Method);
+            prefEvt.GetAddMethod(true).Invoke(null, new object[] { prefDel });
+        }
         RemoteSettings.Completed += OnRemoteCompleted;
         CustomRenderTextureManager.textureLoaded += OnCustomTexLoaded;
         UnityEditor.Lightmapping.SetAdditionalBakeDelegate(OnAdditionalBake);

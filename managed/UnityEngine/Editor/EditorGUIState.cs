@@ -1498,9 +1498,7 @@ namespace UnityEditor
             if (obj != null)
             {
                 var objType = obj.GetType();
-                s_ObjectContent.text = (obj is Component || obj is ScriptableObject)
-                    ? $"{obj.name} ({ObjectNames.NicifyVariableName(objType.Name)})"
-                    : obj.name;
+                s_ObjectContent.text = FormatObjectNameWithInfo(obj);
                 // Unity's C#: the object's mini thumbnail (a texture is its own picture,
                 // tests/projects/searchobjectfield texture.display); other families keep the class
                 // icon by name.

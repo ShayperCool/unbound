@@ -21,6 +21,26 @@ namespace UnityEditor
         static Dictionary<string, object> s_Values;
         static HashSet<string> s_Deleted;
 
+        internal delegate void ValueWasUpdated(string key);
+        static ValueWasUpdated s_OnValueWasUpdated;
+        internal static event ValueWasUpdated onValueWasUpdated
+        {
+            add
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorPrefs.onValueWasUpdated");
+                    return;
+                }
+                s_OnValueWasUpdated += value;
+            }
+            remove
+            {
+                if (!Compat.EditorGuiPrefsHelpersMeasured) return;
+                s_OnValueWasUpdated -= value;
+            }
+        }
+
         /// <summary>The directory standing in for the machine's preferences, if any.</summary>
         static string Override => Environment.GetEnvironmentVariable("UNBOUND_EDITOR_PREFS") is { Length: > 0 } dir ? dir : null;
 
@@ -68,7 +88,11 @@ namespace UnityEditor
             if (key == null) throw new ArgumentNullException(nameof(key));
             Values[key] = value;
             s_Deleted.Remove(key);
+            if (string.Equals(key, "UserSkin", StringComparison.Ordinal))
+                EditorGUIUtility.ClearSkinIndexOverride();
             Save();
+            if (Compat.EditorGuiPrefsHelpersMeasured)
+                s_OnValueWasUpdated?.Invoke(key);
         }
 
         /// <summary>Writes the values that differ from Unity's file to Unbound's.</summary>
@@ -105,13 +129,26 @@ namespace UnityEditor
 
         public static void DeleteKey(string key)
         {
+            if (string.Equals(key, "UserSkin", StringComparison.Ordinal))
+                EditorGUIUtility.ClearSkinIndexOverride();
             if (Values.Remove(key)) Save();
         }
 
         public static void DeleteAll()
         {
+            EditorGUIUtility.ClearSkinIndexOverride();
             Values.Clear();
             Save();
+        }
+
+        internal static void Sync()
+        {
+            if (!Compat.EditorGuiPrefsHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorPrefs.Sync");
+                return;
+            }
+            if (s_Values != null) Save();
         }
     }
 
