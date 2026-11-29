@@ -497,6 +497,16 @@ namespace UnityEngine
             properties[position] = BoxedVectors.Of(boxes, slot + 3, Vector4.zero);
         }
 
+        /// <summary>The cubemap texture bound for a probe during forward or deferred rendering:
+        /// <see cref="Black"/> while the probe is capturing its own faces or while a custom probe's
+        /// texture is pending, otherwise the probe's texture or <see cref="Black"/>.</summary>
+        internal static Texture TextureForDraw(ReflectionProbe probe)
+        {
+            bool black = ReferenceEquals(probe, s_Rendering)
+                || (probe.m_Mode == ReflectionProbeMode.Custom && probe.m_CustomFrame >= Time.frameCount);
+            return black ? Black : probe.texture ?? Black;
+        }
+
         /// <summary>A probe's slot. With <paramref name="renderer"/> (the built-in pipeline's
         /// draws), a box-projected probe's box also holds the renderer's bounds (measured:
         /// tests/projects/reflectionprobes forward_box, a floor larger than the probes).</summary>
@@ -506,9 +516,7 @@ namespace UnityEngine
             var placement = probe.Drawn;
             var box = placement.Bounds;
             if (renderer is Bounds drawn && placement.BoxProjection) box.Encapsulate(drawn);
-            bool black = ReferenceEquals(probe, s_Rendering)
-                || (probe.m_Mode == ReflectionProbeMode.Custom && probe.m_CustomFrame >= Time.frameCount);
-            properties[cube] = black ? Black : probe.texture ?? Black;
+            properties[cube] = TextureForDraw(probe);
             properties[hdr] = BoxedVectors.Of(boxes, slot, probe.textureHDRDecodeValues);
             properties[min] = BoxedVectors.Of(boxes, slot + 1, new Vector4(box.min.x, box.min.y, box.min.z, weight));
             properties[max] = BoxedVectors.Of(boxes, slot + 2, new Vector4(box.max.x, box.max.y, box.max.z, maxW));

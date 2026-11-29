@@ -35,6 +35,7 @@ namespace Unbound.Runtime
             var descriptor = new RenderTextureDescriptor(size, size, cube.graphicsFormat, 24);
             var face = RenderTexture.GetTemporary(descriptor);
             var state = camera.SaveRenderState();
+            var previousCamera = Camera.current;
             var active = RenderTexture.active;
             bool inverted = GL.invertCulling;
             bool srp = GraphicsSettings.currentRenderPipeline != null;
@@ -55,7 +56,7 @@ namespace Unbound.Runtime
             {
                 camera.targetTexture = face;
                 camera.rect = new Rect(0f, 0f, 1f, 1f);
-                camera.projectionMatrix = Matrix4x4.PerspectiveDoublePrecision(90f, 1f, camera.nearClipPlane, camera.farClipPlane);
+                camera.ApplyCubeFaceProjection(Matrix4x4.PerspectiveDoublePrecision(90f, 1f, camera.nearClipPlane, camera.farClipPlane));
                 // The faces are stored the other way up: their culling turns around.
                 GL.invertCulling = !inverted;
                 for (int i = 0; i < 6; i++)
@@ -81,6 +82,7 @@ namespace Unbound.Runtime
                 GL.invertCulling = inverted;
                 RenderTexture.active = active;
                 camera.RestoreRenderState(state);
+                Camera.Internal_SetCurrent(previousCamera);
                 RenderTexture.ReleaseTemporary(face);
             }
         }
@@ -93,13 +95,59 @@ namespace UnityEngine
 
     public sealed partial class Camera
     {
-        internal (RenderTexture Target, RenderBuffer[] Buffers, RenderBuffer Depth, Rect Rect, bool View, Matrix4x4 ViewMatrix, bool Projection, Matrix4x4 ProjectionMatrix) SaveRenderState() =>
-            (m_TargetTexture, m_TargetColorBuffers, m_TargetDepthBuffer, m_NormalizedViewPortRect, m_HasCustomWorldToCamera, m_CustomWorldToCamera, m_HasCustomProjection, m_CustomProjection);
+        internal readonly struct SavedRenderState
+        {
+            internal readonly RenderTexture Target;
+            internal readonly RenderBuffer[] Buffers;
+            internal readonly RenderBuffer Depth;
+            internal readonly Rect Rect;
+            internal readonly bool View;
+            internal readonly Matrix4x4 ViewMatrix;
+            internal readonly bool Projection;
+            internal readonly Matrix4x4 ProjectionMatrix;
+            internal readonly Matrix4x4? CullingMatrix;
+            internal readonly bool Orthographic;
+            internal readonly float FieldOfView;
 
-        internal void RestoreRenderState((RenderTexture Target, RenderBuffer[] Buffers, RenderBuffer Depth, Rect Rect, bool View, Matrix4x4 ViewMatrix, bool Projection, Matrix4x4 ProjectionMatrix) s)
+            internal SavedRenderState(RenderTexture target, RenderBuffer[] buffers, RenderBuffer depth, Rect rect,
+                bool view, Matrix4x4 viewMatrix, bool projection, Matrix4x4 projectionMatrix,
+                Matrix4x4? cullingMatrix, bool orthographic, float fieldOfView)
+            {
+                Target = target;
+                Buffers = buffers;
+                Depth = depth;
+                Rect = rect;
+                View = view;
+                ViewMatrix = viewMatrix;
+                Projection = projection;
+                ProjectionMatrix = projectionMatrix;
+                CullingMatrix = cullingMatrix;
+                Orthographic = orthographic;
+                FieldOfView = fieldOfView;
+            }
+        }
+
+        internal SavedRenderState SaveRenderState() =>
+            new SavedRenderState(m_TargetTexture, m_TargetColorBuffers, m_TargetDepthBuffer, m_NormalizedViewPortRect,
+                m_HasCustomWorldToCamera, m_CustomWorldToCamera, m_HasCustomProjection, m_CustomProjection,
+                m_CullingMatrix, m_Orthographic, m_FieldOfView);
+
+        internal void ApplyCubeFaceProjection(Matrix4x4 projection)
+        {
+            m_HasCustomProjection = true;
+            m_CustomProjection = projection;
+            m_CullingMatrix = null;
+            m_Orthographic = false;
+            m_FieldOfView = 90f;
+        }
+
+        internal void RestoreRenderState(in SavedRenderState s)
         {
             (m_TargetTexture, m_TargetColorBuffers, m_TargetDepthBuffer, m_NormalizedViewPortRect) = (s.Target, s.Buffers, s.Depth, s.Rect);
             (m_HasCustomWorldToCamera, m_CustomWorldToCamera, m_HasCustomProjection, m_CustomProjection) = (s.View, s.ViewMatrix, s.Projection, s.ProjectionMatrix);
+            m_CullingMatrix = s.CullingMatrix;
+            m_Orthographic = s.Orthographic;
+            m_FieldOfView = s.FieldOfView;
         }
 
         public bool RenderToCubemap(Cubemap cubemap) => RenderToCubemap(cubemap, 63);

@@ -662,8 +662,10 @@ namespace UnityEngine.Rendering
             m_Importance = placement.Importance;
             m_BoxProjection = placement.BoxProjection ? 1 : 0;
             m_InstanceId = probe.GetInstanceID();
-            var tex = ReferenceEquals(probe, ReflectionProbe.s_Rendering) ? ReflectionProbe.Black : probe.texture;
-            m_TextureId = tex != null ? tex.GetInstanceID() : 0;
+            // Returns the probe's current texture (null during its first capture before realtimeTexture
+            // is published, and its previous realtimeTexture on subsequent EveryFrame captures;
+            // measured: tests/projects/urprealtimeprobe every_frame_cull_first/second).
+            m_TextureId = probe.texture != null ? probe.texture.GetInstanceID() : 0;
         }
 
         public Texture texture => Unbound.Runtime.ObjectRegistry.FindById(m_TextureId) as Texture;

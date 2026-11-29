@@ -342,7 +342,7 @@ namespace UnityEngine.Rendering
                 return false;
             }
             if (!TryPrepareRenderPipeline(asset)) return true;
-            var context = ScriptableRenderContext.Begin(cameras);
+            using var renderScope = ScriptableRenderContext.EnterRender(cameras, out var context);
             using var observations = context.TrackProfilerDraws();
             // The engine's per-renderer lighting (ambient probe) for the pipeline's draws.
             FrameBuilder.EmitLightingGlobals(srp: true);
@@ -352,7 +352,6 @@ namespace UnityEngine.Rendering
             finally
             {
                 FrameBuilder.EndCameraRendering();
-                Culling.EndRender();
             }
             return true;
         }
