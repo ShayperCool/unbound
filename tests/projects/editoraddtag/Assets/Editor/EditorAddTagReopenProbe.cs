@@ -38,6 +38,10 @@ public static class EditorAddTagReopenProbe
             case "apostrophe-write": WriteApostropheName(); break;
             case "apostrophe-read": ReadApostropheName(); break;
             case "quoted-markers": RecordQuotedMarkers(); break;
+            case "quoted-layout": RecordQuotedLayout(); break;
+            case "trailing-separator": RecordTrailingSeparator(); break;
+            case "untagged-settings": RecordUntaggedSettings(); break;
+            case "tagged-boundary": RecordTaggedBoundary(); break;
         }
     }
 
@@ -143,10 +147,28 @@ public static class EditorAddTagReopenProbe
     };
 
     public static void RecordQuotedMarkers() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] { "A %B", "With --- B", "Double %Tail", "Following" });
+
+    public static void RecordQuotedLayout() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] {
+            "Escaped%Tail", "Padded --- Tail", "Literal --- !u!literal",
+            "Numeric --- !u!78 literal", "Anchor --- !u!78 &bad", "Other --- &2 !u!78",
+            "Comment --- # text", "Following",
+        });
+
+    public static void RecordTrailingSeparator() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] { "Ordinary" });
+
+    public static void RecordUntaggedSettings() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] { "Ordinary", "Second" });
+
+    public static void RecordTaggedBoundary() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] { "Lead ", "Following" });
+
+    static void CaptureTagSettings(string[] expected)
     {
         using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
         var live = InternalEditorUtility.tags;
-        var expected = new[] { "A %B", "With --- B", "Double %Tail", "Following" };
         var sortingLayers = settings.FindProperty("m_SortingLayers");
         var sorting = sortingLayers.arraySize > 1 ? sortingLayers.GetArrayElementAtIndex(1) : null;
         var rendering = settings.FindProperty("m_RenderingLayers");
@@ -159,7 +181,7 @@ public static class EditorAddTagReopenProbe
             Encode("rendering.serialized", string.Join("|", renderingNames)),
             Encode("rendering.live", RenderingLayerMask.RenderingLayerToName(1) + "|" + RenderingLayerMask.NameToRenderingLayer("~")),
         });
-    };
+    }
 
     static void Capture()
     {
