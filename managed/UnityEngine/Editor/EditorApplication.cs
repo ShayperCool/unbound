@@ -433,7 +433,9 @@ namespace UnityEditor
             s_AllowUnsafeCode = false;
             s_StripEngineCode = false;
             s_Preloaded = null;
+            s_PreloadedRefs.Clear();
             s_SetDefines.Clear();
+            s_ActiveInputHandler = 0;
             Android.ResetBuildOnlyCache();
             iOS.ResetBuildOnlyCache();
             Application.ResetRunInBackground();
@@ -456,6 +458,7 @@ namespace UnityEditor
             if (defines != null && defines.Kind == YKind.Map)
                 for (int i = 0; i < defines.Keys.Length; i++)
                     s_SetDefines[defines.Keys[i]] = defines.Values[i].AsString();
+            s_ActiveInputHandler = body.Int("activeInputHandler", s_ActiveInputHandler);
             Android.s_BundleVersionCode = body.Int("AndroidBundleVersionCode", 1);
             var buildNum = body.Get("buildNumber")?.Get("iPhone");
             iOS.s_BuildNumber = buildNum != null ? buildNum.AsString() : "1";

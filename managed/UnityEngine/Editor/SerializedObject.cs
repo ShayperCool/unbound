@@ -174,7 +174,9 @@ namespace UnityEditor
                 foreach (var target in m_Targets)
                 {
                     if (target == null) continue;
-                    EditorUtility.SetDirty(target);
+                    // SettingsAssets.Applied owns dirtying for settings targets (Play-mode edits to
+                    // non-kept settings stay clean and revert on Play-mode exit).
+                    if (Unbound.Runtime.SettingsAssets.Of(target) == null) EditorUtility.SetDirty(target);
                     if (Unbound.Runtime.PrefabLinks.Of(target) != null)
                     {
                         Unbound.Runtime.PrefabRecords.Record(target);
@@ -260,7 +262,7 @@ namespace UnityEditor
                 var node = SerializedTree.Find(root, path);
                 if (node == null || !SerializedTree.SetValue(node, values[i], force: true)) continue;
                 WriteRoot(target, root);
-                EditorUtility.SetDirty(target);
+                if (Unbound.Runtime.SettingsAssets.Of(target) == null) EditorUtility.SetDirty(target);
                 if (Unbound.Runtime.PrefabLinks.Of(target) != null) Unbound.Runtime.PrefabRecords.Record(target);
                 ObjectChangeEvents.NoteProperties(target);
             }
