@@ -35,6 +35,8 @@ public static class EditorAddTagReopenProbe
             case "continuations-read": ReadContinuations(); break;
             case "dash-write": WriteDashName(); break;
             case "dash-read": ReadDashName(); break;
+            case "apostrophe-write": WriteApostropheName(); break;
+            case "apostrophe-read": ReadApostropheName(); break;
         }
     }
 
@@ -49,6 +51,7 @@ public static class EditorAddTagReopenProbe
 
     static readonly string LongSortingName = new string('W', 76) + " #sort";
     static readonly string DashSortingName = new string('W', 69) + " xxxxxxx - Foreground";
+    static readonly string ApostropheSortingName = new string('W', 69) + " xxxxxxx - '24 Foreground";
 
     public static void WriteContinuations() => EditorApplication.delayCall += () =>
     {
@@ -84,16 +87,19 @@ public static class EditorAddTagReopenProbe
         });
     }
 
-    public static void WriteDashName() => EditorApplication.delayCall += () =>
+    public static void WriteDashName() => WriteWrappedSortingName(DashSortingName);
+    public static void ReadDashName() => EditorApplication.delayCall += () => CaptureWrappedSortingName(DashSortingName);
+    public static void WriteApostropheName() => WriteWrappedSortingName(ApostropheSortingName);
+    public static void ReadApostropheName() => EditorApplication.delayCall += () => CaptureWrappedSortingName(ApostropheSortingName);
+
+    static void WriteWrappedSortingName(string name) => EditorApplication.delayCall += () =>
     {
         using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
-        SaveSortingName(settings, DashSortingName);
-        CaptureDashName();
+        SaveSortingName(settings, name);
+        CaptureWrappedSortingName(name);
     };
 
-    public static void ReadDashName() => EditorApplication.delayCall += CaptureDashName;
-
-    static void CaptureDashName()
+    static void CaptureWrappedSortingName(string name)
     {
         using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
         var sorting = settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(1);
@@ -101,7 +107,7 @@ public static class EditorAddTagReopenProbe
         var renderingNames = Enumerable.Range(0, rendering.arraySize).Select(i => rendering.GetArrayElementAtIndex(i).stringValue);
         Finish(new[] {
             Encode("sorting.serialized", sorting.FindPropertyRelative("name").stringValue + "|" + sorting.FindPropertyRelative("uniqueID").longValue),
-            Encode("sorting.live", SortingLayer.IDToName(42) + "|" + SortingLayer.NameToID(DashSortingName)),
+            Encode("sorting.live", SortingLayer.IDToName(42) + "|" + SortingLayer.NameToID(name)),
             Encode("sorting.lines", SavedSortingLines()),
             Encode("rendering.serialized", string.Join("|", renderingNames)),
         });
