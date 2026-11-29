@@ -23,14 +23,6 @@ namespace UnityEditor.SceneTemplate
         [global::Unbound.Stub] public ClonePathInfo(global::UnityEditor.SceneTemplate.DependencyInfo dependency, string dependencyPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.ClonePathInfo.ctor"); }
         [global::Unbound.Stub] public override string ToString() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.ClonePathInfo.ToString"); return default; }
     }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe sealed partial class DependencyInfo
-    {
-        [global::Unbound.Stub] public global::UnityEngine.Object dependency;
-        [global::Unbound.Stub] public global::UnityEditor.SceneTemplate.TemplateInstantiationMode instantiationMode;
-        [global::Unbound.Stub] public DependencyInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.DependencyInfo.ctor"); }
-    }
     [global::Unbound.Stub]
     internal unsafe partial class DependencyListView : global::UnityEngine.UIElements.VisualElement
     {
@@ -111,12 +103,6 @@ namespace UnityEditor.SceneTemplate
             public object userData { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.GridView.Item.userData"); return default; } }
             public int priority { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.GridView.Item.priority"); return default; } [global::Unbound.Stub] internal set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.GridView.Item.priority"); } }
         }
-    }
-    public unsafe partial interface ISceneTemplatePipeline
-    {
-        bool IsValidTemplateForInstantiation(global::UnityEditor.SceneTemplate.SceneTemplateAsset sceneTemplateAsset);
-        void BeforeTemplateInstantiation(global::UnityEditor.SceneTemplate.SceneTemplateAsset sceneTemplateAsset, bool isAdditive, string sceneName);
-        void AfterTemplateInstantiation(global::UnityEditor.SceneTemplate.SceneTemplateAsset sceneTemplateAsset, global::UnityEngine.SceneManagement.Scene scene, bool isAdditive, string sceneName);
     }
     [global::Unbound.Stub]
     internal unsafe partial struct InMemorySceneState
@@ -234,29 +220,11 @@ namespace UnityEditor.SceneTemplate
             [global::Unbound.Stub] public bool TryGatherData(out global::UnityEngine.Analytics.IAnalytic.IData data, out global::System.Exception error) { data = default; error = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAnalytics.SceneTemplateCreationEventAnalytic.TryGatherData"); return default; }
         }
     }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe partial class SceneTemplateAsset : global::UnityEngine.ScriptableObject
+    unsafe partial class SceneTemplateAsset
     {
         internal const string extension = "scenetemplate";
         internal const string icon = "Icons/SceneTemplate.png";
-        [global::Unbound.Stub] public global::UnityEditor.SceneAsset templateScene;
-        [global::Unbound.Stub] public string templateName;
-        [global::Unbound.Stub] public string description;
-        [global::Unbound.Stub] public global::UnityEngine.Texture2D preview;
-        [global::Unbound.Stub] public global::UnityEditor.SceneTemplate.DependencyInfo[] dependencies;
-        [global::Unbound.Stub] public global::UnityEditor.MonoScript templatePipeline;
-        [global::Unbound.Stub] public global::UnityEngine.Texture2D badge;
-        [global::Unbound.Stub] public bool addToDefaults;
-        [global::Unbound.Stub] internal void BindScene(global::UnityEditor.SceneAsset scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.BindScene"); }
-        [global::Unbound.Stub] internal bool UpdateDependencies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.UpdateDependencies"); return default; }
         [global::Unbound.Stub] internal void AddThumbnailToAsset(global::UnityEngine.Texture2D thumbnail) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.AddThumbnailToAsset"); }
-        [global::Unbound.Stub] internal static bool IsValidPipeline(global::UnityEditor.MonoScript script) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.IsValidPipeline"); return default; }
-        [global::Unbound.Stub] internal global::UnityEditor.SceneTemplate.ISceneTemplatePipeline CreatePipeline() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.CreatePipeline"); return default; }
-        [global::Unbound.Stub] internal string GetTemplateScenePath() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.GetTemplateScenePath"); return default; }
-        [global::Unbound.Stub] public SceneTemplateAsset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.ctor"); }
-        public bool isValid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.isValid"); return default; } }
-        internal bool hasCloneableDependencies { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.SceneTemplateAsset.hasCloneableDependencies"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class SceneTemplateAssetInspectorWindow : global::UnityEditor.Editor
@@ -488,11 +456,6 @@ namespace UnityEditor.SceneTemplate
         [global::Unbound.Stub] public static readonly string k_DarkStyleSheetPath;
         [global::Unbound.Stub] public static readonly string k_LightStyleSheetPath;
         public static string variableStyleSheet { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneTemplate.Styles.variableStyleSheet"); return default; } }
-    }
-    public enum TemplateInstantiationMode
-    {
-        Clone = 0,
-        Reference = 1,
     }
     [global::Unbound.Stub]
     internal unsafe partial class VisualSplitter : global::UnityEngine.UIElements.VisualElement

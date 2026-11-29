@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -9,6 +10,14 @@ namespace UnityEditor.SceneManagement
     /// <summary>An editing stage (the main scenes, prefab mode).</summary>
     public abstract partial class Stage : ScriptableObject
     {
+        internal static ReadOnlyCollection<Stage> allStages => StageNavigationManager.instance.stageHistory.AsReadOnly();
+
+        internal bool opened { get; set; }
+
+        internal virtual bool isValid => true;
+
+        internal virtual bool isAssetMissing => false;
+
         internal abstract int sceneCount { get; }
 
         internal abstract Scene GetSceneAt(int index);
@@ -25,6 +34,32 @@ namespace UnityEditor.SceneManagement
         {
             if (Unbound.Runtime.Compat.DefaultConstructorStateMeasured) hideFlags = HideFlags.HideAndDontSave;
         }
+
+        [Unbound.EditorFaithful("Unity's Stage base OnDisable performs no runtime work when no Editor windows are open")]
+        protected virtual void OnDisable() { }
+
+        protected internal abstract bool OnOpenStage();
+
+        protected abstract void OnCloseStage();
+
+        internal void CloseStage() => OnCloseStage();
+
+        [Unbound.EditorFaithful("Unity's Stage base OnReturnToStage is a virtual no-op hook")]
+        protected internal virtual void OnReturnToStage() { }
+
+        internal virtual Stage GetContextStage() => this;
+
+        internal virtual bool AskUserToSaveModifiedStageBeforeSwitchingStage() => true;
+
+        internal virtual bool SupportsSaving() => false;
+
+        internal virtual bool Save() => false;
+
+        internal virtual void DiscardChanges() { }
+
+        internal virtual string GetErrorMessage() => "";
+
+        internal virtual void Tick() { }
 
         /// <summary>Puts a root GameObject in one of the stage's scenes.</summary>
         internal abstract void PlaceGameObjectInStage(GameObject rootGameObject);
@@ -66,9 +101,8 @@ namespace UnityEditor.SceneManagement
         internal const ulong PrefabStagePrefabInstanceObjectsOpenInPrefabMode = 1152921504606846976UL;
     }
 
-    /// <summary>The main stage: the scenes open in the Editor (the only stage Unbound's Editor has),
-    /// whose cameras cull with the main stage's Scene view mask (measured: tests/projects/scenesave
-    /// cull.combined).</summary>
+    /// <summary>The main stage: the scenes open in the Editor, whose cameras cull with the main
+    /// stage's Scene view mask (measured: tests/projects/scenesave cull.combined).</summary>
     public sealed partial class MainStage : Stage
     {
         static MainStage s_Instance;
@@ -89,6 +123,12 @@ namespace UnityEditor.SceneManagement
 
         internal override ulong GetSceneCullingMask() => SceneCullingMasks.MainStageSceneViewObjects;
 
+        [Unbound.EditorFaithful("MainStage is always open in Unity's MainStage.OnOpenStage (returns true)")]
+        protected internal override bool OnOpenStage() => true;
+
+        [Unbound.EditorFaithful("MainStage is never closed (Unity's MainStage.OnCloseStage is empty)")]
+        protected override void OnCloseStage() { }
+
         /// <summary>A root not in one of the main stage's scenes goes to the active scene; one that
         /// is stays, and so does a GameObject with a parent or none (measured: tests/projects/scenesave
         /// stage.place*, no exception).</summary>
@@ -101,14 +141,34 @@ namespace UnityEditor.SceneManagement
         }
     }
 
-    /// <summary>A stage of one preview scene (Prefab mode's); Unbound's Editor opens none.</summary>
+    /// <summary>A stage backed by a single preview scene (such as Prefab mode).</summary>
     public abstract partial class PreviewSceneStage : Stage
     {
         public Scene scene { get; protected set; }
 
+        public override StageHandle stageHandle => scene.IsValid() ? StageHandle.Custom(scene) : default;
+
         internal override int sceneCount => scene.IsValid() ? 1 : 0;
 
         internal override Scene GetSceneAt(int index) => index == 0 ? scene : default;
+
+        internal override ulong GetSceneCullingMask() => SceneCullingMasks.MainStageSceneViewObjects;
+
+        protected internal override bool OnOpenStage()
+        {
+            if (!scene.IsValid())
+                scene = EditorSceneManager.NewPreviewScene();
+            return scene.IsValid();
+        }
+
+        protected override void OnCloseStage()
+        {
+            if (scene.IsValid())
+            {
+                EditorSceneManager.ClosePreviewScene(scene);
+                scene = default;
+            }
+        }
 
         internal override void PlaceGameObjectInStage(GameObject rootGameObject)
         {
@@ -117,13 +177,21 @@ namespace UnityEditor.SceneManagement
         }
     }
 
-    /// <summary>Prefab mode. Unbound's Editor never opens it (no stage of it exists); its
-    /// members answer for the stage they describe.</summary>
+    /// <summary>Prefab mode stage for editing a prefab asset in isolation or in context.</summary>
     [global::System.Serializable]
     public sealed partial class PrefabStage : PreviewSceneStage
     {
+        public static event Action<PrefabStage> prefabStageDirtied;
+        internal static event Action<PrefabStage> prefabStageSavedAsNewPrefab;
+        internal static event Action<PrefabStage> prefabStageReloaded;
+
+        internal static List<PrefabStage> m_AllPrefabStages = new List<PrefabStage>();
+        internal static ReadOnlyCollection<PrefabStage> allPrefabStages => m_AllPrefabStages.AsReadOnly();
+
         GameObject m_ContentsRoot;
         GameObject m_OpenedFromInstanceObject;
+        GameObject m_OpenedFromInstanceRoot;
+        Stage m_ContextStage;
         Mode m_Mode;
         // A PrefabStage made with CreateInstance has no asset path: null (6000.0.71f1 Editor,
         // tests/projects/defaultstate); unmeasured releases keep "".
@@ -140,7 +208,9 @@ namespace UnityEditor.SceneManagement
         public GameObject openedFromInstanceObject => m_OpenedFromInstanceObject;
 
         public GameObject openedFromInstanceRoot =>
-            m_OpenedFromInstanceObject == null ? null : PrefabUtility.GetOutermostPrefabInstanceRoot(m_OpenedFromInstanceObject);
+            m_OpenedFromInstanceRoot != null
+                ? m_OpenedFromInstanceRoot
+                : (m_OpenedFromInstanceObject == null ? null : PrefabUtility.GetOutermostPrefabInstanceRoot(m_OpenedFromInstanceObject));
 
         public Mode mode => m_Mode;
 
@@ -149,16 +219,527 @@ namespace UnityEditor.SceneManagement
         [Obsolete("prefabAssetPath has been deprecated. Use assetPath instead.")]
         public string prefabAssetPath => m_AssetPath;
 
+        internal override bool isValid => m_ContentsRoot != null && scene.IsValid();
+
+        internal override bool isAssetMissing => string.IsNullOrEmpty(m_AssetPath) || AssetDatabase.LoadMainAssetAtPath(m_AssetPath) == null;
+
+        internal override Stage GetContextStage() => m_ContextStage ?? this;
+
+        internal static PrefabStage CreatePrefabStage(string prefabAssetPath, GameObject openedFromInstanceObject, Mode prefabStageMode, Stage contextStage)
+        {
+            var stage = CreateInstance<PrefabStage>();
+            stage.m_AssetPath = prefabAssetPath;
+            stage.m_OpenedFromInstanceObject = openedFromInstanceObject;
+            stage.m_OpenedFromInstanceRoot = FindMatchingInstanceRoot(openedFromInstanceObject, prefabAssetPath);
+            stage.m_Mode = prefabStageMode;
+            stage.m_ContextStage = prefabStageMode == Mode.InContext ? contextStage : null;
+            return stage;
+        }
+
+        static GameObject FindMatchingInstanceRoot(GameObject instanceObj, string prefabAssetPath)
+        {
+            if (instanceObj == null) return null;
+            var cur = PrefabUtility.GetNearestPrefabInstanceRoot(instanceObj);
+            while (cur != null)
+            {
+                if (string.Equals(PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(cur), prefabAssetPath, StringComparison.OrdinalIgnoreCase))
+                    return cur;
+                cur = cur.transform.parent != null ? PrefabUtility.GetNearestPrefabInstanceRoot(cur.transform.parent.gameObject) : null;
+            }
+            return PrefabUtility.GetOutermostPrefabInstanceRoot(instanceObj);
+        }
+
+        protected override void OnEnable() => base.OnEnable();
+
+        protected override void OnDisable() => base.OnDisable();
+
+        [Unbound.EditorFaithful("re-entering an open PrefabStage returns to its loaded preview scene")]
+        protected internal override void OnReturnToStage() { }
+
+        [Unbound.EditorFaithful("headless/batch Unbound does not show interactive save-modified-stage prompts")]
+        internal override bool AskUserToSaveModifiedStageBeforeSwitchingStage() => true;
+
+        internal override void PlaceGameObjectInStage(GameObject rootGameObject)
+        {
+            if (rootGameObject != null && rootGameObject.transform.parent == null && m_ContentsRoot != null && rootGameObject != m_ContentsRoot)
+                rootGameObject.transform.SetParent(m_ContentsRoot.transform, false);
+            else
+                base.PlaceGameObjectInStage(rootGameObject);
+        }
+
+        protected internal override bool OnOpenStage()
+        {
+            var relPath = SceneFiles.ProjectRelative(m_AssetPath);
+            var file = PrefabAssets.FileAt(relPath);
+            if (file == null) return false;
+            m_ContentsRoot = PrefabContents.Load(file, relPath);
+            if (m_ContentsRoot == null) return false;
+            scene = m_ContentsRoot.scene;
+            if (!m_AllPrefabStages.Contains(this))
+                m_AllPrefabStages.Add(this);
+            prefabStageOpened?.Invoke(this);
+            return true;
+        }
+
+        protected override void OnCloseStage()
+        {
+            prefabStageClosing?.Invoke(this);
+            m_AllPrefabStages.Remove(this);
+            if (m_ContentsRoot != null)
+            {
+                PrefabContents.Unload(m_ContentsRoot);
+                m_ContentsRoot = null;
+            }
+            scene = default;
+        }
+
         /// <summary>Whether the GameObject is the prefab's contents root or below it.</summary>
         public bool IsPartOfPrefabContents(GameObject gameObject) =>
             gameObject != null && m_ContentsRoot != null && gameObject.transform.IsChildOf(m_ContentsRoot.transform);
     }
 
-    [Unbound.EditorFaithful("Prefab mode is not open while playing (as the batch-mode Editor)")]
+    [Serializable]
+    internal partial class StageNavigationHistory
+    {
+        [SerializeField]
+        List<Stage> m_History = new List<Stage>();
+        [SerializeField]
+        int m_CurrentIndex = -1;
+
+        internal StageNavigationHistory() { }
+
+        internal void Init()
+        {
+            SetMainStage(MainStage.Instance);
+        }
+
+        public Stage currentStage
+        {
+            get
+            {
+                if (m_CurrentIndex < 0 || m_CurrentIndex >= m_History.Count)
+                    throw new InvalidOperationException("StageNavigationHistory has not been initialized yet.");
+                if (m_History[m_CurrentIndex] == null)
+                    throw new InvalidOperationException("StageNavigationHistory is missing a stage at index: " + m_CurrentIndex);
+                return m_History[m_CurrentIndex];
+            }
+        }
+
+        public List<Stage> GetHistory() => m_History;
+
+        public List<Stage> ClearHistory()
+        {
+            var removed = new List<Stage>();
+            if (m_History.Count > 1)
+            {
+                removed = m_History.GetRange(1, m_History.Count - 1);
+                m_History.RemoveRange(1, m_History.Count - 1);
+                m_CurrentIndex = 0;
+            }
+            return removed;
+        }
+
+        public void AddStage(Stage stage)
+        {
+            m_History.Add(stage);
+            m_CurrentIndex = m_History.Count - 1;
+        }
+
+        public List<Stage> ClearForwardHistoryAfterCurrentStage()
+        {
+            if (m_CurrentIndex >= 0 && m_CurrentIndex + 1 < m_History.Count)
+            {
+                int start = m_CurrentIndex + 1;
+                int count = m_History.Count - start;
+                var removed = m_History.GetRange(start, count);
+                m_History.RemoveRange(start, count);
+                return removed;
+            }
+            return new List<Stage>();
+        }
+
+        public List<Stage> ClearForwardHistoryAndAddItem(Stage stage)
+        {
+            if (stage == currentStage) return new List<Stage>();
+            var removed = ClearForwardHistoryAfterCurrentStage();
+            AddStage(stage);
+            return removed;
+        }
+
+        public bool TrySetToIndexOfItem(Stage stage)
+        {
+            for (int i = 0; i < m_History.Count; i++)
+            {
+                if (m_History[i] == stage)
+                {
+                    m_CurrentIndex = i;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public int GetStageCount() => m_History.Count;
+        public bool CanGoForward() => m_History.Count > 1 && m_CurrentIndex < m_History.Count - 1;
+        public bool CanGoBackward() => m_History.Count > 1 && m_CurrentIndex > 0;
+        public Stage GetPrevious() => CanGoBackward() ? m_History[m_CurrentIndex - 1] : null;
+        public Stage GetNext() => CanGoForward() ? m_History[m_CurrentIndex + 1] : null;
+
+        internal MainStage GetMainStage()
+        {
+            if (m_History.Count == 0 || m_History[0] == null)
+                SetMainStage(MainStage.Instance);
+            return (MainStage)m_History[0];
+        }
+
+        void SetMainStage(MainStage mainStage)
+        {
+            if (mainStage == null) throw new ArgumentNullException(nameof(mainStage));
+            if (m_History.Count == 0)
+            {
+                m_History.Add(mainStage);
+                m_CurrentIndex = 0;
+            }
+            else
+            {
+                m_History[0] = mainStage;
+                if (m_CurrentIndex < 0) m_CurrentIndex = 0;
+            }
+        }
+    }
+
+    internal partial class StageNavigationManager : ScriptableSingleton<StageNavigationManager>
+    {
+        StageNavigationHistory m_NavigationHistory;
+        bool m_AutoSave = true;
+        StageUtility.ContextRenderMode m_ContextRenderMode = StageUtility.ContextRenderMode.GreyedOut;
+        readonly Analytics m_Analytics = new Analytics();
+
+        public event Action<Stage, Stage> stageChanging;
+        public event Action<Stage, Stage> stageChanged;
+        public event Action<Stage> beforeSwitchingAwayFromStage;
+        public event Action<Stage> afterSuccessfullySwitchedToStage;
+
+        public StageNavigationManager() { }
+
+        StageNavigationHistory History
+        {
+            get
+            {
+                if (m_NavigationHistory == null)
+                {
+                    m_NavigationHistory = new StageNavigationHistory();
+                    m_NavigationHistory.Init();
+                }
+                return m_NavigationHistory;
+            }
+        }
+
+        void OnEnable()
+        {
+            _ = History;
+            EditorSceneManager.sceneOpened += OnSceneOpened;
+            EditorSceneManager.newSceneCreated += OnNewSceneCreated;
+        }
+
+        void OnDisable()
+        {
+            EditorSceneManager.sceneOpened -= OnSceneOpened;
+            EditorSceneManager.newSceneCreated -= OnNewSceneCreated;
+        }
+
+        void OnSceneOpened(Scene scene, OpenSceneMode mode)
+        {
+            if (currentStage is not MainStage)
+                GoToMainStage(Analytics.ChangeType.GoToMainViaSceneOpened);
+        }
+
+        void OnNewSceneCreated(Scene scene, NewSceneSetup setup, NewSceneMode mode)
+        {
+            if (currentStage is not MainStage)
+                GoToMainStage(Analytics.ChangeType.GoToMainViaNewSceneCreated);
+        }
+
+        internal Stage currentStage => History.currentStage;
+        internal MainStage mainStage => History.GetMainStage();
+        internal List<Stage> stageHistory => History.GetHistory();
+        internal bool autoSave { get => m_AutoSave; set => m_AutoSave = value; }
+        internal StageUtility.ContextRenderMode contextRenderMode { get => m_ContextRenderMode; set => m_ContextRenderMode = value; }
+        internal Analytics analytics => m_Analytics;
+
+        internal Stage GetStage(Scene scene)
+        {
+            if (!scene.IsValid()) return null;
+            var handle = StageHandle.GetStageHandle(scene);
+            foreach (var stage in stageHistory)
+            {
+                if (stage != null && stage.stageHandle == handle)
+                    return stage;
+            }
+            return null;
+        }
+
+        internal void ValidateAndTickStages(bool showDialogIfInvalid)
+        {
+            foreach (var stage in stageHistory)
+            {
+                if (stage == null)
+                {
+                    GoToMainStage(Analytics.ChangeType.Unknown);
+                    return;
+                }
+            }
+            if (!currentStage.isValid)
+            {
+                GoToMainStage(Analytics.ChangeType.Unknown);
+                return;
+            }
+            foreach (var stage in stageHistory) stage.Tick();
+        }
+
+        internal void NavigateBack(Analytics.ChangeType stageChangeAnalytics)
+        {
+            if (History.CanGoBackward())
+                SwitchToStage(History.GetPrevious(), false, stageChangeAnalytics);
+        }
+
+        internal void GoToMainStage(Analytics.ChangeType stageChangeAnalytics)
+        {
+            if (currentStage is MainStage) return;
+            SwitchToStage(History.GetMainStage(), false, stageChangeAnalytics);
+        }
+
+        internal bool SwitchToStage(Stage stage, bool setAsFirstItemAfterMainStage, Analytics.ChangeType changeTypeAnalytics)
+        {
+            if (stage == null)
+            {
+                Debug.LogError("Cannot switch to new stage. Input stage is null");
+                return false;
+            }
+
+            var previousStage = currentStage;
+            if (!previousStage.AskUserToSaveModifiedStageBeforeSwitchingStage())
+            {
+                if (!stageHistory.Contains(stage)) DestroyImmediate(stage);
+                return false;
+            }
+
+            beforeSwitchingAwayFromStage?.Invoke(previousStage);
+            stageChanging?.Invoke(previousStage, stage);
+
+            List<Stage> deleteStages;
+            if (setAsFirstItemAfterMainStage)
+            {
+                deleteStages = History.ClearHistory();
+                History.AddStage(stage);
+            }
+            else
+            {
+                deleteStages = History.TrySetToIndexOfItem(stage)
+                    ? History.ClearForwardHistoryAfterCurrentStage()
+                    : History.ClearForwardHistoryAndAddItem(stage);
+            }
+
+            m_Analytics.ChangingStageStarted(previousStage);
+
+            bool success;
+            if (!stage.opened)
+            {
+                stage.opened = true;
+                success = stage.OnOpenStage();
+            }
+            else
+            {
+                stage.OnReturnToStage();
+                success = stage.isValid;
+            }
+
+            if (success)
+            {
+                foreach (var old in deleteStages)
+                {
+                    if (old != null && old != stage)
+                    {
+                        old.CloseStage();
+                        DestroyImmediate(old);
+                    }
+                }
+                stageChanged?.Invoke(previousStage, stage);
+                afterSuccessfullySwitchedToStage?.Invoke(stage);
+                m_Analytics.ChangingStageEnded(stage, changeTypeAnalytics);
+                return true;
+            }
+
+            // Failed to open: roll back to main stage
+            if (stage != mainStage)
+            {
+                History.TrySetToIndexOfItem(mainStage);
+                History.ClearForwardHistoryAfterCurrentStage();
+                DestroyImmediate(stage);
+            }
+            return false;
+        }
+
+        public void PlaceGameObjectInCurrentStage(GameObject gameObject) => currentStage.PlaceGameObjectInStage(gameObject);
+
+        internal static void Internal_PlaceGameObjectInCurrentStage(GameObject go) => instance.PlaceGameObjectInCurrentStage(go);
+
+        internal static bool Internal_HasCurrentNonMainStage() => instance.currentStage is not MainStage;
+
+        internal static bool Internal_CurrentNonMainStageSupportsSaving() => Internal_HasCurrentNonMainStage() && instance.currentStage.SupportsSaving();
+
+        internal static void Internal_SaveCurrentStage() => instance.currentStage.Save();
+
+        internal static void Internal_SaveCurrentStageAsNew() => instance.currentStage.Save();
+
+        [Serializable]
+        internal partial class Analytics
+        {
+            public enum ChangeType
+            {
+                Unknown = 0,
+                EnterViaInstanceHierarchyRightArrow = 1,
+                EnterViaInstanceHierarchyContextMenu = 2,
+                EnterViaInstanceInspectorOpenButton = 3,
+                EnterViaAssetInspectorOpenButton = 4,
+                EnterViaAssetOpened = 5,
+                EnterViaUnknown = 6,
+                GoToMainViaSceneOpened = 7,
+                GoToMainViaNewSceneCreated = 8,
+                GoToMainViaPlayModeBlocking = 9,
+                GoToMainViaQuitApplication = 10,
+                GoToMainViaAvatarSetup = 11,
+                GoToMainViaUnknown = 12,
+                NavigateBackViaHierarchyHeaderLeftArrow = 13,
+                NavigateBackViaUnknown = 14,
+                NavigateViaBreadcrumb = 15,
+            }
+
+            public enum StageType
+            {
+                MainStage = 0,
+                PrefabStage = 1,
+                Unknown = 2,
+            }
+
+            public Analytics() { }
+            [Unbound.EditorFaithful("Unity Editor stage telemetry is not emitted by Unbound")]
+            public void ChangingStageStarted(Stage previousStage) { }
+            [Unbound.EditorFaithful("Unity Editor stage telemetry is not emitted by Unbound")]
+            public void ChangingStageEnded(Stage newStage, ChangeType changeTypeAnalytics) { }
+        }
+    }
+
     public static partial class PrefabStageUtility
     {
-        public static PrefabStage GetCurrentPrefabStage() => null;
+        public static PrefabStage GetCurrentPrefabStage() => StageNavigationManager.instance.currentStage as PrefabStage;
 
-        public static PrefabStage GetPrefabStage(GameObject gameObject) => null;
+        public static PrefabStage GetPrefabStage(GameObject gameObject)
+        {
+            if (gameObject == null) return null;
+            return StageNavigationManager.instance.GetStage(gameObject.scene) as PrefabStage;
+        }
+
+        public static PrefabStage OpenPrefab(string prefabAssetPath) =>
+            OpenPrefab(prefabAssetPath, null, PrefabStage.Mode.InIsolation);
+
+        public static PrefabStage OpenPrefab(string prefabAssetPath, GameObject openedFromInstance)
+        {
+            var mode = openedFromInstance != null ? PrefabStage.Mode.InContext : PrefabStage.Mode.InIsolation;
+            return OpenPrefab(prefabAssetPath, openedFromInstance, mode, StageNavigationManager.Analytics.ChangeType.EnterViaUnknown);
+        }
+
+        internal static PrefabStage OpenPrefab(string prefabAssetPath, GameObject openedFromInstance, StageNavigationManager.Analytics.ChangeType changeTypeAnalytics)
+        {
+            var mode = openedFromInstance != null ? PrefabStage.Mode.InContext : PrefabStage.Mode.InIsolation;
+            return OpenPrefab(prefabAssetPath, openedFromInstance, mode, changeTypeAnalytics);
+        }
+
+        public static PrefabStage OpenPrefab(string prefabAssetPath, GameObject openedFromInstance, PrefabStage.Mode prefabStageMode) =>
+            OpenPrefab(prefabAssetPath, openedFromInstance, prefabStageMode, StageNavigationManager.Analytics.ChangeType.EnterViaUnknown);
+
+        internal static PrefabStage OpenPrefab(string prefabAssetPath, GameObject openedFromInstance, PrefabStage.Mode prefabStageMode, StageNavigationManager.Analytics.ChangeType changeTypeAnalytics)
+        {
+            if (string.IsNullOrEmpty(prefabAssetPath))
+                throw new ArgumentNullException(nameof(prefabAssetPath));
+
+            if (openedFromInstance != null && !PrefabUtility.IsPartOfPrefabInstance(openedFromInstance))
+                throw new ArgumentException("GameObject must be part of a Prefab instance, or null.", nameof(openedFromInstance));
+
+            if (!prefabAssetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Incorrect file extension: " + prefabAssetPath + ". Must be '.prefab'", nameof(prefabAssetPath));
+
+            var relPath = SceneFiles.ProjectRelative(prefabAssetPath);
+            if (PrefabAssets.FileAt(relPath) == null && AssetDatabase.LoadMainAssetAtPath(prefabAssetPath) == null)
+                throw new ArgumentException("Prefab not found at path " + prefabAssetPath, nameof(prefabAssetPath));
+
+            return OpenPrefabMode(prefabAssetPath, openedFromInstance, prefabStageMode, changeTypeAnalytics);
+        }
+
+        static PrefabStage GetExistingPrefabStage(string prefabAssetPath, PrefabStage.Mode prefabStageMode)
+        {
+            var stageHistory = StageNavigationManager.instance.stageHistory;
+            for (int i = 1; i < stageHistory.Count; i++)
+            {
+                if (stageHistory[i] is PrefabStage prefabStage
+                    && prefabStage.assetPath == prefabAssetPath
+                    && prefabStage.mode == prefabStageMode)
+                    return prefabStage;
+            }
+            return null;
+        }
+
+        internal static PrefabStage OpenPrefabMode(string prefabAssetPath, GameObject openedFromInstance, PrefabStage.Mode prefabStageMode, StageNavigationManager.Analytics.ChangeType changeTypeAnalytics)
+        {
+            var prevPrefabStage = GetCurrentPrefabStage();
+            bool setAsFirstItemAfterMainStage = prevPrefabStage == null || !prevPrefabStage.IsPartOfPrefabContents(openedFromInstance);
+
+            if (openedFromInstance == null && prefabStageMode != PrefabStage.Mode.InIsolation)
+                prefabStageMode = PrefabStage.Mode.InIsolation;
+
+            Stage contextStage = null;
+            if (prefabStageMode == PrefabStage.Mode.InContext)
+            {
+                var stageHistory = StageNavigationManager.instance.stageHistory;
+                contextStage = stageHistory[stageHistory.Count - 1].GetContextStage();
+            }
+
+            var prefabStage = GetExistingPrefabStage(prefabAssetPath, prefabStageMode)
+                ?? PrefabStage.CreatePrefabStage(prefabAssetPath, openedFromInstance, prefabStageMode, contextStage);
+
+            if (StageNavigationManager.instance.SwitchToStage(prefabStage, setAsFirstItemAfterMainStage, changeTypeAnalytics))
+            {
+                if (Selection.activeGameObject == null || !prefabStage.IsPartOfPrefabContents(Selection.activeGameObject))
+                    Selection.activeGameObject = prefabStage.prefabContentsRoot;
+                return prefabStage;
+            }
+            return null;
+        }
+
+        internal static bool IsAssetPathOpenInAnyPrefabStage(string path)
+        {
+            foreach (var stage in StageNavigationManager.instance.stageHistory)
+                if (stage is PrefabStage ps && string.Equals(ps.assetPath, path, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
+        }
+
+        internal static bool IsGameObjectThePrefabRootInAnyPrefabStage(GameObject gameObject)
+        {
+            if (gameObject == null) return false;
+            foreach (var stage in StageNavigationManager.instance.stageHistory)
+                if (stage is PrefabStage ps && ps.prefabContentsRoot == gameObject)
+                    return true;
+            return false;
+        }
+
+        internal static bool IsPrefabStageScene(Scene scene)
+        {
+            if (!scene.IsValid()) return false;
+            foreach (var stage in StageNavigationManager.instance.stageHistory)
+                if (stage is PrefabStage ps && ps.scene == scene)
+                    return true;
+            return false;
+        }
     }
 }

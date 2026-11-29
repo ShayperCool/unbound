@@ -37991,8 +37991,6 @@ namespace UnityEditor.SceneManagement
     }
     unsafe partial class MainStage
     {
-        [global::Unbound.Stub] protected internal override bool OnOpenStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.MainStage.OnOpenStage"); return default; }
-        [global::Unbound.Stub] protected override void OnCloseStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.MainStage.OnCloseStage"); }
         [global::Unbound.Stub] protected internal override global::UnityEngine.GUIContent CreateHeaderContent() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.MainStage.CreateHeaderContent"); return default; }
         [global::Unbound.Stub] internal override global::UnityEditor.IMGUI.Controls.BreadcrumbBar.Item CreateBreadcrumbItem() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.MainStage.CreateBreadcrumbItem"); return default; }
         [global::Unbound.Stub] internal override void SyncSceneViewToStage(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.MainStage.SyncSceneViewToStage"); }
@@ -38029,20 +38027,12 @@ namespace UnityEditor.SceneManagement
     unsafe partial class PrefabStage
     {
         [global::Unbound.Stub] internal static string s_PrefabInContextPreviewValuesTooltip;
-        [global::Unbound.Stub] internal static global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.PrefabStage> m_AllPrefabStages;
         [global::Unbound.Stub] internal static global::UnityEditor.SavedBool s_PatchAllOverriddenProperties;
         internal const global::UnityEngine.HideFlags kVisibleEnvironmentObjectHideFlags = (global::UnityEngine.HideFlags)60;
         internal const global::UnityEngine.HideFlags kNotVisibleEnvironmentObjectHideFlags = (global::UnityEngine.HideFlags)61;
-        [global::Unbound.Stub] internal static global::UnityEditor.SceneManagement.PrefabStage CreatePrefabStage(string prefabAssetPath, global::UnityEngine.GameObject openedFromInstanceObject, global::UnityEditor.SceneManagement.PrefabStage.Mode prefabStageMode, global::UnityEditor.SceneManagement.Stage contextStage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.CreatePrefabStage"); return default; }
-        [global::Unbound.Stub] protected override void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.OnEnable"); }
-        [global::Unbound.Stub] protected override void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.OnDisable"); }
         [global::Unbound.Stub] public override ulong GetCombinedSceneCullingMaskForCamera() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.GetCombinedSceneCullingMaskForCamera"); return default; }
-        [global::Unbound.Stub] internal override global::UnityEditor.SceneManagement.Stage GetContextStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.GetContextStage"); return default; }
         [global::Unbound.Stub] internal override global::UnityEngine.Color GetBackgroundColor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.GetBackgroundColor"); return default; }
         [global::Unbound.Stub] internal override bool SupportsSaving() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.SupportsSaving"); return default; }
-        [global::Unbound.Stub] protected internal override bool OnOpenStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.OnOpenStage"); return default; }
-        [global::Unbound.Stub] protected override void OnCloseStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.OnCloseStage"); }
-        [global::Unbound.Stub] protected internal override void OnReturnToStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.OnReturnToStage"); }
         [global::Unbound.Stub] internal bool HasPatchedPropertyModificationsFor(global::UnityEngine.Object obj, string partialPropertyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.HasPatchedPropertyModificationsFor"); return default; }
         [global::Unbound.Stub] internal bool ContainsTransformPrefabPropertyPatchingFor(global::UnityEngine.GameObject[] gameObjects, string partialPropertyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.ContainsTransformPrefabPropertyPatchingFor"); return default; }
         [global::Unbound.Stub] internal override void SyncSceneViewToStage(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.SyncSceneViewToStage"); }
@@ -38054,7 +38044,6 @@ namespace UnityEditor.SceneManagement
         [global::Unbound.Stub] internal override global::UnityEditor.IMGUI.Controls.BreadcrumbBar.Item CreateBreadcrumbItem() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.CreateBreadcrumbItem"); return default; }
         [global::Unbound.Stub] internal override void Tick() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.Tick"); }
         [global::Unbound.Stub] public void ClearDirtiness() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.ClearDirtiness"); }
-        [global::Unbound.Stub] internal override bool AskUserToSaveModifiedStageBeforeSwitchingStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.AskUserToSaveModifiedStageBeforeSwitchingStage"); return default; }
         [global::Unbound.Stub] internal bool SavePrefab() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.SavePrefab"); return default; }
         [global::Unbound.Stub] internal bool SaveAsNew(string newPath, bool asCopy) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.SaveAsNew"); return default; }
         [global::Unbound.Stub] internal override bool SaveAsNew() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.SaveAsNew"); return default; }
@@ -38068,10 +38057,8 @@ namespace UnityEditor.SceneManagement
         [global::Unbound.Stub] internal override void OnPreSceneViewRender(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.OnPreSceneViewRender"); }
         [global::Unbound.Stub] internal override void OnPostSceneViewRender(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.OnPostSceneViewRender"); }
         [global::Unbound.Stub] internal override void OnControlsGUI(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.OnControlsGUI"); }
-        [global::Unbound.Stub] internal override void PlaceGameObjectInStage(global::UnityEngine.GameObject rootGameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.PlaceGameObjectInStage"); }
         [global::Unbound.Stub] internal override void SaveHierarchyState(global::UnityEditor.SceneHierarchyWindow hierarchyWindow) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.SaveHierarchyState"); }
         [global::Unbound.Stub] internal override void LoadHierarchyState(global::UnityEditor.SceneHierarchyWindow hierarchy) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.LoadHierarchyState"); }
-        internal static global::System.Collections.ObjectModel.ReadOnlyCollection<global::UnityEditor.SceneManagement.PrefabStage> allPrefabStages { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.allPrefabStages"); return default; } }
         internal bool analyticsDidUserModify { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.analyticsDidUserModify"); return default; } }
         internal bool analyticsDidUserSave { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.analyticsDidUserSave"); return default; } }
         internal override bool showOptionsButton { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.showOptionsButton"); return default; } }
@@ -38080,26 +38067,12 @@ namespace UnityEditor.SceneManagement
         internal global::UnityEngine.Texture2D prefabFileIcon { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.prefabFileIcon"); return default; } }
         internal bool autoSave { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.autoSave"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.autoSave"); } }
         internal bool temporarilyDisableAutoSave { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.temporarilyDisableAutoSave"); return default; } }
-        internal override bool isValid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.isValid"); return default; } }
-        internal override bool isAssetMissing { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.isAssetMissing"); return default; } }
         internal bool showOverrides { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.showOverrides"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.showOverrides"); } }
-        public static event global::System.Action<global::UnityEditor.SceneManagement.PrefabStage> prefabStageDirtied { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.prefabStageDirtied"); } [global::Unbound.Stub] remove { } }
-        internal static event global::System.Action<global::UnityEditor.SceneManagement.PrefabStage> prefabStageSavedAsNewPrefab { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.prefabStageSavedAsNewPrefab"); } [global::Unbound.Stub] remove { } }
-        internal static event global::System.Action<global::UnityEditor.SceneManagement.PrefabStage> prefabStageReloaded { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.prefabStageReloaded"); } [global::Unbound.Stub] remove { } }
     }
     unsafe static partial class PrefabStageUtility
     {
-        [global::Unbound.Stub] public static global::UnityEditor.SceneManagement.PrefabStage OpenPrefab(string prefabAssetPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.OpenPrefab"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.SceneManagement.PrefabStage OpenPrefab(string prefabAssetPath, global::UnityEngine.GameObject openedFromInstance) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.OpenPrefab"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.SceneManagement.PrefabStage OpenPrefab(string prefabAssetPath, global::UnityEngine.GameObject openedFromInstance, global::UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangeType changeTypeAnalytics) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.OpenPrefab"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.SceneManagement.PrefabStage OpenPrefab(string prefabAssetPath, global::UnityEngine.GameObject openedFromInstance, global::UnityEditor.SceneManagement.PrefabStage.Mode prefabStageMode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.OpenPrefab"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.SceneManagement.PrefabStage OpenPrefab(string prefabAssetPath, global::UnityEngine.GameObject openedFromInstance, global::UnityEditor.SceneManagement.PrefabStage.Mode prefabStageMode, global::UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangeType changeTypeAnalytics) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.OpenPrefab"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.SceneManagement.PrefabStage OpenPrefabMode(string prefabAssetPath, global::UnityEngine.GameObject openedFromInstance, global::UnityEditor.SceneManagement.PrefabStage.Mode prefabStageMode, global::UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangeType changeTypeAnalytics) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.OpenPrefabMode"); return default; }
         [global::Unbound.Stub] internal static bool CheckIfAnyComponentShouldBlockPrefabModeInPlayMode(string prefabAssetPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.CheckIfAnyComponentShouldBlockPrefabModeInPlayMode"); return default; }
         [global::Unbound.Stub] internal static bool SaveCurrentModifiedPrefabStagesIfUserWantsTo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.SaveCurrentModifiedPrefabStagesIfUserWantsTo"); return default; }
-        [global::Unbound.Stub] internal static bool IsAssetPathOpenInAnyPrefabStage(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.IsAssetPathOpenInAnyPrefabStage"); return default; }
-        [global::Unbound.Stub] internal static bool IsGameObjectThePrefabRootInAnyPrefabStage(global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.IsGameObjectThePrefabRootInAnyPrefabStage"); return default; }
-        [global::Unbound.Stub] internal static bool IsPrefabStageScene(global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.IsPrefabStageScene"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.GameObject FindFirstGameObjectThatMatchesFileID(global::UnityEngine.Transform searchRoot, ulong fileID, bool generate) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.FindFirstGameObjectThatMatchesFileID"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.GameObject LoadPrefabIntoPreviewScene(string prefabAssetPath, global::UnityEngine.SceneManagement.Scene previewScene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.LoadPrefabIntoPreviewScene"); return default; }
         [global::Unbound.Stub] internal static void DestroyPreviewScene(global::UnityEngine.SceneManagement.Scene previewScene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStageUtility.DestroyPreviewScene"); }
@@ -38111,12 +38084,8 @@ namespace UnityEditor.SceneManagement
     }
     unsafe partial class PreviewSceneStage
     {
-        [global::Unbound.Stub] protected internal override bool OnOpenStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PreviewSceneStage.OnOpenStage"); return default; }
-        [global::Unbound.Stub] protected override void OnCloseStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PreviewSceneStage.OnCloseStage"); }
         [global::Unbound.Stub] internal override void SyncSceneHierarchyToStage(global::UnityEditor.SceneHierarchyWindow sceneHierarchyWindow) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PreviewSceneStage.SyncSceneHierarchyToStage"); }
-        [global::Unbound.Stub] internal override ulong GetSceneCullingMask() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PreviewSceneStage.GetSceneCullingMask"); return default; }
         [global::Unbound.Stub] internal override void SyncSceneViewToStage(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PreviewSceneStage.SyncSceneViewToStage"); }
-        public override global::UnityEditor.SceneManagement.StageHandle stageHandle { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PreviewSceneStage.stageHandle"); return default; } }
     }
     [global::Unbound.Stub]
     public unsafe partial class RemovedGameObject : global::UnityEditor.SceneManagement.PrefabOverride
@@ -38129,48 +38098,13 @@ namespace UnityEditor.SceneManagement
         public global::UnityEngine.GameObject parentOfRemovedGameObjectInInstance { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.RemovedGameObject.parentOfRemovedGameObjectInInstance"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.RemovedGameObject.parentOfRemovedGameObjectInInstance"); } }
         public global::UnityEngine.GameObject assetGameObject { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.RemovedGameObject.assetGameObject"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.RemovedGameObject.assetGameObject"); } }
     }
-    [global::Unbound.Stub]
-    public unsafe static partial class SceneHierarchyHooks
-    {
-        [global::Unbound.Stub] public static global::System.Func<global::UnityEditor.SceneManagement.SceneHierarchyHooks.SubSceneInfo[]> provideSubScenes;
-        [global::Unbound.Stub] public static global::System.Func<global::UnityEditor.SceneManagement.SceneHierarchyHooks.SubSceneInfo, string> provideSubSceneName;
-        [global::Unbound.Stub] public static void ReloadAllSceneHierarchies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.ReloadAllSceneHierarchies"); }
-        [global::Unbound.Stub] public static bool CanSetNewParent(global::UnityEngine.Transform transform, global::UnityEngine.Transform newParent) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.CanSetNewParent"); return default; }
-        [global::Unbound.Stub] public static bool CanMoveTransformToScene(global::UnityEngine.Transform transform, global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.CanMoveTransformToScene"); return default; }
-        [global::Unbound.Stub] internal static void AddCustomGameObjectContextMenuItems(global::UnityEditor.GenericMenu menu, global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.AddCustomGameObjectContextMenuItems"); }
-        [global::Unbound.Stub] internal static void AddCustomSceneHeaderContextMenuItems(global::UnityEditor.GenericMenu menu, global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.AddCustomSceneHeaderContextMenuItems"); }
-        [global::Unbound.Stub] internal static void AddCustomSubSceneHeaderContextMenuItems(global::UnityEditor.GenericMenu menu, global::UnityEditor.SceneManagement.SceneHierarchyHooks.SubSceneInfo subSceneInfo) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.AddCustomSubSceneHeaderContextMenuItems"); }
-        [global::Unbound.Stub] internal static void AddCustomItemsToCreateMenu(global::UnityEditor.GenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.AddCustomItemsToCreateMenu"); }
-        public static event global::System.Action<global::UnityEditor.GenericMenu, global::UnityEngine.GameObject> addItemsToGameObjectContextMenu { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.addItemsToGameObjectContextMenu"); } [global::Unbound.Stub] remove { } }
-        public static event global::System.Action<global::UnityEditor.GenericMenu, global::UnityEngine.SceneManagement.Scene> addItemsToSceneHeaderContextMenu { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.addItemsToSceneHeaderContextMenu"); } [global::Unbound.Stub] remove { } }
-        public static event global::System.Action<global::UnityEditor.GenericMenu, global::UnityEditor.SceneManagement.SceneHierarchyHooks.SubSceneInfo> addItemsToSubSceneHeaderContextMenu { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.addItemsToSubSceneHeaderContextMenu"); } [global::Unbound.Stub] remove { } }
-        public static event global::System.Action<global::UnityEditor.GenericMenu> addItemsToCreateMenu { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.addItemsToCreateMenu"); } [global::Unbound.Stub] remove { } }
-        [global::Unbound.Stub]
-        public unsafe partial struct SubSceneInfo
-        {
-            [global::Unbound.Stub] public global::UnityEngine.Transform transform;
-            [global::Unbound.Stub] public global::UnityEngine.SceneManagement.Scene scene;
-            [global::Unbound.Stub] public global::UnityEditor.SceneAsset sceneAsset;
-            [global::Unbound.Stub] public string sceneName;
-            [global::Unbound.Stub] public global::UnityEngine.Color32 color;
-            public bool isValid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.SceneHierarchyHooks.SubSceneInfo.isValid"); return default; } }
-        }
-    }
     unsafe partial class Stage
     {
-        [global::Unbound.Stub] protected internal virtual bool OnOpenStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnOpenStage"); return default; }
-        [global::Unbound.Stub] protected virtual void OnCloseStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnCloseStage"); }
-        [global::Unbound.Stub] protected internal virtual void OnReturnToStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnReturnToStage"); }
-        [global::Unbound.Stub] internal virtual bool SupportsSaving() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.SupportsSaving"); return default; }
-        [global::Unbound.Stub] internal virtual bool Save() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.Save"); return default; }
-        [global::Unbound.Stub] internal virtual void DiscardChanges() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.DiscardChanges"); }
         [global::Unbound.Stub] internal static void ShowDiscardChangesDialog(global::UnityEditor.SceneManagement.Stage stage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.ShowDiscardChangesDialog"); }
         [global::Unbound.Stub] internal virtual void BuildContextMenuForStageHeader(global::UnityEditor.GenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.BuildContextMenuForStageHeader"); }
         [global::Unbound.Stub] internal virtual bool SaveAsNew() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.SaveAsNew"); return default; }
-        [global::Unbound.Stub] internal virtual string GetErrorMessage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.GetErrorMessage"); return default; }
         [global::Unbound.Stub] protected internal virtual global::UnityEngine.GUIContent CreateHeaderContent() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.CreateHeaderContent"); return default; }
         [global::Unbound.Stub] internal virtual global::UnityEditor.IMGUI.Controls.BreadcrumbBar.Item CreateBreadcrumbItem() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.CreateBreadcrumbItem"); return default; }
-        [global::Unbound.Stub] internal virtual global::UnityEditor.SceneManagement.Stage GetContextStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.GetContextStage"); return default; }
         [global::Unbound.Stub] internal virtual global::UnityEngine.Color GetBackgroundColor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.GetBackgroundColor"); return default; }
         [global::Unbound.Stub] internal virtual void OnPreSceneViewRender(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnPreSceneViewRender"); }
         [global::Unbound.Stub] internal virtual void OnPostSceneViewRender(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnPostSceneViewRender"); }
@@ -38181,107 +38115,14 @@ namespace UnityEditor.SceneManagement
         [global::Unbound.Stub] protected internal virtual void OnFirstTimeOpenStageInSceneView(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnFirstTimeOpenStageInSceneView"); }
         [global::Unbound.Stub] internal virtual void OnFirstTimeOpenStageInSceneHierachyWindow(global::UnityEditor.SceneHierarchyWindow sceneHierarchyWindow) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnFirstTimeOpenStageInSceneHierachyWindow"); }
         [global::Unbound.Stub] internal virtual void OnControlsGUI(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnControlsGUI"); }
-        [global::Unbound.Stub] internal virtual void Tick() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.Tick"); }
-        [global::Unbound.Stub] internal virtual bool AskUserToSaveModifiedStageBeforeSwitchingStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.AskUserToSaveModifiedStageBeforeSwitchingStage"); return default; }
         [global::Unbound.Stub] protected internal virtual global::UnityEngine.Hash128 GetHashForStateStorage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.GetHashForStateStorage"); return default; }
-        [global::Unbound.Stub] protected virtual void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnDisable"); }
-        internal static global::System.Collections.ObjectModel.ReadOnlyCollection<global::UnityEditor.SceneManagement.Stage> allStages { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.allStages"); return default; } }
-        internal bool opened { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.opened"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.opened"); } }
-        internal virtual bool isValid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.isValid"); return default; } }
-        internal virtual bool isAssetMissing { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.isAssetMissing"); return default; } }
         internal virtual bool showOptionsButton { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.showOptionsButton"); return default; } }
         internal virtual bool hasUnsavedChanges { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.hasUnsavedChanges"); return default; } }
         internal bool setSelectionAndScrollWhenBecomingCurrentStage { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.setSelectionAndScrollWhenBecomingCurrentStage"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.setSelectionAndScrollWhenBecomingCurrentStage"); } }
     }
-    unsafe partial struct StageHandle
-    {
-        [global::Unbound.Stub] internal static global::UnityEditor.SceneManagement.StageHandle GetMainStageHandle() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageHandle.GetMainStageHandle"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.SceneManagement.StageHandle GetCurrentStageHandle() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageHandle.GetCurrentStageHandle"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.SceneManagement.StageHandle GetStageHandle(global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageHandle.GetStageHandle"); return default; }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    internal unsafe partial class StageNavigationHistory
-    {
-        [global::Unbound.Stub] internal StageNavigationHistory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.ctor"); }
-        [global::Unbound.Stub] internal void Init() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.Init"); }
-        [global::Unbound.Stub] public global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage> GetHistory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.GetHistory"); return new global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage>(); }
-        [global::Unbound.Stub] public global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage> ClearHistory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.ClearHistory"); return new global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage>(); }
-        [global::Unbound.Stub] public void AddStage(global::UnityEditor.SceneManagement.Stage stage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.AddStage"); }
-        [global::Unbound.Stub] public global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage> ClearForwardHistoryAfterCurrentStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.ClearForwardHistoryAfterCurrentStage"); return new global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage>(); }
-        [global::Unbound.Stub] public global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage> ClearForwardHistoryAndAddItem(global::UnityEditor.SceneManagement.Stage stage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.ClearForwardHistoryAndAddItem"); return new global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage>(); }
-        [global::Unbound.Stub] public bool TrySetToIndexOfItem(global::UnityEditor.SceneManagement.Stage stage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.TrySetToIndexOfItem"); return default; }
-        [global::Unbound.Stub] public int GetStageCount() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.GetStageCount"); return default; }
-        [global::Unbound.Stub] public bool CanGoForward() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.CanGoForward"); return default; }
-        [global::Unbound.Stub] public bool CanGoBackward() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.CanGoBackward"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.SceneManagement.Stage GetPrevious() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.GetPrevious"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.SceneManagement.Stage GetNext() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.GetNext"); return default; }
-        [global::Unbound.Stub] internal global::UnityEditor.SceneManagement.MainStage GetMainStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.GetMainStage"); return default; }
-        public global::UnityEditor.SceneManagement.Stage currentStage { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationHistory.currentStage"); return default; } }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class StageNavigationManager : global::UnityEditor.ScriptableSingleton<global::UnityEditor.SceneManagement.StageNavigationManager>
-    {
-        [global::Unbound.Stub] internal global::UnityEditor.SceneManagement.Stage GetStage(global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.GetStage"); return default; }
-        [global::Unbound.Stub] internal void ValidateAndTickStages(bool showDialogIfInvalid) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.ValidateAndTickStages"); }
-        [global::Unbound.Stub] internal void NavigateBack(global::UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangeType stageChangeAnalytics) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.NavigateBack"); }
-        [global::Unbound.Stub] internal void GoToMainStage(global::UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangeType stageChangeAnalytics) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.GoToMainStage"); }
-        [global::Unbound.Stub] internal bool SwitchToStage(global::UnityEditor.SceneManagement.Stage stage, bool setAsFirstItemAfterMainStage, global::UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangeType changeTypeAnalytics) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.SwitchToStage"); return default; }
-        [global::Unbound.Stub] public void PlaceGameObjectInCurrentStage(global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.PlaceGameObjectInCurrentStage"); }
-        [global::Unbound.Stub] internal static void Internal_PlaceGameObjectInCurrentStage(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Internal_PlaceGameObjectInCurrentStage"); }
-        [global::Unbound.Stub] internal static bool Internal_HasCurrentNonMainStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Internal_HasCurrentNonMainStage"); return default; }
-        [global::Unbound.Stub] internal static bool Internal_CurrentNonMainStageSupportsSaving() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Internal_CurrentNonMainStageSupportsSaving"); return default; }
-        [global::Unbound.Stub] internal static void Internal_SaveCurrentStage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Internal_SaveCurrentStage"); }
-        [global::Unbound.Stub] internal static void Internal_SaveCurrentStageAsNew() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Internal_SaveCurrentStageAsNew"); }
-        [global::Unbound.Stub] public StageNavigationManager() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.ctor"); }
-        internal global::UnityEditor.SceneManagement.Stage currentStage { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.currentStage"); return default; } }
-        internal global::UnityEditor.SceneManagement.MainStage mainStage { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.mainStage"); return default; } }
-        internal global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage> stageHistory { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.stageHistory"); return new global::System.Collections.Generic.List<global::UnityEditor.SceneManagement.Stage>(); } }
-        internal bool autoSave { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.autoSave"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.autoSave"); } }
-        internal global::UnityEditor.SceneManagement.StageUtility.ContextRenderMode contextRenderMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.contextRenderMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.contextRenderMode"); } }
-        internal global::UnityEditor.SceneManagement.StageNavigationManager.Analytics analytics { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.analytics"); return default; } }
-        public event global::System.Action<global::UnityEditor.SceneManagement.Stage, global::UnityEditor.SceneManagement.Stage> stageChanging { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.stageChanging"); } [global::Unbound.Stub] remove { } }
-        public event global::System.Action<global::UnityEditor.SceneManagement.Stage, global::UnityEditor.SceneManagement.Stage> stageChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.stageChanged"); } [global::Unbound.Stub] remove { } }
-        public event global::System.Action<global::UnityEditor.SceneManagement.Stage> beforeSwitchingAwayFromStage { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.beforeSwitchingAwayFromStage"); } [global::Unbound.Stub] remove { } }
-        public event global::System.Action<global::UnityEditor.SceneManagement.Stage> afterSuccessfullySwitchedToStage { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.afterSuccessfullySwitchedToStage"); } [global::Unbound.Stub] remove { } }
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        internal unsafe partial class Analytics
-        {
-            [global::Unbound.Stub] public void ChangingStageStarted(global::UnityEditor.SceneManagement.Stage previousStage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangingStageStarted"); }
-            [global::Unbound.Stub] public void ChangingStageEnded(global::UnityEditor.SceneManagement.Stage newStage, global::UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangeType changeTypeAnalytics) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Analytics.ChangingStageEnded"); }
-            [global::Unbound.Stub] public Analytics() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Analytics.ctor"); }
-            public enum ChangeType
-            {
-                Unknown = 0,
-                EnterViaInstanceHierarchyRightArrow = 1,
-                EnterViaInstanceHierarchyContextMenu = 2,
-                EnterViaInstanceInspectorOpenButton = 3,
-                EnterViaAssetInspectorOpenButton = 4,
-                EnterViaAssetOpened = 5,
-                EnterViaUnknown = 6,
-                GoToMainViaSceneOpened = 7,
-                GoToMainViaNewSceneCreated = 8,
-                GoToMainViaPlayModeBlocking = 9,
-                GoToMainViaQuitApplication = 10,
-                GoToMainViaAvatarSetup = 11,
-                GoToMainViaUnknown = 12,
-                NavigateBackViaHierarchyHeaderLeftArrow = 13,
-                NavigateBackViaUnknown = 14,
-                NavigateViaBreadcrumb = 15,
-            }
-            public enum StageType
-            {
-                MainStage = 0,
-                PrefabStage = 1,
-                Unknown = 2,
-            }
-        }
-    }
     unsafe static partial class StageUtility
     {
         [global::Unbound.Stub] internal static void SetSceneToRenderInStage(global::UnityEngine.SceneManagement.Scene scene, global::UnityEditor.SceneManagement.StageHandle stageHandle) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageUtility.SetSceneToRenderInStage"); }
-        [global::Unbound.Stub] public static void GoToStage(global::UnityEditor.SceneManagement.Stage stage, bool setAsFirstItemAfterMainStage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageUtility.GoToStage"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Hash128 CreateWindowAndStageIdentifier(string windowGUID, global::UnityEditor.SceneManagement.Stage stage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageUtility.CreateWindowAndStageIdentifier"); return default; }
         [global::Unbound.Stub] internal static void SetPrefabInstanceHiddenForInContextEditing(global::UnityEngine.GameObject gameObject, bool hide) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageUtility.SetPrefabInstanceHiddenForInContextEditing"); }
         [global::Unbound.Stub] internal static bool IsPrefabInstanceHiddenForInContextEditing(global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageUtility.IsPrefabInstanceHiddenForInContextEditing"); return default; }
@@ -38290,12 +38131,6 @@ namespace UnityEditor.SceneManagement
         [global::Unbound.Stub] internal static global::UnityEngine.SceneManagement.Scene GetFocusedScene() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageUtility.GetFocusedScene"); return default; }
         [global::Unbound.Stub] internal static void SetFocusedSceneContextRenderMode(global::UnityEditor.SceneManagement.StageUtility.ContextRenderMode contextRenderMode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageUtility.SetFocusedSceneContextRenderMode"); }
         [global::Unbound.Stub] internal static void CallAwakeFromLoadOnSubHierarchy(global::UnityEngine.GameObject prefabInstanceRoot) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageUtility.CallAwakeFromLoadOnSubHierarchy"); }
-        internal enum ContextRenderMode
-        {
-            Normal = 0,
-            GreyedOut = 1,
-            Hidden = 2,
-        }
     }
     [global::Unbound.Stub]
     internal unsafe partial class TransformVisitor
