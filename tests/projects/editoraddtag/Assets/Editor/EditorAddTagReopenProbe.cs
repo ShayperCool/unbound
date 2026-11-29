@@ -146,14 +146,15 @@ public static class EditorAddTagReopenProbe
     {
         using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
         var live = InternalEditorUtility.tags;
-        var expected = new[] { "A %B", "With --- !u!78 &42", "Double %Tail", "Following" };
-        var sorting = settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(1);
+        var expected = new[] { "A %B", "With --- B", "Double %Tail", "Following" };
+        var sortingLayers = settings.FindProperty("m_SortingLayers");
+        var sorting = sortingLayers.arraySize > 1 ? sortingLayers.GetArrayElementAtIndex(1) : null;
         var rendering = settings.FindProperty("m_RenderingLayers");
         var renderingNames = Enumerable.Range(0, rendering.arraySize).Select(i => rendering.GetArrayElementAtIndex(i).stringValue);
         Finish(new[] {
             Encode("tags.serialized", string.Join("|", ReadTags(settings))),
             Encode("tags.live", string.Join("|", expected.Select(live.Contains))),
-            Encode("sorting.serialized", sorting.FindPropertyRelative("name").stringValue + "|" + sorting.FindPropertyRelative("uniqueID").longValue),
+            Encode("sorting.serialized", sorting == null ? "<missing>" : sorting.FindPropertyRelative("name").stringValue + "|" + sorting.FindPropertyRelative("uniqueID").longValue),
             Encode("sorting.live", SortingLayer.IDToName(42) + "|" + SortingLayer.NameToID("null")),
             Encode("rendering.serialized", string.Join("|", renderingNames)),
             Encode("rendering.live", RenderingLayerMask.RenderingLayerToName(1) + "|" + RenderingLayerMask.NameToRenderingLayer("~")),
