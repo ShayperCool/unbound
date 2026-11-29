@@ -1065,13 +1065,17 @@ def composite(lightmap, padding, filtering=None, ao=None, indirect_scale=1.0):
     for k in range(width * height):
         if used[k]:
             holds[k] = not lightmap['validity'][k] > BACKFACE_LIMIT
-    # With ambient occlusion each part is multiplied by its own image of it.
+    # With ambient occlusion each part whose exponent is above single-precision epsilon is
+    # multiplied by its own image of it (parts with exponent 0 stay unoccluded without running
+    # the AO denoiser/filter, matching AoOidnDefaultDirect).
     ones = [1.0] * (3 * width * height)
     occluded_indirect, occluded_direct = ones, ones
     if ao is not None:
         ao_weights = [1.0 if h else 0.0 for h in holds]
-        occluded_indirect = ao_image(lightmap, ao[0], ao_weights, ao[2])
-        occluded_direct = ao_image(lightmap, ao[1], ao_weights, ao[2])
+        if ao[0] > 1.1920929e-7:
+            occluded_indirect = ao_image(lightmap, ao[0], ao_weights, ao[2])
+        if ao[1] > 1.1920929e-7:
+            occluded_direct = ao_image(lightmap, ao[1], ao_weights, ao[2])
     for k in range(width * height):
         if used[k]:
             for c in range(3):

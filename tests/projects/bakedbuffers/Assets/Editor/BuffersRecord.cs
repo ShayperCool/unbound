@@ -77,11 +77,18 @@ public static class BuffersRecord
                 var name = Path.GetFileNameWithoutExtension(path);
                 EditorSceneManager.OpenScene(path.Replace('\\', '/'));
                 // The scenes named Linear* bake with lights whose intensity multiplies their
-                // linear colour (a project setting).
+                // linear colour (a project setting); ShadowmaskUnstitched* bakes with
+                // shadowmask seam stitching disabled.
                 bool linear = UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity;
+                bool smStitch = EditorSettings.shadowmaskStitching;
                 UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity = name.StartsWith("Linear", StringComparison.Ordinal);
+                EditorSettings.shadowmaskStitching = !name.StartsWith("ShadowmaskUnstitched", StringComparison.Ordinal);
                 try { log.Add(name + ": " + bake(name)); }
-                finally { UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity = linear; }
+                finally
+                {
+                    UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity = linear;
+                    EditorSettings.shadowmaskStitching = smStitch;
+                }
                 // (The runner watches this for progress: a whole capture takes longer than its
                 // progress timeout.)
                 File.WriteAllLines(Path.Combine(output, "progress.txt"), log);

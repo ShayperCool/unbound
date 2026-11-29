@@ -183,23 +183,28 @@ pub fn composite(
     let (width, height) = (buffers.width, buffers.height);
     let texels = width * height;
     // The ambient occlusion each part is multiplied by: the texel's raised to the part's
-    // exponent (its fourth value the texel's weight, set below where it is processed).
+    // exponent (its fourth value the texel's weight, set below where it is processed). A part
+    // whose exponent is at or below f32::EPSILON (such as the default direct exponent 0) is left
+    // unoccluded without running its denoiser or filter (tests/projects/bakedbuffers
+    // `AoOidnDefaultDirect`).
     let occlusion = match ambient_occlusion {
         Some(ao) => {
             let Some(values) = buffers.ambient_occlusion else {
                 anyhow::bail!("ambient occlusion without its buffer");
             };
-            let image = |exponent: f32| -> Vec<[f32; 4]> {
-                (0..texels)
-                    .map(|k| {
-                        if buffers.used[k] {
-                            let a = ao_power(values[k], exponent);
-                            [a, a, a, 1.0]
-                        } else {
-                            [0.0; 4]
-                        }
-                    })
-                    .collect()
+            let image = |exponent: f32| -> Option<Vec<[f32; 4]>> {
+                (exponent > f32::EPSILON).then(|| {
+                    (0..texels)
+                        .map(|k| {
+                            if buffers.used[k] {
+                                let a = ao_power(values[k], exponent);
+                                [a, a, a, 1.0]
+                            } else {
+                                [0.0; 4]
+                            }
+                        })
+                        .collect()
+                })
             };
             Some((
                 image(ao.indirect_exponent),
@@ -218,15 +223,14 @@ pub fn composite(
         }
         for c in 0..3 {
             direct[k][c] = buffers.direct[k][c];
-            indirect[k][c] = (buffers.indirect.map_or(0.0, |b| b[k][c])
-                + buffers.environment.map_or(0.0, |b| b[k][c]))
-                * buffers.indirect_scale;
+            indirect[k][c] = buffers.indirect.map_or(0.0, |b| b[k][c]) * buffers.indirect_scale
+                + buffers.environment.map_or(0.0, |b| b[k][c]) * buffers.indirect_scale;
         }
         direct[k][3] = 1.0;
         indirect[k][3] = 1.0;
     }
     // (Summed in the order of the measured unfiltered lightmaps; with ambient occlusion each
-    // part multiplied by its own first.)
+    // part with a positive exponent multiplied by its own first.)
     let mut out = vec![[0.0f32; 4]; texels];
     for (k, texel) in out.iter_mut().enumerate() {
         if !buffers.used[k] {
@@ -241,7 +245,13 @@ pub fn composite(
                 }
                 None => direct[k][c] + indirect[k][c],
                 Some((indirect_ao, direct_ao, _)) => {
-                    direct[k][c] * direct_ao[k][c] + indirect[k][c] * indirect_ao[k][c]
+                    let d = direct_ao
+                        .as_ref()
+                        .map_or(direct[k][c], |a| direct[k][c] * a[k][c]);
+                    let i = indirect_ao
+                        .as_ref()
+                        .map_or(indirect[k][c], |a| indirect[k][c] * a[k][c]);
+                    d + i
                 }
             };
         }
@@ -262,8 +272,12 @@ pub fn composite(
     // (Unfiltered, the factors the directional image weighs the light by.)
     let factors = match (&occlusion, filtering) {
         (Some((indirect_ao, direct_ao, _)), None) => Some([
-            direct_ao.iter().map(|t| t[0]).collect(),
-            indirect_ao.iter().map(|t| t[0]).collect(),
+            direct_ao
+                .as_ref()
+                .map_or_else(|| vec![1.0; texels], |ao| ao.iter().map(|t| t[0]).collect()),
+            indirect_ao
+                .as_ref()
+                .map_or_else(|| vec![1.0; texels], |ao| ao.iter().map(|t| t[0]).collect()),
         ]),
         _ => None,
     };
@@ -278,10 +292,13 @@ pub fn composite(
             }
             process(part, with, &post)?;
         }
-        // Each part multiplied by its ambient occlusion, processed as the ambient occlusion
-        // target is (weighed by the same marks).
+        // Each part with a positive exponent multiplied by its ambient occlusion, processed as
+        // the ambient occlusion target is (weighed by the same marks).
         if let Some((indirect_ao, direct_ao, with)) = occlusion {
-            for (part, mut ao) in [(&mut indirect, indirect_ao), (&mut direct, direct_ao)] {
+            for (part, ao) in [(&mut indirect, indirect_ao), (&mut direct, direct_ao)] {
+                let Some(mut ao) = ao else {
+                    continue;
+                };
                 for (texel, mark) in ao.iter_mut().zip(&marks) {
                     texel[3] = *mark;
                 }
@@ -520,6 +537,26 @@ mod tests {
             ..buffers
         };
         assert!(composite(&none, 0.9, 0, None, Some(ao), None).is_err());
+        // With exponents at or below f32::EPSILON, ambient occlusion skips its denoiser/filter
+        // completely (even when AO denoising is enabled without a library).
+        let ao_zero = AmbientOcclusion {
+            indirect_exponent: 0.0,
+            direct_exponent: 0.0,
+            with: PartFiltering {
+                denoise: true,
+                filter: None,
+            },
+        };
+        let unoccluded = composite(
+            &buffers,
+            0.9,
+            0,
+            Some(Filtering::default()),
+            Some(ao_zero),
+            None,
+        )
+        .unwrap();
+        assert_eq!(red(unoccluded.lightmap), vec![3.0, 5.0]);
     }
 
     #[test]

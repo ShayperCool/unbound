@@ -231,8 +231,8 @@ namespace UnityEngine.Tests
             // (The project's own assets: Assets/ here.)
             System.Func<string, bool> own = path => path.StartsWith("Assets/", System.StringComparison.Ordinal);
             string Unwritten(LightingSettings settings, string folder, bool made, bool pipeline = false, bool lightmaps = false, string probes = null,
-                bool shadowmask = true, bool probeGroups = false) =>
-                RealtimeGI.Unwritten(settings, folder, made, pipeline, lightmaps, probes, own, shadowmask, probeGroups);
+                bool probeGroups = false) =>
+                RealtimeGI.Unwritten(settings, folder, made, pipeline, lightmaps, probes, own, probeGroups);
             try
             {
                 using (TestRelease.Pin(TestRelease.Measured))
@@ -259,9 +259,9 @@ namespace UnityEngine.Tests
                     Assert.Contains("untitled", Unwritten(environment, null, true));
                     // Light probes the bake could not write as measured: why.
                     Assert.Equal("why", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true, probes: "why"));
-                    // Directional lightmaps (in every Lighting Mode) and the Shadowmask Lighting Mode
-                    // (with its shadowmask made) are written too; the Shadowmask mode without a
-                    // shadowmask (no light on a channel) is not measured.
+                    // Directional lightmaps and the Shadowmask Lighting Mode (with or without a
+                    // light on a shadowmask channel: tests/projects/bakedbuffers ShadowmaskNone)
+                    // are written too.
                     environment.directionalityMode = LightmapsMode.CombinedDirectional;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     // (tests/projects/bakedbuffers DirectionalShadowmask, DirectionalSubtractive.)
@@ -272,7 +272,6 @@ namespace UnityEngine.Tests
                     environment.directionalityMode = LightmapsMode.NonDirectional;
                     environment.mixedBakeMode = MixedLightingMode.Shadowmask;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
-                    Assert.Contains("without a light on a shadowmask channel", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true, shadowmask: false));
                     environment.mixedBakeMode = MixedLightingMode.IndirectOnly;
                     // Filtering, ambient occlusion and another Indirect Intensity: not made or not
                     // measured (each control by itself).
@@ -333,9 +332,10 @@ namespace UnityEngine.Tests
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.filteringMode = LightingSettings.FilterMode.None;
                     Assert.Null(RealtimeGI.Filtering(environment));
-                    // Ambient occlusion is made (tests/projects/bakedbuffers Ao*): its exponents,
-                    // and its target's filtering only where the lightmaps are filtered; extracted
-                    // to a texture of its own it is not.
+                    // Ambient occlusion is made across all Lighting Modes and Advanced targets
+                    // (Gaussian, A-Trous, Open Image Denoise; tests/projects/bakedbuffers Ao*):
+                    // OptiX / Radeon Pro on the AO target still decline when AO is enabled, and
+                    // Extract Ambient Occlusion is not made yet.
                     environment.ao = true;
                     environment.aoExponentIndirect = 2.5f;
                     environment.aoExponentDirect = 0.7f;
@@ -349,14 +349,20 @@ namespace UnityEngine.Tests
                     environment.filterTypeAO = LightingSettings.FilterType.Gaussian;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.filterTypeAO = LightingSettings.FilterType.ATrous;
-                    Assert.Contains("A-Trous filter or a denoiser", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.filterTypeAO = LightingSettings.FilterType.Gaussian;
                     environment.denoiserTypeAO = LightingSettings.DenoiserType.OpenImage;
-                    Assert.Contains("A-Trous filter or a denoiser", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    environment.denoiserTypeAO = LightingSettings.DenoiserType.Optix;
+                    Assert.Contains("OptiX", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    environment.denoiserTypeAO = (LightingSettings.DenoiserType)3;
+                    Assert.Contains("Radeon Pro", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.denoiserTypeAO = LightingSettings.DenoiserType.None;
                     environment.filteringMode = LightingSettings.FilterMode.None;
                     environment.mixedBakeMode = MixedLightingMode.Shadowmask;
-                    Assert.Contains("ambient occlusion in the Shadowmask", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    environment.mixedBakeMode = MixedLightingMode.Subtractive;
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.mixedBakeMode = MixedLightingMode.IndirectOnly;
                     environment.extractAO = true;
                     Assert.Contains("Extract Ambient Occlusion", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
@@ -365,21 +371,24 @@ namespace UnityEngine.Tests
                     environment.extractAO = false;
                     Assert.Null(RealtimeGI.AmbientOcclusion(environment));
                     environment.indirectScale = 2f;
-                    // An Indirect Intensity other than 1 is made (tests/projects/bakedbuffers
-                    // Intensity*), but not with directional lightmaps.
+                    // Indirect Intensity other than 1 is made across directional lightmaps, all
+                    // Lighting Modes, and Advanced A-Trous indirect filtering
+                    // (tests/projects/bakedbuffers Intensity*).
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.directionalityMode = LightmapsMode.CombinedDirectional;
-                    Assert.Contains("Indirect Intensity", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.directionalityMode = LightmapsMode.NonDirectional;
+                    environment.mixedBakeMode = MixedLightingMode.Shadowmask;
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.mixedBakeMode = MixedLightingMode.Subtractive;
-                    Assert.Contains("Indirect Intensity other than 1 in the Shadowmask", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.mixedBakeMode = MixedLightingMode.IndirectOnly;
                     environment.filteringMode = LightingSettings.FilterMode.Advanced;
                     environment.denoiserTypeDirect = environment.denoiserTypeIndirect = LightingSettings.DenoiserType.None;
                     environment.filterTypeIndirect = LightingSettings.FilterType.Gaussian;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.filterTypeIndirect = LightingSettings.FilterType.ATrous;
-                    Assert.Contains("A-Trous", Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.filteringMode = LightingSettings.FilterMode.None;
                     environment.indirectScale = 1f;
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
