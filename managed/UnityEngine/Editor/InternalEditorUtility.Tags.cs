@@ -41,6 +41,7 @@ namespace UnityEditorInternal
             if (!string.IsNullOrEmpty(tag) && !Unbound.Runtime.TagManager.IsDefined(tag))
             {
                 tags.Flow = false;
+                tags.Items.RemoveAll(item => item.Text.Length == 0);
                 tags.Items.Add(YText.Scalar(SettingsAssets.SerializeTagManagerName(tag, 5, 4)));
                 Unbound.Runtime.TagManager.SetProjectTags(new[] { tag });
             }
