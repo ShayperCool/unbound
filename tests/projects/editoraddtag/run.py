@@ -68,7 +68,9 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'tabbed-block-eof-spaces': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-block-quoted-separator': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-block-terminal': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'tabbed-block-tab-marker': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'tabbed-block-tab-marker': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-utf8-header': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-consecutive': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -80,7 +82,7 @@ WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
 
 TABBED_BLOCK_BODIES = ('tabbed-block-scalar-body', 'tabbed-block-boundary', 'tabbed-block-compact-map',
                        'tabbed-block-eof-spaces', 'tabbed-block-quoted-separator', 'tabbed-block-terminal',
-                       'tabbed-block-tab-marker')
+                       'tabbed-block-tab-marker', 'tabbed-block-utf8-header', 'tabbed-block-consecutive')
 
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
@@ -249,6 +251,10 @@ def assemble_editor_session(root, profile):
                 first = first.replace(b':\tcomment\n', b':\t\n', 1)
             elif profile == 'tabbed-block-tab-marker':
                 first += b'  \t# boundary\n'
+            elif profile == 'tabbed-block-utf8-header':
+                first = first.replace(b'| # Marker:', '| # Mark: "Quot\\éed":'.encode(), 1)
+            elif profile == 'tabbed-block-consecutive':
+                first += b"   - 'First extra'\n   - 'Second extra'\n"
 
             names = first + remaining
             if profile in ('tabbed-block-boundary', 'tabbed-block-terminal', 'tabbed-block-tab-marker'):
