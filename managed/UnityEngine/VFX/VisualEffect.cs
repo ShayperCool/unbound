@@ -131,6 +131,11 @@ namespace UnityEngine.VFX
         /// compile, its overrides kept, as when the asset is set.</summary>
         internal void AssetRebuilt() => visualEffectAsset = m_Asset;
 
+        // Measured in Unity 6000.0.71f1 (tests/projects/vfxprof): a newly created asset-less
+        // VisualEffect starts with IsRegisteredForProfiling() == true, UnregisterForProfiling()
+        // clears it to false, and RegisterForProfiling() leaves it false (does not re-register
+        // without an active profiling session). On a bound asset, IsRegisteredForProfiling()
+        // returns false and live profiling registration is not implemented yet.
         bool m_RegisteredForProfiling = true;
 
         internal enum VFXCPUEffectMarkers
@@ -146,11 +151,20 @@ namespace UnityEngine.VFX
             Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.RecreateData");
         }
 
-        internal void RegisterForProfiling() => m_RegisteredForProfiling = true;
+        internal void RegisterForProfiling()
+        {
+            if (m_Asset == null) return;
+            Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.RegisterForProfiling");
+        }
 
-        internal void UnregisterForProfiling() => m_RegisteredForProfiling = false;
+        internal void UnregisterForProfiling()
+        {
+            m_RegisteredForProfiling = false;
+            if (m_Asset != null)
+                Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.UnregisterForProfiling");
+        }
 
-        internal bool IsRegisteredForProfiling() => m_RegisteredForProfiling;
+        internal bool IsRegisteredForProfiling() => m_Asset == null && m_RegisteredForProfiling;
 
         internal string GetCPUEffectMarkerName(int markerIndex)
         {

@@ -4,7 +4,7 @@
 {"k":"vfx.mgr.batchedList","v":"0"}
 {"k":"vfx.mgr.batchedListNull","v":"ERR:ArgumentNullException"}
 {"k":"vfx.mgr.flush","v":"ok"}
-{"k":"vfx.comp.prof","v":"before=True|afterReg=True|afterUnreg=False"}
+{"k":"vfx.comp.prof","v":"before=True|afterReg=True|afterUnreg=False|afterReReg=False"}
 {"k":"vfx.comp.recreate","v":"ok"}
 {"k":"vfx.comp.markers","v":"eff0=ERR:ArgumentException|eff1=ERR:ArgumentException|eff2=ERR:ArgumentException|sys=ERR:ArgumentException|gpu=ERR:ArgumentException"}
 {"k":"vfx.util.renderBounds","v":"orig=False|flipped=True"}

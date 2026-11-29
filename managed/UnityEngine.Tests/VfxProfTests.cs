@@ -88,7 +88,7 @@ namespace UnityEngine.Tests
             Assert.Empty(list);
             VFXManager.FlushEmptyBatches();
 
-            // Destroyed / unbacked asset throws ArgumentNullException; live asset emits Stubs.NotImplemented / Stubs.Ignored.
+            // Destroyed asset throws MissingReferenceException; unbacked asset throws ArgumentNullException; live asset emits Stubs.NotImplemented / Stubs.Ignored.
             var liveAsset = VisualEffectAsset.Create();
             var destroyedAsset = VisualEffectAsset.Create();
             UnityEngine.Object.DestroyImmediate(destroyedAsset);
@@ -114,17 +114,26 @@ namespace UnityEngine.Tests
                 Assert.Empty(list);
                 Assert.Contains(capture.Messages, m => m.Contains("VFXManager.GetBatchedEffectInfos", StringComparison.Ordinal));
 
-                // Bound-asset VisualEffect.RecreateData and marker queries emit loud Stubs.NotImplemented.
+                // Bound-asset VisualEffect profiling, RecreateData, and marker queries emit loud Stubs.NotImplemented.
                 capture.Messages.Clear();
+                Stubs.Forget("UnityEngine.VFX.VisualEffect.RegisterForProfiling");
+                Stubs.Forget("UnityEngine.VFX.VisualEffect.UnregisterForProfiling");
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.RecreateData");
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.GetCPUEffectMarkerName");
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.GetCPUSystemMarkerName");
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.GetGPUTaskMarkerName");
+                Assert.False(vfx.IsRegisteredForProfiling());
+                vfx.RegisterForProfiling();
+                Assert.False(vfx.IsRegisteredForProfiling());
+                vfx.UnregisterForProfiling();
+                Assert.False(vfx.IsRegisteredForProfiling());
                 vfx.RecreateData();
                 _ = vfx.GetCPUEffectMarkerName(0);
                 _ = vfx.GetCPUEffectMarkerName(VisualEffect.VFXCPUEffectMarkers.FullUpdate);
                 _ = vfx.GetCPUSystemMarkerName("SysA");
                 _ = vfx.GetGPUTaskMarkerName("SysA", 0);
+                Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.RegisterForProfiling", StringComparison.Ordinal));
+                Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.UnregisterForProfiling", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.RecreateData", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.GetCPUEffectMarkerName", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.GetCPUSystemMarkerName", StringComparison.Ordinal));
@@ -149,6 +158,8 @@ namespace UnityEngine.Tests
                 vfx.RegisterForProfiling();
                 Assert.True(vfx.IsRegisteredForProfiling());
                 vfx.UnregisterForProfiling();
+                Assert.False(vfx.IsRegisteredForProfiling());
+                vfx.RegisterForProfiling();
                 Assert.False(vfx.IsRegisteredForProfiling());
                 vfx.RecreateData();
 
@@ -316,9 +327,19 @@ namespace UnityEngine.Tests
             Assert.False(copy.frameIndexIsSafe);
             Assert.Equal(-1, copy.safeFrameIndex);
 
-            // Mismatched markerNamePath / markerIdPath lengths throw ArgumentException on copy (matching Unity SampleSelection.cs).
-            typeof(ProfilerTimeSampleSelection).GetField("m_MarkerNamePath", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(sel2, new List<string> { "A", "B" });
-            typeof(ProfilerTimeSampleSelection).GetField("m_MarkerIdPath", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(sel2, new List<int> { 1 });
+            // Matching-length paths compute markerPathDepth; mismatched or one-sided null paths throw ArgumentException (matching Unity SampleSelection.cs).
+            var nameField = typeof(ProfilerTimeSampleSelection).GetField("m_MarkerNamePath", BindingFlags.Instance | BindingFlags.NonPublic);
+            var idField = typeof(ProfilerTimeSampleSelection).GetField("m_MarkerIdPath", BindingFlags.Instance | BindingFlags.NonPublic);
+            nameField.SetValue(sel2, new List<string> { "A", "B" });
+            idField.SetValue(sel2, new List<int> { 1, 2 });
+            var copyPaths = new ProfilerTimeSampleSelection(sel2);
+            Assert.Equal(2, copyPaths.markerPathDepth);
+            idField.SetValue(sel2, new List<int> { 1 });
+            Assert.Throws<ArgumentException>(() => new ProfilerTimeSampleSelection(sel2));
+            idField.SetValue(sel2, null);
+            Assert.Throws<ArgumentException>(() => new ProfilerTimeSampleSelection(sel2));
+            nameField.SetValue(sel2, null);
+            idField.SetValue(sel2, new List<int> { 1 });
             Assert.Throws<ArgumentException>(() => new ProfilerTimeSampleSelection(sel2));
 
             Assert.Throws<ArgumentOutOfRangeException>(() => new ProfilerTimeSampleSelection(-1, "", "Main", 0, 0));
