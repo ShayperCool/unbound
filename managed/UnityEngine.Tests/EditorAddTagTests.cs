@@ -71,6 +71,7 @@ namespace UnityEngine.Tests
 
         [Theory]
         [InlineData("")]
+        [InlineData("  m_RenderingLayers:\n")]
         [InlineData("  m_RenderingLayers: []\n")]
         public void MissingOrEmptyRenderingLayersExposeTheDefault(string rendering)
         {
@@ -85,20 +86,23 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void SavingAnInterruptedTagManagerQuotePreservesTheSourceAndReportsWhy()
+        public void SavingAnInterruptedTagManagerQuoteWritesBothRecoveredObjects()
         {
             WithTagManager("  tags:\n  - 'Lead\n---  !u!78 &2'\n  - Following\n", (path, file) =>
             {
-                var original = File.ReadAllBytes(path);
-                file.Dirty = true;
-                Stubs.Forget("UnityEditor.AssetDatabase.SaveAssets");
-                using var logs = new RecordedLogs();
+                var priorTags = InternalEditorUtility.tags;
+                try
+                {
+                    InternalEditorUtility.AddTag("RecoveredTag");
+                    AssetDatabase.SaveAssets();
+                    string saved = File.ReadAllText(path);
 
-                SettingsAssets.Save(file);
-
-                Assert.True(file.Dirty);
-                Assert.Equal(original, File.ReadAllBytes(path));
-                Assert.Contains(logs.Logged, message => message.Contains("TagManager settings contain a quote interrupted by a document header"));
+                    Assert.False(file.Dirty);
+                    Assert.Contains("  tags:\n  - 'Lead '\n  - RecoveredTag\n  layers:\n", saved);
+                    Assert.Contains("--- !u!78 &2\nTagManager:\n  serializedVersion: 3\n  tags: []\n  layers:\n", saved);
+                    Assert.DoesNotContain("Following", saved);
+                }
+                finally { Unbound.Runtime.TagManager.SetProjectTags(priorTags, replace: true); }
             });
         }
 
@@ -115,7 +119,10 @@ namespace UnityEngine.Tests
                 SettingsAssets.Save(file);
 
                 Assert.False(file.Dirty);
-                Assert.Equal(UnityYamlText.Preamble + "--- !u!78 &1\nTagManager:\n" + body, File.ReadAllText(path));
+                var saved = Assert.Single(UnityYamlText.Parse(File.ReadAllText(path)));
+                Assert.Equal(1, saved.FileId);
+                Assert.Equal("Ordinary", Assert.Single(saved.Body.Get("tags").Items).Text);
+                Assert.Equal(32, saved.Body.Get("layers").Items.Count);
             });
         }
 

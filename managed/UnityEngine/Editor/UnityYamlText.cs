@@ -225,8 +225,13 @@ namespace Unbound.Runtime
             while (at < lines.Count)
             {
                 var line = lines[at++];
-                if (DocumentMarker(line))
+                if (line.Indent != 0 || !TryTagManagerHeader(line.Text, out int classId, out long fileId) || classId != 78)
+                    continue;
+                while (at < lines.Count && (lines[at].Text.Length == 0 || lines[at].Text.StartsWith('#'))) at++;
+                if (at < lines.Count && lines[at].Indent == 0 && lines[at].Text == "TagManager:")
                     docs.Add(ReadDocument(line.Text, lines, ref at, true));
+                else
+                    docs.Add(new YTextDocument { Header = line.Text, ClassId = classId, FileId = fileId, ClassName = "TagManager", Body = YText.Map() });
             }
             return docs;
         }
@@ -410,7 +415,7 @@ namespace Unbound.Runtime
                 else map.Add(key, YText.Map());
                 return;
             }
-            var value = ReadValue(text.Substring(colon + 2), lines, ref at, indent, tagManagerScalars);
+            var value = ReadValue(text.Substring(colon + 2), lines, ref at, indent, tagManagerScalars, out _);
             map.Add(key, value);
             Continuations(value, lines, ref at, indent, tagManagerScalars);
         }
@@ -455,15 +460,19 @@ namespace Unbound.Runtime
                     seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest, tagManagerScalars));
                     continue;
                 }
-                var value = ReadValue(rest, lines, ref at, indent, tagManagerScalars);
+                var value = ReadValue(rest, lines, ref at, indent, tagManagerScalars, out var tail);
                 seq.Items.Add(value);
+                while (tail != null && tail[0] is '\'' or '"')
+                    seq.Items.Add(ReadValue(tail, lines, ref at, indent, tagManagerScalars, out tail));
+                if (tail != null) seq.Items.Add(YText.Scalar(tail.TrimEnd(' ', '\t')));
                 Continuations(value, lines, ref at, indent, tagManagerScalars);
             }
             return seq;
         }
 
-        static YText ReadValue(string raw, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
+        static YText ReadValue(string raw, List<Line> lines, ref int at, int indent, bool tagManagerScalars, out string tail)
         {
+            tail = null;
             // Parse a quote at the start of the value, after the map or sequence identifies it.
             if (!tagManagerScalars || raw.Length == 0 || raw[0] is not '\'' and not '"')
                 return Value(FlowLines(raw, lines, ref at, indent));
@@ -487,6 +496,13 @@ namespace Unbound.Runtime
                     if (Closes(next.Text, 0, quote)) break;
                 }
                 raw = quoted.ToString();
+            }
+            int closing = ClosingQuote(raw, 1, quote);
+            if (closing >= 0)
+            {
+                // The settings sequence treats remaining content as another value.
+                var suffix = raw.AsSpan(closing + 1).TrimStart(" \t");
+                if (!suffix.IsEmpty) tail = suffix.ToString();
             }
             return new YText { Kind = YKind.Scalar, Raw = raw, TagManagerQuote = true, QuoteEndsAtHeader = endsAtHeader };
         }
@@ -608,13 +624,11 @@ namespace Unbound.Runtime
 
         // ---------------------------------------------------------------- writing
 
-        internal static string Write(List<YTextDocument> docs, bool tagManagerScalars = false)
+        internal static string Write(List<YTextDocument> docs)
         {
             var sb = new StringBuilder(Preamble);
             foreach (var doc in docs)
             {
-                // TagManager saves its object documents without trailing untagged records.
-                if (tagManagerScalars && doc != docs[0] && !TryTagManagerHeader(doc.Header, out _, out _)) continue;
                 sb.Append(doc.Header).Append('\n');
                 sb.Append(doc.ClassName).Append(":\n");
                 WriteMap(sb, doc.Body, 2);
@@ -799,7 +813,7 @@ namespace Unbound.Runtime
                 char c = body[i];
                 if (physicalLines && c == '\n')
                 {
-                    sb.Append(body.AsSpan(start, i - start).TrimEnd(' '));
+                    sb.Append(body.AsSpan(start, i - start));
                     start = FoldQuotedBreak(body, i + 1, sb);
                     i = start - 1;
                     continue;
