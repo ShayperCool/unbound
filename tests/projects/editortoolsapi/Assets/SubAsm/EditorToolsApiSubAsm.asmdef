@@ -1,0 +1,14 @@
+{
+    "name": "EditorToolsApiSubAsm",
+    "rootNamespace": "EditorToolsApiSub",
+    "references": [],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
