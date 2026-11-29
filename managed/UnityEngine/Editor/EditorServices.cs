@@ -288,8 +288,15 @@ namespace UnityEditor.Analytics
             set
             {
                 if (!ReadSettings(nameof(enabled))) return;
+                var existingBody = SettingsAssets.ReadBody("UnityConnectSettings");
+                bool assetMatches = existingBody == null
+                    || (existingBody.Get("UnityAnalyticsSettings")?.ToNode().Bool("m_Enabled") == true) == value;
+                if (EditorServiceSettings.Configured == value && assetMatches)
+                    return;
+                if (EditorSession.IsPlaying)
+                    Stubs.Ignored("UnityEditor.Analytics.AnalyticsSettings.enabled", "Play-mode persistence of UnityConnectSettings is unmeasured; edit reverts on Play-mode exit");
                 EditorServiceSettings.Configured = value;
-                if (SettingsAssets.ReadBody("UnityConnectSettings") != null)
+                if (existingBody != null)
                 {
                     SettingsAssets.Edit("UnityConnectSettings", body =>
                     {

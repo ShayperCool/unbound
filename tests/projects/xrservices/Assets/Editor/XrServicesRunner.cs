@@ -84,14 +84,21 @@ public static class XrServicesRunner
         EditorApplication.Exit(0);
     }
 
+    static bool IsExecuteMethod()
+    {
+        foreach (var arg in Environment.GetCommandLineArgs())
+            if (arg == "-executeMethod") return true;
+        return false;
+    }
+
     [InitializeOnLoadMethod]
     static void AutoRun()
     {
         if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("XR_SERVICES_OUT")))
             return;
-        if (Application.isBatchMode)
+        if (IsExecuteMethod())
             return;
-        EditorApplication.delayCall += Record;
+        Record();
     }
 
     static void RecordXR()
@@ -286,20 +293,56 @@ public static class XrServicesRunner
             return $"en={AnalyticsSettings.enabled}|plat={enabledPlatProp?.GetValue(null)}|core={hasCoreProp?.GetValue(null)}|dev={AnalyticsSettings.deviceStatsEnabledInBuild}|rt={UnityEngine.Analytics.Analytics.enabled}|so={soVal}";
         }
         bool orig = AnalyticsSettings.enabled;
+        var ucPath = Path.Combine(Path.GetDirectoryName(Application.dataPath), "ProjectSettings", "UnityConnectSettings.asset");
+        string origDisk = File.Exists(ucPath) ? File.ReadAllText(ucPath) : "";
         try
         {
             Emit("analytics.orig", orig);
             Emit("analytics.snap.orig", Snapshot());
+
+            // No-op write when already false: check dirty flag and whether SaveAssets alters disk bytes.
+            var ucObjs = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/UnityConnectSettings.asset");
+            var ucObj = ucObjs != null && ucObjs.Length > 0 ? ucObjs[0] : null;
             AnalyticsSettings.enabled = false;
+            bool dirtyNoop = ucObj != null && EditorUtility.IsDirty(ucObj);
+            AssetDatabase.SaveAssets();
+            string afterNoopDisk = File.Exists(ucPath) ? File.ReadAllText(ucPath) : "";
+            Emit("analytics.disk.noop", $"dirty={dirtyNoop}|diskChanged={afterNoopDisk != origDisk}");
             Emit("analytics.afterFalse", AnalyticsSettings.enabled);
             Emit("analytics.snap.false", Snapshot());
+
+            // Mutate via AnalyticsSettings.enabled = true: check dirty flag, before/after SaveAssets disk bytes.
             AnalyticsSettings.enabled = true;
+            bool dirtyTrue = ucObj != null && EditorUtility.IsDirty(ucObj);
+            string beforeSaveDisk = File.Exists(ucPath) ? File.ReadAllText(ucPath) : "";
+            AssetDatabase.SaveAssets();
+            string afterSaveDisk = File.Exists(ucPath) ? File.ReadAllText(ucPath) : "";
+            Emit("analytics.disk.setTrue", $"dirty={dirtyTrue}|changedBeforeSave={beforeSaveDisk != origDisk}|changedAfterSave={afterSaveDisk != origDisk}|hasEnabled1={afterSaveDisk.Contains("m_Enabled: 1")}");
             Emit("analytics.afterTrue", AnalyticsSettings.enabled);
             Emit("analytics.snap.true", Snapshot());
+
+            // Restore to false, then test SerializedObject write -> AnalyticsSettings/CoreStats/runtime sync.
+            AnalyticsSettings.enabled = false;
+            AssetDatabase.SaveAssets();
+            string afterRestoreDisk = File.Exists(ucPath) ? File.ReadAllText(ucPath) : "";
+            Emit("analytics.disk.restoreExact", afterRestoreDisk == origDisk);
+
+            if (ucObj != null)
+            {
+                var so = new SerializedObject(ucObj);
+                so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue = true;
+                bool appliedTrue = so.ApplyModifiedProperties();
+                Emit("analytics.so.setTrue", $"applied={appliedTrue}|{Snapshot()}");
+                so.Update();
+                so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue = false;
+                bool appliedFalse = so.ApplyModifiedProperties();
+                Emit("analytics.so.setFalse", $"applied={appliedFalse}|{Snapshot()}");
+            }
         }
         finally
         {
             AnalyticsSettings.enabled = orig;
+            AssetDatabase.SaveAssets();
         }
     }
 

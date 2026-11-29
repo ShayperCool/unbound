@@ -221,7 +221,8 @@ namespace UnityEngine.Tests
         public void AnalyticsSettingsSyncsWithUnityConnectSettingsSerializedObjectAndPlayModeRevert()
         {
             var prevProject = ProjectInfo.ProjectPath;
-            var prevPlaying = EditorApplication.isPlaying;
+            var prevPlaying = EditorSession.IsPlaying;
+            var prevLog = Debug.unityLogger.logHandler;
             var temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-ucsettings-" + Guid.NewGuid().ToString("N"));
             try
             {
@@ -229,40 +230,70 @@ namespace UnityEngine.Tests
                 const string yaml = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!310 &1\nUnityConnectSettings:\n  m_ObjectHideFlags: 0\n  m_Enabled: 0\n  UnityAnalyticsSettings:\n    m_Enabled: 0\n    m_TestMode: 0\n    m_InitializeOnStartup: 1\n    m_PackageRequiringCoreStatsPresent: 0\n";
                 System.IO.File.WriteAllText(System.IO.Path.Combine(temp, "ProjectSettings", "UnityConnectSettings.asset"), yaml);
                 ProjectInfo.ProjectPath = temp;
+                EditorSession.IsPlaying = false;
                 SettingsAssets.Reset();
 
                 using (TestRelease.Pin("6000.0.71f1"))
                 {
                     var file = SettingsAssets.AtPath("ProjectSettings/UnityConnectSettings.asset");
                     Assert.NotNull(file);
+                    // No-op write in Edit mode does not dirty UnityConnectSettings.asset.
+                    AnalyticsSettings.enabled = false;
+                    Assert.False(file.Dirty);
+                    Assert.False(EditorUtility.IsDirty(file.Object));
+
                     // SerializedObject edit -> ApplyModifiedProperties updates AnalyticsSettings.enabled
+                    // without flipping CoreStatsRequested (hasCoreStatsInBuild / deviceStatsEnabledInBuild stay false).
                     var so = new SerializedObject(file.Object);
                     so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue = true;
                     Assert.True(so.ApplyModifiedProperties());
                     Assert.True(AnalyticsSettings.enabled);
+                    Assert.False(AnalyticsSettings.hasCoreStatsInBuild);
+                    Assert.False(AnalyticsSettings.deviceStatsEnabledInBuild);
 
-                    // Reset back to false via SerializedObject, then mutate in Play mode and revert
+                    // Reset back to false via SerializedObject, then enter Play mode and verify loud notice + revert.
                     so.Update();
                     so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue = false;
                     Assert.True(so.ApplyModifiedProperties());
                     Assert.False(AnalyticsSettings.enabled);
+                    Assert.Null(file.PrePlayText);
 
-                    EditorApplication.isPlaying = true;
+                    var capture = new CapturingLogHandler();
+                    Debug.unityLogger.logHandler = capture;
+                    Stubs.Forget("UnityEditor.Analytics.AnalyticsSettings.enabled");
+                    EditorSession.IsPlaying = true;
                     AnalyticsSettings.enabled = true;
                     Assert.True(AnalyticsSettings.enabled);
+                    Assert.False(AnalyticsSettings.hasCoreStatsInBuild);
+                    Assert.NotNull(file.PrePlayText);
+                    Assert.Contains(capture.Entries, e => e.Message.Contains("AnalyticsSettings.enabled", StringComparison.Ordinal));
                     so.Update();
                     Assert.True(so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue);
 
-                    EditorApplication.isPlaying = false;
+                    EditorSession.IsPlaying = false;
                     SettingsAssets.RevertPlayModeEdits();
                     Assert.False(AnalyticsSettings.enabled);
                     so.Update();
                     Assert.False(so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue);
                 }
+
+                // Unmeasured release family does not run live EditorServiceSettings.Apply updates.
+                SettingsAssets.Reset();
+                EditorSession.IsPlaying = false;
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var fileUnm = SettingsAssets.AtPath("ProjectSettings/UnityConnectSettings.asset");
+                    Assert.NotNull(fileUnm);
+                    var soUnm = new SerializedObject(fileUnm.Object);
+                    soUnm.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue = true;
+                    Assert.True(soUnm.ApplyModifiedProperties());
+                    Assert.False(EditorServiceSettings.Configured);
+                }
             }
             finally
             {
-                EditorApplication.isPlaying = prevPlaying;
+                Debug.unityLogger.logHandler = prevLog;
+                EditorSession.IsPlaying = prevPlaying;
                 ProjectInfo.ProjectPath = prevProject;
                 SettingsAssets.Reset();
                 try { System.IO.Directory.Delete(temp, true); } catch { }
