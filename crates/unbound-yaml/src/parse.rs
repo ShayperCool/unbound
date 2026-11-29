@@ -201,7 +201,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 if self.tag_manager_lines.is_some() && content.starts_with(['\'', '"']) {
                     let (value, mut tail) =
-                        self.parse_quoted_value(self.quote_opening(content), line.number)?;
+                        self.parse_quoted_value(self.physical_suffix(content), line.number)?;
                     items.push(Value::Scalar(value));
                     while let Some(opening) = tail.as_deref().filter(|s| s.starts_with(['\'', '"']))
                     {
@@ -225,10 +225,10 @@ impl<'a> Parser<'a> {
         Ok(Value::Seq(items))
     }
 
-    fn quote_opening(&self, rest: &'a str) -> &'a str {
+    fn physical_suffix(&self, rest: &'a str) -> &'a str {
         self.tag_manager_lines.as_deref().map_or(rest, |lines| {
             let line = lines[self.pos - 1];
-            // The block scanner reads the trimmed line. A quote keeps the physical suffix.
+            // The block scanner trims lines. Quoted values can retain trailing spaces.
             debug_assert!(line.trim_end().ends_with(rest));
             let start = line.trim_end().len() - rest.len();
             &line[start..]
@@ -274,12 +274,19 @@ impl<'a> Parser<'a> {
     ) -> Result<Value> {
         match rest.as_bytes()[0] {
             b'{' | b'[' => {
-                let mut text = rest.to_string();
-                while !flow_balanced(&text) {
+                let physical = self.tag_manager_lines.as_deref();
+                let mut text = self.physical_suffix(rest).to_owned();
+                while !flow_balanced(&text, physical.is_some()) {
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
-                    if !next.comment {
+                    if let Some(lines) = physical {
+                        if next.indent == 0 && tag_manager_header(next.text).is_some() {
+                            bail!("line {}: unterminated flow collection", number + 1);
+                        }
+                        text.push('\n');
+                        text.push_str(lines[self.pos]);
+                    } else if !next.comment {
                         text.push(' ');
                         text.push_str(next.text);
                     }
@@ -295,7 +302,7 @@ impl<'a> Parser<'a> {
                 Ok(value)
             }
             b'\'' | b'"' => {
-                let (value, _) = self.parse_quoted_value(self.quote_opening(rest), number)?;
+                let (value, _) = self.parse_quoted_value(self.physical_suffix(rest), number)?;
                 Ok(Value::Scalar(value))
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
@@ -436,9 +443,10 @@ fn starts_block_map(content: &str) -> bool {
     }
 }
 
-fn flow_balanced(text: &str) -> bool {
+fn flow_balanced(text: &str, tag_manager: bool) -> bool {
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
+    let mut scalar_start = true;
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -453,12 +461,27 @@ fn flow_balanced(text: &str) -> bool {
                 }
             }
             Some(_) => {}
-            None => match c {
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => depth -= 1,
-                b'\'' | b'"' => quote = Some(c),
-                _ => {}
-            },
+            None => {
+                match c {
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if tag_manager && depth == 0 {
+                            return true;
+                        }
+                    }
+                    b'\'' | b'"' if !tag_manager || scalar_start => quote = Some(c),
+                    _ => {}
+                }
+                match c {
+                    b'{' | b'[' | b',' => scalar_start = true,
+                    b':' if bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) => {
+                        scalar_start = true;
+                    }
+                    b' ' | b'\t' | b'\n' => {}
+                    _ => scalar_start = false,
+                }
+            }
         }
         i += 1;
     }
@@ -645,7 +668,7 @@ impl Flow<'_> {
                 Ok(Value::Seq(items))
             }
             Some(&q @ (b'\'' | b'"')) => {
-                let (value, end) = read_quoted(self.text, self.pos, q, false)?;
+                let (value, end) = read_quoted(self.text, self.pos, q, self.literal_strings)?;
                 self.pos = end;
                 Ok(Value::Scalar(value))
             }

@@ -399,7 +399,7 @@ namespace Unbound.Runtime
 
         static void Entry(YText map, string text, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
-            int colon = KeyEnd(text);
+            int colon = KeyEnd(text, tagManagerScalars);
             if (colon < 0)
             {
                 // Not an entry: the previous scalar's continuation.
@@ -408,7 +408,9 @@ namespace Unbound.Runtime
                 return;
             }
             var key = text.Substring(0, colon);
-            if (colon + 1 == text.Length)
+            var rest = text.AsSpan(colon + 1);
+            if (tagManagerScalars) rest = rest.TrimStart(" \t");
+            if (rest.IsEmpty)
             {
                 // Nested: a block map further in, or a block sequence at this indentation.
                 if (at < lines.Count && lines[at].Indent > indent) map.Add(key, ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars));
@@ -416,7 +418,7 @@ namespace Unbound.Runtime
                 else map.Add(key, YText.Map());
                 return;
             }
-            var raw = text.Substring(colon + 2);
+            var raw = (tagManagerScalars ? rest : rest[1..]).ToString();
             var flow = tagManagerScalars && key is ("tags" or "layers" or "m_SortingLayers" or "m_RenderingLayers")
                 ? ReadTagManagerFlowList(raw, lines, ref at, indent, maps: key == "m_SortingLayers")
                 : null;
@@ -463,7 +465,7 @@ namespace Unbound.Runtime
                 }
             }
             SkipFlowSpace(raw, ref at);
-            return at == raw.Length ? list : null;
+            return at == raw.Length || raw[at] == '#' ? list : null;
         }
 
         static YText ReadTagManagerFlowMap(string raw, ref int at)
@@ -474,7 +476,7 @@ namespace Unbound.Runtime
             {
                 var key = ReadTagManagerFlowScalar(raw, ref at, key: true);
                 if (key == null || !TakeFlowDelimiter(raw, ref at, ':')) return null;
-                var value = ReadTagManagerFlowScalar(raw, ref at);
+                var value = ReadTagManagerFlowScalar(raw, ref at, allowEmpty: true);
                 if (value == null) return null;
                 map.Add(key.Text, value);
                 if (!TakeFlowDelimiter(raw, ref at, ','))
@@ -486,7 +488,7 @@ namespace Unbound.Runtime
             return map;
         }
 
-        static YText ReadTagManagerFlowScalar(string raw, ref int at, bool key = false)
+        static YText ReadTagManagerFlowScalar(string raw, ref int at, bool key = false, bool allowEmpty = false)
         {
             SkipFlowSpace(raw, ref at);
             int start = at;
@@ -505,7 +507,7 @@ namespace Unbound.Runtime
                     if (raw[at] is '[' or '{') return null;
                     at++;
                 }
-                if (at == start) return null;
+                if (at == start && (!allowEmpty || raw[at] is not (',' or '}'))) return null;
             }
             var scalar = YText.Scalar(raw.AsSpan(start, at - start).TrimEnd(" \t\r\n").ToString());
             scalar.TagManagerQuote = quoted;
@@ -532,7 +534,7 @@ namespace Unbound.Runtime
             if (value.Kind != YKind.Scalar || value.TagManagerQuote) return;
             // The TagManager emitter can wrap a plain name immediately before a dash.
             bool allowDash = tagManagerScalars && value.Raw.Length > 0 && value.Raw[0] is not '\'' and not '"' and not '|' and not '>';
-            while (at < lines.Count && lines[at].Indent > indent && KeyEnd(lines[at].Text) < 0 && (allowDash || !IsItem(lines[at].Text)))
+            while (at < lines.Count && lines[at].Indent > indent && KeyEnd(lines[at].Text, tagManagerScalars) < 0 && (allowDash || !IsItem(lines[at].Text)))
             {
                 value.Raw += "\n" + new string(' ', lines[at].Indent) + lines[at].Text;
                 at++;
@@ -560,7 +562,7 @@ namespace Unbound.Runtime
                     seq.Items[seq.Items.Count - 1].Flow = seq.Items[seq.Items.Count - 1].Flow;
                     continue;
                 }
-                if (rest.Length > 0 && rest[0] != '{' && rest[0] != '[' && rest[0] != '"' && KeyEnd(rest) >= 0)
+                if (rest.Length > 0 && rest[0] != '{' && rest[0] != '[' && rest[0] != '"' && KeyEnd(rest, tagManagerScalars) >= 0)
                 {
                     seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest, tagManagerScalars));
                     continue;
@@ -619,7 +621,7 @@ namespace Unbound.Runtime
 
         /// <summary>Where a map entry's key ends (its colon, followed by a space or the line's end);
         /// -1 when the text is no entry.</summary>
-        static int KeyEnd(string text)
+        static int KeyEnd(string text, bool allowTab = false)
         {
             if (text.Length == 0 || text[0] == '"' || text[0] == '{' || text[0] == '[') return -1;
             if (text[0] == '\'')
@@ -632,7 +634,7 @@ namespace Unbound.Runtime
                         if (i + 1 < text.Length && text[i + 1] == '\'') { i += 2; continue; }
                         int colon = i + 1;
                         return colon < text.Length && text[colon] == ':'
-                            && (colon + 1 == text.Length || text[colon + 1] == ' ')
+                            && (colon + 1 == text.Length || text[colon + 1] == ' ' || allowTab && text[colon + 1] == '\t')
                             ? colon : -1;
                     }
                     i++;
@@ -642,7 +644,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < text.Length; i++)
             {
                 if (text[i] != ':') continue;
-                if (i + 1 == text.Length || text[i + 1] == ' ') return i;
+                if (i + 1 == text.Length || text[i + 1] == ' ' || allowTab && text[i + 1] == '\t') return i;
             }
             return -1;
         }

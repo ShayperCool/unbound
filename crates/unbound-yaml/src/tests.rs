@@ -274,6 +274,17 @@ fn tag_manager_continues_the_plain_item_after_a_quote() {
 }
 
 #[test]
+fn tag_manager_flow_names_keep_apostrophes_and_quoted_padding() {
+    let text = "--- !u!78 &1\nTagManager:\n  m_RenderingLayers: [Default, Designer's Layer, \"Before  \n    After\"] # note\n";
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let names = documents[0].body.get("m_RenderingLayers").unwrap().as_seq().unwrap();
+    assert_eq!(
+        names.iter().map(|name| name.as_str().unwrap()).collect::<Vec<_>>(),
+        ["Default", "Designer's Layer", "Before   After"]
+    );
+}
+
+#[test]
 fn reads_multiline_double_quoted_and_blank_lines() {
     let text = "a: \"first\n  second\n\n  third\"\nb: 'x\n\n  y'\nc: |\n  line1\n  line2\nd: 1\n";
     let value = parse_value(text).unwrap();
