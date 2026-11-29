@@ -10,7 +10,8 @@ namespace UnityEditor.SceneManagement
     /// <summary>An editing stage (the main scenes, prefab mode).</summary>
     public abstract partial class Stage : ScriptableObject
     {
-        internal static ReadOnlyCollection<Stage> allStages => StageNavigationManager.instance.stageHistory.AsReadOnly();
+        internal static readonly List<Stage> s_AllStages = new List<Stage>();
+        internal static ReadOnlyCollection<Stage> allStages => s_AllStages.AsReadOnly();
 
         internal bool opened { get; set; }
 
@@ -33,13 +34,17 @@ namespace UnityEditor.SceneManagement
         protected virtual void OnEnable()
         {
             if (Unbound.Runtime.Compat.DefaultConstructorStateMeasured) hideFlags = HideFlags.HideAndDontSave;
+            if (!s_AllStages.Contains(this)) s_AllStages.Add(this);
         }
 
-        [Unbound.EditorFaithful("Unity's Stage base OnDisable performs no runtime work when no Editor windows are open")]
-        protected virtual void OnDisable() { }
+        protected virtual void OnDisable()
+        {
+            s_AllStages.Remove(this);
+        }
 
         private void OnDestroy()
         {
+            s_AllStages.Remove(this);
             if (opened)
             {
                 OnCloseStage();
@@ -69,9 +74,14 @@ namespace UnityEditor.SceneManagement
             throw new NotImplementedException("Save is not implemented for stage: " + GetType().Name);
         }
 
-        internal virtual void DiscardChanges() { }
+        internal virtual void DiscardChanges()
+        {
+            if (!SupportsSaving() || !hasUnsavedChanges)
+                return;
+            throw new NotImplementedException("DiscardChanges is not implemented for stage: " + GetType().Name);
+        }
 
-        internal virtual string GetErrorMessage() => "";
+        internal virtual string GetErrorMessage() => null;
 
         internal virtual void Tick() { }
 
@@ -135,7 +145,7 @@ namespace UnityEditor.SceneManagement
         {
             if (rootGameObject == null || rootGameObject.transform.parent != null) return;
             var scene = rootGameObject.scene;
-            if (scene.IsValid() && scene.isLoaded) return;
+            if (scene.IsValid() && scene.isLoaded && !EditorSceneManager.IsPreviewScene(scene)) return;
             SceneManager.MoveGameObjectToScene(rootGameObject, SceneManager.GetActiveScene());
         }
     }
@@ -145,7 +155,7 @@ namespace UnityEditor.SceneManagement
     {
         public Scene scene { get; protected set; }
 
-        public override StageHandle stageHandle => scene.IsValid() ? StageHandle.Custom(scene) : default;
+        public override StageHandle stageHandle => StageHandle.GetStageHandle(scene);
 
         internal override int sceneCount => scene.IsValid() ? 1 : 0;
 
@@ -236,23 +246,30 @@ namespace UnityEditor.SceneManagement
             return stage;
         }
 
+        static GameObject FindSourceAtPath(GameObject obj, string prefabAssetPath)
+        {
+            var source = PrefabUtility.GetCorrespondingObjectFromSource(obj);
+            for (int depth = 0; depth < 64 && source != null; depth++)
+            {
+                if (string.Equals(AssetDatabase.GetAssetPath(source), prefabAssetPath, StringComparison.OrdinalIgnoreCase))
+                    return source;
+                source = PrefabUtility.GetCorrespondingObjectFromSource(source);
+            }
+            return null;
+        }
+
         static GameObject FindMatchingInstanceRoot(GameObject instanceObj, string prefabAssetPath)
         {
             if (instanceObj == null) return null;
-            var cur = PrefabUtility.GetNearestPrefabInstanceRoot(instanceObj);
-            while (cur != null)
+            if (FindSourceAtPath(instanceObj, prefabAssetPath) == null)
+                throw new ArgumentException($"'prefabInstanceObject' is not related to the Prefab at path: '{prefabAssetPath}'", nameof(instanceObj));
+            var tr = instanceObj.transform;
+            while (tr != null)
             {
-                if (string.Equals(PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(cur), prefabAssetPath, StringComparison.OrdinalIgnoreCase))
-                    return cur;
-                var source = PrefabUtility.GetCorrespondingObjectFromSource(cur);
-                for (int depth = 0; depth < 64 && source != null; depth++)
-                {
-                    if (source.transform.parent == null
-                        && string.Equals(AssetDatabase.GetAssetPath(source), prefabAssetPath, StringComparison.OrdinalIgnoreCase))
-                        return cur;
-                    source = PrefabUtility.GetCorrespondingObjectFromSource(source);
-                }
-                cur = cur.transform.parent != null ? PrefabUtility.GetNearestPrefabInstanceRoot(cur.transform.parent.gameObject) : null;
+                var src = FindSourceAtPath(tr.gameObject, prefabAssetPath);
+                if (src != null && src.transform.parent == null)
+                    return tr.gameObject;
+                tr = tr.parent;
             }
             throw new ArgumentException($"'prefabInstanceObject' is not related to the Prefab at path: '{prefabAssetPath}'", nameof(instanceObj));
         }
@@ -269,10 +286,8 @@ namespace UnityEditor.SceneManagement
 
         internal override void PlaceGameObjectInStage(GameObject rootGameObject)
         {
-            if (rootGameObject != null && rootGameObject.transform.parent == null && m_ContentsRoot != null && rootGameObject != m_ContentsRoot)
+            if (isValid && rootGameObject != null && rootGameObject.transform.parent == null && rootGameObject != m_ContentsRoot)
                 rootGameObject.transform.SetParent(m_ContentsRoot.transform, true);
-            else
-                base.PlaceGameObjectInStage(rootGameObject);
         }
 
         protected internal override bool OnOpenStage()
@@ -280,9 +295,9 @@ namespace UnityEditor.SceneManagement
             var relPath = SceneFiles.ProjectRelative(m_AssetPath);
             var file = PrefabAssets.FileAt(relPath);
             if (file == null) return false;
-            m_ContentsRoot = PrefabContents.Load(file, relPath);
+            m_ContentsRoot = PrefabContents.Load(file, relPath, s => scene = s);
             if (m_ContentsRoot == null) return false;
-            scene = m_ContentsRoot.scene;
+            if (!scene.IsValid()) scene = m_ContentsRoot.scene;
             if (!m_AllPrefabStages.Contains(this))
                 m_AllPrefabStages.Add(this);
             prefabStageOpened?.Invoke(this);
@@ -297,6 +312,10 @@ namespace UnityEditor.SceneManagement
             if (m_ContentsRoot != null && (!scene.IsValid() || m_ContentsRoot.scene != scene))
                 DestroyImmediate(m_ContentsRoot);
             m_ContentsRoot = null;
+            m_OpenedFromInstanceObject = null;
+            m_OpenedFromInstanceRoot = null;
+            m_ContextStage = null;
+            m_AssetPath = null;
             if (scene.IsValid())
             {
                 EditorSceneManager.ClosePreviewScene(scene);
@@ -438,22 +457,20 @@ namespace UnityEditor.SceneManagement
 
         internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
+            if (oldContext == null) return;
             var mgr = s_CreatedInstance;
-            if (mgr == null || oldContext == null || mgr.m_NavigationHistory == null) return;
-            var history = mgr.stageHistory;
-            bool hasDomainStage = false;
-            for (int i = 0; i < history.Count; i++)
+            if (mgr != null && mgr.m_NavigationHistory != null && mgr.stageHistory.Count > 1)
             {
-                if (history[i] != null && GameDomain.BelongsTo(history[i].GetType(), oldContext))
-                {
-                    hasDomainStage = true;
-                    break;
-                }
+                var removed = mgr.m_NavigationHistory.ClearHistory();
+                mgr.m_NavigationHistory.TrySetToIndexOfItem(mgr.mainStage);
+                DeleteStagesInReverseOrder(removed, mgr.mainStage);
             }
-            if (!hasDomainStage) return;
-            var removed = mgr.m_NavigationHistory.ClearHistory();
-            mgr.m_NavigationHistory.TrySetToIndexOfItem(mgr.mainStage);
-            DeleteStagesInReverseOrder(removed, mgr.mainStage);
+            for (int i = Stage.s_AllStages.Count - 1; i >= 0; i--)
+            {
+                var st = Stage.s_AllStages[i];
+                if (st == null || GameDomain.BelongsTo(st.GetType(), oldContext))
+                    Stage.s_AllStages.RemoveAt(i);
+            }
         }
 
         internal static void RemoveDomainDelegates(System.Runtime.Loader.AssemblyLoadContext oldContext)
@@ -493,7 +510,7 @@ namespace UnityEditor.SceneManagement
 
         void OnEnable()
         {
-            s_CreatedInstance = this;
+            s_CreatedInstance ??= this;
             _ = History;
             EditorSceneManager.sceneOpened += OnSceneOpened;
             EditorSceneManager.newSceneCreated += OnNewSceneCreated;
@@ -527,7 +544,6 @@ namespace UnityEditor.SceneManagement
 
         internal Stage GetStage(Scene scene)
         {
-            if (!scene.IsValid()) return null;
             var handle = StageHandle.GetStageHandle(scene);
             foreach (var stage in stageHistory)
             {
@@ -666,7 +682,11 @@ namespace UnityEditor.SceneManagement
                 DestroyImmediate(failedStage);
         }
 
-        public void PlaceGameObjectInCurrentStage(GameObject gameObject) => currentStage.PlaceGameObjectInStage(gameObject);
+        public void PlaceGameObjectInCurrentStage(GameObject gameObject)
+        {
+            if (gameObject == null || gameObject.transform.parent != null) return;
+            currentStage.PlaceGameObjectInStage(gameObject);
+        }
 
         internal static void Internal_PlaceGameObjectInCurrentStage(GameObject go) => instance.PlaceGameObjectInCurrentStage(go);
 
@@ -674,7 +694,12 @@ namespace UnityEditor.SceneManagement
 
         internal static bool Internal_CurrentNonMainStageSupportsSaving() => Internal_HasCurrentNonMainStage() && instance.currentStage.SupportsSaving();
 
-        internal static void Internal_SaveCurrentStage() => instance.currentStage.Save();
+        internal static void Internal_SaveCurrentStage()
+        {
+            var stage = instance.currentStage;
+            if (stage != null && stage.SupportsSaving() && stage.hasUnsavedChanges)
+                stage.Save();
+        }
 
         [Serializable]
         internal partial class Analytics

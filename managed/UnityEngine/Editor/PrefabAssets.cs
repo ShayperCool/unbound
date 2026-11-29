@@ -804,7 +804,7 @@ namespace Unbound.Runtime
         /// <summary>The contents of the prefab at a project path, in a preview scene named after
         /// the prefab whose path is the prefab's (measured: tests/projects/scenesave
         /// scene-api-rest contents.scene).</summary>
-        internal static GameObject Load(LoadedFile file, string assetPath)
+        internal static GameObject Load(LoadedFile file, string assetPath, Action<Scene> beforeActivate = null)
         {
             var assetRoot = (GameObject)file.MainObject;
             var scene = SceneRegistry.CreatePreview(System.IO.Path.GetFileNameWithoutExtension(assetPath), assetPath);
@@ -818,6 +818,7 @@ namespace Unbound.Runtime
                 if (PrefabLinks.Of(pair.Key) is PrefabLink link) PrefabLinks.Set(pair.Value, link);
             }
             s_Loaded.Add(contents);
+            beforeActivate?.Invoke(clone.RootGo.scene);
             Instantiation.Activate(new[] { clone });
             return contents.Root;
         }

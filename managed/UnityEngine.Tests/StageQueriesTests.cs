@@ -35,7 +35,7 @@ namespace UnityEngine.Tests
                 Assert.Same(main, StageUtility.GetCurrentStage());
                 Assert.Same(main, StageUtility.GetStage(go));
                 Assert.Same(main, StageUtility.GetStage(scene));
-                Assert.Null(StageUtility.GetStage(default(Scene)));
+                Assert.Same(main, StageUtility.GetStage(default(Scene)));
                 Assert.Equal(SceneCullingMasks.MainStageSceneViewObjects, main.GetCombinedSceneCullingMaskForCamera());
                 // A root of a loaded scene stays where it is; a child stays a child; none is ignored.
                 StageUtility.PlaceGameObjectInCurrentStage(go);

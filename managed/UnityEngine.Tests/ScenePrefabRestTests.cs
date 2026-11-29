@@ -52,6 +52,61 @@ namespace UnityEngine.Tests
             Assert.Throws<MissingMethodException>(() => tpl.CreatePipeline());
         }
 
+        [ExecuteAlways]
+        sealed class ProbeAwakeStageObserver : MonoBehaviour
+        {
+            public static bool SawValidScene;
+            public static PrefabStage SawByGo;
+            void Awake()
+            {
+                var cur = PrefabStageUtility.GetCurrentPrefabStage();
+                SawValidScene = cur != null && cur.scene.IsValid();
+                SawByGo = PrefabStageUtility.GetPrefabStage(gameObject);
+            }
+        }
+
+        [Fact]
+        public void PrefabStageOnOpenAssignsSceneBeforeExecuteAlwaysAwake()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var project = Path.Combine(Path.GetTempPath(), "unbound-stage-awake-" + Guid.NewGuid().ToString("N"));
+            var guid = "stage-awake-observer-guid";
+            GameObject assetRoot = null;
+            ProbeAwakeStageObserver.SawValidScene = false;
+            ProbeAwakeStageObserver.SawByGo = null;
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(project, "Assets"));
+                ProjectInfo.ProjectPath = project;
+                const string pfPath = "Assets/AwakeObserver.prefab";
+                var file = new LoadedFile { Path = pfPath, Guid = guid };
+                using (ObjectRegistry.AsAssets())
+                {
+                    assetRoot = new GameObject("AwakeRoot") { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    assetRoot.AddComponent<ProbeAwakeStageObserver>();
+                    file.MainObject = assetRoot;
+                    file.Roots.Add(assetRoot);
+                    file.Objects[100] = assetRoot;
+                }
+                AssetDatabaseRuntime.AddLoaded(file);
+                using var listing = AssetDatabase.ListForTests(
+                    "[{\"guid\":\"stage-awake-observer-guid\",\"path\":\"Assets/AwakeObserver.prefab\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}]");
+
+                var opened = PrefabStageUtility.OpenPrefab(pfPath);
+                Assert.NotNull(opened);
+                Assert.True(ProbeAwakeStageObserver.SawValidScene);
+                Assert.Same(opened, ProbeAwakeStageObserver.SawByGo);
+            }
+            finally
+            {
+                StageUtility.GoToMainStage();
+                if (assetRoot != null) Object.DestroyImmediate(assetRoot, true);
+                AssetDatabaseRuntime.Invalidate(guid);
+                ProjectInfo.ProjectPath = prevProject;
+                try { Directory.Delete(project, true); } catch (IOException) { }
+            }
+        }
+
         [Fact]
         public void SceneHierarchyHooks_CanSetNewParentAndCanMoveTransformToScene()
         {
@@ -261,14 +316,49 @@ namespace UnityEngine.Tests
                     var movedRoot = stage2.prefabContentsRoot;
                     SceneManager.MoveGameObjectToScene(movedRoot, SceneManager.GetActiveScene());
                     Assert.False(stage2.isValid);
+                    // Invalid PrefabStage.PlaceGameObjectInStage must be a no-op (not parent under detached m_ContentsRoot).
+                    var orphanGo = new GameObject("OrphanGo");
+                    StageUtility.PlaceGameObjectInCurrentStage(orphanGo);
+                    Assert.Null(orphanGo.transform.parent);
+                    Object.DestroyImmediate(orphanGo);
                     int closingBefore = closingEvents;
                     StageUtility.GoToMainStage();
                     Assert.Equal(closingBefore, closingEvents);
                     Assert.True(movedRoot == null);
+                    Assert.Null(stage2.assetPath);
 
-                    // Nested prefab instance inside outer prefab: FindMatchingInstanceRoot skips non-root source and resolves outer root.
+                    // MainStage.PlaceGameObjectInStage moves a root GO from a preview scene into the active scene.
+                    var prevScene = EditorSceneManager.NewPreviewScene();
+                    var prevGo = new GameObject("PreviewRoot");
+                    SceneManager.MoveGameObjectToScene(prevGo, prevScene);
+                    StageUtility.PlaceGameObjectInCurrentStage(prevGo);
+                    Assert.Equal(SceneManager.GetActiveScene(), prevGo.scene);
+                    Object.DestroyImmediate(prevGo);
+                    EditorSceneManager.ClosePreviewScene(prevScene);
+
+                    // StageHandle.Contains throws on invalid handle and matches Unity MainStage/preview behavior.
+                    Assert.Throws<Exception>(() => default(StageHandle).Contains(plain));
+                    Assert.Throws<Exception>(() => default(StageHandle).Contains(assetRoot));
+                    Assert.True(StageUtility.GetMainStageHandle().Contains(assetRoot));
+                    Assert.True(StageUtility.GetMainStageHandle().Contains(plain));
+                    Assert.Equal(StageUtility.GetMainStageHandle(), StageUtility.GetStageHandle(default(Scene)));
+                    Assert.Equal(StageUtility.GetMainStageHandle(), StageUtility.GetStageHandle(assetRoot));
+                    Assert.Null(snm.mainStage.GetErrorMessage());
+
+                    // Stage.DiscardChanges throws NotImplementedException when SupportsSaving && hasUnsavedChanges; Internal_SaveCurrentStage skips unmodified stage.
+                    var unsavedStage = ScriptableObject.CreateInstance<TestPreviewStage>();
+                    unsavedStage.SupportSave = true;
+                    unsavedStage.Unsaved = true;
+                    Assert.Throws<NotImplementedException>(() => unsavedStage.DiscardChanges());
+                    Object.DestroyImmediate(unsavedStage);
+                    var tmpMgr = ScriptableObject.CreateInstance<StageNavigationManager>();
+                    Object.DestroyImmediate(tmpMgr);
+
+                    // Nested prefab instance inside outer prefab (including variant-marked nested child & added unrelated override).
                     var innerFile = new LoadedFile { Path = "Assets/InnerNested.prefab", Guid = "inner-nested-guid" };
+                    var unrelatedFile = new LoadedFile { Path = "Assets/UnrelatedNested.prefab", Guid = "unrelated-nested-guid" };
                     GameObject innerPrefabRoot;
+                    GameObject unrelatedPrefabRoot;
                     GameObject outerAssetRoot;
                     GameObject innerAssetChild;
                     using (ObjectRegistry.AsAssets())
@@ -278,12 +368,18 @@ namespace UnityEngine.Tests
                         innerFile.Roots.Add(innerPrefabRoot);
                         innerFile.Objects[100] = innerPrefabRoot;
 
+                        unrelatedPrefabRoot = new GameObject("UnrelatedPrefabRoot") { IsPersistentAsset = true };
+                        unrelatedFile.MainObject = unrelatedPrefabRoot;
+                        unrelatedFile.Roots.Add(unrelatedPrefabRoot);
+                        unrelatedFile.Objects[100] = unrelatedPrefabRoot;
+
                         outerAssetRoot = new GameObject("OuterRoot") { IsPersistentAsset = true };
                         innerAssetChild = new GameObject("InnerChild") { IsPersistentAsset = true };
                         innerAssetChild.transform.SetParent(outerAssetRoot.transform);
                         PrefabLinks.Set(innerAssetChild, new PrefabLink { SourceGuid = "inner-nested-guid", SourceFileId = 100, Instance = new PrefabInstanceData { SourceGuid = "inner-nested-guid", InAsset = true } });
                     }
                     AssetDatabaseRuntime.AddLoaded(innerFile);
+                    AssetDatabaseRuntime.AddLoaded(unrelatedFile);
 
                     var outerFile = new LoadedFile { Path = "Assets/OuterNested.prefab", Guid = "outer-nested-guid" };
                     outerFile.MainObject = outerAssetRoot;
@@ -295,25 +391,34 @@ namespace UnityEngine.Tests
                     var outerInst = new GameObject("OuterInst");
                     var innerInst = new GameObject("InnerInst");
                     innerInst.transform.SetParent(outerInst.transform);
+                    var unrelatedChild = new GameObject("UnrelatedOverride");
+                    unrelatedChild.transform.SetParent(outerInst.transform);
                     var outerInstData = new PrefabInstanceData { SourceGuid = "outer-nested-guid" };
+                    var unrelatedInstData = new PrefabInstanceData { SourceGuid = "unrelated-nested-guid" };
                     PrefabLinks.Set(outerInst, new PrefabLink { SourceGuid = "outer-nested-guid", SourceFileId = 100, Instance = outerInstData });
                     PrefabLinks.Set(innerInst, new PrefabLink { SourceGuid = "outer-nested-guid", SourceFileId = 101, Instance = outerInstData });
+                    PrefabLinks.Set(unrelatedChild, new PrefabLink { SourceGuid = "unrelated-nested-guid", SourceFileId = 100, Instance = unrelatedInstData });
                     using var nestedListing = AssetDatabase.ListForTests(
                         "[{\"guid\":\"inner-nested-guid\",\"path\":\"Assets/InnerNested.prefab\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}," +
+                        "{\"guid\":\"unrelated-nested-guid\",\"path\":\"Assets/UnrelatedNested.prefab\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}," +
                         "{\"guid\":\"outer-nested-guid\",\"path\":\"Assets/OuterNested.prefab\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}]");
                     try
                     {
                         var nestedStage = PrefabStage.CreatePrefabStage("Assets/OuterNested.prefab", innerInst, PrefabStage.Mode.InContext, snm.mainStage);
                         Assert.Same(outerInst, nestedStage.openedFromInstanceRoot);
                         Object.DestroyImmediate(nestedStage);
+                        // Added unrelated prefab override under outerInst has no source in OuterNested.prefab -> ArgumentException.
+                        Assert.Throws<ArgumentException>(() => PrefabStage.CreatePrefabStage("Assets/OuterNested.prefab", unrelatedChild, PrefabStage.Mode.InContext, snm.mainStage));
                     }
                     finally
                     {
                         Object.DestroyImmediate(outerInst);
                         Object.DestroyImmediate(outerAssetRoot, true);
                         Object.DestroyImmediate(innerPrefabRoot, true);
+                        Object.DestroyImmediate(unrelatedPrefabRoot, true);
                         AssetDatabaseRuntime.Invalidate("outer-nested-guid");
                         AssetDatabaseRuntime.Invalidate("inner-nested-guid");
+                        AssetDatabaseRuntime.Invalidate("unrelated-nested-guid");
                     }
                 }
                 finally
