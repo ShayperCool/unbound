@@ -1550,8 +1550,8 @@ public static class BuffersSetup
     }
 
     /// <summary>Indirect Intensity other than 1 in the remaining measured combinations: directional
-    /// lightmaps (unfiltered and Auto-filtered), Shadowmask and Subtractive Lighting Modes (with
-    /// light probes), and Advanced A-Trous indirect filtering.</summary>
+    /// lightmaps (unfiltered and Auto-filtered), Shadowmask and Subtractive Lighting Modes, and
+    /// Advanced A-Trous indirect filtering.</summary>
     static void IntensityCombos()
     {
         foreach (var (name, mode) in new[] { ("IntensityDirectional", LightingSettings.FilterMode.None), ("IntensityDirectionalAuto", LightingSettings.FilterMode.Auto) })
