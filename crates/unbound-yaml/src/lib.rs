@@ -154,10 +154,13 @@ fn parse_document(
             }
         }
     }
-    let value = parser.parse_block(0)?;
-    let (type_name, body) = match value {
-        Value::Map(mut map) if !map.is_empty() => map.0.swap_remove(0),
-        _ => (String::new(), Value::Null),
+    let (type_name, body) = if settings_ids.is_some() {
+        ("TagManager".into(), parser.parse_tag_manager_body()?)
+    } else {
+        match parser.parse_block(0)? {
+            Value::Map(mut map) if !map.is_empty() => map.0.swap_remove(0),
+            _ => (String::new(), Value::Null),
+        }
     };
     Ok(Document {
         class_id,

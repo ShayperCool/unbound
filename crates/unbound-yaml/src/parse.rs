@@ -61,6 +61,13 @@ enum TabbedBlockEnd {
     OutdentedItem,
 }
 
+#[derive(PartialEq, Eq)]
+enum CompactField {
+    Literal,
+    Structured,
+    EndsBody,
+}
+
 #[derive(Clone, Copy)]
 enum SequenceKind {
     Generic,
@@ -132,6 +139,13 @@ impl<'a> Parser<'a> {
             .is_some_and(|line| line.indent == 0 && line.text == "TagManager:")
     }
 
+    pub(crate) fn parse_tag_manager_body(&mut self) -> Result<Value> {
+        // The root has already been recognized. Once its body ends, only another object
+        // header can start a new settings body.
+        self.pos += 1;
+        self.parse_block(1)
+    }
+
     /// The block at `min_indent` or deeper; `Null` when there is none.
     pub(crate) fn parse_block(&mut self, min_indent: usize) -> Result<Value> {
         let Some(line) = self.peek_content() else {
@@ -167,7 +181,12 @@ impl<'a> Parser<'a> {
                 break;
             }
             let physical = self.tag_manager_lines.as_ref().map(|lines| lines[self.pos]);
-            let Some((key, raw_value)) = split_key(line.text, physical.is_some()) else {
+            let entry = if physical.is_some() {
+                line.text.trim_start_matches('\t')
+            } else {
+                line.text
+            };
+            let Some((key, raw_value)) = split_key(entry, physical.is_some()) else {
                 bail!(
                     "line {}: expected `key:` in `{}`",
                     line.number + 1,
@@ -293,7 +312,7 @@ impl<'a> Parser<'a> {
                 items.extend(std::iter::repeat_n(Value::Null, slots));
                 continue;
             }
-            if matches!(kind, SequenceKind::RenderingLayers) && compact_item && !content.contains(":\t") {
+            if matches!(kind, SequenceKind::RenderingLayers) && compact_item {
                 self.pos += 1;
                 self.parse_compact_rendering_name(indent, column, &mut resumed_indent, &mut items);
                 continue;
@@ -351,7 +370,13 @@ impl<'a> Parser<'a> {
     ) {
         let physical = self.tag_manager_lines.as_ref().unwrap();
         let first = &physical[self.pos - 1][column..];
-        let mut value = split_key(first, true).is_none().then(|| first.to_owned());
+        let initial = compact_rendering_field(first);
+        if initial == CompactField::EndsBody {
+            self.discard_tag_manager_body();
+            items.push(Value::Null);
+            return;
+        }
+        let mut value = (initial == CompactField::Literal).then(|| first.to_owned());
         let mut after_blank = false;
         let mut extra_slot = false;
         while let Some(next) = self.lines.get(self.pos) {
@@ -359,7 +384,9 @@ impl<'a> Parser<'a> {
             let token = text.trim_start_matches([' ', '\t']);
             if text.is_empty() {
                 if next.indent >= column {
-                    if self.pos + 1 < physical.len() && let Some(value) = &mut value {
+                    if self.pos + 1 < physical.len()
+                        && let Some(value) = &mut value
+                    {
                         value.push('\n');
                     }
                     after_blank = true;
@@ -370,19 +397,24 @@ impl<'a> Parser<'a> {
                 self.discard_tag_manager_body();
                 break;
             }
-            let mapping = !token.is_empty()
-                && !token.starts_with(['[', '{'])
-                && split_key(token, true).is_some();
             if next.indent >= column {
                 // A mapping in the value column makes this a structured item, whose name
                 // slot is empty. Consume its physical lines without parsing it as a name.
-                if mapping {
-                    value = None;
-                } else if let Some(value) = &mut value {
-                    if !after_blank {
-                        value.push(' ');
+                match compact_rendering_field(token) {
+                    CompactField::EndsBody => {
+                        value = None;
+                        self.discard_tag_manager_body();
+                        break;
                     }
-                    value.push_str(text);
+                    CompactField::Structured => value = None,
+                    CompactField::Literal => {
+                        if let Some(value) = &mut value {
+                            if !after_blank {
+                                value.push(' ');
+                            }
+                            value.push_str(text);
+                        }
+                    }
                 }
                 after_blank = false;
                 self.pos += 1;
@@ -392,7 +424,11 @@ impl<'a> Parser<'a> {
                 *resumed_indent = Some(next.indent);
             } else if !next.is_document_marker()
                 && !(next.indent <= sequence_indent
-                    && (next.is_seq_item() || (!token.starts_with('#') && mapping)))
+                    && (next.is_seq_item()
+                        || (!token.is_empty()
+                            && !token.starts_with('#')
+                            && !token.starts_with(['[', '{'])
+                            && split_key(token, true).is_some())))
             {
                 self.discard_tag_manager_body();
             }
@@ -685,15 +721,42 @@ fn split_key(text: &str, tab_separator: bool) -> Option<(String, &str)> {
         let rest = rest.strip_prefix(':')?;
         return Some((key, rest));
     }
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b':' && (i + 1 == bytes.len() || bytes[i + 1] == b' '
-            || (tab_separator && bytes[i + 1] == b'\t')) {
-            return Some((text[..i].to_string(), &text[i + 1..]));
-        }
-        i += 1;
+    let separator = plain_key_end(text, tab_separator)?;
+    Some((text[..separator].to_owned(), &text[separator + 1..]))
+}
+
+fn plain_key_end(text: &str, tab_separator: bool) -> Option<usize> {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().position(|(at, &byte)| {
+        byte == b':'
+            && (matches!(bytes.get(at + 1), None | Some(b' '))
+                || (tab_separator && bytes.get(at + 1) == Some(&b'\t')))
+    })
+}
+
+fn compact_rendering_field(text: &str) -> CompactField {
+    if text.starts_with(['[', '{']) {
+        return CompactField::Literal;
     }
-    None
+    let Some(mut separator) = plain_key_end(text, true) else {
+        return CompactField::Literal;
+    };
+    let bytes = text.as_bytes();
+    if matches!(bytes[0], b'\'' | b'"') {
+        // Once the line has a mapping delimiter, a quoted key must end against its colon.
+        let Some(end) = quoted_token_end(bytes, 1, bytes[0]) else {
+            return CompactField::EndsBody;
+        };
+        if bytes.get(end) != Some(&b':') {
+            return CompactField::EndsBody;
+        }
+        separator = end;
+    }
+    if text[separator + 1..].trim_matches([' ', '\t']).is_empty() {
+        CompactField::EndsBody
+    } else {
+        CompactField::Structured
+    }
 }
 
 // Count structural delimiters in a tabbed block header and detect an absent final value.
