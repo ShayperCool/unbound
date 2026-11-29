@@ -1,0 +1,14 @@
+{
+ "hdr_spheres.png": {
+  "mean": 0.1,
+  "worst": 2,
+  "over8": 0,
+  "reason": "Metallic spheres reflecting the HDR realtime probe (Trilinear glossy mips) match the Unity 6000.0.71f1 Editor within 1/255 rounding (mean 0.04, worst 1, 0 pixels over 8). Measured on Linux NVIDIA OpenGL Core."
+ },
+ "scene_ldr.png": {
+  "mean": 0.1,
+  "worst": 3,
+  "over8": 0,
+  "reason": "Metallic spheres reflecting the LDR OnAwake realtime probe (Trilinear glossy mips) match the Unity 6000.0.71f1 Editor within 2/255 rounding (mean 0.05, worst 2, 0 pixels over 8). Measured on Linux NVIDIA OpenGL Core."
+ }
+}

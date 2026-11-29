@@ -19,6 +19,9 @@ public class UrpRealtimeProbe : MonoBehaviour
     Material m_FrontMat;
     GameObject m_SmoothSphere, m_RoughSphere;
     Camera m_Cam;
+    ReflectionProbe m_CaptureProbe;
+    string m_CaptureTag;
+    bool m_CaptureRecorded;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Boot()
@@ -27,8 +30,50 @@ public class UrpRealtimeProbe : MonoBehaviour
         new GameObject("UrpRealtimeProbeHost").AddComponent<UrpRealtimeProbe>();
     }
 
-    void OnEnable() => Application.logMessageReceived += OnLog;
-    void OnDisable() => Application.logMessageReceived -= OnLog;
+    void OnEnable()
+    {
+        Application.logMessageReceived += OnLog;
+        RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
+    }
+
+    void OnDisable()
+    {
+        Application.logMessageReceived -= OnLog;
+        RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
+    }
+
+    void OnBeginCameraRendering(ScriptableRenderContext context, Camera cam)
+    {
+        if (m_CaptureProbe == null || m_CaptureRecorded || cam.cameraType != CameraType.Reflection) return;
+        m_CaptureRecorded = true;
+        AddNum(m_CaptureTag + ".cam_fov", cam.fieldOfView);
+        AddStr(m_CaptureTag + ".cam_ortho", cam.orthographic.ToString().ToLowerInvariant());
+        if (!cam.TryGetCullingParameters(out var cp))
+        {
+            AddStr(m_CaptureTag + ".cull_ok", "false");
+            return;
+        }
+        AddStr(m_CaptureTag + ".cull_ok", "true");
+        var cull = context.Cull(ref cp);
+        var probes = cull.visibleReflectionProbes;
+        AddNum(m_CaptureTag + ".visible_count", probes.Length);
+        bool found = false;
+        Texture foundTex = null;
+        for (int i = 0; i < probes.Length; i++)
+        {
+            if (probes[i].reflectionProbe == m_CaptureProbe)
+            {
+                found = true;
+                foundTex = probes[i].texture;
+                break;
+            }
+        }
+        AddStr(m_CaptureTag + ".self_visible", found.ToString().ToLowerInvariant());
+        AddStr(m_CaptureTag + ".self_tex_null", (foundTex == null).ToString().ToLowerInvariant());
+        AddStr(m_CaptureTag + ".self_tex_name", foundTex != null ? foundTex.name : "null");
+        AddStr(m_CaptureTag + ".self_tex_same_rt", (foundTex != null && foundTex == m_CaptureProbe.realtimeTexture).ToString().ToLowerInvariant());
+        AddNum(m_CaptureTag + ".self_tex_width", foundTex != null ? foundTex.width : -1);
+    }
 
     void OnLog(string msg, string stack, LogType type)
     {
@@ -111,12 +156,20 @@ public class UrpRealtimeProbe : MonoBehaviour
         efProbe.cullingMask = ~(1 << SphereLayer);
         efProbe.clearFlags = ReflectionProbeClearFlags.SolidColor;
         efProbe.backgroundColor = Color.black;
+        m_CaptureProbe = efProbe;
+        m_CaptureTag = "every_frame_cull_first";
+        m_CaptureRecorded = false;
         yield return null;
         yield return null;
+        AddStr("every_frame_cull_first.recorded", m_CaptureRecorded.ToString().ToLowerInvariant());
         AddColor("every_frame.before.face4", ReadCubePixel(efProbe.realtimeTexture, CubemapFace.PositiveZ, 0, 16, 16));
         m_FrontMat.SetColor("_BaseColor", new Color(0.85f, 0.1f, 0.85f, 1f));
+        m_CaptureTag = "every_frame_cull_second";
+        m_CaptureRecorded = false;
         yield return null;
         yield return null;
+        AddStr("every_frame_cull_second.recorded", m_CaptureRecorded.ToString().ToLowerInvariant());
+        m_CaptureProbe = null;
         AddColor("every_frame.after.face4", ReadCubePixel(efProbe.realtimeTexture, CubemapFace.PositiveZ, 0, 16, 16));
         Destroy(efGo);
         yield return null;
@@ -257,6 +310,7 @@ public class UrpRealtimeProbe : MonoBehaviour
         AddStr(prefix + ".has_rt", (rt != null).ToString().ToLowerInvariant());
         if (rt == null) return;
         AddStr(prefix + ".rt_info", rt.format + " " + rt.graphicsFormat + " " + rt.width + " mips=" + rt.mipmapCount + " srgb=" + rt.sRGB);
+        AddStr(prefix + ".filter_mode", rt.filterMode.ToString());
         var hdr = probe.textureHDRDecodeValues;
         AddStr(prefix + ".decode", F(hdr.x) + "," + F(hdr.y) + "," + F(hdr.z) + "," + F(hdr.w));
         for (int f = 0; f < 6; f++)
