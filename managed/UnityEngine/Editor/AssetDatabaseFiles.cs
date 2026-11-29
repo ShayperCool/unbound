@@ -125,6 +125,7 @@ namespace UnityEditor
                 if (asset?.NewMeta == true && !list[i].Baked) newMetas.Add(list[i].Path);
             }
             if (!relist) Invalidate();
+            if (list.Count > 0) UnityEditor.Presets.Preset.ResetDefaultsCache();
             WriteOwnSections(assets);
             return guids;
         }
@@ -136,6 +137,7 @@ namespace UnityEditor
         /// <summary>The listing's entry for a path as an import left it.</summary>
         static void Relist(string path, Imported asset)
         {
+            UnityEditor.Presets.Preset.ResetDefaultsCache();
             if (s_Entries == null) return;  // listed from the engine when first asked
             Entry replaced = null;
             if (s_ByPath.TryGetValue(path, out var old))

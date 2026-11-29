@@ -124,6 +124,7 @@ namespace Unbound.Runtime
                 importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
             }
             bool syncBundle = importer.m_BundleFieldsChanged;
+            importer.m_BundleFieldsChanged = false;
             File.WriteAllText(meta, written);
             UnityEditor.ProjectImports.Wrote(meta);
             importer.SettingsWritten();

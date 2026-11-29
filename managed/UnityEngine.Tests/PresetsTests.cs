@@ -1035,6 +1035,14 @@ Preset:
                 Assert.NotNull(cachedField.GetValue(null));
                 AssetDatabase.Invalidate();
                 Assert.Null(cachedField.GetValue(null));
+
+                // Small-batch AssetDatabase.Import / Relist (<= RelistLimit) must also invalidate cached defaults.
+                _ = Preset.GetDefaultPresetsForType(transformType);
+                Assert.NotNull(cachedField.GetValue(null));
+                var relistMethod = typeof(AssetDatabase).GetMethod("Relist", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                Assert.NotNull(relistMethod);
+                relistMethod.Invoke(null, new object[] { "Assets/Presets/Hero.preset", null });
+                Assert.Null(cachedField.GetValue(null));
             }
             finally
             {
@@ -1107,6 +1115,70 @@ Preset:
                 using var logs = new LogCapture();
                 Assert.False(Preset.FilterTakes("MyData.asset", soAsset));
                 Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(Preset.UnsupportedFilterNotice));
+
+                // Without any user AssetPostprocessor in the game domain, PresetManagerPostProcessor alone
+                // must NOT force native prefab expansion through HierarchyPostprocessing.
+                AssetPostprocessing.ForgetOrder();
+                Assert.False(AssetPostprocessing.HasUserOnPreprocessAsset());
+                Assert.False(HierarchyPostprocessing.PrefabImportsCalled);
+
+                // Persisting a non-UsesDirtyFlagForWrite importer (AudioImporter) via ImporterMeta.Write
+                // must clear m_BundleFieldsChanged so a subsequent unrelated save does not re-sync bundles.
+                string tmpRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-audio-bundle-clear-" + Guid.NewGuid().ToString("N"));
+                string tmpAssets = System.IO.Path.Combine(tmpRoot, "Assets");
+                System.IO.Directory.CreateDirectory(tmpAssets);
+                string prevProject = ProjectInfo.ProjectPath;
+                var layoutsField = typeof(ImporterLayout).GetField("s_Layouts", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                var layouts = (System.Collections.Generic.Dictionary<string, ImporterLayout>)layoutsField.GetValue(null);
+                bool hadAudioLayout = layouts.TryGetValue("AudioImporter", out var prevAudioLayout);
+                var audio = (AudioImporter)ObjectConstruction.CreateWithBacking(typeof(AudioImporter));
+                try
+                {
+                    layouts["AudioImporter"] = null;
+                    ProjectInfo.ProjectPath = tmpRoot;
+                    AssetDatabase.SetRootsForTests(("Assets", true));
+                    string audioPath = System.IO.Path.Combine(tmpAssets, "Clip.wav");
+                    System.IO.File.WriteAllBytes(audioPath, Array.Empty<byte>());
+                    const string audioMeta =
+                        "fileFormatVersion: 2\n" +
+                        "guid: 88888888888888888888888888888888\n" +
+                        "AudioImporter:\n" +
+                        "  externalObjects: {}\n" +
+                        "  serializedVersion: 6\n" +
+                        "  forceToMono: 0\n" +
+                        "  userData: \n" +
+                        "  assetBundleName: \n" +
+                        "  assetBundleVariant: \n";
+                    System.IO.File.WriteAllText(audioPath + ".meta", audioMeta);
+                    audio.m_AssetPath = "Assets/Clip.wav";
+                    audio.m_SettingsType = "AudioImporter";
+                    audio.m_Settings = UnityYamlText.ParseTopLevel(audioMeta).Get("AudioImporter").ToNode();
+                    audio.m_ImportedSettings = MetaSettings.ToJson(audio.m_Settings);
+                    audio.SetBundleFields("Pack", "");
+                    Assert.True(audio.m_BundleFieldsChanged);
+                    Assert.True(ImporterMeta.Write(audio));
+                    Assert.False(audio.m_BundleFieldsChanged);
+                    Assert.Contains("assetBundleName: pack", System.IO.File.ReadAllText(audioPath + ".meta"));
+
+                    // Property setters (assetBundleName / assetBundleVariant) must also clear m_BundleFieldsChanged.
+                    audio.SetBundleFields("Staged", "HD");
+                    Assert.True(audio.m_BundleFieldsChanged);
+                    audio.assetBundleName = "Direct";
+                    Assert.False(audio.m_BundleFieldsChanged);
+                    audio.SetBundleFields("Direct", "SD");
+                    Assert.True(audio.m_BundleFieldsChanged);
+                    audio.assetBundleVariant = "Ultra";
+                    Assert.False(audio.m_BundleFieldsChanged);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(audio);
+                    if (hadAudioLayout) layouts["AudioImporter"] = prevAudioLayout;
+                    else layouts.Remove("AudioImporter");
+                    AssetDatabase.SetRootsForTests(null);
+                    ProjectInfo.ProjectPath = prevProject;
+                    try { System.IO.Directory.Delete(tmpRoot, true); } catch { }
+                }
             }
             finally
             {

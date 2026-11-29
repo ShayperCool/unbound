@@ -147,7 +147,7 @@ namespace UnityEditor
             return hooks;
         }
 
-        static bool HasUserOnPreprocessAsset()
+        internal static bool HasUserOnPreprocessAsset()
         {
             foreach (var (_, type, _) in Hooks("OnPreprocessAsset"))
                 if (type != typeof(UnityEditor.Presets.PresetManagerPostProcessor)) return true;

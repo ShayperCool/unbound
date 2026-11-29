@@ -132,8 +132,8 @@ namespace UnityEditor
 namespace UnityEditor.Presets
 {
     /// <summary>The project's preset settings (ProjectSettings/PresetManager.asset): read as an
-    /// object when the project loads. Its default presets are not applied to new imports or objects
-    /// yet: a project that sets some is told so when the settings load.</summary>
+    /// object when the project loads. On the measured release family v2 default presets are applied
+    /// to new imports and objects; legacy v1 and unmeasured release families report loudly.</summary>
     internal partial class PresetManager : UnityEditorInternal.ProjectSettingsBase
     {
         public PresetManager() { }
