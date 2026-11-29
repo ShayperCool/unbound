@@ -44,11 +44,20 @@ namespace Unbound.Runtime
 
         internal static void Apply(YNode body)
         {
-            if (body == null) return;
+            if (body == null || !Compat.EditorUnityConnectMeasured) return;
             lock (s_Lock)
             {
-                ReadBody(body);
-                s_Loaded = true;
+                if (!s_Loaded)
+                {
+                    ReadBody(body);
+                    s_Loaded = true;
+                }
+                else
+                {
+                    // Live UnityConnectSettings edits update UnityAnalyticsSettings.m_Enabled without
+                    // recomputing CoreStatsRequested (measured: tests/projects/xrservices analytics.so.setTrue).
+                    Configured = body.Get("UnityAnalyticsSettings")?.Bool("m_Enabled") == true;
+                }
             }
         }
 
@@ -72,7 +81,12 @@ namespace Unbound.Runtime
                 || body.Get("UnityAdsSettings")?.Bool("m_Enabled") == true
                 || body.Get("PerformanceReportingSettings")?.Bool("m_Enabled") == true
                 || crash?.Bool("m_EnableCloudDiagnosticsReporting") == true;
-            if (crash == null) return;
+            if (crash == null)
+            {
+                CaptureExceptions = false;
+                LogBufferSize = 10;
+                return;
+            }
             CaptureExceptions = crash.Bool("m_EnableCloudDiagnosticsReporting");
             LogBufferSize = (uint)Math.Clamp(crash.Int("m_LogBufferSize", 10), 0, 50);
         }

@@ -7,6 +7,7 @@
     "managed/UnityEngine/XR/XRNoDevice.cs",
     "managed/UnityEngine/Editor/UnityConnect.cs",
     "managed/UnityEngine/Editor/EditorServices.cs",
+    "managed/UnityEngine/Editor/SettingsAssets.cs",
     "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
     "managed/UnityEngine/Platform/EditorServices.cs",
     "managed/UnityEngine/Networking/UnityWebRequest.cs"

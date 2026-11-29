@@ -37,10 +37,15 @@
 {"k":"drawer.bind","v":"veNotNull=True|veType=VisualElement|children=1|c0Type=TemplateContainer|c0Name=|nullAfterDispose=True"}
 {"k":"analytics.orig","v":"False"}
 {"k":"analytics.snap.orig","v":"en=False|plat=False|core=False|dev=False|rt=False|so=False"}
+{"k":"analytics.disk.noop","v":"dirty=False|diskChanged=False"}
 {"k":"analytics.afterFalse","v":"False"}
 {"k":"analytics.snap.false","v":"en=False|plat=False|core=False|dev=False|rt=False|so=False"}
+{"k":"analytics.disk.setTrue","v":"dirty=True|changedBeforeSave=False|changedAfterSave=True|hasEnabled1=True"}
 {"k":"analytics.afterTrue","v":"True"}
 {"k":"analytics.snap.true","v":"en=True|plat=True|core=False|dev=False|rt=True|so=True"}
+{"k":"analytics.disk.restoreExact","v":"True"}
+{"k":"analytics.so.setTrue","v":"applied=True|en=True|plat=True|core=False|dev=False|rt=True|so=True"}
+{"k":"analytics.so.setFalse","v":"applied=True|en=False|plat=False|core=False|dev=False|rt=False|so=False"}
 {"k":"uwr.suppress.propFound","v":"True"}
 {"k":"uwr.suppress.def","v":"False"}
 {"k":"uwr.suppress.setTrue","v":"True"}
