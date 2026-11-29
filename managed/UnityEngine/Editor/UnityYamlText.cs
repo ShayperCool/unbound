@@ -958,6 +958,7 @@ namespace Unbound.Runtime
             int depth = 0;
             bool scalarStart = true;
             bool mappingValue = false;
+            int mappingCollectionDepth = 0;
             bool mappingEntry = false;
             int entries = 0;
             ReadOnlySpan<char> tail = default;
@@ -969,6 +970,7 @@ namespace Unbound.Runtime
                 {
                     case '[' or '{':
                         depth++;
+                        if (mappingValue && mappingCollectionDepth == 0) mappingCollectionDepth = depth;
                         scalarStart = true;
                         mappingValue = false;
                         break;
@@ -978,6 +980,7 @@ namespace Unbound.Runtime
                             quoteTail = tail;
                             return mappingEntry ? entries + 1 : entries;
                         }
+                        if (depth < mappingCollectionDepth) mappingCollectionDepth = 0;
                         if (depth == 1 && nestedQuote && !tail.IsEmpty)
                         {
                             tail = flow[(at + 1)..].TrimStart(" \t");
@@ -1008,7 +1011,7 @@ namespace Unbound.Runtime
                         int close = ClosingQuote(flow, at + 1, c);
                         if (close < 0 || (c == '"' && !ValidHeaderEscapes(flow[(at + 1)..close])))
                             return 0;
-                        if (mappingValue)
+                        if (mappingValue || mappingCollectionDepth != 0)
                         {
                             tail = flow[(close + 1)..].TrimStart(" \t");
                             nestedQuote = depth > 1;

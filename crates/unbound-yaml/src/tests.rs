@@ -794,6 +794,18 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
             &[None, Some("}"), Some("Tail")],
             true,
         ),
+        ("First\n    {Key: [\"Value: Next\"]}\n", &[None], false),
+        (
+            "First\n    {Key: [\"Value\"], Other: Plain}\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        (
+            "First\n    [{Key: Plain}, \"Other\"]\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        ("First\n    {Key: {\"Inner\":Plain}}\n", &[None], false),
     ];
     for &(tail, names, keeps_fields) in cases {
         let text = format!(
