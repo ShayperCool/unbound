@@ -50,7 +50,7 @@ namespace UnityEditor
         internal static void BeforePlayMode(SceneData startScene = null)
         {
             try { LoadForPlayMode(startScene); }
-            finally { if (EditorSession.IsPlaying) EditorSession.FixPlayModeBuildList(); }
+            finally { if (EditorSession.IsPlaying) EditorSession.FixDirectPlayBuildList(); }
         }
 
         static void LoadForPlayMode(SceneData startScene)
@@ -251,13 +251,13 @@ namespace UnityEditor
                 DomainLoading = false;
                 // The scene the options keep is open in Edit mode before Play mode (its domain is
                 // reloaded: Unbound's single load stands for both).
-                if (EditorSession.KeepsScenesForPlay)
+                if (!preRefused && EditorSession.KeepsScenesForPlay)
                     EditorSession.AsEditMode(() => EditorSession.OpenStartSceneInEditMode(startScene));
                 if (preRefused)
                 {
                     Debug.LogWarning(preProblem);
                 }
-                else if (!EditorSession.CanStartDirectPlayFromEditMode(out preProblem, out preparedInitial))
+                else if (!EditorSession.CanStartDirectPlayFromEditMode(out preProblem, out preparedInitial, previousPrepared: preparedInitial))
                 {
                     Debug.LogWarning(preProblem);
                     enteredPlayMode = false;
