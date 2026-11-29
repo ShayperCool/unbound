@@ -151,6 +151,42 @@ public static class ScenePropUitkRunner
         Emit("esm.move.invalidDstBefore", TryEval(() => { EditorSceneManager.MoveSceneBefore(a, default); return SceneNames(); }));
         Emit("esm.move.invalidSrcAfter", TryEval(() => { EditorSceneManager.MoveSceneAfter(default, a); return SceneNames(); }));
         Emit("esm.move.invalidDstAfter", TryEval(() => { EditorSceneManager.MoveSceneAfter(a, default); return SceneNames(); }));
+
+        // Duplicate AdditiveWithoutLoading, Additive on an unloaded scene, missing-path callbacks, and RestoreSceneManagerSetup with unloaded scene
+        var cbEvents = new List<string>();
+        EditorSceneManager.SceneOpeningCallback onOpening = (p, m) => cbEvents.Add("opening:" + Path.GetFileNameWithoutExtension(p) + ":" + m);
+        EditorSceneManager.SceneOpenedCallback onOpened = (sc, m) => cbEvents.Add("opened:" + sc.name + ":" + m);
+        EditorSceneManager.sceneOpening += onOpening;
+        EditorSceneManager.sceneOpened += onOpened;
+        try
+        {
+            cbEvents.Clear();
+            var dDup = EditorSceneManager.OpenScene("Assets/Scenes/OrderD.unity", OpenSceneMode.AdditiveWithoutLoading);
+            Emit("esm.unloaded.dup", $"{dDup.handle == d.handle}|loaded={dDup.isLoaded}|scenes={SceneNames()}|cb={string.Join(";", cbEvents)}");
+
+            cbEvents.Clear();
+            var missingRes = TryEval(() => EditorSceneManager.OpenScene("Assets/Scenes/DoesNotExist.unity", OpenSceneMode.AdditiveWithoutLoading));
+            Emit("esm.unloaded.missing", $"{missingRes}|cb={string.Join(";", cbEvents)}");
+
+            cbEvents.Clear();
+            var dLoaded = EditorSceneManager.OpenScene("Assets/Scenes/OrderD.unity", OpenSceneMode.Additive);
+            Emit("esm.unloaded.loadInPlace", $"{dLoaded.handle == d.handle}|loaded={dLoaded.isLoaded}|scenes={SceneNames()}|cb={string.Join(";", cbEvents)}");
+        }
+        finally
+        {
+            EditorSceneManager.sceneOpening -= onOpening;
+            EditorSceneManager.sceneOpened -= onOpened;
+        }
+
+        // Unloaded scene at index 0 + CloseScene on last loaded scene + RestoreSceneManagerSetup
+        var sOnly = EditorSceneManager.OpenScene("Assets/Scenes/OrderA.unity", OpenSceneMode.Single);
+        var sUnl = EditorSceneManager.OpenScene("Assets/Scenes/OrderD.unity", OpenSceneMode.AdditiveWithoutLoading);
+        EditorSceneManager.MoveSceneBefore(sUnl, sOnly);
+        bool closedLast = EditorSceneManager.CloseScene(sOnly, true);
+        Emit("esm.unloaded.closeLastLoaded", $"{closedLast}|active={SceneManager.GetActiveScene().name}|activeLoaded={SceneManager.GetActiveScene().isLoaded}|scenes={SceneNames()}");
+        var setup = EditorSceneManager.GetSceneManagerSetup();
+        EditorSceneManager.RestoreSceneManagerSetup(setup);
+        Emit("esm.unloaded.restoreSetup", $"{SceneNames()}|active={SceneManager.GetActiveScene().name}");
     }
 
     static void RecordExposedReference()
@@ -161,6 +197,7 @@ public static class ScenePropUitkRunner
         var target2 = new GameObject("Target2");
         var defaultGo = new GameObject("DefaultGo");
         var holder = ScriptableObject.CreateInstance<ExposedHolder>();
+        holder.name = "Holder";
 
         // With PlayableDirector context
         var so = new SerializedObject(holder, director);
@@ -207,14 +244,33 @@ public static class ScenePropUitkRunner
         Emit("sp.exp.tr.val", trProp.exposedReferenceValue?.name ?? "null");
         Emit("sp.exp.tr.type", trProp.exposedReferenceValue?.GetType().Name ?? "null");
 
-        // Incompatible type assigned to ExposedReference<Transform>
+        // Incompatible type assigned to ExposedReference<Transform> (Unity's setter does not type-check)
         Emit("sp.exp.wrongType", TryEval(() =>
         {
             trProp.exposedReferenceValue = holder;
             so.ApplyModifiedPropertiesWithoutUndo();
             so.Update();
-            return trProp.exposedReferenceValue?.name ?? "null";
+            return (trProp.exposedReferenceValue?.name ?? "null") + ":" + (trProp.exposedReferenceValue?.GetType().Name ?? "null");
         }));
+
+        // boxedValue on ExposedReference<T> and PropertyName
+        goProp.exposedReferenceValue = target1;
+        so.ApplyModifiedPropertiesWithoutUndo();
+        so.Update();
+        var boxedExp = goProp.boxedValue;
+        Emit("sp.exp.boxedGet", (boxedExp as Object)?.name ?? "<notObj>");
+        goProp.boxedValue = target2;
+        so.ApplyModifiedPropertiesWithoutUndo();
+        so.Update();
+        Emit("sp.exp.boxedSet", goProp.exposedReferenceValue?.name ?? "null");
+        goProp.boxedValue = null;
+        so.ApplyModifiedPropertiesWithoutUndo();
+        so.Update();
+        Emit("sp.exp.boxedSetNull", goProp.exposedReferenceValue?.name ?? "null");
+        var expNameProp = goProp.FindPropertyRelative("exposedName");
+        Emit("sp.exp.nameBoxedType", expNameProp.boxedValue?.GetType().Name ?? "null");
+        expNameProp.boxedValue = "custom-boxed-name";
+        Emit("sp.exp.nameBoxedSet", expNameProp.stringValue);
 
         // DefaultValue fallback when context has no entry
         holder.goRef.defaultValue = defaultGo;
@@ -222,14 +278,17 @@ public static class ScenePropUitkRunner
         so.Update();
         Emit("sp.exp.defaultFallback", goProp.exposedReferenceValue?.name ?? "null");
 
-        // Without context (context == null)
+        // Without context (context == null): setter applies immediately in Unity
         var soNoCtx = new SerializedObject(holder);
         var noCtxProp = soNoCtx.FindProperty("goRef");
         Emit("sp.exp.noCtx.get", noCtxProp.exposedReferenceValue?.name ?? "null");
-        Emit("sp.exp.noCtx.set", TryEval(() =>
+        Emit("sp.exp.noCtx.setImmediate", TryEval(() =>
         {
             noCtxProp.exposedReferenceValue = target1;
-            soNoCtx.ApplyModifiedPropertiesWithoutUndo();
+            return $"{holder.goRef.defaultValue?.name ?? "null"}|dirty={soNoCtx.hasModifiedProperties}";
+        }));
+        Emit("sp.exp.noCtx.set", TryEval(() =>
+        {
             soNoCtx.Update();
             return noCtxProp.exposedReferenceValue?.name ?? "null";
         }));
@@ -278,21 +337,44 @@ public static class ScenePropUitkRunner
         Emit("ve.setSize.layoutH", sized.layout.height);
 
         var styled = new VisualElement();
-        Emit("ve.ss.hasBefore", (bool)hasPath.Invoke(styled, new object[] { "ProbeStyles" }));
-        addPath.Invoke(styled, new object[] { "ProbeStyles" });
-        Emit("ve.ss.hasAfterAdd", (bool)hasPath.Invoke(styled, new object[] { "ProbeStyles" }));
-        Emit("ve.ss.countAfterAdd", styled.styleSheets.count);
-        addPath.Invoke(styled, new object[] { "ProbeStyles" });
-        Emit("ve.ss.countAfterDup", styled.styleSheets.count);
-        remPath.Invoke(styled, new object[] { "ProbeStyles" });
-        Emit("ve.ss.hasAfterRem", (bool)hasPath.Invoke(styled, new object[] { "ProbeStyles" }));
-        Emit("ve.ss.countAfterRem", styled.styleSheets.count);
+        var logs = new List<string>();
+        Application.LogCallback onLog = (cond, _, type) => logs.Add(type + ":" + cond);
+        Application.logMessageReceived += onLog;
+        try
+        {
+            Emit("ve.ss.hasBefore", (bool)hasPath.Invoke(styled, new object[] { "ProbeStyles" }));
+            addPath.Invoke(styled, new object[] { "ProbeStyles" });
+            Emit("ve.ss.hasAfterAdd", (bool)hasPath.Invoke(styled, new object[] { "ProbeStyles" }));
+            Emit("ve.ss.countAfterAdd", styled.styleSheets.count);
+            addPath.Invoke(styled, new object[] { "ProbeStyles" });
+            Emit("ve.ss.countAfterDup", styled.styleSheets.count);
+            remPath.Invoke(styled, new object[] { "ProbeStyles" });
+            Emit("ve.ss.hasAfterRem", (bool)hasPath.Invoke(styled, new object[] { "ProbeStyles" }));
+            Emit("ve.ss.countAfterRem", styled.styleSheets.count);
 
-        addPath.Invoke(styled, new object[] { "MissingStyleSheetPath" });
-        Emit("ve.ss.hasMissing", (bool)hasPath.Invoke(styled, new object[] { "MissingStyleSheetPath" }));
-        Emit("ve.ss.countMissing", styled.styleSheets.count);
-        remPath.Invoke(styled, new object[] { "MissingStyleSheetPath" });
-        Emit("ve.ss.remMissingOk", true);
+            // Direct styleSheets.Add interop with HasStyleSheetPath / RemoveStyleSheetPath
+            var directSheet = Resources.Load<StyleSheet>("ProbeStyles");
+            styled.styleSheets.Add(directSheet);
+            Emit("ve.ss.directHas", (bool)hasPath.Invoke(styled, new object[] { "ProbeStyles" }));
+            remPath.Invoke(styled, new object[] { "ProbeStyles" });
+            Emit("ve.ss.directRemCount", styled.styleSheets.count);
+
+            logs.Clear();
+            addPath.Invoke(styled, new object[] { "MissingStyleSheetPath" });
+            Emit("ve.ss.hasMissing", (bool)hasPath.Invoke(styled, new object[] { "MissingStyleSheetPath" }));
+            Emit("ve.ss.countMissing", styled.styleSheets.count);
+            remPath.Invoke(styled, new object[] { "MissingStyleSheetPath" });
+            Emit("ve.ss.remMissingOk", true);
+            Emit("ve.ss.missingLogs", string.Join(";", logs));
+
+            logs.Clear();
+            addPath.Invoke(styled, new object[] { "instanceId:-12345" });
+            Emit("ve.ss.instanceIdLogs", string.Join(";", logs));
+        }
+        finally
+        {
+            Application.logMessageReceived -= onLog;
+        }
     }
 
     static void RecordDropdownOptionListItem()

@@ -4,8 +4,10 @@
   ],
   "summary": "scenepropuitk: [0-9]+/[0-9]+ values match.*",
   "engine_paths": [
+    "managed/UnityEngine/Core/SceneManagement.cs",
     "managed/UnityEngine/Editor/EditorSceneManager.cs",
     "managed/UnityEngine/Editor/SerializedObject.cs",
+    "managed/UnityEngine/Editor/SerializedPropertyTree.cs",
     "managed/UnityEngine/UIElements/Core/VisualElement.cs",
     "managed/UnityEngine/UIElements/Editor/DropdownOptionListItem.cs",
     "tests/projects/analyticssession/ProjectSettings/",

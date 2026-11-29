@@ -18,11 +18,21 @@ namespace UnityEngine.Tests
             public int plainInt = 3;
         }
 
+        sealed class CaptureLogHandler : ILogHandler
+        {
+            public readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Entries.Add((logType, args == null || args.Length == 0 ? format : string.Format(format, args)));
+            public void LogException(Exception exception, Object context) =>
+                Entries.Add((LogType.Exception, exception?.ToString() ?? ""));
+        }
+
         [Fact]
         public void EditorSceneManagerReordersAndCountsLoadedScenes()
         {
             var prev = new List<Unbound.Runtime.SceneData>(Unbound.Runtime.SceneRegistry.Loaded);
             var prevActive = Unbound.Runtime.SceneRegistry.Active;
+            bool prevPlaying = Unbound.Runtime.EditorSession.IsPlaying;
             var a = Unbound.Runtime.SceneRegistry.Create("A", "Assets/A.unity", -1);
             a.IsLoaded = true;
             var b = Unbound.Runtime.SceneRegistry.Create("B", "Assets/B.unity", -1);
@@ -31,6 +41,7 @@ namespace UnityEngine.Tests
             c.IsLoaded = false;
             try
             {
+                Unbound.Runtime.EditorSession.IsPlaying = false;
                 Unbound.Runtime.SceneRegistry.Loaded.Clear();
                 Unbound.Runtime.SceneRegistry.Loaded.AddRange(new[] { a, b, c });
                 Unbound.Runtime.SceneRegistry.Active = b;
@@ -52,9 +63,23 @@ namespace UnityEngine.Tests
                 EditorSceneManager.MoveSceneBefore(default, new Scene(a.Handle));
                 EditorSceneManager.MoveSceneAfter(new Scene(a.Handle), default);
                 Assert.Equal(new[] { a, b, c }, Unbound.Runtime.SceneRegistry.Loaded);
+
+                // Unloaded scene at index 0: MarkAllScenesDirty skips it; CloseScene refuses closing the last loaded scene.
+                EditorSceneManager.MoveSceneBefore(new Scene(c.Handle), new Scene(a.Handle));
+                EditorSceneManager.MarkAllScenesDirty();
+                Assert.False(c.IsDirty);
+                Assert.True(a.IsDirty);
+                Assert.True(b.IsDirty);
+
+                Assert.True(EditorSceneManager.CloseScene(new Scene(b.Handle), true));
+                Assert.Same(a, Unbound.Runtime.SceneRegistry.Active);
+                Assert.False(EditorSceneManager.CloseScene(new Scene(a.Handle), true));
+                Assert.Same(a, Unbound.Runtime.SceneRegistry.Active);
+                Assert.True(a.IsLoaded);
             }
             finally
             {
+                Unbound.Runtime.EditorSession.IsPlaying = prevPlaying;
                 Unbound.Runtime.SceneRegistry.Loaded.Clear();
                 Unbound.Runtime.SceneRegistry.Loaded.AddRange(prev);
                 Unbound.Runtime.SceneRegistry.Active = prevActive;
@@ -102,6 +127,25 @@ namespace UnityEngine.Tests
                 Assert.Null(director.GetReferenceValue(new PropertyName(name1), out bool validNull));
                 Assert.True(validNull);
 
+                // boxedValue on ExposedReference<T> and PropertyName
+                prop.boxedValue = t1;
+                so.ApplyModifiedPropertiesWithoutUndo();
+                so.Update();
+                Assert.Same(t1, prop.boxedValue);
+                prop.boxedValue = null;
+                so.ApplyModifiedPropertiesWithoutUndo();
+                so.Update();
+                Assert.Null(prop.boxedValue);
+                Assert.Throws<ArgumentException>(() => prop.boxedValue = "not-an-object");
+
+                var nameProp = prop.FindPropertyRelative("exposedName");
+                Assert.IsType<string>(nameProp.boxedValue);
+                nameProp.boxedValue = "boxed-key";
+                Assert.Equal("boxed-key", nameProp.stringValue);
+                nameProp.boxedValue = null;
+                Assert.Equal("", nameProp.stringValue);
+                Assert.Throws<ArgumentException>(() => nameProp.boxedValue = 123);
+
                 // Fallback to defaultValue when context has no matching key or no context is set.
                 holder.goRef.defaultValue = def;
                 holder.goRef.exposedName = new PropertyName("missing-key");
@@ -112,7 +156,9 @@ namespace UnityEngine.Tests
                 var noCtxProp = noCtx.FindProperty("goRef");
                 Assert.Same(def, noCtxProp.exposedReferenceValue);
                 noCtxProp.exposedReferenceValue = t1;
-                noCtx.ApplyModifiedPropertiesWithoutUndo();
+                // Unity applies immediately in the no-context branch without requiring ApplyModifiedProperties().
+                Assert.Same(t1, holder.goRef.defaultValue);
+                Assert.False(noCtx.hasModifiedProperties);
                 noCtx.Update();
                 Assert.Same(t1, noCtxProp.exposedReferenceValue);
 
@@ -146,14 +192,41 @@ namespace UnityEngine.Tests
             Assert.Equal(33f, child.style.height.value.value);
             Assert.Equal(88f, child.layout.width);
             Assert.Equal(33f, child.layout.height);
+            // Repeated SetSize with unchanged layout does not clobber an explicit inline style change.
+            child.style.width = 200f;
+            child.SetSize(new Vector2(88f, 33f));
+            Assert.Equal(200f, child.style.width.value.value);
 
-            // Null/empty paths and absent removals are no-ops.
-            child.AddStyleSheetPath(null);
-            child.AddStyleSheetPath("");
-            Assert.False(child.HasStyleSheetPath(null));
-            Assert.False(child.HasStyleSheetPath(""));
-            Assert.False(child.HasStyleSheetPath("NoSuchSheet"));
-            child.RemoveStyleSheetPath("NoSuchSheet");
+            // GetRoot returns panel.visualTree when attached, including during DetachFromPanelEvent.
+            using var panel = new Panel(null, ContextType.Editor, EventDispatcher.CreateDefault());
+            panel.visualTree.Add(root);
+            Assert.Same(panel.visualTree, child.GetRoot());
+            VisualElement rootDuringDetach = null;
+            child.RegisterCallback<DetachFromPanelEvent>(_ => rootDuringDetach = child.GetRoot());
+            child.RemoveFromHierarchy();
+            Assert.Same(panel.visualTree, rootDuringDetach);
+
+            // Missing paths log Unity's warning; AddStyleSheetPath suppresses instanceId:<digits>.
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CaptureLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                child.AddStyleSheetPath("");
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message == "Style sheet not found for path \"\"");
+                capture.Entries.Clear();
+                child.AddStyleSheetPath("instanceId:-42");
+                Assert.Empty(capture.Entries);
+                Assert.False(child.HasStyleSheetPath(""));
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message == "Style sheet not found for path \"\"");
+                capture.Entries.Clear();
+                child.RemoveStyleSheetPath("");
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message == "Style sheet not found for path \"\"");
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
 
             var defItem = new DropdownOptionListItem();
             Assert.Equal(2, defItem.childCount);

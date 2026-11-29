@@ -644,7 +644,7 @@ namespace Unbound.UIElements
             }
             if (obj == null) obj = EditorLoad(pathName);
             if (obj != null && type != null && !type.IsInstanceOfType(obj)) obj = null;
-            if (obj == null) obj = Resources.Load(pathName, type);
+            if (obj == null && Native.IsReady) obj = Resources.Load(pathName, type);
             if (obj == null)
             {
                 try

@@ -1363,6 +1363,7 @@ namespace UnityEditor
                 else if (defaultProp != null)
                 {
                     defaultProp.objectReferenceValue = value;
+                    defaultProp.serializedObject.ApplyModifiedProperties();
                 }
             }
         }
@@ -1638,6 +1639,8 @@ namespace UnityEditor
             get
             {
                 var n = N;
+                if (n.PropertyType == SerializedPropertyType.ExposedReference) return exposedReferenceValue;
+                if (n.Shape == Shape.PropertyName) return stringValue;
                 switch (n.Kind)
                 {
                     case SerializedNodeKind.Root:
@@ -1655,6 +1658,20 @@ namespace UnityEditor
             set
             {
                 var n = N;
+                if (n.PropertyType == SerializedPropertyType.ExposedReference)
+                {
+                    if (value != null && value is not Object)
+                        throw new ArgumentException($"Cannot assign a value of type '{value.GetType()}' to property '{n.Path}' of type '{typeof(Object)}'.");
+                    exposedReferenceValue = value as Object;
+                    return;
+                }
+                if (n.Shape == Shape.PropertyName)
+                {
+                    if (value != null && value is not string)
+                        throw new ArgumentException($"Cannot assign a value of type '{value.GetType()}' to property '{n.Path}' of type '{typeof(string)}'.");
+                    stringValue = value as string;
+                    return;
+                }
                 switch (n.Kind)
                 {
                     case SerializedNodeKind.ManagedReference:

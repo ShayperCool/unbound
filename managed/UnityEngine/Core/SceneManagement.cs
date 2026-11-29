@@ -927,6 +927,29 @@ namespace UnityEngine.SceneManagement
             return new Scene(data.Handle);
         }
 
+        internal static bool SceneAssetExists(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            var normalized = Unbound.Runtime.SceneFiles.ProjectRelative(path).Replace('\\', '/');
+            if (System.IO.File.Exists(System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, normalized)))
+                return true;
+            var physical = UnityEditor.FileUtil.GetPhysicalPath(normalized);
+            if (!string.IsNullOrEmpty(physical) && System.IO.File.Exists(physical))
+                return true;
+            if (!Unbound.Runtime.Native.IsReady) return false;
+            try { return Unbound.Runtime.AssetDatabaseRuntime.InfoByPath(normalized) != null; }
+            catch (Exception) { return false; }
+        }
+
+        internal static void ClearLoadedForSetup()
+        {
+            foreach (var other in SceneRegistry.Loaded.ToArray())
+            {
+                if (other.IsLoaded) UnloadNow(other);
+                else SceneRegistry.Forget(other);
+            }
+        }
+
         /// <summary>EditorSceneManager.OpenScene(..., OpenSceneMode.AdditiveWithoutLoading): registers
         /// the scene in the open scene list without loading its objects or changing the active scene
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenepropuitk).</summary>
@@ -938,8 +961,7 @@ namespace UnityEngine.SceneManagement
                     normalized, StringComparison.OrdinalIgnoreCase));
             if (existing != null)
                 return new Scene(existing.Handle);
-            var fullPath = System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, normalized);
-            if (!System.IO.File.Exists(fullPath))
+            if (!SceneAssetExists(normalized))
                 throw new ArgumentException($"Cannot open scene with path \"{path}\".");
             int buildIndex = SceneUtility.GetBuildIndexByScenePath(normalized);
             var data = SceneRegistry.Create(Path.GetFileNameWithoutExtension(normalized), normalized, buildIndex);
@@ -972,15 +994,30 @@ namespace UnityEngine.SceneManagement
             return new Scene(data.Handle);
         }
 
+        static int LoadedSceneCount()
+        {
+            int count = 0;
+            for (int i = 0; i < SceneRegistry.Loaded.Count; i++)
+                if (SceneRegistry.Loaded[i].IsLoaded) count++;
+            return count;
+        }
+
+        static SceneData FirstLoadedScene()
+        {
+            for (int i = 0; i < SceneRegistry.Loaded.Count; i++)
+                if (SceneRegistry.Loaded[i].IsLoaded) return SceneRegistry.Loaded[i];
+            return null;
+        }
+
         /// <summary>EditorSceneManager.CloseScene: its objects go, and the scene with them when
         /// removed.</summary>
         internal static bool Close(SceneData data, bool remove)
         {
-            if (data == null || SceneRegistry.Loaded.Count <= 1 && data.IsLoaded) return false;
+            if (data == null || (data.IsLoaded && LoadedSceneCount() <= 1)) return false;
             if (data.IsLoaded) UnloadNow(data);
             if (remove) SceneRegistry.Forget(data);
-            if (SceneRegistry.Active == data || SceneRegistry.Active == null)
-                SceneRegistry.Active = SceneRegistry.Loaded.Count > 0 ? SceneRegistry.Loaded[0] : null;
+            if (SceneRegistry.Active == data || SceneRegistry.Active == null || !SceneRegistry.Active.IsLoaded)
+                SceneRegistry.Active = FirstLoadedScene();
             return true;
         }
 
@@ -989,7 +1026,7 @@ namespace UnityEngine.SceneManagement
             Unbound.Runtime.Trace.Scenes($"unload scene '{data?.Name}'");
             if (data == null || !data.IsLoaded)
                 throw new ArgumentException("Scene to unload is invalid");
-            if (SceneRegistry.Loaded.Count <= 1)
+            if (LoadedSceneCount() <= 1)
             {
                 Debug.LogWarning("Unloading the last loaded scene is not supported.");
                 return null;
@@ -999,7 +1036,7 @@ namespace UnityEngine.SceneManagement
                 var operation = new AsyncOperation();
                 s_Operations.Enqueue(operation, data, () => {
                     if (!data.IsLoaded) return;
-                    if (SceneRegistry.Loaded.Count > 1) FinishUnload(data);
+                    if (LoadedSceneCount() > 1) FinishUnload(data);
                     else Debug.LogWarning("Unloading the last loaded scene is not supported.");
                 }, SceneOperationQueue.Kind.Unload, async: true, frame: Time.frameCount);
                 return operation;
@@ -1011,8 +1048,8 @@ namespace UnityEngine.SceneManagement
         static void FinishUnload(SceneData data)
         {
             UnloadNow(data);
-            if (SceneRegistry.Active == data || SceneRegistry.Active == null)
-                SceneRegistry.Active = SceneRegistry.Loaded.Count > 0 ? SceneRegistry.Loaded[0] : null;
+            if (SceneRegistry.Active == data || SceneRegistry.Active == null || !SceneRegistry.Active.IsLoaded)
+                SceneRegistry.Active = FirstLoadedScene();
         }
 
         /// <summary>The roots a Single load keeps: those that must not be saved
