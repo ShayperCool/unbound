@@ -58,9 +58,9 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class ImporterMeta
     {
-        internal static bool Write(AssetImporter importer)
+        internal static bool Write(AssetImporter importer, bool forceCustomWrite = false)
         {
-            try { return WriteSettings(importer); }
+            try { return WriteSettings(importer, forceCustomWrite); }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
                 Debug.LogError($"Unbound: writing the .meta of {importer.assetPath}: {e.Message}");
@@ -68,7 +68,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static bool WriteSettings(AssetImporter importer)
+        static bool WriteSettings(AssetImporter importer, bool forceCustomWrite)
         {
             if (importer?.m_Settings == null || string.IsNullOrEmpty(importer.m_SettingsType)) return false;
             var path = importer.assetPath;
@@ -92,7 +92,7 @@ namespace Unbound.Runtime
                 bool wasDirty = EditorUtility.IsDirty(importer) || importer.m_SettingsChanged;
                 SetCommonScalars(section, common);
                 // An importer written for any change writes its own settings whole.
-                if (wasDirty || UnityYamlText.WriteTopLevel(root) != text.Replace("\r\n", "\n"))
+                if (wasDirty || forceCustomWrite || UnityYamlText.WriteTopLevel(root) != text.Replace("\r\n", "\n"))
                     importer.WriteCustomMeta(section);
                 var customWritten = UnityYamlText.WriteTopLevel(root);
                 bool textChanged = customWritten != text.Replace("\r\n", "\n");

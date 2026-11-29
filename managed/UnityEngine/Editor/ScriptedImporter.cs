@@ -103,6 +103,20 @@ namespace UnityEditor
             BundleChanged(write: true);
         }
 
+        /// <summary>Applies AssetBundle fields in memory (e.g. Preset.ApplyTo) without immediately
+        /// rewriting the .meta; marks the importer changed so Preprocess/SaveAndReimport saves it.</summary>
+        internal void SetBundleFields(string name, string variant)
+        {
+            name = BundleName(NormalizeString(name));
+            variant = BundleName(NormalizeString(variant));
+            if (name == m_AssetBundleName && variant == m_AssetBundleVariant) return;
+            m_AssetBundleName = name;
+            m_AssetBundleVariant = variant;
+            Changed();
+            if (Unbound.Runtime.Native.IsReady && !string.IsNullOrEmpty(m_AssetPath))
+                AssetDatabase.BundleNameSet(m_AssetPath, m_AssetBundleName, m_AssetBundleVariant, false);
+        }
+
         /// <summary>The AssetBundle name and variant a .meta's section gives, in lower case as the
         /// Editor holds them (tests/projects/assetqueries bundles.all), without writing it.</summary>
         internal void ReadBundle(YNode body)
@@ -292,6 +306,19 @@ namespace UnityEditor.AssetImporters
             }
             for (int i = 0; i < fields.Keys.Count; i++) section.Set(fields.Keys[i], fields.Values[i]);
             return true;
+        }
+
+        /// <summary>Quietly serializes this ScriptedImporter's own fields for before/after change
+        /// detection in <see cref="AssetPostprocessing.Preprocess"/> (null if fields are not writable).</summary>
+        internal string SnapshotCustomFields()
+        {
+            var text = new System.Text.StringBuilder("ScriptedImporter:\n");
+            var writer = new UnityYamlWriter.Writer(text, new Dictionary<Object, long>(), null, null, new AssetDatabaseRuntime.Locations());
+            try { writer.Fields(this, GetType(), 1); }
+            catch (NotSupportedException) { return null; }
+            if (writer.HasManagedReferences) return null;
+            var serialized = text.ToString();
+            return serialized.Contains(UnityYamlWriter.Writer.UnlocatedReference) ? null : serialized;
         }
 
         /// <summary>Measured for scripted importers (tests/projects/importereditor importer.userData).</summary>
