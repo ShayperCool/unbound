@@ -2045,8 +2045,19 @@ Transform:
             var tilemap = ReadStateNames(typeof(UnityEngine.Tilemaps.Tilemap));
             foreach (var name in new[] { "m_Cells", "m_Color", "m_Origin", "m_AnimationFrameRate" })
                 Assert.Contains(name, tilemap);
-            foreach (var name in new[] { "m_StartedUp", "m_RenderVersion", "m_ShapeVersion" })
+            foreach (var name in new[] { "m_StartedUp", "m_RenderVersion", "m_ShapeVersion", "m_PreviewCells" })
                 Assert.DoesNotContain(name, tilemap);
+            // All six animation constraints store serialized state in m_Constraint (Unbound.Runtime.ConstraintData).
+            foreach (var constraintType in new[]
+            {
+                typeof(UnityEngine.Animations.AimConstraint),
+                typeof(UnityEngine.Animations.LookAtConstraint),
+                typeof(UnityEngine.Animations.ParentConstraint),
+                typeof(UnityEngine.Animations.PositionConstraint),
+                typeof(UnityEngine.Animations.RotationConstraint),
+                typeof(UnityEngine.Animations.ScaleConstraint),
+            })
+                Assert.Contains("m_Constraint", ReadStateNames(constraintType));
             Assert.DoesNotContain("m_TargetDefaulted", ReadStateNames(typeof(UnityEngine.Video.VideoPlayer)));
             var director = ReadStateNames(typeof(UnityEngine.Playables.PlayableDirector));
             Assert.Contains("m_InitialTime", director);
@@ -2124,9 +2135,11 @@ CharacterController:
             internal string File(string relative) => Path.Combine(Project, relative);
 
             /// <summary>Enters Play mode; a clean reload reads the scene from <paramref name="yaml"/>.</summary>
-            internal void Enter(Func<string> yaml)
+            internal void Enter(Func<string> yaml) => Enter(_ => yaml());
+
+            internal void Enter(Func<string, string> yamlByPath)
             {
-                SceneLoader.ReloadDocuments = s => { Reloaded = true; return UnityYaml.Parse(yaml()); };
+                SceneLoader.ReloadDocuments = s => { Reloaded = true; return UnityYaml.Parse(yamlByPath(s.Path)); };
                 EditorSession.Request(true);
                 EditorSession.ApplyRequest();
             }
@@ -2457,6 +2470,403 @@ Light:
             Assert.Equal(!editSun, oldGo == null);
             Assert.True(RenderSettings.fog);
             if (editSun) Assert.Same(light, RenderSettings.sun);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void VisualEffectExposedOverrideEditSkipsCleanReload(bool editRate)
+        {
+            const string Relative = "Assets/Scenes/VfxEdit.unity";
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  m_Name: VfxObj
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!2083052967 &102
+VisualEffect:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_PropertySheet:
+    m_Float:
+      m_Array:
+      - m_Value: 1
+        m_Name: Rate
+        m_Overridden: 1
+";
+            var resource = new UnityEditor.VFX.VisualEffectResource();
+            resource.SetRuntimeData(
+                new UnityEditor.VFX.VFXExpressionSheet
+                {
+                    expressions = new[] { new UnityEditor.VFX.VFXExpressionDesc { op = UnityEngine.VFX.VFXExpressionOperation.Value, data = new[] { -1, -1, -1, (int)UnityEngine.VFX.VFXValueType.Float } } },
+                    values = new UnityEditor.VFX.VFXExpressionValueContainerDesc[] { new UnityEditor.VFX.VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 1f } },
+                    exposed = new[] { new UnityEditor.VFX.VFXExposedMapping { mapping = new UnityEditor.VFX.VFXMapping("Rate", 0), space = UnityEngine.VFX.VFXSpace.None } },
+                },
+                Array.Empty<UnityEditor.VFX.VFXEditorSystemDesc>(),
+                Array.Empty<UnityEditor.VFX.VFXEventDesc>(),
+                null, null, null, null,
+                UnityEngine.Rendering.ShadowCastingMode.Off, MotionVectorGenerationMode.Camera,
+                UnityEngine.VFX.VFXInstancingDisabledReason.None);
+            var data = resource.m_Data;
+            data.Seal();
+            var vfxAsset = UnityEngine.VFX.VisualEffectAsset.Create();
+            vfxAsset.m_Data = data;
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            File.WriteAllText(play.File(Relative), SceneYaml);
+            var scene = scenes.Loaded("VfxEdit", Relative);
+            SceneRegistry.Active = scene;
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+            var oldGo = scene.Roots[0];
+            var vfx = oldGo.GetComponent<UnityEngine.VFX.VisualEffect>();
+            vfx.visualEffectAsset = vfxAsset;
+            Assert.True(vfx.HasFloat("Rate"));
+            Assert.Equal(1f, vfx.GetFloat("Rate"));
+            // Re-capture snapshot once the asset is attached so the edit below is the sole delta.
+            scene.EditModeSnapshot = EditorSession.CaptureEditModeSnapshot(scene);
+            if (editRate) vfx.SetFloat("Rate", 42f);
+            play.Enter(() => SceneYaml);
+            Assert.Equal(!editRate, play.Reloaded);
+            Assert.Equal(!editRate, oldGo == null);
+            if (editRate) Assert.Equal(42f, vfx.GetFloat("Rate"));
+            Object.DestroyImmediate(vfxAsset);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AnimationConstraintEditSkipsCleanReload(bool editWeight)
+        {
+            const string Relative = "Assets/Scenes/ConstraintEdit.unity";
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  m_Name: AimObj
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!895512359 &102
+AimConstraint:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_Weight: 1
+  m_Active: 1
+  m_IsLocked: 1
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            File.WriteAllText(play.File(Relative), SceneYaml);
+            var scene = scenes.Loaded("ConstraintEdit", Relative);
+            SceneRegistry.Active = scene;
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+            var oldGo = scene.Roots[0];
+            var aim = oldGo.GetComponent<UnityEngine.Animations.AimConstraint>();
+            if (editWeight) aim.weight = 0.25f;
+            play.Enter(() => SceneYaml);
+            Assert.Equal(!editWeight, play.Reloaded);
+            Assert.Equal(!editWeight, oldGo == null);
+            if (editWeight) Assert.Equal(0.25f, aim.weight);
+        }
+
+        [Theory]
+        [InlineData("delete-one-clean")]
+        [InlineData("delete-one-edit-survivor")]
+        [InlineData("reorder")]
+        [InlineData("toggle-collider-enabled")]
+        public void SaveSceneWithUnwrittenComponentMutationsHandlesPerFileIdKeptDigests(string mode)
+        {
+            const string Relative = "Assets/Scenes/UnwrittenOps.unity";
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  m_Name: First
+  m_IsActive: 1
+--- !u!224 &101
+RectTransform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!222 &102
+CanvasRenderer:
+  m_GameObject: {fileID: 100}
+  m_CullTransparentMesh: 0
+--- !u!1 &200
+GameObject:
+  m_Component:
+  - component: {fileID: 201}
+  - component: {fileID: 202}
+  - component: {fileID: 203}
+  m_Name: Second
+  m_IsActive: 1
+--- !u!224 &201
+RectTransform:
+  m_GameObject: {fileID: 200}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!222 &202
+CanvasRenderer:
+  m_GameObject: {fileID: 200}
+  m_CullTransparentMesh: 0
+--- !u!143 &203
+CharacterController:
+  m_GameObject: {fileID: 200}
+  m_Enabled: 1
+  m_Height: 2
+  m_Radius: 0.5
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            RenderSettings.fog = false;
+            File.WriteAllText(play.File(Relative), SceneYaml);
+            var scene = scenes.Loaded("UnwrittenOps", Relative);
+            SceneRegistry.Active = scene;
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+            var first = scene.Roots[0];
+            var second = scene.Roots[1];
+            var survivingCr = second.GetComponent<CanvasRenderer>();
+            var cc = second.GetComponent<CharacterController>();
+            switch (mode)
+            {
+                case "delete-one-clean":
+                    Object.DestroyImmediate(first.GetComponent<CanvasRenderer>());
+                    break;
+                case "delete-one-edit-survivor":
+                    Object.DestroyImmediate(first.GetComponent<CanvasRenderer>());
+                    survivingCr.cullTransparentMesh = true;
+                    break;
+                case "reorder":
+                    second.transform.SetAsFirstSibling();
+                    break;
+                case "toggle-collider-enabled":
+                    cc.enabled = false;
+                    break;
+            }
+            Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(scene.Handle)));
+            Assert.NotNull(scene.EditModeSnapshot);
+            play.Enter(() => File.ReadAllText(play.File(Relative)));
+            bool shouldReload = mode != "delete-one-edit-survivor";
+            Assert.Equal(shouldReload, second == null);
+            if (mode == "delete-one-edit-survivor")
+                Assert.True(survivingCr.cullTransparentMesh);
+            else if (mode == "toggle-collider-enabled")
+            {
+                var reloadedSecond = GameObject.Find("Second");
+                Assert.NotNull(reloadedSecond);
+                Assert.False(reloadedSecond.GetComponent<CharacterController>().enabled);
+            }
+        }
+
+        [Fact]
+        public void RenderSettingsUnownedInheritedAdditiveAndResetToUntitled()
+        {
+            const string PathA = "Assets/Scenes/OwnedA.unity";
+            const string PathB = "Assets/Scenes/UnownedB.unity";
+            const string PathC = "Assets/Scenes/ResetUntitled.unity";
+            const string OwnedAYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: OwnedRoot
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+";
+            // 1. Inherited non-default fog=true before NewScene(Single) + SaveScene (writes m_Fog: 0)
+            //    must NOT be silently overwritten by reload.
+            using (var assets = AssetDatabase.ListForTests("[]"))
+            using (var scenes = new Unbound.Tests.LightProbesTests.Scenes())
+            using (var play = new PlayEntry())
+            {
+                RenderSettings.fog = true;
+                var created = UnityEditor.SceneManagement.EditorSceneManager.NewScene(
+                    UnityEditor.SceneManagement.NewSceneSetup.EmptyScene,
+                    UnityEditor.SceneManagement.NewSceneMode.Single);
+                try
+                {
+                    new GameObject("InheritedFogRoot");
+                    Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(created, PathB));
+                    Assert.Contains("m_Fog: 0", File.ReadAllText(play.File(PathB)));
+                    var oldGo = created.Data.Roots[0];
+                    play.Enter(() => File.ReadAllText(play.File(PathB)));
+                    Assert.False(oldGo == null);
+                    Assert.True(RenderSettings.fog);
+                }
+                finally
+                {
+                    RenderSettings.fog = false;
+                    foreach (var root in created.Data.Roots.ToArray())
+                        if (root != null) Object.DestroyImmediate(root);
+                    SceneRegistry.Forget(created.Data);
+                }
+            }
+
+            // 2. Active owned Scene A + additive unowned Scene B saved: editing fog and saving A
+            //    must still cleanly reload both A and B (non-active B's RenderSettings do not take effect).
+            using (var assets = AssetDatabase.ListForTests("[]"))
+            using (var scenes = new Unbound.Tests.LightProbesTests.Scenes())
+            using (var play = new PlayEntry())
+            {
+                RenderSettings.fog = false;
+                File.WriteAllText(play.File(PathA), OwnedAYaml);
+                File.WriteAllText(play.File(PathB), NoRenderSettingsYaml);
+                var sceneA = scenes.Loaded("OwnedA", PathA);
+                SceneRegistry.Active = sceneA;
+                SceneLoader.LoadPrepared(sceneA, UnityYaml.Parse(OwnedAYaml));
+                var sceneB = scenes.Loaded("UnownedB", PathB);
+                SceneLoader.LoadPrepared(sceneB, UnityYaml.Parse(NoRenderSettingsYaml));
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(sceneB.Handle)));
+                RenderSettings.fog = true;
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(sceneA.Handle)));
+                var oldA = sceneA.Roots[0];
+                var oldB = sceneB.Roots[0];
+                play.Enter(path => File.ReadAllText(play.File(path)));
+                Assert.True(oldA == null);
+                Assert.True(oldB == null);
+                Assert.True(RenderSettings.fog);
+                RenderSettings.fog = false;
+            }
+
+            // 3. ResetToUntitled() records the unowned baseline so saving the new untitled scene
+            //    with default RenderSettings reloads cleanly.
+            using (var assets = AssetDatabase.ListForTests("[]"))
+            using (var scenes = new Unbound.Tests.LightProbesTests.Scenes())
+            using (var play = new PlayEntry())
+            {
+                RenderSettings.fog = false;
+                SceneRegistry.ResetToUntitled();
+                var untitled = SceneRegistry.Active;
+                try
+                {
+                    new GameObject("AfterResetRoot");
+                    Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(untitled.Handle), PathC));
+                    var oldGo = untitled.Roots[0];
+                    play.Enter(() => File.ReadAllText(play.File(PathC)));
+                    Assert.True(oldGo == null);
+                }
+                finally
+                {
+                    foreach (var root in untitled.Roots.ToArray())
+                        if (root != null) Object.DestroyImmediate(root);
+                    SceneRegistry.Forget(untitled);
+                }
+            }
+        }
+
+        [Fact]
+        public void CompositeCollider2DSynchronousPathCountAndTilemapPreviewDoNotBlockCleanReload()
+        {
+            const string Relative = "Assets/Scenes/SyncCompositeTilemap.unity";
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  - component: {fileID: 103}
+  - component: {fileID: 104}
+  m_Name: CompObj
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!50 &102
+Rigidbody2D:
+  m_GameObject: {fileID: 100}
+  m_BodyType: 2
+--- !u!66 &103
+CompositeCollider2D:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_GenerationType: 0
+--- !u!61 &104
+BoxCollider2D:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+  m_CompositeOperation: 1
+--- !u!1 &200
+GameObject:
+  m_Component:
+  - component: {fileID: 201}
+  - component: {fileID: 202}
+  - component: {fileID: 203}
+  m_Name: MapObj
+  m_IsActive: 1
+--- !u!4 &201
+Transform:
+  m_GameObject: {fileID: 200}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!156049354 &202
+Grid:
+  m_GameObject: {fileID: 200}
+  m_Enabled: 1
+--- !u!1839735485 &203
+Tilemap:
+  m_GameObject: {fileID: 200}
+  m_Enabled: 1
+  m_Tiles: []
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            File.WriteAllText(play.File(Relative), SceneYaml);
+            var scene = scenes.Loaded("SyncCompositeTilemap", Relative);
+            SceneRegistry.Active = scene;
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+            var compGo = scene.Roots[0];
+            var mapGo = scene.Roots[1];
+            var comp = compGo.GetComponent<CompositeCollider2D>();
+            var map = mapGo.GetComponent<UnityEngine.Tilemaps.Tilemap>();
+            // Reading pathCount in Synchronous mode generates cached paths without authoring a scene edit.
+            Assert.True(comp.pathCount >= 0);
+            // Setting an Editor preview tile mutates m_PreviewCells only (transient Editor brush preview).
+            var tile = ScriptableObject.CreateInstance<UnityEngine.Tilemaps.Tile>();
+            try
+            {
+                map.SetEditorPreviewTile(Vector3Int.zero, tile);
+                play.Enter(() => SceneYaml);
+                Assert.True(play.Reloaded);
+                Assert.True(compGo == null);
+                Assert.True(mapGo == null);
+            }
+            finally
+            {
+                Object.DestroyImmediate(tile);
+            }
         }
     }
 }

@@ -38,10 +38,10 @@ namespace Unbound.Runtime
         /// <summary>The file ids of the stripped documents standing for prefab instances'
         /// GameObjects in the scene's file (a component added to one names it).</summary>
         internal readonly Dictionary<Object, long> StrippedIds = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
-        /// <summary>SHA-256 digest of the scene's serialized Edit-mode hierarchy and component
+        /// <summary>Snapshot of the scene's serialized Edit-mode hierarchy and component
         /// state when opened or last saved, so <see cref="EditorSession"/> detects unmarked
         /// in-memory Edit-mode mutations before reloading from disk.</summary>
-        internal byte[] EditModeSnapshot;
+        internal EditorSession.EditModeSnapshot EditModeSnapshot;
         /// <summary>The scene's Lighting Settings (its LightmapSettings' m_LightingSettings, or
         /// what UnityEditor.Lightmapping assigned since); null: none.</summary>
         internal LightingSettings LightingSettings;
@@ -223,6 +223,8 @@ namespace Unbound.Runtime
                 Active.IsLoaded = true;
                 Active.LoadingState = Scene.LoadingState.Loaded;
                 Loaded.Add(Active);
+                if (!UnityEditor.EditorApplication.isPlaying && Compat.SceneFileInstanceIdsMeasured)
+                    RenderSettings.RefreshBaseline(Active);
             }
             return Active;
         }
