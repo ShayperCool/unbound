@@ -703,10 +703,13 @@ fn builtin_removed_paths(project: &Project) -> Json {
 
 /// `m_SortingLayers` of TagManager.asset: names and unique ids, in order.
 fn sorting_layers(project: &Project) -> Vec<Json> {
-    let Some(tags) = read_settings(project, "TagManager.asset") else {
+    let Ok(Some(tags)) =
+        unbound_project::settings::read_tag_manager(&project.root, Some(project.version))
+    else {
         return vec![json!({ "name": "Default", "id": 0 })];
     };
     let layers: Vec<Json> = tags
+        .body
         .get("m_SortingLayers")
         .and_then(Value::as_seq)
         .unwrap_or_default()
@@ -738,17 +741,21 @@ fn project_tags(project: &Project) -> Vec<String> {
 
 /// The rendering layer names (TagManager's `m_RenderingLayers`; undefined layers empty).
 fn rendering_layers(project: &Project) -> Vec<String> {
-    let layers: Vec<String> = read_settings(project, "TagManager.asset")
-        .and_then(|t| {
-            t.get("m_RenderingLayers")
-                .and_then(Value::as_seq)
-                .map(|seq| {
-                    seq.iter()
-                        .map(|v| v.as_str().unwrap_or("").to_string())
-                        .collect()
-                })
-        })
-        .unwrap_or_default();
+    let layers: Vec<String> =
+        unbound_project::settings::read_tag_manager(&project.root, Some(project.version))
+            .ok()
+            .flatten()
+            .and_then(|t| {
+                t.body
+                    .get("m_RenderingLayers")
+                    .and_then(Value::as_seq)
+                    .map(|seq| {
+                        seq.iter()
+                            .map(|v| v.as_str().unwrap_or("").to_string())
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
     if layers.is_empty() {
         vec!["Default".to_string()]
     } else {

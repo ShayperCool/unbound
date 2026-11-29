@@ -127,36 +127,48 @@ fn reads_a_meta_file() {
 }
 
 #[test]
-fn comment_markers_in_scalar_continuations_are_kept() {
-    let text = "# heading\nitems:\n- 'Hash\n\n    #Tail'\n- next\ntext: |\n  # literal\n# separator\nflow: [\n  # between values\n  'part\n    # detail', end]\nlast: done\n";
+fn ordinary_documents_skip_comments_in_flow_and_below_block_indentation() {
+    let text = "flow: [can't,\n  # owner's note\n  won't]\ntext: |\n    content\n  # layout note\nother: true\n";
     let value = parse_value(text).unwrap();
-    let items = value.get("items").unwrap().as_seq().unwrap();
-    assert_eq!(items[0].as_str(), Some("Hash\n#Tail"));
-    assert_eq!(items[1].as_str(), Some("next"));
-    assert_eq!(value.get("text").unwrap().as_str(), Some("# literal\n"));
     let flow = value.get("flow").unwrap().as_seq().unwrap();
-    assert_eq!(flow[0].as_str(), Some("part # detail"));
-    assert_eq!(flow[1].as_str(), Some("end"));
-    assert_eq!(value.get("last").unwrap().as_str(), Some("done"));
+    assert_eq!(flow[0].as_str(), Some("can't"));
+    assert_eq!(flow[1].as_str(), Some("won't"));
+    assert_eq!(value.get("text").unwrap().as_str(), Some("content\n"));
+    assert_eq!(value.get("other").unwrap().as_bool(), Some(true));
 }
 
 #[test]
-fn string_documents_preserve_unquoted_literals() {
-    let text = "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  - wrapped\n    #tail\n  # comment\n  flow: [null, ~]\n";
-    let documents = super::parse_documents_with(text, true).unwrap();
+fn tag_manager_reads_literal_names_and_emitted_hash_continuations() {
+    let first = "a".repeat(76);
+    let second = "b".repeat(77);
+    let edge = "c".repeat(75);
+    let text = format!(
+        "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  - Ordinary\n   # layout\n    # another comment\n  - '{first}\n\n    #quoted'\n  - {first}\n    {second}\n    #tail\n  - {edge}\n    # width\n  - {first}\n\n    # separated\n  layers: [null, ~]\n"
+    );
+    let documents = super::parse_documents_with(&text, true).unwrap();
     let body = &documents[0].body;
     let tags = body.get("tags").unwrap().as_seq().unwrap();
     assert_eq!(tags[0].as_str(), Some("null"));
     assert_eq!(tags[1].as_str(), Some("~"));
     assert_eq!(tags[2], Value::Null);
-    assert_eq!(tags[3].as_str(), Some("wrapped #tail"));
-    let flow = body.get("flow").unwrap().as_seq().unwrap();
-    assert_eq!(flow, &tags[..2]);
+    assert_eq!(tags[3].as_str(), Some("Ordinary"));
+    assert_eq!(tags[4], Value::Scalar(format!("{first}\n#quoted")));
+    assert_eq!(tags[5], Value::Scalar(format!("{first} {second} #tail")));
+    assert_eq!(tags[6].as_str(), Some(edge.as_str()));
+    assert_eq!(tags[7].as_str(), Some(first.as_str()));
+    assert_eq!(body.get("layers").unwrap().as_seq().unwrap(), &tags[..2]);
+}
 
-    let ordinary = parse_documents(text).unwrap();
-    let ordinary_tags = ordinary[0].body.get("tags").unwrap().as_seq().unwrap();
-    assert_eq!(&ordinary_tags[..3], &[const { Value::Null }; 3]);
-    assert_eq!(ordinary_tags[3].as_str(), Some("wrapped"));
+#[test]
+fn tag_manager_strings_leave_generic_nulls_and_comments_intact() {
+    let line = "a".repeat(76);
+    let text = format!(
+        "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  - {line}\n    #tail\n"
+    );
+    let ordinary = parse_documents(&text).unwrap();
+    let tags = ordinary[0].body.get("tags").unwrap().as_seq().unwrap();
+    assert_eq!(&tags[..3], &[const { Value::Null }; 3]);
+    assert_eq!(tags[3].as_str(), Some(line.as_str()));
 }
 
 #[test]

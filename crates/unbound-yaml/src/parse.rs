@@ -9,15 +9,12 @@ struct Line<'a> {
     indent: usize,
     text: &'a str,
     number: usize,
+    comment: bool,
 }
 
 impl Line<'_> {
     fn is_blank(&self) -> bool {
         self.text.is_empty()
-    }
-
-    fn is_comment(&self) -> bool {
-        self.text.starts_with('#')
     }
 
     fn is_seq_item(&self) -> bool {
@@ -28,35 +25,40 @@ impl Line<'_> {
 pub(crate) struct Parser<'a> {
     lines: Vec<Line<'a>>,
     pos: usize,
-    literal_strings: bool,
+    tag_manager_strings: bool,
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(text: &'a str, first_line: usize, literal_strings: bool) -> Self {
+    pub(crate) fn new(text: &'a str, first_line: usize, tag_manager_strings: bool) -> Self {
         let lines = text
             .split('\n')
             .enumerate()
-            .map(|(i, raw)| {
+            .filter_map(|(i, raw)| {
                 let raw = raw.strip_suffix('\r').unwrap_or(raw);
                 let trimmed = raw.trim_start_matches(' ');
+                let comment = trimmed.starts_with('#');
+                if !tag_manager_strings && comment {
+                    return None;
+                }
                 let text = trimmed.trim_end();
-                Line {
+                Some(Line {
                     indent: raw.len() - trimmed.len(),
                     text,
                     number: first_line + i,
-                }
+                    comment,
+                })
             })
             .collect();
         Self {
             lines,
             pos: 0,
-            literal_strings,
+            tag_manager_strings,
         }
     }
 
     fn peek_content(&mut self) -> Option<Line<'a>> {
         while let Some(line) = self.lines.get(self.pos) {
-            if !line.is_blank() && !line.is_comment() {
+            if !line.is_blank() && !line.comment {
                 return Some(*line);
             }
             self.pos += 1;
@@ -75,7 +77,7 @@ impl<'a> Parser<'a> {
         if line.text.starts_with('{') || line.text.starts_with('[') {
             // A flow collection standing alone (a document that is just `{...}`).
             self.pos += 1;
-            return self.parse_inline(line.text, line.indent.saturating_sub(1), line.number);
+            return self.parse_inline(line.text, line.indent.saturating_sub(1), line.number, None);
         }
         if line.is_seq_item() {
             self.parse_seq(line.indent)
@@ -110,7 +112,7 @@ impl<'a> Parser<'a> {
                     _ => Value::Null,
                 }
             } else {
-                self.parse_inline(rest, indent, line.number)?
+                self.parse_inline(rest, indent, line.number, None)?
             };
             map.0.push((key, value));
         }
@@ -136,12 +138,13 @@ impl<'a> Parser<'a> {
                 self.lines[self.pos] = Line {
                     indent: column,
                     text: content,
-                    number: line.number,
+                    ..line
                 };
                 self.parse_block(column)?
             } else {
                 self.pos += 1;
-                self.parse_inline(content, indent, line.number)?
+                let sequence_column = self.tag_manager_strings.then_some(column + 1);
+                self.parse_inline(content, indent, line.number, sequence_column)?
             };
             items.push(item);
         }
@@ -155,15 +158,16 @@ impl<'a> Parser<'a> {
         rest: &'a str,
         parent_indent: usize,
         number: usize,
+        sequence_column: Option<usize>,
     ) -> Result<Value> {
         match rest.as_bytes()[0] {
             b'{' | b'[' => {
                 let mut text = rest.to_string();
-                while let Some(quoted) = flow_continuation(&text) {
+                while !flow_balanced(&text) {
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
-                    if quoted || !next.is_comment() {
+                    if !next.comment {
                         text.push(' ');
                         text.push_str(next.text);
                     }
@@ -173,7 +177,7 @@ impl<'a> Parser<'a> {
                     chars: text.as_bytes(),
                     pos: 0,
                     text: &text,
-                    literal_strings: self.literal_strings,
+                    literal_strings: self.tag_manager_strings,
                 };
                 let value = flow.value()?;
                 Ok(value)
@@ -197,9 +201,19 @@ impl<'a> Parser<'a> {
                 let mut value = rest.to_string();
                 let mut pending_breaks = 0;
                 let mut lookahead = self.pos;
+                let mut previous = rest;
+                let mut previous_number = number;
+                let mut column = sequence_column;
                 while let Some(next) = self.lines.get(lookahead) {
-                    if next.is_comment() && (!self.literal_strings || next.indent <= parent_indent)
-                    {
+                    // TagManager's block sequence emitter wraps at a space after column 80.
+                    let wrapped_hash = next.comment
+                        && column.is_some_and(|start| {
+                            next.indent == parent_indent + 2
+                                && pending_breaks == 0
+                                && next.number == previous_number + 1
+                                && start + previous.encode_utf16().count() > 80
+                        });
+                    if next.comment && !wrapped_hash {
                         lookahead += 1;
                         continue;
                     }
@@ -217,11 +231,14 @@ impl<'a> Parser<'a> {
                         value.push(' ');
                     }
                     value.push_str(next.text);
+                    previous = next.text;
+                    previous_number = next.number;
+                    column = column.map(|_| next.indent);
                     pending_breaks = 0;
                     lookahead += 1;
                     self.pos = lookahead;
                 }
-                Ok(scalar_or_null(value, self.literal_strings))
+                Ok(scalar_or_null(value, self.tag_manager_strings))
             }
         }
     }
@@ -233,6 +250,10 @@ impl<'a> Parser<'a> {
         let mut lines = Vec::new();
         let mut content_indent = None;
         while let Some(next) = self.lines.get(self.pos) {
+            if next.comment {
+                self.pos += 1;
+                continue;
+            }
             if !next.is_blank() && next.indent <= parent_indent {
                 break;
             }
@@ -315,8 +336,7 @@ fn starts_block_map(content: &str) -> bool {
     }
 }
 
-// Whether an unfinished flow collection needs more lines and is inside a quoted scalar.
-fn flow_continuation(text: &str) -> Option<bool> {
+fn flow_balanced(text: &str) -> bool {
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
     let bytes = text.as_bytes();
@@ -342,7 +362,7 @@ fn flow_continuation(text: &str) -> Option<bool> {
         }
         i += 1;
     }
-    (depth > 0 || quote.is_some()).then_some(quote.is_some())
+    depth <= 0 && quote.is_none()
 }
 
 fn quoted_closed(text: &str, quote: u8) -> bool {

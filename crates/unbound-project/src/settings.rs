@@ -1,7 +1,7 @@
 //! What the project's `ProjectSettings/` says that matters before content loads.
 use anyhow::{Context, Result};
 use std::{collections::BTreeMap, path::Path};
-use unbound_compat::InputHandling;
+use unbound_compat::{InputHandling, MeasuredFamily, UnityVersion};
 use unbound_yaml::{Document, Guid, Value};
 
 /// Writes `ProjectSettings/InputManager.asset` as the Editor does when it opens a project that
@@ -341,6 +341,16 @@ fn first_document(path: &Path) -> Result<Option<Document>> {
     first_document_with(path, unbound_yaml::reads::read_documents)
 }
 
+/// Read the same TagManager document for startup registries and settings diagnostics.
+pub fn read_tag_manager(project: &Path, version: Option<UnityVersion>) -> Result<Option<Document>> {
+    let path = project.join("ProjectSettings/TagManager.asset");
+    if version.and_then(|version| version.measured_family()) == Some(MeasuredFamily::Unity6000_0) {
+        first_document_with(&path, unbound_yaml::reads::read_tag_manager_documents)
+    } else {
+        first_document(&path)
+    }
+}
+
 fn first_document_with(
     path: &Path,
     read: fn(&Path) -> Result<Vec<Document>>,
@@ -562,10 +572,7 @@ impl Settings {
                 }
             }
         }
-        if let Some(tags) = first_document_with(
-            &dir.join("TagManager.asset"),
-            unbound_yaml::reads::read_documents_with_literal_strings,
-        )? {
+        if let Some(tags) = read_tag_manager(project, settings.unity_version)? {
             settings.tags = string_list(tags.body.get("tags"));
             settings.layers = string_list(tags.body.get("layers"));
         }
@@ -915,6 +922,30 @@ mod tests {
         let settings = Settings::read(&dir).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(settings.sprite_packer_mode, 5);
+    }
+
+    #[test]
+    fn tag_manager_names_follow_the_measured_family() {
+        let project =
+            std::env::temp_dir().join(format!("unbound-tag-manager-{}", std::process::id()));
+        let dir = project.join("ProjectSettings");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("TagManager.asset"),
+            "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  layers:\n  - ~\n",
+        )
+        .unwrap();
+        for (release, tag, layer) in [("6000.0.0f1", "null", "~"), ("6000.3.0f1", "", "")] {
+            std::fs::write(
+                dir.join("ProjectVersion.txt"),
+                format!("m_EditorVersion: {release}\n"),
+            )
+            .unwrap();
+            let settings = Settings::read(&project).unwrap();
+            assert_eq!(settings.tags, [tag]);
+            assert_eq!(settings.layers, [layer]);
+        }
+        std::fs::remove_dir_all(&project).ok();
     }
 
     fn with_orientation(default_orientation: i64, autorotate: [bool; 4]) -> Settings {
