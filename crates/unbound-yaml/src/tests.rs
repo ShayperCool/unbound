@@ -430,6 +430,9 @@ fn tag_manager_tabbed_block_preserves_slots_and_stops_at_shallow_boundaries() {
         ("  \n", true, false),
         ("\t\n", false, false),
         ("  # boundary\n", false, false),
+        ("   # boundary\n", false, false),
+        ("  \t# boundary\n", false, false),
+        ("  Boundary words\n", false, false),
     ] {
         let text = format!(
             concat!(
@@ -450,6 +453,36 @@ fn tag_manager_tabbed_block_preserves_slots_and_stops_at_shallow_boundaries() {
             assert_eq!(rendering.last().and_then(Value::as_str), Some("Tail"));
         }
         assert_eq!(body.get("tags").is_some(), keeps_tail);
+    }
+}
+
+#[test]
+fn tag_manager_tabbed_block_counts_quoted_and_terminal_delimiters() {
+    for (header, slots, keeps_tail) in [
+        ("| # Mark: \"Quoted: Text\":\tcomment", 2, true),
+        ("| # Marker:\t", 1, false),
+        ("| # Marker:\tcomment:", 2, false),
+        ("| # Marker:\tcomment: ", 2, false),
+    ] {
+        let text = format!(
+            "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n  - {header}\n    Body\n  - Tail\n",
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let rendering = documents[0].body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+        assert!(rendering[1..=slots].iter().all(|value| *value == Value::Null));
+        assert_eq!(rendering.len(), 1 + slots + usize::from(keeps_tail));
+    }
+}
+
+#[test]
+fn tag_manager_tabbed_block_blank_slot_requires_a_line_break() {
+    for (end, slot_count) in [("\n  ", 2), ("\n  \n", 3), ("\n\n", 3), ("\n", 2), ("", 2)] {
+        let text = format!(
+            "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n  - | # Marker:\tcomment\n    Body{end}",
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let rendering = documents[0].body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+        assert_eq!(rendering.len(), slot_count);
     }
 }
 

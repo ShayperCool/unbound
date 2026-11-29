@@ -171,6 +171,7 @@ namespace Unbound.Runtime
             internal int Indent;
             internal int EmptyLinesBefore;
             internal bool TrailingBlankLine;
+            internal bool UnterminatedLine;
             internal string Text;
         }
 
@@ -222,8 +223,11 @@ namespace Unbound.Runtime
                     emptyLines = 0;
                 }
             }
-            if (emptyLines > 1 && lines.Count > 0)
-                lines[^1].TrailingBlankLine = true;
+            if (lines.Count > 0)
+            {
+                lines[^1].TrailingBlankLine = emptyLines > 1;
+                lines[^1].UnterminatedLine = !text.EndsWith('\n');
+            }
             int at = 0;
             while (at < lines.Count)
             {
@@ -739,14 +743,13 @@ namespace Unbound.Runtime
                         continue;
                     }
                 }
-                if (tagManagerScalars && (rest[0] is '|' or '>') && rest.Contains(":\t", StringComparison.Ordinal))
+                if (tagManagerScalars && (rest[0] is '|' or '>') && TryReadTabbedBlockHeader(rest, out int slots, out bool terminal))
                 {
-                    for (int i = 0; i + 1 < rest.Length; i++)
-                    {
-                        if (rest[i] == ':' && rest[i + 1] is ' ' or '\t')
-                            seq.Items.Add(YText.Scalar(""));
-                    }
-                    if (DiscardTabbedBlockBody(lines, ref at, indent))
+                    if (terminal)
+                        DiscardTagManagerBody(lines, ref at);
+                    else if (DiscardTabbedBlockBody(lines, ref at, indent))
+                        slots++;
+                    for (int i = 0; i < slots; i++)
                         seq.Items.Add(YText.Scalar(""));
                     continue;
                 }
@@ -775,24 +778,64 @@ namespace Unbound.Runtime
             return seq;
         }
 
+        // Count structural delimiters in a tabbed block header and detect an absent final value.
+        static bool TryReadTabbedBlockHeader(string header, out int slots, out bool terminal)
+        {
+            slots = 0;
+            terminal = false;
+            if (!header.Contains(":\t", StringComparison.Ordinal)) return false;
+            bool hasTab = false;
+            int at = 0;
+            while (at < header.Length)
+            {
+                if (header[at++] != ':' || (at < header.Length && header[at] is not (' ' or '\t'))) continue;
+                slots++;
+                hasTab |= at < header.Length && header[at] == '\t';
+                while (at < header.Length && header[at] is ' ' or '\t') at++;
+                if (at == header.Length)
+                {
+                    terminal = true;
+                    break;
+                }
+                if (header[at] is '\'' or '"')
+                {
+                    int closing = ClosingQuote(header, at + 1, header[at]);
+                    if (closing < 0) break;
+                    at = closing + 1;
+                }
+            }
+            return hasTab;
+        }
+
+        static void DiscardTagManagerBody(List<Line> lines, ref int at)
+        {
+            while (at < lines.Count && !DocumentMarker(lines[at]))
+                at++;
+        }
+
         // Return whether a shallow whitespace boundary contributes an additional empty slot.
         static bool DiscardTabbedBlockBody(List<Line> lines, ref int at, int indent)
         {
+            int? bodyIndent = null;
             while (at < lines.Count)
             {
                 var line = lines[at];
-                if (line.EmptyLinesBefore == 0 && line.Indent > indent)
+                var text = line.Text.AsSpan().TrimStart(" \t");
+                if (line.EmptyLinesBefore == 0)
                 {
-                    at++;
-                    continue;
+                    if (line.Indent > indent && line.Indent >= (bodyIndent ?? line.Indent))
+                    {
+                        if (!text.IsEmpty) bodyIndent ??= line.Indent;
+                        at++;
+                        continue;
+                    }
+                    if (line.Indent <= indent && !text.IsEmpty && text[0] != '#'
+                        && (DocumentMarker(line) || IsItem(line.Text) || KeyEnd(line.Text, tagManager: true) >= 0))
+                        return false;
                 }
-                bool whitespace = line.Text.AsSpan().Trim(" \t").IsEmpty;
-                if (line.EmptyLinesBefore == 0 && !whitespace && !line.Text.StartsWith('#'))
-                    return false;
-
-                bool blankSlot = line.EmptyLinesBefore > 0 || (whitespace && !line.Text.Contains('\t'));
-                while (at < lines.Count && !DocumentMarker(lines[at]))
-                    at++;
+                bool blankSlot = line.EmptyLinesBefore > 0
+                    || (!line.UnterminatedLine && line.Text.AsSpan().Trim(' ').IsEmpty);
+                DiscardTagManagerBody(lines, ref at);
                 return blankSlot;
             }
             return lines[^1].TrailingBlankLine;
