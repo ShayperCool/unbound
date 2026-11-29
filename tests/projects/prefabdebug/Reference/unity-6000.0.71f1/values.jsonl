@@ -1,0 +1,68 @@
+{"k":"dbg.warn4.found","v":"true"}
+{"k":"dbg.buildErr.found","v":"true"}
+{"k":"dbg.warn4.call","v":"Warning|hello warn|hasStack=False"}
+{"k":"dbg.warn4.emptyFile","v":"Warning|warn no file|hasStack=False"}
+{"k":"dbg.buildErr.call","v":"Error|build fail|hasStack=False"}
+{"k":"dbg.buildErr.emptyFile","v":"Error|build no file|hasStack=False"}
+{"k":"undo.sib.null","v":"ERR:ArgumentNullException"}
+{"k":"undo.sib.after0","v":"C,A,B|idx=0|group=Move C First"}
+{"k":"undo.sib.afterClampHi","v":"C,B,A|idx=2|group=Move A ClampHi"}
+{"k":"undo.sib.afterClampLo","v":"C,A,B|idx=2|group=Move B ClampLo"}
+{"k":"undo.sib.records","v":"Move C First,Move A ClampHi,Move B ClampLo|"}
+{"k":"undo.sib.undo1","v":"C,B,A"}
+{"k":"undo.sib.undo2","v":"C,A,B"}
+{"k":"undo.sib.undo3","v":"A,B,C"}
+{"k":"undo.sib.redo1","v":"C,A,B"}
+{"k":"undo.sib.redo2","v":"C,B,A"}
+{"k":"undo.sib.redo3","v":"C,A,B"}
+{"k":"undo.sib.root","v":"moved=True|restored=True"}
+{"k":"pf.styles.found","v":"true"}
+{"k":"pf.styles.goIcon","v":"d_GameObject Icon|256x256"}
+{"k":"pf.styles.pfIcon","v":"d_Prefab Icon|128x128"}
+{"k":"pf.icon.null","v":"ERR:ArgumentNullException"}
+{"k":"pf.icon.plain","v":"d_GameObject Icon|256x256"}
+{"k":"pf.icon.leafAsset","v":"d_GameObject Icon|256x256"}
+{"k":"pf.icon.instLeaf","v":"d_Prefab Icon|128x128"}
+{"k":"pf.icon.instLeafChild","v":"d_GameObject Icon|256x256"}
+{"k":"pf.icon.instVar","v":"d_PrefabVariant Icon|256x256"}
+{"k":"pf.icon.nestedMid","v":"d_Prefab Icon|128x128"}
+{"k":"pf.cyclic.found","v":"true"}
+{"k":"pf.cyclic.plainTarget","v":"False"}
+{"k":"pf.cyclic.plainAdded","v":"False"}
+{"k":"pf.cyclic.self","v":"True"}
+{"k":"pf.cyclic.unrelated","v":"False"}
+{"k":"pf.cyclic.directYes","v":"True"}
+{"k":"pf.cyclic.directNo","v":"False"}
+{"k":"pf.cyclic.transYes","v":"True"}
+{"k":"pf.cyclic.transNo","v":"False"}
+{"k":"pf.cyclic.varYes","v":"True"}
+{"k":"pf.cyclic.varNo","v":"False"}
+{"k":"pf.cyclic.childTarget","v":"True"}
+{"k":"pf.cyclic.childAdded","v":"True"}
+{"k":"pf.cyclic.compTarget","v":"True"}
+{"k":"pf.hasOv.null","v":"False"}
+{"k":"pf.hasOv.plain","v":"False"}
+{"k":"pf.hasOv.asset","v":"False"}
+{"k":"pf.hasOv.freshFalse","v":"false"}
+{"k":"pf.hasOv.freshTrue","v":"true"}
+{"k":"pf.hasOv.child","v":"False"}
+{"k":"pf.hasOv.propModFalse","v":"true"}
+{"k":"pf.hasOv.propModTrue","v":"true"}
+{"k":"pf.hasOv.addGoFalse","v":"true"}
+{"k":"pf.hasOv.addGoTrue","v":"true"}
+{"k":"pf.hasOv.addCompFalse","v":"true"}
+{"k":"pf.hasOv.remCompFalse","v":"true"}
+{"k":"pf.unpack.null","v":"ERR:ArgumentNullException"}
+{"k":"pf.unpack.plain","v":"ERR:ArgumentException"}
+{"k":"pf.unpack.asset","v":"ERR:ArgumentException"}
+{"k":"pf.unpack.nonRoot","v":"ERR:ArgumentException"}
+{"k":"pf.unpack.outer.roots","v":"NestedMid"}
+{"k":"pf.unpack.outer.state","v":"topPart=False|midPart=True|midOutermost=True|leafPart=True|leafOutermost=False"}
+{"k":"pf.unpack.outer.events","v":"unpacking:Top:OutermostRoot:part=True;unpacked:Top:OutermostRoot:part=False"}
+{"k":"pf.unpack.comp.roots","v":""}
+{"k":"pf.unpack.comp.state","v":"topPart=False|midPart=False|leafPart=False|leafMarkerPart=False"}
+{"k":"pf.unpack.comp.events","v":"unpacking:Top:Completely:part=True;unpacked:Top:Completely:part=False"}
+{"k":"pf.unpack.var.state","v":"part=True|val=20"}
+{"k":"pf.unpack.var.events","v":"unpacking:LeafVariant:OutermostRoot:part=True;unpacked:LeafVariant:OutermostRoot:part=True"}
+{"k":"pf.unpackAll.state","v":"u1=False|u2=False"}
+{"k":"complete","v":true}

@@ -376,6 +376,18 @@ namespace UnityEditor
             SceneManager.MoveGameObjectToScene(go, scene);
         }
 
+        /// <summary>Moves <paramref name="transform"/> to <paramref name="siblingIndex"/> and records
+        /// an undoable sibling-order operation (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/prefabdebug undo.sib.*).</summary>
+        public static void SetSiblingIndex(Transform transform, int siblingIndex, string name)
+        {
+            if (transform == null) throw new ArgumentNullException(nameof(transform));
+            int before = transform.GetSiblingIndex();
+            transform.SetSiblingIndex(siblingIndex);
+            int after = transform.GetSiblingIndex();
+            Add(new SiblingIndexOperation { Target = transform, Before = before, After = after, Name = name });
+        }
+
         /// <summary>A selection change (the Editor records them as undoable).</summary>
         internal static void RecordSelection(int[] before, int beforeActive, int[] after, int afterActive)
         {
@@ -763,6 +775,24 @@ namespace UnityEditor
                 if (Target == null) return;
                 Target.SetParent(After, false);
                 State.Redo();
+            }
+
+            public override bool Concerns(Object o) => Target == o;
+        }
+
+        sealed class SiblingIndexOperation : Operation
+        {
+            public Transform Target;
+            public int Before, After;
+
+            public override void Undo()
+            {
+                if (Target != null) Target.SetSiblingIndex(Before);
+            }
+
+            public override void Redo()
+            {
+                if (Target != null) Target.SetSiblingIndex(After);
             }
 
             public override bool Concerns(Object o) => Target == o;

@@ -552,6 +552,143 @@ namespace UnityEditor
             return PrefabLinks.Of(GetOutermostPrefabInstanceRoot(prefabInstance))?.Instance;
         }
 
+        public static event Action<GameObject, PrefabUnpackMode> prefabInstanceUnpacking;
+        public static event Action<GameObject, PrefabUnpackMode> prefabInstanceUnpacked;
+
+        /// <summary>Unpacks an outermost prefab instance (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/prefabdebug pf.unpack.*).</summary>
+        public static void UnpackPrefabInstance(GameObject instanceRoot, PrefabUnpackMode unpackMode, InteractionMode action)
+        {
+            if (instanceRoot == null) throw new ArgumentNullException(nameof(instanceRoot));
+            if (!IsPartOfNonAssetPrefabInstance(instanceRoot))
+                throw new ArgumentException("UnpackPrefabInstance must be called with a Prefab instance.");
+            if (!IsOutermostPrefabInstanceRoot(instanceRoot))
+                throw new ArgumentException("UnpackPrefabInstance must be called with a root Prefab instance GameObject.");
+
+            if (action == InteractionMode.UserAction)
+            {
+                const string undoActionName = "Unpack Prefab instance";
+                Undo.RegisterFullObjectHierarchyUndo(instanceRoot, undoActionName);
+                var newRoots = UnpackPrefabInstanceAndReturnNewOutermostRoots(instanceRoot, unpackMode);
+                foreach (var newRoot in newRoots)
+                {
+                    var handle = GetPrefabInstanceHandle(newRoot);
+                    if (handle != null) Undo.RegisterCreatedObjectUndo(handle, undoActionName);
+                }
+                Undo.FlushUndoRecordObjects();
+            }
+            else
+            {
+                UnpackPrefabInstanceAndReturnNewOutermostRoots(instanceRoot, unpackMode);
+            }
+        }
+
+        /// <summary>Unpacks <paramref name="instanceRoot"/> and returns any newly outermost nested or
+        /// variant-base prefab instance roots (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/prefabdebug pf.unpack.*).</summary>
+        public static GameObject[] UnpackPrefabInstanceAndReturnNewOutermostRoots(GameObject instanceRoot, PrefabUnpackMode unpackMode)
+        {
+            if (instanceRoot == null) throw new ArgumentNullException(nameof(instanceRoot));
+            if (!IsPartOfNonAssetPrefabInstance(instanceRoot))
+                throw new ArgumentException("UnpackPrefabInstance must be called with a Prefab instance.");
+            if (!IsOutermostPrefabInstanceRoot(instanceRoot))
+                throw new ArgumentException("UnpackPrefabInstance must be called with a root Prefab instance GameObject.");
+
+            prefabInstanceUnpacking?.Invoke(instanceRoot, unpackMode);
+            if (instanceRoot == null)
+                throw new InvalidOperationException($"The input '{nameof(instanceRoot)}' was destroyed in the prefabInstanceUnpacking callback");
+
+            var newRoots = new List<GameObject>();
+            var outer = PrefabLinks.Of(instanceRoot)?.Instance;
+            if (outer != null)
+            {
+                if (unpackMode == PrefabUnpackMode.Completely)
+                {
+                    UnlinkHierarchyCompletely(instanceRoot.transform);
+                }
+                else
+                {
+                    var promoted = new Dictionary<PrefabInstanceData, PrefabInstanceData>(ReferenceEqualityComparer.Instance);
+                    UnpackOutermostWalk(instanceRoot.transform, outer, promoted, newRoots);
+                }
+            }
+
+            prefabInstanceUnpacked?.Invoke(instanceRoot, unpackMode);
+            return newRoots.ToArray();
+        }
+
+        public static void UnpackAllInstancesOfPrefab(GameObject prefabRoot, PrefabUnpackMode unpackMode, InteractionMode action)
+        {
+            foreach (var instance in FindAllInstancesOfPrefab(prefabRoot))
+                UnpackPrefabInstance(instance, unpackMode, action);
+        }
+
+        static void UnlinkHierarchyCompletely(Transform t)
+        {
+            var go = t.m_GameObject;
+            PrefabLinks.Unlink(go);
+            foreach (var c in go.m_Components)
+                if (c != null) PrefabLinks.Unlink(c);
+            for (int i = 0; i < t.m_Children.Count; i++)
+                UnlinkHierarchyCompletely(t.m_Children[i]);
+        }
+
+        static void UnpackOutermostWalk(Transform t, PrefabInstanceData outer,
+            Dictionary<PrefabInstanceData, PrefabInstanceData> promoted, List<GameObject> newRoots)
+        {
+            var go = t.m_GameObject;
+            var link = PrefabLinks.Of(go);
+            if (link != null && link.Instance == outer)
+            {
+                var src = PrefabLinks.Source(go);
+                var inner = PrefabLinks.Of(src);
+                if (inner?.Instance == null)
+                {
+                    PrefabLinks.Unlink(go);
+                    foreach (var c in go.m_Components)
+                        if (c != null && PrefabLinks.Of(c)?.Instance == outer)
+                            PrefabLinks.Unlink(c);
+                }
+                else
+                {
+                    if (!promoted.TryGetValue(inner.Instance, out var newInst))
+                    {
+                        newInst = new PrefabInstanceData
+                        {
+                            SourceGuid = inner.Instance.SourceGuid,
+                            SourceMissing = inner.Instance.SourceMissing,
+                            InstantiatedStamp = PrefabRecordTiming.Stamp,
+                        };
+                        promoted[inner.Instance] = newInst;
+                        newRoots.Add(go);
+                    }
+                    PrefabLinks.Set(go, new PrefabLink
+                    {
+                        SourceGuid = inner.SourceGuid,
+                        SourceFileId = inner.SourceFileId,
+                        Instance = newInst,
+                    });
+                    foreach (var c in go.m_Components)
+                    {
+                        if (c == null || PrefabLinks.Of(c)?.Instance != outer) continue;
+                        var cSrc = PrefabLinks.Source(c);
+                        var cInner = PrefabLinks.Of(cSrc);
+                        if (cInner != null && cInner.Instance == inner.Instance)
+                            PrefabLinks.Set(c, new PrefabLink
+                            {
+                                SourceGuid = cInner.SourceGuid,
+                                SourceFileId = cInner.SourceFileId,
+                                Instance = newInst,
+                            });
+                        else
+                            PrefabLinks.Unlink(c);
+                    }
+                }
+            }
+            for (int i = 0; i < t.m_Children.Count; i++)
+                UnpackOutermostWalk(t.m_Children[i], outer, promoted, newRoots);
+        }
+
         // ------------------------------------------------------------------ prefab assets and contents
 
         /// <summary>Writes a prefab asset Unbound loaded, after its objects were changed by script;
@@ -626,8 +763,13 @@ namespace UnityEditor
             success = false;
             var path = PrefabPath(instanceRoot, assetPath, connect: false);
             // Saving an instance takes its changes into its modifications (scenesave prefab-nested
-            // variant.before.mods, variant.after.mods).
-            PrefabInstances.Record(PrefabLinks.Of(instanceRoot)?.Instance);
+            // variant.before.mods, variant.after.mods; prefabdebug pf.unpack.var.state).
+            if (PrefabLinks.Of(instanceRoot)?.Instance is { } inst)
+            {
+                foreach (var o in PrefabInstances.ObjectsOf(inst))
+                    if (o is MonoBehaviour) PrefabRecords.Record(o);
+                PrefabInstances.Record(inst);
+            }
             var file = PrefabAssets.FileAt(path);
             var contents = PrefabContents.Of(instanceRoot);
             if (file == null)

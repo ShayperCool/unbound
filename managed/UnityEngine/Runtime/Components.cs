@@ -466,7 +466,7 @@ namespace Unbound.Runtime
             {
                 var list = t.m_Parent.m_Children;
                 list.Remove(t);
-                index = Math.Max(0, Math.Min(index, list.Count));
+                index = index < 0 || index > list.Count ? list.Count : index;
                 list.Insert(index, t);
                 Messaging.SendFast(t.m_Parent.m_GameObject, "OnTransformChildrenChanged");
             }
@@ -475,7 +475,7 @@ namespace Unbound.Runtime
                 var scene = SceneRegistry.Get(t.m_GameObject.m_Scene);
                 if (scene == null) return;
                 scene.Roots.Remove(t.m_GameObject);
-                index = Math.Max(0, Math.Min(index, scene.Roots.Count));
+                index = index < 0 || index > scene.Roots.Count ? scene.Roots.Count : index;
                 scene.Roots.Insert(index, t.m_GameObject);
             }
             t.OnHierarchyChanged();

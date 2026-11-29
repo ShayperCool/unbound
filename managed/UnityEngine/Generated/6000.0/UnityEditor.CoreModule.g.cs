@@ -17102,11 +17102,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public void LoadStateIntoHierarchy(global::UnityEditor.SceneHierarchyWindow hierarchy, global::UnityEditor.SceneManagement.Stage stage) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabStageHierarchyState.LoadStateIntoHierarchy"); }
         [global::Unbound.Stub] public PrefabStageHierarchyState() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabStageHierarchyState.ctor"); }
     }
-    public enum PrefabUnpackMode
-    {
-        OutermostRoot = 0,
-        Completely = 1,
-    }
     unsafe partial class PrefabUtility
     {
         internal const string kDummyPrefabStageRootObjectName = "Prefab Mode in Context";
@@ -17128,7 +17123,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static global::UnityEditor.PrefabUtility.InstanceOverridesInfo GetPrefabInstanceOverridesInfo_Internal(global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.GetPrefabInstanceOverridesInfo_Internal"); return default; }
         [global::Unbound.Stub] internal static bool HasApplicableObjectOverridesForTarget(global::UnityEngine.Object targetPrefab, global::UnityEngine.Object applyTarget, bool includeDefaultOverrides) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.HasApplicableObjectOverridesForTarget"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.GameObject FindNearestInstanceOfAsset(global::UnityEngine.Object componentOrGameObjectInstance, global::UnityEngine.Object prefab) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.FindNearestInstanceOfAsset"); return default; }
-        [global::Unbound.Stub] public static bool HasPrefabInstanceAnyOverrides(global::UnityEngine.GameObject instanceRoot, bool includeDefaultOverrides) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.HasPrefabInstanceAnyOverrides"); return default; }
         [global::System.Obsolete("InstantiateAttachedAsset is deprecated")] [global::Unbound.Stub] public static global::UnityEngine.Object InstantiateAttachedAsset(global::UnityEngine.Object targetObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.InstantiateAttachedAsset"); return default; }
         [global::System.Obsolete("MergeAllPrefabInstances is deprecated. Prefabs are merged automatically. There is no need to call this method.")] [global::Unbound.Stub] public static void MergeAllPrefabInstances(global::UnityEngine.Object targetObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.MergeAllPrefabInstances"); }
         [global::Unbound.Stub] public static void LoadPrefabContentsIntoPreviewScene(string prefabPath, global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.LoadPrefabContentsIntoPreviewScene"); }
@@ -17147,7 +17141,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static global::UnityEngine.GameObject GetOriginalSourceRootWhereGameObjectIsAdded(global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.GetOriginalSourceRootWhereGameObjectIsAdded"); return default; }
         [global::Unbound.Stub] public static bool IsDefaultOverride(global::UnityEditor.PropertyModification modification) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.IsDefaultOverride"); return default; }
         [global::Unbound.Stub] internal static bool IsDefaultOverridePropertyPath(string propertyPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.IsDefaultOverridePropertyPath"); return default; }
-        [global::Unbound.Stub] internal static bool CheckIfAddingPrefabWouldResultInCyclicNesting(global::UnityEngine.Object prefabAssetThatIsAddedTo, global::UnityEngine.Object prefabAssetThatWillBeAdded) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.CheckIfAddingPrefabWouldResultInCyclicNesting"); return default; }
         [global::Unbound.Stub] internal static bool WasCreatedAsPrefabInstancePlaceholderObject(global::UnityEngine.Object componentOrGameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.WasCreatedAsPrefabInstancePlaceholderObject"); return default; }
         [global::Unbound.Stub] internal static void ShowCyclicNestingWarningDialog() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.ShowCyclicNestingWarningDialog"); }
         [global::Unbound.Stub] internal static string GetVariantParentGUID(int prefabAssetInstanceID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.GetVariantParentGUID"); return default; }
@@ -17179,7 +17172,6 @@ namespace UnityEditor
         [global::System.Obsolete("The concept of disconnecting Prefab instances has been deprecated. This method always returns False.")] [global::Unbound.Stub] public static bool IsDisconnectedFromPrefabAsset(global::UnityEngine.Object componentOrGameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.IsDisconnectedFromPrefabAsset"); return default; }
         [global::System.Obsolete("The concept of disconnecting Prefab instances has been deprecated. This method does nothing.")] [global::Unbound.Stub] public static void DisconnectPrefabInstance(global::UnityEngine.Object targetObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.DisconnectPrefabInstance"); }
         [global::System.Obsolete("This method does nothing. Use PrefabUtility.RevertPrefabInstance.")] [global::Unbound.Stub] public static bool ReconnectToLastPrefab(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.ReconnectToLastPrefab"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Texture2D GetIconForGameObject(global::UnityEngine.GameObject gameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.GetIconForGameObject"); return default; }
         [global::System.Obsolete("The concept of creating a completely empty Prefab has been discontinued. You can however use SaveAsPrefabAsset with an empty GameObject.")] [global::Unbound.Stub] public static global::UnityEngine.Object CreateEmptyPrefab(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.CreateEmptyPrefab"); return default; }
         [global::Unbound.Stub] internal static void ValidatePath(global::UnityEngine.GameObject instanceRoot, string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.ValidatePath"); }
         [global::Unbound.Stub] internal static void ApplyPrefabInstance(global::UnityEngine.GameObject instance) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.ApplyPrefabInstance"); }
@@ -17201,9 +17193,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static bool PromptAndCheckoutPrefabIfNeeded(string[] assetPaths, global::UnityEditor.PrefabUtility.SaveVerb saveVerb) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.PromptAndCheckoutPrefabIfNeeded"); return default; }
         [global::Unbound.Stub] internal static void Internal_CallPrefabInstanceReverting(global::UnityEngine.GameObject instanceRoot) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.Internal_CallPrefabInstanceReverting"); }
         [global::Unbound.Stub] internal static void Internal_CallPrefabInstanceReverted(global::UnityEngine.GameObject instanceRoot) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.Internal_CallPrefabInstanceReverted"); }
-        [global::Unbound.Stub] public static void UnpackPrefabInstance(global::UnityEngine.GameObject instanceRoot, global::UnityEditor.PrefabUnpackMode unpackMode, global::UnityEditor.InteractionMode action) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.UnpackPrefabInstance"); }
-        [global::Unbound.Stub] public static global::UnityEngine.GameObject[] UnpackPrefabInstanceAndReturnNewOutermostRoots(global::UnityEngine.GameObject instanceRoot, global::UnityEditor.PrefabUnpackMode unpackMode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.UnpackPrefabInstanceAndReturnNewOutermostRoots"); return global::System.Array.Empty<global::UnityEngine.GameObject>(); }
-        [global::Unbound.Stub] public static void UnpackAllInstancesOfPrefab(global::UnityEngine.GameObject prefabRoot, global::UnityEditor.PrefabUnpackMode unpackMode, global::UnityEditor.InteractionMode action) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.UnpackAllInstancesOfPrefab"); }
         [global::Unbound.Stub] internal static global::System.Collections.Generic.List<global::UnityEngine.GameObject> FindGameObjectsWithInvalidComponent(global::UnityEngine.GameObject rootOfSearch) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.FindGameObjectsWithInvalidComponent"); return new global::System.Collections.Generic.List<global::UnityEngine.GameObject>(); }
         [global::Unbound.Stub] internal static bool HasInvalidComponent(global::UnityEngine.GameObject rootOfSearch) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.HasInvalidComponent"); return default; }
         [global::Unbound.Stub] internal static bool HasInvalidComponent(global::UnityEngine.Object componentOrGameObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.HasInvalidComponent"); return default; }
@@ -17239,14 +17228,6 @@ namespace UnityEditor
         public static event global::System.Action<global::UnityEngine.GameObject> prefabInstanceApplied { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.prefabInstanceApplied"); } [global::Unbound.Stub] remove { } }
         internal static event global::System.Action<global::UnityEngine.GameObject, string> savingPrefab { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.savingPrefab"); } [global::Unbound.Stub] remove { } }
         internal static event global::System.Action prefabInstanceModificationCacheCleared { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.prefabInstanceModificationCacheCleared"); } [global::Unbound.Stub] remove { } }
-        public static event global::System.Action<global::UnityEngine.GameObject, global::UnityEditor.PrefabUnpackMode> prefabInstanceUnpacking { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.prefabInstanceUnpacking"); } [global::Unbound.Stub] remove { } }
-        public static event global::System.Action<global::UnityEngine.GameObject, global::UnityEditor.PrefabUnpackMode> prefabInstanceUnpacked { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PrefabUtility.prefabInstanceUnpacked"); } [global::Unbound.Stub] remove { } }
-        [global::Unbound.Stub]
-        internal unsafe static partial class GameObjectStyles
-        {
-            [global::Unbound.Stub] public static global::UnityEngine.Texture2D gameObjectIcon;
-            [global::Unbound.Stub] public static global::UnityEngine.Texture2D prefabIcon;
-        }
         internal enum SaveVerb
         {
             Save = 0,
@@ -22743,7 +22724,6 @@ namespace UnityEditor
     unsafe partial class Undo
     {
         [global::Unbound.Stub] internal static void GetUndoList(global::System.Collections.Generic.List<string> undoList, out int undoCursor, bool serialized = false) { undoCursor = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.GetUndoList"); }
-        [global::Unbound.Stub] public static void SetSiblingIndex(global::UnityEngine.Transform transform, int siblingIndex, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.SetSiblingIndex"); }
         [global::Unbound.Stub] internal static void RegisterCreatedObjectUndoToFrontOfUndoQueue(global::UnityEngine.Object objectToUndo, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.RegisterCreatedObjectUndoToFrontOfUndoQueue"); }
         [global::Unbound.Stub] internal static void RecordCreatedObject(global::UnityEngine.Object objectToUndo, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.RecordCreatedObject"); }
         [global::Unbound.Stub] internal static void DestroyObjectUndoable(global::UnityEngine.Object objectToUndo, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Undo.DestroyObjectUndoable"); }

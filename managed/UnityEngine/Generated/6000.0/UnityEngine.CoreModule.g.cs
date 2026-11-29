@@ -671,10 +671,8 @@ namespace UnityEngine
     unsafe partial class Debug
     {
         [global::Unbound.Stub] internal static void LogError(string message, string fileName, int lineNumber, int columnNumber) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Debug.LogError"); }
-        [global::Unbound.Stub] internal static void LogWarning(string message, string fileName, int lineNumber, int columnNumber) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Debug.LogWarning"); }
         [global::Unbound.Stub] internal static void LogInfo(string message, string fileName, int lineNumber, int columnNumber) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Debug.LogInfo"); }
         [global::Unbound.Stub] internal static void LogCompilerMessage(string message, string fileName, int lineNumber, int columnNumber, bool forEditor, bool isError, int identifier, int instanceId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Debug.LogCompilerMessage"); }
-        [global::Unbound.Stub] internal static void LogPlayerBuildError(string message, string file, int line, int column) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Debug.LogPlayerBuildError"); }
         [global::Unbound.Stub] internal static global::UnityEngine.DiagnosticSwitch GetDiagnosticSwitch(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Debug.GetDiagnosticSwitch"); return default; }
         [global::Unbound.Stub] internal static bool CallOverridenDebugHandler(global::System.Exception exception, global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Debug.CallOverridenDebugHandler"); return default; }
         [global::Unbound.Stub] internal static bool IsLoggingEnabled() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Debug.IsLoggingEnabled"); return default; }
