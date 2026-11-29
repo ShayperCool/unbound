@@ -143,8 +143,8 @@ namespace Unbound.Runtime
         /// <summary>The clips an evaluation sampled, each with its weight and, for a humanoid clip
         /// whose root motion the sampling already evaluated, its place in
         /// <see cref="m_HumanClipSamples"/> (−1: none).</summary>
-        readonly List<(LayerRun Layer, int LayerIndex, StateRun Run, AnimationClip Clip, float Weight, int HumanSample)> m_Contributions =
-            new List<(LayerRun, int, StateRun, AnimationClip, float, int)>();
+        readonly List<(LayerRun Layer, int LayerIndex, StateRun Run, AnimationClip Clip, float Weight, int HumanSample, float Share)> m_Contributions =
+            new List<(LayerRun, int, StateRun, AnimationClip, float, int, float)>();
 
         /// <summary>States left within this update through a transition that completed at once
         /// (no duration): the stretch they played before leaving, up to the exit point, still fires
@@ -152,8 +152,8 @@ namespace Unbound.Runtime
         List<(LayerRun Layer, StateRun Run, double End)> m_Left = new List<(LayerRun, StateRun, double)>();
         // Spare lists for FireEvents (taken while it runs, so a reentrant update allocates its own).
         List<(LayerRun Layer, StateRun Run, double End)> m_LeftSpare = new List<(LayerRun, StateRun, double)>();
-        List<(LayerRun Layer, int LayerIndex, StateRun Run, AnimationClip Clip, float Weight, int HumanSample)> m_ContributionsSpare =
-            new List<(LayerRun, int, StateRun, AnimationClip, float, int)>();
+        List<(LayerRun Layer, int LayerIndex, StateRun Run, AnimationClip Clip, float Weight, int HumanSample, float Share)> m_ContributionsSpare =
+            new List<(LayerRun, int, StateRun, AnimationClip, float, int, float)>();
 
         /// <summary>Whether this is the Animator's own player (its speed applies, Animator API
         /// calls reach it) rather than an AnimatorControllerPlayable's.</summary>
@@ -1262,7 +1262,7 @@ namespace Unbound.Runtime
         /// </summary>
         internal bool FootIK()
         {
-            foreach (var (layer, layerIndex, run, _, weight, _) in m_Contributions)
+            foreach (var (layer, layerIndex, run, _, weight, _, _) in m_Contributions)
                 if (weight > 0f && !(layerIndex > 0 && layer.Evaluated <= 0f) && run.Def.IKOnFeet) return true;
             return false;
         }
@@ -1531,7 +1531,7 @@ namespace Unbound.Runtime
             {
                 var entry = m_Contributions[k];
                 if (weight <= 0f) m_Contributions.RemoveAt(k);
-                else m_Contributions[k] = (entry.Layer, entry.LayerIndex, entry.Run, entry.Clip, entry.Weight * weight, entry.HumanSample);
+                else m_Contributions[k] = (entry.Layer, entry.LayerIndex, entry.Run, entry.Clip, entry.Weight * weight, entry.HumanSample, entry.Share);
             }
         }
 
@@ -1779,7 +1779,7 @@ namespace Unbound.Runtime
                         ClipSampling.CompleteHuman(bound, Bindings, weight, pose, mask);
                         goals.AddClip(weight);
                     }
-                    m_Contributions.Add((layer, layerIndex, run, clip, weight, humanSample));
+                    m_Contributions.Add((layer, layerIndex, run, clip, weight, humanSample, m_SamplingStateWeight > 0f ? weight / m_SamplingStateWeight : 1f));
                     break;
                 }
                 case UnityEditor.Animations.BlendTree tree:
@@ -1938,7 +1938,7 @@ namespace Unbound.Runtime
             var left = m_Left;
             m_Left = m_LeftSpare ?? new List<(LayerRun, StateRun, double)>();
             m_LeftSpare = null;
-            var contributions = m_ContributionsSpare ?? new List<(LayerRun, int, StateRun, AnimationClip, float, int)>();
+            var contributions = m_ContributionsSpare ?? new List<(LayerRun, int, StateRun, AnimationClip, float, int, float)>();
             m_ContributionsSpare = null;
             try
             {
@@ -1951,7 +1951,7 @@ namespace Unbound.Runtime
                         run.Fresh && !run.EventsStarted);
                 }
                 contributions.AddRange(m_Contributions);
-                foreach (var (layer, layerIndex, run, played, weight, _) in contributions)
+                foreach (var (layer, layerIndex, run, played, weight, _, _) in contributions)
                 {
                     var clip = played.Asset;
                     if (clip.m_Events.Count == 0 || weight <= 0f) continue;

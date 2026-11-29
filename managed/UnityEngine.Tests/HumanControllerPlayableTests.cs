@@ -238,5 +238,168 @@ namespace UnityEngine.Tests
             foreach (float step in s_Steps) own.Update(step);
             SameCurves(own, played);
         }
+
+        static AnimationClip GenericMovingClip(string name, float dxPerSec, float yawDegPerSec)
+        {
+            var clip = new AnimationClip { name = name };
+            clip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 1f, dxPerSec));
+            clip.SetCurve("", typeof(Transform), "localPosition.y", AnimationCurve.Constant(0f, 1f, 0f));
+            clip.SetCurve("", typeof(Transform), "localPosition.z", AnimationCurve.Constant(0f, 1f, 0f));
+            var q0 = Quaternion.identity;
+            var q1 = Quaternion.Euler(0f, yawDegPerSec, 0f);
+            clip.SetCurve("", typeof(Transform), "localRotation.x", AnimationCurve.Linear(0f, q0.x, 1f, q1.x));
+            clip.SetCurve("", typeof(Transform), "localRotation.y", AnimationCurve.Linear(0f, q0.y, 1f, q1.y));
+            clip.SetCurve("", typeof(Transform), "localRotation.z", AnimationCurve.Linear(0f, q0.z, 1f, q1.z));
+            clip.SetCurve("", typeof(Transform), "localRotation.w", AnimationCurve.Linear(0f, q0.w, 1f, q1.w));
+            return clip;
+        }
+
+        string HumanAndGenericYaml(bool startWithHuman) =>
+            Fixture.Header + Fixture.Layer("Base Layer", 1107000001, 0, 1f)
+            + Fixture.Machine(1107000001, startWithHuman ? Fixture.StateA : Fixture.StateB, Fixture.StateA, Fixture.StateB)
+            + Fixture.State(Fixture.StateA, "Human", Fixture.ClipA, false)
+            + Fixture.State(Fixture.StateB, "Generic", Fixture.ClipB, false)
+            + Fixture.Clip(Fixture.ClipA, "Human", Moving(Fixture.s_A, "z"))
+            + Fixture.Clip(Fixture.ClipB, "Generic", Array.Empty<(string, float)>());
+
+        /// <summary>A cross-fade between a humanoid state and a generic state blends both motions
+        /// during the transition and hands over cleanly to generic motion on the completion step
+        /// (6000.0.71f1, tests/projects/humanoid genericCut.fadeToGenericOn / fadeToHumanOn).</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void HumanGenericCrossFadeBlendsBothMotionsAndCompletesCleanly(bool toGeneric)
+        {
+            var generic = GenericMovingClip("GenericMove", 2f, 30f);
+            m_Created.Add(generic);
+            var animator = Fixture.Rig(HumanAndGenericYaml(startWithHuman: toGeneric), m_Created);
+            var controller = animator.runtimeAnimatorController;
+            controller.Graph.Layers[0].States.First(s => s.Name == "Generic").Motion = generic;
+            animator.runtimeAnimatorController = null;
+
+            var graph = PlayableGraph.Create("human-generic-crossfade");
+            m_Graphs.Add(graph);
+            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            var playable = AnimatorControllerPlayable.Create(graph, controller);
+            AnimationPlayableOutput.Create(graph, "animation", animator).SetSourcePlayable(playable);
+
+            // Warm up in the starting state.
+            graph.Evaluate(0f);
+            graph.Evaluate(0.1f);
+            // Cross-fade over 0.25 s (two 0.1 s steps mid-fade, third step completes the fade).
+            playable.CrossFade(toGeneric ? "Generic" : "Human", 0.25f, 0, 0f);
+            graph.Evaluate(0.1f);
+            graph.Evaluate(0.1f);
+
+            // Mid-transition: both the humanoid Z step and the generic X step + yaw contribute.
+            Assert.True(animator.deltaPosition.x > 0.02f, $"expected generic X motion during fade, got {animator.deltaPosition}");
+            Assert.True(animator.deltaPosition.z > 0.01f, $"expected humanoid Z motion during fade, got {animator.deltaPosition}");
+            Assert.True(Quaternion.Angle(Quaternion.identity, animator.deltaRotation) > 0.2f,
+                $"expected generic yaw contribution during fade, got {animator.deltaRotation}");
+
+            // Complete the transition on the next 0.1 s step (layer.Completed is set on this update).
+            graph.Evaluate(0.1f);
+            if (toGeneric)
+            {
+                // Completion step into Generic must move by pure generic motion (not zero / stale pivot).
+                Assert.True(animator.deltaPosition.x > 0.1f, $"expected generic X step on completion, got {animator.deltaPosition}");
+                Assert.True(Quaternion.Angle(Quaternion.identity, animator.deltaRotation) > 1f,
+                    $"expected generic yaw on completion, got {animator.deltaRotation}");
+                Near.Equal(0.5f, animator.pivotWeight, 1e-6f);
+                Assert.True((animator.pivotPosition - animator.rootPosition).magnitude < 1e-5f,
+                    $"expected idle pivot at root on completion: pivot={animator.pivotPosition}, root={animator.rootPosition}");
+            }
+            else
+            {
+                Assert.True(animator.deltaPosition.z > 0.05f, $"expected humanoid Z step on completion, got {animator.deltaPosition}");
+            }
+        }
+
+        /// <summary>On an unmeasured release family (6000.3), a humanoid/generic cross-fade retains
+        /// the unmeasured fallback (humanoid motion alone) and emits the ignored diagnostic; on
+        /// 6000.0 it blends both motions without logging it.</summary>
+        [Fact]
+        public void HumanGenericCrossFadeFallsBackAndReportsOnUnmeasuredRelease()
+        {
+            const string key = "AnimatorControllerPlayable root motion of a transition between humanoid and generic states";
+            var generic = GenericMovingClip("GenericMove", 2f, 30f);
+            m_Created.Add(generic);
+            var logs = new List<string>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Stubs.Forget(key);
+            Debug.unityLogger.logHandler = new Fixture.CaptureHandler(prevHandler, logs);
+            try
+            {
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var animator = Fixture.Rig(HumanAndGenericYaml(startWithHuman: true), m_Created);
+                    var controller = animator.runtimeAnimatorController;
+                    controller.Graph.Layers[0].States.First(s => s.Name == "Generic").Motion = generic;
+                    animator.runtimeAnimatorController = null;
+
+                    var graph = PlayableGraph.Create("unmeasured-crossfade");
+                    m_Graphs.Add(graph);
+                    graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+                    var playable = AnimatorControllerPlayable.Create(graph, controller);
+                    AnimationPlayableOutput.Create(graph, "animation", animator).SetSourcePlayable(playable);
+                    graph.Evaluate(0f);
+                    playable.CrossFade("Generic", 0.25f, 0, 0f);
+                    graph.Evaluate(0.1f);
+
+                    Assert.Contains(logs, l => l.Contains(key, StringComparison.Ordinal));
+                    Assert.True(MathF.Abs(animator.deltaPosition.x) < 1e-4f,
+                        $"unmeasured family should not blend generic X step, got {animator.deltaPosition}");
+                }
+
+                logs.Clear();
+                Stubs.Forget(key);
+                var measuredAnimator = Fixture.Rig(HumanAndGenericYaml(startWithHuman: true), m_Created);
+                var measuredController = measuredAnimator.runtimeAnimatorController;
+                measuredController.Graph.Layers[0].States.First(s => s.Name == "Generic").Motion = generic;
+                measuredAnimator.runtimeAnimatorController = null;
+                var measuredGraph = PlayableGraph.Create("measured-crossfade");
+                m_Graphs.Add(measuredGraph);
+                measuredGraph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+                var measuredPlayable = AnimatorControllerPlayable.Create(measuredGraph, measuredController);
+                AnimationPlayableOutput.Create(measuredGraph, "animation", measuredAnimator).SetSourcePlayable(measuredPlayable);
+                measuredGraph.Evaluate(0f);
+                measuredPlayable.CrossFade("Generic", 0.25f, 0, 0f);
+                measuredGraph.Evaluate(0.1f);
+                Assert.DoesNotContain(logs, l => l.Contains(key, StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Stubs.Forget(key);
+            }
+        }
+
+        /// <summary>A zero-weight or root-masked upper override humanoid layer over a generic base
+        /// must not pull the base layer into humanoid-generic blending.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void InactiveOrRootMaskedUpperHumanLayerKeepsGenericBaseMotion(bool zeroWeight)
+        {
+            var generic = GenericMovingClip("GenericBase", 2f, 0f);
+            m_Created.Add(generic);
+            var animator = Fixture.Rig(Fixture.LayerController(0, zeroWeight ? 0f : 1f), m_Created);
+            var controller = animator.runtimeAnimatorController;
+            controller.Graph.Layers[0].States[0].Motion = generic;
+            if (!zeroWeight)
+            {
+                var mask = new AvatarMask();
+                m_Created.Add(mask);
+                mask.SetHumanoidBodyPartActive(AvatarMaskBodyPart.Root, false);
+                controller.Graph.Layers[1].Mask = mask;
+            }
+            animator.Update(0f);
+            animator.Update(0.1f);
+            // Pure generic X motion scaled by humanScale, no humanoid Z step, pivot rests at root.
+            Assert.True(animator.deltaPosition.x > 0.1f, $"expected generic X motion, got {animator.deltaPosition}");
+            Assert.True(MathF.Abs(animator.deltaPosition.z) < 1e-5f, $"expected no humanoid Z motion, got {animator.deltaPosition}");
+            Near.Equal(0.5f, animator.pivotWeight, 1e-6f);
+            Assert.True((animator.pivotPosition - animator.rootPosition).magnitude < 1e-5f);
+        }
     }
 }

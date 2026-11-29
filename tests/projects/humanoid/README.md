@@ -440,8 +440,9 @@ read the root as the write restores it. Four more modes append 380 rows from two
 cross-fades of a quarter of the target's length (`fadeToGenericOn`, `fadeToHumanOn`). The controller's
 unused generic state does not stop the humanoid state's root motion (the root's own channels are not
 written while root motion applies); while the generic state moves the root the feet take an idle
-update (pivot weight 0.5). The cross-fades' blend of the two motions is listed in `known.json`
-(`humanoid-generic-crossfade-root-motion`; Unbound reports it), open.
+update (pivot weight 0.5); during a cross-fade between humanoid and generic states both motions blend
+(the generic clip contributes its root step, identity body/feet, zero gravity weight, and foot slip
+equal to its step over a non-zero clip step), matching both `fadeToGenericOn` and `fadeToHumanOn`.
 
 Five `genericAdditive.*` controls append 475 rows from matching macOS 6000.0.71f1
 Editor captures. A stable positive-weight additive humanoid clip changes the body and muscles

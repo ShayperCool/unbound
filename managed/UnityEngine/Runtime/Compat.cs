@@ -1264,6 +1264,12 @@ namespace Unbound.Runtime
         /// <summary>A direct controller playable with one sampled generic base clip can move a humanoid.</summary>
         internal static bool HumanPlayableGenericControllerMotion => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Generic clips mixed with humanoid clips on a humanoid Animator (e.g. a cross-fade
+        /// between humanoid and generic states) join the humanoid root motion and body blend with
+        /// identity body/feet, zero gravity weight, and their generic root step (6000.0.71f1,
+        /// tests/projects/humanoid genericCut.fade*).</summary>
+        internal static bool HumanGenericCrossfadeMotion => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Humanoid body placement from an additive controller layer over an empty base state.</summary>
         internal static bool HumanAdditiveBodyOverEmptyBase => Family == ReleaseFamily.Unity6000_0;
 
