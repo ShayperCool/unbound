@@ -318,7 +318,7 @@ namespace UnityEngine.Rendering
         /// tests/projects/urp, ShadowMatrixProbe). The shadow distance's slice covers the share
         /// <see cref="ShadowSliceShare"/> of the view frustum; cascades split it by the ratios. A
         /// cascade's culling sphere is the bounding sphere of its part of the slice (from the
-        /// previous split), centered on the view axis. The light's camera looks along the light from 1.2 radii before the sphere's center,
+        /// previous split). The light's camera looks along the light from 1.2 radii before the sphere's center,
         /// snapped to whole texels across, with an orthographic size of the radius (plus 5 texels
         /// each side with several cascades), far at 2.3 radii and near at 0.1 radii minus ten times
         /// the near plane offset (measured: tests/projects/urp with an offset of 3, tests/projects/brg
@@ -456,7 +456,7 @@ namespace UnityEngine.Rendering
             cullingSphere = sphere;
             // The culling starts where the cascade's part of the slice does, counted from `from`, the
             // near plane less the culling parameters' offset (tests/projects/urp slice-shares).
-            cullingNear = from + (camera.farClipPlane - from) * ((splitIndex > 0 ? Ratio(splitIndex - 1) : 0f) * share);
+            cullingNear = from + (camera.farClipPlane - from) * (fromRatio * share);
             return true;
         }
 
@@ -524,8 +524,10 @@ namespace UnityEngine.Rendering
         /// <summary>The eight view-space corners of a cascade's frustum slice from split ratios
         /// <paramref name="from"/> to <paramref name="to"/> of the shadow frustum share, from the
         /// camera's projection inverted in single precision (near face then far face, each
-        /// left-bottom, right-bottom, right-top, left-top).</summary>
-        static void FrustumSlicePoints(in Matrix4x4 inverse, float from, float to, float share, Span<Vector3> points)
+        /// left-bottom, right-bottom, right-top, left-top). When a custom projection places the far
+        /// plane at infinity (<c>|v.w| &lt;= FarCornerEpsilon</c>), each far corner is reconstructed
+        /// along its view ray at <paramref name="farClip"/> (unmeasured against the Editor).</summary>
+        static void FrustumSlicePoints(in Matrix4x4 inverse, float farClip, float from, float to, float share, Span<Vector3> points)
         {
             Span<Vector3> frustum = stackalloc Vector3[8];
             for (int i = 0; i < 8; i++)
@@ -533,7 +535,12 @@ namespace UnityEngine.Rendering
                 int corner = i & 3;
                 var clip = new Vector4(corner == 0 || corner == 3 ? -1f : 1f, corner < 2 ? -1f : 1f, i < 4 ? -1f : 1f, 1f);
                 var v = inverse * clip;
-                frustum[i] = Math.Abs(v.w) > FarCornerEpsilon ? new Vector3(v.x, v.y, v.z) / v.w : Vector3.zero;
+                if (Math.Abs(v.w) > FarCornerEpsilon)
+                    frustum[i] = new Vector3(v.x, v.y, v.z) / v.w;
+                else if (i >= 4 && Math.Abs(v.z) > FarCornerEpsilon)
+                    frustum[i] = new Vector3(v.x, v.y, v.z) * (-farClip / v.z);
+                else
+                    frustum[i] = i >= 4 ? frustum[i - 4] : Vector3.zero;
             }
             float t0 = from * share, t1 = to * share;
             for (int i = 0; i < 4; i++)
@@ -563,7 +570,7 @@ namespace UnityEngine.Rendering
         static Vector4 ConservativeSliceSphere(Camera camera, in Matrix4x4 inverse, float from, float to, float share, int iterations)
         {
             Span<Vector3> points = stackalloc Vector3[8];
-            FrustumSlicePoints(in inverse, from, to, share, points);
+            FrustumSlicePoints(in inverse, camera.farClipPlane, from, to, share, points);
             var center = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
             float radius = 0f;
             for (int i = 0; i < 8; i++) radius = Math.Max(radius, (points[i] - center).magnitude);
@@ -598,10 +605,13 @@ namespace UnityEngine.Rendering
             return new Vector4(world.x, world.y, world.z, bestRadius);
         }
 
-        /// <summary>The minimal enclosing sphere of a cascade's frustum slice from its eight view-space
-        /// corners: the far-face or near-face diagonal sphere when it encloses the opposite face, else
-        /// the circumsphere of the four orthogonal diagonal corners, transformed to world space
-        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/lighting and tests/projects/urp).</summary>
+        /// <summary>The enclosing sphere of a cascade's frustum slice from its eight view-space
+        /// corners: the far-face or near-face sphere when it encloses the opposite face, else the
+        /// circumsphere of the four orthogonal diagonal corners when finite and no larger than the
+        /// eight-point centroid sphere, transformed to world space. Matches the Unity 6000.0.71f1
+        /// Editor on symmetric perspective and orthographic cameras (tests/projects/lighting and
+        /// tests/projects/urp); asymmetric and oblique projections are unmeasured and bounded by the
+        /// centroid sphere.</summary>
         internal static Vector4 SliceSphere(Camera camera, float from, float to, float share)
         {
             var inverse = Matrix4x4.Inverse(camera.projectionMatrix);
@@ -611,7 +621,7 @@ namespace UnityEngine.Rendering
         static Vector4 SliceSphere(Camera camera, in Matrix4x4 inverse, float from, float to, float share)
         {
             Span<Vector3> points = stackalloc Vector3[8];
-            FrustumSlicePoints(in inverse, from, to, share, points);
+            FrustumSlicePoints(in inverse, camera.farClipPlane, from, to, share, points);
             Vector3 center;
             float radius;
             var farCenter = (points[4] + points[5] + points[6] + points[7]) * 0.25f;
@@ -632,7 +642,9 @@ namespace UnityEngine.Rendering
                 }
                 else
                 {
-                    // Orthogonal diagonals of the near and far faces: non-coplanar for any non-degenerate slice.
+                    // Orthogonal diagonals of the near and far faces give the minimal enclosing
+                    // sphere for symmetric frustums; skewed/asymmetric/degenerate slices fall back
+                    // to the tighter eight-point centroid sphere.
                     Circumsphere(points[0], points[2], points[5], points[7], points, out center, out radius);
                 }
             }
@@ -653,6 +665,8 @@ namespace UnityEngine.Rendering
 
         static void Circumsphere(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, ReadOnlySpan<Vector3> points, out Vector3 center, out float radius)
         {
+            var centroid = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
+            float centroidR2 = MaxSquaredDistance(points, centroid);
             double ax = p1.x - (double)p0.x, ay = p1.y - (double)p0.y, az = p1.z - (double)p0.z;
             double bx = p2.x - (double)p0.x, by = p2.y - (double)p0.y, bz = p2.z - (double)p0.z;
             double cx = p3.x - (double)p0.x, cy = p3.y - (double)p0.y, cz = p3.z - (double)p0.z;
@@ -674,16 +688,17 @@ namespace UnityEngine.Rendering
                 {
                     center = new Vector3(ox, oy, oz);
                     float r2 = MaxSquaredDistance(points, center);
-                    if (float.IsFinite(r2))
+                    if (float.IsFinite(r2) && r2 <= centroidR2)
                     {
                         radius = MathF.Sqrt(Math.Max(0f, r2));
                         return;
                     }
                 }
             }
-            // Degenerate slice (e.g. collapsed near/far or zero-size frustum): bound the eight points.
-            center = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
-            radius = MathF.Sqrt(Math.Max(0f, MaxSquaredDistance(points, center)));
+            // Degenerate, skewed, or asymmetric/oblique slice where the diagonal circumsphere is
+            // invalid or larger than the eight-point centroid sphere: keep the centroid sphere.
+            center = centroid;
+            radius = MathF.Sqrt(Math.Max(0f, centroidR2));
         }
 
         [global::System.Diagnostics.Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
