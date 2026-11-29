@@ -228,6 +228,8 @@ public static class GraphicsRestRunner
         Emit("passkw.p0.stage", $"fragInV={ShaderUtil.PassHasKeyword(multi, pid00, kwFrag, ShaderType.Vertex)}|fragInF={ShaderUtil.PassHasKeyword(multi, pid00, kwFrag, ShaderType.Fragment)}|aInV={ShaderUtil.PassHasKeyword(multi, pid00, kwA, ShaderType.Vertex)}|aInF={ShaderUtil.PassHasKeyword(multi, pid00, kwA, ShaderType.Fragment)}");
         Emit("passkw.p1.grab", ShaderUtil.PassHasKeyword(multi, pid01, kwA));
         Emit("passkw.p2.geom", ShaderUtil.PassHasKeyword(multi, pid02, kwA));
+        var pidFall = new PassIdentifier(2, 0);
+        Emit("passkw.fallback", $"hasFall={ShaderUtil.PassHasKeyword(multi, pidFall, kwFall)}|getLen={ShaderUtil.GetPassKeywords(multi, pidFall).Length}");
 
         var p0Kws = ShaderUtil.GetPassKeywords(multi, pid00);
         var p0Names = new HashSet<string>(p0Kws.Select(k => k.name));
@@ -374,7 +376,6 @@ public static class GraphicsRestRunner
         var prevRefl = LightmapEditorSettings.reflectionCubemapCompression;
         LightmapEditorSettings.reflectionCubemapCompression = ReflectionCubemapCompression.Uncompressed;
         var reflAfter = LightmapEditorSettings.reflectionCubemapCompression;
-        LightmapEditorSettings.reflectionCubemapCompression = prevRefl;
 
         Emit("lm.mut.vals", $"{LightmapEditorSettings.lightmapper}|{LightmapEditorSettings.lightmapsMode}|{LightmapEditorSettings.mixedBakeMode}|{LightmapEditorSettings.sampling}|{LightmapEditorSettings.directSampleCount}|{LightmapEditorSettings.indirectSampleCount}|{LightmapEditorSettings.environmentSampleCount}|{LightmapEditorSettings.prioritizeView}|{LightmapEditorSettings.filteringMode}");
         Emit("lm.mut.denoiseFilter", $"{LightmapEditorSettings.denoiserTypeDirect}|{LightmapEditorSettings.denoiserTypeIndirect}|{LightmapEditorSettings.denoiserTypeAO}|{LightmapEditorSettings.filterTypeDirect}|{LightmapEditorSettings.filterTypeIndirect}|{LightmapEditorSettings.filterTypeAO}|{LightmapEditorSettings.filteringGaussRadiusDirect}|{LightmapEditorSettings.filteringGaussRadiusIndirect}|{LightmapEditorSettings.filteringGaussRadiusAO}|{LightmapEditorSettings.filteringAtrousPositionSigmaDirect}|{LightmapEditorSettings.filteringAtrousPositionSigmaIndirect}|{LightmapEditorSettings.filteringAtrousPositionSigmaAO}");
@@ -382,5 +383,18 @@ public static class GraphicsRestRunner
         Emit("lm.mut.internal", $"{envMisProp?.GetValue(null)}|{envRefProp?.GetValue(null)}|{lpMultProp?.GetValue(null)}");
 
         Lightmapping.lightingSettings = null;
+
+        const string tempScenePath = "Assets/Scenes/ReflTemp.unity";
+        var tempSceneDisk = Path.Combine(Application.dataPath, "Scenes", "ReflTemp.unity");
+        EditorSceneManager.SaveScene(UnityEngine.SceneManagement.SceneManager.GetActiveScene(), tempScenePath, true);
+        var savedText = File.Exists(tempSceneDisk) ? File.ReadAllText(tempSceneDisk) : "";
+        bool hasRefl0 = savedText.Contains("m_ReflectionCompression: 0");
+        EditorSceneManager.OpenScene(tempScenePath, OpenSceneMode.Single);
+        var reflAfterReload = LightmapEditorSettings.reflectionCubemapCompression;
+        Emit("lm.reflSaveReload", $"has0={hasRefl0}|reloaded={reflAfterReload}");
+        EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
+        if (File.Exists(tempSceneDisk)) File.Delete(tempSceneDisk);
+        if (File.Exists(tempSceneDisk + ".meta")) File.Delete(tempSceneDisk + ".meta");
+        LightmapEditorSettings.reflectionCubemapCompression = prevRefl;
     }
 }

@@ -458,8 +458,11 @@ namespace UnityEditor
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            if (d.SubShadersKnown && subShaderIndex >= 0 && subShaderIndex < d.SubShaders.Count && d.SubShaders[subShaderIndex].Lod is int lod)
-                return lod;
+            if (d.SubShadersKnown)
+            {
+                if (subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return 0;
+                if (d.SubShaders[subShaderIndex].Lod is int lod) return lod;
+            }
             Stubs.Ignored("ShaderUtil.GetSubshaderLOD", "returns 0 for a shader whose SubShader LOD is not known");
             return 0;
         }
@@ -516,12 +519,13 @@ namespace UnityEditor
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            var list = d.SerializedSubShaders;
-            if (list.Count == 0 && !d.SubShadersKnown)
+            if (!d.SerializedSubShadersKnown)
             {
-                WarnUnknownSubShaders(d, "ShaderUtil.FindSerializedSubShaderTagValue", "returns 0");
+                if (string.IsNullOrEmpty(d.Reason))
+                    Stubs.Ignored("ShaderUtil.FindSerializedSubShaderTagValue", "serialized SubShader declarations are not known; returns 0");
                 return 0;
             }
+            var list = d.SerializedSubShaders;
             if (subShaderIndex < 0 || subShaderIndex >= list.Count) return 0;
             var value = ShaderDeclarations.Tag(list[subShaderIndex].Tags, Shader.IDToTag(tagName));
             return value != null ? Shader.TagToID(value) : 0;
@@ -582,21 +586,18 @@ namespace UnityEditor
             passStages = 0;
             if (s == null) return false;
             var d = ShaderDeclarations.Of(s);
-            if (!d.SubShadersKnown && d.SerializedSubShaders.Count == 0)
+            if (!d.SerializedSubShadersKnown)
             {
-                Stubs.Ignored(api, "shader SubShader declarations are not known; answers empty/false");
+                if (string.IsNullOrEmpty(d.Reason))
+                    Stubs.Ignored(api, "shader serialized SubShader declarations are not known; answers empty/false");
                 return false;
             }
             int subIdx = (int)passIdentifier.SubshaderIndex;
             int passIdx = (int)passIdentifier.PassIndex;
-            // PassIdentifier.SubshaderIndex indexes serialized own SubShaders first (tests/projects/graphicsrest edge.getKw0/edge.getKw1), falling back to runtime SubShaders (e.g. Fallback chain).
-            ShaderDeclarations.SubShader sub;
-            if (subIdx >= 0 && subIdx < d.SerializedSubShaders.Count)
-                sub = d.SerializedSubShaders[subIdx];
-            else if (subIdx >= 0 && subIdx < d.SubShaders.Count)
-                sub = d.SubShaders[subIdx];
-            else
+            // PassIdentifier.SubshaderIndex indexes only the shader's own serialized SubShaders (Fallback SubShaders are not indexed: tests/projects/graphicsrest passkw.fallback, edge.getKw0/edge.getKw1).
+            if (subIdx < 0 || subIdx >= d.SerializedSubShaders.Count)
                 return false;
+            var sub = d.SerializedSubShaders[subIdx];
             if (passIdx < 0 || passIdx >= sub.Passes.Count) return false;
             passStages = passIdx < sub.Stages.Count && sub.Stages[passIdx] is byte st ? st : (byte)0x7F;
             if (passIdx < sub.StageKeywords.Count && sub.StageKeywords[passIdx] != null)

@@ -130,34 +130,6 @@ fn stages_from_pragmas(pragmas: &[unbound_shaders::preprocess::Pragma]) -> u8 {
     mask
 }
 
-/// Bitmask of declared `#pragma <stage>` entry points in a surface ShaderLab program
-/// where preprocessed pragmas are not computed.
-fn program_stages(code: &str) -> u8 {
-    use unbound_shaders::keywords::{
-        STAGE_DOMAIN, STAGE_FRAGMENT, STAGE_GEOMETRY, STAGE_HULL, STAGE_VERTEX,
-    };
-    let stripped = blank_comments(code);
-    let mut mask = 0u8;
-    for line in stripped.lines() {
-        let Some(rest) = line.trim_start().strip_prefix('#') else {
-            continue;
-        };
-        let mut words = rest.split_whitespace();
-        if words.next() != Some("pragma") {
-            continue;
-        }
-        match words.next() {
-            Some("vertex") => mask |= STAGE_VERTEX,
-            Some("fragment") => mask |= STAGE_FRAGMENT,
-            Some("geometry") => mask |= STAGE_GEOMETRY,
-            Some("hull") => mask |= STAGE_HULL,
-            Some("domain") => mask |= STAGE_DOMAIN,
-            _ => {}
-        }
-    }
-    mask
-}
-
 /// The keyword of a procedural instancing variant (`#pragma instancing_options procedural:...`).
 const PROCEDURAL_INSTANCING_KEYWORD: &str = "PROCEDURAL_INSTANCING_ON";
 /// The keyword of a GPU instancing variant (`#pragma multi_compile_instancing`).
@@ -352,9 +324,17 @@ impl unbound_runtime::shader_declarations::Provider for Provider {
         for name in state.project(&self.inputs).names() {
             names.insert(name);
         }
-        if let Ok(map) = state.builtin(&self.inputs) {
-            for name in map.keys() {
-                names.insert(name.clone());
+        match state.builtin(&self.inputs) {
+            Ok(map) => {
+                for name in map.keys() {
+                    names.insert(name.clone());
+                }
+            }
+            Err(u) => {
+                let msg = format!("shader list: built-in shaders unavailable: {}", u.reason);
+                if state.warned.insert(msg.clone()) {
+                    tracing::warn!("{msg}");
+                }
             }
         }
         serde_json::to_string(&names.into_iter().collect::<Vec<_>>())
@@ -442,7 +422,7 @@ struct Description {
     found: bool,
     builtin: bool,
     serialized_subshader_count: Option<usize>,
-    serialized_subshaders: Option<Vec<Value>>,
+    serialized_subshaders: Option<Result<Vec<Value>, Unknown>>,
     subshaders: Result<Vec<Value>, Unknown>,
     keywords: Result<Vec<Declared>, Unknown>,
 }
@@ -463,9 +443,17 @@ impl Description {
     fn to_json(&self, name: &str) -> Value {
         let mut reasons = Vec::new();
         let mut transient = false;
-        for part in [self.subshaders.as_ref().err(), self.keywords.as_ref().err()]
-            .into_iter()
-            .flatten()
+        let ser_err = self
+            .serialized_subshaders
+            .as_ref()
+            .and_then(|r| r.as_ref().err());
+        for part in [
+            self.subshaders.as_ref().err(),
+            self.keywords.as_ref().err(),
+            ser_err,
+        ]
+        .into_iter()
+        .flatten()
         {
             transient |= part.transient;
             if !reasons.contains(&part.reason) {
@@ -477,11 +465,17 @@ impl Description {
         } else {
             format!("shader `{name}`: {}", reasons.join("; "))
         };
+        let (serialized_known, serialized_val) = match &self.serialized_subshaders {
+            Some(Ok(list)) => (true, Value::Array(list.clone())),
+            Some(Err(_)) => (false, Value::Null),
+            None => (self.subshaders.is_ok(), Value::Null),
+        };
         json!({
             "found": self.found,
             "builtin": self.builtin,
             "serialized_subshader_count": self.serialized_subshader_count,
-            "serialized_subshaders": self.serialized_subshaders,
+            "serialized_subshaders_known": serialized_known,
+            "serialized_subshaders": serialized_val,
             "subshaders_known": self.subshaders.is_ok(),
             "keywords_known": self.keywords.is_ok(),
             "transient": transient,
@@ -685,7 +679,7 @@ impl State {
         let has_unsupported = lab.subshaders.iter().any(|sub| sub.unsupported);
         let serialized_count = Some(lab.subshaders.len());
         let serialized_subshaders = if has_unsupported {
-            self.subshader_list(inputs, lab, true).ok()
+            Some(self.subshader_list(inputs, lab, true))
         } else {
             None
         };
@@ -1169,7 +1163,10 @@ impl State {
             return (
                 Err(Unknown::fixed("surface variant choices are not read")),
                 None,
-                Some(program_stages(&program.code)),
+                Some(
+                    unbound_shaders::keywords::STAGE_VERTEX
+                        | unbound_shaders::keywords::STAGE_FRAGMENT,
+                ),
                 source_code,
             );
         }
