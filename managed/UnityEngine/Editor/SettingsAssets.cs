@@ -387,6 +387,7 @@ namespace Unbound.Runtime
             var file = AtPath("ProjectSettings/" + name + ".asset");
             if (file?.Body == null) return;
             change(file.Body);
+            if (name == "ProjectSettings") ProjectSettingsText.Invalidate();
             if (!EditorApplication.isPlaying || keptFromPlayMode)
             {
                 file.Dirty = true;
