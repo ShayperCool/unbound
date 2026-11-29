@@ -715,8 +715,8 @@ namespace Unbound.Runtime
         /// Measured with tag additions and layer edits on Unity 6000.0.71f1.</summary>
         internal static bool TagManagerPlayStateMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Plain sorting-layer names in TagManager use the measured sequence layout.</summary>
-        internal static bool TagManagerSortingNameWriteMeasured => Family == ReleaseFamily.Unity6000_0;
+        /// <summary>Plain TagManager names use the measured multiline layout.</summary>
+        internal static bool TagManagerScalarLayoutMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Supplementary characters use scalar escapes in saved Editor YAML.
         /// Measured in tag settings and serialized scenes on Unity 6000.0.71f1.</summary>

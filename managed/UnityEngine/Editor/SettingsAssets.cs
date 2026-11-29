@@ -254,7 +254,7 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(ProjectInfo.ProjectPath) || !File.Exists(file.FilePath)) return false;
             var text = File.ReadAllText(file.FilePath);
             if (!text.StartsWith("%YAML", StringComparison.Ordinal)) return false;
-            file.Documents = UnityYamlText.Parse(text);
+            file.Documents = UnityYamlText.Parse(text, file.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured);
             file.LoadedPath = file.FilePath;
             return true;
         }
@@ -1297,7 +1297,7 @@ namespace Unbound.Runtime
                     // A sorting layer's name starts on the sequence item's line.
                     bool sortingName = node.Name == "name"
                         && node.Parent is { IsElement: true, Parent.Parent.Name: "m_SortingLayers" }
-                        && Compat.TagManagerSortingNameWriteMeasured
+                        && Compat.TagManagerScalarLayoutMeasured
                         && TargetOf(node) is SettingsFile { Name: "TagManager" };
                     raw = UnityYamlText.WrapPlain(raw, sortingName ? column - 1 : column, sortingName ? indent : indent + 2);
                 }
