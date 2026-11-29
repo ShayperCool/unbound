@@ -496,9 +496,16 @@ namespace Unbound.Runtime
                     at = next;
                     return value;
                 }
-                if (next >= lines.Count) return null;
+                if (next >= lines.Count)
+                {
+                    if (arrayField) return null;
+                    at = next;
+                    return YText.Scalar("");
+                }
                 var continuation = lines[next];
-                if (!arrayField && boundary != FlowContinuation.Quoted && continuation.Indent <= indent)
+                if (!arrayField && boundary != FlowContinuation.Quoted
+                    && (continuation.Indent <= indent || continuation.EmptyLinesBefore > 0
+                        || continuation.Text.AsSpan().Trim(" \t").IsEmpty))
                 {
                     at = next;
                     DiscardTagManagerBody(lines, ref at);

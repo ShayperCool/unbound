@@ -143,7 +143,7 @@ fn tag_manager_reads_literal_names_and_indented_hash_continuations() {
     let second = "b".repeat(77);
     let edge = "c".repeat(75);
     let text = format!(
-        "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  - Ordinary\n   # layout\n  - Short\n    # explanatory note\n  - '{first}\n\n    #quoted'\n  - {first}\n    {second}\n    #tail\n  - {edge}\n    # width\n  - Shorter\n     # deeper\n  layers: [null, ~]\n  m_SortingLayers:\n  - name: Sort\n     #layer\n    uniqueID: 42\n"
+        "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  - \n  - Ordinary\n   # layout\n  - Short\n    # explanatory note\n  - '{first}\n\n    #quoted'\n  - {first}\n    {second}\n    #tail\n  - {edge}\n    # width\n  - Shorter\n     # deeper\n  layers: [null, ~]\n  m_SortingLayers:\n  - name: Sort\n     #layer\n    uniqueID: 42\n"
     );
     let documents = super::parse_documents_with(&text, true).unwrap();
     let body = &documents[0].body;
@@ -528,14 +528,20 @@ fn tag_manager_resumed_block_body_starts_at_the_value_column() {
 
 #[test]
 fn tag_manager_wrapped_block_collection_requires_deeper_lines() {
-    for (closer_indent, keeps_tail) in [("  ", false), ("   ", false), ("    ", true)] {
+    for (continuation, keeps_tail) in [
+        ("  ]\n", false),
+        ("   ]\n", false),
+        ("    ]\n", true),
+        ("\n    ]\n", false),
+        ("    \n    ]\n", false),
+    ] {
         let text = format!(
             concat!(
                 "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
                 "  - | # Marker:\tcomment\n    Body\n",
-                "   - [First,\n{closer_indent}]\n  - Tail\n  tags: [Following]\n",
+                "   - [First,\n{continuation}  - Tail\n  tags: [Following]\n",
             ),
-            closer_indent = closer_indent,
+            continuation = continuation,
         );
         let documents = super::parse_documents_with(&text, true).unwrap();
         let body = &documents[0].body;
@@ -549,6 +555,76 @@ fn tag_manager_wrapped_block_collection_requires_deeper_lines() {
             assert_eq!(rendering[3].as_str(), Some("Tail"));
         } else {
             assert_eq!(rendering[2..], [Value::Null]);
+        }
+        assert_eq!(body.get("tags").is_some(), keeps_tail);
+    }
+}
+
+#[test]
+fn tag_manager_block_collection_allows_a_quoted_value_across_the_dash_column() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
+        "  - | # Marker:\tcomment\n    Body\n",
+        "   - [\"First\n  Second\"]\n",
+        "  - Tail\n  tags: [Following]\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let body = &documents[0].body;
+    let rendering = body
+        .get("m_RenderingLayers")
+        .and_then(Value::as_seq)
+        .unwrap();
+    assert_eq!(rendering[1], Value::Null);
+    assert_eq!(
+        rendering[2].as_seq().unwrap()[0].as_str(),
+        Some("First Second")
+    );
+    assert_eq!(rendering[3].as_str(), Some("Tail"));
+    assert!(body.get("tags").is_some());
+}
+
+#[test]
+fn tag_manager_incomplete_block_collection_at_eof_leaves_an_empty_slot() {
+    for item in ["[First,", "[\"First"] {
+        for end in ["", "\n"] {
+            let text = format!(
+                "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n  - {item}{end}",
+            );
+            let documents = super::parse_documents_with(&text, true).unwrap();
+            let rendering = documents[0]
+                .body
+                .get("m_RenderingLayers")
+                .and_then(Value::as_seq)
+                .unwrap();
+            assert_eq!(rendering[1..], [Value::Null]);
+        }
+    }
+}
+
+#[test]
+fn tag_manager_bare_dash_ends_a_names_list_without_adding_a_slot() {
+    for (padding, keeps_tail) in [("", false), (" ", true)] {
+        let text = format!(
+            concat!(
+                "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
+                "  - | # Marker:\tcomment\n    Body\n",
+                "   -{padding}\n   - Next\n  - Tail\n  tags: [Following]\n",
+            ),
+            padding = padding,
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let body = &documents[0].body;
+        let rendering = body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(rendering[1], Value::Null);
+        if keeps_tail {
+            assert_eq!(rendering[2], Value::Null);
+            assert_eq!(rendering[3].as_str(), Some("Next"));
+            assert_eq!(rendering[4].as_str(), Some("Tail"));
+        } else {
+            assert_eq!(rendering.len(), 2);
         }
         assert_eq!(body.get("tags").is_some(), keeps_tail);
     }
