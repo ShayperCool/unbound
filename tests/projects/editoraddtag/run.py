@@ -33,13 +33,15 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'quoted-padding': 'EditorAddTagReopenProbe.RecordQuotedPadding',
             'reset-rendering': 'EditorAddTagReopenProbe.RecordRenderingReset',
             'quoted-save': 'EditorAddTagReopenProbe.ReadQuotedLayout',
-            'recovered-save': 'EditorAddTagReopenProbe.ReadRecoveredLayout'}
+            'recovered-save': 'EditorAddTagReopenProbe.ReadRecoveredLayout',
+            'typed-save': 'EditorAddTagReopenProbe.ReadTypedLayout'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
            'apostrophe': 'EditorAddTagReopenProbe.WriteApostropheName',
            'quoted-save': 'EditorAddTagReopenProbe.WriteQuotedLayout',
-           'recovered-save': 'EditorAddTagReopenProbe.WriteRecoveredLayout'}
+           'recovered-save': 'EditorAddTagReopenProbe.WriteRecoveredLayout',
+           'typed-save': 'EditorAddTagReopenProbe.WriteTypedLayout'}
 
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering')
@@ -94,6 +96,8 @@ def assemble_editor_session(root, profile):
         if profile == 'layout-recovery':
             fixture = fixture.replace(b'--- !u!78 &1\n', b'---\n--- !u!78 &1\n', 1)
             fixture = fixture.replace(b'  m_RenderingLayers:\n  - Default\n  - ~\n', b'  m_RenderingLayers:\n', 1)
+        if profile == 'typed-save':
+            fixture = fixture[:fixture.index(b'  layers:\n')] + (PROBE/'Fixtures'/'TagManagerSaveTypes.txt').read_bytes()
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
@@ -131,7 +135,7 @@ def gate_editor_session(profile, label):
             trigger = phase if profile == 'reopen' else f'{profile}-{phase}'
             if gate_editor_process(project, out, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': trigger}):
                 return 1
-        return check_settings_audit(project, root, profile) if profile in ('reopen', 'quoted-save', 'recovered-save') else 0
+        return check_settings_audit(project, root, profile) if profile in ('reopen', 'quoted-save', 'recovered-save', 'typed-save') else 0
     variable, trigger = ((CYCLE_VARIABLE, 'EDITOR_ADD_TAG_CYCLE_ENGINE') if profile == 'cycle'
                          else (VARIABLE, 'EDITOR_ADD_TAG_ENGINE_EDIT'))
     return gate_editor_process(project, root, profile, variable, {trigger: '1'})

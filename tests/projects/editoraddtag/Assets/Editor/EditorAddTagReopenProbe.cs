@@ -50,6 +50,8 @@ public static class EditorAddTagReopenProbe
             case "quoted-save-read": ReadQuotedLayout(); break;
             case "recovered-save-write": WriteRecoveredLayout(); break;
             case "recovered-save-read": ReadRecoveredLayout(); break;
+            case "typed-save-write": WriteTypedLayout(); break;
+            case "typed-save-read": ReadTypedLayout(); break;
         }
     }
 
@@ -66,6 +68,8 @@ public static class EditorAddTagReopenProbe
     public static void ReadQuotedLayout() => Read();
     public static void WriteRecoveredLayout() => Write();
     public static void ReadRecoveredLayout() => Read();
+    public static void WriteTypedLayout() => Write();
+    public static void ReadTypedLayout() => Read();
 
     static readonly string LongSortingName = new string('W', 76) + " #sort";
     static readonly string DashSortingName = new string('W', 69) + " xxxxxxx - Foreground";

@@ -1,0 +1,15 @@
+  layers:
+  - CustomZero
+  - ''
+  - CustomTwo
+  - CustomThree
+  - CustomFour
+  - CustomFive
+  - CustomSix
+  - CustomSeven
+  - UserEight
+  m_SortingLayers:
+  - name: SortCustom
+    uniqueID: 4294967291
+    locked: true
+  m_RenderingLayers: [Draw0, "Draw,1", "~"]
