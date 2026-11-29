@@ -63,6 +63,7 @@ namespace UnityEditor
             typeof(SceneView),
             typeof(EditorWindow),
             typeof(EditorBuildSettings),
+            typeof(EditorUserBuildSettings),
             typeof(ObjectFactory),
             typeof(ObjectChangeEvents),
             typeof(SettingsService),

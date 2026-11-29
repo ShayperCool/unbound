@@ -155,14 +155,27 @@ namespace UnityEditor
         {
             switch (platform)
             {
-                case BuildTarget.Android: return BuildTargetGroup.Android;
-                case BuildTarget.iOS: return BuildTargetGroup.iOS;
-                case BuildTarget.WebGL: return BuildTargetGroup.WebGL;
-                case BuildTarget.tvOS: return BuildTargetGroup.tvOS;
                 case BuildTarget.StandaloneOSX:
                 case BuildTarget.StandaloneWindows:
                 case BuildTarget.StandaloneWindows64:
                 case BuildTarget.StandaloneLinux64: return BuildTargetGroup.Standalone;
+                case BuildTarget.iOS: return BuildTargetGroup.iOS;
+                case BuildTarget.Android: return BuildTargetGroup.Android;
+                case BuildTarget.WebGL: return BuildTargetGroup.WebGL;
+                case BuildTarget.WSAPlayer: return BuildTargetGroup.WSA;
+                case BuildTarget.PS4: return BuildTargetGroup.PS4;
+                case BuildTarget.XboxOne: return BuildTargetGroup.XboxOne;
+                case BuildTarget.tvOS: return BuildTargetGroup.tvOS;
+                case BuildTarget.Switch: return BuildTargetGroup.Switch;
+                case BuildTarget.LinuxHeadlessSimulation: return BuildTargetGroup.LinuxHeadlessSimulation;
+                case BuildTarget.GameCoreXboxSeries: return BuildTargetGroup.GameCoreXboxSeries;
+                case BuildTarget.GameCoreXboxOne: return BuildTargetGroup.GameCoreXboxOne;
+                case BuildTarget.PS5: return BuildTargetGroup.PS5;
+                case BuildTarget.EmbeddedLinux: return BuildTargetGroup.EmbeddedLinux;
+                case BuildTarget.QNX: return BuildTargetGroup.QNX;
+                case BuildTarget.VisionOS: return BuildTargetGroup.VisionOS;
+                case BuildTarget.Switch2: return BuildTargetGroup.Switch2;
+                case BuildTarget.Kepler: return BuildTargetGroup.Kepler;
                 default: return BuildTargetGroup.Unknown;
             }
         }

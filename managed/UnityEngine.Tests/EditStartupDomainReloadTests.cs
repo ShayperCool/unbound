@@ -136,6 +136,7 @@ namespace UnityEngine.Tests
 
                 // Domain 1 delegates, wrapped SRP subscribers, DragAndDrop handlers, PlayerLoop, InputForUI, Lightmapping, and MainThreadContext state were cleared; host delegate preserved.
                 EditorApplication.update?.Invoke();
+                EditorUserBuildSettings.Internal_ActiveBuildTargetChanged();
                 BeforeRenderHelper.Invoke();
                 EditorApplication.RunEditorCallbacksNow();
                 UnityEngine.Rendering.GraphicsSettings.CallOnIRenderPipelineGraphicsSettingsChange(
@@ -554,6 +555,9 @@ public static class StartupHolder
         UpdateQueued = true;
         SessionState.SetString(""q861.reload.test"", ""kept-value"");
         EditorApplication.update += OnUpdate;
+#pragma warning disable 618
+        EditorUserBuildSettings.activeBuildTargetChanged += OnUpdate;
+#pragma warning restore 618
         Application.onBeforeRender += OnBeforeRender;
         GraphicsSettings.Subscribe<RenderingLayersLimitSettings>(OnSrpChanged);
         GraphicsSettings.Subscribe<RenderingLayersLimitSettings>((Action<RenderingLayersLimitSettings, string>)OnSrpChanged + hostSrpHandler);

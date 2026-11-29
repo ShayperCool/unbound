@@ -319,6 +319,13 @@ namespace UnityEditor
         static int? s_StandbyImportWorkerCount;
         static int? s_IdleImportWorkerShutdownDelay;
 
+        static void ResetImportWorkerSettings()
+        {
+            s_DesiredImportWorkerCount = null;
+            s_StandbyImportWorkerCount = null;
+            s_IdleImportWorkerShutdownDelay = null;
+        }
+
         /// <summary>The user's import worker count: the user settings file's
         /// (<c>m_DesiredImportWorkerCount</c>), else what the Editor starts a project with, a
         /// quarter of the logical processors (<see cref="DefaultDesiredImportWorkerCount"/>). Kept
