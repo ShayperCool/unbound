@@ -410,24 +410,30 @@ impl<'a> Parser<'a> {
         match rest.as_bytes()[0] {
             b'{' | b'[' => {
                 let physical = self.tag_manager_lines.as_deref();
+                let block_item = physical.is_some() && sequence_indent.is_some();
                 let mut text = self.physical_suffix(rest).to_owned();
                 loop {
                     let boundary = flow_boundary(&text, physical.is_some());
                     match boundary {
                         FlowBoundary::Complete => break,
-                        FlowBoundary::StopsBlock if sequence_indent.is_some() => {
+                        FlowBoundary::StopsBlock if block_item => {
                             self.discard_body_lines(1);
                             return Ok(Value::Null);
                         }
                         _ => {}
                     }
                     let Some(next) = self.lines.get(self.pos) else {
+                        if block_item {
+                            return Ok(Value::Null);
+                        }
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
-                    if physical.is_some()
-                        && sequence_indent.is_some()
+                    if block_item
                         && !matches!(boundary, FlowBoundary::ContinuesQuote)
-                        && next.indent <= parent_indent
+                        && (next.indent <= parent_indent
+                            || physical.is_some_and(|lines| {
+                                lines[self.pos].bytes().all(|b| matches!(b, b' ' | b'\t'))
+                            }))
                     {
                         self.discard_body_lines(1);
                         return Ok(Value::Null);
