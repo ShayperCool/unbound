@@ -51,6 +51,7 @@ namespace Unbound.Runtime
             // A Play mode left before its first frame has ended its entry too: Edit mode's
             // animation clocks are not held at the entry's zero step.
             AnimationSystem.EndPlayModeEntry();
+            SettingsAssets.RevertPlayModeEdits();
         }
 
         /// <summary>The editor domain is loading for Play mode: `isPlaying` is still false and
@@ -1563,7 +1564,6 @@ namespace Unbound.Runtime
             if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
             DestroyPlayModeObjects();
             EndLeavingPlayMode();
-            SettingsAssets.RevertPlayModeEdits();
             s_VirtualPlayerEditScenes = null;
             s_VirtualPlayerRestoreProblem = null;
             if (preparedRestore is { Length: > 0 })

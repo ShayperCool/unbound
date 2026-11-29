@@ -1039,7 +1039,11 @@ namespace UnityEditor
             {
                 Load();
                 s_InspectorUseIMGUIDefaultInspector = value;
-                if (!Compat.SettingsPersistenceMeasured) return;
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.m_InspectorUseIMGUIDefaultInspector", "keeps the value for the session on unmeasured Unity release families");
+                    return;
+                }
                 if (SettingsAssets.ReadBody("EditorSettings") == null)
                     Stubs.Ignored("UnityEditor.EditorSettings.m_InspectorUseIMGUIDefaultInspector", "the project has no readable EditorSettings.asset");
                 else
@@ -1063,6 +1067,7 @@ namespace UnityEditor
                 Load();
                 if (!Compat.SettingsPersistenceMeasured)
                 {
+                    Stubs.Ignored("UnityEditor.EditorSettings.enterPlayModeOptionsEnabled", "keeps the value for the session on unmeasured Unity release families");
                     s_EnterPlayModeOptionsEnabled = value;
                     return;
                 }
@@ -1085,7 +1090,11 @@ namespace UnityEditor
             {
                 Load();
                 s_EnterPlayModeOptions = value;
-                if (!Compat.SettingsPersistenceMeasured) return;
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.m_EnterPlayModeOptions", "keeps the value for the session on unmeasured Unity release families");
+                    return;
+                }
                 if (SettingsAssets.ReadBody("EditorSettings") == null)
                     Stubs.Ignored("UnityEditor.EditorSettings.m_EnterPlayModeOptions", "the project has no readable EditorSettings.asset");
                 else
@@ -1103,7 +1112,11 @@ namespace UnityEditor
             {
                 Load();
                 s_ForceAssetUnloadAndGCOnSceneLoad = value;
-                if (!Compat.SettingsPersistenceMeasured) return;
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.EditorSettings.m_ForceAssetUnloadAndGCOnSceneLoad", "keeps the value for the session on unmeasured Unity release families");
+                    return;
+                }
                 if (SettingsAssets.ReadBody("EditorSettings") == null)
                     Stubs.Ignored("UnityEditor.EditorSettings.m_ForceAssetUnloadAndGCOnSceneLoad", "the project has no readable EditorSettings.asset");
                 else

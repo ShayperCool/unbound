@@ -35,7 +35,7 @@ namespace UnityEngine.Tests
             var ps = Path.Combine(root, "ProjectSettings");
             Directory.CreateDirectory(ps);
             var src = Path.Combine(Repo(), "tests", "projects", "scenesave", "ProjectSettings");
-            foreach (var name in new[] { "VersionControlSettings.asset", "EditorSettings.asset", "ProjectSettings.asset" })
+            foreach (var name in new[] { "VersionControlSettings.asset", "EditorSettings.asset", "ProjectSettings.asset", "EditorBuildSettings.asset" })
                 File.Copy(Path.Combine(src, name), Path.Combine(ps, name));
             return root;
         }
@@ -193,9 +193,93 @@ namespace UnityEngine.Tests
                 Assert.Contains("m_Mode: Hidden Meta Files", File.ReadAllText(vcsPath));
                 Assert.Contains("m_ForceAssetUnloadAndGCOnSceneLoad: 1", File.ReadAllText(esPath));
                 Assert.Equal(psBeforePlay, File.ReadAllText(psPath));
+
+                // 5. Dirty-then-reverted Edit-mode settings stay in Unsaved() (preserving OnWillSaveAssets semantics).
+                PlayerSettings.runInBackground = false;
+                PlayerSettings.runInBackground = true;
+                Assert.Contains(SettingsAssets.Unsaved(), f => f.Name == "ProjectSettings");
+                AssetDatabase.SaveAssets();
+                Assert.Empty(SettingsAssets.Unsaved());
             }
             finally
             {
+                ProjectInfo.ProjectPath = beforeProject;
+                EditorSession.IsPlaying = beforePlaying;
+                SettingsAssets.Reset();
+                Directory.Delete(root, true);
+            }
+        }
+
+        [Fact]
+        public void PlayModeExitPathMixedBuildSettingsSerializedObjectAndSiblingCachesStayConsistent()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var root = CreateProjectCopy();
+            var beforeProject = ProjectInfo.ProjectPath;
+            bool beforePlaying = EditorSession.IsPlaying;
+            Texture2D tmpTex = null;
+            try
+            {
+                ProjectInfo.ProjectPath = root;
+                EditorSession.IsPlaying = false;
+                SettingsAssets.Reset();
+
+                var ebsPath = Path.Combine(root, "ProjectSettings", "EditorBuildSettings.asset");
+                var esPath = Path.Combine(root, "ProjectSettings", "EditorSettings.asset");
+                var psPath = Path.Combine(root, "ProjectSettings", "ProjectSettings.asset");
+                var psBeforePlay = File.ReadAllText(psPath);
+                var preMinSdk = PlayerSettings.Android.minSdkVersion;
+                var preIosVer = PlayerSettings.iOS.targetOSVersionString;
+                var preCode = PlayerSettings.Android.bundleVersionCode;
+                var preIosBuild = PlayerSettings.iOS.buildNumber;
+                var preRunInBg = Application.runInBackground;
+
+                EditorSession.IsPlaying = true;
+
+                // Mixed non-kept then kept edit on EditorBuildSettings must keep scenes on exit (not clobbered by PrePlayText).
+                EditorBuildSettings.UseParallelAssetBundleBuilding = true;
+                EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene { path = "Assets/Scenes/Base.unity", enabled = true } };
+
+                // Play-mode SerializedObject edit on ProjectSettings must revert and stay clean; on EditorSettings it must persist.
+                var psSo = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset")[0]);
+                psSo.FindProperty("defaultScreenWidth").intValue = 640;
+                psSo.FindProperty("runInBackground").boolValue = !preRunInBg;
+                Assert.True(psSo.ApplyModifiedProperties());
+                Assert.Equal(640, PlayerSettings.defaultScreenWidth);
+                Assert.Equal(!preRunInBg, Application.runInBackground);
+
+                var esSo = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/EditorSettings.asset")[0]);
+                esSo.FindProperty("m_ForceAssetUnloadAndGCOnSceneLoad").boolValue = false;
+                Assert.True(esSo.ApplyModifiedProperties());
+
+                // Sibling PlayerSettings static caches mutated in Play mode must revert when EndLeavingPlayMode runs.
+                PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel30;
+                PlayerSettings.iOS.targetOSVersionString = "17.0";
+                PlayerSettings.Android.bundleVersionCode = 99;
+                PlayerSettings.iOS.buildNumber = "42";
+                tmpTex = new Texture2D(1, 1);
+                PlayerSettings.SetPreloadedAssets(new Object[] { tmpTex });
+
+                // EndLeavingPlayMode (used by both ExitPlayMode and PlayerLoopDriver.FinishQuit) reverts non-kept settings.
+                EditorSession.EndLeavingPlayMode();
+                Assert.False(EditorSession.IsPlaying);
+                Assert.Equal(1920, PlayerSettings.defaultScreenWidth);
+                Assert.Equal(preRunInBg, Application.runInBackground);
+                Assert.Equal(preRunInBg, PlayerSettings.runInBackground);
+                Assert.Equal(preMinSdk, PlayerSettings.Android.minSdkVersion);
+                Assert.Equal(preIosVer, PlayerSettings.iOS.targetOSVersionString);
+                Assert.Equal(preCode, PlayerSettings.Android.bundleVersionCode);
+                Assert.Equal(preIosBuild, PlayerSettings.iOS.buildNumber);
+                Assert.Empty(PlayerSettings.GetPreloadedAssets());
+
+                SettingsAssets.SaveOnQuit();
+                Assert.Equal(psBeforePlay, File.ReadAllText(psPath));
+                Assert.Contains("Assets/Scenes/Base.unity", File.ReadAllText(ebsPath));
+                Assert.Contains("m_ForceAssetUnloadAndGCOnSceneLoad: 0", File.ReadAllText(esPath));
+            }
+            finally
+            {
+                if (tmpTex != null) Object.DestroyImmediate(tmpTex);
                 ProjectInfo.ProjectPath = beforeProject;
                 EditorSession.IsPlaying = beforePlaying;
                 SettingsAssets.Reset();
@@ -259,33 +343,58 @@ namespace UnityEngine.Tests
                         Assert.Contains(logs.Entries, e => e.Message.Contains(k, StringComparison.Ordinal));
                 }
 
-                // Unmeasured release: VersionControlSettings.mode logs setter notice, does not write files,
-                // and EditorSettings.enterPlayModeOptionsEnabled stays independent from enterPlayModeOptions.
+                // Unmeasured release: all newly persisted setters report loudly via Stubs.Ignored,
+                // keep values for the session without writing files, and enterPlayModeOptionsEnabled
+                // stays independent from enterPlayModeOptions.
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
                     ProjectInfo.ProjectPath = populatedDir;
                     EditorSession.IsPlaying = false;
                     SettingsAssets.Reset();
                     logs.Entries.Clear();
-                    Stubs.Forget("UnityEditor.VersionControlSettings.mode setter");
+                    string[] unmeasuredKeys =
+                    {
+                        "UnityEditor.VersionControlSettings.mode setter",
+                        "UnityEditor.EditorSettings.m_InspectorUseIMGUIDefaultInspector",
+                        "UnityEditor.EditorSettings.enterPlayModeOptionsEnabled",
+                        "UnityEditor.EditorSettings.m_EnterPlayModeOptions",
+                        "UnityEditor.EditorSettings.m_ForceAssetUnloadAndGCOnSceneLoad",
+                        "UnityEditor.PlayerSettings.runInBackground",
+                        "UnityEditor.PlayerSettings.defaultScreenWidth",
+                        "UnityEditor.PlayerSettings.defaultScreenHeight",
+                        "UnityEditor.PlayerSettings.allowUnsafeCode",
+                        "UnityEditor.PlayerSettings.stripEngineCode",
+                    };
+                    foreach (var k in unmeasuredKeys) Stubs.Forget(k);
 
                     var vcsPath = Path.Combine(populatedDir, "ProjectSettings", "VersionControlSettings.asset");
+                    var esPath = Path.Combine(populatedDir, "ProjectSettings", "EditorSettings.asset");
                     var psPath = Path.Combine(populatedDir, "ProjectSettings", "ProjectSettings.asset");
                     var vcsOrig = File.ReadAllText(vcsPath);
+                    var esOrig = File.ReadAllText(esPath);
                     var psOrig = File.ReadAllText(psPath);
 
                     VersionControlSettings.mode = "Hidden Meta Files";
-                    Assert.Contains(logs.Entries, e => e.Message.Contains("VersionControlSettings.mode setter", StringComparison.Ordinal));
-
+                    EditorSettings.inspectorUseIMGUIDefaultInspector = true;
                     EditorSettings.enterPlayModeOptionsEnabled = false;
                     EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
+                    EditorSettings.forceAssetUnloadAndGCOnSceneLoad = false;
                     Assert.False(EditorSettings.enterPlayModeOptionsEnabled);
                     Assert.Equal(EnterPlayModeOptions.DisableDomainReload, EditorSettings.enterPlayModeOptions);
 
+                    PlayerSettings.runInBackground = true;
                     PlayerSettings.defaultScreenWidth = 640;
+                    PlayerSettings.defaultScreenHeight = 480;
+                    PlayerSettings.allowUnsafeCode = true;
+                    PlayerSettings.stripEngineCode = true;
                     Assert.Equal(640, PlayerSettings.defaultScreenWidth);
+
+                    foreach (var k in unmeasuredKeys)
+                        Assert.Contains(logs.Entries, e => e.Message.Contains(k, StringComparison.Ordinal));
+
                     AssetDatabase.SaveAssets();
                     Assert.Equal(vcsOrig, File.ReadAllText(vcsPath));
+                    Assert.Equal(esOrig, File.ReadAllText(esPath));
                     Assert.Equal(psOrig, File.ReadAllText(psPath));
                 }
             }

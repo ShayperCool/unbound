@@ -405,7 +405,9 @@ namespace UnityEditor
             get => Application.runInBackground;
             set
             {
-                if (Compat.SettingsPersistenceMeasured && SettingsAssets.ReadBody("ProjectSettings") == null)
+                if (!Compat.SettingsPersistenceMeasured)
+                    Stubs.Ignored("UnityEditor.PlayerSettings.runInBackground", "keeps the value for the session on unmeasured Unity release families");
+                else if (SettingsAssets.ReadBody("ProjectSettings") == null)
                     Stubs.Ignored("UnityEditor.PlayerSettings.runInBackground", "the project has no readable ProjectSettings.asset");
                 Application.runInBackground = value;
             }
@@ -430,7 +432,36 @@ namespace UnityEditor
             s_DefaultScreenHeight = 768;
             s_AllowUnsafeCode = false;
             s_StripEngineCode = false;
+            s_Preloaded = null;
+            s_SetDefines.Clear();
+            Android.ResetBuildOnlyCache();
+            iOS.ResetBuildOnlyCache();
             Application.ResetRunInBackground();
+        }
+
+        /// <summary>Re-syncs cached PlayerSettings state from an updated or reverted ProjectSettings.asset body.</summary>
+        internal static void SyncFromProjectSettings(YNode body)
+        {
+            if (body == null) return;
+            s_Preloaded = null;
+            s_PreloadedRefs.Clear();
+            foreach (var entry in body.Get("preloadedAssets")?.Seq() ?? Array.Empty<YNode>())
+            {
+                long fileId = entry.Long("fileID");
+                var guid = entry.Str("guid", null);
+                if (fileId != 0 && !string.IsNullOrEmpty(guid)) s_PreloadedRefs.Add((guid, fileId));
+            }
+            s_SetDefines.Clear();
+            var defines = body.Get("scriptingDefineSymbols");
+            if (defines != null && defines.Kind == YKind.Map)
+                for (int i = 0; i < defines.Keys.Length; i++)
+                    s_SetDefines[defines.Keys[i]] = defines.Values[i].AsString();
+            Android.s_BundleVersionCode = body.Int("AndroidBundleVersionCode", 1);
+            var buildNum = body.Get("buildNumber")?.Get("iPhone");
+            iOS.s_BuildNumber = buildNum != null ? buildNum.AsString() : "1";
+            iOS.s_BuildNumberSet = buildNum != null;
+            Android.ResetBuildOnlyCache();
+            iOS.ResetBuildOnlyCache();
         }
 
         public static int defaultScreenWidth
@@ -440,7 +471,11 @@ namespace UnityEditor
             set
             {
                 s_DefaultScreenWidth = value;
-                if (!Compat.SettingsPersistenceMeasured) return;
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.PlayerSettings.defaultScreenWidth", "keeps the value for the session on unmeasured Unity release families");
+                    return;
+                }
                 if (SettingsAssets.ReadBody("ProjectSettings") == null)
                     Stubs.Ignored("UnityEditor.PlayerSettings.defaultScreenWidth", "the project has no readable ProjectSettings.asset");
                 else
@@ -454,7 +489,11 @@ namespace UnityEditor
             set
             {
                 s_DefaultScreenHeight = value;
-                if (!Compat.SettingsPersistenceMeasured) return;
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.PlayerSettings.defaultScreenHeight", "keeps the value for the session on unmeasured Unity release families");
+                    return;
+                }
                 if (SettingsAssets.ReadBody("ProjectSettings") == null)
                     Stubs.Ignored("UnityEditor.PlayerSettings.defaultScreenHeight", "the project has no readable ProjectSettings.asset");
                 else
@@ -468,7 +507,11 @@ namespace UnityEditor
             set
             {
                 s_AllowUnsafeCode = value;
-                if (!Compat.SettingsPersistenceMeasured) return;
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.PlayerSettings.allowUnsafeCode", "keeps the value for the session on unmeasured Unity release families");
+                    return;
+                }
                 if (SettingsAssets.ReadBody("ProjectSettings") == null)
                     Stubs.Ignored("UnityEditor.PlayerSettings.allowUnsafeCode", "the project has no readable ProjectSettings.asset");
                 else
@@ -482,7 +525,11 @@ namespace UnityEditor
             set
             {
                 s_StripEngineCode = value;
-                if (!Compat.SettingsPersistenceMeasured) return;
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.PlayerSettings.stripEngineCode", "keeps the value for the session on unmeasured Unity release families");
+                    return;
+                }
                 if (SettingsAssets.ReadBody("ProjectSettings") == null)
                     Stubs.Ignored("UnityEditor.PlayerSettings.stripEngineCode", "the project has no readable ProjectSettings.asset");
                 else
