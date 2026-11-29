@@ -612,33 +612,43 @@ namespace UnityEngine.Rendering
         {
             Span<Vector3> points = stackalloc Vector3[8];
             FrustumSlicePoints(in inverse, from, to, share, points);
-            // Orthogonal diagonals of the near and far faces: non-coplanar for any non-degenerate slice.
-            Vector3 p0 = points[0], p1 = points[2], p2 = points[5], p3 = points[7];
             Vector3 center;
             float radius;
-            var farCenter = (p2 + p3) * 0.5f;
-            float farR2 = (p2 - farCenter).sqrMagnitude;
-            if ((p0 - farCenter).sqrMagnitude <= farR2 && (p1 - farCenter).sqrMagnitude <= farR2)
+            var farCenter = (points[4] + points[5] + points[6] + points[7]) * 0.25f;
+            float farR2 = MaxSquaredDistance(points.Slice(4, 4), farCenter);
+            if (MaxSquaredDistance(points.Slice(0, 4), farCenter) <= farR2)
             {
                 center = farCenter;
                 radius = MathF.Sqrt(Math.Max(0f, farR2));
             }
             else
             {
-                var nearCenter = (p0 + p1) * 0.5f;
-                float nearR2 = (p0 - nearCenter).sqrMagnitude;
-                if ((p2 - nearCenter).sqrMagnitude <= nearR2 && (p3 - nearCenter).sqrMagnitude <= nearR2)
+                var nearCenter = (points[0] + points[1] + points[2] + points[3]) * 0.25f;
+                float nearR2 = MaxSquaredDistance(points.Slice(0, 4), nearCenter);
+                if (MaxSquaredDistance(points.Slice(4, 4), nearCenter) <= nearR2)
                 {
                     center = nearCenter;
                     radius = MathF.Sqrt(Math.Max(0f, nearR2));
                 }
                 else
                 {
-                    Circumsphere(p0, p1, p2, p3, points, out center, out radius);
+                    // Orthogonal diagonals of the near and far faces: non-coplanar for any non-degenerate slice.
+                    Circumsphere(points[0], points[2], points[5], points[7], points, out center, out radius);
                 }
             }
             var world = camera.cameraToWorldMatrix.MultiplyPoint(center);
             return new Vector4(world.x, world.y, world.z, radius);
+        }
+
+        static float MaxSquaredDistance(ReadOnlySpan<Vector3> points, Vector3 center)
+        {
+            float maxR2 = 0f;
+            for (int i = 0; i < points.Length; i++)
+            {
+                float d2 = (points[i] - center).sqrMagnitude;
+                if (d2 > maxR2) maxR2 = d2;
+            }
+            return maxR2;
         }
 
         static void Circumsphere(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, ReadOnlySpan<Vector3> points, out Vector3 center, out float radius)
@@ -654,15 +664,21 @@ namespace UnityEngine.Rendering
                 double dy = Det4(p0.x, s0, p0.z, 1.0, p1.x, s1, p1.z, 1.0, p2.x, s2, p2.z, 1.0, p3.x, s3, p3.z, 1.0);
                 double dz = Det4(p0.x, p0.y, s0, 1.0, p1.x, p1.y, s1, 1.0, p2.x, p2.y, s2, 1.0, p3.x, p3.y, s3, 1.0);
                 double inv2a = 0.5 / a;
-                center = new Vector3((float)(dx * inv2a), (float)(dy * inv2a), (float)(dz * inv2a));
-                radius = (p0 - center).magnitude;
-                return;
+                float cx = (float)(dx * inv2a), cy = (float)(dy * inv2a), cz = (float)(dz * inv2a);
+                if (float.IsFinite(cx) && float.IsFinite(cy) && float.IsFinite(cz))
+                {
+                    center = new Vector3(cx, cy, cz);
+                    float r2 = MaxSquaredDistance(points, center);
+                    if (float.IsFinite(r2))
+                    {
+                        radius = MathF.Sqrt(Math.Max(0f, r2));
+                        return;
+                    }
+                }
             }
             // Degenerate slice (e.g. collapsed near/far or zero-size frustum): bound the eight points.
             center = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
-            float maxR2 = 0f;
-            for (int i = 0; i < 8; i++) maxR2 = Math.Max(maxR2, (points[i] - center).sqrMagnitude);
-            radius = MathF.Sqrt(maxR2);
+            radius = MathF.Sqrt(Math.Max(0f, MaxSquaredDistance(points, center)));
         }
 
         static double Det4(

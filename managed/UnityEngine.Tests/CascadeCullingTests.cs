@@ -302,5 +302,42 @@ namespace UnityEngine.Tests
             Assert.True(float.IsFinite(sphere.x) && float.IsFinite(sphere.y) && float.IsFinite(sphere.z) && float.IsFinite(sphere.w));
             Assert.True(sphere.w > 0f);
         }
+
+        [Fact]
+        public void AsymmetricAndObliqueSliceSphereEnclosesAllEightCorners()
+        {
+            // Asymmetric off-center perspective (lens shift) and oblique near-plane clip.
+            m_Camera.usePhysicalProperties = true;
+            m_Camera.lensShift = new Vector2(0.35f, -0.25f);
+            AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
+
+            var oblique = m_Camera.CalculateObliqueMatrix(new Vector4(0.3f, 0.5f, -0.8f, -1.5f).normalized);
+            m_Camera.projectionMatrix = oblique;
+            AssertEnclosesSlice(m_Camera, 0f, 0.5f, 0.2f);
+            AssertEnclosesSlice(m_Camera, 0.5f, 1f, 0.2f);
+        }
+
+        static void AssertEnclosesSlice(Camera camera, float from, float to, float share)
+        {
+            var sphere = CullingResults.SliceSphere(camera, from, to, share);
+            Assert.True(float.IsFinite(sphere.x) && float.IsFinite(sphere.y) && float.IsFinite(sphere.z) && float.IsFinite(sphere.w));
+            var center = new Vector3(sphere.x, sphere.y, sphere.z);
+            var inv = Matrix4x4.Inverse(camera.projectionMatrix);
+            var frustum = new Vector3[8];
+            for (int i = 0; i < 8; i++)
+            {
+                int corner = i & 3;
+                var v = inv * new Vector4(corner == 0 || corner == 3 ? -1f : 1f, corner < 2 ? -1f : 1f, i < 4 ? -1f : 1f, 1f);
+                frustum[i] = new Vector3(v.x, v.y, v.z) / v.w;
+            }
+            float t0 = from * share, t1 = to * share;
+            for (int i = 0; i < 4; i++)
+            {
+                var pNear = camera.cameraToWorldMatrix.MultiplyPoint(frustum[i] * (1f - t0) + frustum[i + 4] * t0);
+                var pFar = camera.cameraToWorldMatrix.MultiplyPoint(frustum[i] * (1f - t1) + frustum[i + 4] * t1);
+                Assert.True((pNear - center).magnitude <= sphere.w + 1e-3f, $"near corner {i} outside sphere");
+                Assert.True((pFar - center).magnitude <= sphere.w + 1e-3f, $"far corner {i} outside sphere");
+            }
+        }
     }
 }
