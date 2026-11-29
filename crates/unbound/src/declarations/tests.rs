@@ -113,6 +113,10 @@ fn opaque_choices_keep_their_reason_and_retry_state() {
         Err(Unknown::fixed("unreadable choices")),
         None,
         None,
+        false,
+        None,
+        None,
+        None,
     );
     assert!(opaque["keyword_sets"].is_null());
     assert_eq!(opaque["keyword_sets_reason"], "unreadable choices");
@@ -123,10 +127,24 @@ fn opaque_choices_keep_their_reason_and_retry_state() {
         Err(Unknown::transient("includes unavailable")),
         Some(true),
         Some(true),
+        false,
+        None,
+        None,
+        None,
     );
     assert!(retry["keyword_sets"].is_null());
     assert_eq!(retry["keyword_sets_transient"], true);
-    let empty = pass_json("Empty", &[], Ok(Vec::new()), Some(false), Some(false));
+    let empty = pass_json(
+        "Empty",
+        &[],
+        Ok(Vec::new()),
+        Some(false),
+        Some(false),
+        false,
+        None,
+        None,
+        None,
+    );
     assert_eq!(empty["keyword_sets"], json!([]));
     // Whether the pass declares procedural / GPU instancing: unknown, yes, no.
     assert!(opaque["procedural_instancing"].is_null());
@@ -1056,6 +1074,7 @@ fn unresolved_builtin_use_passes_are_unknown_not_tagless() {
         name: name.into(),
         tags: vec![("LIGHTMODE".into(), light_mode.into())],
         use_pass: use_pass.into(),
+        is_grab_pass: false,
     };
     let shader = |passes: Vec<DeclaredPass>| Builtin {
         subshaders: vec![DeclaredSubShader {
@@ -1090,7 +1109,7 @@ fn unresolved_builtin_use_passes_are_unknown_not_tagless() {
     assert_eq!(resolved["subshaders_known"], true, "{resolved}");
     assert_eq!(
         resolved["subshaders"][0]["passes"][1],
-        json!({ "name": "Picking", "tags": [["LIGHTMODE", "Picking"]], "keyword_sets": null, "keyword_sets_reason": "serialized built-in variant choices are not read", "keyword_sets_transient": false, "procedural_instancing": false, "instancing": false })
+        json!({ "name": "Picking", "tags": [["LIGHTMODE", "Picking"]], "is_grab_pass": false, "source_code": null, "stages": null, "stage_keywords": null, "keyword_sets": null, "keyword_sets_reason": "serialized built-in variant choices are not read", "keyword_sets_transient": false, "procedural_instancing": false, "instancing": false })
     );
 
     let unresolved = ask(&provider, "Tests/Unresolved");
@@ -1232,6 +1251,7 @@ fn subshaders_carry_their_lod_and_device_limits() {
                     name: "FORWARD".into(),
                     tags: vec![("LIGHTMODE".into(), "FORWARDBASE".into())],
                     use_pass: String::new(),
+                    is_grab_pass: false,
                 }],
                 lod: 150,
             }],
@@ -1514,7 +1534,8 @@ fn a_subshader_with_a_geometry_stage_runs_as_the_editors_device_runs_it() {
 
 #[test]
 fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
-    let scratch = Temp::new("decl-s7");
+    let scratch = Scratch::new("decl-s7");
+    scratch.write("CGIncludes/UnityCG.cginc", "");
     let include = scratch.0.join("Assets/Includes/SharedStage.hlsl");
     std::fs::create_dir_all(include.parent().unwrap()).unwrap();
     std::fs::write(
@@ -1522,8 +1543,7 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
         "#pragma vertex vert\n#pragma fragment frag\n#pragma multi_compile_fragment _ KW_INC_FRAG\n",
     )
     .unwrap();
-    write(
-        &scratch.0,
+    scratch.write(
         "Assets/Edge.shader",
         r#"Shader "Tests/S7Edge" {
             SubShader {
@@ -1560,7 +1580,7 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     ));
-    let names = provider.all_shaders();
+    let names: Vec<String> = serde_json::from_str(&provider.all_shaders()).unwrap();
     assert!(names.iter().any(|n| n == "Tests/S7Edge"), "{names:?}");
 
     let answer = ask(&provider, "Tests/S7Edge");
@@ -1600,10 +1620,10 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
         "{stage_kws:?}"
     );
 
-    // Unsupported SubShader failing to resolve (unresolved UsePass) sets serialized_subshaders_known=false
-    // rather than silently copying runtime SubShaders; UsePass targeting a surface shader reports V|F stages.
-    write(
-        &scratch.0,
+    // Unsupported SubShader failing to resolve (unmeasured surface option inside a renderer-excluded SubShader)
+    // sets serialized_subshaders_known=false rather than silently copying runtime SubShaders;
+    // UsePass targeting a surface shader reports V|F stages.
+    scratch.write(
         "Assets/SurfTarget.shader",
         r#"Shader "Tests/S7SurfTarget" {
             SubShader {
@@ -1615,8 +1635,7 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
             }
         }"#,
     );
-    write(
-        &scratch.0,
+    scratch.write(
         "Assets/UseSurf.shader",
         r#"Shader "Tests/S7UseSurf" {
             SubShader {
@@ -1624,20 +1643,17 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
             }
         }"#,
     );
-    write(
-        &scratch.0,
+    scratch.write(
         "Assets/BadUnsup.shader",
         r#"Shader "Tests/S7BadUnsup" {
             SubShader {
                 Tags { "Custom"="D3D" }
-                UsePass "Tests/DoesNotExist/MAIN"
-                Pass {
-                    HLSLPROGRAM
-                    #pragma only_renderers d3d11
-                    #pragma vertex vert
-                    #pragma fragment frag
-                    ENDHLSL
-                }
+                CGPROGRAM
+                #pragma only_renderers d3d11
+                #pragma surface surf Lambert nolightmap
+                struct Input { float2 uv; };
+                void surf(Input i, inout SurfaceOutput o) {}
+                ENDCG
             }
             SubShader {
                 Tags { "Custom"="GL" }
