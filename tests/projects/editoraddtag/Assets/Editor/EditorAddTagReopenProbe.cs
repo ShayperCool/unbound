@@ -52,6 +52,10 @@ public static class EditorAddTagReopenProbe
             case "recovered-save-read": ReadRecoveredLayout(); break;
             case "typed-save-write": WriteTypedLayout(); break;
             case "typed-save-read": ReadTypedLayout(); break;
+            case "flow-edit": RecordFlowEdit(); break;
+            case "flow-edit-wrapped": RecordWrappedFlowEdit(); break;
+            case "flow-save-write": WriteFlowSettings(); break;
+            case "flow-save-read": ReadFlowSettings(); break;
         }
     }
 
@@ -70,6 +74,8 @@ public static class EditorAddTagReopenProbe
     public static void ReadRecoveredLayout() => Read();
     public static void WriteTypedLayout() => Write();
     public static void ReadTypedLayout() => Read();
+    public static void WriteFlowSettings() => Write();
+    public static void ReadFlowSettings() => Read();
 
     static readonly string LongSortingName = new string('W', 76) + " #sort";
     static readonly string DashSortingName = new string('W', 69) + " xxxxxxx - Foreground";
@@ -201,6 +207,44 @@ public static class EditorAddTagReopenProbe
 
     public static void RecordRenderingReset() => EditorApplication.delayCall += () =>
         CaptureTagSettings(new[] { "Ordinary" }, resetRendering: true);
+
+    public static void RecordFlowEdit() => EditorApplication.delayCall += CaptureFlowEdit;
+    public static void RecordWrappedFlowEdit() => EditorApplication.delayCall += CaptureFlowEdit;
+
+    static void CaptureFlowEdit()
+    {
+        using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
+        string RenderState()
+        {
+            var layers = settings.FindProperty("m_RenderingLayers");
+            var serialized = Enumerable.Range(0, layers.arraySize).Select(i => layers.GetArrayElementAtIndex(i).stringValue);
+            var live = Enumerable.Range(0, 3).Select(RenderingLayerMask.RenderingLayerToName);
+            return string.Join("|", serialized) + "/" + string.Join("|", live);
+        }
+        var sorting = settings.FindProperty("m_SortingLayers");
+        var entries = Enumerable.Range(0, sorting.arraySize).Select(i => sorting.GetArrayElementAtIndex(i));
+        var rows = new List<string> {
+            Encode("tags.initial", string.Join("|", ReadTags(settings))),
+            Encode("tags.live", string.Join("|", new[] { "Ordinary", "Second Tail", "Following" }.Select(InternalEditorUtility.tags.Contains))),
+            Encode("sorting.serialized", string.Join("|", entries.Select(entry =>
+                entry.FindPropertyRelative("name").stringValue + ":" + entry.FindPropertyRelative("uniqueID").longValue))),
+            Encode("sorting.live", SortingLayer.IDToName(42) + "|" + SortingLayer.IDToName(77)),
+            Encode("render.initial", RenderState()),
+        };
+        settings.FindProperty("layers").GetArrayElementAtIndex(8).stringValue = "Flow Layer";
+        settings.ApplyModifiedProperties();
+        settings.Update();
+        rows.Add(Encode("edit.layer", LayerMask.LayerToName(8)));
+        rows.Add(Encode("render.afterLayer", RenderState()));
+        settings.FindProperty("m_RenderingLayers").GetArrayElementAtIndex(0).stringValue = "Reassigned";
+        settings.ApplyModifiedProperties();
+        settings.Update();
+        rows.Add(Encode("render.afterSlotZero", RenderState()));
+        InternalEditorUtility.AddTag("Added after flow edit");
+        settings.Update();
+        rows.Add(Encode("tags.after", string.Join("|", ReadTags(settings))));
+        Finish(rows);
+    }
 
     static void CaptureTagSettings(string[] expected, bool resetRendering = false)
     {
