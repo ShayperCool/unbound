@@ -40,24 +40,24 @@
   "reason": "small rounding at range fade: 80 pixels up to 2/255 (was 4383 up to 12/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_cascades": {
-  "pixels": 212,
-  "worst": 14,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 178,
+  "worst": 9,
+  "reason": "shadow edges: 178 pixels up to 9/255 along shadow boundaries (was 212 up to 14 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
  },
  "shadow_directional_hard": {
-  "pixels": 59,
+  "pixels": 53,
   "worst": 16,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "shadow edges: 53 pixels up to 16/255 along shadow boundaries (was 59 up to 16 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
  },
  "shadow_directional_hard_mask": {
-  "pixels": 101,
+  "pixels": 90,
   "worst": 19,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "shadow edges: 90 pixels up to 19/255 along shadow boundaries (was 101 up to 19 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
  },
  "shadow_directional_soft": {
-  "pixels": 296,
+  "pixels": 295,
   "worst": 7,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "shadow edges: 295 pixels up to 7/255 along shadow boundaries (was 296 up to 7 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
  },
  "shadow_directional_soft_mask": {
   "pixels": 198,
@@ -70,9 +70,9 @@
   "reason": "1-LSB sRGB rounding: 26 pixels up to 1/255 (was 4029 up to 6/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_shadows_only": {
-  "pixels": 122,
+  "pixels": 117,
   "worst": 16,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "shadow edges: 117 pixels up to 16/255 along shadow boundaries (was 122 up to 16 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
  },
  "shadow_spot": {
   "pixels": 4,
@@ -80,14 +80,14 @@
   "reason": "1-LSB sRGB rounding: 4 pixels up to 1/255 (was 4295 up to 48/255 before Soft.psd default spot cookie and 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_two_directionals": {
-  "pixels": 437,
+  "pixels": 419,
   "worst": 11,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "shadow edges: 419 pixels up to 11/255 along shadow boundaries (was 437 up to 11 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
  },
  "shadow_two_sided": {
-  "pixels": 43,
+  "pixels": 38,
   "worst": 6,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "shadow edges: 38 pixels up to 6/255 along shadow boundaries (was 43 up to 6 before frustum-corner SliceSphere); 6000.0.71f1, Linux GPU"
  },
  "spot": {
   "pixels": 11,
