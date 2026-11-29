@@ -149,5 +149,121 @@ namespace UnityEngine.Tests
             using (TestRelease.Pin(TestRelease.Unmeasured))
                 Assert.True(ScriptedImports.ImportsAsset(typeof(GenImporter), "Assets/Data/Mismatch.json", overridden: false));
         }
+
+        [Fact]
+        public void BuiltinUiToolkitImportersResolveSelectAndSerializeFreshSections()
+        {
+            const string builtinGuid = "0000000000000000e000000000000000";
+            var styleType = typeof(UnityEditor.UIElements.StyleSheets.StyleSheetImporter);
+            var themeType = typeof(UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter);
+            var viewType = typeof(UnityEditor.UIElements.UIElementsViewImporter);
+
+            Assert.Equal(styleType, EngineScripts.Resolve(builtinGuid, 12385));
+            Assert.Equal(themeType, EngineScripts.Resolve(builtinGuid, 12388));
+            Assert.Equal(viewType, EngineScripts.Resolve(builtinGuid, 13804));
+
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                Assert.Equal((builtinGuid, 12385L, 0), ScriptedImports.ScriptOf(styleType));
+                Assert.Equal((builtinGuid, 12388L, 0), ScriptedImports.ScriptOf(themeType));
+                Assert.Equal((builtinGuid, 13804L, 0), ScriptedImports.ScriptOf(viewType));
+
+                Assert.Equal(styleType, ScriptedImports.ForExtension("Assets/Data/Style.uss"));
+                Assert.Equal(themeType, ScriptedImports.ForExtension("Assets/Data/Theme.TSS"));
+                Assert.Equal(viewType, ScriptedImports.ForExtension("Assets/Data/View.uxml"));
+
+                var ussSection = ScriptedImports.FreshSection(styleType);
+                Assert.Contains("script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}", ussSection);
+                Assert.Contains("disableValidation: 0", ussSection);
+
+                var tssSection = ScriptedImports.FreshSection(themeType);
+                Assert.Contains("script: {fileID: 12388, guid: 0000000000000000e000000000000000, type: 0}", tssSection);
+                Assert.Contains("disableValidation: 0", tssSection);
+
+                var uxmlSection = ScriptedImports.FreshSection(viewType);
+                Assert.Contains("script: {fileID: 13804, guid: 0000000000000000e000000000000000, type: 0}", uxmlSection);
+                Assert.DoesNotContain("disableValidation", uxmlSection);
+            }
+
+            // Unmeasured release family does not expose the 6000.0 UI Toolkit ScriptedImporter selection.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Assert.Null(ScriptedImports.ForExtension("Assets/Data/Style.uss"));
+                Assert.Null(ScriptedImports.ScriptOf(styleType));
+            }
+        }
+
+        [Fact]
+        public void UssImporterDisableValidationSuppressesPropertyWarnings()
+        {
+            var prevData = UnityEditor.UnityInstallInfo.DataPath;
+            string data = null;
+            foreach (var candidate in new[]
+            {
+                System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), "Unity/Hub/Editor/6000.0.71f1/Editor/Data"),
+                "/Applications/Unity/Hub/Editor/6000.0.71f1/Unity.app/Contents",
+            })
+                if (System.IO.File.Exists(System.IO.Path.Combine(candidate, "Managed/UnityEngine/UnityEngine.UIElementsModule.dll"))) { data = candidate; break; }
+            if (data == null) return;
+
+            var warnings = new System.Collections.Generic.List<string>();
+            Application.LogCallback onLog = (msg, _, type) => { if (type == LogType.Warning) warnings.Add(msg); };
+            Application.logMessageReceived += onLog;
+            try
+            {
+                UnityEditor.UnityInstallInfo.DataPath = data;
+                UnityEngine.UIElements.StyleSheets.UssValidation.Reset();
+                using var release = TestRelease.Pin(TestRelease.Measured);
+
+                var sheet1 = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+                new Unbound.UIElements.UssImporter("Assets/Test.uss").Import(sheet1, ".a { width: bogus; }\n");
+                Assert.NotEmpty(warnings);
+
+                warnings.Clear();
+                var sheet2 = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+                new Unbound.UIElements.UssImporter("Assets/Test.uss") { validate = false }.Import(sheet2, ".a { width: bogus; }\n");
+                Assert.Empty(warnings);
+
+                // In-place adoption replaces rules/tables and preserves default-stylesheet state.
+                sheet1.isDefaultStyleSheet = true;
+                var sheet3 = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+                new Unbound.UIElements.UssImporter("Assets/Test.uss").Import(sheet3, ".b { width: 42px; }\n");
+                int expectedHash = sheet3.contentHash;
+                Assert.NotEqual(0, expectedHash);
+                Unbound.UIElements.UssImporter.Adopt(sheet1, sheet3, "Assets/Test.uss", changed: false);
+                Assert.True(sheet1.isDefaultStyleSheet);
+                Assert.Equal(expectedHash, sheet1.contentHash);
+                Assert.False(sheet1.importedWithWarnings);
+                Assert.Single(sheet1.rules);
+                Assert.Equal("width", sheet1.rules[0].properties[0].name);
+                Object.DestroyImmediate(sheet1);
+                Object.DestroyImmediate(sheet2);
+                Object.DestroyImmediate(sheet3);
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+                UnityEditor.UnityInstallInfo.DataPath = prevData;
+                UnityEngine.UIElements.StyleSheets.UssValidation.Reset();
+            }
+        }
+
+        [ScriptedImporter(1, "uss")]
+        sealed class ProjectUssImporter : ScriptedImporter
+        {
+            public override void OnImportAsset(AssetImportContext ctx) { }
+        }
+
+        [Fact]
+        public void BuiltinStyleSheetImporterCollidesWithAProjectUssImporter()
+        {
+            var types = ScriptedImports.ImporterTypes(new[] { typeof(ProjectUssImporter).Assembly });
+            Assert.Contains(typeof(UnityEditor.UIElements.StyleSheets.StyleSheetImporter), types);
+            Assert.Contains(typeof(UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter), types);
+            Assert.Contains(typeof(UnityEditor.UIElements.UIElementsViewImporter), types);
+            var selection = ScriptedImports.Select(types, type => type.Assembly == typeof(ProjectUssImporter).Assembly);
+            Assert.Contains("uss", selection.Rejected);
+            Assert.False(selection.ByExtension.ContainsKey("uss"));
+        }
     }
 }

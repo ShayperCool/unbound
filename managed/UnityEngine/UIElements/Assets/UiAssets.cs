@@ -49,8 +49,16 @@ namespace Unbound.UIElements
                 sheet.name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
                 sheet.IsPersistentAsset = true;
             }
+            bool disableValidation = false;
+            if (Compat.UiToolkitScriptedImportersMeasured && !string.IsNullOrEmpty(info.Guid) && Native.IsReady)
+            {
+                var settings = Native.LoadDocuments("meta:" + info.Guid);
+                if (settings.Count > 0 && settings[0].TypeName == "ScriptedImporter")
+                    disableValidation = settings[0].Body.Bool("disableValidation");
+            }
             var importer = new UssImporter(info.Path)
             {
+                validate = !disableValidation,
                 resolveAsset = AssetPaths.LoadUrl,
                 resolveImport = href => AssetPaths.LoadImport(info.Path, href),
             };

@@ -35,9 +35,9 @@ namespace UnityEditor
             return types;
         }
 
-        /// <summary>The importer the asset's extension has: a project ScriptedImporter declaring it,
-        /// else its native importer; null for an extension none declares (the DefaultImporter), and
-        /// for the UI Toolkit files' ScriptedImporters, whose classes Unbound lacks.</summary>
+        /// <summary>The importer the asset's extension has: a project ScriptedImporter declaring it
+        /// (or a built-in UI Toolkit ScriptedImporter on measured releases), else its native
+        /// importer; null for an extension none declares (the DefaultImporter).</summary>
         public static Type GetDefaultImporter(string path)
         {
             if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(AssetPathToGUID(path))) return null;
@@ -160,9 +160,26 @@ namespace UnityEditor
             var written = AssetPaths.WithImporterOverride(text, hash);
             // The section of the importer the asset has now, unless the section stands for its class
             // already (any of a class's script files).
-            bool own = NamedScript(written) is { } named && AssetImporter.GetAtPath(path) is { } current
-                && GameDomain.ResolveScript(named.Guid, named.FileId) == current.GetType();
+            var named = NamedScript(written);
+            bool own = named is { } n && AssetImporter.GetAtPath(path) is { } current
+                && GameDomain.ResolveScript(n.Guid, n.FileId) == current.GetType();
             if (hash != null && !own && OwnImporterSection(path, written) is { } section) written = AssetPaths.WithImporterSection(written, section);
+            // When the .meta already has a ScriptedImporter section and the new effective importer
+            // is a different ScriptedImporter (e.g. overriding or clearing an override on a .uss
+            // asset whose default is StyleSheetImporter), Unity writes the new importer's fresh
+            // section (measured on Unity 6000.0.71f1, tests/projects/uitkimporters override_flow.*).
+            if (Compat.UiToolkitScriptedImportersMeasured && named is { } existingScript)
+            {
+                var targetType = hash != null
+                    ? ScriptedImports.ForOverrideHash(hash)
+                    : GetDefaultImporter(path);
+                if (targetType != null && typeof(ScriptedImporter).IsAssignableFrom(targetType)
+                    && GameDomain.ResolveScript(existingScript.Guid, existingScript.FileId) != targetType
+                    && ScriptedImports.FreshSection(targetType) is { } nextSection)
+                {
+                    written = AssetPaths.WithImporterSection(written, nextSection);
+                }
+            }
             if (written != text)
             {
                 try { System.IO.File.WriteAllText(meta, written); }
@@ -201,7 +218,7 @@ namespace UnityEditor
         internal static string OwnImporterSection(string path, string text)
         {
             var section = NamedScript(text);
-            if (AssetImporter.GetAtPath(path) is ScriptedImporter importer && GameDomain.ScriptOf(importer.GetType()) is { } own)
+            if (AssetImporter.GetAtPath(path) is ScriptedImporter importer && ScriptedImports.ScriptOf(importer.GetType()) is { } own)
             {
                 if (section != null && string.Equals(section.Value.Guid, own.Guid, StringComparison.OrdinalIgnoreCase)
                     && section.Value.FileId == own.FileId) return null;

@@ -88,6 +88,14 @@ namespace Unbound.Runtime
         /// importer (unmeasured).</summary>
         internal static bool ScriptedImporterSelectionMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Built-in UI Toolkit ScriptedImporter classes (StyleSheetImporter for .uss,
+        /// ThemeStyleSheetImporter for .tss, UIElementsViewImporter for .uxml), their
+        /// AssetDatabase importer queries, disableValidation suppression, and ScriptedImporter
+        /// .meta section replacement on open/override/labels, measured on Unity 6000.0.71f1
+        /// (tests/projects/importerpick, tests/projects/scenesave label-metas,
+        /// tests/projects/uitkimporters). Other releases keep the unmeasured behaviour.</summary>
+        internal static bool UiToolkitScriptedImportersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         // The default texture platform binding and legacy alpha receiver are measured in
         // tests/projects/textureplatformnames on Unity 6000.0.71f1.
         internal const string TextureImporterLegacyBindingsFamily = "6000.0";
