@@ -72,7 +72,9 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'tabbed-block-utf8-header': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-block-consecutive': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-block-resumed-block': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'tabbed-block-resumed-flow': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'tabbed-block-resumed-flow': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-resumed-quote': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-resumed-bare': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -85,7 +87,8 @@ WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
 TABBED_BLOCK_BODIES = ('tabbed-block-scalar-body', 'tabbed-block-boundary', 'tabbed-block-compact-map',
                        'tabbed-block-eof-spaces', 'tabbed-block-quoted-separator', 'tabbed-block-terminal',
                        'tabbed-block-tab-marker', 'tabbed-block-utf8-header', 'tabbed-block-consecutive',
-                       'tabbed-block-resumed-block', 'tabbed-block-resumed-flow')
+                       'tabbed-block-resumed-block', 'tabbed-block-resumed-flow', 'tabbed-block-resumed-quote',
+                       'tabbed-block-resumed-bare')
 
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
@@ -266,15 +269,22 @@ def assemble_editor_session(root, profile):
             elif profile == 'tabbed-block-resumed-flow':
                 first += b'   - [First,\n  ]\n'
                 remaining = b'  - Tail\n'
+            elif profile == 'tabbed-block-resumed-quote':
+                first += b'   - ["First\n  Second"]\n   - [Valid,\n    Deeper]\n'
+                remaining = b'  - Tail\n'
+            elif profile == 'tabbed-block-resumed-bare':
+                first += b'   -\n   - Next\n'
+                remaining = b'  - Tail\n'
 
             names = first + remaining
             if profile in ('tabbed-block-boundary', 'tabbed-block-terminal', 'tabbed-block-tab-marker',
-                           'tabbed-block-resumed-block', 'tabbed-block-resumed-flow'):
+                           'tabbed-block-resumed-block', 'tabbed-block-resumed-flow', 'tabbed-block-resumed-quote',
+                           'tabbed-block-resumed-bare'):
                 sorting = fixture.index(b'  m_SortingLayers:')
                 rendering = fixture.index(b'  m_RenderingLayers:')
                 rendering_field = b'  m_RenderingLayers:\n  - Default\n' + names
                 sorting_field = fixture[sorting:rendering]
-                if profile in ('tabbed-block-resumed-block', 'tabbed-block-resumed-flow'):
+                if profile.startswith('tabbed-block-resumed-'):
                     sorting_field = sorting_field.replace(b'  - name: null\n', b'  - name: Later\n', 1)
                 fixture = fixture[:sorting] + rendering_field + sorting_field
             else:
