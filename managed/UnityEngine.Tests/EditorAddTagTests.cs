@@ -1,5 +1,7 @@
+using System;
 using System.IO;
 using Unbound.Runtime;
+using UnityEditor;
 using UnityEditorInternal;
 using Xunit;
 
@@ -65,6 +67,62 @@ namespace UnityEngine.Tests
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
             Assert.Equal("\"EscapedFirst\\uD83D\\uDC8E\"", YamlScalars.Text("EscapedFirst💎", 0, 0, breaks: false));
+        }
+
+        [Theory]
+        [InlineData("")]
+        [InlineData("  m_RenderingLayers: []\n")]
+        public void MissingOrEmptyRenderingLayersExposeTheDefault(string rendering)
+        {
+            WithTagManager("  tags: []\n" + rendering, (_, file) =>
+            {
+                using var settings = new SerializedObject(file.Object);
+                var names = settings.FindProperty("m_RenderingLayers");
+                Assert.Equal(1, names.arraySize);
+                Assert.Equal("Default", names.GetArrayElementAtIndex(0).stringValue);
+                Assert.Equal(rendering.Length == 0, file.Body.Get("m_RenderingLayers") == null);
+            });
+        }
+
+        [Fact]
+        public void SavingAnInterruptedTagManagerQuotePreservesTheSourceAndReportsWhy()
+        {
+            WithTagManager("  tags:\n  - 'Lead\n---  !u!78 &2'\n  - Following\n", (path, file) =>
+            {
+                var original = File.ReadAllBytes(path);
+                file.Dirty = true;
+                Stubs.Forget("UnityEditor.AssetDatabase.SaveAssets");
+                using var logs = new RecordedLogs();
+
+                SettingsAssets.Save(file);
+
+                Assert.True(file.Dirty);
+                Assert.Equal(original, File.ReadAllBytes(path));
+                Assert.Contains(logs.Logged, message => message.Contains("TagManager settings contain a quote interrupted by a document header"));
+            });
+        }
+
+        static void WithTagManager(string body, Action<string, SettingsFile> check)
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+            var directory = Directory.CreateTempSubdirectory("unbound-addtag-").FullName;
+            var previousProject = ProjectInfo.ProjectPath;
+            ProjectInfo.ProjectPath = directory;
+            SettingsAssets.Reset();
+            try
+            {
+                var settings = Directory.CreateDirectory(Path.Combine(directory, "ProjectSettings"));
+                var path = Path.Combine(settings.FullName, "TagManager.asset");
+                File.WriteAllText(path, UnityYamlText.Preamble + "--- !u!78 &1\nTagManager:\n" + body);
+                check(path, SettingsAssets.AtPath("ProjectSettings/TagManager.asset"));
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = previousProject;
+                SettingsAssets.Reset();
+                Directory.Delete(directory, true);
+            }
         }
 
         static void CheckDiagnostic(string tag, string context)

@@ -89,6 +89,7 @@ namespace Unbound.Runtime
         internal bool Dirty;
         /// <summary>Serialized text before Play-mode edits that are discarded when Play mode ends.</summary>
         internal string PrePlayText;
+        internal bool TagManagerQuoteInterrupted;
 
         internal string AssetPath => "ProjectSettings/" + Name + ".asset";
         internal string FilePath => Path.Combine(ProjectInfo.ProjectPath ?? "", "ProjectSettings", Name + ".asset");
@@ -254,10 +255,15 @@ namespace Unbound.Runtime
             if (string.IsNullOrEmpty(ProjectInfo.ProjectPath) || !File.Exists(file.FilePath)) return false;
             var text = File.ReadAllText(file.FilePath);
             if (!text.StartsWith("%YAML", StringComparison.Ordinal)) return false;
-            file.Documents = UnityYamlText.Parse(text, file.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured);
+            bool tagManager = file.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured;
+            file.Documents = UnityYamlText.Parse(text, tagManager);
+            file.TagManagerQuoteInterrupted = tagManager && file.Documents.Any(doc => HasInterruptedQuote(doc.Body));
             file.LoadedPath = file.FilePath;
             return true;
         }
+
+        static bool HasInterruptedQuote(YText value) =>
+            value.QuoteEndsAtHeader || value.Values.Any(HasInterruptedQuote) || value.Items.Any(HasInterruptedQuote);
 
         static bool Load(SettingsFile file)
         {
@@ -581,6 +587,11 @@ namespace Unbound.Runtime
             foreach (var f in s_Files?.Values ?? Enumerable.Empty<SettingsFile>())
             {
                 if (!f.Dirty || f.Documents == null || (only != null && f != only)) continue;
+                if (f.TagManagerQuoteInterrupted)
+                {
+                    Stubs.Ignored("UnityEditor.AssetDatabase.SaveAssets", "TagManager settings contain a quote interrupted by a document header");
+                    continue;
+                }
                 try
                 {
                     File.WriteAllText(f.FilePath, UnityYamlText.Write(f.Documents));
@@ -638,8 +649,18 @@ namespace Unbound.Runtime
                 TreeTarget = file,
             };
             var body = file.Body ?? YText.Map();
+            bool tagManager = file is SettingsFile { Name: "TagManager" } && Compat.TagManagerScalarLayoutMeasured;
             foreach (var s in file.Tree)
-                Add(root, Build(root, s, body.Get(s.Name), -1));
+            {
+                var value = body.Get(s.Name);
+                if (tagManager && s.Name == "m_RenderingLayers" &&
+                    (value == null || (value.Kind == YKind.Seq && value.Items.Count == 0)))
+                {
+                    value = YText.Seq();
+                    value.Items.Add(YText.Scalar("Default"));
+                }
+                Add(root, Build(root, s, value, -1));
+            }
             return root;
         }
 
