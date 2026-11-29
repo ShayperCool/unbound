@@ -3805,7 +3805,7 @@ impl Mixer {
                 }
                 let run_dsp_queue = (filter && source.filter_started && !source.filter_paused)
                     || ((has_spat || has_ambi)
-                        && (voices_running || (tail && !(has_queued && source.filter_paused))))
+                        && (voices_running || (tail && !source.filter_paused)))
                     || plugin_queued;
                 if run_dsp_queue {
                     let length = config.buffer_size.max(1) as usize * 2;
@@ -4203,6 +4203,7 @@ impl Mixer {
                         && let Some(end) = source.chain_tail
                         && source.main.is_none()
                         && source.one_shots.is_empty()
+                        && source.filtered_offset >= source.filtered.len()
                         && t0 + n as u64 >= end
                     {
                         source.reset_chains();
@@ -4210,6 +4211,10 @@ impl Mixer {
                         source.filtered.clear();
                         source.filtered_offset = 0;
                     }
+                } else if source.filter_paused
+                    && let Some(end) = &mut source.chain_tail
+                {
+                    *end = end.saturating_add(n as u64);
                 }
             } else {
                 decoded_start = Some(0);
