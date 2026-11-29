@@ -707,6 +707,14 @@ namespace Unbound.Runtime
         internal const string EditorGuiHelpersFamily = "6000.0";
         internal static bool EditorGuiHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Editor tag creation measured by tests/projects/editoraddtag.</summary>
+        internal const string AddTagFamily = "6000.0";
+        internal static bool AddTagMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>Supplementary characters use scalar escapes in saved Editor YAML.
+        /// Measured in tag settings and serialized scenes on Unity 6000.0.71f1.</summary>
+        internal static bool EditorYamlSupplementaryEscapesMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Generic filename icon selection measured by tests/projects/editorfileicons.</summary>
         internal const string FileIconFamily = "6000.0";
         internal static bool FileIconMeasured => Family == ReleaseFamily.Unity6000_0;
