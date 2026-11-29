@@ -605,25 +605,32 @@ namespace Unbound.Runtime
             var source = document.Body.ToNode();
             var body = YText.Map();
             body.Add("serializedVersion", YText.Scalar("3"));
-            body.Add("tags", SerializeTagManagerNames(source.Get("tags")?.Seq().Select(tag => tag.AsString()) ?? Array.Empty<string>()));
+            var tags = source.Get("tags")?.Seq().Select(tag => tag.AsString()) ?? Array.Empty<string>();
+            body.Add("tags", SerializeTagManagerNames(tags, document.Body.Get("tags")));
 
             var layers = TagManager.DefaultLayers();
             int index = 0;
             foreach (var layer in source.Get("layers")?.Seq() ?? Array.Empty<YNode>())
             {
                 if (index == layers.Length) break;
-                layers[index++] = layer.AsString();
+                if (layers[index].Length == 0) layers[index] = layer.AsString();
+                index++;
             }
-            body.Add("layers", SerializeTagManagerNames(layers));
+            body.Add("layers", SerializeTagManagerNames(layers, document.Body.Get("layers")));
 
             var sorting = YText.Seq();
-            foreach (var layer in source.Get("m_SortingLayers")?.Seq() ?? Array.Empty<YNode>())
-                sorting.Items.Add(SerializeSortingLayer(layer.Str("name"), unchecked((uint)layer.Long("uniqueID")), layer.Bool("locked")));
-            if (sorting.Items.Count == 0) sorting.Items.Add(SerializeSortingLayer("Default", 0, false));
-            body.Add("m_SortingLayers", sorting);
+            var sortingLayers = source.Get("m_SortingLayers")?.Seq() ?? Array.Empty<YNode>();
+            if (!sortingLayers.Any(layer => layer.Long("uniqueID") == 0))
+                sorting.Items.Add(SerializeSortingLayer("Default", 0, false));
+            foreach (var layer in sortingLayers)
+                sorting.Items.Add(SerializeSortingLayer(layer.Str("name"), unchecked((uint)layer.Long("uniqueID")), layer.Int("locked") != 0));
+            var originalSorting = document.Body.Get("m_SortingLayers");
+            body.Add("m_SortingLayers", IsUnparsedList(originalSorting) ? originalSorting : sorting);
 
             var rendering = source.Get("m_RenderingLayers")?.Seq().Select(layer => layer.AsString()).ToArray();
-            body.Add("m_RenderingLayers", SerializeTagManagerNames(rendering is { Length: > 0 } ? rendering : new[] { "Default" }));
+            if (rendering == null || rendering.Length == 0) rendering = new string[1];
+            rendering[0] = "Default";
+            body.Add("m_RenderingLayers", SerializeTagManagerNames(rendering, document.Body.Get("m_RenderingLayers")));
             return new YTextDocument
             {
                 Header = FormattableString.Invariant($"--- !u!78 &{document.FileId}"),
@@ -641,8 +648,12 @@ namespace Unbound.Runtime
             return layer;
         }
 
-        static YText SerializeTagManagerNames(IEnumerable<string> names)
+        static bool IsUnparsedList(YText value) => value is { Kind: YKind.Scalar } && !string.IsNullOrWhiteSpace(value.Raw);
+
+        static YText SerializeTagManagerNames(IEnumerable<string> names, YText original)
         {
+            // Keep an authored list layout the settings reader cannot interpret.
+            if (IsUnparsedList(original)) return original;
             var list = YText.Seq();
             foreach (var name in names)
                 list.Items.Add(YText.Scalar(SerializeTagManagerName(name, 5, 4)));

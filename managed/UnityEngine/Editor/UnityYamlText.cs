@@ -415,9 +415,45 @@ namespace Unbound.Runtime
                 else map.Add(key, YText.Map());
                 return;
             }
-            var value = ReadValue(text.Substring(colon + 2), lines, ref at, indent, tagManagerScalars, out _);
+            var raw = text.Substring(colon + 2);
+            var names = tagManagerScalars && key is ("tags" or "layers" or "m_RenderingLayers") ? TagManagerFlowNames(raw) : null;
+            var value = names ?? ReadValue(raw, lines, ref at, indent, tagManagerScalars, out _);
             map.Add(key, value);
             Continuations(value, lines, ref at, indent, tagManagerScalars);
+        }
+
+        static YText TagManagerFlowNames(string raw)
+        {
+            if (raw.Length < 2 || raw[0] != '[' || raw[^1] != ']') return null;
+            var list = YText.Seq(flow: true);
+            int end = raw.Length - 1;
+            int at = 1;
+            while (at < end)
+            {
+                while (at < end && raw[at] is ' ' or '\t') at++;
+                if (at == end) break;
+                bool quoted = raw[at] is '\'' or '"';
+                int comma;
+                if (quoted)
+                {
+                    int closing = ClosingQuote(raw, at + 1, raw[at]);
+                    if (closing < 0) return null;
+                    comma = closing + 1;
+                    while (comma < end && raw[comma] is ' ' or '\t') comma++;
+                    if (comma < end && raw[comma] != ',') return null;
+                }
+                else
+                {
+                    comma = raw.IndexOf(',', at, end - at);
+                    if (comma < 0) comma = end;
+                    if (raw.AsSpan(at, comma - at).IndexOfAny("[]{}") >= 0) return null;
+                }
+                var item = YText.Scalar(raw.AsSpan(at, comma - at).TrimEnd(" \t").ToString());
+                item.TagManagerQuote = quoted;
+                list.Items.Add(item);
+                at = comma + 1;
+            }
+            return list;
         }
 
         /// <summary>Lines further in than <paramref name="indent"/> that are no entry: a multi-line
