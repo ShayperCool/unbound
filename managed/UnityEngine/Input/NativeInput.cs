@@ -251,14 +251,14 @@ namespace Unbound.Runtime
         static long GamepadCommand(int deviceId, int code, byte* data, int sizeInBytes)
         {
             if (code != DualMotorRumbleCommand || sizeInBytes < 8) return GenericFailure;
-            if (!Compat.LinuxSdlGamepadRumbleMeasured)
-            {
-                Stubs.Ignored("NativeInput.DualMotorRumble", "SDL gamepad dual-motor rumble is only measured on Linux 6000.0");
-                return GenericFailure;
-            }
             foreach (var pad in s_Pads.Values)
             {
                 if (pad.DeviceId != deviceId || !pad.IsGamepad || !pad.Reported) continue;
+                if (!Compat.LinuxSdlGamepadRumbleMeasured)
+                {
+                    Stubs.Ignored("NativeInput.DualMotorRumble", "SDL gamepad dual-motor rumble is only measured on Linux 6000.0");
+                    return GenericFailure;
+                }
                 float low = ((float*)data)[0];
                 float high = ((float*)data)[1];
                 return RequestRumble(pad.SdlId, low, high) ? GenericSuccess : GenericFailure;
