@@ -2481,6 +2481,18 @@
     {
       "category": "class",
       "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditor.SceneManagement.SceneHierarchyHooks"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.SceneManagement.SceneHierarchyHooks+SubSceneInfo"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.SceneManagement.SceneSetup"
     },
@@ -2497,10 +2509,28 @@
       "type": "UnityEditor.SceneManagement.StageHandle"
     },
     {
+      "category": "scriptable",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.SceneManagement.StageNavigationManager"
+    },
+    {
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "static",
       "type": "UnityEditor.SceneManagement.StageUtility"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.SceneTemplateModule",
+      "status": "candidate",
+      "type": "UnityEditor.SceneTemplate.DependencyInfo"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.SceneTemplateModule",
+      "status": "candidate",
+      "type": "UnityEditor.SceneTemplate.SceneTemplateAsset"
     },
     {
       "category": "scriptable",

@@ -1,0 +1,33 @@
+{"k":"tpl.def.isValid","v":"false"}
+{"k":"tpl.def.deps","v":"0"}
+{"k":"tpl.def.fields","v":"null|null|False|True|True|True|True"}
+{"k":"tpl.def.hasCloneable","v":"false"}
+{"k":"tpl.def.scenePath","v":"null"}
+{"k":"tpl.def.pipe","v":"False|True"}
+{"k":"tpl.set.isValid","v":"true"}
+{"k":"tpl.set.scenePath","v":"Assets/Scenes/Probe.unity"}
+{"k":"tpl.set.hasCloneable","v":"true"}
+{"k":"tpl.set.noCloneable","v":"false"}
+{"k":"tpl.reload","v":"Probe Template|Template description|True|True|2|Clone"}
+{"k":"hooks.subinfo.def","v":"False|True|False|True|True|RGBA(0, 0, 0, 0)"}
+{"k":"hooks.subinfo.valid","v":"True|Sub1|10,20,30,255"}
+{"k":"hooks.canParent.null","v":"ERR:ArgumentNullException"}
+{"k":"hooks.canParent.basic","v":"toNull=True|self=False|toChild=False|childToRoot=True|toOther=True"}
+{"k":"hooks.canMove.nullT","v":"ERR:ArgumentNullException"}
+{"k":"hooks.canMove.badScene","v":"ERR:ArgumentException"}
+{"k":"hooks.canMove.basic","v":"true"}
+{"k":"hooks.sub.canMove","v":"ownerSelf=False|ownerParent=False|other=True"}
+{"k":"hooks.sub.canParent","v":"rootToSubObj=False|childToSubObj=False|otherToSubObj=True"}
+{"k":"hooks.events","v":"go:True:HooksRoot|sc:True:True|sub:True:Sub1|create:True"}
+{"k":"hooks.reload","v":"ok"}
+{"k":"stage.init","v":"snm=True|curIsMain=True|curEqMain=True|histCount=1|sceneStageEqMain=True|curPrefabNull=True"}
+{"k":"stage.open.null","v":"ERR:ArgumentNullException"}
+{"k":"stage.open.empty","v":"ERR:ArgumentNullException"}
+{"k":"stage.open.badExt","v":"ERR:ArgumentException"}
+{"k":"stage.open.missing","v":"ERR:ArgumentException"}
+{"k":"stage.open.nonInst","v":"ERR:ArgumentException"}
+{"k":"stage.open.iso","v":"path=Assets/StageTest.prefab|mode=InIsolation|rootName=StageTest|childCount=1|sceneValid=True|isCur=True|byGo=True|snmCur=True|utilCur=True|partOf=True|plainPartOf=False"}
+{"k":"stage.open.clampIso","v":"mode=InIsolation|same=True"}
+{"k":"stage.open.ctx","v":"mode=InContext|fromInst=True|fromRoot=True|isCur=True"}
+{"k":"stage.backMain","v":"curIsMain=True|curPrefabNull=True|utilCurIsMain=True"}
+{"k":"complete","v":true}

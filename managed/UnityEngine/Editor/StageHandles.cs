@@ -5,8 +5,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEditor.SceneManagement
 {
-    /// <summary>A stage of the Editor. Play mode has only the main stage: every loaded scene is in
-    /// it (packages ask before collecting objects, as NavMeshSurface does).</summary>
+    /// <summary>A stage handle identifying either the main stage or a custom preview-scene stage.</summary>
     public partial struct StageHandle : IEquatable<StageHandle>
     {
         bool m_IsMainStage;
@@ -18,12 +17,25 @@ namespace UnityEditor.SceneManagement
 
         internal static StageHandle Main => new StageHandle { m_IsMainStage = true };
 
+        internal static StageHandle Custom(Scene scene) => new StageHandle { m_CustomScene = scene };
+
+        internal static StageHandle GetMainStageHandle() => Main;
+
+        internal static StageHandle GetCurrentStageHandle() => StageNavigationManager.instance.currentStage.stageHandle;
+
+        internal static StageHandle GetStageHandle(Scene scene)
+        {
+            if (!scene.IsValid()) return default;
+            if (scene.Data?.IsPreview == true) return Custom(scene);
+            return Main;
+        }
+
         public bool IsValid() => m_IsMainStage || m_CustomScene.IsValid();
 
         public bool Contains(GameObject gameObject)
         {
             if (gameObject == null) throw new ArgumentNullException(nameof(gameObject));
-            if (m_IsMainStage) return gameObject.scene.IsValid();
+            if (m_IsMainStage) return gameObject.scene.IsValid() && gameObject.scene.Data?.IsPreview != true;
             return gameObject.scene == m_CustomScene;
         }
 
@@ -54,13 +66,13 @@ namespace UnityEditor.SceneManagement
 
     public static partial class StageUtility
     {
-        public static StageHandle GetMainStageHandle() => StageHandle.Main;
+        public static StageHandle GetMainStageHandle() => StageHandle.GetMainStageHandle();
 
-        public static StageHandle GetCurrentStageHandle() => StageHandle.Main;
+        public static StageHandle GetCurrentStageHandle() => StageHandle.GetCurrentStageHandle();
 
         public static StageHandle GetStageHandle(GameObject gameObject) =>
-            gameObject != null && gameObject.scene.IsValid() ? StageHandle.Main : default;
+            gameObject != null ? StageHandle.GetStageHandle(gameObject.scene) : default;
 
-        public static StageHandle GetStageHandle(Scene scene) => scene.IsValid() ? StageHandle.Main : default;
+        public static StageHandle GetStageHandle(Scene scene) => StageHandle.GetStageHandle(scene);
     }
 }
