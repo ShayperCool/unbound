@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -18,7 +19,8 @@ VARIABLE = 'EDITOR_ADD_TAG_OUT'
 CYCLE_VARIABLE = 'EDITOR_ADD_TAG_CYCLE_OUT'
 REOPEN_VARIABLE = 'EDITOR_ADD_TAG_REOPEN_OUT'
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
-            'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read'}
+            'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read',
+            'layers': 'EditorAddTagReopenProbe.RecordLayerNames'}
 REOPEN_WRITE = 'EditorAddTagReopenProbe.Write'
 
 
@@ -44,14 +46,24 @@ def verify_profile(root, profile):
         states = ('edit.initial', 'play.initial', 'edit.afterPlay')
         if [str(values.get(key, '')).split('|', 1)[0] for key in states] != ['False', 'True', 'False']:
             raise SystemExit(f'{root.name} did not complete an Edit to Play to Edit cycle')
-    elif values.get('initial.playing') != str(profile == 'play'):
+    elif profile in ('edit', 'play') and values.get('initial.playing') != str(profile == 'play'):
         raise SystemExit(f'{root.name} did not record in {profile} mode')
 
 
-def record_reopen(root, label):
+def assemble_editor_session(root, profile):
     project = value_probe.assemble(PROBE, root, BASE)
+    if profile == 'layers':
+        shutil.copyfile(PROBE/'Fixtures'/'TagManager.asset', project/'ProjectSettings'/'TagManager.asset')
+    return project
+
+
+def record_editor_session(root, label, profile):
+    project = assemble_editor_session(root, profile)
     editor = value_probe.editor_runner
-    for phase, out, method in (('write', root/'write', REOPEN_WRITE), ('read', root, PROFILES['reopen'])):
+    launches = [('read', root, PROFILES[profile])]
+    if profile == 'reopen':
+        launches.insert(0, ('write', root/'write', REOPEN_WRITE))
+    for phase, out, method in launches:
         capture = out/'capture'
         capture.mkdir(parents=True)
         job = editor.EditorJob(project, out/'editor.log', out, ['-executeMethod', method], batch=True,
@@ -66,7 +78,9 @@ def record_reopen(root, label):
 
 def gate_editor_session(profile, label):
     root = value_probe.run_root(PROBE, label)
-    project = value_probe.assemble(PROBE, root, BASE)
+    project = assemble_editor_session(root, profile)
+    if profile == 'layers':
+        return gate_editor_process(project, root, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': 'layers'})
     if profile == 'reopen':
         for phase, out in (('write', root/'write'), ('read', root)):
             if gate_editor_process(project, out, 'reopen', REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': phase}):
@@ -113,8 +127,8 @@ def main():
         parser.error('record and publish require a profile')
     if args.mode == 'record':
         root = value_probe.run_root(PROBE, args.label).resolve()
-        if args.profile == 'reopen':
-            record_reopen(root, args.label)
+        if args.profile in ('reopen', 'layers'):
+            record_editor_session(root, args.label, args.profile)
         else:
             variable = CYCLE_VARIABLE if args.profile == 'cycle' else VARIABLE
             value_probe.record(PROBE, PROFILES[args.profile], variable, args.label, batch=True, base=BASE, macos_batch=True)
@@ -130,7 +144,7 @@ def main():
             verify_profile(root, args.profile)
         return value_probe.publish(PROBE, args.labels, profile=args.profile)
     results = []
-    for profile in ('edit', 'cycle', 'reopen'):
+    for profile in ('edit', 'cycle', 'reopen', 'layers'):
         if args.profile in (profile, None):
             results.append(gate_editor_session(profile, f'{args.label}-{profile}'))
     if args.profile in ('play', None):
