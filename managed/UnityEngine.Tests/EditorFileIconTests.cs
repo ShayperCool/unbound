@@ -47,12 +47,13 @@ namespace UnityEngine.Tests
         }
 
         [Theory]
-        [InlineData("ProjectSettings/TagManager.asset")]
-        [InlineData("projectsettings/tagmanager.asset")]
-        [InlineData("ProjectSettings/TagManager.ASSET")]
-        [InlineData("ProjectSettings///TagManager.asset")]
-        [InlineData("ProjectSettings\\/TagManager.ASSET")]
-        public void IndexedSettingsPathDoesNotLoadSettingsObject(string alias)
+        [InlineData("ProjectSettings/TagManager.asset", true)]
+        [InlineData("projectsettings/tagmanager.asset", true)]
+        [InlineData("ProjectSettings/TagManager.ASSET", true)]
+        [InlineData("ProjectSettings///TagManager.asset", true)]
+        [InlineData("ProjectSettings\\/TagManager.ASSET", true)]
+        [InlineData("ProjectSettings/TagManager.asset//\0Tail.asset", false)]
+        public void SettingsIconLookupDoesNotLoadSettingsObject(string alias, bool indexed)
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
             using var engine = MainThreadCheck.Engine();
@@ -74,7 +75,8 @@ namespace UnityEngine.Tests
                 SettingsAssets.Reset();
                 int loaded = Resources.FindObjectsOfTypeAll<UnityEditor.TagManager>().Length;
 
-                CheckDiagnostic(useDefault: false, alias, "per-asset cached icons");
+                if (indexed) CheckDiagnostic(useDefault: false, alias, "per-asset cached icons");
+                else AssertGenericAssetIcon(alias);
 
                 Assert.Equal(loaded, Resources.FindObjectsOfTypeAll<UnityEditor.TagManager>().Length);
             }
@@ -144,6 +146,19 @@ namespace UnityEngine.Tests
                     AssertGenericAssetIcon(terminated);
                 AssertGenericAssetIcon("Assets/Probe\0Plain.asset");
             }
+        }
+
+        [Theory]
+        [InlineData("Assets/ProbePlain.asset", "Assets/ProbePlain.asset/\0Tail.asset")]
+        [InlineData("Assets/ProbePlain.asset", "Assets/ProbePlain.asset//\0Tail.asset")]
+        [InlineData("Assets/Caf\u00E9.asset", "Assets/Cafe\u0301.asset//\0Tail.asset")]
+        public void AssetIconPrefixWithTrailingSeparatorUsesGenericIcon(string indexed, string path)
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+            using var listing = ListPath(indexed);
+
+            AssertGenericAssetIcon(path);
         }
 
         [Fact]
