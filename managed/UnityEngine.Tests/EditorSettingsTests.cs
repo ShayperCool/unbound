@@ -169,8 +169,8 @@ namespace UnityEngine.Tests
                     Assert.Equal(1, EditorSettings.etcTextureNormalCompressor);
                     Assert.Equal(1, EditorSettings.etcTextureBestCompressor);
 
-                    // SerializedObject ApplyModifiedProperties keeps cached SpritePackerModeValue synced
-                    // without reverting sibling cached fields (enterPlayModeOptionsEnabled/Options/forceAssetUnload).
+                    // SerializedObject ApplyModifiedProperties keeps all cached EditorSettings fields synced,
+                    // and under Unity 6000.0 enterPlayModeOptionsEnabled reflects enterPlayModeOptions != None.
                     EditorSettings.enterPlayModeOptionsEnabled = false;
                     EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
                     EditorSettings.forceAssetUnloadAndGCOnSceneLoad = false;
@@ -180,7 +180,7 @@ namespace UnityEngine.Tests
                     so.ApplyModifiedProperties();
                     Assert.Equal(0, EditorSettings.SpritePackerModeValue);
                     Assert.False(EditorSettings.IsPlayModeAtlasPackingActive);
-                    Assert.False(EditorSettings.enterPlayModeOptionsEnabled);
+                    Assert.True(EditorSettings.enterPlayModeOptionsEnabled);
                     Assert.Equal(EnterPlayModeOptions.DisableDomainReload, EditorSettings.enterPlayModeOptions);
                     Assert.False(EditorSettings.forceAssetUnloadAndGCOnSceneLoad);
 
@@ -230,19 +230,20 @@ namespace UnityEngine.Tests
                     EditorSettings.unityRemoteDevice = null;
                     Assert.Equal("", EditorSettings.unityRemoteDevice);
 
-                    // externalVersionControl delegates to VersionControlSettings.mode (and its Stubs.Ignored notice).
+                    // externalVersionControl delegates to VersionControlSettings.mode (persists when
+                    // VersionControlSettings.asset exists, or reports loudly when missing).
                     var vcsLogs = new CaptureLogs();
                     Debug.unityLogger.logHandler = vcsLogs;
-                    int vcsHitsBefore = StubHits("UnityEditor.VersionControlSettings.mode setter");
+                    int vcsMissingBefore = StubHits("UnityEditor.VersionControlSettings.mode");
 #pragma warning disable CS0618
                     Assert.Equal("Visible Meta Files", EditorSettings.externalVersionControl);
                     EditorSettings.externalVersionControl = "Hidden Meta Files";
                     Assert.Equal("Hidden Meta Files", EditorSettings.externalVersionControl);
 #pragma warning restore CS0618
                     Assert.Equal("Hidden Meta Files", VersionControlSettings.mode);
-                    Assert.Equal(vcsHitsBefore + 1, StubHits("UnityEditor.VersionControlSettings.mode setter"));
-                    if (vcsHitsBefore == 0)
-                        Assert.Contains(vcsLogs.Entries, e => e.Message.Contains("VersionControlSettings.mode setter"));
+                    Assert.Equal(vcsMissingBefore + 1, StubHits("UnityEditor.VersionControlSettings.mode"));
+                    if (vcsMissingBefore == 0)
+                        Assert.Contains(vcsLogs.Entries, e => e.Message.Contains("no readable VersionControlSettings.asset"));
                     Debug.unityLogger.logHandler = prevHandler;
 
                     // Unclamped integers & null string normalization.

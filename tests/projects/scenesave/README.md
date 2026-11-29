@@ -60,6 +60,17 @@ file the run added, changed or removed.
   TagManager's SerializedObject: each file right after the calls, after `SaveAssets` and at exit.
   The last three cases were recorded in the Linux Editor (batch mode, no graphics: two identical
   captures each).
+- `settings-persistence` (Edit Mode, `SettingsPersistenceTests`) and `settings-persistence-play`
+  (Play Mode, `SettingsPersistencePlayTests`): `VersionControlSettings.mode` (accepted modes vs
+  ignored values, `EditorSettings.externalVersionControl`, `SerializedObject`), `EditorSettings`
+  cached properties (`enterPlayModeOptionsEnabled`, `enterPlayModeOptions`,
+  `forceAssetUnloadAndGCOnSceneLoad`, `SerializedObject`), and `PlayerSettings` (`runInBackground`
+  shared with `Application.runInBackground`, `defaultScreenWidth`, `defaultScreenHeight` including
+  `0`/`-10`, `allowUnsafeCode`, `stripEngineCode`, `SerializedObject`): each file before and after
+  `SaveAssets` and at exit (in Play mode `SaveAssets` writes nothing, while leaving Play mode and
+  exiting persists `EditorSettings.asset` and `VersionControlSettings.asset` but not
+  `ProjectSettings.asset`). Recorded in the macOS Editor (batch mode, no graphics: two identical
+  captures).
 - `build-identity` (Edit Mode, `BuildIdentityTests.Persist`) records per-target identifiers, the
   active and obsolete properties, and the identifier reported by `Application` when switching the
   Standalone subtarget. It also records the bundle version, Android version code and iOS build

@@ -1,0 +1,9 @@
+{
+  "case": "settings-persistence-play",
+  "exit": 0,
+  "changed": [
+    "ProjectSettings/EditorSettings.asset",
+    "ProjectSettings/VersionControlSettings.asset"
+  ],
+  "removed": []
+}
