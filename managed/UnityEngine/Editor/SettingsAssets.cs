@@ -594,7 +594,8 @@ namespace Unbound.Runtime
                 }
                 try
                 {
-                    File.WriteAllText(f.FilePath, UnityYamlText.Write(f.Documents));
+                    bool tagManager = f.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured;
+                    File.WriteAllText(f.FilePath, UnityYamlText.Write(f.Documents, tagManager));
                     UnityEditor.ProjectImports.Wrote(f.FilePath);
                     if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
                     f.Dirty = false;
