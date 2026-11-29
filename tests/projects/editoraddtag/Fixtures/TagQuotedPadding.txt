@@ -1,0 +1,12 @@
+  - "NoEscape<SP><SP>
+    Tail"
+  - "Left\<SP><SP>
+    Right" # Comment
+  - "Tail<SP><SP>\t<SP><SP>
+    End"
+  - 'Plain<SP><SP>
+    Single'
+  - "Double" 'Second'
+  - "NoGap"#Joined
+  - "Padding only"<SP><SP>
+  - Following

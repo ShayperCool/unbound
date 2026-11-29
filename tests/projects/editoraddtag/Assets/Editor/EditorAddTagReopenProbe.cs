@@ -43,6 +43,13 @@ public static class EditorAddTagReopenProbe
             case "untagged-settings": RecordUntaggedSettings(); break;
             case "tagged-boundary": RecordTaggedBoundary(); break;
             case "quoted-whitespace": RecordQuotedWhitespace(); break;
+            case "layout-recovery": RecordLayoutRecovery(); break;
+            case "quoted-padding": RecordQuotedPadding(); break;
+            case "reset-rendering": RecordRenderingReset(); break;
+            case "quoted-save-write": WriteQuotedLayout(); break;
+            case "quoted-save-read": ReadQuotedLayout(); break;
+            case "recovered-save-write": WriteRecoveredLayout(); break;
+            case "recovered-save-read": ReadRecoveredLayout(); break;
         }
     }
 
@@ -54,6 +61,11 @@ public static class EditorAddTagReopenProbe
     };
 
     public static void Read() => EditorApplication.delayCall += Capture;
+
+    public static void WriteQuotedLayout() => Write();
+    public static void ReadQuotedLayout() => Read();
+    public static void WriteRecoveredLayout() => Write();
+    public static void ReadRecoveredLayout() => Read();
 
     static readonly string LongSortingName = new string('W', 76) + " #sort";
     static readonly string DashSortingName = new string('W', 69) + " xxxxxxx - Foreground";
@@ -174,9 +186,27 @@ public static class EditorAddTagReopenProbe
             "SingleLeadingTab End", "SingleLeadingWide \u00a0End",
         });
 
-    static void CaptureTagSettings(string[] expected)
+    public static void RecordLayoutRecovery() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] { "Ordinary" });
+
+    public static void RecordQuotedPadding() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] {
+            "NoEscape   Tail", "Left   Right", "# Comment", "Tail  \t   End", "Plain   Single",
+            "Double", "Second", "NoGap", "#Joined", "Padding only", "Following",
+        });
+
+    public static void RecordRenderingReset() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] { "Ordinary" }, resetRendering: true);
+
+    static void CaptureTagSettings(string[] expected, bool resetRendering = false)
     {
         using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
+        if (resetRendering)
+        {
+            settings.FindProperty("m_RenderingLayers").arraySize = 0;
+            settings.ApplyModifiedProperties();
+            settings.Update();
+        }
         var live = InternalEditorUtility.tags;
         var sortingLayers = settings.FindProperty("m_SortingLayers");
         var sorting = sortingLayers.arraySize > 1 ? sortingLayers.GetArrayElementAtIndex(1) : null;
