@@ -607,11 +607,11 @@ namespace UnityEngine.Rendering
 
         /// <summary>The enclosing sphere of a cascade's frustum slice from its eight view-space
         /// corners: the far-face or near-face sphere when it encloses the opposite face, else the
-        /// circumsphere of the four orthogonal diagonal corners when finite and no larger than the
-        /// eight-point centroid sphere, transformed to world space. Matches the Unity 6000.0.71f1
-        /// Editor on symmetric perspective and orthographic cameras (tests/projects/lighting and
-        /// tests/projects/urp); asymmetric and oblique projections are unmeasured and bounded by the
-        /// centroid sphere.</summary>
+        /// equal-radius sphere along the segment between <c>nearCenter</c> and <c>farCenter</c>
+        /// (bounded by the eight-point centroid sphere), transformed to world space. Matches the
+        /// Unity 6000.0.71f1 Editor on symmetric perspective and orthographic cameras
+        /// (tests/projects/lighting and tests/projects/urp); asymmetric and oblique projections are
+        /// unmeasured and stay mirror-symmetric and bounded by the centroid sphere.</summary>
         internal static Vector4 SliceSphere(Camera camera, float from, float to, float share)
         {
             var inverse = Matrix4x4.Inverse(camera.projectionMatrix);
@@ -642,10 +642,7 @@ namespace UnityEngine.Rendering
                 }
                 else
                 {
-                    // Orthogonal diagonals of the near and far faces give the minimal enclosing
-                    // sphere for symmetric frustums; skewed/asymmetric/degenerate slices fall back
-                    // to the tighter eight-point centroid sphere.
-                    Circumsphere(points[0], points[2], points[5], points[7], points, out center, out radius);
+                    SliceAxisSphere(nearCenter, nearR2, farCenter, farR2, points, out center, out radius);
                 }
             }
             var world = camera.cameraToWorldMatrix.MultiplyPoint(center);
@@ -663,44 +660,33 @@ namespace UnityEngine.Rendering
             return maxR2;
         }
 
-        static void Circumsphere(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, ReadOnlySpan<Vector3> points, out Vector3 center, out float radius)
+        static void SliceAxisSphere(Vector3 nearCenter, float nearR2, Vector3 farCenter, float farR2,
+            ReadOnlySpan<Vector3> points, out Vector3 center, out float radius)
         {
-            var centroid = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
+            var centroid = (nearCenter + farCenter) * 0.5f;
             float centroidR2 = MaxSquaredDistance(points, centroid);
-            double ax = p1.x - (double)p0.x, ay = p1.y - (double)p0.y, az = p1.z - (double)p0.z;
-            double bx = p2.x - (double)p0.x, by = p2.y - (double)p0.y, bz = p2.z - (double)p0.z;
-            double cx = p3.x - (double)p0.x, cy = p3.y - (double)p0.y, cz = p3.z - (double)p0.z;
-            double a2 = ax * ax + ay * ay + az * az;
-            double b2 = bx * bx + by * by + bz * bz;
-            double c2 = cx * cx + cy * cy + cz * cz;
-            double bcx = by * cz - bz * cy, bcy = bz * cx - bx * cz, bcz = bx * cy - by * cx;
-            double denom = 2.0 * (ax * bcx + ay * bcy + az * bcz);
-            double scale = Math.Sqrt(a2 * b2 * c2);
-            if (scale > 0.0 && Math.Abs(denom) > 1e-12 * scale)
+            double dx = farCenter.x - (double)nearCenter.x;
+            double dy = farCenter.y - (double)nearCenter.y;
+            double dz = farCenter.z - (double)nearCenter.z;
+            double axisLen2 = dx * dx + dy * dy + dz * dz;
+            if (axisLen2 > 0.0)
             {
-                double cax = cy * az - cz * ay, cay = cz * ax - cx * az, caz = cx * ay - cy * ax;
-                double abx = ay * bz - az * by, aby = az * bx - ax * bz, abz = ax * by - ay * bx;
-                double inv = 1.0 / denom;
-                float ox = (float)(p0.x + (a2 * bcx + b2 * cax + c2 * abx) * inv);
-                float oy = (float)(p0.y + (a2 * bcy + b2 * cay + c2 * aby) * inv);
-                float oz = (float)(p0.z + (a2 * bcz + b2 * caz + c2 * abz) * inv);
-                if (float.IsFinite(ox) && float.IsFinite(oy) && float.IsFinite(oz))
+                double t = Math.Clamp(0.5 + ((double)farR2 - nearR2) / (2.0 * axisLen2), 0.0, 1.0);
+                var candidate = new Vector3(
+                    (float)(nearCenter.x + t * dx),
+                    (float)(nearCenter.y + t * dy),
+                    (float)(nearCenter.z + t * dz));
+                if (float.IsFinite(candidate.x) && float.IsFinite(candidate.y) && float.IsFinite(candidate.z))
                 {
-                    center = new Vector3(ox, oy, oz);
-                    float r4Sq = (p0 - center).sqrMagnitude;
-                    float r2 = MaxSquaredDistance(points, center);
-                    // Only accept the four-corner circumsphere when all eight corners are cospherical
-                    // within single-precision rounding (symmetric frustums) and tighter than the
-                    // centroid sphere; asymmetric/oblique slices stay on the symmetric centroid sphere.
-                    if (float.IsFinite(r2) && r2 <= r4Sq * (1f + 1e-4f) && r2 <= centroidR2)
+                    float r2 = MaxSquaredDistance(points, candidate);
+                    if (float.IsFinite(r2) && r2 <= centroidR2)
                     {
+                        center = candidate;
                         radius = MathF.Sqrt(Math.Max(0f, r2));
                         return;
                     }
                 }
             }
-            // Degenerate, skewed, or asymmetric/oblique slice where the diagonal circumsphere is
-            // invalid or larger than the eight-point centroid sphere: keep the centroid sphere.
             center = centroid;
             radius = MathF.Sqrt(Math.Max(0f, centroidR2));
         }

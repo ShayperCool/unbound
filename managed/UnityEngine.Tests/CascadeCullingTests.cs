@@ -313,8 +313,7 @@ namespace UnityEngine.Tests
             Assert.InRange(Math.Abs(reversed.w - forward.w), 0f, 1e-4f);
 
             // Collapsed-Y orthographic slice where near/far faces are 100 units apart (so neither face
-            // sphere encloses the opposite face) and the 4 circumsphere corners are coplanar (|denom| <= 1e-12*scale),
-            // exercising the Circumsphere degenerate centroid fallback.
+            // sphere encloses the opposite face), exercising SliceAxisSphere on a flat degenerate slice.
             m_Camera.projectionMatrix = Matrix4x4.Ortho(-1f, 1f, -1e-14f, 1e-14f, 0.3f, 100.3f);
             var degenerate = AssertEnclosesSlice(m_Camera, 0f, 1f, 1f);
             float expectedHalfDiagonal = MathF.Sqrt(1f + 50f * 50f);
@@ -326,22 +325,28 @@ namespace UnityEngine.Tests
         [Fact]
         public void AsymmetricObliqueAndInfiniteFarSliceSpheresRemainBoundedAndEncloseCorners()
         {
-            // Horizontal and vertical lens shifts that enter Circumsphere: requiring all eight corners
-            // to be cospherical falls back to the centroid sphere smoothly, preserving mirror symmetry
-            // across the unshifted axis and preventing radius inflation or discontinuous jumps.
+            // Horizontal and vertical lens shifts (including sub-pixel TAA jitter scales): slice-axis
+            // solve stays mirror-symmetric across the unshifted axis and continuous near zero.
             m_Camera.usePhysicalProperties = true;
             m_Camera.aspect = 16f / 9f;
             m_Camera.fieldOfView = 26.99f;
             m_Camera.nearClipPlane = 0.3f;
             m_Camera.farClipPlane = 1000f;
-            foreach (float sx in new[] { 0.1f, 0.2f, 0.35f })
+            m_Camera.lensShift = Vector2.zero;
+            var unshifted = AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
+            foreach (float sx in new[] { 5e-5f, 5.5e-5f, 2.6e-4f, 0.1f, 0.2f, 0.35f })
             {
                 m_Camera.lensShift = new Vector2(sx, 0f);
                 var shifted = AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
                 var shiftedView = m_Camera.worldToCameraMatrix.MultiplyPoint(new Vector3(shifted.x, shifted.y, shifted.z));
                 Assert.InRange(Math.Abs(shiftedView.y), 0f, 1e-4f);
+                if (sx <= 3e-4f)
+                {
+                    Assert.InRange(Math.Abs(shifted.w - unshifted.w), 0f, 0.05f);
+                    Assert.InRange((new Vector3(shifted.x, shifted.y, shifted.z) - new Vector3(unshifted.x, unshifted.y, unshifted.z)).magnitude, 0f, 0.05f);
+                }
             }
-            foreach (float sy in new[] { 0.2f, 0.35f })
+            foreach (float sy in new[] { 5e-5f, 2.6e-4f, 0.2f, 0.35f })
             {
                 m_Camera.lensShift = new Vector2(0f, sy);
                 var shifted = AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
@@ -349,8 +354,23 @@ namespace UnityEngine.Tests
                 Assert.InRange(Math.Abs(shiftedView.x), 0f, 1e-4f);
             }
 
-            // Oblique reflection camera whose 4 diagonal corners are nearly coplanar: without the
-            // centroid radius guard, Circumsphere blows up by >200x (r ~ 1710 vs centroid ~ 8.44).
+            // Half-pixel 1080p TAA projection jitter on a 45 deg camera stays continuous in center and radius.
+            m_Camera.usePhysicalProperties = false;
+            m_Camera.fieldOfView = 45f;
+            m_Camera.aspect = 16f / 9f;
+            m_Camera.nearClipPlane = 0.3f;
+            m_Camera.farClipPlane = 1000f;
+            m_Camera.ResetProjectionMatrix();
+            var taaBase = AssertEnclosesSlice(m_Camera, 0f, 1f / 15f, 0.15f);
+            var taaProj = m_Camera.projectionMatrix;
+            taaProj.m02 = 1f / 1920f;
+            m_Camera.projectionMatrix = taaProj;
+            var taaJittered = AssertEnclosesSlice(m_Camera, 0f, 1f / 15f, 0.15f);
+            Assert.InRange(Math.Abs(taaJittered.w - taaBase.w), 0f, 0.05f);
+            Assert.InRange((new Vector3(taaJittered.x, taaJittered.y, taaJittered.z) - new Vector3(taaBase.x, taaBase.y, taaBase.z)).magnitude, 0f, 0.05f);
+
+            // Oblique reflection camera with skewed near plane: SliceAxisSphere stays bounded by the
+            // eight-point centroid sphere (r <= 8.44, no circumcenter blowup).
             m_Camera.usePhysicalProperties = false;
             m_Camera.fieldOfView = 20f;
             m_Camera.aspect = 16f / 9f;
@@ -361,14 +381,14 @@ namespace UnityEngine.Tests
             var oblique = AssertEnclosesSlice(m_Camera, 0f, 0.2f, 0.05f);
             Assert.InRange(oblique.w, 1f, 10f);
 
-            // Narrow deep slice at large near/far distances exercises the circumsphere branch far from the origin.
+            // Narrow deep slice at large near/far distances exercises SliceAxisSphere far from the origin.
             m_Camera.ResetProjectionMatrix();
             m_Camera.fieldOfView = 15f;
             m_Camera.nearClipPlane = 10000f;
             m_Camera.farClipPlane = 20000f;
             AssertEnclosesSlice(m_Camera, 0f, 1f, 1f);
 
-            // Orthographic camera slice (near and far faces equal size: circumsphere branch).
+            // Orthographic camera slice (near and far faces equal size: SliceAxisSphere branch).
             m_Camera.orthographic = true;
             m_Camera.orthographicSize = 5f;
             m_Camera.nearClipPlane = 0.3f;
