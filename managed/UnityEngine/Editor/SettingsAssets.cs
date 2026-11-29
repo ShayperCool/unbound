@@ -422,9 +422,26 @@ namespace Unbound.Runtime
                 SortingLayer.s_Layers.Clear();
                 foreach (var l in sorting) SortingLayer.s_Layers.Add((l.Str("name"), unchecked((int)(uint)l.Long("uniqueID"))));
             }
-            var rendering = body.Get("m_RenderingLayers")?.Seq().Select(t => t.AsString()).ToArray();
+            var rendering = RenderingLayerNames(body.Get("m_RenderingLayers"));
             if (rendering != null && rendering.Length > 0) RenderingLayerMask.s_Names = rendering;
-            else if (Compat.TagManagerScalarLayoutMeasured) RenderingLayerMask.s_Names = new[] { "Default" };
+        }
+
+        static string[] RenderingLayerNames(YNode list)
+        {
+            var names = list?.Seq().Select(layer => layer.AsString()).ToArray();
+            if (!Compat.TagManagerScalarLayoutMeasured) return names;
+            // An undecoded authored list cannot replace the live names.
+            if (list is { Kind: YKind.Scalar } && !string.IsNullOrWhiteSpace(list.Scalar) || list is { Kind: YKind.Map, Count: > 0 })
+                return null;
+            if (names == null || names.Length == 0) return new[] { "Default" };
+            names[0] = "Default";
+            return names;
+        }
+
+        internal static YText RenderingLayerProperty(YText value)
+        {
+            var names = RenderingLayerNames(value?.ToNode());
+            return names == null ? value : SerializeTagManagerNames(names, value);
         }
 
         static void ApplyPlayer(YNode body)
@@ -627,10 +644,7 @@ namespace Unbound.Runtime
             var originalSorting = document.Body.Get("m_SortingLayers");
             body.Add("m_SortingLayers", IsUnparsedList(originalSorting) ? originalSorting : sorting);
 
-            var rendering = source.Get("m_RenderingLayers")?.Seq().Select(layer => layer.AsString()).ToArray();
-            if (rendering == null || rendering.Length == 0) rendering = new string[1];
-            rendering[0] = "Default";
-            body.Add("m_RenderingLayers", SerializeTagManagerNames(rendering, document.Body.Get("m_RenderingLayers")));
+            body.Add("m_RenderingLayers", RenderingLayerProperty(document.Body.Get("m_RenderingLayers")));
             return new YTextDocument
             {
                 Header = FormattableString.Invariant($"--- !u!78 &{document.FileId}"),
@@ -714,12 +728,7 @@ namespace Unbound.Runtime
             foreach (var s in file.Tree)
             {
                 var value = body.Get(s.Name);
-                if (tagManager && s.Name == "m_RenderingLayers" &&
-                    (value == null || value.Kind != YKind.Seq || value.Items.Count == 0))
-                {
-                    value = YText.Seq();
-                    value.Items.Add(YText.Scalar("Default"));
-                }
+                if (tagManager && s.Name == "m_RenderingLayers") value = SettingsAssets.RenderingLayerProperty(value);
                 Add(root, Build(root, s, value, -1));
             }
             return root;
