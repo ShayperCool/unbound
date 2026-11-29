@@ -311,6 +311,28 @@ namespace UnityEngine.Tests
                 ebsSo.FindProperty("m_UseUCBPForAssetBundles").boolValue = !preParallel;
                 Assert.True(ebsSo.ApplyModifiedProperties());
                 Assert.Equal(!preParallel, EditorBuildSettings.UseParallelAssetBundleBuilding);
+
+                // When ProjectSettings.asset omits activeInputHandler, Play-mode edit must revert s_ActiveInputHandler to default 0.
+                var psLines = new List<string>(File.ReadAllLines(psPath));
+                psLines.RemoveAll(l => l.TrimStart().StartsWith("activeInputHandler:", StringComparison.Ordinal));
+                File.WriteAllLines(psPath, psLines);
+                SettingsAssets.Reset();
+                EditorSession.IsPlaying = true;
+                var psOmittedSo = PlayerSettings.GetSerializedObject();
+                psOmittedSo.FindProperty("activeInputHandler").intValue = 2;
+                Assert.True(psOmittedSo.ApplyModifiedProperties());
+                Assert.Equal(2, PlayerSettings.s_ActiveInputHandler);
+                EditorSession.EndLeavingPlayMode();
+                Assert.Equal(0, PlayerSettings.s_ActiveInputHandler);
+
+                // SettingsAssets.Reset() clears both s_ActiveInputHandler and s_PreloadedRefs.
+                PlayerSettings.s_ActiveInputHandler = 2;
+                var preloadedRefsField = typeof(PlayerSettings).GetField("s_PreloadedRefs", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                var preloadedRefs = (List<(string Guid, long FileId)>)preloadedRefsField.GetValue(null);
+                preloadedRefs.Add(("11111111111111111111111111111111", 2100000));
+                SettingsAssets.Reset();
+                Assert.Equal(0, PlayerSettings.s_ActiveInputHandler);
+                Assert.Empty(preloadedRefs);
             }
             finally
             {
