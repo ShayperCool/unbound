@@ -167,6 +167,7 @@ namespace Unbound.Runtime
         sealed class Line
         {
             internal int Indent;
+            internal int EmptyLinesBefore;
             internal string Text;
         }
 
@@ -194,18 +195,27 @@ namespace Unbound.Runtime
                 lines.Clear();
             }
             char quote = '\0';
+            int emptyLines = 0;
             foreach (var raw in text.Split('\n'))
             {
-                if (Continues(lines, raw, ref quote)) continue;
+                if (!tagManagerScalars && Continues(lines, raw, ref quote)) continue;
                 if (raw.StartsWith("%", StringComparison.Ordinal)) continue;
                 if (raw.StartsWith("--- ", StringComparison.Ordinal))
                 {
                     Flush();
+                    emptyLines = 0;
                     current = new YTextDocument { Header = raw };
                     ParseHeader(raw, current);
                     continue;
                 }
-                if (current != null) Add(lines, raw, ref quote);
+                if (current == null) continue;
+                if (!tagManagerScalars) Add(lines, raw, ref quote);
+                else if (raw.Length == 0) emptyLines++;
+                else
+                {
+                    lines.Add(PhysicalLine(raw, emptyLines));
+                    emptyLines = 0;
+                }
             }
             Flush();
             return docs;
@@ -216,11 +226,16 @@ namespace Unbound.Runtime
         static void Add(List<Line> lines, string raw, ref char quote)
         {
             if (raw.Length == 0) return;
-            int indent = 0;
-            while (indent < raw.Length && raw[indent] == ' ') indent++;
-            var line = new Line { Indent = indent, Text = raw.Substring(indent) };
+            var line = PhysicalLine(raw);
             lines.Add(line);
             quote = OpenQuote(line.Text);
+        }
+
+        static Line PhysicalLine(string raw, int emptyLinesBefore = 0)
+        {
+            int indent = 0;
+            while (indent < raw.Length && raw[indent] == ' ') indent++;
+            return new Line { Indent = indent, Text = raw.Substring(indent), EmptyLinesBefore = emptyLinesBefore };
         }
 
         /// <summary>Whether <paramref name="raw"/> continues an open quoted scalar: a quoted scalar
@@ -332,8 +347,7 @@ namespace Unbound.Runtime
                 else map.Add(key, YText.Map());
                 return;
             }
-            var rest = FlowLines(text.Substring(colon + 2), lines, ref at, indent);
-            var value = Value(rest);
+            var value = ReadValue(text.Substring(colon + 2), lines, ref at, indent, tagManagerScalars);
             map.Add(key, value);
             Continuations(value, lines, ref at, indent, tagManagerScalars);
         }
@@ -378,11 +392,29 @@ namespace Unbound.Runtime
                     seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest, tagManagerScalars));
                     continue;
                 }
-                var value = Value(FlowLines(rest, lines, ref at, indent));
+                var value = ReadValue(rest, lines, ref at, indent, tagManagerScalars);
                 seq.Items.Add(value);
                 Continuations(value, lines, ref at, indent, tagManagerScalars);
             }
             return seq;
+        }
+
+        static YText ReadValue(string raw, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
+        {
+            // Parse a quote at the start of the value, after the map or sequence identifies it.
+            if (tagManagerScalars && raw.Length > 0 && (raw[0] is '\'' or '"') && !Closes(raw, 1, raw[0]))
+            {
+                char quote = raw[0];
+                var quoted = new StringBuilder(raw);
+                while (at < lines.Count)
+                {
+                    var next = lines[at++];
+                    quoted.Append('\n', next.EmptyLinesBefore + 1).Append(' ', next.Indent).Append(next.Text);
+                    if (Closes(next.Text, 0, quote)) break;
+                }
+                raw = quoted.ToString();
+            }
+            return Value(FlowLines(raw, lines, ref at, indent));
         }
 
         /// <summary>Where a map entry's key ends (its colon, followed by a space or the line's end);
