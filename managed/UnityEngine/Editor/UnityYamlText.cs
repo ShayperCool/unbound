@@ -409,17 +409,23 @@ namespace Unbound.Runtime
             }
             var key = text.Substring(0, colon);
             var rest = text.AsSpan(colon + 1);
+            bool typedList = tagManagerScalars && key is ("tags" or "layers" or "m_SortingLayers" or "m_RenderingLayers");
+            if (typedList && rest.StartsWith("\t"))
+            {
+                map.Add(key, YText.Seq(flow: true));
+                return;
+            }
             if (tagManagerScalars) rest = rest.TrimStart(" \t");
             if (rest.IsEmpty)
             {
                 // Nested: a block map further in, or a block sequence at this indentation.
                 if (at < lines.Count && lines[at].Indent > indent) map.Add(key, ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars));
                 else if (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text)) map.Add(key, ParseSeq(lines, ref at, indent, tagManagerScalars));
-                else map.Add(key, YText.Map());
+                else map.Add(key, typedList ? YText.Seq(flow: true) : YText.Map());
                 return;
             }
             var raw = (tagManagerScalars ? rest : rest[1..]).ToString();
-            var flow = tagManagerScalars && key is ("tags" or "layers" or "m_SortingLayers" or "m_RenderingLayers")
+            var flow = typedList
                 ? ReadTagManagerFlowList(raw, lines, ref at, indent, maps: key == "m_SortingLayers")
                 : null;
             var value = flow ?? ReadValue(raw, lines, ref at, indent, tagManagerScalars, out _);
@@ -457,7 +463,8 @@ namespace Unbound.Runtime
             {
                 var item = maps ? ReadTagManagerFlowMap(raw, ref at) : ReadTagManagerFlowScalar(raw, ref at);
                 if (item == null) return null;
-                list.Items.Add(item);
+                if (maps || item.TagManagerQuote) list.Items.Add(item);
+                else AddTagManagerFlowNames(list, item.Raw);
                 if (!TakeFlowDelimiter(raw, ref at, ','))
                 {
                     if (!TakeFlowDelimiter(raw, ref at, ']')) return null;
@@ -466,6 +473,36 @@ namespace Unbound.Runtime
             }
             SkipFlowSpace(raw, ref at);
             return at == raw.Length || raw[at] == '#' ? list : null;
+        }
+
+        static void AddTagManagerFlowNames(YText list, string plain)
+        {
+            var name = new StringBuilder();
+            foreach (var raw in plain.Split('\n'))
+            {
+                var line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith('#'))
+                {
+                    if (name.Length > 0)
+                    {
+                        list.Items.Add(YText.Scalar(name.ToString()));
+                        name.Clear();
+                    }
+                    list.Items.Add(YText.Scalar(line));
+                    if (line.Length == 0) return;
+                }
+                else if (line.Contains(":\t", StringComparison.Ordinal))
+                {
+                    list.Items.Add(YText.Scalar(""));
+                    return;
+                }
+                else
+                {
+                    if (name.Length > 0) name.Append(' ');
+                    name.Append(line);
+                }
+            }
+            if (name.Length > 0) list.Items.Add(YText.Scalar(name.ToString()));
         }
 
         static YText ReadTagManagerFlowMap(string raw, ref int at)
@@ -562,9 +599,14 @@ namespace Unbound.Runtime
                     seq.Items[seq.Items.Count - 1].Flow = seq.Items[seq.Items.Count - 1].Flow;
                     continue;
                 }
-                if (rest.Length > 0 && rest[0] != '{' && rest[0] != '[' && rest[0] != '"' && KeyEnd(rest, tagManagerScalars) >= 0)
+                if (rest.Length > 0 && rest[0] != '{' && rest[0] != '[' && rest[0] != '"' && KeyEnd(rest) >= 0)
                 {
                     seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest, tagManagerScalars));
+                    continue;
+                }
+                if (tagManagerScalars && rest.Length > 0 && rest[0] is not '\'' and not '"' && rest.Contains(":\t", StringComparison.Ordinal))
+                {
+                    seq.Items.Add(YText.Scalar(""));
                     continue;
                 }
                 var value = ReadValue(rest, lines, ref at, indent, tagManagerScalars, out var tail);
