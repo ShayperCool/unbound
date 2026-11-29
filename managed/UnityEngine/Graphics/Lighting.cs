@@ -620,7 +620,12 @@ namespace UnityEngine
             if (scene == null || docBody == null || s_SceneSettings.ContainsKey(scene)) return false;
             if (scene != SceneRegistry.Active) return false;
             if (UnownedChanged(scene)) return true;
-            if (s_CustomProbe.HasValue) return true;
+            if (s_CustomProbe.HasValue || s_EnvironmentProbe.HasValue || s_SerializedProbe.HasValue || s_BakedProbe.HasValue) return true;
+            if ((s_SerializedReflection != null && !s_SerializedReflection.m_Destroyed)
+                || (s_BakedReflection != null && !s_BakedReflection.m_Destroyed)) return true;
+            if (s_IndirectSpecularSerialized != (docBody.Get("m_IndirectSpecularColor") != null)
+                || !ColorBitEqual(s_IndirectSpecular, docBody.Color("m_IndirectSpecularColor", default))) return true;
+            if (s_AmbientSkybox != (s_Skybox != null)) return true;
             if (PeekNamedSun(s_Sun, s_PendingSun) != null || !docBody.Ref("m_Sun").IsNull) return true;
             if (docBody.Get("m_AmbientProbe")?.Get("sh[ 0]") != null || !docBody.Ref("m_GeneratedSkyboxReflection").IsNull) return true;
             if (s_Fog != docBody.Bool("m_Fog")) return true;

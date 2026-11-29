@@ -671,7 +671,7 @@ namespace Unbound.Runtime
 
             internal bool Matches(EditModeSnapshot other)
             {
-                if (other == null || HasUnfiledKept != other.HasUnfiledKept) return false;
+                if (other == null || HasUnfiledKept || other.HasUnfiledKept) return false;
                 if (!CryptographicOperations.FixedTimeEquals(MainHash, other.MainHash)) return false;
                 if (KeptByFileId.Count != other.KeptByFileId.Count) return false;
                 foreach (var pair in KeptByFileId)
@@ -1009,7 +1009,7 @@ namespace Unbound.Runtime
                 FeedInt((int)go.hideFlags);
                 FeedBool(go.m_PendingDestroy);
             }
-            void FeedComponent(Component c, long fileId)
+            void FeedComponent(Component c, long fileId, bool hasFileId)
             {
                 var type = c.GetType();
                 FeedString(type.FullName);
@@ -1030,6 +1030,13 @@ namespace Unbound.Runtime
                     yamlBuffer.Clear();
                     c.WriteSerialized(yamlWriter);
                     FeedString(yamlBuffer.ToString());
+                    return;
+                }
+                // Components whose only serialized field is m_Enabled (AudioListener, FlareLayer)
+                // are written completely by SceneFiles.WriteComponent, including newly added ones.
+                if (type.IsDefined(typeof(EnabledOnlySerializedStateAttribute), inherit: false))
+                {
+                    FeedByte(4);
                     return;
                 }
                 FeedByte(3);
@@ -1067,7 +1074,7 @@ namespace Unbound.Runtime
                 }
                 hash = prevHash;
                 visited = prevVisited;
-                if (fileId >= 0 && !keptByFileId.ContainsKey(fileId))
+                if (hasFileId && !keptByFileId.ContainsKey(fileId))
                     keptByFileId[fileId] = compHash.GetHashAndReset();
                 else
                     hasUnfiledKept = true;
@@ -1076,16 +1083,19 @@ namespace Unbound.Runtime
             {
                 var go = t.m_GameObject;
                 if (go == null || go.m_Destroyed) return;
-                FeedLong(scene.FileIds.TryGetValue(go, out long goId) ? goId : -1L);
+                bool hasGoId = scene.FileIds.TryGetValue(go, out long goId);
+                FeedBool(hasGoId);
+                FeedLong(hasGoId ? goId : 0L);
                 FeedGameObject(go);
                 FeedInt(go.m_Components.Count);
                 foreach (var c in go.m_Components)
                 {
                     if (c == null || c.m_Destroyed) { FeedInt(0); continue; }
                     FeedInt(1);
-                    long cid = scene.FileIds.TryGetValue(c, out long known) ? known : -1L;
-                    FeedLong(cid);
-                    FeedComponent(c, cid);
+                    bool hasCid = scene.FileIds.TryGetValue(c, out long cid);
+                    FeedBool(hasCid);
+                    FeedLong(hasCid ? cid : 0L);
+                    FeedComponent(c, cid, hasCid);
                 }
                 FeedInt(t.m_Children.Count);
                 foreach (var child in t.m_Children) Visit(child);

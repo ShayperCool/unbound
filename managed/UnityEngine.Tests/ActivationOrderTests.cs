@@ -2868,5 +2868,140 @@ Tilemap:
                 Object.DestroyImmediate(tile);
             }
         }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void NegativeFileIdKeptComponentDetectsEditsAndSavesCleanly(bool editCull)
+        {
+            const string Relative = "Assets/Scenes/NegIdKept.unity";
+            const string SceneYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &-100
+GameObject:
+  m_Component:
+  - component: {fileID: -101}
+  - component: {fileID: -102}
+  m_Name: NegRoot
+  m_IsActive: 1
+--- !u!224 &-101
+RectTransform:
+  m_GameObject: {fileID: -100}
+  m_Children: []
+  m_Father: {fileID: 0}
+--- !u!222 &-102
+CanvasRenderer:
+  m_GameObject: {fileID: -100}
+  m_CullTransparentMesh: 0
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            RenderSettings.fog = false;
+            File.WriteAllText(play.File(Relative), SceneYaml);
+            var scene = scenes.Loaded("NegIdKept", Relative);
+            SceneRegistry.Active = scene;
+            SceneLoader.LoadPrepared(scene, UnityYaml.Parse(SceneYaml));
+            Assert.NotNull(scene.EditModeSnapshot);
+            Assert.False(scene.EditModeSnapshot.HasUnfiledKept);
+            var oldGo = scene.Roots[0];
+            var cr = oldGo.GetComponent<CanvasRenderer>();
+            if (editCull) cr.cullTransparentMesh = true;
+            else
+            {
+                // Saving an unedited scene with a negative-fileID kept component keeps its snapshot valid.
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(new Scene(scene.Handle)));
+                Assert.NotNull(scene.EditModeSnapshot);
+            }
+            play.Enter(() => File.ReadAllText(play.File(Relative)));
+            Assert.Equal(!editCull, oldGo == null);
+            if (editCull) Assert.True(cr.cullTransparentMesh);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void DefaultGameObjectsNewSceneWithAudioListenerSavesAndReloadsCleanly(bool disableListener)
+        {
+            const string Relative = "Assets/Scenes/FreshDefault.unity";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            RenderSettings.fog = false;
+            var created = UnityEditor.SceneManagement.EditorSceneManager.NewScene(
+                UnityEditor.SceneManagement.NewSceneSetup.DefaultGameObjects,
+                UnityEditor.SceneManagement.NewSceneMode.Single);
+            try
+            {
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(created, Relative));
+                Assert.NotNull(created.Data.EditModeSnapshot);
+                var camGo = GameObject.Find("Main Camera");
+                Assert.NotNull(camGo);
+                var listener = camGo.GetComponent<AudioListener>();
+                Assert.NotNull(listener);
+                if (disableListener) listener.enabled = false;
+                play.Enter(() => File.ReadAllText(play.File(Relative)));
+                Assert.Equal(!disableListener, camGo == null);
+                if (disableListener) Assert.False(listener.enabled);
+            }
+            finally
+            {
+                foreach (var root in created.Data.Roots.ToArray())
+                    if (root != null) Object.DestroyImmediate(root);
+                SceneRegistry.Forget(created.Data);
+            }
+        }
+
+        [Fact]
+        public void UnownedNewScenePreservesInheritedIndirectSpecularAndEnvironmentProbe()
+        {
+            const string PathPreV10 = "Assets/Scenes/PreV10.unity";
+            const string PathNew = "Assets/Scenes/NewAfterPreV10.unity";
+            const string PreV10Yaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+  m_IndirectSpecularColor: {r: 0.5, g: 0.4, b: 0.3, a: 1}
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  m_Name: PreV10Root
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children: []
+  m_Father: {fileID: 0}
+";
+            using var assets = AssetDatabase.ListForTests("[]");
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            using var play = new PlayEntry();
+            File.WriteAllText(play.File(PathPreV10), PreV10Yaml);
+            var preV10 = scenes.Loaded("PreV10", PathPreV10);
+            SceneRegistry.Active = preV10;
+            SceneLoader.LoadPrepared(preV10, UnityYaml.Parse(PreV10Yaml));
+            var created = UnityEditor.SceneManagement.EditorSceneManager.NewScene(
+                UnityEditor.SceneManagement.NewSceneSetup.EmptyScene,
+                UnityEditor.SceneManagement.NewSceneMode.Single);
+            try
+            {
+                new GameObject("AfterPreV10");
+                Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(created, PathNew));
+                var oldGo = created.Data.Roots[0];
+                play.Enter(() => File.ReadAllText(play.File(PathNew)));
+                // Reloading would wipe inherited m_IndirectSpecularColor; scene is kept instead.
+                Assert.False(oldGo == null);
+            }
+            finally
+            {
+                foreach (var root in created.Data.Roots.ToArray())
+                    if (root != null) Object.DestroyImmediate(root);
+                SceneRegistry.Forget(created.Data);
+                // Reset inherited RenderSettings state so subsequent tests start clean.
+                RenderSettings.Read(UnityYaml.Parse("--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n")[0].Body, null);
+            }
+        }
     }
 }
