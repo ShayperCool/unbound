@@ -36,9 +36,23 @@ fn parse_documents_with(text: &str, tag_manager_strings: bool) -> Result<Vec<Doc
         let mut parser = parse::Parser::new(text, 0, true);
         let mut documents = Vec::new();
         while let Some((header, line)) = parser.next_document_header() {
-            let result = parse_document(header, &mut parser, parse::tag_manager_header(header))
-                .with_context(|| format!("in document `{header}` (line {line})"))?;
-            documents.push(result);
+            let Some(ids @ (78, _)) = parse::tag_manager_header(header) else {
+                continue;
+            };
+            let document = if parser.at_tag_manager_body() {
+                parse_document(header, &mut parser, Some(ids))
+                    .with_context(|| format!("in document `{header}` (line {line})"))?
+            } else {
+                // A tagged boundary can recover an object whose settings body is absent.
+                Document {
+                    class_id: ids.0,
+                    file_id: ids.1,
+                    stripped: false,
+                    type_name: "TagManager".into(),
+                    body: Value::Null,
+                }
+            };
+            documents.push(document);
         }
         return Ok(documents);
     }
