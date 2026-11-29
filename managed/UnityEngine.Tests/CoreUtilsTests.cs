@@ -51,6 +51,15 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class CaptureLogHandler : ILogHandler
+        {
+            public readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Entries.Add((logType, args == null || args.Length == 0 ? format : string.Format(format, args)));
+            public void LogException(Exception exception, Object context) =>
+                Entries.Add((LogType.Exception, exception?.ToString() ?? ""));
+        }
+
         [Fact]
         public void SnappingMatchesMeasuredRoundingAndAxisRules()
         {
@@ -110,6 +119,22 @@ namespace UnityEngine.Tests
             Assert.Equal(6, ints[2]);
             NoAllocHelpers.ResetListSize(ints, 2);
             Assert.Equal(new[] { 4, 5 }, ints);
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CaptureLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                NoAllocHelpers.ResetListSize(ints, 20);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+            Assert.Equal(20, ints.Count);
+            Assert.Equal(8, ints.Capacity);
+            Assert.Same(beforeSize, NoAllocHelpers.ExtractArrayFromList(ints));
+            Assert.Contains(capture.Entries, e => e.Type == LogType.Assert && e.Message == "Assertion failed");
+            NoAllocHelpers.ResetListSize(ints, 2);
             Assert.Throws<NullReferenceException>(() => NoAllocHelpers.ResetListSize<int>(null, 1));
 
             // ResetListContents replaces the backing array (safe for self-aliasing slices) and matches span capacity.
@@ -188,6 +213,19 @@ namespace UnityEngine.Tests
                 Assert.Throws<NullReferenceException>(() => ev.RegisterProtected(0, null, null, mStatic));
                 var pc = new PersistentCall();
                 Assert.Throws<NullReferenceException>(() => pc.RegisterPersistentListener(recv, null, "Ping"));
+                pc.RegisterPersistentListener(recv, typeof(TargetBehaviour), nameof(TargetBehaviour.Ping));
+                pc.mode = PersistentListenerMode.Void;
+                pc.callState = UnityEventCallState.EditorAndRuntime;
+                Assert.Null(pc.GetRuntimeCall(null));
+
+                // Registering an inherited method stores Method.DeclaringType (MonoBehaviour), not Target.GetType() (TargetBehaviour).
+                var inheritedEv = new UnityEvent();
+                UnityEditor.Events.UnityEventTools.AddPersistentListener(inheritedEv, recv.StopAllCoroutines);
+                UnityEditor.Events.UnityEventTools.AddVoidPersistentListener(inheritedEv, recv.StopAllCoroutines);
+                var callsField = typeof(UnityEventBase).GetField("m_PersistentCalls", BindingFlags.Instance | BindingFlags.NonPublic);
+                var inheritedGroup = (PersistentCallGroup)callsField.GetValue(inheritedEv);
+                Assert.Equal("UnityEngine.MonoBehaviour, UnityEngine", inheritedGroup.GetListener(0).targetAssemblyTypeName);
+                Assert.Equal("UnityEngine.MonoBehaviour, UnityEngine", inheritedGroup.GetListener(1).targetAssemblyTypeName);
 
                 // PersistentCall.GetRuntimeCall delegates method resolution to owner.FindMethod(this).
                 var aliasEv = new AliasEvent();
@@ -208,19 +246,33 @@ namespace UnityEngine.Tests
         [Fact]
         public void UnityWebRequestSuppressErrorsToConsoleEnforcesLifecycle()
         {
-            using var req = UnityWebRequest.Get("http://127.0.0.1:1/test");
-            Assert.False(req.suppressErrorsToConsole);
-            req.suppressErrorsToConsole = true;
-            Assert.True(req.suppressErrorsToConsole);
-            req.suppressErrorsToConsole = false;
-            Assert.False(req.suppressErrorsToConsole);
-            req.SendWebRequest();
-            Assert.Throws<InvalidOperationException>(() => req.suppressErrorsToConsole = true);
+            Unbound.Runtime.Stubs.Forget("UnityEngine.Networking.UnityWebRequest.suppressErrorsToConsole");
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CaptureLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                using var req = UnityWebRequest.Get("http://127.0.0.1:1/test");
+                Assert.False(req.suppressErrorsToConsole);
+                req.suppressErrorsToConsole = false;
+                Assert.Empty(capture.Entries);
+                req.suppressErrorsToConsole = true;
+                Assert.True(req.suppressErrorsToConsole);
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("suppressErrorsToConsole", StringComparison.Ordinal));
+                req.suppressErrorsToConsole = false;
+                Assert.False(req.suppressErrorsToConsole);
+                req.SendWebRequest();
+                Assert.Throws<InvalidOperationException>(() => req.suppressErrorsToConsole = true);
 
-            var disposed = UnityWebRequest.Get("http://127.0.0.1:1/test");
-            disposed.Dispose();
-            Assert.Throws<NullReferenceException>(() => _ = disposed.suppressErrorsToConsole);
-            Assert.Throws<NullReferenceException>(() => disposed.suppressErrorsToConsole = true);
+                var disposed = UnityWebRequest.Get("http://127.0.0.1:1/test");
+                disposed.Dispose();
+                Assert.Throws<NullReferenceException>(() => _ = disposed.suppressErrorsToConsole);
+                Assert.Throws<NullReferenceException>(() => disposed.suppressErrorsToConsole = true);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
         }
     }
 }
