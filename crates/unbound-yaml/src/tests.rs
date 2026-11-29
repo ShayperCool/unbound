@@ -285,19 +285,36 @@ fn tag_manager_flow_names_keep_apostrophes_and_quoted_padding() {
 }
 
 #[test]
-fn tag_manager_flow_keeps_plain_folding_and_skips_comments_outside_quotes() {
+fn tag_manager_flow_distinguishes_plain_folding_from_standalone_names() {
     let text = "--- !u!78 &1\nTagManager:\n  m_RenderingLayers: [Default,\n    # note\n    Plain\n    Wrapped, \"Left\n    #literal\"]\n  m_SortingLayers: [{name:\n    Main, uniqueID: 42}]\n";
     let documents = super::parse_documents_with(text, true).unwrap();
     let body = &documents[0].body;
     let names = body.get("m_RenderingLayers").unwrap().as_seq().unwrap();
     assert_eq!(
         names.iter().map(|name| name.as_str().unwrap()).collect::<Vec<_>>(),
-        ["Default", "Plain Wrapped", "Left #literal"]
+        ["Default", "# note", "Plain Wrapped", "Left #literal"]
     );
     assert_eq!(
         body.get("m_SortingLayers").unwrap().as_seq().unwrap()[0]
             .get("name").unwrap().as_str(),
         Some("Main")
+    );
+}
+
+#[test]
+fn tag_manager_flow_recovers_empty_items_and_reads_tight_mapping_values() {
+    let text = "--- !u!78 &1\nTagManager:\n  tags:\t[Ignored]\n  m_RenderingLayers: [Default, A:\tB, Plain\n\n    Wrapped]\n  m_SortingLayers: [{name:\"Tight\", uniqueID: 42}]\n";
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let body = &documents[0].body;
+    assert!(body.get("tags").unwrap().as_seq().unwrap().is_empty());
+    assert_eq!(
+        body.get("m_RenderingLayers").unwrap().as_seq().unwrap().iter()
+            .map(|name| name.as_str().unwrap_or("")).collect::<Vec<_>>(),
+        ["Default", "", "Plain", ""]
+    );
+    assert_eq!(
+        body.get("m_SortingLayers").unwrap().as_seq().unwrap()[0].get("name").unwrap().as_str(),
+        Some("Tight")
     );
 }
 

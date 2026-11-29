@@ -151,6 +151,14 @@ impl<'a> Parser<'a> {
                 }
                 break;
             }
+            if self.tag_manager_lines.is_some()
+                && let Some((key, _)) = line.text.split_once(":\t")
+                && matches!(key, "tags" | "layers" | "m_SortingLayers" | "m_RenderingLayers")
+            {
+                self.pos += 1;
+                map.0.push((key.to_owned(), Value::Seq(Vec::new())));
+                continue;
+            }
             let Some((key, rest)) = split_key(line.text) else {
                 bail!(
                     "line {}: expected `key:` in `{}`",
@@ -197,6 +205,12 @@ impl<'a> Parser<'a> {
                     ..line
                 };
                 self.parse_block(column)?
+            } else if self.tag_manager_lines.is_some()
+                && !content.starts_with(['\'', '"'])
+                && content.contains(":\t")
+            {
+                self.pos += 1;
+                Value::Null
             } else {
                 self.pos += 1;
                 if self.tag_manager_lines.is_some() && content.starts_with(['\'', '"']) {
@@ -276,27 +290,22 @@ impl<'a> Parser<'a> {
             b'{' | b'[' => {
                 let physical = self.tag_manager_lines.as_deref();
                 let mut text = self.physical_suffix(rest).to_owned();
-                let (mut complete, mut quoted) = flow_state(&text, physical.is_some());
-                while !complete {
+                while !flow_balanced(&text, physical.is_some()) {
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
                     let line = self.pos;
                     self.pos += 1;
-                    if next.comment && (physical.is_none() || !quoted) {
-                        continue;
-                    }
                     if let Some(lines) = physical {
                         if next.indent == 0 && tag_manager_header(next.text).is_some() {
                             bail!("line {}: unterminated flow collection", number + 1);
                         }
                         text.push('\n');
                         text.push_str(lines[line]);
-                    } else {
+                    } else if !next.comment {
                         text.push(' ');
                         text.push_str(next.text);
                     }
-                    (complete, quoted) = flow_state(&text, physical.is_some());
                 }
                 let mut flow = Flow {
                     chars: text.as_bytes(),
@@ -304,7 +313,7 @@ impl<'a> Parser<'a> {
                     text: &text,
                     literal_strings: self.tag_manager_lines.is_some(),
                 };
-                let value = flow.value()?;
+                let value = flow.value(false)?;
                 Ok(value)
             }
             b'\'' | b'"' => {
@@ -449,10 +458,11 @@ fn starts_block_map(content: &str) -> bool {
     }
 }
 
-fn flow_state(text: &str, tag_manager: bool) -> (bool, bool) {
+fn flow_balanced(text: &str, tag_manager: bool) -> bool {
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
     let mut scalar_start = true;
+    let mut collections = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -469,12 +479,18 @@ fn flow_state(text: &str, tag_manager: bool) -> (bool, bool) {
             Some(_) => {}
             None => {
                 match c {
-                    b'{' | b'[' => depth += 1,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        if tag_manager {
+                            collections.push(c);
+                        }
+                    }
                     b'}' | b']' => {
                         depth -= 1;
                         if tag_manager && depth == 0 {
-                            return (true, false);
+                            return true;
                         }
+                        collections.pop();
                     }
                     b'\'' | b'"' if !tag_manager || scalar_start => quote = Some(c),
                     _ => {}
@@ -482,9 +498,7 @@ fn flow_state(text: &str, tag_manager: bool) -> (bool, bool) {
                 if tag_manager {
                     match c {
                         b'{' | b'[' | b',' => scalar_start = true,
-                        b':' if bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) => {
-                            scalar_start = true;
-                        }
+                        b':' if collections.last() == Some(&b'{') => scalar_start = true,
                         b' ' | b'\t' | b'\n' => {}
                         _ => scalar_start = false,
                     }
@@ -493,7 +507,7 @@ fn flow_state(text: &str, tag_manager: bool) -> (bool, bool) {
         }
         i += 1;
     }
-    (depth <= 0 && quote.is_none(), quote.is_some())
+    depth <= 0 && quote.is_none()
 }
 
 fn quoted_closed(text: &str, quote: u8, tag_manager: bool) -> bool {
@@ -619,7 +633,7 @@ impl Flow<'_> {
         }
     }
 
-    fn value(&mut self) -> Result<Value> {
+    fn value(&mut self, key: bool) -> Result<Value> {
         self.skip_ws();
         match self.chars.get(self.pos) {
             Some(b'{') => {
@@ -639,7 +653,8 @@ impl Flow<'_> {
                         None => bail!("unterminated flow mapping"),
                         _ => {}
                     }
-                    let key = match self.value()? {
+                    let at = self.pos;
+                    let key = match self.value(true)? {
                         Value::Scalar(s) => s,
                         Value::Null => String::new(),
                         _ => bail!("flow mapping key is a collection"),
@@ -647,10 +662,13 @@ impl Flow<'_> {
                     self.skip_ws();
                     let value = if self.chars.get(self.pos) == Some(&b':') {
                         self.pos += 1;
-                        self.value()?
+                        self.value(false)?
                     } else {
                         Value::Null
                     };
+                    if self.pos == at {
+                        bail!("expected a flow mapping entry");
+                    }
                     map.0.push((key, value));
                 }
                 Ok(Value::Map(map))
@@ -670,7 +688,23 @@ impl Flow<'_> {
                             continue;
                         }
                         None => bail!("unterminated flow sequence"),
-                        _ => items.push(self.value()?),
+                        Some(b) if self.literal_strings && !matches!(b, b'{' | b'[' | b'\'' | b'"') => {
+                            let start = self.pos;
+                            self.skip_plain(false);
+                            if self.pos == start {
+                                bail!("expected a flow sequence item");
+                            }
+                            let plain = &self.text[start..self.pos];
+                            read_tag_manager_flow_names(plain, &mut items);
+                        }
+                        _ => {
+                            let at = self.pos;
+                            let value = self.value(false)?;
+                            if self.pos == at {
+                                bail!("expected a flow sequence item");
+                            }
+                            items.push(value);
+                        }
                     }
                 }
                 Ok(Value::Seq(items))
@@ -682,20 +716,7 @@ impl Flow<'_> {
             }
             _ => {
                 let start = self.pos;
-                while self.pos < self.chars.len() {
-                    match self.chars[self.pos] {
-                        b',' | b'}' | b']' => break,
-                        b':' if matches!(
-                            self.chars.get(self.pos + 1),
-                            None | Some(b' ' | b',' | b'}' | b']')
-                        ) || self.literal_strings
-                            && self.chars.get(self.pos + 1).is_some_and(u8::is_ascii_whitespace) =>
-                        {
-                            break;
-                        }
-                        _ => self.pos += 1,
-                    }
-                }
+                self.skip_plain(key);
                 let text = self.text[start..self.pos].trim();
                 Ok(if text.is_empty() {
                     Value::Null
@@ -713,5 +734,45 @@ impl Flow<'_> {
                 })
             }
         }
+    }
+
+    fn skip_plain(&mut self, key: bool) {
+        while let Some(byte) = self.chars.get(self.pos) {
+            match byte {
+                b',' | b'}' | b']' => break,
+                b':' if self.literal_strings && key => break,
+                b':' if !self.literal_strings && matches!(
+                    self.chars.get(self.pos + 1), None | Some(b' ' | b',' | b'}' | b']')
+                ) => break,
+                _ => self.pos += 1,
+            }
+        }
+    }
+}
+
+fn read_tag_manager_flow_names(plain: &str, items: &mut Vec<Value>) {
+    let mut name = String::new();
+    for line in plain.trim_end_matches([' ', '\t', '\n']).split('\n').map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            if !name.is_empty() {
+                items.push(Value::Scalar(std::mem::take(&mut name)));
+            }
+            if line.is_empty() {
+                items.push(Value::Null);
+                return;
+            }
+            items.push(Value::Scalar(line.to_owned()));
+        } else if line.contains(":\t") {
+            items.push(Value::Null);
+            return;
+        } else {
+            if !name.is_empty() {
+                name.push(' ');
+            }
+            name.push_str(line);
+        }
+    }
+    if !name.is_empty() {
+        items.push(Value::Scalar(name));
     }
 }
