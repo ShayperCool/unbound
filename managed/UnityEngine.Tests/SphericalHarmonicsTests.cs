@@ -88,6 +88,9 @@ namespace Unbound.Tests
         public void AmbientProbeOfColorAndGradient()
         {
             var mode = RenderSettings.ambientMode;
+            var sky = RenderSettings.ambientSkyColor;
+            var equator = RenderSettings.ambientEquatorColor;
+            var ground = RenderSettings.ambientGroundColor;
             try
             {
                 RenderSettings.ambientMode = AmbientMode.Flat;
@@ -107,6 +110,9 @@ namespace Unbound.Tests
             }
             finally
             {
+                RenderSettings.ambientSkyColor = sky;
+                RenderSettings.ambientEquatorColor = equator;
+                RenderSettings.ambientGroundColor = ground;
                 RenderSettings.ambientMode = mode;
             }
         }
