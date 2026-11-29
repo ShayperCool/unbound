@@ -1002,6 +1002,7 @@ namespace UnityEngine.SceneManagement
             var data = SceneRegistry.Create("", "", -1);
             data.IsLoaded = true;
             data.LoadingState = Scene.LoadingState.Loaded;
+            data.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;
             SceneRegistry.Loaded.Add(data);
             var previous = SceneRegistry.Active;
             if (!additive || previous == null || !previous.IsLoaded) SceneRegistry.Active = data;

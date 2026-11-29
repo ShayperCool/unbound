@@ -562,6 +562,29 @@ fn render_pipeline(project: &Project, target: &str) -> Json {
             })
         })
         .collect();
+    let all_levels: Vec<Json> = quality
+        .as_ref()
+        .and_then(|q| q.get("m_QualitySettings"))
+        .and_then(Value::as_seq)
+        .map_or(&[][..], |v| v)
+        .iter()
+        .map(|l| {
+            let excluded: Vec<String> = l
+                .get("excludedTargetPlatforms")
+                .and_then(Value::as_seq)
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({
+                "name": l.get("name").and_then(Value::as_str).unwrap_or(""),
+                "pipeline": asset_ref(l.get("customRenderPipeline")),
+                "excludedTargetPlatforms": excluded,
+            })
+        })
+        .collect();
     let global_settings: serde_json::Map<String, Json> = graphics
         .as_ref()
         .and_then(|g| g.get("m_RenderPipelineGlobalSettingsMap"))
@@ -627,6 +650,7 @@ fn render_pipeline(project: &Project, target: &str) -> Json {
         "lightsUseLinearIntensity": flag("m_LightsUseLinearIntensity"),
         "lightsUseColorTemperature": flag("m_LightsUseColorTemperature"),
         "qualityLevels": levels,
+        "allQualityLevels": all_levels,
         "currentQuality": current,
         "globalSettings": global_settings,
     })

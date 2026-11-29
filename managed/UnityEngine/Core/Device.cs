@@ -203,6 +203,7 @@ namespace UnityEngine.Device
         public static bool usesLoadStoreActions { get => global::UnityEngine.SystemInfo.usesLoadStoreActions; }
         public static global::UnityEngine.HDRDisplaySupportFlags hdrDisplaySupportFlags { get => global::UnityEngine.SystemInfo.hdrDisplaySupportFlags; }
         public static bool supportsConservativeRaster { get => global::UnityEngine.SystemInfo.supportsConservativeRaster; }
+        public static bool supportsGpuRecorder { get => global::UnityEngine.SystemInfo.supportsGpuRecorder; }
         public static bool supportsMultiview { get => global::UnityEngine.SystemInfo.supportsMultiview; }
         public static bool supportsStoreAndResolveAction { get => global::UnityEngine.SystemInfo.supportsStoreAndResolveAction; }
         public static bool supportsMultisampleResolveDepth { get => global::UnityEngine.SystemInfo.supportsMultisampleResolveDepth; }

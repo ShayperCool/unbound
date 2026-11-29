@@ -2918,6 +2918,82 @@ namespace UnityEngine
         public static void IncreaseLevel([Internal.DefaultValue("false")] bool applyExpensiveChanges) => IncreaseLevel();
         public static void DecreaseLevel() => SetQualityLevel(s_Level - 1);
         public static void DecreaseLevel([Internal.DefaultValue("false")] bool applyExpensiveChanges) => DecreaseLevel();
+
+        /// <summary>Every quality level from ProjectSettings/QualitySettings.asset (including those
+        /// excluded for the current platform), used by platform-wide queries.</summary>
+        internal static List<(string Name, (string Guid, long FileId)? Pipeline, string[] ExcludedPlatforms)> s_AllLevels;
+
+        internal static void Internal_SetAllLevels(List<(string Name, (string Guid, long FileId)? Pipeline, string[] ExcludedPlatforms)> levels) =>
+            s_AllLevels = levels;
+
+        static bool IsExcludedForPlatform(string[] excluded, string buildTargetGroupName)
+        {
+            if (excluded == null || excluded.Length == 0 || string.IsNullOrEmpty(buildTargetGroupName)) return false;
+            for (int i = 0; i < excluded.Length; i++)
+                if (string.Equals(excluded[i], buildTargetGroupName, StringComparison.Ordinal))
+                    return true;
+            return false;
+        }
+
+        static int AllLevelCount => s_AllLevels != null ? s_AllLevels.Count : names.Length;
+
+        static bool LevelActiveForPlatform(int index, string buildTargetGroupName) =>
+            s_AllLevels == null || !IsExcludedForPlatform(s_AllLevels[index].ExcludedPlatforms, buildTargetGroupName);
+
+        /// <summary>Indices of all quality levels active for <paramref name="buildTargetGroupName"/>
+        /// (those whose excludedTargetPlatforms do not contain that exact name).</summary>
+        public static int[] GetActiveQualityLevelsForPlatform(string buildTargetGroupName)
+        {
+            int total = AllLevelCount;
+            var active = new List<int>(total);
+            for (int i = 0; i < total; i++)
+                if (LevelActiveForPlatform(i, buildTargetGroupName)) active.Add(i);
+            return active.ToArray();
+        }
+
+        /// <summary>Count of quality levels active for <paramref name="buildTargetGroupName"/>
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/graphicscore qs.count.*).</summary>
+        public static int GetActiveQualityLevelsForPlatformCount(string buildTargetGroupName)
+        {
+            int total = AllLevelCount;
+            int active = 0;
+            for (int i = 0; i < total; i++)
+                if (LevelActiveForPlatform(i, buildTargetGroupName)) active++;
+            return active;
+        }
+
+        internal static ScriptableObject[] InternalGetRenderPipelineAssetsForPlatform(string buildTargetGroupName)
+        {
+            int total = AllLevelCount;
+            var result = new List<ScriptableObject>(total);
+            for (int i = 0; i < total; i++)
+            {
+                if (!LevelActiveForPlatform(i, buildTargetGroupName)) continue;
+                RenderPipelineAsset asset = s_AllLevels != null
+                    ? GraphicsSettings.LoadRef<RenderPipelineAsset>(s_AllLevels[i].Pipeline)
+                    : GetRenderPipelineAssetAt(i);
+                result.Add(asset);
+            }
+            return result.ToArray();
+        }
+
+        public static void GetRenderPipelineAssetsForPlatform<T>(string buildTargetGroupName, out HashSet<T> uniqueRenderPipelineAssets) where T : RenderPipelineAsset =>
+            GetRenderPipelineAssetsForPlatform(buildTargetGroupName, out uniqueRenderPipelineAssets, out _);
+
+        /// <summary>Unique render pipeline assets of type <typeparamref name="T"/> across all quality
+        /// levels active for <paramref name="buildTargetGroupName"/>, and whether every active level
+        /// overrides with a non-null <typeparamref name="T"/> (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/graphicscore qs.rp*).</summary>
+        public static void GetRenderPipelineAssetsForPlatform<T>(string buildTargetGroupName, out HashSet<T> uniqueRenderPipelineAssets, out bool allLevelsAreOverridden) where T : RenderPipelineAsset
+        {
+            allLevelsAreOverridden = true;
+            uniqueRenderPipelineAssets = new HashSet<T>();
+            foreach (var asset in InternalGetRenderPipelineAssetsForPlatform(buildTargetGroupName))
+            {
+                if (asset is T typed && typed != null) uniqueRenderPipelineAssets.Add(typed);
+                else allLevelsAreOverridden = false;
+            }
+        }
     }
 
 }

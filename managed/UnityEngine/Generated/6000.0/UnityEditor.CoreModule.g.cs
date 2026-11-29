@@ -12098,7 +12098,6 @@ namespace UnityEditor
         [global::System.Obsolete("OnCompletedFunction.completed is obsolete, please use event bakeCompleted instead. ")] [global::Unbound.Stub] public static global::UnityEditor.Lightmapping.OnCompletedFunction completed;
         [global::Unbound.Stub] internal static bool ShouldBakeInteractively() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.ShouldBakeInteractively"); return default; }
         [global::Unbound.Stub] internal static void KickSceneViewsOutOfInteractiveMode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.KickSceneViewsOutOfInteractiveMode"); }
-        [global::Unbound.Stub] public static void ClearDiskCache() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.ClearDiskCache"); }
         [global::Unbound.Stub] internal static void UpdateCachePath() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.UpdateCachePath"); }
         [global::Unbound.Stub] internal static global::UnityEditor.RunningBakeInfo GetRunningBakeInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.GetRunningBakeInfo"); return default; }
         [global::Unbound.Stub] internal static float ComputeTotalGPUMemoryUsageInBytes() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.ComputeTotalGPUMemoryUsageInBytes"); return default; }
@@ -12116,8 +12115,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void Internal_CallLightingDataAssetCleared() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.Internal_CallLightingDataAssetCleared"); }
         [global::Unbound.Stub] internal static void Internal_CallOnWroteLightingDataAsset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.Internal_CallOnWroteLightingDataAsset"); }
         [global::Unbound.Stub] internal static void Internal_CallOnCreatedBakeInput(global::System.IntPtr p_BakeInput, global::System.IntPtr p_LightmapRequests, global::System.IntPtr LightProbeRequests, global::System.IntPtr p_SourceMap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.Internal_CallOnCreatedBakeInput"); }
-        [global::Unbound.Stub] public static void Clear() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.Clear"); }
-        [global::Unbound.Stub] public static void ClearLightingDataAsset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.ClearLightingDataAsset"); }
         [global::Unbound.Stub] public static void Tetrahedralize(global::UnityEngine.Vector3[] positions, out int[] outIndices, out global::UnityEngine.Vector3[] outPositions) { outIndices = default; outPositions = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.Tetrahedralize"); }
         [global::Unbound.Stub] public static bool BakeReflectionProbe(global::UnityEngine.ReflectionProbe probe, string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.BakeReflectionProbe"); return default; }
         [global::Unbound.Stub] internal static bool BakeReflectionProbeSnapshot(global::UnityEngine.ReflectionProbe probe) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.BakeReflectionProbeSnapshot"); return default; }
@@ -12126,7 +12123,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void OnUpdateHDRCubemapEncoding(global::UnityEditor.BuildTargetGroup target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.OnUpdateHDRCubemapEncoding"); }
         [global::Unbound.Stub] internal static void OnUpdateLightmapStreaming(global::UnityEditor.BuildTargetGroup target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.OnUpdateLightmapStreaming"); }
         [global::Unbound.Stub] public static void GetTerrainGIChunks(global::UnityEngine.Terrain terrain, ref int numChunksX, ref int numChunksY) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.GetTerrainGIChunks"); }
-        [global::Unbound.Stub] public static void SetLightingDataAssetForScene(global::UnityEngine.SceneManagement.Scene scene, global::UnityEditor.LightingDataAsset lda) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.SetLightingDataAssetForScene"); }
         [global::Unbound.Stub] public static void BakeMultipleScenes(string[] paths) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.BakeMultipleScenes"); }
         [global::Unbound.Stub] internal static void Reset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.Reset"); }
         [global::Unbound.Stub] internal static bool IsLightmappedOrDynamicLightmappedForRendering(global::UnityEngine.Renderer renderer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Lightmapping.IsLightmappedOrDynamicLightmappedForRendering"); return default; }
@@ -20540,10 +20536,8 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static bool MaterialsUseInstancingShader(global::UnityEditor.SerializedProperty materialsArray) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.MaterialsUseInstancingShader"); return default; }
         internal static global::UnityEngine.Rect rawViewportRect { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.rawViewportRect"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.rawViewportRect"); } }
         internal static global::UnityEngine.Rect rawScissorRect { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.rawScissorRect"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.rawScissorRect"); } }
-        internal static bool hardwareSupportsFullNPOT { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.hardwareSupportsFullNPOT"); return default; } }
         public static bool disableShaderOptimization { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.disableShaderOptimization"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.disableShaderOptimization"); } }
         public static bool anythingCompiling { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.anythingCompiling"); return default; } }
-        public static bool allowAsyncCompilation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.allowAsyncCompilation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.allowAsyncCompilation"); } }
         [global::System.Obsolete("Use UnityEngine.Rendering.TextureDimension instead.")]
         public enum ShaderPropertyTexDim
         {
