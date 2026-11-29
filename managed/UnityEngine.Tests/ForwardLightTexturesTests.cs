@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine.Experimental.Rendering;
 using Xunit;
@@ -9,6 +11,26 @@ namespace UnityEngine.Tests
     /// `textures_point`, `textures_spot`, `point_range`, `spot`, `shadow_spot`).</summary>
     public sealed class ForwardLightTexturesTests
     {
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            readonly ILogHandler m_Inner;
+            public readonly List<(LogType Type, string Message)> Logs = new List<(LogType, string)>();
+
+            public CapturingLogHandler(ILogHandler inner) => m_Inner = inner;
+
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                Logs.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
+                m_Inner.LogFormat(logType, context, format, args);
+            }
+
+            public void LogException(Exception exception, Object context)
+            {
+                Logs.Add((LogType.Exception, exception.Message));
+                m_Inner.LogException(exception, context);
+            }
+        }
+
         [Fact]
         public void AttenuationUsesSixteenBitPrecisionAndExactEndpoints()
         {
@@ -22,7 +44,7 @@ namespace UnityEngine.Tests
             Assert.Equal(HideFlags.HideAndDontSave, atten.hideFlags);
             Assert.False(atten.isDataSRGB);
 
-            bool hasR16 = SystemInfo.IsFormatSupported(GraphicsFormat.R16_UNorm, GraphicsFormatUsage.Sample);
+            bool hasR16 = SystemInfo.IsFormatSupported(GraphicsFormat.R16_UNorm, GraphicsFormatUsage.Sample | GraphicsFormatUsage.Linear);
             if (hasR16) Assert.Equal(TextureFormat.R16, atten.format);
 
             var pixels = atten.GetPixels();
@@ -51,15 +73,136 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void SpotCookieFallsBackCleanlyWithoutNativeHost()
+        public void SpotCookieUpgradesPreNativeFallbackAndDestroysOldFallback()
         {
-            var cookie = ForwardLights.SpotCookie;
-            Assert.NotNull(cookie);
-            Assert.Equal("Soft", cookie.name);
-            Assert.Equal(TextureWrapMode.Clamp, cookie.wrapMode);
-            Assert.Equal(FilterMode.Bilinear, cookie.filterMode);
-            Assert.True(cookie.GetPixel(cookie.width / 2, cookie.height / 2).a > 0.95f);
-            Assert.Equal(0f, cookie.GetPixel(0, 0).a);
+            ForwardLights.ResetSpotCookieForTests();
+            Texture2D builtin = null;
+            try
+            {
+                int calls = 0;
+                var fallback = ForwardLights.ResolveSpotCookie(false, (out bool registered) =>
+                {
+                    calls++;
+                    registered = true;
+                    return null;
+                });
+                Assert.NotNull(fallback);
+                Assert.Equal(0, calls);
+                Assert.Equal("Soft", fallback.name);
+                Assert.Equal(TextureWrapMode.Clamp, fallback.wrapMode);
+                Assert.Equal(FilterMode.Bilinear, fallback.filterMode);
+                Assert.True(fallback.GetPixel(fallback.width / 2, fallback.height / 2).a > 0.95f);
+                Assert.Equal(0f, fallback.GetPixel(0, 0).a);
+
+                // Subsequent headless reads hit the cached fallback without calling the loader.
+                Assert.Same(fallback, ForwardLights.ResolveSpotCookie(false, (out bool registered) =>
+                {
+                    calls++;
+                    registered = true;
+                    return null;
+                }));
+                Assert.Equal(0, calls);
+
+                // Once the native host is ready, live resolution replaces and destroys the procedural fallback.
+                builtin = new Texture2D(128, 128, TextureFormat.Alpha8, true, true) { name = "Soft" };
+                var resolved = ForwardLights.ResolveSpotCookie(true, (out bool registered) =>
+                {
+                    calls++;
+                    registered = true;
+                    return builtin;
+                });
+                Assert.Same(builtin, resolved);
+                Assert.Equal(1, calls);
+                Assert.True(fallback == null);
+
+                // Subsequent live reads hit the cached built-in texture without re-invoking the loader.
+                Assert.Same(builtin, ForwardLights.ResolveSpotCookie(true, (out bool registered) =>
+                {
+                    calls++;
+                    registered = true;
+                    return builtin;
+                }));
+                Assert.Equal(1, calls);
+            }
+            finally
+            {
+                ForwardLights.ResetSpotCookieForTests();
+                if (builtin != null) Object.DestroyImmediate(builtin);
+            }
+        }
+
+        [Fact]
+        public void SpotCookieLogsOnceAndCachesFallbackWhenMissingFromProfile()
+        {
+            ForwardLights.ResetSpotCookieForTests();
+            var prev = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler(prev);
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                int calls = 0;
+                Texture2D Loader(out bool registered)
+                {
+                    calls++;
+                    registered = false;
+                    return null;
+                }
+
+                var first = ForwardLights.ResolveSpotCookie(true, Loader);
+                var second = ForwardLights.ResolveSpotCookie(true, Loader);
+                var third = ForwardLights.ResolveSpotCookie(true, Loader);
+
+                Assert.NotNull(first);
+                Assert.Same(first, second);
+                Assert.Same(first, third);
+                Assert.Equal(1, calls);
+
+                var warnings = capture.Logs.FindAll(l => l.Type == LogType.Warning && l.Message.Contains("Soft.psd", StringComparison.Ordinal));
+                Assert.Single(warnings);
+                Assert.Contains("not registered", warnings[0].Message, StringComparison.Ordinal);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prev;
+                ForwardLights.ResetSpotCookieForTests();
+            }
+        }
+
+        [Fact]
+        public void SpotCookieLogsOnceAndCachesFallbackWhenResolveReturnsNull()
+        {
+            ForwardLights.ResetSpotCookieForTests();
+            var prev = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler(prev);
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                int calls = 0;
+                Texture2D Loader(out bool registered)
+                {
+                    calls++;
+                    registered = true;
+                    return null;
+                }
+
+                var first = ForwardLights.ResolveSpotCookie(true, Loader);
+                var second = ForwardLights.ResolveSpotCookie(true, Loader);
+                var third = ForwardLights.ResolveSpotCookie(true, Loader);
+
+                Assert.NotNull(first);
+                Assert.Same(first, second);
+                Assert.Same(first, third);
+                Assert.Equal(1, calls);
+
+                var warnings = capture.Logs.FindAll(l => l.Type == LogType.Warning && l.Message.Contains("Soft.psd", StringComparison.Ordinal));
+                Assert.Single(warnings);
+                Assert.Contains("could not be loaded", warnings[0].Message, StringComparison.Ordinal);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prev;
+                ForwardLights.ResetSpotCookieForTests();
+            }
         }
     }
 }

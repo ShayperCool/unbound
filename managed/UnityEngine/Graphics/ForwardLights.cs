@@ -17,9 +17,10 @@ namespace Unbound.Runtime
     /// it is; with four vertex lights the fourth is dropped. The last vertex light fades the same
     /// way. Matches the Unity 6000.0.71f1 Editor, tests/projects/builtinrp light_rank_* (a shadowed
     /// sun, a directional light filling the pixel slot, six point lights).
-    /// The light textures are Unity's (measured, tests/projects/lighting): the attenuation
+    /// The light textures are Unity's (measured, tests/projects/lighting): the 16-bit attenuation
     /// 1 / (1 + 25 d²) fading linearly to 0 from d² = 0.64 to 1 (d is the distance over the range),
-    /// and the default spot cookie 1 − smoothstep(0.66, 0.99, r) of the normalized radius.
+    /// and the built-in `Soft.psd` default spot cookie from `unity default resources` (with a
+    /// procedural fallback only when unavailable).
     /// </summary>
     internal static class ForwardLights
     {
@@ -72,7 +73,7 @@ namespace Unbound.Runtime
         static readonly List<Light> s_Lights = new List<Light>();
         static Light s_Main;
         static Texture2D s_Attenuation, s_SpotCookie;
-        static bool s_SpotCookieFallback, s_SpotCookieFallbackWarned;
+        static bool s_SpotCookieFallback, s_SpotCookieNativeTried, s_SpotCookieFallbackWarned;
         /// <summary>An object's lights (their places in <see cref="s_Lights"/>, -1 the main light)
         /// with their importance.</summary>
         static readonly List<LightImportance.Candidate> s_Candidates = new List<LightImportance.Candidate>();
@@ -102,9 +103,11 @@ namespace Unbound.Runtime
                 if (s_Attenuation != null) return s_Attenuation;
                 const int size = 1024;
                 const float fadeStart = 0.8f * 0.8f;
-                var format = SystemInfo.IsFormatSupported(UnityEngine.Experimental.Rendering.GraphicsFormat.R16_UNorm, UnityEngine.Experimental.Rendering.GraphicsFormatUsage.Sample)
+                const UnityEngine.Experimental.Rendering.GraphicsFormatUsage usage =
+                    UnityEngine.Experimental.Rendering.GraphicsFormatUsage.Sample | UnityEngine.Experimental.Rendering.GraphicsFormatUsage.Linear;
+                var format = SystemInfo.IsFormatSupported(UnityEngine.Experimental.Rendering.GraphicsFormat.R16_UNorm, usage)
                     ? TextureFormat.R16
-                    : SystemInfo.IsFormatSupported(UnityEngine.Experimental.Rendering.GraphicsFormat.R16_SFloat, UnityEngine.Experimental.Rendering.GraphicsFormatUsage.Sample)
+                    : SystemInfo.IsFormatSupported(UnityEngine.Experimental.Rendering.GraphicsFormat.R16_SFloat, usage)
                         ? TextureFormat.RHalf
                         : TextureFormat.RGBA32;
                 s_Attenuation = new Texture2D(size, 1, format, false, true) { name = "Attenuation", wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear, hideFlags = HideFlags.HideAndDontSave };
@@ -113,7 +116,7 @@ namespace Unbound.Runtime
                 {
                     float d2 = (float)i / size;
                     float a = 1f / (1f + 25f * d2);
-                    if (d2 >= fadeStart) a = d2 > 1f ? 0f : a * (1f - (d2 - fadeStart) / (1f - fadeStart));
+                    if (d2 >= fadeStart) a *= 1f - (d2 - fadeStart) / (1f - fadeStart);
                     pixels[i] = new Color(a, a, a, a);
                 }
                 pixels[size - 1] = Color.clear;
@@ -125,52 +128,68 @@ namespace Unbound.Runtime
 
         const int Texture2DClassId = 28;
 
+        internal delegate Texture2D SpotCookieLoader(out bool registered);
+
+        static Texture2D LoadDefaultSpotCookie(out bool registered)
+        {
+            registered = BuiltinResources.DefaultPaths.TryGetValue(("Soft.psd", Texture2DClassId), out var fileId);
+            return registered ? BuiltinShaders.Resolve(BuiltinShaders.DefaultGuid, fileId) as Texture2D : null;
+        }
+
+        internal static void ResetSpotCookieForTests()
+        {
+            if (s_SpotCookie != null && s_SpotCookieFallback) UnityEngine.Object.DestroyImmediate(s_SpotCookie);
+            s_SpotCookie = null;
+            s_SpotCookieFallback = false;
+            s_SpotCookieNativeTried = false;
+            s_SpotCookieFallbackWarned = false;
+        }
+
         /// <summary>The spot lights' default cookie (its alpha): the install's `Soft.psd` of
         /// `unity default resources` (matches the Unity 6000.0.71f1 Editor, tests/projects/lighting
         /// `textures_spot`, `spot`, `shadow_spot`), with a procedural fallback when running without
         /// an installed host.</summary>
-        internal static Texture2D SpotCookie
+        internal static Texture2D SpotCookie => ResolveSpotCookie(Native.IsReady, LoadDefaultSpotCookie);
+
+        internal static Texture2D ResolveSpotCookie(bool nativeReady, SpotCookieLoader loader)
         {
-            get
+            if (s_SpotCookie != null && (!s_SpotCookieFallback || !nativeReady || s_SpotCookieNativeTried)) return s_SpotCookie;
+            if (nativeReady)
             {
-                if (s_SpotCookie != null && (!s_SpotCookieFallback || !Native.IsReady)) return s_SpotCookie;
-                if (Native.IsReady)
+                s_SpotCookieNativeTried = true;
+                var loaded = loader(out bool registered);
+                if (loaded != null)
                 {
-                    if (BuiltinResources.DefaultPaths.TryGetValue(("Soft.psd", Texture2DClassId), out var fileId))
-                    {
-                        var loaded = BuiltinShaders.Resolve(BuiltinShaders.DefaultGuid, fileId) as Texture2D;
-                        if (loaded != null)
-                        {
-                            if (s_SpotCookie != null && s_SpotCookieFallback) UnityEngine.Object.DestroyImmediate(s_SpotCookie);
-                            s_SpotCookie = loaded;
-                            s_SpotCookieFallback = false;
-                            return s_SpotCookie;
-                        }
-                    }
-                    else if (!s_SpotCookieFallbackWarned)
-                    {
-                        s_SpotCookieFallbackWarned = true;
-                        Debug.LogWarning("Unbound: built-in default spot cookie 'Soft.psd' is not registered in this release profile; using procedural fallback.");
-                    }
-                    if (s_SpotCookie != null) return s_SpotCookie;
+                    if (s_SpotCookie != null && s_SpotCookieFallback) UnityEngine.Object.DestroyImmediate(s_SpotCookie);
+                    s_SpotCookie = loaded;
+                    s_SpotCookieFallback = false;
+                    return s_SpotCookie;
                 }
-                const int size = 64;
-                s_SpotCookie = new Texture2D(size, size, TextureFormat.RGBA32, false, true) { name = "Soft", wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear, hideFlags = HideFlags.HideAndDontSave };
-                var pixels = new Color32[size * size];
-                for (int y = 0; y < size; y++)
-                    for (int x = 0; x < size; x++)
-                    {
-                        float u = (x + 0.5f) / size - 0.5f, v = (y + 0.5f) / size - 0.5f;
-                        float r = Mathf.Sqrt(u * u + v * v) * 2f;
-                        float a = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.66f, 0.99f, r));
-                        byte b = (byte)Mathf.Clamp(Mathf.RoundToInt(a * 255f), 0, 255);
-                        pixels[y * size + x] = new Color32(b, b, b, b);
-                    }
-                s_SpotCookie.SetPixels32(pixels);
-                s_SpotCookie.Apply();
-                s_SpotCookieFallback = true;
-                return s_SpotCookie;
+                if (!s_SpotCookieFallbackWarned)
+                {
+                    s_SpotCookieFallbackWarned = true;
+                    Debug.LogWarning(registered
+                        ? "Unbound: built-in default spot cookie 'Soft.psd' could not be loaded from unity default resources; using procedural fallback."
+                        : "Unbound: built-in default spot cookie 'Soft.psd' is not registered in this release profile; using procedural fallback.");
+                }
+                if (s_SpotCookie != null) return s_SpotCookie;
             }
+            const int size = 64;
+            s_SpotCookie = new Texture2D(size, size, TextureFormat.RGBA32, false, true) { name = "Soft", wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Bilinear, hideFlags = HideFlags.HideAndDontSave };
+            var pixels = new Color32[size * size];
+            for (int y = 0; y < size; y++)
+                for (int x = 0; x < size; x++)
+                {
+                    float u = (x + 0.5f) / size - 0.5f, v = (y + 0.5f) / size - 0.5f;
+                    float r = Mathf.Sqrt(u * u + v * v) * 2f;
+                    float a = 1f - Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.66f, 0.99f, r));
+                    byte b = (byte)Mathf.Clamp(Mathf.RoundToInt(a * 255f), 0, 255);
+                    pixels[y * size + x] = new Color32(b, b, b, b);
+                }
+            s_SpotCookie.SetPixels32(pixels);
+            s_SpotCookie.Apply();
+            s_SpotCookieFallback = true;
+            return s_SpotCookie;
         }
 
         /// <summary>The lights a camera's objects can get.</summary>
