@@ -113,32 +113,50 @@ namespace UnityEngine.Tests
                 Assert.Equal(new[] { "Move C", "Clamp Hi", "Clamp Neg" }, undoNames);
                 Assert.Empty(redoNames);
 
-                // ObjectChangeEvents emits ChangeChildrenOrder for child moves and ChangeRootOrder for root moves.
+                // Flush pending ObjectChangeEvents from earlier moves before testing each kind individually.
+                ObjectChangeEvents.Publish();
                 ocKinds.Clear();
                 Undo.IncrementCurrentGroup();
                 Undo.SetSiblingIndex(r1.transform, 0, "Move Root");
                 ObjectChangeEvents.Publish();
-                Assert.Contains(ObjectChangeKind.ChangeChildrenOrder, ocKinds);
-                Assert.Contains(ObjectChangeKind.ChangeRootOrder, ocKinds);
+                Assert.Equal(new[] { ObjectChangeKind.ChangeRootOrder }, ocKinds);
 
-                // No-op Undo.SetSiblingIndex still records undo entry and dirties scene.
+                // No-op Undo.SetSiblingIndex still records undo entry, dirties scene, and emits ChangeChildrenOrder.
                 var sceneData = parent.scene.Data;
                 if (sceneData != null) sceneData.IsDirty = false;
+                ocKinds.Clear();
                 Undo.IncrementCurrentGroup();
                 Undo.SetSiblingIndex(c.transform, c.transform.GetSiblingIndex(), "NoOpMove");
+                ObjectChangeEvents.Publish();
                 if (sceneData != null) Assert.True(sceneData.IsDirty);
                 Assert.Equal("NoOpMove", Undo.GetCurrentGroupName());
+                Assert.Equal(new[] { ObjectChangeKind.ChangeChildrenOrder }, ocKinds);
 
+                ocKinds.Clear();
                 Undo.PerformUndo(); // NoOpMove
+                ObjectChangeEvents.Publish();
+                Assert.Equal(new[] { ObjectChangeKind.ChangeChildrenOrder }, ocKinds);
+
+                ocKinds.Clear();
                 Undo.PerformUndo(); // Move Root
+                ObjectChangeEvents.Publish();
+                Assert.Equal(new[] { ObjectChangeKind.ChangeRootOrder }, ocKinds);
+
+                ocKinds.Clear();
                 Undo.PerformUndo(); // Clamp Neg
+                ObjectChangeEvents.Publish();
+                Assert.Equal(new[] { ObjectChangeKind.ChangeChildrenOrder }, ocKinds);
                 Assert.Equal(1, b.transform.GetSiblingIndex());
                 Undo.PerformUndo(); // Clamp Hi
                 Assert.Equal(1, a.transform.GetSiblingIndex());
                 Undo.PerformUndo(); // Move C
                 Assert.Equal(2, c.transform.GetSiblingIndex());
 
+                ObjectChangeEvents.Publish();
+                ocKinds.Clear();
                 Undo.PerformRedo(); // Move C
+                ObjectChangeEvents.Publish();
+                Assert.Equal(new[] { ObjectChangeKind.ChangeChildrenOrder }, ocKinds);
                 Assert.Equal(0, c.transform.GetSiblingIndex());
             }
             finally

@@ -130,12 +130,13 @@ namespace UnityEditor
         public static List<ObjectOverride> GetObjectOverrides(GameObject prefabInstance, bool includeDefaultOverrides = false) =>
             PrefabOverridesUtility.GetObjectOverrides(prefabInstance, includeDefaultOverrides);
 
-        /// <summary>True when <paramref name="instanceRoot"/> is a non-asset prefab instance root with
-        /// any property, added-GameObject, added-component, removed-component, or removed-GameObject
-        /// overrides (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabdebug pf.hasOv.*).</summary>
+        /// <summary>True when <paramref name="instanceRoot"/> is part of a non-asset prefab instance
+        /// whose outermost instance has any property, added-GameObject, added-component,
+        /// removed-component, or removed-GameObject overrides (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/prefabdebug pf.hasOv.*).</summary>
         public static bool HasPrefabInstanceAnyOverrides(GameObject instanceRoot, bool includeDefaultOverrides)
         {
-            if (instanceRoot == null || !IsPartOfNonAssetPrefabInstance(instanceRoot) || !IsAnyPrefabInstanceRoot(instanceRoot))
+            if (instanceRoot == null || !IsPartOfNonAssetPrefabInstance(instanceRoot))
                 return false;
             if (GetObjectOverrides(instanceRoot, includeDefaultOverrides).Count > 0) return true;
             if (GetAddedGameObjects(instanceRoot).Count > 0) return true;

@@ -30,13 +30,19 @@ namespace UnityEditor
                 if (IsPrefabAssetMissing(gameObject))
                     return GameObjectStyles.prefabIcon;
                 // Resolve the nearest prefab asset root along the source chain so nested variants
-                // inside regular prefabs (and regular prefabs inside variants) get their own icon.
-                GameObject assetRoot = null;
-                Object cur = gameObject;
-                for (int depth = 0; depth < 64 && Source(cur) is GameObject next; depth++)
+                // inside regular prefabs (and regular prefabs inside variants), as well as variant
+                // prefab asset roots themselves, get their own icon.
+                GameObject assetRoot = InPrefabAsset(gameObject) && gameObject.transform.parent == null
+                    ? gameObject
+                    : null;
+                if (assetRoot == null)
                 {
-                    cur = next;
-                    if (next.transform.parent == null) { assetRoot = next; break; }
+                    Object cur = gameObject;
+                    for (int depth = 0; depth < 64 && Source(cur) is GameObject next; depth++)
+                    {
+                        cur = next;
+                        if (next.transform.parent == null) { assetRoot = next; break; }
+                    }
                 }
                 var kind = assetRoot != null ? AssetKind(assetRoot) : GetPrefabAssetType(gameObject);
                 return kind switch
