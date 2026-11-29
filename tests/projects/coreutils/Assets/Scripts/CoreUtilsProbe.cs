@@ -31,6 +31,16 @@ public sealed class CoreUtilsExposedEvent : UnityEvent
     public void CallRegister4(int index, object target, Type targetType, MethodInfo m) => RegisterPersistentListener(index, target, targetType, m);
 }
 
+public sealed class CoreUtilsAliasEvent : UnityEvent
+{
+    public int FindCalls;
+    protected override MethodInfo FindMethod_Impl(string name, Type targetObjType)
+    {
+        FindCalls++;
+        return base.FindMethod_Impl(name == "AliasPing" ? "Ping" : name, targetObjType);
+    }
+}
+
 [Serializable]
 public struct SampleAnalyticDatum
 {
@@ -164,6 +174,7 @@ static class CoreUtilsProbe
                 ("eps1e7", new Vector3(1, 1e-7f, 0)), ("eps1e6", new Vector3(1, 1e-6f, 0)),
                 ("eps1e5", new Vector3(1, 1e-5f, 0)), ("eps1e4", new Vector3(1, 1e-4f, 0)),
                 ("eps1e3", new Vector3(1, 1e-3f, 0)), ("eps1e2", new Vector3(1, 1e-2f, 0)),
+                ("floatEps", new Vector3(1, float.Epsilon, 0)),
             };
             foreach (var d in dirs)
                 Emit("snap.isCard." + d.name, (bool)isCard.Invoke(null, new object[] { d.dir }));
@@ -229,16 +240,36 @@ static class CoreUtilsProbe
         ensureStr.Invoke(null, new object[] { ls, 1 });
         Emit("noalloc.ensure.strShrink", ls.Count + ":" + string.Join(",", ls.Select(x => x ?? "<null>")));
 
+        var lPre = new List<int>(8) { 10, 20, 30 };
+        var lPreArr = (int[])extractInt.Invoke(null, new object[] { lPre });
+        ensureInt.Invoke(null, new object[] { lPre, 4 });
+        Emit("noalloc.ensure.preSized", $"{lPre.Count}|{lPre.Capacity}|{ReferenceEquals(lPreArr, extractInt.Invoke(null, new object[] { lPre }))}|{string.Join(",", lPre)}");
+        var lCleared = new List<int>(8) { 10, 20, 30 };
+        lCleared.Clear();
+        ensureInt.Invoke(null, new object[] { lCleared, 4 });
+        Emit("noalloc.ensure.afterClear", $"{lCleared.Count}|{string.Join(",", lCleared)}");
+
         var resetSizeOpen = t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
             .First(m => m.Name == "ResetListSize" && m.IsGenericMethodDefinition);
         var resetSizeInt = resetSizeOpen.MakeGenericMethod(typeof(int));
         var l3 = new List<int>(8) { 4, 5, 6 };
+        var l3Arr = (int[])extractInt.Invoke(null, new object[] { l3 });
         resetSizeInt.Invoke(null, new object[] { l3, 5 });
         Emit("noalloc.resetSize.growCap", l3.Count + ":" + string.Join(",", l3.Take(3)));
         resetSizeInt.Invoke(null, new object[] { l3, 2 });
         Emit("noalloc.resetSize.shrink", l3.Count + ":" + string.Join(",", l3));
-        resetSizeInt.Invoke(null, new object[] { l3, 20 });
-        Emit("noalloc.resetSize.growBeyond", l3.Count + ":" + l3[0] + "," + l3[1]);
+        var assertLogs = new List<string>();
+        Application.LogCallback onAssert = (cond, _, type) => assertLogs.Add(type + ":" + cond);
+        Application.logMessageReceived += onAssert;
+        try
+        {
+            resetSizeInt.Invoke(null, new object[] { l3, 20 });
+        }
+        finally
+        {
+            Application.logMessageReceived -= onAssert;
+        }
+        Emit("noalloc.resetSize.growBeyond", $"{l3.Count}:{l3[0]},{l3[1]}|cap={l3.Capacity}|sameArr={ReferenceEquals(l3Arr, extractInt.Invoke(null, new object[] { l3 }))}|logs={string.Join(";", assertLogs)}");
         resetSizeInt.Invoke(null, new object[] { l3, 0 });
         Emit("noalloc.resetSize.zero", l3.Count);
         Emit("noalloc.resetSize.neg", TryEval(() => { resetSizeInt.Invoke(null, new object[] { l3, -1 }); return l3.Count; }));
@@ -253,11 +284,14 @@ static class CoreUtilsProbe
                 typeof(ResetListContentsIntDelegate), resetContentsOpen.MakeGenericMethod(typeof(int)));
             var lc = new List<int> { 1, 2, 3, 4 };
             del(lc, new int[] { 7, 8 });
-            Emit("noalloc.resetContents.smaller", lc.Count + ":" + string.Join(",", lc));
+            Emit("noalloc.resetContents.smaller", lc.Count + ":" + string.Join(",", lc) + "|cap=" + lc.Capacity);
             del(lc, new int[] { 7, 8, 9, 10, 11 });
-            Emit("noalloc.resetContents.larger", lc.Count + ":" + string.Join(",", lc));
+            Emit("noalloc.resetContents.larger", lc.Count + ":" + string.Join(",", lc) + "|cap=" + lc.Capacity);
+            var aliasArr = (int[])extractInt.Invoke(null, new object[] { lc });
+            del(lc, aliasArr.AsSpan(1, 3));
+            Emit("noalloc.resetContents.selfAlias", $"{lc.Count}:{string.Join(",", lc)}|cap={lc.Capacity}|sameArr={ReferenceEquals(aliasArr, extractInt.Invoke(null, new object[] { lc }))}");
             del(lc, ReadOnlySpan<int>.Empty);
-            Emit("noalloc.resetContents.empty", lc.Count);
+            Emit("noalloc.resetContents.empty", lc.Count + "|cap=" + lc.Capacity);
             Emit("noalloc.resetContents.null", TryEval(() => { del(null, new int[] { 1 }); return "ok"; }));
         }
     }
@@ -432,7 +466,9 @@ static class CoreUtilsProbe
             Emit("ue.val.valid", exp.CallValidate3(mPing, recv, PersistentListenerMode.Void));
             Emit("ue.val.mismatch", exp.CallValidate3(mTakeInt, recv, PersistentListenerMode.Void));
             Emit("ue.val.nullMethod", TryEval(() => exp.CallValidate3(null, recv, PersistentListenerMode.Void)));
-            Emit("ue.val.nonObj", TryEval(() => exp.CallValidate3(mPing, new object(), PersistentListenerMode.Void)));
+            Emit("ue.val.nonObj", TryRun(() => exp.CallValidate3(mPing, new object(), PersistentListenerMode.Void)));
+            Emit("ue.val.evDefNonObj", TryRun(() => exp.CallValidate3(mPing, new object(), PersistentListenerMode.EventDefined)));
+            Emit("ue.val.wrongDecl", TryRun(() => exp.CallValidate3(typeof(Transform).GetMethod("SetAsFirstSibling"), recv, PersistentListenerMode.Void)));
             Emit("ue.val.static", exp.CallValidate3(mStatic, null, PersistentListenerMode.Void));
             Emit("ue.val4.int", exp.CallValidate4(mTakeInt, recv, PersistentListenerMode.Int, null));
 
@@ -441,12 +477,14 @@ static class CoreUtilsProbe
             CoreUtilsReceiver.Calls.Clear();
             exp.Invoke();
             Emit("ue.protReg3", string.Join(",", CoreUtilsReceiver.Calls));
+            Emit("ue.protReg3.nullTarget", TryEval(() => { exp.CallRegister3(0, null, mStatic); return "ok"; }));
 
             addEmpty.Invoke(exp, null);
             exp.CallRegister4(1, null, typeof(CoreUtilsReceiver), mStatic);
             CoreUtilsReceiver.Calls.Clear();
             exp.Invoke();
             Emit("ue.protReg4", string.Join(",", CoreUtilsReceiver.Calls));
+            Emit("ue.protReg4.nullType", TryEval(() => { exp.CallRegister4(1, null, null, mStatic); return "ok"; }));
 
             // 5. FindMethod(string, Type, PersistentListenerMode, Type) & FindMethod(PersistentCall)
             var find4 = typeof(UnityEventBase).GetMethod("FindMethod", bf, null, new[] { typeof(string), typeof(Type), typeof(PersistentListenerMode), typeof(Type) }, null);
@@ -468,8 +506,18 @@ static class CoreUtilsProbe
             pcType.GetMethod("RegisterPersistentListener", bf).Invoke(pc, new object[] { recv, typeof(CoreUtilsReceiver), "Ping" });
             pcType.GetProperty("mode", bf).SetValue(pc, PersistentListenerMode.Void);
             Emit("ue.pc.find", ((MethodInfo)findPc.Invoke(exp, new object[] { pc }))?.Name ?? "null");
+            Emit("ue.pc.nullType", TryEval(() => { pcType.GetMethod("RegisterPersistentListener", bf).Invoke(pc, new object[] { recv, null, "Ping" }); return "ok"; }));
             pcType.GetMethod("UnregisterPersistentListener", bf).Invoke(pc, null);
             Emit("ue.pc.unreg", $"{pcType.GetProperty("target", bf).GetValue(pc) == null}|{pcType.GetProperty("methodName", bf).GetValue(pc)}|{pcType.GetProperty("mode", bf).GetValue(pc)}");
+
+            var aliasEv = new CoreUtilsAliasEvent();
+            addEmpty.Invoke(aliasEv, null);
+            var pcgField = typeof(UnityEventBase).GetField("m_PersistentCalls", bf);
+            var aliasGroup = pcgField.GetValue(aliasEv);
+            pcgType.GetMethod("RegisterEventPersistentListener", bf).Invoke(aliasGroup, new object[] { 0, recv, typeof(CoreUtilsReceiver), "AliasPing" });
+            CoreUtilsReceiver.Calls.Clear();
+            aliasEv.Invoke();
+            Emit("ue.pc.aliasInvoke", $"{string.Join(",", CoreUtilsReceiver.Calls)}|findCalls={aliasEv.FindCalls}");
 
             var pcg = Activator.CreateInstance(pcgType);
             pcgType.GetMethod("AddListener", bf, null, Type.EmptyTypes, null).Invoke(pcg, null);

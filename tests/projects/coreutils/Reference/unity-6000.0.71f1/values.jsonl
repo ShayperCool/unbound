@@ -115,6 +115,7 @@
 {"k":"snap.isCard.eps1e4","v":"false"}
 {"k":"snap.isCard.eps1e3","v":"false"}
 {"k":"snap.isCard.eps1e2","v":"false"}
+{"k":"snap.isCard.floatEps","v":"true"}
 {"k":"noalloc.type","v":"true"}
 {"k":"noalloc.safeArr.null","v":"0"}
 {"k":"noalloc.safeArr.empty","v":"0"}
@@ -136,16 +137,19 @@
 {"k":"noalloc.ensure.neg","v":"ERR:ArgumentException"}
 {"k":"noalloc.ensure.strGrow","v":"3:<null>,<null>,<null>"}
 {"k":"noalloc.ensure.strShrink","v":"1:<null>"}
+{"k":"noalloc.ensure.preSized","v":"4|8|True|10,20,30,0"}
+{"k":"noalloc.ensure.afterClear","v":"4|10,20,30,0"}
 {"k":"noalloc.resetSize.growCap","v":"5:4,5,6"}
 {"k":"noalloc.resetSize.shrink","v":"2:4,5"}
-{"k":"noalloc.resetSize.growBeyond","v":"20:4,5"}
+{"k":"noalloc.resetSize.growBeyond","v":"20:4,5|cap=8|sameArr=True|logs=Assert:Assertion failed"}
 {"k":"noalloc.resetSize.zero","v":"0"}
 {"k":"noalloc.resetSize.neg","v":"-1"}
 {"k":"noalloc.resetSize.null","v":"ERR:NullReferenceException"}
 {"k":"noalloc.resetContents.found","v":"true"}
-{"k":"noalloc.resetContents.smaller","v":"2:7,8"}
-{"k":"noalloc.resetContents.larger","v":"5:7,8,9,10,11"}
-{"k":"noalloc.resetContents.empty","v":"0"}
+{"k":"noalloc.resetContents.smaller","v":"2:7,8|cap=2"}
+{"k":"noalloc.resetContents.larger","v":"5:7,8,9,10,11|cap=5"}
+{"k":"noalloc.resetContents.selfAlias","v":"3:8,9,10|cap=3|sameArr=False"}
+{"k":"noalloc.resetContents.empty","v":"0|cap=0"}
 {"k":"noalloc.resetContents.null","v":"ERR:NullReferenceException"}
 {"k":"efc.validOn","v":"109"}
 {"k":"efc.allowMultiple","v":"false"}
@@ -174,11 +178,15 @@
 {"k":"ue.val.valid","v":"true"}
 {"k":"ue.val.mismatch","v":"false"}
 {"k":"ue.val.nullMethod","v":"ERR:ArgumentNullException"}
-{"k":"ue.val.nonObj","v":"ERR:ArgumentException"}
+{"k":"ue.val.nonObj","v":"ArgumentException:Could not register callback Ping on System.Object. The class System.Object does not derive from UnityEngine.Object"}
+{"k":"ue.val.evDefNonObj","v":"ArgumentException:Could not register callback Ping on System.Object. The class System.Object does not derive from UnityEngine.Object"}
+{"k":"ue.val.wrongDecl","v":"ArgumentException:Method 'SetAsFirstSibling' declaring type 'Transform' is not assignable from object type 'CoreUtilsReceiver'"}
 {"k":"ue.val.static","v":"true"}
 {"k":"ue.val4.int","v":"true"}
 {"k":"ue.protReg3","v":"Recv.Ping"}
+{"k":"ue.protReg3.nullTarget","v":"ERR:NullReferenceException"}
 {"k":"ue.protReg4","v":"Recv.Ping,StaticPing"}
+{"k":"ue.protReg4.nullType","v":"ERR:NullReferenceException"}
 {"k":"ue.find4.void","v":"Ping"}
 {"k":"ue.find4.int","v":"TakeInt"}
 {"k":"ue.find4.float","v":"TakeFloat"}
@@ -189,7 +197,9 @@
 {"k":"ue.find4.evDef","v":"TakeInt"}
 {"k":"ue.find4.nullType","v":"null"}
 {"k":"ue.pc.find","v":"Ping"}
+{"k":"ue.pc.nullType","v":"ERR:NullReferenceException"}
 {"k":"ue.pc.unreg","v":"True||Void"}
+{"k":"ue.pc.aliasInvoke","v":"Recv.Ping|findCalls=1"}
 {"k":"ue.pcg.afterRemove","v":"1"}
 {"k":"uwr.prop.found","v":"true"}
 {"k":"uwr.default","v":"false"}
