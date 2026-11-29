@@ -52,6 +52,7 @@ namespace UnityEngine.Networking
         int m_Timeout;
         int m_RedirectLimit = 32;
         bool m_UseHttpContinue = true;
+        bool m_SuppressErrorsToConsole;
         bool m_Sent;
         bool m_Disposed;
         volatile bool m_Done;
@@ -221,6 +222,21 @@ namespace UnityEngine.Networking
             {
                 CheckModifiable("useHttpContinue");
                 m_UseHttpContinue = value;
+            }
+        }
+
+        internal bool suppressErrorsToConsole
+        {
+            get
+            {
+                if (m_Disposed) throw new NullReferenceException();
+                return m_SuppressErrorsToConsole;
+            }
+            set
+            {
+                if (m_Disposed) throw new NullReferenceException();
+                CheckModifiable("suppressErrorsToConsole");
+                m_SuppressErrorsToConsole = value;
             }
         }
 
