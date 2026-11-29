@@ -1062,13 +1062,23 @@ impl State {
 }
 
 /// A surface program's `#pragma surface` options: the words after its function and lighting
-/// model.
+/// model (stopping at a trailing `//` comment).
 fn surface_options(code: &str) -> Vec<String> {
     code.lines()
         .map(str::trim)
         .find_map(|l| {
-            let mut words = l.strip_prefix("#pragma")?.split_whitespace();
-            (words.next()? == "surface").then(|| words.skip(2).map(String::from).collect())
+            let rest = l.strip_prefix('#')?.trim_start();
+            let mut words = rest.split_whitespace();
+            if words.next()? != "pragma" || words.next()? != "surface" {
+                return None;
+            }
+            Some(
+                words
+                    .skip(2)
+                    .take_while(|w| !w.starts_with("//"))
+                    .map(String::from)
+                    .collect(),
+            )
         })
         .unwrap_or_default()
 }
