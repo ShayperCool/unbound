@@ -26413,6 +26413,10 @@ namespace UnityEditor.Connect
         [global::Unbound.Stub] internal string GetCloudEnvironment(string[] commandLineArgs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CloudEnvironmentConfigProvider.GetCloudEnvironment"); return default; }
         [global::Unbound.Stub] public CloudEnvironmentConfigProvider() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CloudEnvironmentConfigProvider.ctor"); }
     }
+    unsafe partial struct ConnectInfo
+    {
+        public bool online { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.online"); return default; } }
+    }
     [global::Unbound.Stub]
     internal unsafe partial class GenesisAndServiceTokenCaching : global::UnityEditor.Connect.IGenesisAndServiceTokenCaching
     {

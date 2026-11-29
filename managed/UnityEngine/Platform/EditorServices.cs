@@ -30,6 +30,28 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static void Reset()
+        {
+            lock (s_Lock)
+            {
+                s_Loaded = false;
+                Configured = false;
+                CoreStatsRequested = false;
+                CaptureExceptions = false;
+                LogBufferSize = 10;
+            }
+        }
+
+        internal static void Apply(YNode body)
+        {
+            if (body == null) return;
+            lock (s_Lock)
+            {
+                ReadBody(body);
+                s_Loaded = true;
+            }
+        }
+
         static void Load()
         {
             string path = Path.Combine(UnityEngine.ProjectInfo.ProjectPath, "ProjectSettings", "UnityConnectSettings.asset");
@@ -37,17 +59,22 @@ namespace Unbound.Runtime
             foreach (var doc in Native.LoadDocuments(path))
             {
                 if (doc.ClassId != 310) continue;
-                Configured = doc.Body.Get("UnityAnalyticsSettings")?.Bool("m_Enabled") == true;
-                var crash = doc.Body.Get("CrashReportingSettings");
-                CoreStatsRequested = Configured
-                    || doc.Body.Get("UnityPurchasingSettings")?.Bool("m_Enabled") == true
-                    || doc.Body.Get("UnityAdsSettings")?.Bool("m_Enabled") == true
-                    || doc.Body.Get("PerformanceReportingSettings")?.Bool("m_Enabled") == true
-                    || crash?.Bool("m_EnableCloudDiagnosticsReporting") == true;
-                if (crash == null) continue;
-                CaptureExceptions = crash.Bool("m_EnableCloudDiagnosticsReporting");
-                LogBufferSize = (uint)Math.Clamp(crash.Int("m_LogBufferSize", 10), 0, 50);
+                ReadBody(doc.Body);
             }
+        }
+
+        static void ReadBody(YNode body)
+        {
+            Configured = body.Get("UnityAnalyticsSettings")?.Bool("m_Enabled") == true;
+            var crash = body.Get("CrashReportingSettings");
+            CoreStatsRequested = Configured
+                || body.Get("UnityPurchasingSettings")?.Bool("m_Enabled") == true
+                || body.Get("UnityAdsSettings")?.Bool("m_Enabled") == true
+                || body.Get("PerformanceReportingSettings")?.Bool("m_Enabled") == true
+                || crash?.Bool("m_EnableCloudDiagnosticsReporting") == true;
+            if (crash == null) return;
+            CaptureExceptions = crash.Bool("m_EnableCloudDiagnosticsReporting");
+            LogBufferSize = (uint)Math.Clamp(crash.Int("m_LogBufferSize", 10), 0, 50);
         }
     }
 }

@@ -220,6 +220,7 @@ namespace Unbound.Runtime
             UnityEditor.EditorSettings.ResetCachedSettings();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
             UnityEditor.VersionControlSettings.Reset();
+            EditorServiceSettings.Reset();
             s_ByObject.Clear();
             PlayerSettings.Android.s_BundleVersionCode = 1;
             PlayerSettings.iOS.s_BuildNumber = "1";
@@ -327,6 +328,7 @@ namespace Unbound.Runtime
                     case "Physics2DSettings": Physics2D.EnsureSettings(); Physics2D.ReadSettings(body); break;
                     case "TimeManager": ApplyTime(body); break;
                     case "PresetManager": UnityEditor.Presets.Preset.ResetDefaultsCache(); break;
+                    case "UnityConnectSettings": EditorServiceSettings.Apply(body); break;
                 }
             }
             catch (Exception e)

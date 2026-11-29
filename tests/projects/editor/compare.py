@@ -13,7 +13,6 @@ import sys
 EXPECTED = {
     "env.inBatchMode": "Unbound is an interactive Editor (its game window), the reference a batch-mode one",
     "env.isHumanControllingUs": "the same",
-    "cloud.userId.empty": "Unbound signs in to no Unity account",
     # .NET runtime, not engine: CoreCLR's Enum.ToString names a value with several names by
     # another one than Mono (ProcessLevel.Main == UMP_MASTER).
     "env.processLevel": "Enum.ToString of a value with aliases differs between Mono and CoreCLR",

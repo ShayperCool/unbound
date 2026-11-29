@@ -211,7 +211,24 @@ public static class XrServicesRunner
             var defC = Activator.CreateInstance(ct);
             Emit("uc.connectInfoDef", $"errMsgNull={ct.GetProperty("lastErrorMsg")?.GetValue(defC) == null}");
         }
+
+        // Subscribe/unsubscribe all 4 UnityConnect events cleanly
+        int evHits = 0;
+        foreach (var evName in new[] { "StateChanged", "ProjectRefreshed", "ProjectStateChanged", "UserStateChanged" })
+        {
+            var ev = ucType.GetEvent(evName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (ev == null) continue;
+            var pType = ev.EventHandlerType.GetMethod("Invoke").GetParameters()[0].ParameterType;
+            var stub = typeof(XrServicesRunner).GetMethod(nameof(NoOpConnectCallback), BindingFlags.Static | BindingFlags.NonPublic).MakeGenericMethod(pType);
+            var del = Delegate.CreateDelegate(ev.EventHandlerType, stub);
+            ev.AddEventHandler(inst, del);
+            ev.RemoveEventHandler(inst, del);
+            evHits++;
+        }
+        Emit("uc.events.subUnsub", evHits);
     }
+
+    static void NoOpConnectCallback<T>(T _) { }
 
     static void RecordConnectDrawers()
     {

@@ -121,28 +121,43 @@ namespace UnityEngine.Tests
                 Assert.Equal("", cInfo.lastErrorMsg);
             }
 
-            using (var coppa = new CoppaDrawer())
+            var prevDrawerLog = Debug.unityLogger.logHandler;
+            var drawerCapture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = drawerCapture;
+            try
             {
-                var ve = coppa.GetVisualElement();
-                Assert.NotNull(ve);
-                Assert.Equal(typeof(VisualElement), ve.GetType());
-                Assert.Equal(1, ve.childCount);
-                Assert.IsType<TemplateContainer>(ve[0]);
-                coppa.Dispose();
-                Assert.Null(coppa.GetVisualElement());
-                coppa.Dispose();
-            }
+                Stubs.Forget("UnityEditor.Connect.CoppaDrawer");
+                Stubs.Forget("UnityEditor.Connect.ProjectBindDrawer");
+                using (var coppa = new CoppaDrawer())
+                {
+                    var ve = coppa.GetVisualElement();
+                    Assert.NotNull(ve);
+                    Assert.Equal(typeof(VisualElement), ve.GetType());
+                    Assert.Equal(1, ve.childCount);
+                    Assert.IsType<TemplateContainer>(ve[0]);
+                    coppa.Dispose();
+                    Assert.Null(coppa.GetVisualElement());
+                    coppa.Dispose();
+                }
 
-            using (var bind = new ProjectBindDrawer())
+                using (var bind = new ProjectBindDrawer())
+                {
+                    var ve = bind.GetVisualElement();
+                    Assert.NotNull(ve);
+                    Assert.Equal(typeof(VisualElement), ve.GetType());
+                    Assert.Equal(1, ve.childCount);
+                    Assert.IsType<TemplateContainer>(ve[0]);
+                    bind.Dispose();
+                    Assert.Null(bind.GetVisualElement());
+                    bind.Dispose();
+                }
+
+                Assert.Contains(drawerCapture.Entries, e => e.Message.Contains("UnityEditor.Connect.CoppaDrawer", StringComparison.Ordinal));
+                Assert.Contains(drawerCapture.Entries, e => e.Message.Contains("UnityEditor.Connect.ProjectBindDrawer", StringComparison.Ordinal));
+            }
+            finally
             {
-                var ve = bind.GetVisualElement();
-                Assert.NotNull(ve);
-                Assert.Equal(typeof(VisualElement), ve.GetType());
-                Assert.Equal(1, ve.childCount);
-                Assert.IsType<TemplateContainer>(ve[0]);
-                bind.Dispose();
-                Assert.Null(bind.GetVisualElement());
-                bind.Dispose();
+                Debug.unityLogger.logHandler = prevDrawerLog;
             }
         }
 
@@ -158,6 +173,7 @@ namespace UnityEngine.Tests
                 {
                     Stubs.Forget("UnityEditor.Analytics.AnalyticsSettings.enabled");
                     Stubs.Forget("UnityEditor.Connect.UnityConnect.GetEnvironment");
+                    Stubs.Forget("UnityEditor.Connect.UnityConnect.StateChanged");
                     bool orig = AnalyticsSettings.enabled;
                     try
                     {
@@ -166,6 +182,9 @@ namespace UnityEngine.Tests
                         AnalyticsSettings.enabled = true;
                         Assert.True(AnalyticsSettings.enabled);
                         Assert.Equal("production", UnityConnect.instance.GetEnvironment());
+                        StateChangedDelegate noop = _ => { };
+                        UnityConnect.instance.StateChanged += noop;
+                        UnityConnect.instance.StateChanged -= noop;
                         Assert.DoesNotContain(capture.Entries, e => e.Message.Contains("NotImplemented", StringComparison.Ordinal));
                     }
                     finally
@@ -179,11 +198,17 @@ namespace UnityEngine.Tests
                 {
                     Stubs.Forget("UnityEditor.Analytics.AnalyticsSettings.enabled");
                     Stubs.Forget("UnityEditor.Connect.UnityConnect.GetEnvironment");
+                    Stubs.Forget("UnityEditor.Connect.UnityConnect.StateChanged");
                     AnalyticsSettings.enabled = true;
                     Assert.False(AnalyticsSettings.enabled);
                     Assert.Null(UnityConnect.instance.GetEnvironment());
+                    Assert.Equal("", CloudProjectSettings.userId);
+                    StateChangedDelegate noop = _ => { };
+                    UnityConnect.instance.StateChanged += noop;
+                    UnityConnect.instance.StateChanged -= noop;
                     Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEditor.Analytics.AnalyticsSettings.enabled", StringComparison.Ordinal));
                     Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEditor.Connect.UnityConnect.GetEnvironment", StringComparison.Ordinal));
+                    Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEditor.Connect.UnityConnect.StateChanged", StringComparison.Ordinal));
                 }
             }
             finally
@@ -193,36 +218,91 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void UnityConnectRemoveDomainDelegatesStripsCollectibleContextSubscribers()
+        public void AnalyticsSettingsSyncsWithUnityConnectSettingsSerializedObjectAndPlayModeRevert()
         {
-            var uc = UnityConnect.instance;
-            var hostContext = AssemblyLoadContext.GetLoadContext(typeof(XrServicesTests).Assembly);
-            StateChangedDelegate hostHandler = _ => { };
-            uc.StateChanged += hostHandler;
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevPlaying = EditorApplication.isPlaying;
+            var temp = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-ucsettings-" + Guid.NewGuid().ToString("N"));
             try
             {
-                // Stripping an unrelated collectible ALC keeps host subscribers intact; stripping the matching ALC removes them.
-                var otherAlc = new AssemblyLoadContext("other-connect-test", isCollectible: true);
-                try
-                {
-                    UnityConnect.RemoveDomainDelegates(otherAlc);
-                    var fi = typeof(UnityConnect).GetField("StateChanged", BindingFlags.Instance | BindingFlags.NonPublic);
-                    var current = (Delegate)fi.GetValue(uc);
-                    Assert.NotNull(current);
-                    Assert.Contains(hostHandler, current.GetInvocationList());
+                System.IO.Directory.CreateDirectory(System.IO.Path.Combine(temp, "ProjectSettings"));
+                const string yaml = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!310 &1\nUnityConnectSettings:\n  m_ObjectHideFlags: 0\n  m_Enabled: 0\n  UnityAnalyticsSettings:\n    m_Enabled: 0\n    m_TestMode: 0\n    m_InitializeOnStartup: 1\n    m_PackageRequiringCoreStatsPresent: 0\n";
+                System.IO.File.WriteAllText(System.IO.Path.Combine(temp, "ProjectSettings", "UnityConnectSettings.asset"), yaml);
+                ProjectInfo.ProjectPath = temp;
+                SettingsAssets.Reset();
 
-                    UnityConnect.RemoveDomainDelegates(hostContext);
-                    var after = (Delegate)fi.GetValue(uc);
-                    Assert.True(after == null || !Array.Exists(after.GetInvocationList(), d => d.Equals(hostHandler)));
-                }
-                finally
+                using (TestRelease.Pin("6000.0.71f1"))
                 {
-                    otherAlc.Unload();
+                    var file = SettingsAssets.AtPath("ProjectSettings/UnityConnectSettings.asset");
+                    Assert.NotNull(file);
+                    // SerializedObject edit -> ApplyModifiedProperties updates AnalyticsSettings.enabled
+                    var so = new SerializedObject(file.Object);
+                    so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue = true;
+                    Assert.True(so.ApplyModifiedProperties());
+                    Assert.True(AnalyticsSettings.enabled);
+
+                    // Reset back to false via SerializedObject, then mutate in Play mode and revert
+                    so.Update();
+                    so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue = false;
+                    Assert.True(so.ApplyModifiedProperties());
+                    Assert.False(AnalyticsSettings.enabled);
+
+                    EditorApplication.isPlaying = true;
+                    AnalyticsSettings.enabled = true;
+                    Assert.True(AnalyticsSettings.enabled);
+                    so.Update();
+                    Assert.True(so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue);
+
+                    EditorApplication.isPlaying = false;
+                    SettingsAssets.RevertPlayModeEdits();
+                    Assert.False(AnalyticsSettings.enabled);
+                    so.Update();
+                    Assert.False(so.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue);
                 }
             }
             finally
             {
-                uc.StateChanged -= hostHandler;
+                EditorApplication.isPlaying = prevPlaying;
+                ProjectInfo.ProjectPath = prevProject;
+                SettingsAssets.Reset();
+                try { System.IO.Directory.Delete(temp, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void UnityConnectRemoveDomainDelegatesStripsCollectibleContextSubscribers()
+        {
+            using (TestRelease.Pin("6000.0.71f1"))
+            {
+                var uc = UnityConnect.instance;
+                var hostContext = AssemblyLoadContext.GetLoadContext(typeof(XrServicesTests).Assembly);
+                StateChangedDelegate hostHandler = _ => { };
+                uc.StateChanged += hostHandler;
+                try
+                {
+                    // Stripping an unrelated collectible ALC keeps host subscribers intact; stripping the matching ALC removes them.
+                    var otherAlc = new AssemblyLoadContext("other-connect-test", isCollectible: true);
+                    try
+                    {
+                        UnityConnect.RemoveDomainDelegates(otherAlc);
+                        var fi = typeof(UnityConnect).GetField("m_StateChanged", BindingFlags.Instance | BindingFlags.NonPublic);
+                        var current = (Delegate)fi.GetValue(uc);
+                        Assert.NotNull(current);
+                        Assert.Contains(hostHandler, current.GetInvocationList());
+
+                        UnityConnect.RemoveDomainDelegates(hostContext);
+                        var after = (Delegate)fi.GetValue(uc);
+                        Assert.True(after == null || !Array.Exists(after.GetInvocationList(), d => d.Equals(hostHandler)));
+                    }
+                    finally
+                    {
+                        otherAlc.Unload();
+                    }
+                }
+                finally
+                {
+                    uc.StateChanged -= hostHandler;
+                }
             }
         }
     }
