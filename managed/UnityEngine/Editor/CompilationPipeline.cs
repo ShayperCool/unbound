@@ -27,6 +27,12 @@ namespace UnityEditor
 
 namespace UnityEditor.Compilation
 {
+    public enum AssemblyDefinitionReferenceType
+    {
+        Name = 0,
+        Guid = 1,
+    }
+
     public enum AssembliesType
     {
         Editor = 0,
@@ -311,6 +317,44 @@ namespace UnityEditor.Compilation
         {
             var d = Named(assemblyName);
             return d != null && d.Asmdef.Length > 0 ? d.Asmdef : null;
+        }
+
+        const string GuidReferencePrefix = "GUID:";
+
+        /// <summary>Whether an asmdef reference string uses the <c>GUID:</c> prefix (case-insensitive)
+        /// or names an assembly directly (matches Unity 6000.0.71f1, tests/projects/editortoolsapi).</summary>
+        public static AssemblyDefinitionReferenceType GetAssemblyDefinitionReferenceType(string reference) =>
+            reference != null && reference.StartsWith(GuidReferencePrefix, StringComparison.OrdinalIgnoreCase)
+                ? AssemblyDefinitionReferenceType.Guid
+                : AssemblyDefinitionReferenceType.Name;
+
+        public static string GUIDToAssemblyDefinitionReferenceGUID(string guid) => GuidReferencePrefix + guid;
+
+        public static string AssemblyDefinitionReferenceGUIDToGUID(string reference)
+        {
+            if (GetAssemblyDefinitionReferenceType(reference) != AssemblyDefinitionReferenceType.Guid)
+                throw new ArgumentException($"{reference} is not a GUID reference", "reference");
+            return reference.Substring(GuidReferencePrefix.Length);
+        }
+
+        public static string GetAssemblyDefinitionFilePathFromAssemblyReference(string reference)
+        {
+            if (reference == null)
+                throw new NullReferenceException();
+            if (GetAssemblyDefinitionReferenceType(reference) == AssemblyDefinitionReferenceType.Guid)
+            {
+                string guid = AssemblyDefinitionReferenceGUIDToGUID(reference);
+                if (string.IsNullOrEmpty(guid)) return null;
+                foreach (var d in ScriptAssemblies())
+                {
+                    if (d.Asmdef.Length == 0) continue;
+                    string asmGuid = AssetDatabase.AssetPathToGUID(d.Asmdef);
+                    if (!string.IsNullOrEmpty(asmGuid) && string.Equals(asmGuid, guid, StringComparison.OrdinalIgnoreCase))
+                        return d.Asmdef;
+                }
+                return null;
+            }
+            return GetAssemblyDefinitionFilePathFromAssemblyName(reference);
         }
 
         public static string GetAssemblyRootNamespaceFromScriptPath(string sourceFilePath)

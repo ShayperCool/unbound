@@ -8807,14 +8807,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public FileSummaryTreeViewItem(int id, int depth, string displayName, global::UnityEditor.FileSummary data) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileSummaryTreeViewItem.ctor"); }
         public global::UnityEditor.FileSummary fileSummary { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileSummaryTreeViewItem.fileSummary"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileSummaryTreeViewItem.fileSummary"); } }
     }
-    unsafe partial class FileUtil
-    {
-        [global::Unbound.Stub] internal static bool IsReadOnly(global::UnityEngine.Object asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileUtil.IsReadOnly"); return default; }
-        [global::Unbound.Stub] internal static bool HasReadOnly(global::System.Collections.Generic.IEnumerable<global::UnityEngine.Object> assets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileUtil.HasReadOnly"); return default; }
-        [global::Unbound.Stub] internal static bool MakeWritable(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileUtil.MakeWritable"); return default; }
-        [global::Unbound.Stub] internal static bool WriteTextFileToDisk(string path, string content) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileUtil.WriteTextFileToDisk"); return default; }
-        [global::Unbound.Stub] internal static bool WriteTextFileToDisk(string path, string content, out string message) { message = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.FileUtil.WriteTextFileToDisk"); return default; }
-    }
     [global::Unbound.Stub]
     internal unsafe partial class FilteredHierarchy
     {
@@ -9061,13 +9053,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public bool hasUnsavedChanges;
         [global::Unbound.Stub] public string text;
         [global::Unbound.Stub] public GUIContentKey(string text, bool hasUnsavedChanges) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GUIContentKey.ctor"); }
-    }
-    unsafe partial struct GUID
-    {
-        [global::Unbound.Stub] public static bool operator <(global::UnityEditor.GUID x, global::UnityEditor.GUID y) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GUID.op_LessThan"); return default; }
-        [global::Unbound.Stub] public static bool operator >(global::UnityEditor.GUID x, global::UnityEditor.GUID y) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GUID.op_GreaterThan"); return default; }
-        [global::System.Obsolete("Use TryParse instead")] [global::Unbound.Stub] public bool ParseExact(string hex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GUID.ParseExact"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.GUID CreateGUIDFromSInt64(long value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GUID.CreateGUIDFromSInt64"); return default; }
     }
     [global::Unbound.Stub]
     internal unsafe partial class GUILayoutInspectView : global::UnityEditor.BaseInspectView
@@ -22418,38 +22403,15 @@ namespace UnityEditor
     unsafe partial class Tools
     {
         [global::System.Obsolete("Use EditorTools.activeToolDidChange or EditorTools.activeToolWillChange")] [global::Unbound.Stub] internal static global::UnityEditor.Tools.OnToolChangedFunc onToolChanged;
-        [global::Unbound.Stub] internal static global::UnityEditor.ViewTool s_LockedViewTool;
-        [global::Unbound.Stub] internal static bool s_Hidden;
-        [global::Unbound.Stub] internal static bool vertexDragging;
         [global::Unbound.Stub] internal global::UnityEngine.Quaternion m_GlobalHandleRotation;
-        [global::Unbound.Stub] internal static global::UnityEngine.Vector3 handleOffset;
-        [global::Unbound.Stub] internal static global::UnityEngine.Vector3 localHandleOffset;
         [global::Unbound.Stub] internal static void SyncToolEnum() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.SyncToolEnum"); }
-        [global::Unbound.Stub] internal static void InvalidateHandlePosition() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.InvalidateHandlePosition"); }
-        [global::Unbound.Stub] internal static global::UnityEngine.Vector3 GetHandlePosition() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.GetHandlePosition"); return default; }
         [global::Unbound.Stub] internal static void LockHandleRectRotation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.LockHandleRectRotation"); }
         [global::Unbound.Stub] internal static void UnlockHandleRectRotation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.UnlockHandleRectRotation"); }
-        [global::Unbound.Stub] internal static int GetPivotMode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.GetPivotMode"); return default; }
-        [global::Unbound.Stub] internal static void OnSelectionChange() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.OnSelectionChange"); }
-        [global::Unbound.Stub] internal static void OnUndoRedo(in global::UnityEditor.UndoRedoInfo info) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.OnUndoRedo"); }
-        [global::Unbound.Stub] internal static void ResetGlobalHandleRotation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.ResetGlobalHandleRotation"); }
         [global::Unbound.Stub] internal static void RepaintAllToolViews() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.RepaintAllToolViews"); }
-        [global::Unbound.Stub] internal static void LockHandlePosition(global::UnityEngine.Vector3 pos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.LockHandlePosition"); }
-        [global::Unbound.Stub] internal static void LockHandlePosition() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.LockHandlePosition"); }
-        [global::Unbound.Stub] internal static void UnlockHandlePosition() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.UnlockHandlePosition"); }
-        public static global::UnityEditor.ViewTool viewTool { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.viewTool"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.viewTool"); } }
-        public static bool viewToolActive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.viewToolActive"); return default; } }
-        internal static global::UnityEngine.Vector3 cachedHandlePosition { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.cachedHandlePosition"); return default; } }
-        public static global::UnityEngine.Vector3 handlePosition { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.handlePosition"); return default; } }
         public static global::UnityEngine.Rect handleRect { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.handleRect"); return default; } }
         public static global::UnityEngine.Quaternion handleRectRotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.handleRectRotation"); return default; } }
-        public static bool rectBlueprintMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.rectBlueprintMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.rectBlueprintMode"); } }
-        public static global::UnityEngine.Quaternion handleRotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.handleRotation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.handleRotation"); } }
-        public static bool hidden { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.hidden"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.hidden"); } }
         internal static global::UnityEngine.Event vertexDraggingShortcutEvent { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.vertexDraggingShortcutEvent"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.vertexDraggingShortcutEvent"); } }
         public static int lockedLayers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.lockedLayers"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.lockedLayers"); } }
-        internal static global::UnityEngine.Quaternion handleLocalRotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.handleLocalRotation"); return default; } }
-        public static event global::System.Action viewToolChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Tools.viewToolChanged"); } [global::Unbound.Stub] remove { } }
         [global::System.Obsolete("Use EditorTools.activeToolDidChange or EditorTools.activeToolWillChange")]
         internal unsafe delegate void OnToolChangedFunc(global::UnityEditor.Tool from, global::UnityEditor.Tool to);
     }
@@ -23395,14 +23357,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] public ViewModeTool() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ViewModeTool.ctor"); }
         public override global::UnityEngine.GUIContent toolbarIcon { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ViewModeTool.toolbarIcon"); return default; } }
-    }
-    public enum ViewTool
-    {
-        None = -1,
-        Orbit = 0,
-        Pan = 1,
-        Zoom = 2,
-        FPS = 3,
     }
     [global::Unbound.Stub]
     internal unsafe partial class ViewpointProxyTypeCache
@@ -26932,11 +26886,6 @@ namespace UnityEditor.Compilation
         public bool HasSubtarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.AssemblyDefinitionPlatform.HasSubtarget"); return default; } }
         public int Subtarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.AssemblyDefinitionPlatform.Subtarget"); return default; } }
     }
-    public enum AssemblyDefinitionReferenceType
-    {
-        Name = 0,
-        Guid = 1,
-    }
     unsafe static partial class CompilationPipeline
     {
         [global::Unbound.Stub] internal static void DisableScriptDebugInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.DisableScriptDebugInfo"); }
@@ -26946,10 +26895,6 @@ namespace UnityEditor.Compilation
         [global::Unbound.Stub] internal static global::UnityEditor.Compilation.Assembly[] GetAssemblies(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, global::UnityEditor.Compilation.AssembliesType assembliesType, string[] extraScriptingDefines = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblies"); return global::System.Array.Empty<global::UnityEditor.Compilation.Assembly>(); }
         [global::Unbound.Stub] internal static global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] GetScriptAssemblies(global::UnityEditor.Scripting.ScriptCompilation.IEditorCompilation editorCompilation, global::UnityEditor.Compilation.AssembliesType assembliesType, string[] extraScriptingDefines = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetScriptAssemblies"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly>(); }
         [global::Unbound.Stub] internal static global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly[] GetScriptAssemblies(global::UnityEditor.Scripting.ScriptCompilation.IEditorCompilation editorCompilation, global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions options, string[] extraScriptingDefines = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetScriptAssemblies"); return global::System.Array.Empty<global::UnityEditor.Scripting.ScriptCompilation.ScriptAssembly>(); }
-        [global::Unbound.Stub] public static string GetAssemblyDefinitionFilePathFromAssemblyReference(string reference) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyReference"); return default; }
-        [global::Unbound.Stub] public static global::UnityEditor.Compilation.AssemblyDefinitionReferenceType GetAssemblyDefinitionReferenceType(string reference) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblyDefinitionReferenceType"); return default; }
-        [global::Unbound.Stub] public static string GUIDToAssemblyDefinitionReferenceGUID(string guid) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID"); return default; }
-        [global::Unbound.Stub] public static string AssemblyDefinitionReferenceGUIDToGUID(string reference) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.AssemblyDefinitionReferenceGUIDToGUID"); return default; }
         [global::Unbound.Stub] public static global::UnityEditor.Compilation.AssemblyDefinitionPlatform[] GetAssemblyDefinitionPlatforms() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetAssemblyDefinitionPlatforms"); return global::System.Array.Empty<global::UnityEditor.Compilation.AssemblyDefinitionPlatform>(); }
         [global::Unbound.Stub] internal static string[] GetDefinesFromAssemblyName(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetDefinesFromAssemblyName"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static string[] GetResponseFileDefinesFromAssemblyName(global::UnityEditor.Scripting.ScriptCompilation.EditorCompilation editorCompilation, string assemblyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Compilation.CompilationPipeline.GetResponseFileDefinesFromAssemblyName"); return global::System.Array.Empty<string>(); }

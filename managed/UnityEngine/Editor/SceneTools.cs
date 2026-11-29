@@ -1,8 +1,19 @@
 using System;
+using Unbound.Runtime;
 using UnityEditor.EditorTools;
+using UnityEngine;
 
 namespace UnityEditor
 {
+    public enum ViewTool
+    {
+        None = -1,
+        Orbit = 0,
+        Pan = 1,
+        Zoom = 2,
+        FPS = 3,
+    }
+
     public enum Tool
     {
         View = 0,
@@ -27,16 +38,35 @@ namespace UnityEditor
         Global = 1,
     }
 
-    /// <summary>The scene view's tools: the active one and the handle pivot settings, kept in the
-    /// Editor preferences "PivotMode" and "PivotRotation" as the Editor keeps them, with the events
-    /// the Editor raises when they change (measured: tests/projects/editorload tools.*). No scene
-    /// view draws them.</summary>
+    /// <summary>The scene view's tools: the active one, view/hidden flags, handle transform state
+    /// and the handle pivot settings, kept in the Editor preferences "PivotMode", "PivotRotation"
+    /// and "RectBlueprintMode" as the Editor keeps them, with the events the Editor raises when
+    /// they change (measured: tests/projects/editorload tools.*, tests/projects/editortoolsapi).
+    /// No scene view draws them.</summary>
     public sealed partial class Tools
     {
+        internal static ViewTool s_LockedViewTool = ViewTool.None;
         internal static int s_ButtonDown = -1;
+        internal static bool s_Hidden;
+        internal static bool vertexDragging;
+        internal static Vector3 handleOffset;
+        internal static Vector3 localHandleOffset;
 
         static PivotMode? s_PivotMode;
         static PivotRotation? s_PivotRotation;
+        static bool? s_RectBlueprintMode;
+        static ViewTool s_ViewTool = ViewTool.Pan;
+        static Quaternion s_GlobalHandleRotation = Quaternion.identity;
+        static Vector3 s_HandlePosition;
+        static bool s_HandlePositionComputed;
+        static Vector3 s_LockHandlePosition;
+        static bool s_LockHandlePositionActive;
+
+        static Tools()
+        {
+            Selection.selectionChanged += OnSelectionChange;
+            Undo.undoRedoEvent += OnUndoRedo;
+        }
 
         public static Tool current
         {
@@ -50,6 +80,41 @@ namespace UnityEditor
         /// <summary>Raised when the pivot rotation changes to another value.</summary>
         public static event Action pivotRotationChanged;
 
+        /// <summary>Raised when the active view tool changes to another value.</summary>
+        public static event Action viewToolChanged;
+
+        public static ViewTool viewTool
+        {
+            get => s_ViewTool;
+            set
+            {
+                if (s_ViewTool == value) return;
+                s_ViewTool = value;
+                viewToolChanged?.Invoke();
+            }
+        }
+
+        /// <summary>Whether the view tool is active: either locked to a non-None view tool or the
+        /// active tool is <see cref="Tool.View"/> (matches Unity 6000.0.71f1, tests/projects/editortoolsapi).</summary>
+        public static bool viewToolActive => s_LockedViewTool != ViewTool.None || current == Tool.View;
+
+        public static bool hidden
+        {
+            get => s_Hidden;
+            set => s_Hidden = value;
+        }
+
+        public static bool rectBlueprintMode
+        {
+            get => s_RectBlueprintMode ??= EditorPrefs.GetBool("RectBlueprintMode", false);
+            set
+            {
+                if (rectBlueprintMode == value) return;
+                s_RectBlueprintMode = value;
+                EditorPrefs.SetBool("RectBlueprintMode", value);
+            }
+        }
+
         public static PivotMode pivotMode
         {
             get => s_PivotMode ??= (PivotMode)EditorPrefs.GetInt("PivotMode", 0);
@@ -58,9 +123,12 @@ namespace UnityEditor
                 if (pivotMode == value) return;
                 s_PivotMode = value;
                 EditorPrefs.SetInt("PivotMode", (int)value);
+                InvalidateHandlePosition();
                 pivotModeChanged?.Invoke();
             }
         }
+
+        internal static int GetPivotMode() => (int)pivotMode;
 
         public static PivotRotation pivotRotation
         {
@@ -73,6 +141,106 @@ namespace UnityEditor
                 pivotRotationChanged?.Invoke();
             }
         }
+
+        public static Quaternion handleRotation
+        {
+            get => pivotRotation switch
+            {
+                PivotRotation.Global => s_GlobalHandleRotation,
+                PivotRotation.Local => handleLocalRotation,
+                _ => Quaternion.identity,
+            };
+            set
+            {
+                if (pivotRotation == PivotRotation.Global)
+                    s_GlobalHandleRotation = value;
+            }
+        }
+
+        static bool SupportsRectLayout(Transform t) => t is RectTransform && t.parent is RectTransform;
+
+        internal static Quaternion handleLocalRotation
+        {
+            get
+            {
+                Transform t = Selection.activeTransform;
+                if (t == null) return Quaternion.identity;
+                if (rectBlueprintMode && SupportsRectLayout(t))
+                    return t.parent.rotation;
+                return t.rotation;
+            }
+        }
+
+        internal static Vector3 cachedHandlePosition
+        {
+            get
+            {
+                if (!s_HandlePositionComputed)
+                {
+                    s_HandlePosition = GetHandlePosition();
+                    s_HandlePositionComputed = true;
+                }
+                return s_HandlePosition;
+            }
+        }
+
+        internal static void InvalidateHandlePosition() => s_HandlePositionComputed = false;
+
+        public static Vector3 handlePosition
+        {
+            get
+            {
+                Transform t = Selection.activeTransform;
+                if (t == null)
+                    return new Vector3(Mathf.Infinity, Mathf.Infinity, Mathf.Infinity);
+                if (s_LockHandlePositionActive)
+                    return s_LockHandlePosition;
+                return cachedHandlePosition;
+            }
+        }
+
+        internal static Vector3 GetHandlePosition()
+        {
+            Transform t = Selection.activeTransform;
+            if (t == null)
+                return new Vector3(Mathf.Infinity, Mathf.Infinity, Mathf.Infinity);
+
+            Vector3 totalOffset = handleOffset + handleRotation * localHandleOffset;
+            switch (pivotMode)
+            {
+                case PivotMode.Center:
+                    Stubs.Ignored("UnityEditor.Tools.handlePosition(PivotMode.Center)",
+                        "selection bounds are not computed; returns activeTransform.position plus handle offsets");
+                    return t.position + totalOffset;
+                case PivotMode.Pivot:
+                    if (current == Tool.Rect && rectBlueprintMode && SupportsRectLayout(t))
+                        return t.parent.TransformPoint(new Vector3(t.localPosition.x, t.localPosition.y, 0f)) + totalOffset;
+                    return t.position + totalOffset;
+                default:
+                    return new Vector3(Mathf.Infinity, Mathf.Infinity, Mathf.Infinity);
+            }
+        }
+
+        internal static void OnSelectionChange()
+        {
+            ResetGlobalHandleRotation();
+            InvalidateHandlePosition();
+            localHandleOffset = Vector3.zero;
+        }
+
+        internal static void OnUndoRedo(in UndoRedoInfo info) => OnSelectionChange();
+
+        internal static void ResetGlobalHandleRotation() => s_GlobalHandleRotation = Quaternion.identity;
+
+        internal static void LockHandlePosition(Vector3 pos)
+        {
+            s_LockHandlePosition = pos;
+            s_LockHandlePositionActive = true;
+        }
+
+        internal static void LockHandlePosition() => LockHandlePosition(handlePosition);
+
+        internal static void UnlockHandlePosition() => s_LockHandlePositionActive = false;
     }
 }
 
@@ -161,6 +329,7 @@ namespace UnityEditor.EditorTools
             activeToolChanging?.Invoke();
             s_Current = tool;
             activeToolChanged?.Invoke();
+            Tools.InvalidateHandlePosition();
         }
 
         // The built-in tools are the Editor's own classes, found by name.
