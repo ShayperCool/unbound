@@ -71,7 +71,7 @@ namespace UnityEditor
 
         /// <summary>An AssetBundle name in lower case (ASCII letters: the measured names are ASCII;
         /// the asset listing lowers them alike).</summary>
-        static string BundleName(string value)
+        internal static string BundleName(string value)
         {
             if (value == null) return null;
             var chars = value.ToCharArray();

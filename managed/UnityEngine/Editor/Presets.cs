@@ -747,12 +747,9 @@ namespace UnityEditor.Presets
                     Stubs.NotImplemented("UnityEditor.Presets.PresetManager (v1 m_DefaultList)");
                     return result;
                 }
-                if (Native.IsReady)
-                {
-                    s_CachedSettingsFile = file;
-                    s_CachedSettingsBody = ytext;
-                    s_CachedDefaults = result;
-                }
+                s_CachedSettingsFile = file;
+                s_CachedSettingsBody = ytext;
+                s_CachedDefaults = result;
                 return result;
             }
             foreach (var entry in entries)
@@ -766,12 +763,9 @@ namespace UnityEditor.Presets
                 }
                 result.Add((PresetType.Read(entry.Get("first"), resolver), presets));
             }
-            if (Native.IsReady)
-            {
-                s_CachedSettingsFile = file;
-                s_CachedSettingsBody = ytext;
-                s_CachedDefaults = result;
-            }
+            s_CachedSettingsFile = file;
+            s_CachedSettingsBody = ytext;
+            s_CachedDefaults = result;
             return result;
         }
 
@@ -876,8 +870,8 @@ namespace UnityEditor.Presets
             internal FilterToken(bool isGlob, string value) { IsGlob = isGlob; Value = value; }
         }
 
-        static readonly char[] s_UnsupportedGlobChars = { '[', ']', '(', ')', '|' };
-        static readonly char[] s_UnsupportedWordChars = { ':', '|', '(', ')', '=', '<', '>', '[', ']' };
+        static readonly char[] s_UnsupportedGlobChars = { '[', ']', '(', ')', '|', '{', '}' };
+        static readonly char[] s_UnsupportedWordChars = { ':', '|', '(', ')', '=', '<', '>', '[', ']', '*', '?' };
 
         static bool TryTokenizeFilter(string filter, out List<FilterToken> tokens)
         {

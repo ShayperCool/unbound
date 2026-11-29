@@ -78,7 +78,8 @@ namespace Unbound.SpeedTree
             {
                 using (AssetDatabaseRuntime.ImportCallbacks(info.Guid))
                 {
-                    AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessAsset"), session, Array.Empty<object>());
+                    if (!AssetPostprocessing.Preprocessed(info.Path))
+                        AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessAsset"), session, Array.Empty<object>());
                     AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessSpeedTree"), session, Array.Empty<object>());
                 }
                 import.Build();
