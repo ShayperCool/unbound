@@ -285,7 +285,11 @@ namespace UnityEditor.Analytics
         public static bool enabled
         {
             get => ReadSettings(nameof(enabled)) && EditorServiceSettings.Configured;
-            [Unbound.Stub] set => Stubs.NotImplemented("UnityEditor.Analytics.AnalyticsSettings.enabled");
+            set
+            {
+                if (!ReadSettings(nameof(enabled))) return;
+                EditorServiceSettings.Configured = value;
+            }
         }
 
         internal static bool enabledForPlatform =>

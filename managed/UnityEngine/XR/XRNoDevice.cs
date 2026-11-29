@@ -329,6 +329,10 @@ namespace UnityEngine.XR
             if (nodeStates == null) throw new ArgumentNullException(nameof(nodeStates));
             nodeStates.Clear();
         }
+
+        [global::System.@ObsoleteAttribute("This API is obsolete, and should no longer be used. Please use XRInputSubsystem.TryRecenter() instead.")]
+        [Unbound.EditorFaithful("measured: tests/projects/xrservices (xr.inputTracking.recenter)")]
+        public static void Recenter() { }
     }
 }
 
@@ -415,7 +419,60 @@ namespace UnityEngine.XR
         HardwareTracker = 8,
     }
 
-    public partial class XRInputSubsystem : IntegratedSubsystem<XRInputSubsystemDescriptor> { }
+    public enum TrackingOriginModeFlags
+    {
+        Unknown = 0,
+        Device = 1,
+        Floor = 2,
+        TrackingReference = 4,
+        Unbounded = 8,
+    }
+
+    /// <summary>
+    /// XR input subsystem wrapper matching Unity 6000.0 when no XR provider is loaded
+    /// (measured: tests/projects/xrservices, xr.sub.*): an unattached instance has no native
+    /// handle so native queries throw <see cref="NullReferenceException"/> after validating
+    /// non-null list arguments, while events subscribe/unsubscribe cleanly.
+    /// </summary>
+    [Unbound.EditorFaithful("measured: tests/projects/xrservices (xr.sub.*: no XR provider loaded)")]
+    public partial class XRInputSubsystem : IntegratedSubsystem<XRInputSubsystemDescriptor>
+    {
+        internal uint GetIndex() => throw new NullReferenceException();
+
+        public bool TryRecenter() => throw new NullReferenceException();
+
+        public bool TryGetInputDevices(List<InputDevice> devices)
+        {
+            if (devices == null) throw new ArgumentNullException("devices");
+            devices.Clear();
+            TryGetDeviceIds_AsList(null);
+            return true;
+        }
+
+        public bool TrySetTrackingOriginMode(TrackingOriginModeFlags origin) => throw new NullReferenceException();
+
+        public TrackingOriginModeFlags GetTrackingOriginMode() => throw new NullReferenceException();
+
+        public TrackingOriginModeFlags GetSupportedTrackingOriginModes() => throw new NullReferenceException();
+
+        public bool TryGetBoundaryPoints(List<Vector3> boundaryPoints)
+        {
+            if (boundaryPoints == null) throw new ArgumentNullException("boundaryPoints");
+            throw new NullReferenceException();
+        }
+
+        internal void TryGetDeviceIds_AsList(List<ulong> deviceIds) => throw new NullReferenceException();
+
+#pragma warning disable CS0067
+        public event Action<XRInputSubsystem> trackingOriginUpdated;
+        public event Action<XRInputSubsystem> boundaryChanged;
+#pragma warning restore CS0067
+
+        internal static partial class BindingsMarshaller
+        {
+            public static IntPtr ConvertToNative(XRInputSubsystem xrInputSubsystem) => IntPtr.Zero;
+        }
+    }
     public partial class XRInputSubsystemDescriptor : IntegratedSubsystemDescriptor<XRInputSubsystem> { }
 }
 
