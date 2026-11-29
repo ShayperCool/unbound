@@ -82,11 +82,15 @@ namespace UnityEditor
                 "assigning a non-null LightingDataAsset updates the scene's lightingDataAsset reference without reloading baked lightmaps");
         }
 
-        /// <summary>Clears every loaded scene's lighting data asset and raises
+        /// <summary>Clears every loaded scene's lighting data asset reference in memory and raises
         /// <see cref="lightingDataAssetCleared"/> (matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/graphicscore lm.clearLda*).</summary>
+        /// tests/projects/graphicscore lm.clearLda*). Persisted LightingData.asset and linked
+        /// lightmap/reflection-probe assets on disk are not deleted (reported via
+        /// <see cref="Stubs.Ignored"/>).</summary>
         public static void ClearLightingDataAsset()
         {
+            Stubs.Ignored("UnityEditor.Lightmapping.ClearLightingDataAsset",
+                "clears scene lighting data references in memory only; persisted LightingData.asset and linked lightmap/reflection-probe assets on disk are not deleted");
             foreach (var scene in SceneRegistry.Loaded)
             {
                 if (!scene.IsLoaded) continue;
@@ -99,9 +103,12 @@ namespace UnityEditor
 
         /// <summary>Clears runtime lightmaps and renderer lightmap indices without deleting scenes'
         /// <see cref="LightingDataAsset"/> references, and raises <see cref="lightingDataCleared"/>
-        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/graphicscore lm.clear*).</summary>
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/graphicscore lm.clear*). Remaining
+        /// runtime lighting state not yet cleared is reported via <see cref="Stubs.Ignored"/>.</summary>
         public static void Clear()
         {
+            Stubs.Ignored("UnityEditor.Lightmapping.Clear",
+                "clears LightmapSettings.lightmaps and Renderer.lightmapIndex only; Terrain lightmap indices, realtime indices/scale-offsets, Light.bakingOutput, LightmapSettings.lightProbes, and RealtimeGI atlases are not cleared yet");
             LightmapSettings.lightmaps = Array.Empty<LightmapData>();
             foreach (var scene in SceneRegistry.Loaded)
             {

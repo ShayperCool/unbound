@@ -216,12 +216,29 @@ namespace UnityEngine.Tests
                     Assert.Null(Lightmapping.GetLightingDataAssetForScene(new Scene(preparedUntitled.Handle)));
                 Unbound.Runtime.SceneRegistry.Active = sA;
 
+                // EnsureActive() untitled scene also gets BuiltinDefault on measured 6000.0 (null on unmeasured families).
+                var savedActive = Unbound.Runtime.SceneRegistry.Active;
+                Unbound.Runtime.SceneRegistry.Active = null;
+                var ensuredUntitled = Unbound.Runtime.SceneRegistry.EnsureActive();
+                try
+                {
+                    if (Unbound.Runtime.Compat.NewObjectDocumentsMeasured)
+                        Assert.Equal("LightingData", Lightmapping.GetLightingDataAssetForScene(new Scene(ensuredUntitled.Handle))?.name);
+                    else
+                        Assert.Null(Lightmapping.GetLightingDataAssetForScene(new Scene(ensuredUntitled.Handle)));
+                }
+                finally
+                {
+                    Unbound.Runtime.SceneRegistry.Forget(ensuredUntitled);
+                    Unbound.Runtime.SceneRegistry.Active = savedActive;
+                }
+
                 // Invalid and unloaded scenes throw ArgumentException.
                 Assert.Throws<ArgumentException>(() => Lightmapping.SetLightingDataAssetForScene(default, null));
                 Assert.Throws<ArgumentException>(() => Lightmapping.SetLightingDataAssetForScene(new Scene(sUnloaded.Handle), null));
 
                 // Clear() keeps LightingDataRef on loaded scenes, clears lightmaps & renderer lightmapIndex,
-                // does not raise LightProbes.lightProbesUpdated, and raises lightingDataCleared.
+                // does not raise LightProbes.lightProbesUpdated, logs Stubs.Ignored, and raises lightingDataCleared.
                 var go = new GameObject("LmRenderer");
                 var mr = go.AddComponent<MeshRenderer>();
                 mr.lightmapIndex = 3;
@@ -230,6 +247,8 @@ namespace UnityEngine.Tests
                 Action onProbesUpdated = () => probesUpdated++;
                 LightProbes.lightProbesUpdated += onProbesUpdated;
                 events.Clear();
+                capture.Entries.Clear();
+                Unbound.Runtime.Stubs.Forget("UnityEditor.Lightmapping.Clear");
                 try
                 {
                     Lightmapping.Clear();
@@ -244,15 +263,21 @@ namespace UnityEngine.Tests
                 Assert.NotNull(Lightmapping.GetLightingDataAssetForScene(new Scene(sA.Handle)));
                 Assert.NotNull(Lightmapping.GetLightingDataAssetForScene(new Scene(sB.Handle)));
                 Assert.Equal(new[] { "cleared" }, events);
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("UnityEditor.Lightmapping.Clear"));
 
-                // ClearLightingDataAsset() clears ALL loaded scenes, marks LightingDataWritten for save, and raises lightingDataAssetCleared.
+                // ClearLightingDataAsset() clears ALL loaded scenes, marks LightingDataWritten for save,
+                // logs Stubs.Ignored for on-disk asset deletion, and raises lightingDataAssetCleared.
                 events.Clear();
+                capture.Entries.Clear();
+                Unbound.Runtime.Stubs.Forget("UnityEditor.Lightmapping.ClearLightingDataAsset");
                 Lightmapping.ClearLightingDataAsset();
                 Assert.Null(Lightmapping.lightingDataAsset);
                 Assert.Null(Lightmapping.GetLightingDataAssetForScene(new Scene(sB.Handle)));
                 Assert.True(sA.LightingDataWritten);
                 Assert.True(sB.LightingDataWritten);
                 Assert.Equal(new[] { "assetCleared" }, events);
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("UnityEditor.Lightmapping.ClearLightingDataAsset"));
+                capture.Entries.Clear();
 
                 // SetLightingDataAssetForScene(non-null) logs Stubs.Ignored; null logs nothing; lightingDataAsset = null succeeds.
                 Lightmapping.SetLightingDataAssetForScene(new Scene(sA.Handle), null);
