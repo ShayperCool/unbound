@@ -825,10 +825,9 @@ namespace UnityEngine.UIElements
         [CreateProperty(ReadOnly = true)]
         public VisualElementStyleSheetSet styleSheets => new VisualElementStyleSheetSet(this);
 
-        Dictionary<string, StyleSheet> m_StyleSheetPaths;
-
         internal VisualElement GetRoot()
         {
+            if (panel != null) return panel.visualTree;
             var current = this;
             while (current.m_PhysicalParent != null) current = current.m_PhysicalParent;
             return current;
@@ -839,37 +838,55 @@ namespace UnityEngine.UIElements
             var rect = layout;
             rect.width = size.x;
             rect.height = size.y;
-            style.width = size.x;
-            style.height = size.y;
             layout = rect;
+        }
+
+        static bool IsInstanceIdStyleSheetPath(string sheetPath)
+        {
+            if (string.IsNullOrEmpty(sheetPath) || !sheetPath.StartsWith("instanceId:", StringComparison.Ordinal))
+                return false;
+            int i = "instanceId:".Length;
+            if (i >= sheetPath.Length) return false;
+            for (; i < sheetPath.Length; i++)
+            {
+                char c = sheetPath[i];
+                if (c != '-' && (c < '0' || c > '9')) return false;
+            }
+            return true;
         }
 
         internal void AddStyleSheetPath(string sheetPath)
         {
-            if (string.IsNullOrEmpty(sheetPath) || HasStyleSheetPath(sheetPath)) return;
-            var sheet = Resources.Load<StyleSheet>(sheetPath);
+            var sheet = UiResources.Load(sheetPath, typeof(StyleSheet), computedValues.dpiScaling) as StyleSheet;
             if (sheet == null)
-                sheet = UnityEditor.EditorGUIUtility.Load(sheetPath) as StyleSheet;
-            if (sheet == null) return;
-            m_StyleSheetPaths ??= new Dictionary<string, StyleSheet>(StringComparer.Ordinal);
-            m_StyleSheetPaths[sheetPath] = sheet;
+            {
+                if (!IsInstanceIdStyleSheetPath(sheetPath))
+                    Debug.LogWarning($"Style sheet not found for path \"{sheetPath}\"");
+                return;
+            }
             styleSheets.Add(sheet);
         }
 
-        internal bool HasStyleSheetPath(string sheetPath) =>
-            !string.IsNullOrEmpty(sheetPath)
-            && m_StyleSheetPaths != null
-            && m_StyleSheetPaths.TryGetValue(sheetPath, out var sheet)
-            && styleSheets.Contains(sheet);
+        internal bool HasStyleSheetPath(string sheetPath)
+        {
+            var sheet = UiResources.Load(sheetPath, typeof(StyleSheet), computedValues.dpiScaling) as StyleSheet;
+            if (sheet == null)
+            {
+                Debug.LogWarning($"Style sheet not found for path \"{sheetPath}\"");
+                return false;
+            }
+            return styleSheets.Contains(sheet);
+        }
 
         internal void RemoveStyleSheetPath(string sheetPath)
         {
-            if (string.IsNullOrEmpty(sheetPath) || m_StyleSheetPaths == null) return;
-            if (m_StyleSheetPaths.TryGetValue(sheetPath, out var sheet))
+            var sheet = UiResources.Load(sheetPath, typeof(StyleSheet), computedValues.dpiScaling) as StyleSheet;
+            if (sheet == null)
             {
-                m_StyleSheetPaths.Remove(sheetPath);
-                styleSheets.Remove(sheet);
+                Debug.LogWarning($"Style sheet not found for path \"{sheetPath}\"");
+                return;
             }
+            styleSheets.Remove(sheet);
         }
 
         [CreateProperty]

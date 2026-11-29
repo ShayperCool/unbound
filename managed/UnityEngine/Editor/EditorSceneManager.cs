@@ -51,7 +51,7 @@ namespace UnityEditor.SceneManagement
         public static int loadedRootSceneCount => SceneRegistry.Loaded.Count(s => s.IsLoaded);
 
         [Obsolete("EditorSceneManager.loadedSceneCount has been deprecated. Please use SceneManager.loadedSceneCount (UnityUpgradable) -> [UnityEngine] UnityEngine.SceneManagement.SceneManager.loadedSceneCount")]
-        public static int loadedSceneCount => SceneManager.loadedSceneCount;
+        public static new int loadedSceneCount => SceneManager.loadedSceneCount;
 
         /// <summary>Reorders <paramref name="src"/> before <paramref name="dst"/> in the open scene
         /// list without changing the active scene (matches the Unity 6000.0.71f1 Editor,
@@ -198,6 +198,8 @@ namespace UnityEditor.SceneManagement
             if (string.IsNullOrEmpty(scenePath)) throw new ArgumentException("Scene path cannot be null or empty.", nameof(scenePath));
             if (UnityEngine.Application.isPlaying)
                 throw new InvalidOperationException("This cannot be used during play mode, please use SceneManager.LoadScene()/SceneManager.LoadSceneAsync() instead.");
+            if (mode == OpenSceneMode.AdditiveWithoutLoading && !SceneManagerInternal.SceneAssetExists(scenePath))
+                throw new ArgumentException($"Cannot open scene with path \"{scenePath}\".");
             sceneOpening?.Invoke(scenePath, mode);
             // The scenes a Single open replaces are closing, then closed as they go.
             if (mode == OpenSceneMode.Single)
@@ -414,7 +416,8 @@ namespace UnityEditor.SceneManagement
 
         public static void MarkAllScenesDirty()
         {
-            foreach (var data in SceneRegistry.Loaded) MarkSceneDirty(new Scene(data.Handle));
+            foreach (var data in SceneRegistry.Loaded)
+                if (data.IsLoaded) MarkSceneDirty(new Scene(data.Handle));
         }
 
         public static SceneSetup[] GetSceneManagerSetup() =>
@@ -525,19 +528,29 @@ namespace UnityEditor.SceneManagement
                 var setup = entry.Setup;
                 Scene scene;
                 if (!string.IsNullOrEmpty(setup.path) && (entry.HasDocuments || playModeEntry ||
-                    System.IO.File.Exists(System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, setup.path))))
+                    SceneManagerInternal.SceneAssetExists(setup.path)))
                 {
                     // Measured (Unity 6000.0.71f1, tests/projects/mppmclones editor-lifecycle-controls.txt):
                     // first Play-entry scene runs startup initializers and reports PlayModeEntry (4);
                     // additional startup scenes report LoadSceneMode.Additive (1) without re-running them.
-                    scene = playModeEntry
-                        ? SceneManagerInternal.LoadPath(setup.path, playModeEntry: true,
+                    if (playModeEntry)
+                    {
+                        scene = SceneManagerInternal.LoadPath(setup.path, playModeEntry: true,
                             prepared: first ? firstPrepared : null, additive: !first,
                             documents: entry.Documents, hasDocuments: entry.HasDocuments,
                             reportedMode: first ? SceneManagerInternal.PlayModeEntry : LoadSceneMode.Additive,
-                            playModeInitializers: first)
-                        : SceneManagerInternal.OpenPath(setup.path, !first,
+                            playModeInitializers: first);
+                    }
+                    else if (!setup.isLoaded)
+                    {
+                        if (first) SceneManagerInternal.ClearLoadedForSetup();
+                        scene = SceneManagerInternal.OpenPathWithoutLoading(setup.path);
+                    }
+                    else
+                    {
+                        scene = SceneManagerInternal.OpenPath(setup.path, !first,
                             documents: entry.Documents, hasDocuments: entry.HasDocuments);
+                    }
                 }
                 else
                 {

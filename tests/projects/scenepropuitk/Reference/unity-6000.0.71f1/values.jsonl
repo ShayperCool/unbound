@@ -14,6 +14,11 @@
 {"k":"esm.move.invalidDstBefore","v":"OrderD(u),OrderC,OrderB,OrderA"}
 {"k":"esm.move.invalidSrcAfter","v":"OrderD(u),OrderC,OrderB,OrderA"}
 {"k":"esm.move.invalidDstAfter","v":"OrderD(u),OrderC,OrderB,OrderA"}
+{"k":"esm.unloaded.dup","v":"True|loaded=False|scenes=OrderD(u),OrderC,OrderB,OrderA|cb=opening:OrderD:AdditiveWithoutLoading;opened:OrderD:AdditiveWithoutLoading"}
+{"k":"esm.unloaded.missing","v":"ERR:ArgumentException|cb="}
+{"k":"esm.unloaded.loadInPlace","v":"True|loaded=True|scenes=OrderD,OrderC,OrderB,OrderA|cb=opening:OrderD:Additive;opened:OrderD:Additive"}
+{"k":"esm.unloaded.closeLastLoaded","v":"False|active=OrderA|activeLoaded=True|scenes=OrderD(u),OrderA"}
+{"k":"esm.unloaded.restoreSetup","v":"OrderD(u),OrderA|active=OrderA"}
 {"k":"sp.exp.type","v":"ExposedReference"}
 {"k":"sp.exp.initialVal","v":"null"}
 {"k":"sp.exp.initialName","v":""}
@@ -31,9 +36,15 @@
 {"k":"sp.exp.setNull.dirVal","v":"null"}
 {"k":"sp.exp.tr.val","v":"Target1"}
 {"k":"sp.exp.tr.type","v":"Transform"}
-{"k":"sp.exp.wrongType","v":""}
+{"k":"sp.exp.wrongType","v":"Holder:ExposedHolder"}
+{"k":"sp.exp.boxedGet","v":"Target1"}
+{"k":"sp.exp.boxedSet","v":"Target2"}
+{"k":"sp.exp.boxedSetNull","v":"null"}
+{"k":"sp.exp.nameBoxedType","v":"String"}
+{"k":"sp.exp.nameBoxedSet","v":"custom-boxed-name"}
 {"k":"sp.exp.defaultFallback","v":"DefaultGo"}
 {"k":"sp.exp.noCtx.get","v":"DefaultGo"}
+{"k":"sp.exp.noCtx.setImmediate","v":"Target1|dirty=False"}
 {"k":"sp.exp.noCtx.set","v":"Target1"}
 {"k":"sp.exp.onInt.get","v":"null"}
 {"k":"sp.exp.onInt.set","v":"ERR:InvalidOperationException"}
@@ -52,9 +63,13 @@
 {"k":"ve.ss.countAfterDup","v":"1"}
 {"k":"ve.ss.hasAfterRem","v":"false"}
 {"k":"ve.ss.countAfterRem","v":"0"}
+{"k":"ve.ss.directHas","v":"true"}
+{"k":"ve.ss.directRemCount","v":"0"}
 {"k":"ve.ss.hasMissing","v":"false"}
 {"k":"ve.ss.countMissing","v":"0"}
 {"k":"ve.ss.remMissingOk","v":"true"}
+{"k":"ve.ss.missingLogs","v":"Warning:Style sheet not found for path \"MissingStyleSheetPath\";Warning:Style sheet not found for path \"MissingStyleSheetPath\";Warning:Style sheet not found for path \"MissingStyleSheetPath\""}
+{"k":"ve.ss.instanceIdLogs","v":""}
 {"k":"ddoli.type","v":"true"}
 {"k":"ddoli.def.classes","v":""}
 {"k":"ddoli.def.childCount","v":"2"}
