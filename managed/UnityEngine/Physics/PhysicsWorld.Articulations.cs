@@ -132,7 +132,7 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static void Remove(ArticulationBody body)
+        internal static void Remove(ArticulationBody body, bool matchChildren = true)
         {
             var space = body.m_Space;
             if (space == null) return;
@@ -145,10 +145,12 @@ namespace Unbound.Runtime
             body.SetNativeLink(0);
             body.m_ParentBody = null;
             space.ArticulationsDirty = space.StructureDirty = true;
-            if (!body.m_GameObject.m_Destroyed && body.transform.m_Parent != null)
+            if (matchChildren && !body.m_Destroyed && !body.m_GameObject.m_Destroyed
+                && body.m_GameObject.ActiveInHierarchyNoThrow
+                && body.m_GameObject.m_Transform.m_Parent is { } parent)
             {
-                var grandparent = FindArticulation(body.transform.m_Parent, registeredOnly: true);
-                if (grandparent != null) MatchArticulationChildren(body.transform, grandparent);
+                var grandparent = FindArticulation(parent, registeredOnly: true);
+                if (grandparent != null) MatchArticulationChildren(body.m_GameObject.m_Transform, grandparent);
             }
         }
 
