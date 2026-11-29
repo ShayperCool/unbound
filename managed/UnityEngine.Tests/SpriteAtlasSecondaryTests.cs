@@ -140,5 +140,49 @@ namespace UnityEngine.Tests
             Assert.Equal(0, sprite.GetSecondaryTextureCount());
             Assert.Null(sprite.SecondaryProperties());
         }
+
+        [Fact]
+        public void SetSecondaryTexturesNormalizesNamesPreservesOrderDuplicatesAndNullTextures()
+        {
+            var main = Texture("main");
+            var normA = Texture("normA");
+            var normB = Texture("normB");
+            var mask = Texture("mask");
+            var sprite = Sprite.Create(main, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0.5f), 4f);
+            m_Made.Add(sprite);
+
+            var input = new[]
+            {
+                new SecondarySpriteTexture { name = "_NormalMap", texture = normA },
+                new SecondarySpriteTexture { name = null, texture = mask },
+                new SecondarySpriteTexture { name = "_MaskTex", texture = null },
+                new SecondarySpriteTexture { name = "_NormalMap", texture = normB },
+            };
+            sprite.SetSecondaryTextures(input);
+            // Mutating the caller's array after SetSecondaryTextures must not affect the sprite.
+            input[0] = new SecondarySpriteTexture { name = "Mutated", texture = null };
+
+            Assert.Equal(4, sprite.GetSecondaryTextureCount());
+            var got = new SecondarySpriteTexture[4];
+            Assert.Equal(4, sprite.GetSecondaryTextures(got));
+            Assert.Equal("_NormalMap", got[0].name);
+            Assert.Same(normA, got[0].texture);
+            Assert.Equal("", got[1].name);
+            Assert.Same(mask, got[1].texture);
+            Assert.Equal("_MaskTex", got[2].name);
+            Assert.Null(got[2].texture);
+            Assert.Equal("_NormalMap", got[3].name);
+            Assert.Same(normB, got[3].texture);
+
+            var props = sprite.SecondaryProperties();
+            Assert.NotNull(props);
+            Assert.Single(props);
+            Assert.Same(normB, props[Shader.PropertyToID("_NormalMap")]);
+
+            // Clearing resets both counts and cached properties.
+            sprite.SetSecondaryTextures(Array.Empty<SecondarySpriteTexture>());
+            Assert.Equal(0, sprite.GetSecondaryTextureCount());
+            Assert.Null(sprite.SecondaryProperties());
+        }
     }
 }

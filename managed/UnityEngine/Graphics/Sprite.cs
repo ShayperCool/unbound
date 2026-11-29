@@ -351,6 +351,27 @@ namespace UnityEngine
         /// <summary>An imported sprite's secondary textures, by shader property name and texture GUID.</summary>
         internal void SetImportedSecondaryTextures((string Name, string Guid)[] textures) => m_SecondaryGuids = textures;
 
+        /// <summary>Assigns secondary textures directly (e.g. from <c>TextureGenerator.GenerateTexture</c>),
+        /// preserving entry order, duplicates and null textures and normalizing null names to <c>""</c>
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/urp2dprefabsecondary).</summary>
+        internal void SetSecondaryTextures(SecondarySpriteTexture[] textures)
+        {
+            m_SecondaryGuids = null;
+            m_OwnSecondaryTextures = null;
+            m_OwnSecondaryGuids = null;
+            m_SecondaryBound = false;
+            m_SecondaryProperties = null;
+            if (textures == null || textures.Length == 0)
+            {
+                m_SecondaryTextures = null;
+                return;
+            }
+            var copy = new SecondarySpriteTexture[textures.Length];
+            for (int i = 0; i < textures.Length; i++)
+                copy[i] = new SecondarySpriteTexture { name = textures[i].name ?? "", texture = textures[i].texture };
+            m_SecondaryTextures = copy;
+        }
+
         SecondarySpriteTexture[] SecondaryTextures
         {
             get
