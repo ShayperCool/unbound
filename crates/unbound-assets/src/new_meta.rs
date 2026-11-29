@@ -73,6 +73,17 @@ const STYLE_SHEET_IMPORTER: i64 = 12385;
 const UXML_IMPORTER: i64 = 13804;
 const THEME_STYLE_SHEET_IMPORTER: i64 = 12388;
 
+/// Built-in default-resources script file ID for a UI Toolkit file extension (`.uss`, `.tss`,
+/// `.uxml`), or `None` for any other extension.
+pub fn builtin_uitk_importer(ext: &str) -> Option<i64> {
+    match ext.to_ascii_lowercase().as_str() {
+        "uss" => Some(STYLE_SHEET_IMPORTER),
+        "tss" => Some(THEME_STYLE_SHEET_IMPORTER),
+        "uxml" => Some(UXML_IMPORTER),
+        _ => None,
+    }
+}
+
 /// The importer the Editor gives a new file or folder at `path`, or `None` when its extension's
 /// importer has not been measured (a `.meta` would be a guess).
 pub fn importer_for(path: &Path, is_dir: bool) -> Option<NewImporter> {

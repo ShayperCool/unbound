@@ -2699,8 +2699,13 @@ fn with_effective_importer(meta: &mut unbound_yaml::Value, effective: Option<(St
             for key in importers {
                 map.remove(&key);
             }
+            let kind = if guid.eq_ignore_ascii_case(unbound_assets::meta::BUILTIN_SCRIPT_GUID) {
+                0
+            } else {
+                3
+            };
             let section = format!(
-                "ScriptedImporter:\n  script: {{fileID: {file_id}, guid: {guid}, type: 3}}\n"
+                "ScriptedImporter:\n  script: {{fileID: {file_id}, guid: {guid}, type: {kind}}}\n"
             );
             if let Some(fresh) = unbound_yaml::parse_value(&section)
                 .ok()
@@ -2715,6 +2720,23 @@ fn with_effective_importer(meta: &mut unbound_yaml::Value, effective: Option<(St
             }
         }
     }
+}
+
+/// Built-in UI Toolkit ScriptedImporter script `(guid, file_id)` for `.uss`, `.tss`, `.uxml`
+/// assets on measured release families (Unity 6000.0: `tests/projects/importerpick`,
+/// `tests/projects/scenesave` `label-metas`, `tests/projects/uitkimporters`), unless the extension
+/// was rejected by a duplicate declaration.
+fn builtin_uitk_scripted_importer(s: &RuntimeState, file: &Path) -> Option<(String, i64)> {
+    if !s.new_meta_measured {
+        return None;
+    }
+    let ext = file.extension()?.to_str()?.to_ascii_lowercase();
+    let file_id = unbound_assets::new_meta::builtin_uitk_importer(&ext)?;
+    let registry = s.scripted_extensions.read().unwrap();
+    if registry.as_ref().is_some_and(|r| r.rejected.contains(&ext)) {
+        return None;
+    }
+    Some((unbound_assets::meta::BUILTIN_SCRIPT_GUID.to_string(), file_id))
 }
 
 /// The project's ScriptedImporters by their extensions, from the editor domain
@@ -2781,13 +2803,21 @@ fn set_scripted_importers(request: &str) -> Result<String> {
                 continue;
             };
             let ext = ext.to_ascii_lowercase();
-            let Some(declared) = registry.defaults.get(&ext) else {
+            let declared = registry.defaults.get(&ext).cloned().or_else(|| {
+                (s.new_meta_measured && !registry.rejected.contains(&ext))
+                    .then(|| {
+                        unbound_assets::new_meta::builtin_uitk_importer(&ext)
+                            .map(|id| (unbound_assets::meta::BUILTIN_SCRIPT_GUID.to_string(), id))
+                    })
+                    .flatten()
+            });
+            let Some(declared) = declared else {
                 continue;
             };
             if let Some(named) = unbound_assets::meta::scripted_importer_of(&asset.file)
                 .map(|(guid, file_id)| (guid.to_ascii_lowercase(), file_id))
                 && registry.loaded.contains(&named.0)
-                && named != *declared
+                && named != declared
                 && !unbound_assets::meta::has_importer_override(&asset.file)
             {
                 stale.push(asset.path.clone());
@@ -2862,7 +2892,9 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
         }
     }
     if !asset.is_folder {
-        with_effective_importer(&mut meta, effective_scripted_importer(s, &asset.file));
+        let effective = effective_scripted_importer(s, &asset.file)
+            .or_else(|| builtin_uitk_scripted_importer(s, &asset.file));
+        with_effective_importer(&mut meta, effective);
     }
     // The maps of SpeedTree 9 trees: the settings the trees give them, which the Editor saves into
     // their .meta files (the texture import reads the same).
@@ -4560,6 +4592,32 @@ mod tests {
         ] {
             assert!(!super::has_native_importer(ext), "{ext}");
         }
+        assert_eq!(
+            unbound_assets::new_meta::builtin_uitk_importer("uss"),
+            Some(12385)
+        );
+        assert_eq!(
+            unbound_assets::new_meta::builtin_uitk_importer("TSS"),
+            Some(12388)
+        );
+        assert_eq!(
+            unbound_assets::new_meta::builtin_uitk_importer("uxml"),
+            Some(13804)
+        );
+        assert_eq!(unbound_assets::new_meta::builtin_uitk_importer("txt"), None);
+
+        let mut guid_only = unbound_yaml::parse_value("fileFormatVersion: 2\nguid: 1\n").unwrap();
+        super::with_effective_importer(
+            &mut guid_only,
+            Some((unbound_assets::meta::BUILTIN_SCRIPT_GUID.into(), 12385)),
+        );
+        let uss_script = guid_only
+            .get("ScriptedImporter")
+            .unwrap()
+            .get("script")
+            .unwrap();
+        assert_eq!(uss_script.get("fileID").unwrap().as_str(), Some("12385"));
+        assert_eq!(uss_script.get("type").unwrap().as_str(), Some("0"));
     }
 
     /// The importer settings read for a file are its importer's: a section naming another
