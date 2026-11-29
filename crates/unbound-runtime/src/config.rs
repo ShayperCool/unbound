@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
-use unbound_compat::CompileMode;
+use unbound_compat::{CompileMode, MeasuredFamily};
 use unbound_host::ManagedRuntime;
 use unbound_project::{
     CodeOptimization, Project, assetdb::read_meta_guid, compile::CompileResponse,
@@ -741,7 +741,7 @@ fn project_tags(project: &Project) -> Vec<String> {
 
 /// The rendering layer names (TagManager's `m_RenderingLayers`; undefined layers empty).
 fn rendering_layers(project: &Project) -> Vec<String> {
-    let layers: Vec<String> =
+    let mut layers: Vec<String> =
         unbound_project::settings::read_tag_manager(&project.root, Some(project.version))
             .ok()
             .flatten()
@@ -757,10 +757,11 @@ fn rendering_layers(project: &Project) -> Vec<String> {
             })
             .unwrap_or_default();
     if layers.is_empty() {
-        vec!["Default".to_string()]
-    } else {
-        layers
+        layers.push("Default".to_string());
+    } else if project.version.measured_family() == Some(MeasuredFamily::Unity6000_0) {
+        layers[0] = "Default".to_string();
     }
+    layers
 }
 
 fn input_axes(project: &Project) -> Vec<Json> {
