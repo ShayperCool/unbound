@@ -50,7 +50,8 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'sorting-tab-field': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-tag-hash': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'nested-rendering-item': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'sorting-map': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'sorting-map': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'sorting-map-values': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -65,7 +66,7 @@ COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator',
               'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
               'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag',
               'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary', 'sorting-tab-field', 'tabbed-tag-hash',
-              'nested-rendering-item', 'sorting-map')
+              'nested-rendering-item', 'sorting-map', 'sorting-map-values')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -175,10 +176,11 @@ def assemble_editor_session(root, profile):
         if profile == 'nested-rendering-item':
             fixture = fixture.replace(b'  m_RenderingLayers:\n  - Default\n  - ~\n',
                                       b'  m_RenderingLayers: [Default, {name: [Wrong]}, After]\n', 1)
-        if profile == 'sorting-map':
+        if profile in ('sorting-map', 'sorting-map-values'):
+            sorting = (b'{name: Custom, uniqueID: 42}' if profile == 'sorting-map' else
+                       b'{first: {name: Other, uniqueID: 77}, unused: [One, Two], last: {name: Tail}}')
             fixture = fixture[:fixture.index(b'  m_SortingLayers:\n')] + (
-                b'  m_SortingLayers: {name: Custom, uniqueID: 42}\n'
-                b'  m_RenderingLayers: [Default, Extra]\n'
+                b'  m_SortingLayers: ' + sorting + b'\n  m_RenderingLayers: [Default, Extra]\n'
             )
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
