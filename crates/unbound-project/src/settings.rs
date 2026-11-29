@@ -338,24 +338,29 @@ impl Settings {
 }
 
 fn first_document(path: &Path) -> Result<Option<Document>> {
-    first_document_with(path, unbound_yaml::reads::read_documents)
+    first_document_from(path, unbound_yaml::reads::read_documents(path))
 }
 
 /// Read the same TagManager document for startup registries and settings diagnostics.
 pub fn read_tag_manager(project: &Path, version: Option<UnityVersion>) -> Result<Option<Document>> {
     let path = project.join("ProjectSettings/TagManager.asset");
+    first_document_from(&path, read_tag_manager_documents(&path, version))
+}
+
+/// Read all serialized TagManager documents using the project's release.
+pub fn read_tag_manager_documents(
+    path: &Path,
+    version: Option<UnityVersion>,
+) -> Result<Vec<Document>> {
     if version.and_then(|version| version.measured_family()) == Some(MeasuredFamily::Unity6000_0) {
-        first_document_with(&path, unbound_yaml::reads::read_tag_manager_documents)
+        unbound_yaml::reads::read_tag_manager_documents(path)
     } else {
-        first_document(&path)
+        unbound_yaml::reads::read_documents(path)
     }
 }
 
-fn first_document_with(
-    path: &Path,
-    read: fn(&Path) -> Result<Vec<Document>>,
-) -> Result<Option<Document>> {
-    let docs = match read(path) {
+fn first_document_from(path: &Path, documents: Result<Vec<Document>>) -> Result<Option<Document>> {
+    let docs = match documents {
         Ok(docs) => docs,
         Err(error) if error.is::<std::io::Error>() => return Ok(None),
         Err(error) => return Err(error).with_context(|| path.display().to_string()),

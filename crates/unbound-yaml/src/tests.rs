@@ -138,12 +138,12 @@ fn ordinary_documents_skip_comments_in_flow_and_below_block_indentation() {
 }
 
 #[test]
-fn tag_manager_reads_literal_names_and_emitted_hash_continuations() {
+fn tag_manager_reads_literal_names_and_indented_hash_continuations() {
     let first = "a".repeat(76);
     let second = "b".repeat(77);
     let edge = "c".repeat(75);
     let text = format!(
-        "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  - Ordinary\n   # layout\n    # another comment\n  - '{first}\n\n    #quoted'\n  - {first}\n    {second}\n    #tail\n  - {edge}\n    # width\n  - {first}\n\n    # separated\n  layers: [null, ~]\n"
+        "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  - Ordinary\n   # layout\n  - Short\n    # explanatory note\n  - '{first}\n\n    #quoted'\n  - {first}\n    {second}\n    #tail\n  - {edge}\n    # width\n  - Shorter\n     # deeper\n  layers: [null, ~]\n  m_SortingLayers:\n  - name: Sort\n     #layer\n    uniqueID: 42\n"
     );
     let documents = super::parse_documents_with(&text, true).unwrap();
     let body = &documents[0].body;
@@ -152,11 +152,18 @@ fn tag_manager_reads_literal_names_and_emitted_hash_continuations() {
     assert_eq!(tags[1].as_str(), Some("~"));
     assert_eq!(tags[2], Value::Null);
     assert_eq!(tags[3].as_str(), Some("Ordinary"));
-    assert_eq!(tags[4], Value::Scalar(format!("{first}\n#quoted")));
-    assert_eq!(tags[5], Value::Scalar(format!("{first} {second} #tail")));
-    assert_eq!(tags[6].as_str(), Some(edge.as_str()));
-    assert_eq!(tags[7].as_str(), Some(first.as_str()));
+    assert_eq!(tags[4].as_str(), Some("Short # explanatory note"));
+    assert_eq!(tags[5], Value::Scalar(format!("{first}\n#quoted")));
+    assert_eq!(tags[6], Value::Scalar(format!("{first} {second} #tail")));
+    assert_eq!(tags[7], Value::Scalar(format!("{edge} # width")));
+    assert_eq!(tags[8].as_str(), Some("Shorter # deeper"));
     assert_eq!(body.get("layers").unwrap().as_seq().unwrap(), &tags[..2]);
+    let sorting = body.get("m_SortingLayers").unwrap().as_seq().unwrap();
+    assert_eq!(
+        sorting[0].get("name").unwrap().as_str(),
+        Some("Sort #layer")
+    );
+    assert_eq!(sorting[0].get("uniqueID").unwrap().as_i64(), Some(42));
 }
 
 #[test]

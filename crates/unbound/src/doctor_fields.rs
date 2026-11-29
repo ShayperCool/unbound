@@ -176,12 +176,13 @@ fn add_unread(
 /// images, audio and models are left to their importers. A recognized but unreadable file is an
 /// explicit scan failure, including binary files without the type trees needed for a field audit.
 pub(super) fn read_documents(path: &std::path::Path) -> Option<Result<Vec<Document>>> {
-    read_with(path, false, &mut |_, _| {})
+    read_with(path, false, None, &mut |_, _| {})
 }
 
 fn read_with(
     path: &std::path::Path,
     prepare: bool,
+    tag_manager_version: Option<unbound_compat::UnityVersion>,
     observe: &mut dyn FnMut(&mut Document, &str),
 ) -> Option<Result<Vec<Document>>> {
     use std::io::Read;
@@ -217,6 +218,9 @@ fn read_with(
         return None;
     }
     Some((|| {
+        if yaml && let Some(version) = tag_manager_version {
+            return unbound_project::settings::read_tag_manager_documents(path, Some(version));
+        }
         let bytes = std::fs::read(path)?;
         let mut documents = if yaml {
             unbound_yaml::parse_documents(std::str::from_utf8(&bytes).context("YAML encoding")?)?
@@ -258,7 +262,7 @@ pub(super) fn report(
     for asset in assets {
         let mut original = Vec::new();
         let mut native_reads = Vec::new();
-        let Some(input) = read_with(&asset.file, true, &mut |doc, file_guid| {
+        let Some(input) = read_with(&asset.file, true, None, &mut |doc, file_guid| {
             let reads = unbound_yaml::reads::FieldReads::default();
             reads.track(&mut doc.body);
             original.push(doc.clone());
@@ -351,8 +355,15 @@ impl SettingsReports {
     }
 }
 
-fn read_settings_documents(path: &std::path::Path) -> Result<Vec<Document>> {
-    if let Some(documents) = read_documents(path) {
+fn read_settings_documents(
+    path: &std::path::Path,
+    version: Option<unbound_compat::UnityVersion>,
+) -> Result<Vec<Document>> {
+    let tag_manager_version = version.filter(|_| {
+        path.file_name()
+            .is_some_and(|name| name == "TagManager.asset")
+    });
+    if let Some(documents) = read_with(path, false, tag_manager_version, &mut |_, _| {}) {
         return documents;
     }
     // Some package-owned project settings use JSON despite the .asset extension. They have no
@@ -481,7 +492,7 @@ pub(super) fn settings_report(
             continue;
         }
         let asset = format!("ProjectSettings/{}", file.file_name().to_string_lossy());
-        let documents = match read_settings_documents(&path) {
+        let documents = match read_settings_documents(&path, Some(project.version)) {
             Ok(docs) if !docs.is_empty() => docs,
             input => {
                 settings
@@ -685,7 +696,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let doc = read_settings_documents(&path).unwrap().remove(0);
+        let doc = read_settings_documents(&path, None).unwrap().remove(0);
         let mut fields = BTreeMap::new();
         add_unread(
             &doc,
