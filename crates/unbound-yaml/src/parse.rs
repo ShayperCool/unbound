@@ -576,14 +576,30 @@ fn tabbed_block_header(header: &str) -> Option<(usize, bool)> {
         }
         match bytes.get(at).copied() {
             None => return Some((slots, true)),
-            Some(quote @ (b'\'' | b'"')) => match read_quoted(header, at, quote, true) {
-                Ok((_, end)) => at = end,
-                Err(_) => break,
+            Some(quote @ (b'\'' | b'"')) => match quoted_token_end(bytes, at + 1, quote) {
+                Some(end) => at = end,
+                None => break,
             },
             _ => {}
         }
     }
     Some((slots, !has_tab))
+}
+
+// Header recovery only needs the closing delimiter. It never decodes the token.
+fn quoted_token_end(bytes: &[u8], mut at: usize, quote: u8) -> Option<usize> {
+    while let Some(byte) = bytes.get(at).copied() {
+        if (quote == b'"' && byte == b'\\')
+            || (quote == b'\'' && byte == quote && bytes.get(at + 1) == Some(&quote))
+        {
+            at += 2;
+        } else if byte == quote {
+            return Some(at + 1);
+        } else {
+            at += 1;
+        }
+    }
+    None
 }
 
 fn starts_block_map(content: &str, tab_separator: bool) -> bool {
