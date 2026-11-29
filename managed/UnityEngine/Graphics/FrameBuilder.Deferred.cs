@@ -397,7 +397,8 @@ namespace Unbound.Runtime
             {
                 var placement = probe.Drawn;
                 var box = placement.Bounds;
-                DrawReflection(quadMesh, quadModel, overMaterial, probe.texture ?? ReflectionProbe.Black, probe.textureHDRDecodeValues,
+                var tex = ReferenceEquals(probe, ReflectionProbe.s_Rendering) ? ReflectionProbe.Black : probe.texture ?? ReflectionProbe.Black;
+                DrawReflection(quadMesh, quadModel, overMaterial, tex, probe.textureHDRDecodeValues,
                     box.min, box.max, placement.Position, placement.BoxProjection, Mathf.Max(placement.BlendDistance, 1e-4f));
             }
         }

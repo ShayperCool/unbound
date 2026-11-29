@@ -22,6 +22,12 @@ namespace UnityEngine
         static int s_NextRenderId;
         static Camera s_Camera;
         static Cubemap s_Black;
+        /// <summary>The realtime probe currently rendering its faces: draws bind
+        /// <see cref="Black"/> for it during its own capture so a probe does not sample its own
+        /// previous cube or fall back to the default skybox reflection (measured:
+        /// tests/projects/urprealtimeprobe every_frame.* and tests/projects/builtinfx
+        /// probe_own_target_*).</summary>
+        internal static ReflectionProbe s_Rendering;
 
         /// <summary>The cube a realtime probe renders into (made by its first render).</summary>
         public RenderTexture realtimeTexture { get => m_RealtimeTexture; set => m_RealtimeTexture = value; }
@@ -145,11 +151,12 @@ namespace UnityEngine
             if (target == null)
             {
                 int size = Mathf.Clamp(Mathf.NextPowerOfTwo(m_Resolution), 16, 2048);
-                if (m_RealtimeTexture == null || m_RealtimeTexture.width != size)
+                var format = m_Hdr ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.ARGB32;
+                if (m_RealtimeTexture == null || m_RealtimeTexture.width != size || m_RealtimeTexture.format != format)
                 {
                     if (m_RealtimeTexture != null) Object.DestroyImmediate(m_RealtimeTexture);
                     using (ObjectRegistry.AsAssets())
-                        m_RealtimeTexture = new RenderTexture(size, size, 16, m_Hdr ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.ARGB32)
+                        m_RealtimeTexture = new RenderTexture(size, size, 16, format)
                         {
                             dimension = TextureDimension.Cube,
                             useMipMap = true,
@@ -181,7 +188,10 @@ namespace UnityEngine
             camera.allowHDR = m_Hdr;
             camera.allowMSAA = false;
             camera.cameraType = CameraType.Reflection;
-            FrameBuilder.RenderCubeFaces(camera, transform.position, target, 63);
+            var previousRendering = s_Rendering;
+            s_Rendering = this;
+            try { FrameBuilder.RenderCubeFaces(camera, transform.position, target, 63); }
+            finally { s_Rendering = previousRendering; }
             ConvolveRealtime(target);
         }
     }

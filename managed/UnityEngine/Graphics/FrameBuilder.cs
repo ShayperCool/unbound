@@ -518,7 +518,7 @@ namespace Unbound.Runtime
             else GfxStream.BeginOffscreenFrame(QualitySettings.activeColorSpace);
             EmitLightingGlobals();
             EmitFrameGlobals();
-            if (GraphicsSettings.currentRenderPipeline == null) ReflectionProbe.UpdateRealtime();
+            ReflectionProbe.UpdateRealtime();
 
             var cameras = Camera.CollectActive();
             // The Editor's Game view shows Display 1: screen cameras of other displays do not
