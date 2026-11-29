@@ -148,6 +148,7 @@ namespace UnityEngine.Tests
                 UnityEngine.Rendering.GraphicsSettings.Unsubscribe(hostSrpHandler);
                 UnityEngine.Rendering.GraphicsSettings.Unsubscribe(hostProbeSrpHandler);
                 Assert.Equal(0, SessionState.GetInt("q861.domain1.runs", 0));
+                Assert.False(PostprocessBuildPlayer.GetProjectBootConfigKeyValue("domain1-key", out _));
                 Assert.DoesNotContain(UnityEditor.MPE.ChannelService.s_Handlers.Values, list => list.Count > 0);
                 Assert.Null(PlayerLoopDriver.CurrentLoop.subSystemList?.FirstOrDefault().updateDelegate);
                 Assert.False(DragAndDrop.HasHandler(DragAndDropWindowTarget.sceneView));
@@ -571,6 +572,9 @@ public static class StartupHolder
             var muteDel = Delegate.CreateDelegate(muteEvt.EventHandlerType, muteCb.Target, muteCb.Method);
             muteEvt.GetAddMethod(true).Invoke(null, new object[] { muteDel });
         }
+        var pbpType = typeof(EditorUtility).Assembly.GetType(""UnityEditor.PostprocessBuildPlayer"");
+        pbpType?.GetMethod(""AddProjectBootConfigKeyValue"", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+            ?.Invoke(null, new object[] { ""domain1-key"", ""1"" });
         RemoteSettings.Completed += OnRemoteCompleted;
         CustomRenderTextureManager.textureLoaded += OnCustomTexLoaded;
         UnityEditor.Lightmapping.SetAdditionalBakeDelegate(OnAdditionalBake);

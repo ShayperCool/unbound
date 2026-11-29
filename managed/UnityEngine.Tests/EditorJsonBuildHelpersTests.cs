@@ -171,7 +171,7 @@ namespace UnityEngine.Tests
                 Assert.Equal("/Root/Child", EditorUtility.GetTransformPath(child.transform));
                 Assert.Equal("", EditorUtility.GetHierarchyPath(null));
                 Assert.Equal("/Root/Child", EditorUtility.GetHierarchyPath(child, includeScene: false));
-                var expectedScenePrefix = string.IsNullOrEmpty(root.scene.name) ? "Unsaved Scene" : root.scene.name;
+                var expectedScenePrefix = root.scene.name == string.Empty ? "Unsaved Scene" : (root.scene.name ?? "");
                 Assert.Equal(expectedScenePrefix + "/Root/Child", EditorUtility.GetHierarchyPath(child, includeScene: true));
             }
             finally
@@ -220,6 +220,7 @@ namespace UnityEngine.Tests
             int pbp = StubHits("UnityEditor.PostprocessBuildPlayer.GetStreamingAssetsBundleManifestPath");
             int ebs = StubHits("UnityEditor.EditorBuildSettings.SceneListChanged");
             int eu = StubHits("UnityEditor.EditorUtility.GetInvalidFilenameChars");
+            int euMuteEvt = StubHits("UnityEditor.EditorUtility.onAudioMasterMuteWasUpdated");
 
             Assert.Null(Json.Deserialize("{}"));
             Assert.Equal(deser + 1, StubHits("UnityEditor.Json.Deserialize"));
@@ -233,6 +234,10 @@ namespace UnityEngine.Tests
             Assert.Equal(ebs + 1, StubHits("UnityEditor.EditorBuildSettings.SceneListChanged"));
             Assert.Null(EditorUtility.GetInvalidFilenameChars());
             Assert.Equal(eu + 1, StubHits("UnityEditor.EditorUtility.GetInvalidFilenameChars"));
+            EditorUtility.AudioMasterMuteWasUpdated noop = _ => { };
+            EditorUtility.onAudioMasterMuteWasUpdated += noop;
+            EditorUtility.onAudioMasterMuteWasUpdated -= noop;
+            Assert.Equal(euMuteEvt + 1, StubHits("UnityEditor.EditorUtility.onAudioMasterMuteWasUpdated"));
         }
     }
 }

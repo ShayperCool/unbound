@@ -282,6 +282,7 @@ namespace UnityEditor
             CustomEditorAttributes.ClearForDomainReload();
             ImportedPrefabDocuments.ClearCache();
             EditorUtility.ClearTypeCaches();
+            PostprocessBuildPlayer.ClearForDomainReload();
             EditorSession.ClearDomainCaches();
             HierarchyPostprocessing.ClearDomainCaches();
             CompilationPipeline.ClearDomainCaches();
