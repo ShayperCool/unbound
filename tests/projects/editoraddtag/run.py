@@ -235,9 +235,14 @@ def assemble_editor_session(root, profile):
             )
             if profile == 'tabbed-block-boundary':
                 names = names.replace(b'    Body\n', b'    Body\n\n', 1)
-            if profile == 'tabbed-block-compact-map':
-                names = names.replace(b'| # Marker:', b'| # Mark: er:', 1)
-            fixture = fixture.replace(b'  - ~\n', names, 1)
+                sorting = fixture.index(b'  m_SortingLayers:')
+                rendering = fixture.index(b'  m_RenderingLayers:')
+                rendering_field = b'  m_RenderingLayers:\n  - Default\n' + names
+                fixture = fixture[:sorting] + rendering_field + fixture[sorting:rendering]
+            else:
+                if profile == 'tabbed-block-compact-map':
+                    names = names.replace(b'| # Marker:\tcomment', b'| # Mark: er:\tcomment: More', 1)
+                fixture = fixture.replace(b'  - ~\n', names, 1)
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
