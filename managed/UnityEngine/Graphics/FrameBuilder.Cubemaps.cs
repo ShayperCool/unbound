@@ -35,6 +35,7 @@ namespace Unbound.Runtime
             var descriptor = new RenderTextureDescriptor(size, size, cube.graphicsFormat, 24);
             var face = RenderTexture.GetTemporary(descriptor);
             var state = camera.SaveRenderState();
+            var stream = GfxStream.Current;
             var previousCamera = Camera.current;
             var active = RenderTexture.active;
             bool inverted = GL.invertCulling;
@@ -82,6 +83,7 @@ namespace Unbound.Runtime
                 if (borrowed) s_CubeCamera.Clear();
                 Halos.CubeFaces--;
                 GL.invertCulling = inverted;
+                GfxStream.Restore(stream);
                 RenderTexture.active = active;
                 camera.RestoreRenderState(state);
                 Camera.Internal_SetCurrent(previousCamera);

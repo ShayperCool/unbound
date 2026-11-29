@@ -446,12 +446,45 @@ namespace UnityEngine.Tests
                 };
                 GraphicsSettings.defaultRenderPipeline = asset;
 
+                // Baseline stream state with normal (non-cube-face) flags.
+                var baseView = Matrix4x4.Translate(new Vector3(1f, 2f, 3f));
+                var baseProj = Matrix4x4.Ortho(-1f, 1f, -1f, 1f, 0.1f, 10f);
+                Unbound.Runtime.GfxStream.Camera(baseView, baseProj, 0u);
+
+                // Caller GL.invertCulling == false: RenderToCubemap must not leak CameraInvertCulling.
+                GL.invertCulling = false;
+                Assert.True(outerCam.RenderToCubemap(rt1, 1));
+                Assert.True(ranOuter);
+                Assert.True(ranInner);
+                Assert.False(GL.invertCulling);
+                Assert.False(outerCam.m_CubeFaceCamera);
+                Assert.Equal(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+                Assert.Equal(baseView, Unbound.Runtime.GfxStream.Current.View);
+                Assert.Equal(baseProj, Unbound.Runtime.GfxStream.Current.Projection);
+
+                // Caller GL.invertCulling == true: stream flags and GL.invertCulling both restored cleanly.
+                ranOuter = false;
+                ranInner = false;
                 GL.invertCulling = true;
                 Assert.True(outerCam.RenderToCubemap(rt1, 1));
                 Assert.True(ranOuter);
                 Assert.True(ranInner);
                 Assert.True(GL.invertCulling);
                 Assert.False(outerCam.m_CubeFaceCamera);
+                Assert.Equal(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+                Assert.Equal(baseView, Unbound.Runtime.GfxStream.Current.View);
+                Assert.Equal(baseProj, Unbound.Runtime.GfxStream.Current.Projection);
+
+                // Non-cube-face CommandBuffer matrix updates (e.g. built-in point-light shadow cube
+                // LightEvent.BeforeShadowMapPass) must preserve existing CameraInvertCulling on GfxStream.
+                GL.invertCulling = false;
+                Unbound.Runtime.GfxStream.Camera(baseView, baseProj, Unbound.Runtime.GfxStream.CameraInvertCulling);
+                var shadowCmd = new CommandBuffer();
+                shadowCmd.SetViewProjectionMatrices(lightView, lightProj);
+                shadowCmd.Execute(new CommandBuffer.Context { Camera = outerCam });
+                shadowCmd.Release();
+                Assert.NotEqual(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+                Unbound.Runtime.GfxStream.Camera(baseView, baseProj, 0u);
             }
             finally
             {

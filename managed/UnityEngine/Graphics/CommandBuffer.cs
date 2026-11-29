@@ -457,9 +457,13 @@ namespace UnityEngine.Rendering
 
         public void DisableScissorRect() => Add(c => GfxStream.Scissor(null), 4);
 
-        static uint CameraMatrixFlags(Context c, in Matrix4x4 view) =>
-            (GfxStream.Current.Flags & ~GfxStream.CameraInvertCulling)
-            | Camera.CubeFaceInvertFlag(ScriptableRenderContext.CurrentCamera ?? c.Camera, view);
+        static uint CameraMatrixFlags(Context c, in Matrix4x4 view)
+        {
+            var cam = ScriptableRenderContext.CurrentCamera ?? c.Camera;
+            if (cam == null || !cam.m_CubeFaceCamera) return GfxStream.Current.Flags;
+            return (GfxStream.Current.Flags & ~GfxStream.CameraInvertCulling)
+                | Camera.CubeFaceInvertFlag(cam, view);
+        }
 
         public void SetViewProjectionMatrices(Matrix4x4 view, Matrix4x4 proj) => Add(c => GfxStream.Camera(view, proj, CameraMatrixFlags(c, view)), 136);
         public void SetViewMatrix(Matrix4x4 view) => Add(c => GfxStream.Camera(view, GfxStream.Current.Projection, CameraMatrixFlags(c, view)), 136);
