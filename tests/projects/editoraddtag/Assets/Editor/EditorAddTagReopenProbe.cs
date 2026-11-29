@@ -79,6 +79,8 @@ public static class EditorAddTagReopenProbe
             case "quoted-tab-key":
             case "tabbed-block-scalar":
             case "tabbed-block-scalar-body":
+            case "tabbed-block-boundary":
+            case "tabbed-block-compact-map":
             case "flow-boundaries": RecordSettingsEdits(); break;
             case "sorting-default-removal": RecordSortingDefaultRemoval(); break;
         }
