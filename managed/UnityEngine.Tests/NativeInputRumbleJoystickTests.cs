@@ -138,11 +138,17 @@ namespace UnityEngine.Tests
                 Assert.Equal(-1, SendRumble(padDeviceId, 0.5f, 0.5f));
                 Assert.Equal(2, calls.Count);
 
-                // On an unmeasured release family, RMBL stays gated and fails without calling native rumble.
+                // On an unmeasured release family, RMBL stays gated and fails without calling native rumble,
+                // emitting the ignored diagnostic only when a reported SDL gamepad matches deviceId.
                 accept = true;
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
-                    Assert.Equal(-1, SendRumble(padDeviceId, 0.5f, 0.5f));
+                    Stubs.Forget("NativeInput.DualMotorRumble");
+                    var unknownLogs = CaptureLogs(() => Assert.Equal(-1, SendRumble(9999, 0.5f, 0.5f)));
+                    Assert.DoesNotContain(unknownLogs, l => l.Contains("NativeInput.DualMotorRumble"));
+
+                    var padLogs = CaptureLogs(() => Assert.Equal(-1, SendRumble(padDeviceId, 0.5f, 0.5f)));
+                    Assert.Contains(padLogs, l => l.Contains("NativeInput.DualMotorRumble"));
                     Assert.Equal(2, calls.Count);
                 }
 
@@ -296,12 +302,34 @@ namespace UnityEngine.Tests
                 var stick = MakeStick(10);
                 Gamepads.Attached.Add(stick);
                 Gamepads.Added.Add(stick);
-                NativeInput.GamepadEvents(0.1);
-                Gamepads.Added.Clear();
-                NativeInput.Update(NativeInputUpdateType.Dynamic);
+                var logs = CaptureLogs(() =>
+                {
+                    NativeInput.GamepadEvents(0.1);
+                    Gamepads.Added.Clear();
+                    NativeInput.Update(NativeInputUpdateType.Dynamic);
+                });
 
                 Assert.Equal(-1, stickDeviceId);
+                Assert.Contains(logs, l => l.Contains("joystick") && l.Contains("not reported"));
             });
+        }
+
+        sealed class ListLogHandler : ILogHandler
+        {
+            public readonly List<string> Lines = new List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Lines.Add(args == null || args.Length == 0 ? format : string.Format(format, args));
+            public void LogException(Exception exception, Object context) => Lines.Add(exception.ToString());
+        }
+
+        static List<string> CaptureLogs(Action action)
+        {
+            var prev = Debug.unityLogger.logHandler;
+            var capture = new ListLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            try { action(); }
+            finally { Debug.unityLogger.logHandler = prev; }
+            return capture.Lines;
         }
 
         [Fact]
