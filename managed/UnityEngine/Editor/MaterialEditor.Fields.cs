@@ -1208,12 +1208,8 @@ namespace UnityEditor
             if (shader != null && prop != null && prop.name != null)
             {
                 int idx = shader.FindPropertyIndex(prop.name);
-                if (idx >= 0)
-                {
-                    var attrs = shader.GetPropertyAttributes(idx);
-                    if (attrs != null && attrs.Length > 0)
-                        Stubs.Ignored("UnityEditor.MaterialEditor.ShaderProperty.MaterialPropertyDrawer", "Custom MaterialPropertyDrawer OnGUI is not implemented yet");
-                }
+                if (idx >= 0 && shader.HasPropertyAttributes(idx))
+                    Stubs.Ignored("UnityEditor.MaterialEditor.ShaderProperty.MaterialPropertyDrawer", "Custom MaterialPropertyDrawer OnGUI is not implemented yet");
             }
             DefaultShaderPropertyInternal(position, prop, label);
         }
@@ -1457,7 +1453,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.MaterialEditor.EnableInstancingField");
                 return default;
             }
-            if (m_Shader == null || !ShaderUtil.HasInstancing(m_Shader))
+            if (!ShaderUtil.HasInstancing(m_Shader))
                 return false;
             Rect r = GetControlRectForSingleLine();
             EnableInstancingField(r);
@@ -1493,7 +1489,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.MaterialEditor.IsInstancingEnabled");
                 return default;
             }
-            return m_Shader != null && ShaderUtil.HasInstancing(m_Shader) && ((Material)targets[0]).enableInstancing;
+            return ShaderUtil.HasInstancing(m_Shader) && ((Material)targets[0]).enableInstancing;
         }
 
         [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
@@ -1705,8 +1701,18 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.MaterialEditor.PropertiesGUI");
                 return default;
             }
-            if (!firstInspectedEditor && VersionControlSettings.ChoosesProvider)
-                Stubs.Ignored("UnityEditor.PropertyEditor.VersionControlBar", "Version control status bar is not rendered");
+            if (!firstInspectedEditor)
+            {
+                var style = GUILayoutUtility.topLevel.style;
+                EditorGUILayout.EndVertical();
+
+                bool wasGUIEnabled = GUI.enabled;
+                GUI.enabled = true;
+                if (VersionControlSettings.ChoosesProvider)
+                    Stubs.Ignored("UnityEditor.PropertyEditor.VersionControlBar", "Version control status bar is not rendered");
+                GUI.enabled = wasGUIEnabled;
+                EditorGUILayout.BeginVertical(style);
+            }
 
             var eventType = Event.current.type;
             bool isRunningCommand = eventType == EventType.ExecuteCommand || eventType == EventType.ValidateCommand;
@@ -1718,6 +1724,9 @@ namespace UnityEditor
 
             EditorGUI.BeginChangeCheck();
             MaterialProperty[] props = GetMaterialProperties(targets);
+
+            if (AnimationMode.InAnimationMode())
+                Stubs.Ignored("UnityEditor.MaterialEditor.PropertiesGUI.AnimationMode", "Material animation recording in PropertiesGUI is not implemented yet");
 
             bool wasEnabled = GUI.enabled;
             if (!isRunningCommand)

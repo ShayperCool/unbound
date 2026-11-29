@@ -1304,6 +1304,18 @@ fn instancing_is_read_from_pragmas_and_surface_options() {
         instancing("#pragma surface surf Lambert noinstancing\n", true),
         Some(false)
     );
+    assert_eq!(
+        instancing("# pragma surface surf Lambert noinstancing\n", true),
+        Some(false)
+    );
+    assert_eq!(
+        surface_options("#pragma surface surf Lambert noinstancing // off\n"),
+        vec!["noinstancing"]
+    );
+    assert_eq!(
+        instancing("#pragma surface surf Lambert noinstancing // off\n", true),
+        Some(false)
+    );
 }
 
 /// A shader the device runs none of the SubShaders of has SubShaders not known, with or without

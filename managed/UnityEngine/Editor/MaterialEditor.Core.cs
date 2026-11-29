@@ -450,12 +450,8 @@ namespace UnityEditor
             if (shader != null && prop != null && prop.name != null)
             {
                 int idx = shader.FindPropertyIndex(prop.name);
-                if (idx >= 0)
-                {
-                    var attrs = shader.GetPropertyAttributes(idx);
-                    if (attrs != null && attrs.Length > 0)
-                        Stubs.Ignored("UnityEditor.MaterialEditor.GetPropertyHeight.MaterialPropertyDrawer", "Custom MaterialPropertyDrawer heights are not implemented yet");
-                }
+                if (idx >= 0 && shader.HasPropertyAttributes(idx))
+                    Stubs.Ignored("UnityEditor.MaterialEditor.GetPropertyHeight.MaterialPropertyDrawer", "Custom MaterialPropertyDrawer heights are not implemented yet");
             }
             return GetDefaultPropertyHeight(prop);
         }
@@ -630,8 +626,7 @@ namespace UnityEditor
             int count = shader.GetPropertyCount();
             for (int i = 0; i < count; i++)
             {
-                var attrs = shader.GetPropertyAttributes(i);
-                if (attrs != null && attrs.Length > 0)
+                if (shader.HasPropertyAttributes(i))
                 {
                     Stubs.Ignored("UnityEditor.MaterialEditor.ApplyMaterialPropertyDrawers.MaterialPropertyDrawer", "Custom MaterialPropertyDrawer.Apply is not implemented yet");
                     break;

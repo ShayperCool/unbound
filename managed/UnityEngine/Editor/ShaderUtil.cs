@@ -205,6 +205,7 @@ namespace UnityEditor
             shader.m_Properties.Clear();
             shader.m_Properties.AddRange(ShaderLab.Properties(source));
             ShaderLab.Editors(source, shader);
+            shader.m_SourceInstancing = ShaderLab.HasInstancing(source);
             shader.PropertiesChanged();
             Shader.Register(shader);
         }

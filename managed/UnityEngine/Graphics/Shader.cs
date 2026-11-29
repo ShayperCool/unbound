@@ -637,6 +637,8 @@ namespace UnityEngine
 
         public string[] GetPropertyAttributes(int propertyIndex) => (string[])Property(propertyIndex).Attributes.Clone();
 
+        internal bool HasPropertyAttributes(int propertyIndex) => Property(propertyIndex).Attributes.Length > 0;
+
         public float GetPropertyDefaultFloatValue(int propertyIndex) => Property(propertyIndex).DefaultValue.x;
 
         public Vector4 GetPropertyDefaultVectorValue(int propertyIndex) => Property(propertyIndex).DefaultValue;

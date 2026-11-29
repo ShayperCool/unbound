@@ -199,17 +199,36 @@ namespace Unbound.Runtime
             shader.m_PipelineEditors.Clear();
             foreach (Match m in s_PipelineEditor.Matches(source))
                 shader.m_PipelineEditors.Add((m.Groups[1].Value, m.Groups[2].Value));
-            shader.m_SourceInstancing = HasInstancing(source);
         }
 
-        /// <summary>Whether ShaderLab source declares GPU instancing (`#pragma multi_compile_instancing`
-        /// or `#pragma surface ...` without `noinstancing`). Returns null if `#include_with_pragmas` is
-        /// present without a direct instancing pragma.</summary>
+        static readonly Regex s_BlockComment = new Regex(@"/\*.*?\*/", RegexOptions.Singleline | RegexOptions.Compiled);
+        static readonly Regex s_LineComment = new Regex(@"//[^\n]*", RegexOptions.Compiled);
+        static readonly Regex s_SubShaderDecl = new Regex(@"\bSubShader\b", RegexOptions.Compiled);
+        static readonly Regex s_UsePassDecl = new Regex(@"\bUsePass\b", RegexOptions.Compiled);
+        static readonly Regex s_FallbackDecl = new Regex(@"\bFallback\s+""[^""]+""", RegexOptions.Compiled);
+        static readonly Regex s_RenderPipelineTag = new Regex(@"""RenderPipeline""\s*=", RegexOptions.Compiled);
+        static readonly Regex s_LodDecl = new Regex(@"\bLOD\s+\d+", RegexOptions.Compiled);
+
+        /// <summary>Whether simple single-SubShader in-memory ShaderLab source declares GPU instancing
+        /// (<c>#pragma multi_compile_instancing</c> or <c>#pragma surface ...</c> without <c>noinstancing</c>).
+        /// Returns null (so <see cref="UnityEngine.Shader.HasInstancingPass"/> emits <c>Stubs.Ignored</c>)
+        /// when the source uses constructs requiring full SubShader/pass resolution (<c>UsePass</c>,
+        /// <c>Fallback "..."</c>, multiple <c>SubShader</c> blocks, <c>RenderPipeline</c>, <c>LOD</c>,
+        /// <c>#pragma exclude_renderers</c>/<c>only_renderers</c>, or <c>#include_with_pragmas</c>).</summary>
         internal static bool? HasInstancing(string source)
         {
             if (string.IsNullOrEmpty(source)) return false;
+            string stripped = s_LineComment.Replace(s_BlockComment.Replace(source, " "), "");
+            if (s_SubShaderDecl.Matches(stripped).Count > 1
+                || s_UsePassDecl.IsMatch(stripped)
+                || s_FallbackDecl.IsMatch(stripped)
+                || s_RenderPipelineTag.IsMatch(stripped)
+                || s_LodDecl.IsMatch(stripped))
+                return null;
+
             bool sawIncludeWithPragmas = false;
-            using var reader = new System.IO.StringReader(source);
+            bool hasInstancing = false;
+            using var reader = new System.IO.StringReader(stripped);
             string line;
             while ((line = reader.ReadLine()) != null)
             {
@@ -223,19 +242,22 @@ namespace Unbound.Runtime
                 }
                 else if (parts[0] == "pragma" && parts.Length >= 2)
                 {
-                    if (parts[1] == "multi_compile_instancing") return true;
-                    if (parts[1] == "surface")
+                    if (parts[1] == "exclude_renderers" || parts[1] == "only_renderers")
+                        return null;
+                    if (parts[1] == "multi_compile_instancing")
+                    {
+                        hasInstancing = true;
+                    }
+                    else if (parts[1] == "surface")
                     {
                         bool noInstancing = false;
                         for (int i = 4; i < parts.Length; i++)
-                        {
-                            if (parts[i].StartsWith("//", StringComparison.Ordinal)) break;
                             if (parts[i] == "noinstancing") { noInstancing = true; break; }
-                        }
-                        if (!noInstancing) return true;
+                        if (!noInstancing) hasInstancing = true;
                     }
                 }
             }
+            if (hasInstancing) return true;
             return sawIncludeWithPragmas ? null : false;
         }
 
