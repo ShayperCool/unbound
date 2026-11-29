@@ -475,7 +475,7 @@ namespace Unbound.Runtime
                 var scene = SceneRegistry.Get(t.m_GameObject.m_Scene);
                 if (scene == null) return;
                 scene.Roots.Remove(t.m_GameObject);
-                index = index < 0 || index > scene.Roots.Count ? scene.Roots.Count : index;
+                index = Math.Clamp(index, 0, scene.Roots.Count);
                 scene.Roots.Insert(index, t.m_GameObject);
             }
             t.OnHierarchyChanged();

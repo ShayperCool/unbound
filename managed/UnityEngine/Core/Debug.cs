@@ -289,19 +289,8 @@ namespace UnityEngine
         internal static void LogPlayerBuildError(string message, string file, int line, int column) =>
             LogWithoutStacktrace(LogType.Error, message);
 
-        static void LogWithoutStacktrace(LogType logType, string message)
-        {
-            var text = message ?? "";
-            if (unityLogger.logHandler is DebugLogHandler handler)
-            {
-                if (unityLogger.IsLogTypeAllowed(logType))
-                    handler.LogFormat(logType, LogOption.NoStacktrace, 0, null, text);
-            }
-            else
-            {
-                unityLogger.Log(logType, (object)text);
-            }
-        }
+        static void LogWithoutStacktrace(LogType logType, string message) =>
+            Unbound.Runtime.Log.Write(logType, message ?? "", "", null);
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogWarningFormat(string format, params object[] args) => unityLogger.LogFormat(LogType.Warning, format, args);
