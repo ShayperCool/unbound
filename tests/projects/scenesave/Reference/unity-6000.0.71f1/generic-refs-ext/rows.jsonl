@@ -1,0 +1,41 @@
+{"key": "created.file", "value": "fd70bc8e77cabce1f48d4f90ac70765d45ca67c7402539e51ed7fd490b7539f7"}
+{"key": "sp.one", "value": "ProbeScripts OuterClass/InnerGeneric`1[[System.Int32, mscorlib]]"}
+{"key": "sp.two", "value": "ProbeScripts OuterGeneric`1/InnerGeneric`1[[System.Int32, mscorlib],[System.String, mscorlib]]"}
+{"key": "sp.many.count", "value": 36}
+{"key": "sp.many.0", "value": "ProbeScripts OuterClass/InnerGeneric`1[[System.Int32, mscorlib]]"}
+{"key": "sp.many.1", "value": "ProbeScripts OuterGeneric`1/InnerPlain[[System.Int32, mscorlib]]"}
+{"key": "sp.many.2", "value": "ProbeScripts OuterGeneric`1/InnerGeneric`1[[System.Int32, mscorlib],[System.String, mscorlib]]"}
+{"key": "sp.many.3", "value": "ProbeScripts DeepOuter/MidGeneric`1/LeafGeneric`1[[System.Int32, mscorlib],[UnityEngine.Vector3, UnityEngine.CoreModule]]"}
+{"key": "sp.many.4", "value": "ProbeScripts Probe.Generic.NsOuter/NsInnerGeneric`1[[System.Single, mscorlib]]"}
+{"key": "sp.many.5", "value": "ProbeScripts Probe.Generic.NsOuterGeneric`1/NsInnerGeneric`1[[System.String, mscorlib],[System.Int32, mscorlib]]"}
+{"key": "sp.many.6", "value": "ProbeScripts Box`1[[OuterClass/PlainInner, ProbeScripts]]"}
+{"key": "sp.many.7", "value": "ProbeScripts Box`1[[OuterClass/InnerGeneric`1[[System.Int32, mscorlib]], ProbeScripts]]"}
+{"key": "sp.many.8", "value": "ProbeScripts Box`1[[OuterGeneric`1/InnerPlain[[System.Int32, mscorlib]], ProbeScripts]]"}
+{"key": "sp.many.9", "value": "ProbeScripts Box`1[[OuterGeneric`1/InnerGeneric`1[[System.Int32, mscorlib],[System.String, mscorlib]], ProbeScripts]]"}
+{"key": "sp.many.10", "value": "ProbeScripts Box`1[[System.Int32[], mscorlib]]"}
+{"key": "sp.many.11", "value": "ProbeScripts Box`1[[System.String[], mscorlib]]"}
+{"key": "sp.many.12", "value": "ProbeScripts Box`1[[UnityEngine.Vector3[], UnityEngine.CoreModule]]"}
+{"key": "sp.many.13", "value": "ProbeScripts Box`1[[Circle[], ProbeScripts]]"}
+{"key": "sp.many.14", "value": "ProbeScripts Box`1[[System.Collections.Generic.List`1[[System.Int32, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]][], mscorlib]]"}
+{"key": "sp.many.15", "value": "ProbeScripts Box`1[[Box`1[[System.Single, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]][], ProbeScripts]]"}
+{"key": "sp.many.16", "value": "ProbeScripts Box`1[[OuterClass/InnerGeneric`1[[System.Int32, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]][], ProbeScripts]]"}
+{"key": "sp.many.17", "value": "ProbeScripts Box`1[[System.Int32[,], mscorlib]]"}
+{"key": "sp.many.18", "value": "ProbeScripts Box`1[[System.Int32[][], mscorlib]]"}
+{"key": "sp.many.19", "value": "ProbeScripts Box`1[[UnityEngine.Rigidbody[], UnityEngine.PhysicsModule]]"}
+{"key": "sp.many.20", "value": "ProbeScripts Box`1[[System.Collections.Generic.HashSet`1[[System.Int32, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]][], System.Core]]"}
+{"key": "sp.many.21", "value": "ProbeScripts Box`1[[UnityEngine.Color, UnityEngine.CoreModule]]"}
+{"key": "sp.many.22", "value": "ProbeScripts Box`1[[UnityEngine.GameObject, UnityEngine.CoreModule]]"}
+{"key": "sp.many.23", "value": "ProbeScripts Box`1[[UnityEngine.Rigidbody, UnityEngine.PhysicsModule]]"}
+{"key": "sp.many.24", "value": "ProbeScripts Box`1[[UnityEngine.PhysicsMaterial, UnityEngine.PhysicsModule]]"}
+{"key": "sp.many.25", "value": "ProbeScripts Box`1[[UnityEngine.GUIStyle, UnityEngine.IMGUIModule]]"}
+{"key": "sp.many.26", "value": "ProbeScripts Box`1[[System.Guid, mscorlib]]"}
+{"key": "sp.many.27", "value": "ProbeScripts Box`1[[System.DateTime, mscorlib]]"}
+{"key": "sp.many.28", "value": "ProbeScripts Box`1[[System.Decimal, mscorlib]]"}
+{"key": "sp.many.29", "value": "ProbeScripts Box`1[[System.Collections.Generic.KeyValuePair`2[[System.String, mscorlib],[System.Int32, mscorlib]], mscorlib]]"}
+{"key": "sp.many.30", "value": "ProbeScripts Box`1[[System.Collections.Generic.HashSet`1[[System.Int32, mscorlib]], System.Core]]"}
+{"key": "sp.many.31", "value": "ProbeScripts Box`1[[System.Collections.Generic.Queue`1[[System.Int32, mscorlib]], mscorlib]]"}
+{"key": "sp.many.32", "value": "ProbeScripts Box`1[[System.Collections.Generic.Stack`1[[System.String, mscorlib]], mscorlib]]"}
+{"key": "sp.many.33", "value": "ProbeScripts Box`1[[System.Uri, System]]"}
+{"key": "sp.many.34", "value": "ProbeScripts Box`1[[System.Text.RegularExpressions.Regex, System]]"}
+{"key": "sp.many.35", "value": "ProbeScripts Pair`2[[System.Collections.Generic.HashSet`1[[System.Int32, mscorlib]], System.Core],[UnityEngine.Rigidbody, UnityEngine.PhysicsModule]]"}
+{"key": "saved.file", "value": "e2b0658f94c717b0583ddf78d0df4018dd0bcf72eaba5f87d011911bdfd04aa0"}

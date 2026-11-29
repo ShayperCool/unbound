@@ -1,0 +1,287 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 9e1c6a7b2d3f4e5a8b9c0d1e2f3a4b5c, type: 3}
+  m_Name: GenericRefsExt
+  m_EditorClassIdentifier: 
+  one:
+    rid: 6626584621843480576
+  two:
+    rid: 6626584621843480577
+  many:
+  - rid: 6626584621843480578
+  - rid: 6626584621843480579
+  - rid: 6626584621843480580
+  - rid: 6626584621843480581
+  - rid: 6626584621843480582
+  - rid: 6626584621843480583
+  - rid: 6626584621843480584
+  - rid: 6626584621843480585
+  - rid: 6626584621843480586
+  - rid: 6626584621843480587
+  - rid: 6626584621843480588
+  - rid: 6626584621843480589
+  - rid: 6626584621843480590
+  - rid: 6626584621843480591
+  - rid: 6626584621843480592
+  - rid: 6626584621843480593
+  - rid: 6626584621843480594
+  - rid: 6626584621843480595
+  - rid: 6626584621843480596
+  - rid: 6626584621843480597
+  - rid: 6626584621843480598
+  - rid: 6626584621843480599
+  - rid: 6626584621843480600
+  - rid: 6626584621843480601
+  - rid: 6626584621843480602
+  - rid: 6626584621843480603
+  - rid: 6626584621843480604
+  - rid: 6626584621843480605
+  - rid: 6626584621843480606
+  - rid: 6626584621843480607
+  - rid: 6626584621843480608
+  - rid: 6626584621843480609
+  - rid: 6626584621843480610
+  - rid: 6626584621843480611
+  - rid: 6626584621843480612
+  - rid: 6626584621843480613
+  - rid: 6626584621843480614
+  references:
+    version: 2
+    RefIds:
+    - rid: 6626584621843480576
+      type: {class: 'OuterClass/InnerGeneric`1[[System.Int32, mscorlib]]', ns: , asm: ProbeScripts}
+      data:
+        item: 7
+    - rid: 6626584621843480577
+      type: {class: 'OuterGeneric`1/InnerGeneric`1[[System.Int32, mscorlib],[System.String, mscorlib]]', ns: , asm: ProbeScripts}
+      data:
+        first: 12
+        second: s
+    - rid: 6626584621843480578
+      type: {class: 'OuterClass/InnerGeneric`1[[System.Int32, mscorlib]]', ns: , asm: ProbeScripts}
+      data:
+        item: 7
+    - rid: 6626584621843480579
+      type: {class: 'OuterGeneric`1/InnerPlain[[System.Int32, mscorlib]]', ns: , asm: ProbeScripts}
+      data:
+        outerValue: 11
+        tag: p
+    - rid: 6626584621843480580
+      type: {class: 'OuterGeneric`1/InnerGeneric`1[[System.Int32, mscorlib],[System.String, mscorlib]]', ns: , asm: ProbeScripts}
+      data:
+        first: 12
+        second: s
+    - rid: 6626584621843480581
+      type: {class: 'DeepOuter/MidGeneric`1/LeafGeneric`1[[System.Int32, mscorlib],[UnityEngine.Vector3, UnityEngine.CoreModule]]', ns: , asm: ProbeScripts}
+      data:
+        mid: 3
+        leaf: {x: 1, y: 2, z: 3}
+    - rid: 6626584621843480582
+      type: {class: 'NsOuter/NsInnerGeneric`1[[System.Single, mscorlib]]', ns: Probe.Generic, asm: ProbeScripts}
+      data:
+        val: 1.5
+    - rid: 6626584621843480583
+      type: {class: 'NsOuterGeneric`1/NsInnerGeneric`1[[System.String, mscorlib],[System.Int32, mscorlib]]', ns: Probe.Generic, asm: ProbeScripts}
+      data:
+        a: x
+        b: 9
+    - rid: 6626584621843480584
+      type: {class: 'Box`1[[OuterClass/PlainInner, ProbeScripts]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+          n: 4
+    - rid: 6626584621843480585
+      type: {class: 'Box`1[[OuterClass/InnerGeneric`1[[System.Int32, mscorlib]], ProbeScripts]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+          item: 8
+    - rid: 6626584621843480586
+      type: {class: 'Box`1[[OuterGeneric`1/InnerPlain[[System.Int32, mscorlib]], ProbeScripts]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+          outerValue: 5
+          tag: q
+    - rid: 6626584621843480587
+      type: {class: 'Box`1[[OuterGeneric`1/InnerGeneric`1[[System.Int32, mscorlib],[System.String, mscorlib]], ProbeScripts]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+          first: 6
+          second: r
+    - rid: 6626584621843480588
+      type: {class: 'Box`1[[System.Int32[], mscorlib]]', ns: , asm: ProbeScripts}
+      data:
+        value: 010000000200000003000000
+    - rid: 6626584621843480589
+      type: {class: 'Box`1[[System.String[], mscorlib]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+        - a
+        - b
+    - rid: 6626584621843480590
+      type: {class: 'Box`1[[UnityEngine.Vector3[], UnityEngine.CoreModule]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+        - {x: 1, y: 1, z: 1}
+    - rid: 6626584621843480591
+      type: {class: 'Box`1[[Circle[], ProbeScripts]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+        - name: 
+          radius: 0
+    - rid: 6626584621843480592
+      type: {class: 'Box`1[[System.Collections.Generic.List`1[[System.Int32, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]][], mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480593
+      type: {class: 'Box`1[[Box`1[[System.Single, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]][], ProbeScripts]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+        - value: 2.5
+    - rid: 6626584621843480594
+      type: {class: 'Box`1[[OuterClass/InnerGeneric`1[[System.Int32, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]][], ProbeScripts]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+        - item: 9
+    - rid: 6626584621843480595
+      type: {class: 'Box`1[[System.Int32[,], mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480596
+      type: {class: 'Box`1[[System.Int32[][], mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480597
+      type: {class: 'Box`1[[UnityEngine.Rigidbody[], UnityEngine.PhysicsModule]]', ns: , asm: ProbeScripts}
+      data:
+        value: []
+    - rid: 6626584621843480598
+      type: {class: 'Box`1[[System.Collections.Generic.HashSet`1[[System.Int32, mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089]][], System.Core]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480599
+      type: {class: 'Box`1[[UnityEngine.Color, UnityEngine.CoreModule]]', ns: , asm: ProbeScripts}
+      data:
+        value: {r: 1, g: 0, b: 0, a: 1}
+    - rid: 6626584621843480600
+      type: {class: 'Box`1[[UnityEngine.GameObject, UnityEngine.CoreModule]]', ns: , asm: ProbeScripts}
+      data:
+        value: {fileID: 0}
+    - rid: 6626584621843480601
+      type: {class: 'Box`1[[UnityEngine.Rigidbody, UnityEngine.PhysicsModule]]', ns: , asm: ProbeScripts}
+      data:
+        value: {fileID: 0}
+    - rid: 6626584621843480602
+      type: {class: 'Box`1[[UnityEngine.PhysicsMaterial, UnityEngine.PhysicsModule]]', ns: , asm: ProbeScripts}
+      data:
+        value: {fileID: 0}
+    - rid: 6626584621843480603
+      type: {class: 'Box`1[[UnityEngine.GUIStyle, UnityEngine.IMGUIModule]]', ns: , asm: ProbeScripts}
+      data:
+        value:
+          m_Name: 
+          m_Normal:
+            m_Background: {fileID: 0}
+            m_ScaledBackgrounds: []
+            m_TextColor: {r: 0, g: 0, b: 0, a: 1}
+          m_Hover:
+            m_Background: {fileID: 0}
+            m_ScaledBackgrounds: []
+            m_TextColor: {r: 0, g: 0, b: 0, a: 1}
+          m_Active:
+            m_Background: {fileID: 0}
+            m_ScaledBackgrounds: []
+            m_TextColor: {r: 0, g: 0, b: 0, a: 1}
+          m_Focused:
+            m_Background: {fileID: 0}
+            m_ScaledBackgrounds: []
+            m_TextColor: {r: 0, g: 0, b: 0, a: 1}
+          m_OnNormal:
+            m_Background: {fileID: 0}
+            m_ScaledBackgrounds: []
+            m_TextColor: {r: 0, g: 0, b: 0, a: 1}
+          m_OnHover:
+            m_Background: {fileID: 0}
+            m_ScaledBackgrounds: []
+            m_TextColor: {r: 0, g: 0, b: 0, a: 1}
+          m_OnActive:
+            m_Background: {fileID: 0}
+            m_ScaledBackgrounds: []
+            m_TextColor: {r: 0, g: 0, b: 0, a: 1}
+          m_OnFocused:
+            m_Background: {fileID: 0}
+            m_ScaledBackgrounds: []
+            m_TextColor: {r: 0, g: 0, b: 0, a: 1}
+          m_Border:
+            m_Left: 0
+            m_Right: 0
+            m_Top: 0
+            m_Bottom: 0
+          m_Margin:
+            m_Left: 0
+            m_Right: 0
+            m_Top: 0
+            m_Bottom: 0
+          m_Padding:
+            m_Left: 0
+            m_Right: 0
+            m_Top: 0
+            m_Bottom: 0
+          m_Overflow:
+            m_Left: 0
+            m_Right: 0
+            m_Top: 0
+            m_Bottom: 0
+          m_Font: {fileID: 0}
+          m_FontSize: 0
+          m_FontStyle: 0
+          m_Alignment: 0
+          m_WordWrap: 0
+          m_RichText: 1
+          m_TextClipping: 0
+          m_ImagePosition: 0
+          m_ContentOffset: {x: 0, y: 0}
+          m_FixedWidth: 0
+          m_FixedHeight: 0
+          m_StretchWidth: 1
+          m_StretchHeight: 0
+          m_IsSDF: 0
+    - rid: 6626584621843480604
+      type: {class: 'Box`1[[System.Guid, mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480605
+      type: {class: 'Box`1[[System.DateTime, mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480606
+      type: {class: 'Box`1[[System.Decimal, mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480607
+      type: {class: 'Box`1[[System.Collections.Generic.KeyValuePair`2[[System.String, mscorlib],[System.Int32, mscorlib]], mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480608
+      type: {class: 'Box`1[[System.Collections.Generic.HashSet`1[[System.Int32, mscorlib]], System.Core]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480609
+      type: {class: 'Box`1[[System.Collections.Generic.Queue`1[[System.Int32, mscorlib]], mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480610
+      type: {class: 'Box`1[[System.Collections.Generic.Stack`1[[System.String, mscorlib]], mscorlib]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480611
+      type: {class: 'Box`1[[System.Uri, System]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480612
+      type: {class: 'Box`1[[System.Text.RegularExpressions.Regex, System]]', ns: , asm: ProbeScripts}
+      data: 
+    - rid: 6626584621843480613
+      type: {class: 'Pair`2[[System.Collections.Generic.HashSet`1[[System.Int32, mscorlib]], System.Core],[UnityEngine.Rigidbody, UnityEngine.PhysicsModule]]', ns: , asm: ProbeScripts}
+      data:
+        second: {fileID: 0}
+    - rid: 6626584621843480614
+      type: {class: 'OuterClass/InnerGeneric`1[[UnityEngine.Rigidbody[], UnityEngine.PhysicsModule]]', ns: , asm: ProbeScripts}
+      data:
+        item: []
