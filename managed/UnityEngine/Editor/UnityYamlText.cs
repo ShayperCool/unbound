@@ -778,16 +778,19 @@ namespace Unbound.Runtime
                 return endsAtHeader ? raw.Substring(1) + "\n" : raw.Substring(1);
             }
             if (raw[0] == '\'')
-                return Fold(QuotedBody()).Replace("''", "'");
+            {
+                var body = QuotedBody();
+                return (tagManagerQuote ? DecodeQuotedString(body, false, true) : Fold(body)).Replace("''", "'");
+            }
             if (raw[0] == '"')
             {
                 var body = QuotedBody();
-                return DecodeDoubleQuote(tagManagerQuote ? body : Fold(body), tagManagerQuote);
+                return DecodeQuotedString(tagManagerQuote ? body : Fold(body), true, tagManagerQuote);
             }
             return Fold(raw);
         }
 
-        static string DecodeDoubleQuote(string body, bool physicalLines)
+        static string DecodeQuotedString(string body, bool decodeEscapes, bool physicalLines)
         {
             var sb = new StringBuilder();
             int start = 0;
@@ -801,14 +804,14 @@ namespace Unbound.Runtime
                     i = start - 1;
                     continue;
                 }
-                if (c != '\\' || i + 1 >= body.Length) continue;
+                if (!decodeEscapes || c != '\\' || i + 1 >= body.Length) continue;
                 sb.Append(body.AsSpan(start, i - start));
                 char e = body[++i];
                 switch (e)
                 {
                     case '\n' when physicalLines:
                         // An escaped physical break adds no separator to the value.
-                        while (i + 1 < body.Length && body[i + 1] == ' ') i++;
+                        while (i + 1 < body.Length && body[i + 1] is ' ' or '\t') i++;
                         break;
                     case 'n': sb.Append('\n'); break;
                     case 't': sb.Append('\t'); break;
@@ -852,7 +855,7 @@ namespace Unbound.Runtime
             int blanks = 0;
             while (true)
             {
-                while (next < body.Length && body[next] == ' ') next++;
+                while (next < body.Length && body[next] is ' ' or '\t') next++;
                 if (next == body.Length || body[next] != '\n') break;
                 blanks++;
                 next++;

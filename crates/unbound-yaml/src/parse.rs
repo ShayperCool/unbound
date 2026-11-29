@@ -57,16 +57,20 @@ pub(crate) fn tag_manager_header(text: &str) -> Option<(i32, i64)> {
 pub(crate) struct Parser<'a> {
     lines: Vec<Line<'a>>,
     pos: usize,
-    tag_manager_strings: bool,
+    tag_manager_lines: Option<Vec<&'a str>>,
 }
 
 impl<'a> Parser<'a> {
     pub(crate) fn new(text: &'a str, first_line: usize, tag_manager_strings: bool) -> Self {
+        let mut tag_manager_lines = tag_manager_strings.then(Vec::new);
         let lines = text
             .split('\n')
             .enumerate()
             .filter_map(|(i, raw)| {
                 let raw = raw.strip_suffix('\r').unwrap_or(raw);
+                if let Some(lines) = &mut tag_manager_lines {
+                    lines.push(raw);
+                }
                 let trimmed = raw.trim_start_matches(' ');
                 let comment = trimmed.starts_with('#');
                 if !tag_manager_strings && comment {
@@ -84,7 +88,7 @@ impl<'a> Parser<'a> {
         Self {
             lines,
             pos: 0,
-            tag_manager_strings,
+            tag_manager_lines,
         }
     }
 
@@ -131,7 +135,7 @@ impl<'a> Parser<'a> {
     fn parse_map(&mut self, indent: usize) -> Result<Value> {
         let mut map = Map::default();
         while let Some(line) = self.peek_content() {
-            if self.tag_manager_strings && line.is_document_marker() {
+            if self.tag_manager_lines.is_some() && line.is_document_marker() {
                 break;
             }
             if line.indent != indent || line.is_seq_item() {
@@ -221,19 +225,27 @@ impl<'a> Parser<'a> {
                     chars: text.as_bytes(),
                     pos: 0,
                     text: &text,
-                    literal_strings: self.tag_manager_strings,
+                    literal_strings: self.tag_manager_lines.is_some(),
                 };
                 let value = flow.value()?;
                 Ok(value)
             }
             b'\'' | b'"' => {
                 let quote = rest.as_bytes()[0];
-                let mut text = rest.to_string();
-                while !quoted_closed(&text, quote) {
+                let physical = self.tag_manager_lines.as_deref();
+                let opening = physical.map_or(rest, |lines| {
+                    let line = lines[self.pos - 1];
+                    // The block scanner reads the trimmed line. A quote keeps the physical suffix.
+                    debug_assert!(line.trim_end().ends_with(rest));
+                    let start = line.trim_end().len() - rest.len();
+                    &line[start..]
+                });
+                let mut text = opening.to_string();
+                while !quoted_closed(&text, quote, physical.is_some()) {
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated quoted scalar", number + 1);
                     };
-                    if self.tag_manager_strings
+                    if physical.is_some()
                         && next.indent == 0
                         && tag_manager_header(next.text).is_some()
                     {
@@ -243,10 +255,10 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     text.push('\n');
-                    text.push_str(next.text);
+                    text.push_str(physical.map_or(next.text, |lines| lines[self.pos]));
                     self.pos += 1;
                 }
-                let (value, _) = read_quoted(&text, 0, quote)?;
+                let (value, _) = read_quoted(&text, 0, quote, physical.is_some())?;
                 Ok(Value::Scalar(value))
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
@@ -258,7 +270,7 @@ impl<'a> Parser<'a> {
                 while let Some(next) = self.lines.get(lookahead) {
                     // In TagManager, an indented continuation can start with a literal hash.
                     if next.comment
-                        && (!self.tag_manager_strings
+                        && (self.tag_manager_lines.is_none()
                             || next.indent < continuation_indent
                             || pending_breaks != 0)
                     {
@@ -283,7 +295,7 @@ impl<'a> Parser<'a> {
                     lookahead += 1;
                     self.pos = lookahead;
                 }
-                Ok(scalar_or_null(value, self.tag_manager_strings))
+                Ok(scalar_or_null(value, self.tag_manager_lines.is_some()))
             }
         }
     }
@@ -352,7 +364,7 @@ fn scalar_or_null(text: String, literal_strings: bool) -> Value {
 fn split_key(text: &str) -> Option<(String, &str)> {
     let bytes = text.as_bytes();
     if bytes[0] == b'\'' || bytes[0] == b'"' {
-        let (key, end) = read_quoted(text, 0, bytes[0]).ok()?;
+        let (key, end) = read_quoted(text, 0, bytes[0], false).ok()?;
         let rest = text[end..].trim_start();
         let rest = rest.strip_prefix(':')?;
         return Some((key, rest.trim_start()));
@@ -372,7 +384,7 @@ fn starts_block_map(content: &str) -> bool {
         b'{' | b'[' | b'|' | b'>' => false,
         b'\'' | b'"' => {
             let quote = content.as_bytes()[0];
-            match read_quoted(content, 0, quote) {
+            match read_quoted(content, 0, quote, false) {
                 Ok((_, end)) => content[end..].trim_start().starts_with(':'),
                 Err(_) => false,
             }
@@ -410,14 +422,15 @@ fn flow_balanced(text: &str) -> bool {
     depth <= 0 && quote.is_none()
 }
 
-fn quoted_closed(text: &str, quote: u8) -> bool {
-    read_quoted(text, 0, quote).is_ok()
+fn quoted_closed(text: &str, quote: u8, tag_manager: bool) -> bool {
+    read_quoted(text, 0, quote, tag_manager).is_ok()
 }
 
 /// Reads the quoted scalar starting at `start`; returns its value and the index after it.
 /// Line breaks inside fold as YAML folds them: one break is a space, each blank line a newline.
-fn read_quoted(text: &str, start: usize, quote: u8) -> Result<(String, usize)> {
+fn read_quoted(text: &str, start: usize, quote: u8, tag_manager: bool) -> Result<(String, usize)> {
     let bytes = text.as_bytes();
+    let indentation = |byte| byte == b' ' || (tag_manager && byte == b'\t');
     let mut out = String::new();
     let mut i = start + 1;
     let mut segment_start = i;
@@ -440,7 +453,7 @@ fn read_quoted(text: &str, start: usize, quote: u8) -> Result<(String, usize)> {
             let mut breaks = 0;
             let mut j = i + 1;
             loop {
-                while j < bytes.len() && bytes[j] == b' ' {
+                while j < bytes.len() && indentation(bytes[j]) {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b'\n' {
@@ -496,7 +509,7 @@ fn read_quoted(text: &str, start: usize, quote: u8) -> Result<(String, usize)> {
                 }
                 b'\n' => {
                     // An escaped line break joins the lines without a space.
-                    while i < bytes.len() && bytes[i] == b' ' {
+                    while i < bytes.len() && indentation(bytes[i]) {
                         i += 1;
                     }
                 }
@@ -584,7 +597,7 @@ impl Flow<'_> {
                 Ok(Value::Seq(items))
             }
             Some(&q @ (b'\'' | b'"')) => {
-                let (value, end) = read_quoted(self.text, self.pos, q)?;
+                let (value, end) = read_quoted(self.text, self.pos, q, false)?;
                 self.pos = end;
                 Ok(Value::Scalar(value))
             }

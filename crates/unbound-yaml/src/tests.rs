@@ -204,6 +204,21 @@ fn tag_manager_tagged_headers_can_end_a_quoted_line() {
 }
 
 #[test]
+fn tag_manager_quoted_whitespace_preserves_value_characters() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n  tags:\n",
+        "  - \"Left\t\n    Right\"\n",
+        "  - \"Left\\\n    \tRight\"\n",
+        "  - 'Left\n    \u{a0}Right'\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let tags = documents[0].body.get("tags").unwrap().as_seq().unwrap();
+    assert_eq!(tags[0].as_str(), Some("Left\t Right"));
+    assert_eq!(tags[1].as_str(), Some("LeftRight"));
+    assert_eq!(tags[2].as_str(), Some("Left \u{a0}Right"));
+}
+
+#[test]
 fn reads_multiline_double_quoted_and_blank_lines() {
     let text = "a: \"first\n  second\n\n  third\"\nb: 'x\n\n  y'\nc: |\n  line1\n  line2\nd: 1\n";
     let value = parse_value(text).unwrap();
