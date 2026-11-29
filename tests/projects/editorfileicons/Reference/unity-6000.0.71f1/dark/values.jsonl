@@ -109,4 +109,12 @@
 {"k":"syntax.get.dir.cs/file","v":"d_DefaultAsset Icon|64x64"}
 {"k":"turkish.TIF","v":"<null>"}
 {"k":"turkish.tif","v":"d_Texture Icon|64x64"}
+{"k":"thread.unknown","v":"<null>"}
+{"k":"thread.unknownDefault","v":"UnityException|FindTextureByType can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.name","v":"UnityException|FindTextureByName can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.type","v":"UnityException|FindTextureByType can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.classResource","v":"UnityException|FindTextureByType can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.asset","v":"UnityException|GetCachedIcon can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.video","v":"UnityException|GetCachedIcon can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.null","v":"NullReferenceException"}
 {"k":"complete","v":true}
