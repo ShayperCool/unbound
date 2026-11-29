@@ -97,8 +97,11 @@ namespace Unbound.Runtime
                 var customWritten = UnityYamlText.WriteTopLevel(root);
                 bool textChanged = customWritten != text.Replace("\r\n", "\n");
                 if (!textChanged && !wasDirty) return false;
+                bool bundleChanged = importer.m_BundleFieldsChanged;
                 if (textChanged) { File.WriteAllText(meta, customWritten); UnityEditor.ProjectImports.Wrote(meta); }
                 importer.ClearModifiedState();
+                if (textChanged && bundleChanged && Native.IsReady)
+                    AssetDatabase.BundleNameSet(path, importer.assetBundleName, importer.assetBundleVariant, true);
                 return textChanged;
             }
             var unwritten = new List<string>();
@@ -120,9 +123,12 @@ namespace Unbound.Runtime
                 importer.m_Settings = savedSection.ToNode();
                 importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
             }
+            bool syncBundle = importer.m_BundleFieldsChanged;
             File.WriteAllText(meta, written);
             UnityEditor.ProjectImports.Wrote(meta);
             importer.SettingsWritten();
+            if (syncBundle && Native.IsReady)
+                AssetDatabase.BundleNameSet(path, importer.assetBundleName, importer.assetBundleVariant, true);
             return true;
         }
 

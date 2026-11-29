@@ -91,6 +91,8 @@ namespace UnityEditor
             AssetDatabase.BundleNameSet(m_AssetPath, m_AssetBundleName, m_AssetBundleVariant, written);
         }
 
+        internal bool m_BundleFieldsChanged;
+
         /// <summary>Both at once: one .meta write and one name, the name with its variant
         /// (tests/projects/assetqueries set_both.*).</summary>
         internal void SetBundle(string name, string variant)
@@ -100,11 +102,12 @@ namespace UnityEditor
             if (name == m_AssetBundleName && variant == m_AssetBundleVariant) return;
             m_AssetBundleName = name;
             m_AssetBundleVariant = variant;
+            m_BundleFieldsChanged = false;
             BundleChanged(write: true);
         }
 
-        /// <summary>Applies AssetBundle fields in memory (e.g. Preset.ApplyTo) without immediately
-        /// rewriting the .meta; marks the importer changed so Preprocess/SaveAndReimport saves it.</summary>
+        /// <summary>Applies AssetBundle fields in memory (e.g. Preset.ApplyTo or SerializedObject)
+        /// without rewriting the .meta or mutating AssetDatabase until persisted.</summary>
         internal void SetBundleFields(string name, string variant)
         {
             name = BundleName(NormalizeString(name));
@@ -112,9 +115,8 @@ namespace UnityEditor
             if (name == m_AssetBundleName && variant == m_AssetBundleVariant) return;
             m_AssetBundleName = name;
             m_AssetBundleVariant = variant;
+            m_BundleFieldsChanged = true;
             Changed();
-            if (Unbound.Runtime.Native.IsReady && !string.IsNullOrEmpty(m_AssetPath))
-                AssetDatabase.BundleNameSet(m_AssetPath, m_AssetBundleName, m_AssetBundleVariant, false);
         }
 
         /// <summary>The AssetBundle name and variant a .meta's section gives, in lower case as the
@@ -123,6 +125,7 @@ namespace UnityEditor
         {
             m_AssetBundleName = BundleName(body?.Str("assetBundleName") ?? "");
             m_AssetBundleVariant = BundleName(body?.Str("assetBundleVariant") ?? "");
+            m_BundleFieldsChanged = false;
         }
 
         public string assetBundleVariant

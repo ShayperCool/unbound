@@ -2187,6 +2187,7 @@ namespace Unbound.Runtime
         /// that load is an import of this session.</summary>
         internal static void Invalidate(string guid)
         {
+            UnityEditor.Presets.Preset.ResetDefaultsCache();
             ImportedInSession(guid);
             if (s_Files.Remove(guid))
             {

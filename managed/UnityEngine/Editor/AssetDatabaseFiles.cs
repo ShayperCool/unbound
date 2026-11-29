@@ -400,6 +400,7 @@ namespace UnityEditor
                 if (changes.Length <= RelistLimit) Relist(change.Path, change);
             }
             if (changes.Length > RelistLimit) Invalidate();
+            if (changes.Length > 0) UnityEditor.Presets.Preset.ResetDefaultsCache();
             WriteOwnSections(changes);
             foreach (var change in changes)
             {
