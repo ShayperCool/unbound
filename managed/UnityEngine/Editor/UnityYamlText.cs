@@ -170,7 +170,7 @@ namespace Unbound.Runtime
             internal string Text;
         }
 
-        internal static List<YTextDocument> Parse(string text)
+        internal static List<YTextDocument> Parse(string text, bool tagManagerScalars = false)
         {
             // The Editor writes LF; a file saved with CRLF reads as the same YAML (and is written
             // back with LF, as the Editor writes it).
@@ -187,7 +187,7 @@ namespace Unbound.Runtime
                     var first = lines[0].Text;
                     current.ClassName = first.EndsWith(":", StringComparison.Ordinal) ? first.Substring(0, first.Length - 1) : first;
                     at = 1;
-                    current.Body = lines.Count > 1 ? ParseBlock(lines, ref at, lines[1].Indent) : YText.Map();
+                    current.Body = lines.Count > 1 ? ParseBlock(lines, ref at, lines[1].Indent, tagManagerScalars) : YText.Map();
                 }
                 else current.Body = YText.Map();
                 docs.Add(current);
@@ -290,30 +290,30 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A block map or sequence whose lines start at <paramref name="indent"/>.</summary>
-        static YText ParseBlock(List<Line> lines, ref int at, int indent)
+        static YText ParseBlock(List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
-            if (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text)) return ParseSeq(lines, ref at, indent);
-            return ParseMap(lines, ref at, indent, null);
+            if (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text)) return ParseSeq(lines, ref at, indent, tagManagerScalars);
+            return ParseMap(lines, ref at, indent, null, tagManagerScalars);
         }
 
         static bool IsItem(string text) => text == "-" || text.StartsWith("- ", StringComparison.Ordinal);
 
         /// <summary>A block map at <paramref name="indent"/>; <paramref name="first"/> is its first
         /// entry's text when it starts on a sequence item's line.</summary>
-        static YText ParseMap(List<Line> lines, ref int at, int indent, string first)
+        static YText ParseMap(List<Line> lines, ref int at, int indent, string first, bool tagManagerScalars = false)
         {
             var map = YText.Map();
-            if (first != null) Entry(map, first, lines, ref at, indent);
+            if (first != null) Entry(map, first, lines, ref at, indent, tagManagerScalars);
             while (at < lines.Count && lines[at].Indent == indent && !IsItem(lines[at].Text))
             {
                 var text = lines[at].Text;
                 at++;
-                Entry(map, text, lines, ref at, indent);
+                Entry(map, text, lines, ref at, indent, tagManagerScalars);
             }
             return map;
         }
 
-        static void Entry(YText map, string text, List<Line> lines, ref int at, int indent)
+        static void Entry(YText map, string text, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
             int colon = KeyEnd(text);
             if (colon < 0)
@@ -327,30 +327,32 @@ namespace Unbound.Runtime
             if (colon + 1 == text.Length)
             {
                 // Nested: a block map further in, or a block sequence at this indentation.
-                if (at < lines.Count && lines[at].Indent > indent) map.Add(key, ParseBlock(lines, ref at, lines[at].Indent));
-                else if (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text)) map.Add(key, ParseSeq(lines, ref at, indent));
+                if (at < lines.Count && lines[at].Indent > indent) map.Add(key, ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars));
+                else if (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text)) map.Add(key, ParseSeq(lines, ref at, indent, tagManagerScalars));
                 else map.Add(key, YText.Map());
                 return;
             }
             var rest = FlowLines(text.Substring(colon + 2), lines, ref at, indent);
             var value = Value(rest);
             map.Add(key, value);
-            Continuations(value, lines, ref at, indent);
+            Continuations(value, lines, ref at, indent, tagManagerScalars);
         }
 
         /// <summary>Lines further in than <paramref name="indent"/> that are no entry: a multi-line
         /// scalar's.</summary>
-        static void Continuations(YText value, List<Line> lines, ref int at, int indent)
+        static void Continuations(YText value, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
             if (value.Kind != YKind.Scalar) return;
-            while (at < lines.Count && lines[at].Indent > indent && KeyEnd(lines[at].Text) < 0 && !IsItem(lines[at].Text))
+            // The TagManager emitter can wrap a plain name immediately before a dash.
+            bool allowDash = tagManagerScalars && value.Raw.Length > 0 && value.Raw[0] is not '\'' and not '"' and not '|' and not '>';
+            while (at < lines.Count && lines[at].Indent > indent && KeyEnd(lines[at].Text) < 0 && (allowDash || !IsItem(lines[at].Text)))
             {
                 value.Raw += "\n" + new string(' ', lines[at].Indent) + lines[at].Text;
                 at++;
             }
         }
 
-        static YText ParseSeq(List<Line> lines, ref int at, int indent)
+        static YText ParseSeq(List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
             var seq = YText.Seq();
             while (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text))
@@ -362,23 +364,23 @@ namespace Unbound.Runtime
                 {
                     // Compact nested sequences, e.g. a Sprite's `- - {x: ..., y: ...}`.
                     lines.Insert(at, new Line { Indent = indent + 2, Text = rest });
-                    seq.Items.Add(ParseSeq(lines, ref at, indent + 2));
+                    seq.Items.Add(ParseSeq(lines, ref at, indent + 2, tagManagerScalars));
                     continue;
                 }
                 if (text == "-")
                 {
-                    seq.Items.Add(at < lines.Count && lines[at].Indent > indent ? ParseBlock(lines, ref at, lines[at].Indent) : YText.Scalar(null));
+                    seq.Items.Add(at < lines.Count && lines[at].Indent > indent ? ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars) : YText.Scalar(null));
                     seq.Items[seq.Items.Count - 1].Flow = seq.Items[seq.Items.Count - 1].Flow;
                     continue;
                 }
                 if (rest.Length > 0 && rest[0] != '{' && rest[0] != '[' && rest[0] != '"' && KeyEnd(rest) >= 0)
                 {
-                    seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest));
+                    seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest, tagManagerScalars));
                     continue;
                 }
                 var value = Value(FlowLines(rest, lines, ref at, indent));
                 seq.Items.Add(value);
-                Continuations(value, lines, ref at, indent);
+                Continuations(value, lines, ref at, indent, tagManagerScalars);
             }
             return seq;
         }
