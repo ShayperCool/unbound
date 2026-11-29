@@ -485,9 +485,9 @@ namespace UnityEditor
         {
             if (!CheckMeasured("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTarget")) return default;
             var platform = BuildPlatforms.instance.BuildPlatformFromNamedBuildTarget(namedBuildTarget);
-            if (platform == null || BuildPipeline.GetBuildTargetGroup(target) != namedBuildTarget.ToBuildTargetGroup())
+            if (BuildPipeline.GetBuildTargetGroup(target) != platform.namedBuildTarget.ToBuildTargetGroup())
             {
-                Debug.LogError($"Build target {target} must be part of the {namedBuildTarget.TargetName} group");
+                Debug.LogError($"Build target {target} must be part of the {platform.namedBuildTarget.TargetName} group");
                 return false;
             }
             if (platform is BuildPlatformWithSubtarget withSubtarget)
@@ -497,7 +497,7 @@ namespace UnityEditor
                 Debug.LogError("[Unbound] Switching the build target while playing is not supported; restart with --target.");
                 return false;
             }
-            return SwitchActiveBuildTarget(namedBuildTarget.ToBuildTargetGroup(), target);
+            return SwitchActiveBuildTarget(platform.namedBuildTarget.ToBuildTargetGroup(), target);
         }
 
         public static bool SwitchActiveBuildTargetAsync(BuildTargetGroup targetGroup, BuildTarget target)
