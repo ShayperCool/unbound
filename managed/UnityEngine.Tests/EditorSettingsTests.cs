@@ -74,8 +74,7 @@ namespace UnityEngine.Tests
 
         static void ResetEditorUserSettings()
         {
-            typeof(EditorUserSettings).GetField("s_Values", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, null);
-            typeof(EditorUserSettings).GetField("s_Own", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, null);
+            EditorUserSettings.ResetCacheForTests();
         }
 
         static int SettingsObjectCount()

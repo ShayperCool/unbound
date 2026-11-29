@@ -319,7 +319,14 @@ namespace UnityEditor
         static int? s_StandbyImportWorkerCount;
         static int? s_IdleImportWorkerShutdownDelay;
 
-        static void ResetImportWorkerSettings()
+        static void ResetImportWorkerSettingsToDefaults()
+        {
+            s_DesiredImportWorkerCount = DefaultDesiredImportWorkerCount(SystemInfo.processorCount);
+            s_StandbyImportWorkerCount = 2;
+            s_IdleImportWorkerShutdownDelay = 60000;
+        }
+
+        static void ClearImportWorkerSettingsCache()
         {
             s_DesiredImportWorkerCount = null;
             s_StandbyImportWorkerCount = null;

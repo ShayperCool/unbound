@@ -59,7 +59,8 @@ namespace UnityEditor
             if (string.IsNullOrEmpty(platform)) return BuildTarget.NoTarget;
             return platform.ToLowerInvariant() switch
             {
-                "osxuniversal" or "standaloneosx" or "osxintel64" or "osxarm64" or "osx" => BuildTarget.StandaloneOSX,
+                "standalone" => EditorUserBuildSettings.DefaultHostStandaloneTarget,
+                "osxuniversal" or "standaloneosx" or "osx" => BuildTarget.StandaloneOSX,
                 "win" or "standalonewindows" => BuildTarget.StandaloneWindows,
                 "win64" or "standalonewindows64" => BuildTarget.StandaloneWindows64,
                 "linux64" or "standalonelinux64" => BuildTarget.StandaloneLinux64,
@@ -212,7 +213,6 @@ namespace UnityEditor
         const string kSettingManagedDebuggerFixedPort = "ManagedDebuggerFixedPort";
 
         static readonly Dictionary<(string Platform, string Name), string> s_PlatformSettings = new Dictionary<(string, string), string>();
-        static readonly Dictionary<BuildTarget, int> s_SelectedSubtargets = new Dictionary<BuildTarget, int>();
         static readonly Dictionary<BuildTargetGroup, Compression> s_Compressions = new Dictionary<BuildTargetGroup, Compression>();
 
         static BuildTarget? s_SelectedStandaloneTarget;
@@ -304,8 +304,10 @@ namespace UnityEditor
             return false;
         }
 
-        static BuildTarget DefaultHostStandaloneTarget =>
-            OperatingSystem.IsMacOS() ? BuildTarget.StandaloneOSX : BuildTarget.StandaloneLinux64;
+        internal static BuildTarget DefaultHostStandaloneTarget =>
+            OperatingSystem.IsMacOS() ? BuildTarget.StandaloneOSX
+            : OperatingSystem.IsWindows() ? BuildTarget.StandaloneWindows64
+            : BuildTarget.StandaloneLinux64;
 
         // ---- Platform settings & Base64 ----
 
@@ -380,22 +382,44 @@ namespace UnityEditor
             if (!CheckMeasured("UnityEditor.EditorUserBuildSettings.GetSelectedSubtargetFor")) return default;
             if (BuildPipeline.GetBuildTargetGroup(target) == BuildTargetGroup.Standalone)
                 return (int)s_SelectedStandaloneBuildSubtarget;
-            return s_SelectedSubtargets.TryGetValue(target, out int sub) ? sub : 0;
+            return target switch
+            {
+                BuildTarget.Android => (int)s_AndroidBuildSubtarget,
+                BuildTarget.WebGL => (int)s_WebGLBuildSubtarget,
+                _ => 0,
+            };
         }
 
         internal static void SetSelectedSubtargetFor(BuildTarget target, int subtarget)
         {
             if (!CheckMeasured("UnityEditor.EditorUserBuildSettings.SetSelectedSubtargetFor")) return;
             if (BuildPipeline.GetBuildTargetGroup(target) == BuildTargetGroup.Standalone)
+            {
                 s_SelectedStandaloneBuildSubtarget = (StandaloneBuildSubtarget)subtarget;
-            else
-                s_SelectedSubtargets[target] = subtarget;
+                return;
+            }
+            switch (target)
+            {
+                case BuildTarget.Android:
+                    s_AndroidBuildSubtarget = (MobileTextureSubtarget)subtarget;
+                    break;
+                case BuildTarget.WebGL:
+                    s_WebGLBuildSubtarget = (WebGLTextureSubtarget)subtarget;
+                    break;
+            }
         }
 
         internal static int GetActiveSubtargetFor(BuildTarget target)
         {
             if (!CheckMeasured("UnityEditor.EditorUserBuildSettings.GetActiveSubtargetFor")) return default;
-            return BuildPipeline.GetBuildTargetGroup(target) == BuildTargetGroup.Standalone ? (int)standaloneBuildSubtarget : 0;
+            if (BuildPipeline.GetBuildTargetGroup(target) == BuildTargetGroup.Standalone)
+                return (int)standaloneBuildSubtarget;
+            return target switch
+            {
+                BuildTarget.Android => (int)s_AndroidBuildSubtarget,
+                BuildTarget.WebGL => (int)s_WebGLBuildSubtarget,
+                _ => 0,
+            };
         }
 
         [Obsolete("Use EditorUserBuildSettings.standaloneBuildSubtarget instead.")]
@@ -460,9 +484,17 @@ namespace UnityEditor
         public static bool SwitchActiveBuildTarget(NamedBuildTarget namedBuildTarget, BuildTarget target)
         {
             if (!CheckMeasured("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTarget")) return default;
-            if (BuildPipeline.GetBuildTargetGroup(target) != namedBuildTarget.ToBuildTargetGroup())
+            var platform = BuildPlatforms.instance.BuildPlatformFromNamedBuildTarget(namedBuildTarget);
+            if (platform == null || BuildPipeline.GetBuildTargetGroup(target) != namedBuildTarget.ToBuildTargetGroup())
             {
                 Debug.LogError($"Build target {target} must be part of the {namedBuildTarget.TargetName} group");
+                return false;
+            }
+            if (platform is BuildPlatformWithSubtarget withSubtarget)
+            {
+                if (target == activeBuildTarget && (int)standaloneBuildSubtarget == withSubtarget.subtarget)
+                    return true;
+                Debug.LogError("[Unbound] Switching the build target while playing is not supported; restart with --target.");
                 return false;
             }
             return SwitchActiveBuildTarget(namedBuildTarget.ToBuildTargetGroup(), target);

@@ -51,6 +51,11 @@ namespace UnityEngine.Tests
 
             Assert.Equal(BuildTarget.StandaloneWindows64, BuildPipeline.GetBuildTargetByName("win64"));
             Assert.Equal(BuildTarget.StandaloneWindows64, BuildPipeline.GetBuildTargetByName("StandaloneWindows64"));
+            Assert.Equal(BuildTarget.StandaloneOSX, BuildPipeline.GetBuildTargetByName("osx"));
+            Assert.Equal(EditorUserBuildSettings.DefaultHostStandaloneTarget, BuildPipeline.GetBuildTargetByName("Standalone"));
+            Assert.Equal(BuildTarget.NoTarget, BuildPipeline.GetBuildTargetByName("osxintel64"));
+            Assert.Equal(BuildTarget.NoTarget, BuildPipeline.GetBuildTargetByName("osxarm64"));
+            Assert.Equal(BuildTarget.NoTarget, BuildPipeline.GetBuildTargetByName("Server"));
             Assert.Equal(BuildTarget.iOS, BuildPipeline.GetBuildTargetByName("iPhone"));
             Assert.Equal(BuildTarget.NoTarget, BuildPipeline.GetBuildTargetByName(""));
             Assert.Equal(BuildTarget.NoTarget, BuildPipeline.GetBuildTargetByName(null));
@@ -58,8 +63,11 @@ namespace UnityEngine.Tests
             Assert.Equal(BuildTargetGroup.iOS, BuildPipeline.GetBuildTargetGroupByName("iOS"));
             Assert.Equal(BuildTargetGroup.iOS, BuildPipeline.GetBuildTargetGroupByName("iPhone"));
             Assert.Equal(BuildTargetGroup.WSA, BuildPipeline.GetBuildTargetGroupByName("Windows Store Apps"));
+            Assert.Equal(BuildTargetGroup.WSA, BuildPipeline.GetBuildTargetGroupByName("WindowsStoreApps"));
             Assert.Equal(BuildTargetGroup.Switch, BuildPipeline.GetBuildTargetGroupByName("Nintendo Switch"));
+            Assert.Equal(BuildTargetGroup.Switch2, BuildPipeline.GetBuildTargetGroupByName("Nintendo Switch 2"));
             Assert.Equal(BuildTargetGroup.GameCoreXboxSeries, BuildPipeline.GetBuildTargetGroupByName("GameCoreScarlett"));
+            Assert.Equal(BuildTargetGroup.Unknown, BuildPipeline.GetBuildTargetGroupByName("Server"));
             Assert.Equal(BuildTargetGroup.Unknown, BuildPipeline.GetBuildTargetGroupByName(null));
 
             Assert.Equal("iPhone", BuildPipeline.GetBuildTargetGroupName(BuildTargetGroup.iOS));
@@ -161,8 +169,46 @@ namespace UnityEngine.Tests
             {
                 EditorUserBuildSettings.enableHeadlessMode = true;
                 Assert.Equal(StandaloneBuildSubtarget.Server, EditorUserBuildSettings.standaloneBuildSubtarget);
+                Assert.Equal((int)StandaloneBuildSubtarget.Server, EditorUserBuildSettings.GetActiveSubtargetFor(BuildTarget.StandaloneLinux64));
                 EditorUserBuildSettings.enableHeadlessMode = false;
                 Assert.Equal(StandaloneBuildSubtarget.Player, EditorUserBuildSettings.standaloneBuildSubtarget);
+                Assert.Equal((int)StandaloneBuildSubtarget.Player, EditorUserBuildSettings.GetActiveSubtargetFor(BuildTarget.StandaloneLinux64));
+
+                // Subtarget accessors across Standalone, Android, WebGL, and unsupported targets (PS4).
+                var savedSelStandaloneSub = EditorUserBuildSettings.selectedStandaloneBuildSubtarget;
+                var savedAndroidSub = EditorUserBuildSettings.androidBuildSubtarget;
+                var savedWebGLSub = EditorUserBuildSettings.webGLBuildSubtarget;
+                var savedPs4Sub = EditorUserBuildSettings.ps4BuildSubtarget;
+                try
+                {
+                    EditorUserBuildSettings.SetSelectedSubtargetFor(BuildTarget.StandaloneWindows64, (int)StandaloneBuildSubtarget.Server);
+                    Assert.Equal(StandaloneBuildSubtarget.Server, EditorUserBuildSettings.selectedStandaloneBuildSubtarget);
+                    Assert.Equal((int)StandaloneBuildSubtarget.Server, EditorUserBuildSettings.GetSelectedSubtargetFor(BuildTarget.StandaloneOSX));
+                    EditorUserBuildSettings.SetSelectedSubtargetFor(BuildTarget.StandaloneWindows64, (int)StandaloneBuildSubtarget.Default);
+                    Assert.Equal(StandaloneBuildSubtarget.Default, EditorUserBuildSettings.selectedStandaloneBuildSubtarget);
+
+                    EditorUserBuildSettings.SetSelectedSubtargetFor(BuildTarget.Android, (int)MobileTextureSubtarget.ETC2);
+                    Assert.Equal(MobileTextureSubtarget.ETC2, EditorUserBuildSettings.androidBuildSubtarget);
+                    Assert.Equal((int)MobileTextureSubtarget.ETC2, EditorUserBuildSettings.GetSelectedSubtargetFor(BuildTarget.Android));
+                    Assert.Equal((int)MobileTextureSubtarget.ETC2, EditorUserBuildSettings.GetActiveSubtargetFor(BuildTarget.Android));
+
+                    EditorUserBuildSettings.SetSelectedSubtargetFor(BuildTarget.WebGL, (int)WebGLTextureSubtarget.ASTC);
+                    Assert.Equal(WebGLTextureSubtarget.ASTC, EditorUserBuildSettings.webGLBuildSubtarget);
+                    Assert.Equal((int)WebGLTextureSubtarget.ASTC, EditorUserBuildSettings.GetSelectedSubtargetFor(BuildTarget.WebGL));
+                    Assert.Equal((int)WebGLTextureSubtarget.ASTC, EditorUserBuildSettings.GetActiveSubtargetFor(BuildTarget.WebGL));
+
+                    EditorUserBuildSettings.SetSelectedSubtargetFor(BuildTarget.PS4, (int)PS4BuildSubtarget.Iso);
+                    Assert.Equal(0, EditorUserBuildSettings.GetSelectedSubtargetFor(BuildTarget.PS4));
+                    Assert.Equal(0, EditorUserBuildSettings.GetActiveSubtargetFor(BuildTarget.PS4));
+                    Assert.Equal(PS4BuildSubtarget.PCHosted, EditorUserBuildSettings.ps4BuildSubtarget);
+                }
+                finally
+                {
+                    EditorUserBuildSettings.selectedStandaloneBuildSubtarget = savedSelStandaloneSub;
+                    EditorUserBuildSettings.androidBuildSubtarget = savedAndroidSub;
+                    EditorUserBuildSettings.webGLBuildSubtarget = savedWebGLSub;
+                    EditorUserBuildSettings.ps4BuildSubtarget = savedPs4Sub;
+                }
 
                 EditorUserBuildSettings.symlinkLibraries = true;
                 Assert.True(EditorUserBuildSettings.symlinkSources);
@@ -204,13 +250,31 @@ namespace UnityEngine.Tests
                     Assert.Equal(Il2CppCodeGeneration.OptimizeSpeed, prop.GetValue(null));
                     Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("il2CppCodeGeneration is obsolete"));
 
-                    // SwitchActiveBuildTarget mismatch logs error and returns false.
-                    Assert.True(EditorUserBuildSettings.SwitchActiveBuildTarget(EditorUserBuildSettings.activeBuildTarget));
-                    Assert.True(EditorUserBuildSettings.SwitchActiveBuildTargetAsync(
-                        BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget),
-                        EditorUserBuildSettings.activeBuildTarget));
+                    // SwitchActiveBuildTarget mismatch & subtarget checks log error and return false.
+                    var actTarget = EditorUserBuildSettings.activeBuildTarget;
+                    var actGroup = BuildPipeline.GetBuildTargetGroup(actTarget);
+                    Assert.True(EditorUserBuildSettings.SwitchActiveBuildTarget(actTarget));
+                    Assert.True(EditorUserBuildSettings.SwitchActiveBuildTargetAsync(actGroup, actTarget));
                     Assert.False(EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Android, BuildTarget.StandaloneLinux64));
                     Assert.Contains(capture.Entries, e => e.Type == LogType.Error && e.Message.Contains("must be part of"));
+                    Assert.False(EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Unknown, actTarget));
+
+                    if (actGroup == BuildTargetGroup.Standalone)
+                    {
+                        EditorUserBuildSettings.standaloneBuildSubtarget = StandaloneBuildSubtarget.Player;
+                        Assert.True(EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Standalone, actTarget));
+                        capture.Entries.Clear();
+                        Assert.False(EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Server, actTarget));
+                        Assert.Equal(StandaloneBuildSubtarget.Player, EditorUserBuildSettings.standaloneBuildSubtarget);
+                        Assert.Contains(capture.Entries, e => e.Type == LogType.Error && e.Message.Contains("not supported"));
+
+                        EditorUserBuildSettings.standaloneBuildSubtarget = StandaloneBuildSubtarget.Server;
+                        Assert.True(EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Server, actTarget));
+                        capture.Entries.Clear();
+                        Assert.False(EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Standalone, actTarget));
+                        Assert.Equal(StandaloneBuildSubtarget.Server, EditorUserBuildSettings.standaloneBuildSubtarget);
+                        Assert.Contains(capture.Entries, e => e.Type == LogType.Error && e.Message.Contains("not supported"));
+                    }
                 }
                 finally
                 {
@@ -260,8 +324,18 @@ namespace UnityEngine.Tests
                 "EditorUserSettings:\n" +
                 "  m_ObjectHideFlags: 0\n" +
                 "  serializedVersion: 4\n" +
+                "  m_ConfigSettings:\n" +
+                "    SeededPrivate:\n" +
+                "      value: 3054571400413f5a01\n" +
+                "      flags: 1\n" +
+                "    SeededPublic:\n" +
+                "      value: 3344560a0c563f5a01\n" +
+                "      flags: 0\n" +
                 "  m_VCAutomaticAdd: 0\n" +
                 "  m_SemanticMergeMode: 1\n" +
+                "  m_DesiredImportWorkerCount: 6\n" +
+                "  m_StandbyImportWorkerCount: 5\n" +
+                "  m_IdleImportWorkerShutdownDelay: 12345\n" +
                 "  m_CompressAssetsOnImport: 0\n" +
                 "  m_VCDebugCmd: 1\n";
             File.WriteAllText(assetPath, yaml);
@@ -272,14 +346,18 @@ namespace UnityEngine.Tests
             {
                 ProjectInfo.ProjectPath = tmpProject;
                 ProjectInfo.UnboundDirectoryPath = Path.Combine(tmpProject, "LibraryUnbound");
-                typeof(EditorUserSettings).GetField("s_Values", k_AnyStatic)?.SetValue(null, null);
-                typeof(EditorUserSettings).GetField("s_Own", k_AnyStatic)?.SetValue(null, null);
-                typeof(EditorUserSettings).GetField("s_ScalarsUnityFile", k_AnyStatic)?.SetValue(null, null);
+                EditorUserSettings.ResetCacheForTests();
 
                 Assert.False(EditorUserSettings.AutomaticAdd);
                 Assert.Equal(SemanticMergeMode.Premerge, EditorUserSettings.semanticMergeMode);
                 Assert.False(EditorUserSettings.compressAssetsOnImport);
                 Assert.True(EditorUserSettings.DebugCmd);
+                Assert.Equal(6, EditorUserSettings.desiredImportWorkerCount);
+                Assert.Equal(5, EditorUserSettings.standbyImportWorkerCount);
+                Assert.Equal(12345, EditorUserSettings.idleImportWorkerShutdownDelayMilliseconds);
+                // Seeded flags: 1 entry from UnityFile masks as "********"; flags: 0 reads plaintext.
+                Assert.Equal("********", EditorUserSettings.GetConfigValue("SeededPrivate"));
+                Assert.Equal("PublicVal", EditorUserSettings.GetConfigValue("SeededPublic"));
                 // Unspecified keys use Unity 6000.0.71f1 defaults.
                 Assert.True(EditorUserSettings.artifactGarbageCollection);
                 Assert.True(EditorUserSettings.overlayIcons);
@@ -290,35 +368,47 @@ namespace UnityEngine.Tests
                 Assert.True(EditorUserSettings.AutomaticAdd);
                 Assert.Equal(yaml, File.ReadAllText(assetPath));
 
-                // Private config values mask non-empty values as "********" and empty/null as "".
+                // Private config values mask non-empty values as "********" and persist flags: 1 to OwnFile across sessions.
                 EditorUserSettings.SetPrivateConfigValue("SecretKey", "TopSecret");
                 Assert.Equal("********", EditorUserSettings.GetConfigValue("SecretKey"));
                 EditorUserSettings.SetPrivateConfigValue("EmptySecret", "");
                 Assert.Equal("", EditorUserSettings.GetConfigValue("EmptySecret"));
                 EditorUserSettings.SetPrivateConfigValue("NullSecret", null);
                 Assert.Equal("", EditorUserSettings.GetConfigValue("NullSecret"));
-                // Overwriting with SetConfigValue reveals the new public value.
+
+                // Simulate a new session reloading OwnFile from disk: SecretKey stays masked via flags: 1.
+                EditorUserSettings.ResetCacheForTests();
+                Assert.Equal("********", EditorUserSettings.GetConfigValue("SecretKey"));
+                Assert.Equal("", EditorUserSettings.GetConfigValue("EmptySecret"));
+
+                // Overwriting with SetConfigValue clears flags to 0 and persists plaintext across sessions.
                 EditorUserSettings.SetConfigValue("SecretKey", "NowPublic");
                 Assert.Equal("NowPublic", EditorUserSettings.GetConfigValue("SecretKey"));
+                EditorUserSettings.ResetCacheForTests();
+                Assert.Equal("NowPublic", EditorUserSettings.GetConfigValue("SecretKey"));
 
-                // SoftReset clears config values and restores default property values (including import worker settings).
+                // SoftReset clears config values and restores built-in defaults for all serialized settings
+                // (including import worker settings, ignoring non-default on-disk values), while preserving
+                // non-serialized WorkOffline and leaving UserSettings/EditorUserSettings.asset untouched.
                 EditorUserSettings.WorkOffline = true;
-                EditorUserSettings.standbyImportWorkerCount = 9;
                 EditorUserSettings.SoftReset();
                 Assert.Null(EditorUserSettings.GetConfigValue("SecretKey"));
                 Assert.Null(EditorUserSettings.GetConfigValue("EmptySecret"));
+                Assert.Null(EditorUserSettings.GetConfigValue("SeededPrivate"));
+                Assert.Null(EditorUserSettings.GetConfigValue("SeededPublic"));
                 Assert.True(EditorUserSettings.AutomaticAdd);
-                Assert.False(EditorUserSettings.WorkOffline);
+                Assert.True(EditorUserSettings.WorkOffline);
                 Assert.Equal(SemanticMergeMode.Ask, EditorUserSettings.semanticMergeMode);
                 Assert.Equal(2, EditorUserSettings.standbyImportWorkerCount);
+                Assert.Equal(60000, EditorUserSettings.idleImportWorkerShutdownDelayMilliseconds);
+                Assert.Equal(EditorUserSettings.DefaultDesiredImportWorkerCount(SystemInfo.processorCount), EditorUserSettings.desiredImportWorkerCount);
+                Assert.Equal(yaml, File.ReadAllText(assetPath));
             }
             finally
             {
                 ProjectInfo.ProjectPath = prevProject;
                 ProjectInfo.UnboundDirectoryPath = prevUnbound;
-                typeof(EditorUserSettings).GetField("s_Values", k_AnyStatic)?.SetValue(null, null);
-                typeof(EditorUserSettings).GetField("s_Own", k_AnyStatic)?.SetValue(null, null);
-                typeof(EditorUserSettings).GetField("s_ScalarsUnityFile", k_AnyStatic)?.SetValue(null, null);
+                EditorUserSettings.ResetCacheForTests();
                 try { Directory.Delete(tmpProject, true); } catch { }
             }
         }
