@@ -216,6 +216,7 @@ namespace Unbound.Runtime
         internal static void Reset()
         {
             s_Files = null;
+            s_PlayTagManagerState = null;
             UnityEditor.EditorBuildSettings.Reset();
             UnityEditor.EditorSettings.ResetCachedSettings();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
@@ -297,12 +298,64 @@ namespace Unbound.Runtime
             name == "EditorBuildSettings"
             || (Compat.SettingsPersistenceMeasured && (name == "EditorSettings" || name == "VersionControlSettings"));
 
+        sealed class PlayTagManagerState
+        {
+            internal readonly SettingsFile File;
+            readonly YText m_Body;
+            readonly bool m_Pending;
+            readonly bool m_Dirty;
+            readonly int m_DirtyCount;
+            readonly string[] m_Tags = TagManager.All;
+            readonly string[] m_Layers = (string[])TagManager.Layers.Clone();
+            readonly (string Name, int Id)[] m_SortingLayers = SortingLayer.s_Layers.ToArray();
+            readonly string[] m_RenderingLayers = (string[])RenderingLayerMask.s_Names.Clone();
+
+            internal PlayTagManagerState(SettingsFile file)
+            {
+                File = file;
+                m_Body = file.Body.Clone();
+                m_Pending = file.Dirty;
+                m_Dirty = EditorUtility.IsDirty(file.Object);
+                m_DirtyCount = EditorUtility.GetDirtyCount(file.Object);
+            }
+
+            internal void Restore()
+            {
+                File.Documents[0].Body = m_Body;
+                File.Dirty = m_Pending;
+                EditorUtility.RestoreDirtyState(File.Object, m_Dirty, m_DirtyCount);
+                TagManager.SetProjectTags(m_Tags, replace: true);
+                m_Layers.CopyTo(TagManager.Layers, 0);
+                SortingLayer.s_Layers.Clear();
+                SortingLayer.s_Layers.AddRange(m_SortingLayers);
+                RenderingLayerMask.s_Names = m_RenderingLayers;
+            }
+        }
+
+        static PlayTagManagerState s_PlayTagManagerState;
+
+        internal static bool RecordPlayTagManagerEdit(SettingsFile file = null)
+        {
+            if (!Compat.TagManagerPlayStateMeasured || !EditorApplication.isPlaying) return false;
+            file ??= s_PlayTagManagerState?.File ?? AtPath("ProjectSettings/TagManager.asset");
+            if (file?.Name != "TagManager" || file.Body == null) return false;
+            s_PlayTagManagerState ??= new PlayTagManagerState(file);
+            return true;
+        }
+
+        internal static void RestorePlayTagManager()
+        {
+            var state = s_PlayTagManagerState;
+            s_PlayTagManagerState = null;
+            state?.Restore();
+        }
+
         /// <summary>A SerializedObject applied changes to a settings object: the engine takes them up.</summary>
         internal static void Applied(SettingsFile file)
         {
             bool kept = IsKeptFromPlayMode(file.Name);
             if (kept) file.PrePlayText = null;
-            if (!EditorApplication.isPlaying || kept)
+            if (!EditorApplication.isPlaying || kept || ReferenceEquals(s_PlayTagManagerState?.File, file))
             {
                 file.Dirty = true;
                 if (file.Object != null) EditorUtility.SetDirty(file.Object);
@@ -419,13 +472,14 @@ namespace Unbound.Runtime
             if (file?.Body == null) return;
             if (keptFromPlayMode)
                 file.PrePlayText = null;
-            else if (EditorApplication.isPlaying && file.PrePlayText == null && file.Documents != null)
+            else if (EditorApplication.isPlaying && file.PrePlayText == null && file.Documents != null
+                && !ReferenceEquals(s_PlayTagManagerState?.File, file))
                 file.PrePlayText = UnityYamlText.Write(file.Documents);
             change(file.Body);
             if (name == "ProjectSettings") ProjectSettingsText.Invalidate();
             if (string.Equals(name, "PresetManager", StringComparison.OrdinalIgnoreCase))
                 UnityEditor.Presets.Preset.ResetDefaultsCache();
-            if (!EditorApplication.isPlaying || keptFromPlayMode)
+            if (!EditorApplication.isPlaying || keptFromPlayMode || ReferenceEquals(s_PlayTagManagerState?.File, file))
             {
                 file.Dirty = true;
                 if (file.Object != null) EditorUtility.SetDirty(file.Object);
@@ -1068,9 +1122,10 @@ namespace Unbound.Runtime
         {
             var body = file.Body;
             if (body == null) return;
-            if (file is SettingsFile sf && EditorApplication.isPlaying && !SettingsAssets.IsKeptFromPlayMode(sf.Name)
-                && sf.PrePlayText == null && sf.Documents != null)
-                sf.PrePlayText = UnityYamlText.Write(sf.Documents);
+            if (file is SettingsFile settings && EditorApplication.isPlaying
+                && !SettingsAssets.RecordPlayTagManagerEdit(settings) && !SettingsAssets.IsKeptFromPlayMode(settings.Name)
+                && settings.PrePlayText == null && settings.Documents != null)
+                settings.PrePlayText = UnityYamlText.Write(settings.Documents);
             foreach (var child in root.Children)
             {
                 if (!child.Dirty || child.Schema == null) continue;

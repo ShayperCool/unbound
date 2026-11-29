@@ -46,6 +46,7 @@ namespace Unbound.Runtime
 
         internal static void EndLeavingPlayMode()
         {
+            SettingsAssets.RestorePlayTagManager();
             IsPlaying = false;
             s_LeavingPlayMode = false;
             // A Play mode left before its first frame has ended its entry too: Edit mode's

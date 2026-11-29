@@ -587,11 +587,14 @@ namespace UnityEditor
 
         /// <summary>Makes an object clean again with the dirty count it had (changes the Editor
         /// makes without dirtying the object).</summary>
-        internal static void RestoreClean(Object target, int dirtyCount)
+        internal static void RestoreClean(Object target, int dirtyCount) => RestoreDirtyState(target, false, dirtyCount);
+
+        internal static void RestoreDirtyState(Object target, bool dirty, int dirtyCount)
         {
             if (target is null) return;
             int id = target.GetInstanceID();
-            s_Dirty.Remove(id);
+            if (dirty) s_Dirty.Add(id);
+            else s_Dirty.Remove(id);
             if (dirtyCount > 0) s_DirtyCounts[id] = dirtyCount;
             else s_DirtyCounts.Remove(id);
         }

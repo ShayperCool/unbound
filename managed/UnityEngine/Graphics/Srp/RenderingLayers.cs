@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unbound.Runtime;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
@@ -97,6 +98,7 @@ namespace UnityEngine
             var names = new string[s_Names.Length + 1];
             Array.Copy(s_Names, names, s_Names.Length);
             names[^1] = name ?? "";
+            SettingsAssets.RecordPlayTagManagerEdit();
             s_Names = names;
             NamesChanged();
             return true;
@@ -116,6 +118,7 @@ namespace UnityEngine
             }
             var names = (string[])s_Names.Clone();
             names[index] = name ?? "";
+            SettingsAssets.RecordPlayTagManagerEdit();
             s_Names = names;
             NamesChanged();
             return true;
@@ -128,7 +131,7 @@ namespace UnityEngine
         {
             UnityEditor.TagManager.onRenderingLayersChanged?.Invoke();
             var names = s_Names;
-            Unbound.Runtime.SettingsAssets.Edit("TagManager", body =>
+            SettingsAssets.Edit("TagManager", body =>
             {
                 var list = Unbound.Runtime.YText.Seq();
                 foreach (var name in names) list.Items.Add(Unbound.Runtime.YText.Scalar(Unbound.Runtime.UnityYamlWriter.Scalar(name)));
@@ -144,6 +147,7 @@ namespace UnityEngine
                 Debug.LogError("Rendering layers always need at least one default layer. It's not possible to remove the default layer.");
                 return false;
             }
+            SettingsAssets.RecordPlayTagManagerEdit();
             s_Names = s_Names[..^1];
             NamesChanged();
             return true;
