@@ -337,6 +337,20 @@ namespace UnityEngine
 
         RenderSettings() { }
 
+        static RenderSettings s_SettingsObject;
+
+        /// <summary>The active scene's RenderSettings object singleton (used by
+        /// <see cref="UnityEditor.Unsupported.GetRenderSettings"/>).</summary>
+        internal static Object GetRenderSettings()
+        {
+            if (s_SettingsObject == null)
+            {
+                s_SettingsObject = new RenderSettings();
+                s_SettingsObject.hideFlags = HideFlags.HideAndDontSave;
+            }
+            return s_SettingsObject;
+        }
+
         /// <summary>A scene's RenderSettings: its document, and the values in effect while
         /// another scene was active (scripts may have changed them).</summary>
         sealed class SceneSettings
