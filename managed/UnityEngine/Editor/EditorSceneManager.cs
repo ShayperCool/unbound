@@ -452,9 +452,14 @@ namespace UnityEditor.SceneManagement
                 long fileLength = -1;
                 if (exists)
                 {
-                    var info = new System.IO.FileInfo(fullPath);
-                    writeTime = info.LastWriteTimeUtc;
-                    fileLength = info.Length;
+                    try
+                    {
+                        var info = new System.IO.FileInfo(fullPath);
+                        writeTime = info.LastWriteTimeUtc;
+                        fileLength = info.Length;
+                    }
+                    catch (System.IO.IOException) { exists = false; }
+                    catch (UnauthorizedAccessException) { exists = false; }
                 }
                 if (reuse != null && reuse.TryGetValue(item.path, out var reused) && reused.HasDocuments
                     && (!exists || (writeTime == reused.FileTimestampUtc && fileLength == reused.FileLength)))
@@ -471,7 +476,7 @@ namespace UnityEditor.SceneManagement
                 if (!SceneLoader.TryReadDocuments(item.path, out var docs, out var readError))
                 {
                     prepared = null;
-                    problem = $"Virtual-player scene restoration could not read '{item.path}': {readError}";
+                    problem = $"Virtual-player scene restoration could not read '{item.path}': {readError ?? "unknown error"}";
                     return false;
                 }
                 staged[i] = new PreparedSceneSetup(item, docs, true, writeTime, fileLength);
