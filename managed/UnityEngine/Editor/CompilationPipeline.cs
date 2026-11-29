@@ -298,7 +298,7 @@ namespace UnityEditor.Compilation
         {
             int slash = assemblyName.LastIndexOfAny(new[] { '/', '\\' });
             if (slash >= 0) assemblyName = assemblyName.Substring(slash + 1);
-            if (assemblyName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            if (assemblyName.EndsWith(".dll", StringComparison.Ordinal))
                 assemblyName = assemblyName.Substring(0, assemblyName.Length - 4);
             return assemblyName;
         }
@@ -306,15 +306,13 @@ namespace UnityEditor.Compilation
         static GameAssembly Named(string assemblyName)
         {
             if (string.IsNullOrEmpty(assemblyName)) return null;
-            assemblyName = AssemblyNameWithoutExtension(assemblyName);
+            if (assemblyName.EndsWith(".dll", StringComparison.Ordinal)) assemblyName = assemblyName.Substring(0, assemblyName.Length - 4);
             return ScriptAssemblies().FirstOrDefault(d => d.Name == assemblyName);
         }
 
-        static string FindAsmdefPathByName(string assemblyName)
+        static string FindAsmdefPathByName(string wanted)
         {
-            if (string.IsNullOrEmpty(assemblyName) || !Native.IsReady) return null;
-            string wanted = AssemblyNameWithoutExtension(assemblyName);
-            if (string.IsNullOrEmpty(wanted)) return null;
+            if (string.IsNullOrEmpty(wanted) || !Native.IsReady) return null;
             foreach (var path in AssetDatabase.GetAllAssetPaths())
             {
                 if (!path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase)) continue;
@@ -350,9 +348,12 @@ namespace UnityEditor.Compilation
         {
             if (assemblyName == null)
                 throw new NullReferenceException();
-            var d = Named(assemblyName);
-            if (d != null && d.Asmdef.Length > 0) return d.Asmdef;
-            return FindAsmdefPathByName(assemblyName);
+            if (assemblyName.Length == 0) return null;
+            string wanted = AssemblyNameWithoutExtension(assemblyName);
+            if (wanted.Length == 0) return null;
+            var d = ScriptAssemblies().FirstOrDefault(a => a.Name == wanted);
+            if (d != null) return d.Asmdef.Length > 0 ? d.Asmdef : null;
+            return FindAsmdefPathByName(wanted);
         }
 
         const string GuidReferencePrefix = "GUID:";

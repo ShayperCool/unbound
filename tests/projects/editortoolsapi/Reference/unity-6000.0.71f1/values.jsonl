@@ -78,7 +78,11 @@
 {"k":"cp.ref2path.unknown","v":"ok:<null>"}
 {"k":"cp.name2path.null","v":"ex:NullReferenceException"}
 {"k":"cp.name2path.dir_dll","v":"ok:Assets/SubAsm/EditorToolsApiSubAsm.asmdef"}
+{"k":"cp.name2path.upper_dll","v":"ok:<null>"}
 {"k":"cp.name2path.empty_asmdef","v":"ok:Assets/EmptyAsm/EditorToolsApiEmptyAsm.asmdef"}
+{"k":"cp.defines.name","v":"True"}
+{"k":"cp.defines.dir_dll","v":"False"}
+{"k":"cp.rspdefines.dir_dll","v":"False"}
 {"k":"cp.guid2ref.null","v":"GUID:"}
 {"k":"cp.guid2ref.empty","v":"GUID:"}
 {"k":"cp.guid2ref.abc","v":"GUID:abc"}
@@ -99,7 +103,8 @@
 {"k":"fu.write2.ok","v":"True|abc"}
 {"k":"fu.write3.ro","v":"True||def"}
 {"k":"fu.write3.baddir","v":"False|has_msg=True"}
-{"k":"fu.isro.builtin","v":"ok:False"}
+{"k":"fu.isro.builtin_extra","v":"True|ex:DirectoryNotFoundException"}
+{"k":"fu.isro.builtin_mesh","v":"True|ex:FileNotFoundException"}
 {"k":"fu.write3.empty_path","v":"ex:ArgumentException"}
 {"k":"fu.isro.hook_denied","v":"ok:False"}
 {"k":"fu.write3.hook_deny_msg","v":"False|denied-by-hook|unchanged=True"}
