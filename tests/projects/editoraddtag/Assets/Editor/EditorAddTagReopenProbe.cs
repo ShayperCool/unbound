@@ -56,6 +56,8 @@ public static class EditorAddTagReopenProbe
             case "flow-edit-wrapped": RecordWrappedFlowEdit(); break;
             case "flow-save-write": WriteFlowSettings(); break;
             case "flow-save-read": ReadFlowSettings(); break;
+            case "padded-fields":
+            case "flow-boundaries": RecordSettingsEdits(); break;
         }
     }
 
@@ -269,6 +271,48 @@ public static class EditorAddTagReopenProbe
             Encode("rendering.live", RenderingLayerMask.RenderingLayerToName(1) + "|" + RenderingLayerMask.NameToRenderingLayer("~")),
         });
     }
+
+    public static void RecordSettingsEdits() => EditorApplication.delayCall += () =>
+    {
+        var target = AssetDatabase.LoadMainAssetAtPath(SettingsPath);
+        var rows = new List<string>();
+        using var settings = new SerializedObject(target);
+
+        void Observe(string phase)
+        {
+            settings.Update();
+            var tags = InternalEditorUtility.tags;
+            var ordinary = settings.FindProperty("layers");
+            var rendering = settings.FindProperty("m_RenderingLayers");
+            var sorting = settings.FindProperty("m_SortingLayers");
+            rows.Add(Encode(phase + ".tags", string.Join("|", ReadTags(settings)) + "|"
+                + tags.Contains("Ordinary") + "|" + tags.Contains("Added after unrelated edit")));
+            rows.Add(Encode(phase + ".layers.live", string.Join("|", Enumerable.Range(0, 9).Select(LayerMask.LayerToName))));
+            rows.Add(Encode(phase + ".layers.serialized", string.Join("|", Enumerable.Range(0, 9)
+                .Select(i => ordinary.GetArrayElementAtIndex(i).stringValue))));
+            rows.Add(Encode(phase + ".rendering.live", string.Join("|", RenderingLayerMask.GetDefinedRenderingLayerNames())));
+            rows.Add(Encode(phase + ".rendering.serialized", string.Join("|", Enumerable.Range(0, rendering.arraySize)
+                .Select(i => rendering.GetArrayElementAtIndex(i).stringValue))));
+            rows.Add(Encode(phase + ".sorting.live", string.Join("|", SortingLayer.layers.Select(layer => layer.name + ":" + layer.id))));
+            rows.Add(Encode(phase + ".sorting.serialized", string.Join("|", Enumerable.Range(0, sorting.arraySize).Select(i =>
+            {
+                var layer = sorting.GetArrayElementAtIndex(i);
+                return layer.FindPropertyRelative("name").stringValue + ":" + layer.FindPropertyRelative("uniqueID").longValue;
+            }))));
+        }
+
+        Observe("before");
+        var layers = settings.FindProperty("layers");
+        layers.GetArrayElementAtIndex(1).stringValue = "Reassigned built-in";
+        layers.GetArrayElementAtIndex(8).stringValue = "Changed user layer";
+        settings.ApplyModifiedProperties();
+        Observe("applied");
+        InternalEditorUtility.AddTag("Added after unrelated edit");
+        AssetDatabase.SaveAssets();
+        Observe("saved");
+        rows.Add(Encode("settingsBytes", Convert.ToBase64String(File.ReadAllBytes(SettingsPath))));
+        Finish(rows);
+    };
 
     static void Capture()
     {

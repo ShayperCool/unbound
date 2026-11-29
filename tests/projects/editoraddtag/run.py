@@ -37,7 +37,9 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'typed-save': 'EditorAddTagReopenProbe.ReadTypedLayout',
             'flow-edit': 'EditorAddTagReopenProbe.RecordFlowEdit',
             'flow-edit-wrapped': 'EditorAddTagReopenProbe.RecordWrappedFlowEdit',
-            'flow-save': 'EditorAddTagReopenProbe.ReadFlowSettings'}
+            'flow-save': 'EditorAddTagReopenProbe.ReadFlowSettings',
+            'padded-fields': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'flow-boundaries': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -49,7 +51,7 @@ WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
 
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
-              'flow-edit', 'flow-edit-wrapped')
+              'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -114,6 +116,16 @@ def assemble_editor_session(root, profile):
                 fixture += b'  m_RenderingLayers: [Custom0, "~", "Draw, Last"]  \n'
             else:
                 fixture += b'  m_RenderingLayers: [Custom0,\n    "~", "Draw, Last"]  \n'
+        if profile == 'padded-fields':
+            fixture = fixture.replace(b'  tags:\n', b'  tags:  \n', 1)
+            fixture = fixture.replace(b'  layers:\n  - Default\n  - TransparentFX\n  - Ignore Raycast\n',
+                                      b'  layers:\n  - First\n  - Second\n  - Third\n', 1)
+            fixture = fixture.replace(b'  - Water\n  - UI\n', b'  - Fifth\n  - Sixth\n', 1)
+        if profile == 'flow-boundaries':
+            fixture = fixture[:fixture.index(b'  m_SortingLayers:\n')] + (
+                b'  m_SortingLayers: [{name: Default, uniqueID: 0, locked: 0}, {name: , uniqueID: 42, locked: 0}]\n'
+                b'  m_RenderingLayers: [Default, Designer\'s Layer, "Before  \n    After"] # note\n'
+            )
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
