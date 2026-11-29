@@ -144,6 +144,7 @@ public static class EditorTransformBoundsProbe
 
     static void RecordPolygonPhysics(List<string> rows, Bounds local)
     {
+        var pathRows = new List<string>();
         var owner = new GameObject("Polygon physics");
         var parent = new GameObject("Polygon scale parent");
         owner.transform.SetParent(parent.transform, false);
@@ -176,25 +177,51 @@ public static class EditorTransformBoundsProbe
             polygon.offset = Vector2.zero;
             owner.transform.localScale = Vector3.one;
 
+            polygon.pathCount = 2;
             polygon.SetPath(0, triangle);
             polygon.SetPath(1, coincident);
             Record("polygon.physics.mixed");
+            RecordPaths("polygon.paths.mixed");
             polygon.SetPath(0, new Vector2[3]);
             Record("polygon.physics.allCoincident");
+            RecordPaths("polygon.paths.allCoincident");
             polygon.pathCount = 1;
             polygon.points = new[] { Vector2.zero, Vector2.right };
             Record("polygon.physics.two");
             polygon.pathCount = 0;
             Record("polygon.physics.noPaths");
 
-            void Record(string key)
+            polygon.pathCount = 2;
+            polygon.SetPath(0, coincident);
+            RecordPaths("polygon.paths.coincidentThenEmpty");
+            polygon.pathCount = 0;
+            polygon.pathCount = 2;
+            polygon.SetPath(1, coincident);
+            RecordPaths("polygon.paths.emptyThenCoincident");
+            var edge = new[] { Vector2.zero, Vector2.right };
+            polygon.SetPath(0, edge);
+            RecordPaths("polygon.paths.shortThenCoincident");
+            polygon.SetPath(0, coincident);
+            polygon.SetPath(1, edge);
+            RecordPaths("polygon.paths.coincidentThenShort");
+
+            rows.AddRange(pathRows);
+
+            void Record(string key) => rows.Add(JsonUtility.ToJson(new TextRow
+                { k = key, v = WithState(Points(polygon.points)) }));
+
+            void RecordPaths(string key)
             {
-                var points = string.Join(";", polygon.points.Select(point =>
-                    point.x.ToString("R", CultureInfo.InvariantCulture) + "," +
-                    point.y.ToString("R", CultureInfo.InvariantCulture)));
-                rows.Add(JsonUtility.ToJson(new TextRow { k = key,
-                    v = points + "|" + polygon.shapeCount + "|" + polygon.errorState }));
+                var paths = Enumerable.Range(0, polygon.pathCount).Select(i => Points(polygon.GetPath(i)));
+                pathRows.Add(JsonUtility.ToJson(new TextRow { k = key,
+                    v = WithState(polygon.pathCount + "|" + string.Join("/", paths)) }));
             }
+
+            string WithState(string value) => value + "|" + polygon.shapeCount + "|" + polygon.errorState;
+
+            static string Points(Vector2[] points) => string.Join(";", points.Select(point =>
+                point.x.ToString("R", CultureInfo.InvariantCulture) + "," +
+                point.y.ToString("R", CultureInfo.InvariantCulture)));
         }
         finally
         {
