@@ -181,14 +181,22 @@ pub fn lock_text(
     let by_name: BTreeMap<&str, &Package> = packages.iter().map(|p| (p.name.as_str(), p)).collect();
     let feature_members: BTreeMap<&str, BTreeSet<String>> = packages
         .iter()
-        .filter(|package| {
-            !features.recommendations.is_empty() && package.source == PackageSource::BuiltIn
-        })
+        .filter(|package| package.source == PackageSource::BuiltIn)
         .filter_map(|package| {
             let members: BTreeSet<_> = feature_default_members(&package.root).collect();
             (!members.is_empty()).then_some((package.name.as_str(), members))
         })
         .collect();
+    for (feature, members) in &feature_members {
+        if let Some(member) = members
+            .iter()
+            .find(|member| !features.recommendations.contains_key(member.as_str()))
+        {
+            anyhow::bail!(
+                "built-in feature {feature} has an unresolved default dependency {member}"
+            );
+        }
+    }
     // The manifest dependencies and embedded packages start at depth zero. A feature
     // supplies the depth of a displaced pin's replacement. Unchanged requirements shared
     // by the pin and the replacement still come from the manifest at depth one.
@@ -632,13 +640,14 @@ pub fn resolve(
         // version that drops the upgrader, pin the oscillating package to its highest version in
         // the cycle and replay to a consistent fixed point.
         let mut previous = Vec::new();
-        let mut history: Vec<(Vec<PackageRequest>, BTreeMap<String, String>)> = Vec::new();
-        let registry_versions = |resolution: &Resolution| -> BTreeMap<String, String> {
+        let mut history: Vec<(Vec<PackageRequest>, BTreeMap<String, (String, PathBuf)>)> =
+            Vec::new();
+        let registry_versions = |resolution: &Resolution| -> BTreeMap<String, (String, PathBuf)> {
             resolution
                 .packages
                 .iter()
                 .filter(|p| p.source == PackageSource::Registry)
-                .map(|p| (p.name.clone(), p.version.clone()))
+                .map(|p| (p.name.clone(), (p.version.clone(), p.root.clone())))
                 .collect()
         };
         loop {
@@ -649,7 +658,7 @@ pub fn resolve(
             if let Some(cycle_start) = history.iter().position(|(past, _)| *past == requests) {
                 let mut highest: BTreeMap<&str, &str> = BTreeMap::new();
                 for (_, versions) in &history[cycle_start..] {
-                    for (name, version) in versions {
+                    for (name, (version, _)) in versions {
                         highest
                             .entry(name.as_str())
                             .and_modify(|best| {
@@ -660,22 +669,42 @@ pub fn resolve(
                             .or_insert(version.as_str());
                     }
                 }
-                let mut raised = false;
+                let mut varying: Vec<(&str, &str, bool)> = Vec::new();
                 for (name, best) in highest {
                     let varies = history[cycle_start..]
                         .iter()
-                        .any(|(_, versions)| versions.get(name).is_some_and(|v| v != best));
+                        .any(|(_, versions)| versions.get(name).is_some_and(|(v, _)| v != best));
                     if varies
                         && !protected.contains(name)
                         && floors.get(name).is_none_or(|current| newer(best, current))
                     {
-                        floors.insert(name.to_owned(), best.to_owned());
-                        raised = true;
+                        let mut first_deps: Option<Vec<(String, String)>> = None;
+                        let mut deps_vary = false;
+                        for (_, versions) in &history[cycle_start..] {
+                            if let Some((_, root)) = versions.get(name) {
+                                let deps = package_dependencies(root);
+                                match &first_deps {
+                                    None => first_deps = Some(deps),
+                                    Some(prev) if *prev != deps => {
+                                        deps_vary = true;
+                                        break;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                        varying.push((name, best, deps_vary));
                     }
                 }
-                if !raised {
+                let chosen = varying
+                    .iter()
+                    .find(|(_, _, deps_vary)| *deps_vary)
+                    .or_else(|| varying.first())
+                    .copied();
+                let Some((name, best, _)) = chosen else {
                     anyhow::bail!("built-in feature package requirements do not converge");
-                }
+                };
+                floors.insert(name.to_owned(), best.to_owned());
                 history.clear();
                 previous = requests.clone();
                 resolution = resolve_requests(requests, false, &floors);
@@ -821,19 +850,36 @@ fn select_feature_version(
             displaced_requirements: None,
         });
     }
-    let installed_recommendation = installed_recommendation?;
+    let Some(installed_recommendation) = installed_recommendation else {
+        tracing::warn!(
+            "feature package {name}: no default version in the Unity installation manifest"
+        );
+        return None;
+    };
     if std::env::var_os("UNBOUND_OFFLINE").is_some() {
+        tracing::warn!("feature package {name}: offline; default version cannot be resolved");
         return None;
     }
     let registry = manifest.registry_for(name);
     let document = match registry_document(registry, name, crate::upm_config::user()) {
-        Ok(document) => document?,
+        Ok(Some(document)) => document,
+        Ok(None) => {
+            tracing::warn!("feature package {name}: not found in registry {registry}");
+            return None;
+        }
         Err(error) => {
             tracing::warn!("feature package {name}: {error:#}");
             return None;
         }
     };
-    let recommended = latest_feature_version(&document, install.version, installed_recommendation)?;
+    let Some(recommended) =
+        latest_feature_version(&document, install.version, installed_recommendation)
+    else {
+        tracing::warn!(
+            "feature package {name}: no compatible stable version found for line {installed_recommendation}"
+        );
+        return None;
+    };
     let effective = pin
         .filter(|p| newer(p, &recommended))
         .unwrap_or(&recommended)
@@ -933,7 +979,7 @@ fn latest_feature_version(
                 return None;
             }
             if let Some(family) = entry["unity"].as_str() {
-                let release = entry["unityRelease"].as_str().unwrap_or("0f1");
+                let release = entry["unityRelease"].as_str().unwrap_or("0a0");
                 let minimum = format!("{family}.{release}").parse::<UnityVersion>().ok()?;
                 if minimum > editor {
                     return None;
@@ -1418,6 +1464,11 @@ mod tests {
             latest_feature_version(&metadata, UnityVersion::new(6000, 3, 0), "13.0.0").as_deref(),
             Some("13.0.6")
         );
+        let alpha: UnityVersion = "6000.0.0a1".parse().unwrap();
+        assert_eq!(
+            latest_feature_version(&metadata, alpha, "10.2.2").as_deref(),
+            Some("10.2.4")
+        );
     }
 
     #[test]
@@ -1505,14 +1556,12 @@ mod tests {
             &manifest,
             r#"{"dependencies":{"com.probe.feature":"1.0.0","com.probe.member":"1.0.0"}}"#,
         );
-        let text = lock_text(&project, &packages, &FeatureLock::default())
-            .unwrap()
-            .unwrap();
-        let lock: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(lock["dependencies"]["com.probe.member"]["depth"], 0);
-        assert_eq!(
-            lock["dependencies"]["com.probe.feature"]["dependencies"]["com.probe.member"],
-            "default"
+        let err = lock_text(&project, &packages, &FeatureLock::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("com.probe.member"),
+            "expected unresolved default member error, got: {err}"
         );
         std::fs::remove_dir_all(&project).unwrap();
     }
@@ -2119,7 +2168,7 @@ mod tests {
             &cache.join("com.probe.root@1.0.0"),
             "com.probe.root",
             "1.0.0",
-            r#""com.probe.cycle":"1.0.0""#,
+            r#""com.probe.cycle":"1.0.0","com.probe.aa-collateral":"1.0.0""#,
         );
         package(
             &cache.join("com.probe.cycle@1.0.0"),
@@ -2131,7 +2180,19 @@ mod tests {
             &cache.join("com.probe.helper@1.0.0"),
             "com.probe.helper",
             "1.0.0",
-            r#""com.probe.cycle":"2.0.0""#,
+            r#""com.probe.cycle":"2.0.0","com.probe.aa-collateral":"2.0.0""#,
+        );
+        package(
+            &cache.join("com.probe.aa-collateral@1.0.0"),
+            "com.probe.aa-collateral",
+            "1.0.0",
+            "",
+        );
+        package(
+            &cache.join("com.probe.aa-collateral@2.0.0"),
+            "com.probe.aa-collateral",
+            "2.0.0",
+            "",
         );
         package(
             &cache.join("com.probe.cycle@2.0.0"),
@@ -2155,8 +2216,65 @@ mod tests {
             selected.get("com.probe.cycle").map(String::as_str),
             Some("2.0.0")
         );
+        assert_eq!(
+            selected.get("com.probe.aa-collateral").map(String::as_str),
+            Some("1.0.0")
+        );
         assert!(!selected.contains_key("com.probe.helper"));
         assert!(resolution.missing.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn feature_lock_refuses_to_write_default_when_registry_lookup_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-feature-unresolved-lock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (registry, stop, server) = serve_registry(BTreeMap::new());
+        let project = root.join("project");
+        write(
+            &project.join("Packages/manifest.json"),
+            &format!(
+                r#"{{"scopedRegistries":[{{"name":"test","url":"{registry}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.member":"1.0.0"}}}}"#
+            ),
+        );
+        let data = root.join("Data");
+        write(
+            &data.join("Resources/PackageManager/BuiltInPackages/com.probe.feature/package.json"),
+            r#"{"name":"com.probe.feature","type":"feature","version":"1.0.0","dependencies":{"com.probe.member":"default"}}"#,
+        );
+        write(
+            &data.join("Resources/PackageManager/Editor/manifest.json"),
+            r#"{"packages":{"com.probe.member":{"version":"1.0.0"}}}"#,
+        );
+        package(
+            &project.join("Library/PackageCache/com.probe.member@1.0.0"),
+            "com.probe.member",
+            "1.0.0",
+            "",
+        );
+        let install = UnityInstall {
+            data,
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        let rules = PackageResolutionRules {
+            builtin_feature_defaults: true,
+            ..PackageResolutionRules::default()
+        };
+        let resolution = resolve(&project, &install, rules).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server.join();
+        assert!(resolution.missing.is_empty());
+        assert!(resolution.inexact.is_empty());
+        let err = lock_text(&project, &resolution.packages, &resolution.feature_lock)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("com.probe.feature") && err.contains("com.probe.member"),
+            "expected unresolved feature default error, got: {err}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
