@@ -31,6 +31,46 @@ namespace UnityEditor
 
         public static event Action sceneListChanged;
 
+        internal static void SceneListChanged()
+        {
+            if (!Compat.EditorJsonBuildHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorBuildSettings.SceneListChanged");
+                return;
+            }
+            sceneListChanged?.Invoke();
+        }
+
+        internal static EditorBuildSettingsScene[] GetActiveBuildProfileSceneList()
+        {
+            if (!Compat.EditorJsonBuildHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorBuildSettings.GetActiveBuildProfileSceneList");
+                return Array.Empty<EditorBuildSettingsScene>();
+            }
+            return null;
+        }
+
+        internal static void SetEditorBuildSettingsSceneIgnoreProfile(EditorBuildSettingsScene[] scenes)
+        {
+            if (!Compat.EditorJsonBuildHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorBuildSettings.SetEditorBuildSettingsSceneIgnoreProfile");
+                return;
+            }
+            SetScenes(scenes);
+        }
+
+        internal static EditorBuildSettingsScene[] GetEditorBuildSettingsSceneIgnoreProfile()
+        {
+            if (!Compat.EditorJsonBuildHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorBuildSettings.GetEditorBuildSettingsSceneIgnoreProfile");
+                return Array.Empty<EditorBuildSettingsScene>();
+            }
+            return Copies();
+        }
+
         /// <summary>The scene list and config objects the host read from the project's file.</summary>
         internal static void Configure(IEnumerable<EditorBuildSettingsScene> scenes, Dictionary<string, (string Guid, long FileId)> configObjects)
         {

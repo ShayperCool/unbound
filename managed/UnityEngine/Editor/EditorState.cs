@@ -636,7 +636,19 @@ namespace UnityEditor
         [Unbound.EditorFaithful("measured: tests/projects/editor env.scriptCompilationFailed")]
         public static bool scriptCompilationFailed => false;
 
-        public static bool audioMasterMute { get; set; }
+        static bool s_AudioMasterMute;
+
+        public static bool audioMasterMute
+        {
+            get => s_AudioMasterMute;
+            set
+            {
+                if (value == s_AudioMasterMute) return;
+                s_AudioMasterMute = value;
+                if (Compat.EditorJsonBuildHelpersMeasured)
+                    NotifyAudioMasterMuteChanged(value);
+            }
+        }
 
         /// <summary>A dialog nobody can answer: its cancel button (1), as the batch-mode Editor
         /// answers (measured).</summary>

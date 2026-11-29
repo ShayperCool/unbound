@@ -160,6 +160,12 @@ namespace Unbound.Runtime
         /// (tests/projects/editoruserbuildsettings). Other families keep reporting Stubs.NotImplemented.</summary>
         internal static bool EditorUserBuildSettingsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>UnityEditor.Json, BuildTargetConverter, PostprocessBuildPlayer boot-config/manifest
+        /// helpers, EditorBuildSettings internal scene-list helpers, and EditorUtility path/state helpers
+        /// measured on Unity 6000.0.71f1 (tests/projects/editorjsonbuild). Other families keep reporting
+        /// Stubs.NotImplemented.</summary>
+        internal static bool EditorJsonBuildHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>VersionControlSettings.mode validation and persistence, EditorSettings unified
         /// enterPlayModeOptionsEnabled/enterPlayModeOptions and persistence after leaving Play mode,
         /// and PlayerSettings runInBackground/defaultScreenWidth/defaultScreenHeight/allowUnsafeCode/

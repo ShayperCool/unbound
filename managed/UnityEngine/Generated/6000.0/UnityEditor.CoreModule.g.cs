@@ -4673,11 +4673,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildReportRestService.OnDisable"); }
     }
     [global::Unbound.Stub]
-    internal unsafe static partial class BuildTargetConverter
-    {
-        [global::Unbound.Stub] public static global::UnityEngine.RuntimePlatform TryConvertToRuntimePlatform(global::UnityEditor.BuildTarget buildTarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetConverter.TryConvertToRuntimePlatform"); return default; }
-    }
-    [global::Unbound.Stub]
     internal unsafe static partial class BuildTargetDiscovery
     {
         [global::Unbound.Stub] public static bool PlatformHasFlag(global::UnityEditor.BuildTarget platform, global::UnityEditor.BuildTargetDiscovery.TargetAttributes flag) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.PlatformHasFlag"); return default; }
@@ -7126,13 +7121,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static string[] GetUnchangedAssemblyNames() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAssemblies.GetUnchangedAssemblyNames"); return global::System.Array.Empty<string>(); }
         internal static bool AllAssembliesAreUnchanged { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorAssemblies.AllAssembliesAreUnchanged"); return default; } }
     }
-    unsafe partial class EditorBuildSettings
-    {
-        [global::Unbound.Stub] internal static void SceneListChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorBuildSettings.SceneListChanged"); }
-        [global::Unbound.Stub] internal static global::UnityEditor.EditorBuildSettingsScene[] GetActiveBuildProfileSceneList() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorBuildSettings.GetActiveBuildProfileSceneList"); return global::System.Array.Empty<global::UnityEditor.EditorBuildSettingsScene>(); }
-        [global::Unbound.Stub] internal static void SetEditorBuildSettingsSceneIgnoreProfile(global::UnityEditor.EditorBuildSettingsScene[] scenes) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorBuildSettings.SetEditorBuildSettingsSceneIgnoreProfile"); }
-        [global::Unbound.Stub] internal static global::UnityEditor.EditorBuildSettingsScene[] GetEditorBuildSettingsSceneIgnoreProfile() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorBuildSettings.GetEditorBuildSettingsSceneIgnoreProfile"); return global::System.Array.Empty<global::UnityEditor.EditorBuildSettingsScene>(); }
-    }
     [global::Unbound.Stub]
     internal unsafe partial class EditorCache : global::System.IDisposable
     {
@@ -7864,7 +7852,6 @@ namespace UnityEditor
     unsafe partial class EditorUtility
     {
         [global::Unbound.Stub] public static bool WarnPrefab(global::UnityEngine.Object target, string title, string warning, string okButton) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.WarnPrefab"); return default; }
-        [global::Unbound.Stub] public static bool IsUnityExtensionsInitialized() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.IsUnityExtensionsInitialized"); return default; }
         [global::Unbound.Stub] public static bool IsValidUnityYAML(string yaml) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.IsValidUnityYAML"); return default; }
         [global::Unbound.Stub] public static void CompressTexture(global::UnityEngine.Texture2D texture, global::UnityEngine.TextureFormat format, int quality) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.CompressTexture"); }
         [global::Unbound.Stub] public static void CompressCubemapTexture(global::UnityEngine.Cubemap texture, global::UnityEngine.TextureFormat format, int quality) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.CompressCubemapTexture"); }
@@ -7887,16 +7874,13 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void ForceReloadInspectors() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.ForceReloadInspectors"); }
         [global::Unbound.Stub] internal static void ForceRebuildInspectors() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.ForceRebuildInspectors"); }
         [global::Unbound.Stub] internal static void DelayedForceRebuildInspectors() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.DelayedForceRebuildInspectors"); }
-        [global::System.Obsolete("ExtractOggFile has no effect anymore")] [global::Unbound.Stub] public static bool ExtractOggFile(global::UnityEngine.Object obj, string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.ExtractOggFile"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.GameObject Internal_CreateGameObjectWithHideFlags(string name, global::UnityEngine.HideFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.Internal_CreateGameObjectWithHideFlags"); return default; }
         [global::Unbound.Stub] public static void OpenWithDefaultApp(string fileName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.OpenWithDefaultApp"); }
         [global::Unbound.Stub] internal static bool WSACreateTestCertificate(string path, string publisher, string password, bool overwrite) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.WSACreateTestCertificate"); return default; }
         [global::Unbound.Stub] internal static bool WSAGetCertificateExpirationDate(string path, string password, out long expirationDate) { expirationDate = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.WSAGetCertificateExpirationDate"); return default; }
-        [global::Unbound.Stub] internal static bool IsWindows10OrGreater() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.IsWindows10OrGreater"); return default; }
         [global::Unbound.Stub] public static void SetCameraAnimateMaterials(global::UnityEngine.Camera camera, bool animate) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.SetCameraAnimateMaterials"); }
         [global::Unbound.Stub] public static void SetCameraAnimateMaterialsTime(global::UnityEngine.Camera camera, float time) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.SetCameraAnimateMaterialsTime"); }
         [global::Unbound.Stub] public static void UpdateGlobalShaderProperties(float time) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.UpdateGlobalShaderProperties"); }
-        [global::Unbound.Stub] internal static string GetInvalidFilenameChars() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.GetInvalidFilenameChars"); return default; }
         [global::Unbound.Stub] internal static bool IsAutoRefreshEnabled() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.IsAutoRefreshEnabled"); return default; }
         [global::Unbound.Stub] internal static string GetActiveNativePlatformSupportModuleName() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.GetActiveNativePlatformSupportModuleName"); return default; }
         [global::Unbound.Stub] internal static void LaunchBugReporter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.LaunchBugReporter"); }
@@ -7947,16 +7931,9 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void Internal_DisplayPopupMenu(global::UnityEngine.Rect position, string menuItemPath, global::UnityEngine.Object context, int contextUserData, bool shouldDiscardMenuOnSecondClick = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.Internal_DisplayPopupMenu"); }
         [global::Unbound.Stub] internal static global::UnityEngine.GameObject InstantiateForAnimatorPreview(global::UnityEngine.Object original) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.InstantiateForAnimatorPreview"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Object InstantiateRemoveAllNonAnimationComponents(global::UnityEngine.Object original, global::UnityEngine.Vector3 position, global::UnityEngine.Quaternion rotation) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.InstantiateRemoveAllNonAnimationComponents"); return default; }
-        [global::Unbound.Stub] internal static string GetTransformPath(global::UnityEngine.Transform tform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.GetTransformPath"); return default; }
-        [global::Unbound.Stub] internal static string GetHierarchyPath(global::UnityEngine.GameObject gameObject, bool includeScene = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.GetHierarchyPath"); return default; }
         [global::Unbound.Stub] public static void SetCustomDiffTool(string path, string twoWayDiff, string threeWayDiff, string mergeCommand, bool forceEnableCustomTool = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.SetCustomDiffTool"); }
         [global::Unbound.Stub] public static void ClearDefaultParentObject(global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.ClearDefaultParentObject"); }
-        internal static bool Internal_AudioMasterMute { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.Internal_AudioMasterMute"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.Internal_AudioMasterMute"); } }
-        internal static bool audioProfilingEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.audioProfilingEnabled"); return default; } }
-        internal static bool isInSafeMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.isInSafeMode"); return default; } }
         public static global::UnityEngine.Color activePlayModeTint { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.activePlayModeTint"); return default; } }
-        internal static event global::UnityEditor.EditorUtility.AudioMasterMuteWasUpdated onAudioMasterMuteWasUpdated { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.onAudioMasterMuteWasUpdated"); } [global::Unbound.Stub] remove { } }
-        internal unsafe delegate void AudioMasterMuteWasUpdated(bool value);
     }
     unsafe partial class EditorWindow
     {
@@ -11252,12 +11229,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static bool HasNormals(global::UnityEngine.Mesh mesh) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InternalMeshUtil.HasNormals"); return default; }
         [global::Unbound.Stub] public static string GetVertexFormat(global::UnityEngine.Mesh mesh) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InternalMeshUtil.GetVertexFormat"); return default; }
         [global::Unbound.Stub] public static float GetCachedMeshSurfaceArea(global::UnityEngine.MeshRenderer meshRenderer) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InternalMeshUtil.GetCachedMeshSurfaceArea"); return default; }
-    }
-    [global::Unbound.Stub]
-    internal unsafe static partial class Json
-    {
-        [global::Unbound.Stub] public static object Deserialize(string json) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Json.Deserialize"); return default; }
-        [global::Unbound.Stub] public static string Serialize(object obj, bool pretty = false, string indentText = "  ") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Json.Serialize"); return default; }
     }
     [global::Unbound.Stub]
     internal unsafe partial class KeyIdentifier
@@ -16650,16 +16621,8 @@ namespace UnityEditor
         [global::Unbound.Stub] protected PostProcessAttribute() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostProcessAttribute.ctor"); }
         [global::System.Obsolete("PostProcessAttribute has been renamed. Use callbackOrder of CallbackOrderAttribute.")] internal int GetPostprocessOrder { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostProcessAttribute.GetPostprocessOrder"); return default; } }
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class PostprocessBuildPlayer
+    unsafe static partial class PostprocessBuildPlayer
     {
-        internal const string StreamingAssets = "Assets/StreamingAssets";
-        [global::Unbound.Stub] internal static void AddProjectBootConfigKey(string key) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.AddProjectBootConfigKey"); }
-        [global::Unbound.Stub] internal static void AddProjectBootConfigKeyValue(string key, string value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.AddProjectBootConfigKeyValue"); }
-        [global::Unbound.Stub] internal static bool RemoveProjectBootConfigKey(string key) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.RemoveProjectBootConfigKey"); return default; }
-        [global::Unbound.Stub] internal static bool GetProjectBootConfigKeyValue(string key, out string value) { value = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.GetProjectBootConfigKeyValue"); return default; }
-        [global::Unbound.Stub] internal static void ClearProjectBootConfigEntries() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.ClearProjectBootConfigEntries"); }
-        [global::Unbound.Stub] internal static string GetStreamingAssetsBundleManifestPath() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.GetStreamingAssetsBundleManifestPath"); return default; }
         [global::Unbound.Stub] public static string PrepareForBuild(global::UnityEditor.BuildPlayerOptions buildOptions) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.PrepareForBuild"); return default; }
         [global::Unbound.Stub] public static string GetExtensionForBuildTarget(global::UnityEditor.BuildTargetGroup targetGroup, global::UnityEditor.BuildTarget target, global::UnityEditor.BuildOptions options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.GetExtensionForBuildTarget"); return default; }
         [global::Unbound.Stub] public static string GetExtensionForBuildTarget(global::UnityEditor.BuildTarget target, int subtarget, global::UnityEditor.BuildOptions options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.GetExtensionForBuildTarget"); return default; }
