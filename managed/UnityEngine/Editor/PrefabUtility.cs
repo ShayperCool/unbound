@@ -29,7 +29,17 @@ namespace UnityEditor
             {
                 if (IsPrefabAssetMissing(gameObject))
                     return GameObjectStyles.prefabIcon;
-                return GetPrefabAssetType(gameObject) switch
+                // Resolve the nearest prefab asset root along the source chain so nested variants
+                // inside regular prefabs (and regular prefabs inside variants) get their own icon.
+                GameObject assetRoot = null;
+                Object cur = gameObject;
+                for (int depth = 0; depth < 64 && Source(cur) is GameObject next; depth++)
+                {
+                    cur = next;
+                    if (next.transform.parent == null) { assetRoot = next; break; }
+                }
+                var kind = assetRoot != null ? AssetKind(assetRoot) : GetPrefabAssetType(gameObject);
+                return kind switch
                 {
                     PrefabAssetType.Variant => EditorGUIUtility.LoadIconRequired("PrefabVariant Icon"),
                     PrefabAssetType.Model => EditorGUIUtility.LoadIconRequired("PrefabModel Icon"),
@@ -49,43 +59,8 @@ namespace UnityEditor
             string targetGuid = GuidOf(prefabAssetThatIsAddedTo);
             string addedGuid = GuidOf(prefabAssetThatWillBeAdded);
             if (string.IsNullOrEmpty(targetGuid) || string.IsNullOrEmpty(addedGuid)) return false;
-            if (string.Equals(targetGuid, addedGuid, StringComparison.OrdinalIgnoreCase)) return true;
-
-            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { addedGuid };
-            var queue = new Queue<string>();
-            queue.Enqueue(addedGuid);
-            while (queue.Count > 0)
-            {
-                string currentGuid = queue.Dequeue();
-                GameObject root;
-                try { root = AssetDatabaseRuntime.LoadMain(currentGuid, typeof(GameObject)) as GameObject; }
-                catch (Exception) { continue; }
-                if (root == null) continue;
-                if (CollectNestedDependencies(root.transform, targetGuid, visited, queue))
-                    return true;
-            }
-            return false;
-        }
-
-        static bool CollectNestedDependencies(Transform t, string targetGuid, HashSet<string> visited, Queue<string> queue)
-        {
-            var link = PrefabLinks.Of(t.m_GameObject);
-            if (link != null)
-            {
-                if (CheckDepGuid(link.Instance?.SourceGuid, targetGuid, visited, queue)) return true;
-                if (CheckDepGuid(link.SourceGuid, targetGuid, visited, queue)) return true;
-            }
-            for (int i = 0; i < t.m_Children.Count; i++)
-                if (CollectNestedDependencies(t.m_Children[i], targetGuid, visited, queue)) return true;
-            return false;
-        }
-
-        static bool CheckDepGuid(string depGuid, string targetGuid, HashSet<string> visited, Queue<string> queue)
-        {
-            if (string.IsNullOrEmpty(depGuid)) return false;
-            if (string.Equals(depGuid, targetGuid, StringComparison.OrdinalIgnoreCase)) return true;
-            if (visited.Add(depGuid)) queue.Enqueue(depGuid);
-            return false;
+            return string.Equals(targetGuid, addedGuid, StringComparison.OrdinalIgnoreCase)
+                || PrefabAssets.Chain(addedGuid).Contains(targetGuid);
         }
 
         static GameObject GameObjectOf(Object o) => o as GameObject ?? (o as Component)?.m_GameObject;

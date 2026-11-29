@@ -568,14 +568,11 @@ namespace UnityEditor
             if (action == InteractionMode.UserAction)
             {
                 const string undoActionName = "Unpack Prefab instance";
-                Undo.RegisterFullObjectHierarchyUndo(instanceRoot, undoActionName);
-                var newRoots = UnpackPrefabInstanceAndReturnNewOutermostRoots(instanceRoot, unpackMode);
-                foreach (var newRoot in newRoots)
-                {
-                    var handle = GetPrefabInstanceHandle(newRoot);
-                    if (handle != null) Undo.RegisterCreatedObjectUndo(handle, undoActionName);
-                }
-                Undo.FlushUndoRecordObjects();
+                var before = CaptureHierarchyLinks(instanceRoot.transform);
+                UnpackPrefabInstanceAndReturnNewOutermostRoots(instanceRoot, unpackMode);
+                var after = CaptureHierarchyLinks(instanceRoot.transform);
+                Dirty(instanceRoot, action);
+                Undo.RegisterOperation(undoActionName, () => RestoreHierarchyLinks(before), () => RestoreHierarchyLinks(after));
             }
             else
             {
@@ -589,27 +586,28 @@ namespace UnityEditor
         public static GameObject[] UnpackPrefabInstanceAndReturnNewOutermostRoots(GameObject instanceRoot, PrefabUnpackMode unpackMode)
         {
             if (instanceRoot == null) throw new ArgumentNullException(nameof(instanceRoot));
-            if (!IsPartOfNonAssetPrefabInstance(instanceRoot))
-                throw new ArgumentException("UnpackPrefabInstance must be called with a Prefab instance.");
-            if (!IsOutermostPrefabInstanceRoot(instanceRoot))
-                throw new ArgumentException("UnpackPrefabInstance must be called with a root Prefab instance GameObject.");
 
             prefabInstanceUnpacking?.Invoke(instanceRoot, unpackMode);
             if (instanceRoot == null)
                 throw new InvalidOperationException($"The input '{nameof(instanceRoot)}' was destroyed in the prefabInstanceUnpacking callback");
 
             var newRoots = new List<GameObject>();
-            var outer = PrefabLinks.Of(instanceRoot)?.Instance;
-            if (outer != null)
+            if (IsPartOfNonAssetPrefabInstance(instanceRoot) && IsOutermostPrefabInstanceRoot(instanceRoot))
             {
-                if (unpackMode == PrefabUnpackMode.Completely)
+                var outer = PrefabLinks.Of(instanceRoot)?.Instance;
+                if (outer != null)
                 {
-                    UnlinkHierarchyCompletely(instanceRoot.transform);
-                }
-                else
-                {
-                    var promoted = new Dictionary<PrefabInstanceData, PrefabInstanceData>(ReferenceEqualityComparer.Instance);
-                    UnpackOutermostWalk(instanceRoot.transform, outer, promoted, newRoots);
+                    if (unpackMode == PrefabUnpackMode.Completely)
+                    {
+                        UnlinkHierarchyCompletely(instanceRoot.transform);
+                    }
+                    else
+                    {
+                        var promoted = new Dictionary<PrefabInstanceData, (PrefabInstanceData NewInst, GameObject Root)>(ReferenceEqualityComparer.Instance);
+                        var remappedTargets = new Dictionary<(string Guid, long FileId), (PrefabInstanceData NewInst, ObjectRef NewTarget)>();
+                        UnpackOutermostWalk(instanceRoot.transform, outer, promoted, remappedTargets, newRoots);
+                        PopulatePromotedOverrides(outer, promoted, remappedTargets);
+                    }
                 }
             }
 
@@ -623,6 +621,32 @@ namespace UnityEditor
                 UnpackPrefabInstance(instance, unpackMode, action);
         }
 
+        static List<(Object Target, PrefabLink Link)> CaptureHierarchyLinks(Transform root)
+        {
+            var list = new List<(Object, PrefabLink)>();
+            void Walk(Transform t)
+            {
+                var go = t.m_GameObject;
+                list.Add((go, PrefabLinks.Of(go)));
+                foreach (var c in go.m_Components)
+                    if (c != null) list.Add((c, PrefabLinks.Of(c)));
+                for (int i = 0; i < t.m_Children.Count; i++)
+                    Walk(t.m_Children[i]);
+            }
+            Walk(root);
+            return list;
+        }
+
+        static void RestoreHierarchyLinks(List<(Object Target, PrefabLink Link)> snapshot)
+        {
+            foreach (var (target, link) in snapshot)
+            {
+                if (target == null) continue;
+                if (link == null) PrefabLinks.Unlink(target);
+                else PrefabLinks.Set(target, link);
+            }
+        }
+
         static void UnlinkHierarchyCompletely(Transform t)
         {
             var go = t.m_GameObject;
@@ -634,7 +658,9 @@ namespace UnityEditor
         }
 
         static void UnpackOutermostWalk(Transform t, PrefabInstanceData outer,
-            Dictionary<PrefabInstanceData, PrefabInstanceData> promoted, List<GameObject> newRoots)
+            Dictionary<PrefabInstanceData, (PrefabInstanceData NewInst, GameObject Root)> promoted,
+            Dictionary<(string Guid, long FileId), (PrefabInstanceData NewInst, ObjectRef NewTarget)> remappedTargets,
+            List<GameObject> newRoots)
         {
             var go = t.m_GameObject;
             var link = PrefabLinks.Of(go);
@@ -651,42 +677,122 @@ namespace UnityEditor
                 }
                 else
                 {
-                    if (!promoted.TryGetValue(inner.Instance, out var newInst))
+                    if (!promoted.TryGetValue(inner.Instance, out var entry))
                     {
-                        newInst = new PrefabInstanceData
+                        var newInst = new PrefabInstanceData
                         {
                             SourceGuid = inner.Instance.SourceGuid,
                             SourceMissing = inner.Instance.SourceMissing,
+                            RemovedGameObjects = inner.Instance.RemovedGameObjects,
+                            Edited = inner.Instance.Edited || outer.Edited,
                             InstantiatedStamp = PrefabRecordTiming.Stamp,
                         };
-                        promoted[inner.Instance] = newInst;
+                        entry = (newInst, go);
+                        promoted[inner.Instance] = entry;
                         newRoots.Add(go);
                     }
+                    remappedTargets[((link.SourceGuid ?? outer.SourceGuid ?? "").ToLowerInvariant(), link.SourceFileId)] =
+                        (entry.NewInst, new ObjectRef(inner.SourceFileId, inner.SourceGuid ?? entry.NewInst.SourceGuid, 3));
                     PrefabLinks.Set(go, new PrefabLink
                     {
                         SourceGuid = inner.SourceGuid,
                         SourceFileId = inner.SourceFileId,
-                        Instance = newInst,
+                        Instance = entry.NewInst,
                     });
                     foreach (var c in go.m_Components)
                     {
-                        if (c == null || PrefabLinks.Of(c)?.Instance != outer) continue;
+                        if (c == null) continue;
+                        var cLink = PrefabLinks.Of(c);
+                        if (cLink == null || cLink.Instance != outer) continue;
                         var cSrc = PrefabLinks.Source(c);
                         var cInner = PrefabLinks.Of(cSrc);
                         if (cInner != null && cInner.Instance == inner.Instance)
+                        {
+                            remappedTargets[((cLink.SourceGuid ?? outer.SourceGuid ?? "").ToLowerInvariant(), cLink.SourceFileId)] =
+                                (entry.NewInst, new ObjectRef(cInner.SourceFileId, cInner.SourceGuid ?? entry.NewInst.SourceGuid, 3));
                             PrefabLinks.Set(c, new PrefabLink
                             {
                                 SourceGuid = cInner.SourceGuid,
                                 SourceFileId = cInner.SourceFileId,
-                                Instance = newInst,
+                                Instance = entry.NewInst,
                             });
+                        }
                         else
+                        {
                             PrefabLinks.Unlink(c);
+                        }
                     }
                 }
             }
             for (int i = 0; i < t.m_Children.Count; i++)
-                UnpackOutermostWalk(t.m_Children[i], outer, promoted, newRoots);
+                UnpackOutermostWalk(t.m_Children[i], outer, promoted, remappedTargets, newRoots);
+        }
+
+        static void PopulatePromotedOverrides(PrefabInstanceData outer,
+            Dictionary<PrefabInstanceData, (PrefabInstanceData NewInst, GameObject Root)> promoted,
+            Dictionary<(string Guid, long FileId), (PrefabInstanceData NewInst, ObjectRef NewTarget)> remappedTargets)
+        {
+            var seenPerInst = new Dictionary<PrefabInstanceData, HashSet<(long, string, string)>>(ReferenceEqualityComparer.Instance);
+            static void AddStored(PrefabInstanceData inst, HashSet<(long, string, string)> seen, ObjectRef target, string path, string value, ObjectRef objRef)
+            {
+                var key = (target.FileId, (target.Guid ?? inst.SourceGuid ?? "").ToLowerInvariant(), path ?? "");
+                if (!seen.Add(key)) return;
+                inst.Stored.Add((target, path, value, objRef));
+            }
+
+            foreach (var (innerInst, (newInst, root)) in promoted)
+            {
+                var seen = new HashSet<(long, string, string)>();
+                seenPerInst[newInst] = seen;
+                // 1. Default overrides for the promoted instance root (matches InstantiatePrefab).
+                GameObject assetRoot = null;
+                if (!string.IsNullOrEmpty(newInst.SourceGuid))
+                {
+                    try { assetRoot = AssetDatabaseRuntime.LoadMain(newInst.SourceGuid, typeof(GameObject)) as GameObject; }
+                    catch (Exception) { }
+                }
+                if (assetRoot != null)
+                {
+                    foreach (var (target, path) in DefaultOverrides(assetRoot))
+                        if (AssetDatabaseRuntime.TryGetLocation(target, out var targetGuid, out var targetId))
+                            AddStored(newInst, seen, new ObjectRef(targetId, targetGuid, 3), path, DefaultOverrideValue(target, path), default);
+                }
+                // 2. Carried-over modifications from the promoted nested/variant instance inside the outer asset.
+                foreach (var m in innerInst.Stored)
+                    AddStored(newInst, seen, m.Target, m.Path, m.Value, m.Reference);
+            }
+
+            // 3. Carry over any outer instance modifications targeting objects promoted into a new instance.
+            foreach (var m in outer.Stored)
+            {
+                if (m.Target.IsNull) continue;
+                var key = ((m.Target.Guid ?? outer.SourceGuid ?? "").ToLowerInvariant(), m.Target.FileId);
+                if (!remappedTargets.TryGetValue(key, out var mapped)) continue;
+                var seen = seenPerInst[mapped.NewInst];
+                var targetKey = (mapped.NewTarget.FileId, (mapped.NewTarget.Guid ?? mapped.NewInst.SourceGuid ?? "").ToLowerInvariant(), m.Path ?? "");
+                if (seen.Contains(targetKey))
+                {
+                    // Outer override supersedes inner/default stored value for the same property.
+                    mapped.NewInst.Stored.RemoveAll(e => e.Target.FileId == mapped.NewTarget.FileId
+                        && string.Equals(e.Target.Guid ?? mapped.NewInst.SourceGuid, mapped.NewTarget.Guid ?? mapped.NewInst.SourceGuid, StringComparison.OrdinalIgnoreCase)
+                        && e.Path == m.Path);
+                }
+                else
+                {
+                    seen.Add(targetKey);
+                }
+                mapped.NewInst.Stored.Add((mapped.NewTarget, m.Path, m.Value, m.Reference));
+            }
+
+            // 4. Finalize target order and record promoted MonoBehaviour overrides so GetPropertyModifications
+            // and SaveScene observe retained variant/nested values immediately.
+            foreach (var (_, (newInst, _)) in promoted)
+            {
+                newInst.OrderByTarget();
+                foreach (var o in PrefabInstances.ObjectsOf(newInst))
+                    if (o is MonoBehaviour) PrefabRecords.Record(o);
+                PrefabInstances.Record(newInst);
+            }
         }
 
         // ------------------------------------------------------------------ prefab assets and contents
@@ -762,14 +868,6 @@ namespace UnityEditor
             using var write = SessionImports.Write();
             success = false;
             var path = PrefabPath(instanceRoot, assetPath, connect: false);
-            // Saving an instance takes its changes into its modifications (scenesave prefab-nested
-            // variant.before.mods, variant.after.mods; prefabdebug pf.unpack.var.state).
-            if (PrefabLinks.Of(instanceRoot)?.Instance is { } inst)
-            {
-                foreach (var o in PrefabInstances.ObjectsOf(inst))
-                    if (o is MonoBehaviour) PrefabRecords.Record(o);
-                PrefabInstances.Record(inst);
-            }
             var file = PrefabAssets.FileAt(path);
             var contents = PrefabContents.Of(instanceRoot);
             if (file == null)
@@ -779,13 +877,39 @@ namespace UnityEditor
                     throw new NotSupportedException($"Unbound makes new prefabs of plain GameObjects, prefab contents and prefab instance roots in scenes only (not {instanceRoot.name} to {path})");
                 if (variant) RequireVariantSource(instanceRoot, path);
                 RequireNewPrefabPath(path);
+                RecordHierarchyInstances(instanceRoot);
                 file = PrefabAssets.Create(path, instanceRoot);
                 success = file != null;
             }
-            else if (contents != null && contents.File == file) success = PrefabContents.Save(contents);
-            else if (contents == null && !IsPartOfAnyPrefab(instanceRoot)) success = PrefabContents.Replace(instanceRoot, file);
+            else if (contents != null && contents.File == file)
+            {
+                RecordHierarchyInstances(instanceRoot);
+                success = PrefabContents.Save(contents);
+            }
+            else if (contents == null && !IsPartOfAnyPrefab(instanceRoot))
+            {
+                RecordHierarchyInstances(instanceRoot);
+                success = PrefabContents.Replace(instanceRoot, file);
+            }
             else throw new NotSupportedException($"Unbound saves a prefab's contents to its own file, or a plain GameObject over a prefab, only (not {instanceRoot.name} to {path})");
             return success ? file.MainObject as GameObject : null;
+        }
+
+        // Saving an instance (or a plain hierarchy holding nested instances) takes script changes
+        // into modifications (scenesave prefab-nested variant.*; prefabdebug pf.save.plainNestedVal,
+        // pf.unpack.var.state). Called only after path/mode validation succeeds.
+        static void RecordHierarchyInstances(GameObject root)
+        {
+            var seen = new HashSet<PrefabInstanceData>(ReferenceEqualityComparer.Instance);
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+            {
+                if (PrefabLinks.Of(t.m_GameObject)?.Instance is PrefabInstanceData inst && seen.Add(inst))
+                {
+                    foreach (var o in PrefabInstances.ObjectsOf(inst))
+                        if (o is MonoBehaviour) PrefabRecords.Record(o);
+                    PrefabInstances.Record(inst);
+                }
+            }
         }
 
         public static GameObject SaveAsPrefabAssetAndConnect(GameObject instanceRoot, string assetPath, InteractionMode action) =>

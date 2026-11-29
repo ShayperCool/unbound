@@ -385,6 +385,8 @@ namespace UnityEditor
             int before = transform.GetSiblingIndex();
             transform.SetSiblingIndex(siblingIndex);
             int after = transform.GetSiblingIndex();
+            if (transform.gameObject.scene.Data is SceneData scene)
+                SceneManagement.EditorSceneManager.Dirty(scene);
             Add(new SiblingIndexOperation { Target = transform, Before = before, After = after, Name = name });
         }
 
@@ -784,6 +786,18 @@ namespace UnityEditor
         {
             public Transform Target;
             public int Before, After;
+
+            public override void NoteChanges(bool undone)
+            {
+                if (!ObjectChangeEvents.Listening || Target == null) return;
+                var scene = Target.gameObject.scene;
+                if (Target.parent != null)
+                    ObjectChangeEvents.Note(ObjectChangeKind.ChangeChildrenOrder,
+                        new ChangeChildrenOrderEventArgs(ObjectChangeEvents.ParentId(Target.parent), scene));
+                else
+                    ObjectChangeEvents.Note(ObjectChangeKind.ChangeRootOrder,
+                        new ChangeRootOrderEventArgs(ObjectChangeEvents.Id(Target.gameObject), scene));
+            }
 
             public override void Undo()
             {

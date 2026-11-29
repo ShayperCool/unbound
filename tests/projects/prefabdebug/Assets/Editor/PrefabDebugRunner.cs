@@ -118,11 +118,53 @@ public static class PrefabDebugRunner
                 buildErrMethod.Invoke(null, new object[] { "build no file", "", 0, 0 });
                 Emit("dbg.buildErr.emptyFile", string.Join(";", received));
             }
+
+            // Measure interaction with Debug.unityLogger.logEnabled and custom ILogHandler
+            bool prevEnabled = Debug.unityLogger.logEnabled;
+            var prevHandler = Debug.unityLogger.logHandler;
+            var customHits = new List<string>();
+            var customHandler = new CaptureHandler(customHits);
+            try
+            {
+                Debug.unityLogger.logEnabled = false;
+                received.Clear();
+                if (warnMethod != null) warnMethod.Invoke(null, new object[] { "disabled warn", "Assets/A.cs", 1, 1 });
+                Emit("dbg.warn4.loggerDisabled", string.Join(";", received));
+                received.Clear();
+                if (buildErrMethod != null) buildErrMethod.Invoke(null, new object[] { "disabled err", "Assets/A.cs", 1, 1 });
+                Emit("dbg.buildErr.loggerDisabled", string.Join(";", received));
+
+                Debug.unityLogger.logEnabled = true;
+                Debug.unityLogger.logHandler = customHandler;
+                received.Clear();
+                customHits.Clear();
+                if (warnMethod != null) warnMethod.Invoke(null, new object[] { "custom warn", "Assets/B.cs", 2, 2 });
+                Emit("dbg.warn4.customHandler", $"app={string.Join(";", received)}|custom={string.Join(";", customHits)}");
+                received.Clear();
+                customHits.Clear();
+                if (buildErrMethod != null) buildErrMethod.Invoke(null, new object[] { "custom err", "Assets/B.cs", 2, 2 });
+                Emit("dbg.buildErr.customHandler", $"app={string.Join(";", received)}|custom={string.Join(";", customHits)}");
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Debug.unityLogger.logEnabled = prevEnabled;
+            }
         }
         finally
         {
             Application.logMessageReceived -= onLog;
         }
+    }
+
+    sealed class CaptureHandler : ILogHandler
+    {
+        readonly List<string> m_Hits;
+        public CaptureHandler(List<string> hits) => m_Hits = hits;
+        public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args)
+            => m_Hits.Add($"{logType}:{(args != null && args.Length > 0 ? string.Format(format, args) : format)}");
+        public void LogException(Exception exception, UnityEngine.Object context)
+            => m_Hits.Add("EXC:" + exception.GetType().Name);
     }
 
     static string ChildrenOrder(Transform parent)
@@ -185,9 +227,10 @@ public static class PrefabDebugRunner
         Undo.PerformRedo();
         Emit("undo.sib.redo3", ChildrenOrder(parent.transform));
 
-        // Root-level sibling index
+        // Root-level sibling index + negative direct SetSiblingIndex on child and root
         var r1 = new GameObject("Root1");
         var r2 = new GameObject("Root2");
+        var r3 = new GameObject("Root3");
         int beforeR2 = r2.transform.GetSiblingIndex();
         Undo.IncrementCurrentGroup();
         Undo.SetSiblingIndex(r2.transform, 0, "Move Root2");
@@ -195,6 +238,70 @@ public static class PrefabDebugRunner
         Undo.PerformUndo();
         int undoneR2 = r2.transform.GetSiblingIndex();
         Emit("undo.sib.root", $"moved={afterR2 == 0}|restored={undoneR2 == beforeR2}");
+
+        // Direct Transform.SetSiblingIndex(-5) on child and scene root
+        var dirParent = new GameObject("DirSibParent");
+        var d0 = new GameObject("D0"); d0.transform.SetParent(dirParent.transform);
+        var d1 = new GameObject("D1"); d1.transform.SetParent(dirParent.transform);
+        var d2 = new GameObject("D2"); d2.transform.SetParent(dirParent.transform);
+        d0.transform.SetSiblingIndex(-5);
+        Emit("undo.sib.directChildNeg", ChildrenOrder(dirParent.transform));
+
+        r1.transform.SetSiblingIndex(0);
+        r1.transform.SetSiblingIndex(-5);
+        int rootCount = r1.scene.rootCount;
+        Emit("undo.sib.directRootNeg", $"idx={r1.transform.GetSiblingIndex()}|last={rootCount - 1}|isLast={r1.transform.GetSiblingIndex() == rootCount - 1}");
+
+        // No-op Undo.SetSiblingIndex, dirtiness, and ObjectChangeEvents
+        var cleanScene = EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
+        Undo.ClearAll();
+        var ocEvents = new List<string>();
+        ObjectChangeEvents.ObjectChangeEventsHandler onOc = (ref ObjectChangeEventStream stream) =>
+        {
+            for (int i = 0; i < stream.length; i++)
+                ocEvents.Add(stream.GetEventType(i).ToString());
+        };
+        ObjectChangeEvents.changesPublished += onOc;
+        try
+        {
+            var opParent = new GameObject("OpParent");
+            var x0 = new GameObject("X0"); x0.transform.SetParent(opParent.transform);
+            var x1 = new GameObject("X1"); x1.transform.SetParent(opParent.transform);
+            EditorSceneManager.SaveScene(cleanScene);
+            Undo.ClearAll();
+            ocEvents.Clear();
+
+            // No-op move (same index)
+            Undo.IncrementCurrentGroup();
+            Undo.SetSiblingIndex(x0.transform, 0, "NoOpSib");
+            var noopUndo = new List<string>();
+            var noopRedo = new List<string>();
+            if (getRecords != null) getRecords.Invoke(null, new object[] { noopUndo, noopRedo });
+            Emit("undo.sib.noop", $"dirty={cleanScene.isDirty}|records={string.Join(",", noopUndo)}|oc={string.Join(",", ocEvents)}");
+
+            // Actual child move
+            ocEvents.Clear();
+            Undo.IncrementCurrentGroup();
+            Undo.SetSiblingIndex(x1.transform, 0, "RealChildSib");
+            Emit("undo.sib.childEvent", $"dirty={cleanScene.isDirty}|oc={string.Join(",", ocEvents)}");
+
+            ocEvents.Clear();
+            Undo.PerformUndo();
+            Emit("undo.sib.childUndoEvent", $"oc={string.Join(",", ocEvents)}");
+
+            // Actual root move
+            var rootA = new GameObject("RootA");
+            var rootB = new GameObject("RootB");
+            Undo.ClearAll();
+            ocEvents.Clear();
+            Undo.IncrementCurrentGroup();
+            Undo.SetSiblingIndex(rootB.transform, 0, "RealRootSib");
+            Emit("undo.sib.rootEvent", $"oc={string.Join(",", ocEvents)}");
+        }
+        finally
+        {
+            ObjectChangeEvents.changesPublished -= onOc;
+        }
     }
 
     static string IconDesc(Texture2D tex) => tex == null ? "null" : $"{tex.name}|{tex.width}x{tex.height}";
@@ -248,11 +355,33 @@ public static class PrefabDebugRunner
         var otherAsset = PrefabUtility.SaveAsPrefabAsset(otherTmp, "Assets/Other.prefab");
         UnityEngine.Object.DestroyImmediate(otherTmp);
 
+        // Regular prefab nesting a Variant prefab (OuterWithVar -> NestedLeafVar)
+        var outerVarTmp = new GameObject("OuterWithVarRoot");
+        var nestedVar = (GameObject)PrefabUtility.InstantiatePrefab(varAsset, outerVarTmp.transform);
+        nestedVar.name = "NestedLeafVar";
+        var outerVarAsset = PrefabUtility.SaveAsPrefabAsset(outerVarTmp, "Assets/OuterWithVar.prefab");
+        UnityEngine.Object.DestroyImmediate(outerVarTmp);
+
+        // Variant of Top (VarOfTop -> NestedMid -> NestedLeaf)
+        var varTopTmp = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
+        var varTopAsset = PrefabUtility.SaveAsPrefabAsset(varTopTmp, "Assets/VarOfTop.prefab");
+        UnityEngine.Object.DestroyImmediate(varTopTmp);
+
+        // Plain root holding a nested prefab with an unrecorded MonoBehaviour edit
+        var plainNestedTmp = new GameObject("PlainNestedRoot");
+        var nestedEdited = (GameObject)PrefabUtility.InstantiatePrefab(leafAsset, plainNestedTmp.transform);
+        nestedEdited.GetComponent<PrefabDebugMarker>().value = 77;
+        var plainNestedAsset = PrefabUtility.SaveAsPrefabAsset(plainNestedTmp, "Assets/PlainNestedEdited.prefab");
+        UnityEngine.Object.DestroyImmediate(plainNestedTmp);
+        Emit("pf.save.plainNestedVal", plainNestedAsset.transform.GetChild(0).GetComponent<PrefabDebugMarker>().value);
+
         // 2. GetIconForGameObject
         var plainGo = new GameObject("PlainGo");
         var instLeaf = (GameObject)PrefabUtility.InstantiatePrefab(leafAsset);
         var instTop = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
         var instVar = (GameObject)PrefabUtility.InstantiatePrefab(varAsset);
+        var instOuterVar = (GameObject)PrefabUtility.InstantiatePrefab(outerVarAsset);
+        var instVarTop = (GameObject)PrefabUtility.InstantiatePrefab(varTopAsset);
 
         Emit("pf.icon.null", TryEval(() => IconDesc(PrefabUtility.GetIconForGameObject(null))));
         Emit("pf.icon.plain", IconDesc(PrefabUtility.GetIconForGameObject(plainGo)));
@@ -261,6 +390,8 @@ public static class PrefabDebugRunner
         Emit("pf.icon.instLeafChild", IconDesc(PrefabUtility.GetIconForGameObject(instLeaf.transform.GetChild(0).gameObject)));
         Emit("pf.icon.instVar", IconDesc(PrefabUtility.GetIconForGameObject(instVar)));
         Emit("pf.icon.nestedMid", IconDesc(PrefabUtility.GetIconForGameObject(instTop.transform.GetChild(0).gameObject)));
+        Emit("pf.icon.nestedVarInReg", IconDesc(PrefabUtility.GetIconForGameObject(instOuterVar.transform.GetChild(0).gameObject)));
+        Emit("pf.icon.nestedRegInVar", IconDesc(PrefabUtility.GetIconForGameObject(instVarTop.transform.GetChild(0).gameObject)));
 
         // 3. CheckIfAddingPrefabWouldResultInCyclicNesting
         var cyclicMethod = typeof(PrefabUtility).GetMethod("CheckIfAddingPrefabWouldResultInCyclicNesting",
@@ -289,6 +420,9 @@ public static class PrefabDebugRunner
             Emit("pf.cyclic.childAdded", Cyclic(leafAsset, midAsset.transform.GetChild(0).gameObject));
             // Component inside prefab asset
             Emit("pf.cyclic.compTarget", Cyclic(leafAsset.GetComponent<PrefabDebugMarker>(), midAsset));
+            // Scene prefab instance arguments
+            Emit("pf.cyclic.instTarget", Cyclic(instLeaf, midAsset));
+            Emit("pf.cyclic.instAdded", Cyclic(leafAsset, instLeaf));
         }
 
         // 4. HasPrefabInstanceAnyOverrides
@@ -321,6 +455,17 @@ public static class PrefabDebugRunner
         var instRemComp = (GameObject)PrefabUtility.InstantiatePrefab(leafAsset);
         UnityEngine.Object.DestroyImmediate(instRemComp.GetComponent<PrefabDebugMarker>());
         Emit("pf.hasOv.remCompFalse", PrefabUtility.HasPrefabInstanceAnyOverrides(instRemComp, false));
+
+        // Nested prefab root overrides: outer-only vs inner-only
+        var instTopOv = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
+        var nestedMidOv = instTopOv.transform.GetChild(0).gameObject;
+        Emit("pf.hasOv.nestedClean", $"f={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv, false)}|t={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv, true)}");
+        instTopOv.AddComponent<BoxCollider>();
+        Emit("pf.hasOv.nestedOuterOnly", $"topF={PrefabUtility.HasPrefabInstanceAnyOverrides(instTopOv, false)}|midF={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv, false)}|midT={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv, true)}");
+        var instTopOv2 = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
+        var nestedMidOv2 = instTopOv2.transform.GetChild(0).gameObject;
+        nestedMidOv2.AddComponent<SphereCollider>();
+        Emit("pf.hasOv.nestedInnerOnly", $"topF={PrefabUtility.HasPrefabInstanceAnyOverrides(instTopOv2, false)}|midF={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv2, false)}");
 
         // 5. UnpackPrefabInstance & UnpackPrefabInstanceAndReturnNewOutermostRoots & callbacks
         var events = new List<string>();
@@ -366,11 +511,45 @@ public static class PrefabDebugRunner
                 $"leafMarkerPart={PrefabUtility.IsPartOfPrefabInstance(leaf2.GetComponent<PrefabDebugMarker>())}");
             Emit("pf.unpack.comp.events", string.Join(";", events));
 
-            // UnpackPrefabInstance with AutomatedAction on instVar
+            // UnpackPrefabInstance with AutomatedAction on instVar + check retained overrides and return value
             events.Clear();
-            PrefabUtility.UnpackPrefabInstance(instVar, PrefabUnpackMode.OutermostRoot, InteractionMode.AutomatedAction);
-            Emit("pf.unpack.var.state", $"part={PrefabUtility.IsPartOfPrefabInstance(instVar)}|val={instVar.GetComponent<PrefabDebugMarker>().value}");
+            var varRoots = PrefabUtility.UnpackPrefabInstanceAndReturnNewOutermostRoots(instVar, PrefabUnpackMode.OutermostRoot);
+            var varMods = PrefabUtility.GetPropertyModifications(instVar) ?? Array.Empty<PropertyModification>();
+            bool hasValueMod = varMods.Any(m => m.propertyPath == "value" && m.value == "20");
+            Emit("pf.unpack.var.state",
+                $"part={PrefabUtility.IsPartOfPrefabInstance(instVar)}|" +
+                $"val={instVar.GetComponent<PrefabDebugMarker>().value}|" +
+                $"roots={string.Join(",", varRoots.Select(r => r.name))}|" +
+                $"hasOvF={PrefabUtility.HasPrefabInstanceAnyOverrides(instVar, false)}|" +
+                $"hasOvT={PrefabUtility.HasPrefabInstanceAnyOverrides(instVar, true)}|" +
+                $"hasValMod={hasValueMod}");
             Emit("pf.unpack.var.events", string.Join(";", events));
+
+            // Direct UnpackPrefabInstanceAndReturnNewOutermostRoots on plainGo: check event order
+            events.Clear();
+            var plainDirectErr = TryEval(() => PrefabUtility.UnpackPrefabInstanceAndReturnNewOutermostRoots(plainGo, PrefabUnpackMode.OutermostRoot));
+            Emit("pf.unpack.plainDirect", $"err={plainDirectErr}|events={string.Join(";", events)}");
+
+            // UnpackPrefabInstance with InteractionMode.UserAction + Undo/Redo
+            var instTopUser = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
+            var midUser = instTopUser.transform.GetChild(0).gameObject;
+            var curScene = instTopUser.scene;
+            Undo.ClearAll();
+            Undo.IncrementCurrentGroup();
+            PrefabUtility.UnpackPrefabInstance(instTopUser, PrefabUnpackMode.OutermostRoot, InteractionMode.UserAction);
+            bool afterUnpackTop = PrefabUtility.IsPartOfPrefabInstance(instTopUser);
+            bool afterUnpackMidOut = PrefabUtility.IsOutermostPrefabInstanceRoot(midUser);
+            Undo.PerformUndo();
+            bool afterUndoTop = PrefabUtility.IsPartOfPrefabInstance(instTopUser);
+            bool afterUndoMidOut = PrefabUtility.IsOutermostPrefabInstanceRoot(midUser);
+            Undo.PerformRedo();
+            bool afterRedoTop = PrefabUtility.IsPartOfPrefabInstance(instTopUser);
+            bool afterRedoMidOut = PrefabUtility.IsOutermostPrefabInstanceRoot(midUser);
+            Emit("pf.unpack.userAction",
+                $"unpack={afterUnpackTop}/{afterUnpackMidOut}|" +
+                $"undo={afterUndoTop}/{afterUndoMidOut}|" +
+                $"redo={afterRedoTop}/{afterRedoMidOut}|" +
+                $"dirty={curScene.isDirty}");
 
             // UnpackAllInstancesOfPrefab on leafAsset (with 2 fresh instances)
             var u1 = (GameObject)PrefabUtility.InstantiatePrefab(leafAsset);
