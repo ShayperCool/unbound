@@ -1605,29 +1605,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                     .project
                     .encoders
                     .measured_runtime_encoder;
-                let packed = unbound_assets::texture::etc::decode_eac_gpu(
-                    format, &blocks, r.width, r.height, measured,
-                );
-                let channels = if format == unbound_assets::texture::BlockFormat::EacR {
-                    1
-                } else {
-                    2
-                };
-                let mut rgba = Vec::with_capacity(r.width as usize * r.height as usize * 16);
-                for pixel in packed.chunks_exact(channels * 2) {
-                    let red = f32::from(u16::from_le_bytes([pixel[0], pixel[1]])) / 65535.0;
-                    let green = if channels == 2 {
-                        f32::from(u16::from_le_bytes([pixel[2], pixel[3]])) / 65535.0
-                    } else {
-                        0.0
-                    };
-                    rgba.extend(
-                        [red, green, 0.0, 1.0]
-                            .into_iter()
-                            .flat_map(f32::to_le_bytes),
-                    );
-                }
-                rgba
+                decode_eac_norm_rgba_f32(format, &blocks, r.width, r.height, measured)
             } else if r.floats {
                 let floats = if format == unbound_assets::texture::BlockFormat::Bc6h {
                     unbound_assets::texture::decode_bc6h_f32(&blocks, r.width, r.height)
@@ -3638,6 +3616,37 @@ fn concat<B: AsRef<[u8]>>(levels: &[B]) -> Vec<u8> {
     data
 }
 
+fn decode_eac_norm_rgba_f32(
+    format: unbound_assets::texture::BlockFormat,
+    blocks: &[u8],
+    width: u32,
+    height: u32,
+    measured: bool,
+) -> Vec<u8> {
+    let packed =
+        unbound_assets::texture::etc::decode_eac_gpu(format, blocks, width, height, measured);
+    let channels = if format == unbound_assets::texture::BlockFormat::EacR {
+        1
+    } else {
+        2
+    };
+    let mut rgba = Vec::with_capacity(width.max(1) as usize * height.max(1) as usize * 16);
+    for pixel in packed.chunks_exact(channels * 2) {
+        let red = f32::from(u16::from_le_bytes([pixel[0], pixel[1]])) / 65535.0;
+        let green = if channels == 2 {
+            f32::from(u16::from_le_bytes([pixel[2], pixel[3]])) / 65535.0
+        } else {
+            0.0
+        };
+        rgba.extend(
+            [red, green, 0.0, 1.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes),
+        );
+    }
+    rgba
+}
+
 /// The renderer's code for an import's block format.
 fn block_code(format: unbound_assets::texture::BlockFormat, srgb: bool) -> i32 {
     use unbound_assets::texture::BlockFormat as B;
@@ -3666,7 +3675,7 @@ fn block_code(format: unbound_assets::texture::BlockFormat, srgb: bool) -> i32 {
             texture_format::ETC_RGBA_COLOR,
             texture_format::ETC_RGBA_DATA,
         ),
-        _ => unreachable!("EAC blocks upload as normalized channel pixels"),
+        _ => unreachable!("EAC and ETC2_RGBA1 blocks upload as decoded pixels"),
     }
 }
 
@@ -3982,51 +3991,72 @@ fn upload_imported(
     // Keep compressed blocks until the renderer chooses a device representation. ETC can
     // carry its cached BC7 fallback too, preserving imports that precede device initialization.
     let gpu_channel = texture.gpu_channel();
+    let eac_blocks = texture.blocks.take_if(|b| b.format.is_eac());
     let blocks = texture.blocks.take().filter(|b| {
-        b.format.is_bc() || b.format.is_astc() || (b.format.is_etc() && !b.format.is_eac())
+        b.format.is_bc()
+            || b.format.is_astc()
+            || (b.format.is_etc()
+                && !b.format.is_eac()
+                && b.format != unbound_assets::texture::BlockFormat::Etc2Rgba1)
     });
-    let (gpu_format, data) = match (blocks, texture.bc7.take()) {
-        (Some(blocks), fallback) => {
-            let mut code = block_code(blocks.format, texture.srgb);
-            let mut data = concat(&blocks.mips);
-            if blocks.format.is_etc()
-                && let Some(fallback) = fallback
-            {
-                code += texture_format::ETC_BC7_OFFSET;
-                data.reserve(fallback.iter().map(|m| m.len()).sum());
-                for mip in fallback {
-                    data.extend_from_slice(&mip);
-                }
-            }
-            (code, data)
+    let (gpu_format, data) = if let Some(eac) = eac_blocks {
+        let measured = importer.project.encoders.measured_runtime_encoder;
+        let mut data = Vec::new();
+        for (mip, blocks) in texture.mips.iter().zip(&eac.mips) {
+            data.extend_from_slice(&decode_eac_norm_rgba_f32(
+                eac.format, blocks, mip.width, mip.height, measured,
+            ));
         }
-        (None, Some(blocks)) if gpu_bc => (format + texture_format::BC7_COLOR, concat(&blocks)),
-        _ => {
-            if dimension == 4 {
-                // The import cache keeps bottom-up rows for CPU reads. Cube sampling addresses
-                // each GPU face top-down, so reverse each face's mip rows only for this upload
-                // (a compressed cubemap's blocks are top-down already).
-                for mip in &mut texture.mips {
-                    let row = mip.data.len() / mip.height.max(1) as usize;
-                    unbound_assets::texture::flip_rows(&mut mip.data, row);
+        let code = if eac.format == unbound_assets::texture::BlockFormat::EacR {
+            texture_format::R16_UNORM
+        } else {
+            texture_format::RG16_UNORM
+        };
+        (code, data)
+    } else {
+        match (blocks, texture.bc7.take()) {
+            (Some(blocks), fallback) => {
+                let mut code = block_code(blocks.format, texture.srgb);
+                let mut data = concat(&blocks.mips);
+                if blocks.format.is_etc()
+                    && let Some(fallback) = fallback
+                {
+                    code += texture_format::ETC_BC7_OFFSET;
+                    data.reserve(fallback.iter().map(|m| m.len()).sum());
+                    for mip in fallback {
+                        data.extend_from_slice(&mip);
+                    }
                 }
+                (code, data)
             }
-            // Mip 0 keeps its buffer; the smaller levels are appended to it.
-            let total: usize = texture.mips.iter().map(|m| m.data.len()).sum();
-            let mut mips = std::mem::take(&mut texture.mips).into_iter();
-            let mut data = mips.next().map(|m| m.data).unwrap_or_default();
-            data.reserve_exact(total - data.len());
-            for mip in mips {
-                data.extend_from_slice(&mip.data);
+            (None, Some(blocks)) if gpu_bc => (format + texture_format::BC7_COLOR, concat(&blocks)),
+            _ => {
+                if dimension == 4 {
+                    // The import cache keeps bottom-up rows for CPU reads. Cube sampling addresses
+                    // each GPU face top-down, so reverse each face's mip rows only for this upload
+                    // (a compressed cubemap's blocks are top-down already).
+                    for mip in &mut texture.mips {
+                        let row = mip.data.len() / mip.height.max(1) as usize;
+                        unbound_assets::texture::flip_rows(&mut mip.data, row);
+                    }
+                }
+                // Mip 0 keeps its buffer; the smaller levels are appended to it.
+                let total: usize = texture.mips.iter().map(|m| m.data.len()).sum();
+                let mut mips = std::mem::take(&mut texture.mips).into_iter();
+                let mut data = mips.next().map(|m| m.data).unwrap_or_default();
+                data.reserve_exact(total - data.len());
+                for mip in mips {
+                    data.extend_from_slice(&mip.data);
+                }
+                let srgb_sampled = format == texture_format::SRGB_RGBA8 && !importer.gamma;
+                single_channel_texels(
+                    gpu_channel,
+                    Some(texture_format),
+                    format,
+                    srgb_sampled,
+                    data,
+                )
             }
-            let srgb_sampled = format == texture_format::SRGB_RGBA8 && !importer.gamma;
-            single_channel_texels(
-                gpu_channel,
-                Some(texture_format),
-                format,
-                srgb_sampled,
-                data,
-            )
         }
     };
     let wrap = |w: unbound_assets::texture::WrapMode| w as i32;
@@ -4588,6 +4618,33 @@ mod tests {
             super::block_code(B::Bc1, true),
             super::texture_format::BC1_COLOR
         );
+    }
+
+    #[test]
+    fn decode_eac_norm_rgba_f32_expands_channels_to_unorm16_floats() {
+        use unbound_assets::texture::BlockFormat as B;
+        let red = [128u8, 13, 255, 255, 255, 255, 255, 255];
+        let green = [64u8, 48, 0, 0, 0, 0, 0, 0];
+        let pair: Vec<u8> = red.into_iter().chain(green).collect();
+        let r_bytes = super::decode_eac_norm_rgba_f32(B::EacR, &red, 4, 4, true);
+        assert_eq!(r_bytes.len(), 4 * 4 * 16);
+        let px = |buf: &[u8], i: usize| -> [f32; 4] {
+            std::array::from_fn(|c| {
+                f32::from_le_bytes(buf[i * 16 + c * 4..i * 16 + c * 4 + 4].try_into().unwrap())
+            })
+        };
+        assert_eq!(px(&r_bytes, 0), [33200.0 / 65535.0, 0.0, 0.0, 1.0]);
+        let rg_bytes = super::decode_eac_norm_rgba_f32(B::EacRg, &pair, 4, 4, true);
+        assert_eq!(
+            px(&rg_bytes, 0),
+            [33200.0 / 65535.0, 14215.0 / 65535.0, 0.0, 1.0]
+        );
+        let unmeasured = super::decode_eac_norm_rgba_f32(B::EacR, &red, 4, 4, false);
+        let raw_unmeasured =
+            unbound_assets::texture::etc::decode_eac_gpu(B::EacR, &red, 4, 4, false);
+        let expected_u =
+            f32::from(u16::from_le_bytes([raw_unmeasured[0], raw_unmeasured[1]])) / 65535.0;
+        assert_eq!(px(&unmeasured, 0), [expected_u, 0.0, 0.0, 1.0]);
     }
 
     use super::*;

@@ -403,6 +403,26 @@ namespace UnityEngine.Tests
             Assert.False(BlockFormats.NativeDecoded(TextureFormat.DXT1));
         }
 
+        /// <summary>ETC2_RGBA1 keeps 8-byte blocks on Texture2D, decodes natively, and uploads
+        /// decoded RGBA8 pixels rather than native ETC2 packets.</summary>
+        [Fact]
+        public void Etc2Rgba1IsBlockFormatWithDecodedGpuUpload()
+        {
+            Assert.Equal(8, BlockFormats.BlockBytes(TextureFormat.ETC2_RGBA1));
+            Assert.Equal(8, BlockFormats.LayeredBlockBytes(TextureFormat.ETC2_RGBA1));
+            Assert.True(BlockFormats.NativeDecoded(TextureFormat.ETC2_RGBA1));
+            Assert.Equal(-1, BlockFormats.GpuCode(TextureFormat.ETC2_RGBA1, false));
+            Assert.Equal(-1, BlockFormats.GpuCode(TextureFormat.ETC2_RGBA1, true));
+            Assert.Equal(4, BlockFormats.DecodedUploadBytes(TextureFormat.ETC2_RGBA1));
+
+            var texture = new Texture2D(8, 8, TextureFormat.ETC2_RGBA1, false) { hideFlags = HideFlags.HideAndDontSave };
+            Assert.Equal(TextureFormat.ETC2_RGBA1, texture.format);
+            var raw = texture.GetRawTextureData();
+            Assert.Equal(32, raw.Length);
+            Assert.All(raw, b => Assert.Equal(205, b));
+            Object.DestroyImmediate(texture);
+        }
+
         /// <summary>Texture2D.Compress's format: DXT/BC on Standalone; with the Android target
         /// active ETC2_RGBA8 for formats with alpha, EAC_R and EAC_RG for R8 and RG16 and ETC2_RGB
         /// otherwise (tests/projects/texturecompression AndroidGamma compress.seed.*,

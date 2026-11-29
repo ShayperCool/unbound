@@ -226,8 +226,132 @@ pub fn encode_etc1(block: &[[u8; 4]; 16]) -> [u8; 8] {
     best.1.to_be_bytes()
 }
 
+/// Fits two 5-bit differential base values (`0..=31`, `c2 - c1 in -4..=3`) close to the two
+/// halves' channel averages so an ETC2 punch-through block never overflows into T/H/Planar modes.
+fn fit_diff5(a1: f32, a2: f32) -> (i32, i32) {
+    let c1 = (a1 * 31.0 / 255.0).round() as i32;
+    let c2 = (a2 * 31.0 / 255.0).round() as i32;
+    let diff = c2 - c1;
+    if (-4..=3).contains(&diff) {
+        (c1.clamp(0, 31), c2.clamp(0, 31))
+    } else {
+        let span = if diff > 3 { 3 } else { -4 };
+        let mid = ((a1 + a2) * 0.5 * 31.0 / 255.0).round() as i32;
+        let b1 = (mid - span / 2).clamp(0, 31);
+        let b2 = (b1 + span).clamp(0, 31);
+        let b1 = (b2 - span).clamp(0, 31);
+        (b1, b2)
+    }
+}
+
+/// Best punch-through modifier table for one half when `opaque == 0`: texels with `alpha < 128`
+/// take index 2 (`[0, 0, 0, 0]`), opaque texels choose among index 0 (`0`), 1 (`+b`), and 3 (`-b`).
+fn fit_punchthrough_half(
+    block: &[[u8; 4]; 16],
+    flip: bool,
+    second: bool,
+    base: [i32; 3],
+) -> (i64, u32, [u32; 8]) {
+    let mut best = (i64::MAX, 0, [0; 8]);
+    for (table, mods) in ETC1_MODIFIERS.iter().enumerate() {
+        let choices = [(0u32, 0i32), (1u32, mods[1]), (3u32, mods[3])];
+        let mut sum = 0i64;
+        let mut indices = [0u32; 8];
+        for (i, (x, y)) in half(flip, second).enumerate() {
+            let t = block[y * 4 + x];
+            if t[3] < 128 {
+                indices[i] = 2;
+                continue;
+            }
+            let (mut e, mut pick) = (i64::MAX, 0);
+            for (idx, m) in choices {
+                let err: i64 = (0..3)
+                    .map(|c| {
+                        let d = i64::from((base[c] + m).clamp(0, 255)) - i64::from(t[c]);
+                        d * d
+                    })
+                    .sum();
+                if err < e {
+                    (e, pick) = (err, idx);
+                }
+            }
+            indices[i] = pick;
+            sum += e;
+        }
+        if sum < best.0 {
+            best = (sum, table as u32, indices);
+        }
+    }
+    best
+}
+
+/// An ETC2 RGB8 punch-through alpha1 block of RGBA8 texels row by row: always uses 5+3-bit
+/// differential colour without mode overflow; sets the opaque bit when every texel has
+/// `alpha >= 128`, else clears it so index 2 encodes transparent black.
+pub fn encode_etc2_rgba1(block: &[[u8; 4]; 16]) -> [u8; 8] {
+    let all_opaque = block.iter().all(|t| t[3] >= 128);
+    let mut best = (i64::MAX, 0u64);
+    for flip in [false, true] {
+        let average = |second: bool| -> Option<[f32; 3]> {
+            let mut sum = [0u32; 3];
+            let mut count = 0u32;
+            for (x, y) in half(flip, second) {
+                let t = block[y * 4 + x];
+                if all_opaque || t[3] >= 128 {
+                    for c in 0..3 {
+                        sum[c] += u32::from(t[c]);
+                    }
+                    count += 1;
+                }
+            }
+            (count > 0).then(|| sum.map(|v| v as f32 / count as f32))
+        };
+        let (a1, a2) = match (average(false), average(true)) {
+            (Some(a), Some(b)) => (a, b),
+            (Some(a), None) => (a, a),
+            (None, Some(b)) => (b, b),
+            (None, None) => ([0.0; 3], [0.0; 3]),
+        };
+        let mut c1 = [0i32; 3];
+        let mut c2 = [0i32; 3];
+        for c in 0..3 {
+            (c1[c], c2[c]) = fit_diff5(a1[c], a2[c]);
+        }
+        let diff = [0, 1, 2].map(|c| c2[c] - c1[c]);
+        let mut word = if all_opaque { 1u64 << 33 } else { 0u64 };
+        for c in 0..3 {
+            word |= (c1[c] as u64) << (59 - 8 * c);
+            word |= ((diff[c] & 7) as u64) << (56 - 8 * c);
+        }
+        let expand = |v: i32| (v << 3) | (v >> 2);
+        let (b1, b2) = (c1.map(expand), c2.map(expand));
+        let (e1, t1, i1) = if all_opaque {
+            fit_half(block, flip, false, b1)
+        } else {
+            fit_punchthrough_half(block, flip, false, b1)
+        };
+        let (e2, t2, i2) = if all_opaque {
+            fit_half(block, flip, true, b2)
+        } else {
+            fit_punchthrough_half(block, flip, true, b2)
+        };
+        word |= u64::from(t1) << 37 | u64::from(t2) << 34 | u64::from(flip) << 32;
+        for (second, indices) in [(false, i1), (true, i2)] {
+            for ((x, y), index) in half(flip, second).zip(indices) {
+                let bit = x * 4 + y;
+                word |= u64::from(index >> 1) << (16 + bit);
+                word |= u64::from(index & 1) << bit;
+            }
+        }
+        if e1 + e2 < best.0 {
+            best = (e1 + e2, word);
+        }
+    }
+    best.1.to_be_bytes()
+}
+
 /// Compresses one RGBA8 level (rows as stored; a level smaller than a block repeats as tiles in
-/// it, as the Editor's blocks do) to ETC1/ETC2 RGB blocks, or ETC2 RGBA8 blocks with `alpha`.
+/// it, as the Editor's blocks do) to ETC1/ETC2/EAC blocks.
 pub fn compress_level(rgba: &[u8], width: u32, height: u32, format: BlockFormat) -> Vec<u8> {
     compress(rgba, width, height, format, false)
 }
@@ -272,6 +396,8 @@ fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat, runtime: 
                         dst[channel * 8..channel * 8 + 8]
                             .copy_from_slice(&encode_alpha(&block.map(|t| t[channel])));
                     }
+                } else if format == BlockFormat::Etc2Rgba1 {
+                    dst.copy_from_slice(&encode_etc2_rgba1(&block));
                 } else {
                     if format == BlockFormat::Etc2Rgba8 {
                         dst[..8].copy_from_slice(&encode_alpha(&block.map(|t| t[3])));
@@ -414,5 +540,64 @@ mod tests {
         }
         assert_eq!(&encoded[48..56], &encode_alpha(&edge.map(|p| p[0])));
         assert_eq!(&encoded[56..64], &encode_alpha(&edge.map(|p| p[1])));
+    }
+
+    #[test]
+    fn etc2_rgba1_round_trips_opaque_transparent_and_mixed_blocks() {
+        let opaque = [[180, 90, 40, 255]; 16];
+        let encoded_opaque = encode_etc2_rgba1(&opaque);
+        assert_ne!(encoded_opaque[3] & 2, 0, "opaque bit set");
+        let mut decoded = [0u32; 16];
+        texture2ddecoder::decode_etc2_rgba1_block(&encoded_opaque, &mut decoded);
+        for p in decoded {
+            let [b, g, r, a] = p.to_le_bytes();
+            assert_eq!(a, 255);
+            assert!((i32::from(r) - 180).abs() <= 8);
+            assert!((i32::from(g) - 90).abs() <= 8);
+            assert!((i32::from(b) - 40).abs() <= 8);
+        }
+
+        let mut mixed = [[200, 100, 50, 255]; 16];
+        for i in [0, 3, 5, 10, 15] {
+            mixed[i] = [12, 34, 56, 0];
+        }
+        mixed[1] = [240, 140, 90, 255];
+        mixed[2] = [160, 60, 10, 255];
+        let encoded_mixed = encode_etc2_rgba1(&mixed);
+        assert_eq!(encoded_mixed[3] & 2, 0, "opaque bit clear");
+        texture2ddecoder::decode_etc2_rgba1_block(&encoded_mixed, &mut decoded);
+        for (i, p) in decoded.into_iter().enumerate() {
+            let [b, g, r, a] = p.to_le_bytes();
+            if mixed[i][3] < 128 {
+                assert_eq!(a, 0, "texel {i} transparent");
+            } else {
+                assert_eq!(a, 255, "texel {i} opaque");
+                assert!(
+                    (i32::from(r) - i32::from(mixed[i][0])).abs() <= 16,
+                    "texel {i} r"
+                );
+                assert!(
+                    (i32::from(g) - i32::from(mixed[i][1])).abs() <= 16,
+                    "texel {i} g"
+                );
+                assert!(
+                    (i32::from(b) - i32::from(mixed[i][2])).abs() <= 16,
+                    "texel {i} b"
+                );
+            }
+        }
+
+        // Extreme contrast halves must stay in differential range without T/H/Planar overflow.
+        let mut extreme = [[0, 0, 0, 255]; 16];
+        for y in 0..4 {
+            for x in 2..4 {
+                extreme[y * 4 + x] = [255, 255, 255, 255];
+            }
+        }
+        let encoded_extreme = encode_etc2_rgba1(&extreme);
+        texture2ddecoder::decode_etc2_rgba1_block(&encoded_extreme, &mut decoded);
+        for p in decoded {
+            assert_eq!(p.to_le_bytes()[3], 255);
+        }
     }
 }

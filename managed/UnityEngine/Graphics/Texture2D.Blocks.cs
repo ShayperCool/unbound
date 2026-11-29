@@ -539,7 +539,7 @@ namespace Unbound.Runtime
                 or UnityEngine.TextureFormat.PVRTC_RGB4 or UnityEngine.TextureFormat.PVRTC_RGBA4;
 
         /// <summary>Bytes of one block of a format a layered texture keeps as blocks: those of
-        /// <see cref="BlockBytes"/>, and ETC2_RGBA1, signed EAC and PVRTC, which only layered
+        /// <see cref="BlockBytes"/>, and signed EAC and PVRTC, which only layered
         /// textures keep (as the macOS Editor's do: tests/projects/nativegfx array.make.*); 0 for
         /// the others.</summary>
         internal static int LayeredBlockBytes(UnityEngine.TextureFormat format) => BlockBytes(format) switch
@@ -547,7 +547,7 @@ namespace Unbound.Runtime
             > 0 and var bytes => bytes,
             _ => format switch
             {
-                UnityEngine.TextureFormat.ETC2_RGBA1 or UnityEngine.TextureFormat.EAC_R_SIGNED => 8,
+                UnityEngine.TextureFormat.EAC_R_SIGNED => 8,
                 UnityEngine.TextureFormat.EAC_RG_SIGNED => 16,
                 _ when IsPvrtc(format) => 8,
                 _ => 0,
@@ -582,12 +582,13 @@ namespace Unbound.Runtime
             _ => 4,
         };
 
-        /// <summary>Bytes of one block, or 0 for formats that are not BC1-BC7, ETC_RGB4, ETC2_RGB
-        /// or ETC2_RGBA8, and supported LDR ASTC footprints.</summary>
+        /// <summary>Bytes of one block, or 0 for formats that are not BC1-BC7, ETC_RGB4, ETC2_RGB,
+        /// ETC2_RGBA1, ETC2_RGBA8, EAC_R, EAC_RG, and supported LDR/HDR ASTC footprints.</summary>
         internal static int BlockBytes(UnityEngine.TextureFormat format) => Uncrunched(format) switch
         {
             UnityEngine.TextureFormat.DXT1 or UnityEngine.TextureFormat.BC4 or UnityEngine.TextureFormat.ETC_RGB4
-                or UnityEngine.TextureFormat.ETC2_RGB or UnityEngine.TextureFormat.EAC_R => 8,
+                or UnityEngine.TextureFormat.ETC2_RGB or UnityEngine.TextureFormat.ETC2_RGBA1
+                or UnityEngine.TextureFormat.EAC_R => 8,
             UnityEngine.TextureFormat.DXT5 or UnityEngine.TextureFormat.BC5 or UnityEngine.TextureFormat.BC6H
                 or UnityEngine.TextureFormat.BC7 or UnityEngine.TextureFormat.ETC2_RGBA8 or UnityEngine.TextureFormat.EAC_RG
                 => 16,

@@ -62,6 +62,8 @@ pub enum BlockFormat {
     EacR,
     /// Unsigned EAC red/green, sixteen bytes per 4x4 block.
     EacRg,
+    /// ETC2 RGB with 1-bit punch-through alpha, eight bytes per 4x4 block.
+    Etc2Rgba1,
 }
 
 impl BlockFormat {
@@ -76,6 +78,7 @@ impl BlockFormat {
             25 => Self::Bc7,
             34 => Self::Etc1,
             45 => Self::Etc2Rgb,
+            46 => Self::Etc2Rgba1,
             47 => Self::Etc2Rgba8,
             41 => Self::EacR,
             43 => Self::EacRg,
@@ -106,6 +109,7 @@ impl BlockFormat {
             Self::Bc7 => 25,
             Self::Etc1 => 34,
             Self::Etc2Rgb => 45,
+            Self::Etc2Rgba1 => 46,
             Self::Etc2Rgba8 => 47,
             Self::EacR => 41,
             Self::EacRg => 43,
@@ -126,7 +130,7 @@ impl BlockFormat {
 
     pub fn block_bytes(self) -> usize {
         match self {
-            Self::Bc1 | Self::Bc4 | Self::Etc1 | Self::Etc2Rgb | Self::EacR => 8,
+            Self::Bc1 | Self::Bc4 | Self::Etc1 | Self::Etc2Rgb | Self::Etc2Rgba1 | Self::EacR => 8,
             _ => 16,
         }
     }
@@ -199,7 +203,12 @@ impl BlockFormat {
     pub fn is_etc(self) -> bool {
         matches!(
             self,
-            Self::Etc1 | Self::Etc2Rgb | Self::Etc2Rgba8 | Self::EacR | Self::EacRg
+            Self::Etc1
+                | Self::Etc2Rgb
+                | Self::Etc2Rgba1
+                | Self::Etc2Rgba8
+                | Self::EacR
+                | Self::EacRg
         )
     }
 }
@@ -266,6 +275,7 @@ pub fn compress_level(format: BlockFormat, rgba: &[u8], width: u32, height: u32)
         }
         BlockFormat::Etc1
         | BlockFormat::Etc2Rgb
+        | BlockFormat::Etc2Rgba1
         | BlockFormat::Etc2Rgba8
         | BlockFormat::EacR
         | BlockFormat::EacRg => super::etc::compress_level(rgba, width, height, format),
@@ -718,6 +728,7 @@ pub(super) fn decode_block_into(
         | BlockFormat::Bc6h
         | BlockFormat::Etc1
         | BlockFormat::Etc2Rgb
+        | BlockFormat::Etc2Rgba1
         | BlockFormat::Etc2Rgba8 => {
             let mut image = [0u32; 16];
             match format {
@@ -726,6 +737,9 @@ pub(super) fn decode_block_into(
                 // ETC1 blocks are ETC2 blocks without the overflowing modes.
                 BlockFormat::Etc1 | BlockFormat::Etc2Rgb => {
                     texture2ddecoder::decode_etc2_rgb_block(block, &mut image)
+                }
+                BlockFormat::Etc2Rgba1 => {
+                    texture2ddecoder::decode_etc2_rgba1_block(block, &mut image)
                 }
                 _ => texture2ddecoder::decode_etc2_rgba8_block(block, &mut image),
             }
