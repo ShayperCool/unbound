@@ -460,10 +460,66 @@ Preset:
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Filters/**\" Hero", fpSub));
                 Assert.False(Preset.FilterTakes("Assets/Filters/Sub", fpSub));
 
+                // Mid-segment **/ requires a '/' (a**/b does not match "ab", matches "a/b" and "ax/b").
+                var fpAb = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
+                var fpAxB = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
+                fpAb.m_AssetPath = "ab";
+                fpAxB.m_AssetPath = "ax/b";
+                try
+                {
+                    Assert.False(Preset.FilterTakes("glob:\"a**/b\"", fpAb));
+                    Assert.True(Preset.FilterTakes("glob:\"a**/b\"", fpAxB));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(fpAxB);
+                    Object.DestroyImmediate(fpAb);
+                }
+
                 // In-memory ScriptableObject matches name glob/word, fails path glob
                 Assert.True(Preset.FilterTakes("glob:\"My*\"", memSo));
                 Assert.True(Preset.FilterTakes("my", memSo));
                 Assert.False(Preset.FilterTakes("glob:\"Assets/Data/**\"", memSo));
+
+                // Unmeasured glob/search operators and target-dependent forms report loudly.
+                string notice = Preset.UnsupportedFilterNotice;
+                var assetSo = ScriptableObject.CreateInstance<PresetData>();
+                assetSo.name = "MyData";
+                assetSo.IsPersistentAsset = true;
+                try
+                {
+                    void AssertUnsupported(string filter, Object target)
+                    {
+                        Stubs.Forget(notice);
+                        using var logs = new LogCapture();
+                        Assert.False(Preset.FilterTakes(filter, target));
+                        Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(notice));
+                    }
+
+                    AssertUnsupported("glob:\"Assets/Textures/file-[0-9]1.png\"", texRoot);
+                    AssertUnsupported("glob:\"(Assets/Textures/Hero.png|Assets/Textures/Sub/Icon.png)\"", texRoot);
+                    AssertUnsupported("-Hero", hero.transform);
+                    AssertUnsupported("Hero|Sub", hero.transform);
+                    AssertUnsupported("a=b", hero.transform);
+                    AssertUnsupported("glob:\"Parent/Child\"", hero.transform);
+                    AssertUnsupported("Sub Hero", multi.transform);
+                    AssertUnsupported(".fp", fpSub);
+                    AssertUnsupported("Hero.fp", fpSub);
+                    AssertUnsupported("glob:\"*.asset\"", assetSo);
+
+                    // Non-matching multi-word filter stays quiet when a token is absent.
+                    Stubs.Forget(notice);
+                    using (var logs = new LogCapture())
+                    {
+                        Assert.False(Preset.FilterTakes("Sub Hero", hero.transform));
+                        Assert.DoesNotContain(logs.Lines, line => line.Contains(notice));
+                    }
+                }
+                finally
+                {
+                    Stubs.Forget(notice);
+                    Object.DestroyImmediate(assetSo);
+                }
             }
             finally
             {
@@ -482,23 +538,34 @@ Preset:
         }
 
         [Fact]
-        public void PresetTypeResolvesAssemblyQualifiedManagedFallback()
+        public void ObjectFactoryAddComponentRectTransformAppliesDefaultPresetLookup()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
-            var go = new GameObject("Fallback");
-            var script = go.AddComponent<PresetScript>();
+            const string rectNotice = "UnityEditor.Presets.Preset.ApplyTo (serialized properties of UnityEngine.RectTransform)";
+            var srcGo = new GameObject("RectSrc");
+            var srcRect = srcGo.AddComponent<RectTransform>();
+            var targetGo = new GameObject("RectTarget");
+            Preset rectPreset = null;
             try
             {
-                var fromObj = new PresetType(script);
-                var fromFallback = new PresetType(114, null, $"{typeof(PresetScript).Assembly.GetName().Name}::{typeof(PresetScript).FullName}");
-                Assert.Equal(fromObj, fromFallback);
-                Assert.True(fromFallback.IsValid());
-                Assert.True(fromFallback.IsValidDefault());
-                Assert.Equal(typeof(PresetScript).FullName, fromFallback.GetManagedTypeName());
+                rectPreset = new Preset(srcRect);
+                var defaults = new List<(PresetType, List<DefaultPreset>)>
+                {
+                    (new PresetType(srcRect), new List<DefaultPreset> { new DefaultPreset("", rectPreset, true) }),
+                };
+                Stubs.Forget(rectNotice);
+                using var scope = Preset.DefaultsForTests(defaults);
+                using var logs = new LogCapture();
+                var added = ObjectFactory.AddComponent<RectTransform>(targetGo);
+                Assert.IsType<RectTransform>(added);
+                Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(rectNotice));
             }
             finally
             {
-                Object.DestroyImmediate(go);
+                Stubs.Forget(rectNotice);
+                if (rectPreset != null) Object.DestroyImmediate(rectPreset);
+                Object.DestroyImmediate(targetGo);
+                Object.DestroyImmediate(srcGo);
             }
         }
 
@@ -717,6 +784,148 @@ Preset:
                 Assert.True(AssetPostprocessing.IsStartupScriptAsset("Assets/Editor/Foo.asmref", "text"));
                 Assert.False(AssetPostprocessing.IsStartupScriptAsset("Assets/Textures/Fresh.png", "texture"));
                 Assert.False(AssetPostprocessing.IsStartupScriptAsset("Assets/Tunes/Fresh.dp", "other"));
+
+                // Importer presets round-trip userData/bundles and DataEquals (no internal TypeTree metadata).
+                Assert.DoesNotContain(texPreset.PropertyModifications, m =>
+                    m.propertyPath.StartsWith("m_InternalIDToNameTable", StringComparison.Ordinal)
+                    || m.propertyPath.StartsWith("m_UsedFileIDs", StringComparison.Ordinal)
+                    || m.propertyPath.StartsWith("m_Output", StringComparison.Ordinal));
+                Assert.True(texPreset.DataEquals(texDst));
+
+                // Real Unity 6000.0.71f1 Editor-authored TexBase.preset YAML applies cleanly and satisfies DataEquals.
+                string repoDir = AppContext.BaseDirectory;
+                while (repoDir != null && !System.IO.File.Exists(System.IO.Path.Combine(repoDir, "tests/projects/defaultpresets/Assets/Presets/TexBase.preset")))
+                    repoDir = System.IO.Path.GetDirectoryName(repoDir);
+                Assert.NotNull(repoDir);
+                var texAuthored = new Preset();
+                var metaSection = UnityYamlText.ParseTopLevel(System.IO.File.ReadAllText(System.IO.Path.Combine(repoDir, "tests/projects/defaultpresets/Assets/Textures/Existing.png.meta"))).Get("TextureImporter").ToNode();
+                var realMetaTex = (TextureImporter)AssetImporter.FromMeta(
+                    "Assets/Textures/Existing.png", "cccccccccccccccccccccccccccccccc", "TextureImporter", metaSection);
+                try
+                {
+                    var presetDoc = UnityYamlText.Parse(System.IO.File.ReadAllText(System.IO.Path.Combine(repoDir, "tests/projects/defaultpresets/Assets/Presets/TexBase.preset")))[0].Body.ToNode();
+                    texAuthored.ReadSerialized(presetDoc, null);
+                    Assert.True(texAuthored.ApplyTo(realMetaTex));
+                    var captured = new Preset(realMetaTex);
+                    try
+                    {
+                        var exp = new Dictionary<string, string>(StringComparer.Ordinal);
+                        foreach (var m in texAuthored.PropertyModifications) exp[m.propertyPath] = m.value ?? "";
+                        var act = new Dictionary<string, string>(StringComparer.Ordinal);
+                        foreach (var m in captured.PropertyModifications) act[m.propertyPath] = m.value ?? "";
+                        var diffs = new List<string>();
+                        foreach (var kv in exp)
+                            if (!act.TryGetValue(kv.Key, out var v) || v != kv.Value)
+                                diffs.Add($"{kv.Key}: exp='{kv.Value}' act='{(act.TryGetValue(kv.Key, out var av) ? av : "<missing>")}'");
+                        foreach (var kv in act)
+                            if (!exp.ContainsKey(kv.Key))
+                                diffs.Add($"EXTRA {kv.Key}='{kv.Value}'");
+                        Assert.Empty(diffs);
+                    }
+                    finally { Object.DestroyImmediate(captured); }
+                    Assert.True(texAuthored.DataEquals(realMetaTex));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(realMetaTex);
+                    Object.DestroyImmediate(texAuthored);
+                }
+
+                scriptedSrc.userData = "preset-user-data";
+                scriptedSrc.SetAssetBundleNameAndVariant("mybundle", "hd");
+                var scriptedFullPreset = new Preset(scriptedSrc);
+                try
+                {
+                    Assert.True(scriptedFullPreset.ApplyTo(scriptedDst));
+                    Assert.Equal("preset-user-data", scriptedDst.userData);
+                    Assert.Equal("mybundle", scriptedDst.assetBundleName);
+                    Assert.Equal("hd", scriptedDst.assetBundleVariant);
+                    Assert.True(scriptedFullPreset.DataEquals(scriptedDst));
+                }
+                finally { Object.DestroyImmediate(scriptedFullPreset); }
+
+                // Unity-authored TuneBase.preset YAML applies cleanly and satisfies DataEquals.
+                var tuneAuthored = new Preset();
+                try
+                {
+                    tuneAuthored.ReadSerialized(TestYaml.DocumentBody(
+                        "Preset:\n" +
+                        "  m_Name: TuneBase\n" +
+                        "  m_TargetType:\n" +
+                        "    m_NativeTypeID: 2089858483\n" +
+                        "    m_ManagedTypePPtr: {fileID: 0}\n" +
+                        "    m_ManagedTypeFallback: " + typeof(SampleScriptedImporter).FullName + "\n" +
+                        "  m_Properties:\n" +
+                        "  - target: {fileID: 0}\n    propertyPath: m_ExternalObjects.Array.size\n    value: 0\n    objectReference: {fileID: 0}\n" +
+                        "  - target: {fileID: 0}\n    propertyPath: m_UserData\n    value: \n    objectReference: {fileID: 0}\n" +
+                        "  - target: {fileID: 0}\n    propertyPath: m_AssetBundleName\n    value: \n    objectReference: {fileID: 0}\n" +
+                        "  - target: {fileID: 0}\n    propertyPath: m_AssetBundleVariant\n    value: \n    objectReference: {fileID: 0}\n" +
+                        "  - target: {fileID: 0}\n    propertyPath: scale\n    value: 10\n    objectReference: {fileID: 0}\n" +
+                        "  - target: {fileID: 0}\n    propertyPath: tag\n    value: tbase\n    objectReference: {fileID: 0}\n" +
+                        "  m_ExcludedProperties: []\n" +
+                        "  m_CoupledType:\n    m_NativeTypeID: 0\n    m_ManagedTypePPtr: {fileID: 0}\n    m_ManagedTypeFallback: \n" +
+                        "  m_CoupledProperties: []\n"), null);
+                    Assert.True(tuneAuthored.ApplyTo(scriptedDst));
+                    Assert.Equal((10, "tbase", "", "", ""), (scriptedDst.scale, scriptedDst.tag, scriptedDst.userData, scriptedDst.assetBundleName, scriptedDst.assetBundleVariant));
+                    Assert.True(tuneAuthored.DataEquals(scriptedDst));
+                }
+                finally { Object.DestroyImmediate(tuneAuthored); }
+
+                // EnsurePreprocessed on a ScriptedImporter kind must NOT set Preprocessed (otherwise
+                // ScriptedImports.Import would skip OnPreprocessAsset on existing .meta assets).
+                const string copiedPath = "Assets/Tunes/CopiedExisting.dp";
+                AssetPostprocessing.ForgetPreprocessed(copiedPath);
+                AssetPostprocessing.EnsurePreprocessed(copiedPath, "other");
+                Assert.False(AssetPostprocessing.Preprocessed(copiedPath));
+
+                // Direct field mutation on a ScriptedImporter (without SetDirty) changes SnapshotCustomFields
+                // and persists when ImporterMeta.Write(..., forceCustomWrite: true) runs.
+                string tmpRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-preset-meta-" + Guid.NewGuid().ToString("N"));
+                string tmpAssets = System.IO.Path.Combine(tmpRoot, "Assets");
+                System.IO.Directory.CreateDirectory(tmpAssets);
+                string prevProject = ProjectInfo.ProjectPath;
+                try
+                {
+                    ProjectInfo.ProjectPath = tmpRoot;
+                    AssetDatabase.SetRootsForTests(("Assets", true));
+                    string assetFile = System.IO.Path.Combine(tmpAssets, "DirectEdit.dp");
+                    string metaFile = assetFile + ".meta";
+                    System.IO.File.WriteAllText(assetFile, "dp\n");
+                    const string initialMeta =
+                        "fileFormatVersion: 2\n" +
+                        "guid: 55555555555555555555555555555555\n" +
+                        "ScriptedImporter:\n" +
+                        "  externalObjects: {}\n" +
+                        "  serializedVersion: 2\n" +
+                        "  userData: \n" +
+                        "  assetBundleName: \n" +
+                        "  assetBundleVariant: \n" +
+                        "  script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}\n" +
+                        "  scale: 2\n" +
+                        "  tag: initial\n";
+                    System.IO.File.WriteAllText(metaFile, initialMeta);
+                    var directImporter = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
+                    directImporter.m_AssetPath = "Assets/DirectEdit.dp";
+                    directImporter.m_SettingsType = "ScriptedImporter";
+                    directImporter.m_Settings = TestYaml.DocumentBody("ScriptedImporter:\n  scale: 2\n  tag: initial\n");
+                    try
+                    {
+                        string snapBefore = directImporter.SnapshotCustomFields();
+                        Assert.False(ImporterMeta.Write(directImporter, forceCustomWrite: false));
+                        directImporter.scale = 99; // Direct field mutation without EditorUtility.SetDirty
+                        string snapAfter = directImporter.SnapshotCustomFields();
+                        Assert.NotEqual(snapBefore, snapAfter);
+                        Assert.True(ImporterMeta.Write(directImporter, forceCustomWrite: true));
+                        Assert.Contains("scale: 99", System.IO.File.ReadAllText(metaFile));
+                    }
+                    finally { Object.DestroyImmediate(directImporter); }
+                }
+                finally
+                {
+                    AssetDatabase.SetRootsForTests(null);
+                    ProjectInfo.ProjectPath = prevProject;
+                    try { System.IO.Directory.Delete(tmpRoot, true); } catch { }
+                }
             }
             finally
             {
