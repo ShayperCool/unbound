@@ -114,13 +114,25 @@ namespace UnityEngine.Tests
                 UnityEditor.AI.NavMeshBuilder.sceneNavMeshData = dataB;
                 Assert.Same(dataB, UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
 
-                // ClearAllNavMeshes clears BOTH sA and sB even though sB is active
-                UnityEditor.AI.NavMeshBuilder.ClearAllNavMeshes();
-                Assert.Null(UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
-                SceneRegistry.Active = sA;
-                Assert.Null(UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
-                Assert.Null(SceneNavMesh.GetSceneData(sA));
-                Assert.Null(SceneNavMesh.GetSceneData(sB));
+                // ClearAllNavMeshes clears BOTH sA and sB without removing independent runtime NavMesh.AddNavMeshData instances
+                var runtimeData = new NavMeshData();
+                var runtimeInstance = NavMesh.AddNavMeshData(runtimeData);
+                try
+                {
+                    Assert.True(runtimeInstance.valid);
+                    UnityEditor.AI.NavMeshBuilder.ClearAllNavMeshes();
+                    Assert.True(runtimeInstance.valid);
+                    Assert.Null(UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
+                    SceneRegistry.Active = sA;
+                    Assert.Null(UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
+                    Assert.Null(SceneNavMesh.GetSceneData(sA));
+                    Assert.Null(SceneNavMesh.GetSceneData(sB));
+                }
+                finally
+                {
+                    runtimeInstance.Remove();
+                    Object.DestroyImmediate(runtimeData);
+                }
 
                 // navMeshSettingsObject returns a non-null Object and reports via Stubs.Ignored
                 var capture = new CaptureLogHandler();
@@ -251,37 +263,48 @@ namespace UnityEngine.Tests
                     "end:Outer:cur=Outer",
                 }, events);
 
-                // Exception inside s_BeginContainerCallback must NOT leak the container on stack or skip RestoreGlobals
+                // Exception inside s_BeginContainerCallback must NOT leak the container, must NOT fire s_EndContainerCallback,
+                // must propagate even on EventType.Layout, and must still run RestoreGlobals (tested with non-default Color.red).
                 var savedColor = GUI.color;
                 Action<IMGUIContainer> throwBegin = _ => throw new InvalidOperationException("boom-begin");
                 UIElementsUtility.s_BeginContainerCallback += throwBegin;
                 try
                 {
-                    var tie = Assert.Throws<TargetInvocationException>(() =>
-                        doOnGui.Invoke(outer, new object[] { new Event { type = EventType.Repaint }, Vector2.zero, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), (Action)(() => { }), false }));
-                    Assert.IsType<InvalidOperationException>(tie.InnerException);
-                    Assert.Null(UIElementsUtility.GetCurrentIMGUIContainer());
-                    Assert.Equal(savedColor, GUI.color);
+                    foreach (var evtType in new[] { EventType.Repaint, EventType.Layout })
+                    {
+                        events.Clear();
+                        GUI.color = Color.red;
+                        var tie = Assert.Throws<TargetInvocationException>(() =>
+                            doOnGui.Invoke(outer, new object[] { new Event { type = evtType }, Vector2.zero, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), (Action)(() => { }), false }));
+                        Assert.IsType<InvalidOperationException>(tie.InnerException);
+                        Assert.Null(UIElementsUtility.GetCurrentIMGUIContainer());
+                        Assert.Equal(Color.red, GUI.color);
+                        Assert.DoesNotContain(events, e => e.StartsWith("end:", StringComparison.Ordinal));
+                    }
                 }
                 finally
                 {
+                    GUI.color = savedColor;
                     UIElementsUtility.s_BeginContainerCallback -= throwBegin;
                 }
 
-                // Exception inside s_EndContainerCallback must STILL pop stack and restore Event.current
+                // Exception inside s_EndContainerCallback must STILL pop stack and restore Event.current and GUI.color
                 var savedEvent = Event.current;
                 Action<IMGUIContainer> throwEnd = _ => throw new InvalidOperationException("boom-end");
                 UIElementsUtility.s_EndContainerCallback += throwEnd;
                 try
                 {
+                    GUI.color = Color.red;
                     var tie = Assert.Throws<TargetInvocationException>(() =>
                         doOnGui.Invoke(outer, new object[] { new Event { type = EventType.Repaint }, Vector2.zero, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), (Action)(() => { }), false }));
                     Assert.IsType<InvalidOperationException>(tie.InnerException);
                     Assert.Null(UIElementsUtility.GetCurrentIMGUIContainer());
                     Assert.Same(savedEvent, Event.current);
+                    Assert.Equal(Color.red, GUI.color);
                 }
                 finally
                 {
+                    GUI.color = savedColor;
                     UIElementsUtility.s_EndContainerCallback -= throwEnd;
                 }
             }

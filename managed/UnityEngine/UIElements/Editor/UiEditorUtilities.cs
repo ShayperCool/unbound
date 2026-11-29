@@ -69,14 +69,25 @@ namespace UnityEngine.UIElements
         internal static void PushContainer(IMGUIContainer container)
         {
             s_ContainerStack.Push(container);
-            s_BeginContainerCallback?.Invoke(container);
-        }
-
-        internal static void PopContainer(IMGUIContainer container)
-        {
             try
             {
-                s_EndContainerCallback?.Invoke(container);
+                s_BeginContainerCallback?.Invoke(container);
+            }
+            catch
+            {
+                if (s_ContainerStack.Count > 0 && ReferenceEquals(s_ContainerStack.Peek(), container))
+                    s_ContainerStack.Pop();
+                throw;
+            }
+        }
+
+        internal static void PopContainer()
+        {
+            if (s_ContainerStack.Count == 0) return;
+            var top = s_ContainerStack.Peek();
+            try
+            {
+                s_EndContainerCallback?.Invoke(top);
             }
             finally
             {

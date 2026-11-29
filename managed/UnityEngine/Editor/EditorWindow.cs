@@ -33,8 +33,8 @@ namespace UnityEditor
         bool m_ShownAsFocusedInspector;
         VisualElement m_UIRootElement;
         Panel m_Panel;
-        [HideInInspector] internal int m_AntiAliasing = 1;
-        [HideInInspector] internal bool m_ResetPanelRenderingOnAssetChange = true;
+        [HideInInspector] int m_AntiAliasing = 1;
+        [HideInInspector] bool m_ResetPanelRenderingOnAssetChange = true;
 
         internal int antiAliasing
         {

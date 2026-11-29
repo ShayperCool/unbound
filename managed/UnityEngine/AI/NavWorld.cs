@@ -877,9 +877,10 @@ namespace Unbound.Runtime
 
         internal static void ClearAll()
         {
+            foreach (var id in s_ByScene.Values)
+                NavWorld.RemoveData(id);
             s_ByScene.Clear();
             s_SceneAssets.Clear();
-            NavMesh.RemoveAllNavMeshData();
         }
     }
 
