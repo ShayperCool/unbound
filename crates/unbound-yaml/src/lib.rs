@@ -32,19 +32,22 @@ pub fn parse_documents(text: &str) -> Result<Vec<Document>> {
 }
 
 fn parse_documents_with(text: &str, tag_manager_strings: bool) -> Result<Vec<Document>> {
+    if tag_manager_strings {
+        let mut parser = parse::Parser::new(text, 0, true);
+        let mut documents = Vec::new();
+        while let Some((header, line)) = parser.next_document_header() {
+            let result = parse_document(header, &mut parser, parse::tag_manager_header(header))
+                .with_context(|| format!("in document `{header}` (line {line})"))?;
+            documents.push(result);
+        }
+        return Ok(documents);
+    }
     let mut chunks = Vec::new();
     let mut offset = 0;
     let mut line = 0;
     let mut header: Option<(&str, usize, usize)> = None;
     for raw in text.split_inclusive('\n') {
-        // A quoted TagManager value may begin a line with dashes. Unity's tagged headers
-        // still delimit documents.
-        let prefix = if tag_manager_strings && header.is_some() {
-            "--- !u!"
-        } else {
-            "--- "
-        };
-        if raw.starts_with(prefix) {
+        if raw.starts_with("--- ") {
             if let Some((h, start, first_line)) = header {
                 chunks.push((h, &text[start..offset], first_line));
             }
@@ -59,7 +62,8 @@ fn parse_documents_with(text: &str, tag_manager_strings: bool) -> Result<Vec<Doc
     chunks
         .into_par_iter()
         .map(|(header, body, first_line)| {
-            parse_document(header, body, first_line, tag_manager_strings)
+            let mut parser = parse::Parser::new(body, first_line, false);
+            parse_document(header, &mut parser, None)
                 .with_context(|| format!("in document `{header}` (line {first_line})"))
         })
         .collect()
@@ -67,24 +71,23 @@ fn parse_documents_with(text: &str, tag_manager_strings: bool) -> Result<Vec<Doc
 
 fn parse_document(
     header: &str,
-    body: &str,
-    first_line: usize,
-    tag_manager_strings: bool,
+    parser: &mut parse::Parser<'_>,
+    settings_ids: Option<(i32, i64)>,
 ) -> Result<Document> {
     // `--- !u!1 &123 stripped`
-    let mut class_id = 0;
-    let mut file_id = 0;
+    let (mut class_id, mut file_id) = settings_ids.unwrap_or_default();
     let mut stripped = false;
     for part in header.split_whitespace().skip(1) {
-        if let Some(id) = part.strip_prefix("!u!") {
-            class_id = id.parse().context("class id")?;
-        } else if let Some(id) = part.strip_prefix('&') {
-            file_id = id.parse().context("file id")?;
-        } else if part == "stripped" {
+        if part == "stripped" {
             stripped = true;
+        } else if settings_ids.is_none() {
+            if let Some(id) = part.strip_prefix("!u!") {
+                class_id = id.parse().context("class id")?;
+            } else if let Some(id) = part.strip_prefix('&') {
+                file_id = id.parse().context("file id")?;
+            }
         }
     }
-    let mut parser = parse::Parser::new(body, first_line, tag_manager_strings);
     let value = parser.parse_block(0)?;
     let (type_name, body) = match value {
         Value::Map(mut map) if !map.is_empty() => map.0.swap_remove(0),
