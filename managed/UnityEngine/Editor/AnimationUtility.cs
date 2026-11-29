@@ -219,11 +219,24 @@ namespace UnityEditor
                 if (head != null && TransformKind(head) >= 0)
                 {
                     var prefix = head + ".";
-                    // Remove unauthored synthesized sibling axes loaded from m_PositionCurves/etc.
-                    // so editing a partial Transform m_EditorCurves axis does not leave stale keys.
-                    clip.m_Curves.RemoveAll(c => c.Flags == 0 && c.Binding.Path == path && c.Binding.Matches(typeof(Transform))
-                        && c.Binding.Attribute != null && c.Binding.Attribute.StartsWith(prefix, StringComparison.Ordinal)
-                        && !clip.m_EditorCurves.Exists(e => e.Binding.Path == path && e.Binding.Attribute == c.Binding.Attribute && e.Binding.Matches(typeof(Transform))));
+                    // Remove all Flags == 0 merged vector entries for (path, head) (clearing stale
+                    // union keyframes and EulerStart/QuaternionStart group markers) and re-add
+                    // surviving authored sibling axes from m_EditorCurves.
+                    int removedMerged = clip.m_Curves.RemoveAll(c => c.Flags == 0 && c.Binding.Path == path && c.Binding.Matches(typeof(Transform))
+                        && c.Binding.Attribute != null && c.Binding.Attribute.StartsWith(prefix, StringComparison.Ordinal));
+                    if (removedMerged > 0)
+                    {
+                        foreach (var e in clip.m_EditorCurves)
+                        {
+                            if (e.Binding.Path == path && e.Binding.Matches(typeof(Transform))
+                                && e.Binding.Attribute != null && e.Binding.Attribute.StartsWith(prefix, StringComparison.Ordinal)
+                                && e.Binding.Attribute != binding.propertyName
+                                && !clip.m_Curves.Exists(c => c.Binding.Path == path && c.Binding.Attribute == e.Binding.Attribute && c.Binding.Matches(typeof(Transform))))
+                            {
+                                clip.m_Curves.Add(new ClipCurve { Binding = e.Binding, Curve = e.Curve, Flags = e.Flags });
+                            }
+                        }
+                    }
                 }
             }
             int existingEditor = clip.m_EditorCurves.FindIndex(c => c.Binding.Path == path && c.Binding.Attribute == binding.propertyName && c.Binding.Matches(binding.type));

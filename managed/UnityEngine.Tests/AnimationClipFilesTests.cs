@@ -193,12 +193,19 @@ namespace UnityEngine.Tests
                 Assert.False(clip.hasGenericRootTransform);
                 Assert.Contains("  m_HasGenericRootTransform: 0\n", Write(clip, "ClearedAfterBuild"));
 
-                // Overwriting an existing non-Transform float curve via SetCurve preserves insertion order.
+                // Overwriting an existing non-Transform float curve (including RectTransform float properties) via SetCurve preserves insertion order.
                 clip.SetCurve("Z", typeof(Light), "m_Range", AnimationCurve.Linear(0f, 1f, 1f, 2f));
                 clip.SetCurve("A", typeof(Light), "m_Intensity", AnimationCurve.Linear(0f, 1f, 1f, 2f));
                 clip.SetCurve("Z", typeof(Light), "m_Range", AnimationCurve.Linear(0f, 5f, 1f, 6f));
                 var overwritten = AnimationUtility.GetCurveBindings(clip);
                 Assert.Equal(new[] { "Z|Light|m_Range", "A|Light|m_Intensity" }, System.Array.ConvertAll(overwritten, Format));
+
+                clip.ClearCurves();
+                clip.SetCurve("Z", typeof(RectTransform), "m_AnchoredPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 10f));
+                clip.SetCurve("A", typeof(Light), "m_Intensity", AnimationCurve.Linear(0f, 1f, 1f, 2f));
+                clip.SetCurve("Z", typeof(RectTransform), "m_AnchoredPosition.x", AnimationCurve.Linear(0f, 5f, 1f, 20f));
+                var overwrittenRect = AnimationUtility.GetCurveBindings(clip);
+                Assert.Equal(new[] { "Z|RectTransform|m_AnchoredPosition.x", "A|Light|m_Intensity" }, System.Array.ConvertAll(overwrittenRect, Format));
 
                 // MonoBehaviour.m_Enabled uses customType 24 (matches Bools.anim and animclipsaves).
                 Assert.Equal(24, AnimationClipFiles.CustomType(typeof(MonoBehaviour), "m_Enabled"));

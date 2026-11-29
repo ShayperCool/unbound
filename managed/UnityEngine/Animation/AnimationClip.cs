@@ -535,7 +535,7 @@ namespace UnityEngine
                 if (TransformVectorAxes(whole + ".x", out _) != null)
                     m_Curves.RemoveAll(c => c.Binding.Path == relativePath && c.Binding.Attribute.StartsWith(whole + ".", StringComparison.Ordinal) && c.Binding.Matches(type));
             }
-            int existingIndex = !transform && curve != null
+            int existingIndex = axes == null && curve != null
                 ? m_Curves.FindIndex(c => c.Binding.Path == relativePath && c.Binding.Attribute == attribute && c.Binding.Matches(type))
                 : -1;
             if (existingIndex >= 0)
