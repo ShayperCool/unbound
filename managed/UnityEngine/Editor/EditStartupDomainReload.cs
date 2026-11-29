@@ -148,6 +148,7 @@ namespace UnityEditor
             var captured = CaptureAndEvictDomainAssets(oldContext);
             ClearDomainState(oldContext);
             StripAllDomainDelegates(oldContext);
+            NativeInput.ResetForDomainReload();
             weak = GameDomain.UnloadCurrent();
             return captured;
         }

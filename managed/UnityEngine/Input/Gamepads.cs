@@ -17,11 +17,14 @@ namespace Unbound.Runtime
         internal sealed class Device
         {
             internal int Id;
-            internal string Name, Manufacturer;
+            internal string Name, Manufacturer, Serial = "";
             internal int Vendor, Product, Version;
             internal short[] Axes = Array.Empty<short>();
             internal bool[] Buttons = Array.Empty<bool>();
             internal byte[] Hats = Array.Empty<byte>();
+            /// <summary>Linux evdev usage hints for unmapped SDL joysticks (aligned with Axes and Buttons).</summary>
+            internal int[] AxisUsages = Array.Empty<int>();
+            internal int[] ButtonUsages = Array.Empty<int>();
             /// <summary>Whether SDL maps the device as a game controller.</summary>
             internal bool IsGamepad;
             /// <summary>The controller's buttons (SDL_GameControllerButton bits) and axes
@@ -45,6 +48,37 @@ namespace Unbound.Runtime
         static uint s_Generation;
         static bool s_Described;
 
+        static byte[] EnsureFamily()
+        {
+            if (s_Family == null)
+            {
+                var family = Application.unityVersion;
+                int second = family.IndexOf('.', family.IndexOf('.') + 1);
+                if (second > 0) family = family.Substring(0, second);
+                s_Family = System.Text.Encoding.UTF8.GetBytes(family);
+            }
+            return s_Family;
+        }
+
+        internal static bool Rumble(int sdlInstanceId, float low, float high)
+        {
+            if (s_Unavailable || !Native.IsReady) return false;
+            float clampedLow = low > 0f ? MathF.Min(low, 1f) : 0f;
+            float clampedHigh = high > 0f ? MathF.Min(high, 1f) : 0f;
+            try
+            {
+                var family = System.Text.Encoding.UTF8.GetString(EnsureFamily());
+                var payload = JsonSerializer.Serialize(new { family, id = sdlInstanceId, low = clampedLow, high = clampedHigh });
+                using var doc = JsonDocument.Parse(Native.Call("gamepads-rumble", payload));
+                return doc.RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean();
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: gamepad rumble failed: {e.Message}");
+                return false;
+            }
+        }
+
         internal static void Poll()
         {
             Added.Clear();
@@ -53,18 +87,12 @@ namespace Unbound.Runtime
             int size;
             try
             {
-                if (s_Family == null)
-                {
-                    var family = Application.unityVersion;
-                    int second = family.IndexOf('.', family.IndexOf('.') + 1);
-                    if (second > 0) family = family.Substring(0, second);
-                    s_Family = System.Text.Encoding.UTF8.GetBytes(family);
-                }
-                size = Native.GamepadsState(s_Family, s_State);
+                var family = EnsureFamily();
+                size = Native.GamepadsState(family, s_State);
                 if (size > s_State.Length)
                 {
                     s_State = new byte[size * 2];
-                    size = Native.GamepadsState(s_Family, s_State);
+                    size = Native.GamepadsState(family, s_State);
                 }
             }
             catch (Exception e)
@@ -116,10 +144,13 @@ namespace Unbound.Runtime
                         Id = id,
                         Name = e.GetProperty("name").GetString(),
                         Manufacturer = e.GetProperty("manufacturer").GetString(),
+                        Serial = e.TryGetProperty("serial", out var serial) ? serial.GetString() ?? "" : "",
                         Vendor = e.GetProperty("vendor").GetInt32(),
                         Product = e.GetProperty("product").GetInt32(),
                         Version = e.GetProperty("version").GetInt32(),
                         IsGamepad = e.TryGetProperty("padButtons", out _),
+                        AxisUsages = e.TryGetProperty("axisUsages", out var axisUsages) ? Ints(axisUsages) : Array.Empty<int>(),
+                        ButtonUsages = e.TryGetProperty("buttonUsages", out var buttonUsages) ? Ints(buttonUsages) : Array.Empty<int>(),
                     };
                     Attached.Add(device);
                     Added.Add(device);
@@ -196,6 +227,14 @@ namespace Unbound.Runtime
             var values = new short[array.GetArrayLength()];
             int i = 0;
             foreach (var v in array.EnumerateArray()) values[i++] = (short)v.GetInt32();
+            return values;
+        }
+
+        static int[] Ints(JsonElement array)
+        {
+            var values = new int[array.GetArrayLength()];
+            int i = 0;
+            foreach (var v in array.EnumerateArray()) values[i++] = v.GetInt32();
             return values;
         }
 

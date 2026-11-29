@@ -56,3 +56,21 @@ leaves Legacy Input centered until a new direction event.
 
 The suite compares the recorded values with `legacy_hats.py check`. The
 mapped trigger-axis differences are retained as exact per-cell residuals.
+
+## Gamepad rumble and unmapped Linux SDL joysticks
+
+`rumble_and_joystick.py` checks three Linux Unity 6000.0.71f1 controls using
+virtual `/dev/uinput` devices:
+
+- `rumble`: a mapped Xbox 360 pad with `EV_FF`/`FF_RUMBLE`, verifying direct
+  `RMBL` device commands (basic and out-of-range clamping) and
+  `Gamepad.SetMotorSpeeds`, `PauseHaptics`, `ResumeHaptics`, and `ResetHaptics`
+  against the kernel force-feedback upload/play events.
+- `rumble-nohaptic`: the same mapped pad without `EV_FF`, verifying `RMBL`
+  returns `GenericFailure` (`-1`) and emits no force-feedback events.
+- `joystick`: an unmapped 10-button, 7-axis, 2-hat stick, verifying the
+  `"Linux"`/`"Joystick"` descriptor, evdev usage-hint `capabilities` JSON,
+  generated Input System controls, live button/axis/hat reads, raw `LJOY`
+  state memory, and unplug removal.
+
+References live under `Reference/unity-6000.0.71f1/rumble-joystick-*.jsonl`.

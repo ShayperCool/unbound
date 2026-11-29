@@ -27,11 +27,16 @@ public class GamepadProbe : MonoBehaviour
 
     static readonly StringBuilder s_Out = new StringBuilder();
     static readonly string s_HatProbe = Environment.GetEnvironmentVariable("GAMEPAD_LEGACY_HATS");
+    static readonly string s_ExtraProbe = Environment.GetEnvironmentVariable("GAMEPAD_RUMBLE_JOYSTICK");
     int m_Frame;
     int m_Fd = -1;
     int m_PadFd = -1;
     int m_StickFd = -1;
     string m_LastDevices;
+    readonly object m_FfLock = new object();
+    readonly List<string> m_FfEvents = new List<string>();
+    volatile bool m_StopFfReader;
+    System.Threading.Thread m_FfThread;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Run()
@@ -49,10 +54,14 @@ public class GamepadProbe : MonoBehaviour
     [DllImport("libc", SetLastError = true)] static extern int ioctl(int fd, ulong request, int value);
     [DllImport("libc", SetLastError = true)] static extern int ioctl(int fd, ulong request, byte[] data);
     [DllImport("libc", SetLastError = true)] static extern IntPtr write(int fd, byte[] data, IntPtr count);
+    [DllImport("libc", SetLastError = true)] static extern IntPtr read(int fd, byte[] data, IntPtr count);
 
-    const ulong UI_SET_EVBIT = 0x40045564, UI_SET_KEYBIT = 0x40045565, UI_SET_ABSBIT = 0x40045567;
+    const ulong UI_SET_EVBIT = 0x40045564, UI_SET_KEYBIT = 0x40045565, UI_SET_ABSBIT = 0x40045567,
+        UI_SET_FFBIT = 0x4004556b, UI_BEGIN_FF_UPLOAD = 0xc06855c8, UI_END_FF_UPLOAD = 0x406855c9,
+        UI_BEGIN_FF_ERASE = 0xc00c55ca, UI_END_FF_ERASE = 0x400c55cb;
     const ulong UI_DEV_SETUP = 0x405c5503, UI_ABS_SETUP = 0x401c5504, UI_DEV_CREATE = 0x5501, UI_DEV_DESTROY = 0x5502;
-    const int EV_SYN = 0, EV_KEY = 1, EV_ABS = 3;
+    const int EV_SYN = 0, EV_KEY = 1, EV_ABS = 3, EV_FF = 21, EV_UINPUT = 257;
+    const int UI_FF_UPLOAD = 1, UI_FF_ERASE = 2, FF_RUMBLE = 80;
     const int BTN_A = 0x130, BTN_B = 0x131, BTN_X = 0x133, BTN_Y = 0x134, BTN_TL = 0x136, BTN_TR = 0x137,
         BTN_SELECT = 0x13a, BTN_START = 0x13b, BTN_MODE = 0x13c, BTN_THUMBL = 0x13d, BTN_THUMBR = 0x13e;
     const int ABS_X = 0, ABS_Y = 1, ABS_Z = 2, ABS_RX = 3, ABS_RY = 4, ABS_RZ = 5,
@@ -61,6 +70,155 @@ public class GamepadProbe : MonoBehaviour
 
     static readonly int[] s_Buttons = { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR };
     static readonly int[] s_StickButtons = { 0x120, 0x121, 0x122 };
+    // 10 buttons across two bytes, covering both joystick (0x120..) and gamepad (0x130..) button codes.
+    static readonly int[] s_RichStickButtons = { 0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127, 0x130, 0x132 };
+
+    bool CreateRumblePad(bool haptic)
+    {
+        m_Fd = open("/dev/uinput", 0x802); // O_RDWR | O_NONBLOCK
+        if (m_Fd < 0) return false;
+        ioctl(m_Fd, UI_SET_EVBIT, EV_KEY);
+        foreach (var b in s_Buttons) ioctl(m_Fd, UI_SET_KEYBIT, b);
+        ioctl(m_Fd, UI_SET_EVBIT, EV_ABS);
+        void Abs(int code, int min, int max, int fuzz, int flat)
+        {
+            ioctl(m_Fd, UI_SET_ABSBIT, code);
+            var setup = new byte[28];
+            BitConverter.GetBytes((ushort)code).CopyTo(setup, 0);
+            BitConverter.GetBytes(min).CopyTo(setup, 8);
+            BitConverter.GetBytes(max).CopyTo(setup, 12);
+            BitConverter.GetBytes(fuzz).CopyTo(setup, 16);
+            BitConverter.GetBytes(flat).CopyTo(setup, 20);
+            ioctl(m_Fd, UI_ABS_SETUP, setup);
+        }
+        foreach (var a in new[] { ABS_X, ABS_Y, ABS_RX, ABS_RY }) Abs(a, -32768, 32767, 16, 128);
+        Abs(ABS_Z, 0, 255, 0, 0);
+        Abs(ABS_RZ, 0, 255, 0, 0);
+        Abs(ABS_HAT0X, -1, 1, 0, 0);
+        Abs(ABS_HAT0Y, -1, 1, 0, 0);
+        if (haptic)
+        {
+            ioctl(m_Fd, UI_SET_EVBIT, EV_FF);
+            ioctl(m_Fd, UI_SET_FFBIT, FF_RUMBLE);
+        }
+        var dev = new byte[92];
+        BitConverter.GetBytes((ushort)0x03).CopyTo(dev, 0);
+        BitConverter.GetBytes((ushort)0x045e).CopyTo(dev, 2);
+        BitConverter.GetBytes((ushort)0x028e).CopyTo(dev, 4);
+        BitConverter.GetBytes((ushort)0x0110).CopyTo(dev, 6);
+        Encoding.ASCII.GetBytes("Microsoft X-Box 360 pad").CopyTo(dev, 8);
+        if (haptic) BitConverter.GetBytes((uint)16).CopyTo(dev, 88); // ff_effects_max
+        if (ioctl(m_Fd, UI_DEV_SETUP, dev) < 0) return false;
+        if (ioctl(m_Fd, UI_DEV_CREATE, 0) < 0) return false;
+        if (haptic) StartFfReader(m_Fd);
+        return true;
+    }
+
+    void StartFfReader(int fd)
+    {
+        m_StopFfReader = false;
+        m_FfThread = new System.Threading.Thread(() =>
+        {
+            var buf = new byte[24];
+            var upload = new byte[104];
+            var erase = new byte[12];
+            while (!m_StopFfReader)
+            {
+                long n = (long)read(fd, buf, (IntPtr)buf.Length);
+                if (n < 24)
+                {
+                    System.Threading.Thread.Sleep(1);
+                    continue;
+                }
+                ushort type = BitConverter.ToUInt16(buf, 16);
+                ushort code = BitConverter.ToUInt16(buf, 18);
+                int value = BitConverter.ToInt32(buf, 20);
+                if (type == EV_UINPUT && code == UI_FF_UPLOAD)
+                {
+                    Array.Clear(upload, 0, upload.Length);
+                    BitConverter.GetBytes((uint)value).CopyTo(upload, 0);
+                    if (ioctl(fd, UI_BEGIN_FF_UPLOAD, upload) >= 0)
+                    {
+                        ushort effType = BitConverter.ToUInt16(upload, 8);
+                        short effId = BitConverter.ToInt16(upload, 10);
+                        ushort length = BitConverter.ToUInt16(upload, 18);
+                        ushort delay = BitConverter.ToUInt16(upload, 20);
+                        ushort strong = BitConverter.ToUInt16(upload, 24);
+                        ushort weak = BitConverter.ToUInt16(upload, 26);
+                        BitConverter.GetBytes(0).CopyTo(upload, 4); // retval = 0
+                        ioctl(fd, UI_END_FF_UPLOAD, upload);
+                        lock (m_FfLock)
+                            m_FfEvents.Add($"{{\"ev\":\"upload\",\"type\":{effType},\"id\":{effId},\"length\":{length},\"delay\":{delay},\"strong\":{strong},\"weak\":{weak}}}");
+                    }
+                }
+                else if (type == EV_UINPUT && code == UI_FF_ERASE)
+                {
+                    Array.Clear(erase, 0, erase.Length);
+                    BitConverter.GetBytes((uint)value).CopyTo(erase, 0);
+                    if (ioctl(fd, UI_BEGIN_FF_ERASE, erase) >= 0)
+                    {
+                        uint effId = BitConverter.ToUInt32(erase, 8);
+                        BitConverter.GetBytes(0).CopyTo(erase, 4);
+                        ioctl(fd, UI_END_FF_ERASE, erase);
+                        lock (m_FfLock)
+                            m_FfEvents.Add($"{{\"ev\":\"erase\",\"id\":{effId}}}");
+                    }
+                }
+                else if (type == EV_FF)
+                {
+                    lock (m_FfLock)
+                        m_FfEvents.Add($"{{\"ev\":\"play\",\"id\":{code},\"value\":{value}}}");
+                }
+            }
+        }) { IsBackground = true };
+        m_FfThread.Start();
+    }
+
+    void StopFfReader()
+    {
+        if (m_FfThread == null) return;
+        m_StopFfReader = true;
+        m_FfThread.Join(1000);
+        m_FfThread = null;
+    }
+
+    string TakeFfEvents()
+    {
+        lock (m_FfLock)
+        {
+            var s = "[" + string.Join(",", m_FfEvents) + "]";
+            m_FfEvents.Clear();
+            return s;
+        }
+    }
+
+    bool CreateRichStick()
+    {
+        m_Fd = open("/dev/uinput", 0x801); // O_WRONLY | O_NONBLOCK
+        if (m_Fd < 0) return false;
+        ioctl(m_Fd, UI_SET_EVBIT, EV_KEY);
+        foreach (var b in s_RichStickButtons) ioctl(m_Fd, UI_SET_KEYBIT, b);
+        ioctl(m_Fd, UI_SET_EVBIT, EV_ABS);
+        void Abs(int code, int min, int max)
+        {
+            ioctl(m_Fd, UI_SET_ABSBIT, code);
+            var setup = new byte[28];
+            BitConverter.GetBytes((ushort)code).CopyTo(setup, 0);
+            BitConverter.GetBytes(min).CopyTo(setup, 8);
+            BitConverter.GetBytes(max).CopyTo(setup, 12);
+            ioctl(m_Fd, UI_ABS_SETUP, setup);
+        }
+        foreach (var a in new[] { ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_THROTTLE }) Abs(a, -32768, 32767);
+        foreach (var h in new[] { ABS_HAT0X, ABS_HAT0Y, ABS_HAT1X, ABS_HAT1Y }) Abs(h, -1, 1);
+        var dev = new byte[92];
+        BitConverter.GetBytes((ushort)0x03).CopyTo(dev, 0);
+        BitConverter.GetBytes((ushort)0x1234).CopyTo(dev, 2);
+        BitConverter.GetBytes((ushort)0x5421).CopyTo(dev, 4);
+        BitConverter.GetBytes((ushort)0x0110).CopyTo(dev, 6);
+        Encoding.ASCII.GetBytes("Probe Flight Stick").CopyTo(dev, 8);
+        if (ioctl(m_Fd, UI_DEV_SETUP, dev) < 0) return false;
+        return ioctl(m_Fd, UI_DEV_CREATE, 0) >= 0;
+    }
 
     bool CreatePad(bool unmapped = false, bool shortPad = false)
     {
@@ -125,6 +283,7 @@ public class GamepadProbe : MonoBehaviour
     {
         if (m_Fd < 0) return;
         ioctl(m_Fd, UI_DEV_DESTROY, 0);
+        StopFfReader();
         close(m_Fd);
         m_Fd = -1;
     }
@@ -342,12 +501,215 @@ public class GamepadProbe : MonoBehaviour
 #endif
     }
 
+    [StructLayout(LayoutKind.Explicit, Size = 16)]
+    struct ProbeRumbleCommand : IInputDeviceCommandInfo
+    {
+        public static UnityEngine.InputSystem.Utilities.FourCC Type => new UnityEngine.InputSystem.Utilities.FourCC('R', 'M', 'B', 'L');
+        [FieldOffset(0)] public InputDeviceCommand baseCommand;
+        [FieldOffset(8)] public float lowFrequency;
+        [FieldOffset(12)] public float highFrequency;
+        public UnityEngine.InputSystem.Utilities.FourCC typeStatic => Type;
+        public static ProbeRumbleCommand Create(float low, float high) => new ProbeRumbleCommand
+        {
+            baseCommand = new InputDeviceCommand(Type, 16),
+            lowFrequency = low,
+            highFrequency = high,
+        };
+    }
+
+    void RumbleStep(bool haptic)
+    {
+        switch (m_Frame)
+        {
+            case Create:
+                Record("create", $"\"ok\":{B(CreateRumblePad(haptic))}");
+                break;
+            case 64:
+            {
+                var pad = Gamepad.current;
+                Record("discovered", $"\"hasPad\":{B(pad != null)},\"product\":{J(pad?.description.product)}");
+                break;
+            }
+            case 68:
+            {
+                var pad = Gamepad.current;
+                long rc = -999;
+                if (pad != null)
+                {
+                    var cmd = ProbeRumbleCommand.Create(0.1f, 0.3f);
+                    rc = pad.ExecuteCommand(ref cmd);
+                }
+                System.Threading.Thread.Sleep(20);
+                Record("cmd-basic", $"\"rc\":{rc},\"ff\":{TakeFfEvents()}");
+                break;
+            }
+            case 72:
+            {
+                var pad = Gamepad.current;
+                long rc = -999;
+                if (pad != null)
+                {
+                    var cmd = ProbeRumbleCommand.Create(1.5f, -0.5f);
+                    rc = pad.ExecuteCommand(ref cmd);
+                }
+                System.Threading.Thread.Sleep(20);
+                Record("cmd-clamped", $"\"rc\":{rc},\"ff\":{TakeFfEvents()}");
+                break;
+            }
+            case 76:
+            {
+                var pad = Gamepad.current;
+                if (pad != null) pad.SetMotorSpeeds(0.2f, 0.4f);
+                System.Threading.Thread.Sleep(20);
+                Record("set-motors", $"\"ff\":{TakeFfEvents()}");
+                break;
+            }
+            case 80:
+            {
+                var pad = Gamepad.current;
+                if (pad != null) pad.PauseHaptics();
+                System.Threading.Thread.Sleep(20);
+                Record("pause", $"\"ff\":{TakeFfEvents()}");
+                break;
+            }
+            case 84:
+            {
+                var pad = Gamepad.current;
+                if (pad != null) pad.ResumeHaptics();
+                System.Threading.Thread.Sleep(20);
+                Record("resume", $"\"ff\":{TakeFfEvents()}");
+                break;
+            }
+            case 88:
+            {
+                var pad = Gamepad.current;
+                if (pad != null) pad.ResetHaptics();
+                System.Threading.Thread.Sleep(20);
+                Record("reset", $"\"ff\":{TakeFfEvents()}");
+                break;
+            }
+            case 92:
+                DestroyPad();
+                break;
+            case 112:
+                Record("unplugged", $"\"gamepads\":{Gamepad.all.Count}");
+                Record("complete", "\"ok\":true");
+                Finish("rumble-joystick.jsonl");
+                break;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RawLjoyState : IInputStateTypeInfo
+    {
+        public UnityEngine.InputSystem.Utilities.FourCC format => new UnityEngine.InputSystem.Utilities.FourCC('L', 'J', 'O', 'Y');
+        public int w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11;
+    }
+
+    static string JoystickRaw(Joystick stick)
+    {
+        if (stick == null) return "null";
+        stick.CopyState(out RawLjoyState s);
+        return $"[{s.w0},{s.w1},{s.w2},{s.w3},{s.w4},{s.w5},{s.w6},{s.w7},{s.w8},{s.w9},{s.w10},{s.w11}]";
+    }
+
+    static string JoystickSnapshot(Joystick stick)
+    {
+        if (stick == null) return "null";
+        var prefix = "/" + stick.name + "/";
+        var vals = new List<string>();
+        foreach (var c in stick.allControls)
+        {
+            var key = c.path.StartsWith(prefix, StringComparison.Ordinal) ? c.path.Substring(prefix.Length) : c.path;
+            if (c is ButtonControl b)
+                vals.Add($"{J(key)}:{F(b.ReadValue())}");
+            else if (c is AxisControl a)
+                vals.Add($"{J(key)}:{F(a.ReadValue())}");
+            else if (c is Vector2Control v)
+                vals.Add($"{J(key)}:{Vec(v)}");
+        }
+        return "{" + string.Join(",", vals) + "}";
+    }
+
+    void RecordStick(string phase)
+    {
+        var stick = Joystick.current;
+        Record(phase, $"\"values\":{JoystickSnapshot(stick)},\"raw\":{JoystickRaw(stick)}");
+    }
+
+    void RichJoystickStep()
+    {
+        switch (m_Frame)
+        {
+            case Create:
+                Record("create", $"\"ok\":{B(CreateRichStick())}");
+                break;
+            case 64:
+            {
+                var stick = Joystick.current;
+                var d = stick?.description ?? default;
+                var controls = stick == null ? "[]" : "[" + string.Join(",", stick.allControls.Select(c =>
+                    $"{{\"name\":{J(c.name)},\"path\":{J(c.path)},\"layout\":{J(c.layout)},\"format\":{J(c.stateBlock.format.ToString())},\"byteOffset\":{c.stateBlock.byteOffset},\"bitOffset\":{c.stateBlock.bitOffset},\"sizeInBits\":{c.stateBlock.sizeInBits}}}")) + "]";
+                Record("discovered", $"\"count\":{Joystick.all.Count},\"gamepads\":{Gamepad.all.Count},\"name\":{J(stick?.name)},\"layout\":{J(stick?.layout)},\"interface\":{J(d.interfaceName)},\"deviceClass\":{J(d.deviceClass)},\"product\":{J(d.product)},\"manufacturer\":{J(d.manufacturer)},\"version\":{J(d.version)},\"serial\":{J(d.serial)},\"capabilities\":{J(d.capabilities)},\"controls\":{controls}");
+                RecordStick("rest");
+                break;
+            }
+            case 68:
+                Send((EV_KEY, 0x120, 1), (EV_KEY, 0x127, 1), (EV_KEY, 0x130, 1), (EV_KEY, 0x132, 1));
+                break;
+            case 76:
+                RecordStick("buttons-down");
+                Send((EV_KEY, 0x120, 0), (EV_KEY, 0x127, 0), (EV_KEY, 0x130, 0), (EV_KEY, 0x132, 0));
+                break;
+            case 84:
+                RecordStick("buttons-up");
+                Send((EV_ABS, ABS_X, 32767), (EV_ABS, ABS_Y, -32768), (EV_ABS, ABS_Z, 16384),
+                     (EV_ABS, ABS_RX, -16384), (EV_ABS, ABS_RY, 8192), (EV_ABS, ABS_RZ, -8192));
+                break;
+            case 86:
+                Send((EV_ABS, ABS_THROTTLE, 32767));
+                break;
+            case 94:
+                RecordStick("axes-moved");
+                Send((EV_ABS, ABS_X, 0), (EV_ABS, ABS_Y, 0), (EV_ABS, ABS_Z, 0),
+                     (EV_ABS, ABS_RX, 0), (EV_ABS, ABS_RY, 0), (EV_ABS, ABS_RZ, 0));
+                break;
+            case 96:
+                Send((EV_ABS, ABS_THROTTLE, 0), (EV_ABS, ABS_HAT0X, 1), (EV_ABS, ABS_HAT0Y, -1));
+                break;
+            case 104:
+                RecordStick("hat0-up-right");
+                Send((EV_ABS, ABS_HAT0X, -1), (EV_ABS, ABS_HAT0Y, 1), (EV_ABS, ABS_HAT1X, 1), (EV_ABS, ABS_HAT1Y, 1));
+                break;
+            case 112:
+                RecordStick("hat0-dl-hat1-dr");
+                Send((EV_ABS, ABS_HAT0X, 0), (EV_ABS, ABS_HAT0Y, 0), (EV_ABS, ABS_HAT1X, 0), (EV_ABS, ABS_HAT1Y, 0));
+                break;
+            case 120:
+                RecordStick("hats-centered");
+                DestroyPad();
+                break;
+            case 142:
+                Record("unplugged", $"\"count\":{Joystick.all.Count}");
+                Record("complete", "\"ok\":true");
+                Finish("rumble-joystick.jsonl");
+                break;
+        }
+    }
+
     void Update()
     {
         // Frames take at least 16 ms, so the pad's hotplug (udev, then SDL) lands on the same
         // frames however fast the frames run.
         System.Threading.Thread.Sleep(16);
         m_Frame++;
+        if (s_ExtraProbe != null)
+        {
+            if (s_ExtraProbe == "rumble") RumbleStep(haptic: true);
+            else if (s_ExtraProbe == "rumble-nohaptic") RumbleStep(haptic: false);
+            else if (s_ExtraProbe == "joystick") RichJoystickStep();
+            return;
+        }
         if (s_HatProbe != null)
         {
             if (s_HatProbe == "mixed") MixedHatStep();
