@@ -49,6 +49,14 @@ namespace Unbound.Runtime
             internal readonly List<string[][]> KeywordSets = new List<string[][]>();
             /// <summary>Each pass's reason for unknown choices, empty when known.</summary>
             internal readonly List<string> KeywordSetReasons = new List<string>();
+            /// <summary>Per pass: whether the pass is a GrabPass.</summary>
+            internal readonly List<bool> IsGrabPass = new List<bool>();
+            /// <summary>Per pass: raw ShaderLab CG/HLSL source code (null when none or unknown).</summary>
+            internal readonly List<string> SourceCodes = new List<string>();
+            /// <summary>Per pass: bitmask of shader stages (bit 0=Vertex, 1=Fragment, 2=Geometry, 3=Hull, 4=Domain; null when unknown).</summary>
+            internal readonly List<byte?> Stages = new List<byte?>();
+            /// <summary>Per pass: declared keywords with stage bitmasks (0x7F = all stages; null when unknown).</summary>
+            internal readonly List<(string Name, byte StageMask)[]> StageKeywords = new List<(string, byte)[]>();
             /// <summary>Its <c>LOD</c> (0: none); null when the host does not send it (an older
             /// host): Shader.passCount then keeps the renderer's pass list.</summary>
             internal int? Lod;
@@ -64,6 +72,8 @@ namespace Unbound.Runtime
         /// <summary>Whether <see cref="SubShaders"/> is complete (own SubShaders, then the Fallback
         /// chain's, every pass resolved).</summary>
         internal bool SubShadersKnown;
+        /// <summary>Count of the shader's own serialized SubShaders (excluding Fallbacks); null when unknown.</summary>
+        internal int? SerializedSubShaderCount;
         /// <summary>Whether <see cref="Keywords"/> is the complete keyword space (it may be known and
         /// empty: a compute file that declares nothing).</summary>
         internal bool KeywordsKnown;
@@ -226,6 +236,21 @@ namespace Unbound.Runtime
             if (queue != null && ShaderLab.QueueValue(queue) == null) Debug.LogError(ShaderLab.UndefinedQueueMessage("Unknown", queue));
         }
 
+        /// <summary>All known shader names (built-in and project) reported by the host.</summary>
+        internal static string[] AllShaderNames()
+        {
+            if (s_CallForTests == null && !Native.IsReady) return Array.Empty<string>();
+            try
+            {
+                var json = s_CallForTests != null ? s_CallForTests("shader-list", "") : Native.Call("shader-list", "");
+                return JsonSerializer.Deserialize<string[]>(json) ?? Array.Empty<string>();
+            }
+            catch (Exception)
+            {
+                return Array.Empty<string>();
+            }
+        }
+
         /// <summary>An answer; a known flag that is missing counts as unknown.</summary>
         static ShaderDeclarations Parse(string json)
         {
@@ -234,10 +259,14 @@ namespace Unbound.Runtime
             bool Flag(string name) => root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
             string text = "";
             if (root.TryGetProperty("reason", out var reason) && reason.ValueKind == JsonValueKind.String) text = reason.GetString() ?? "";
+            int? serializedCount = null;
+            if (root.TryGetProperty("serialized_subshader_count", out var serCnt) && serCnt.ValueKind == JsonValueKind.Number && serCnt.TryGetInt32(out var sc) && sc >= 0)
+                serializedCount = sc;
             var d = new ShaderDeclarations
             {
                 Found = Flag("found"),
                 SubShadersKnown = Flag("subshaders_known"),
+                SerializedSubShaderCount = serializedCount,
                 KeywordsKnown = Flag("keywords_known"),
                 Transient = Flag("transient"),
                 Reason = text,
@@ -282,6 +311,18 @@ namespace Unbound.Runtime
                         s.KeywordSetReasons.Add(why);
                         d.Transient |= pass.TryGetProperty("keyword_sets_transient", out var retry)
                             && retry.ValueKind == JsonValueKind.True;
+                        s.IsGrabPass.Add(pass.TryGetProperty("is_grab_pass", out var grab) && grab.ValueKind == JsonValueKind.True);
+                        s.SourceCodes.Add(pass.TryGetProperty("source_code", out var src) && src.ValueKind == JsonValueKind.String ? src.GetString() : null);
+                        s.Stages.Add(pass.TryGetProperty("stages", out var st) && st.ValueKind == JsonValueKind.Number && st.TryGetByte(out var stByte) ? stByte : (byte?)null);
+                        (string, byte)[] stageKws = null;
+                        if (pass.TryGetProperty("stage_keywords", out var sk) && sk.ValueKind == JsonValueKind.Array)
+                        {
+                            var list = new List<(string, byte)>();
+                            foreach (var entry in sk.EnumerateArray())
+                                list.Add((entry[0].GetString() ?? "", entry[1].GetByte()));
+                            stageKws = list.ToArray();
+                        }
+                        s.StageKeywords.Add(stageKws);
                     }
                     d.SubShaders.Add(s);
                 }

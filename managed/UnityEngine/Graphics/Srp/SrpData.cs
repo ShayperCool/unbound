@@ -28,6 +28,34 @@ namespace UnityEngine.Rendering
         public static explicit operator string(ShaderTagId tagId) => tagId.name;
     }
 
+    public enum ReflectionCubemapCompression
+    {
+        Uncompressed = 0,
+        Compressed = 1,
+        Auto = 2,
+    }
+
+    public readonly partial struct PassIdentifier : IEquatable<PassIdentifier>
+    {
+        internal readonly uint m_SubShaderIndex;
+        internal readonly uint m_PassIndex;
+
+        public uint SubshaderIndex => m_SubShaderIndex;
+        public uint PassIndex => m_PassIndex;
+
+        public PassIdentifier(uint subshaderIndex, uint passIndex)
+        {
+            m_SubShaderIndex = subshaderIndex;
+            m_PassIndex = passIndex;
+        }
+
+        public override bool Equals(object o) => o is PassIdentifier rhs && Equals(rhs);
+        public bool Equals(PassIdentifier rhs) => m_SubShaderIndex == rhs.m_SubShaderIndex && m_PassIndex == rhs.m_PassIndex;
+        public static bool operator ==(PassIdentifier lhs, PassIdentifier rhs) => lhs.Equals(rhs);
+        public static bool operator !=(PassIdentifier lhs, PassIdentifier rhs) => !lhs.Equals(rhs);
+        public override int GetHashCode() => (int)m_SubShaderIndex ^ ((int)m_PassIndex << 16);
+    }
+
     public partial struct RenderQueueRange : IEquatable<RenderQueueRange>
     {
         int m_LowerBound;

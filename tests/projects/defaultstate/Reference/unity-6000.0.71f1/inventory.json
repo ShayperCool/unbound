@@ -1930,6 +1930,12 @@
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "static",
+      "type": "UnityEditor.LightmapEditorSettings"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
       "type": "UnityEditor.Lightmapping"
     },
     {
@@ -2667,6 +2673,24 @@
     {
       "category": "class",
       "module": "UnityEditor.CoreModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.ShaderData"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.ShaderData+Pass"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.ShaderData+Subshader"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
       "status": "abstract",
       "type": "UnityEditor.ShaderGUI"
     },
@@ -2675,6 +2699,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.ShaderImporter"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.ShaderInfo"
     },
     {
       "category": "class",
@@ -8057,6 +8087,12 @@
       "module": "UnityEngine.CoreModule",
       "status": "candidate",
       "type": "UnityEngine.Rendering.OnDemandRendering"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.CoreModule",
+      "status": "candidate",
+      "type": "UnityEngine.Rendering.PassIdentifier"
     },
     {
       "category": "struct",

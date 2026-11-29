@@ -307,26 +307,41 @@ namespace UnityEngine
         /// </summary>
         internal Unbound.Runtime.ShaderDeclarations.SubShader ActiveSubShader(string api, string keeps)
         {
+            int idx = ActiveSubShaderIndex(api, keeps);
+            if (idx < 0) return null;
             var d = Unbound.Runtime.ShaderDeclarations.Of(this);
-            if (!d.SubShadersKnown || d.SubShaders.Count == 0) return null;
+            return idx < d.SubShaders.Count ? d.SubShaders[idx] : null;
+        }
+
+        internal int ActiveSubShaderIndex(string api, string keeps)
+        {
+            var d = Unbound.Runtime.ShaderDeclarations.Of(this);
+            if (!d.SubShadersKnown || d.SubShaders.Count == 0) return -1;
             int limit = EffectiveLOD;
-            if (limit < 0) return SelectionUnknown(api, keeps, "under a negative maximum LOD", "it is not measured");
+            if (limit < 0) { SelectionUnknown(api, keeps, "under a negative maximum LOD", "it is not measured"); return -1; }
             var pipeline = globalRenderPipeline;
-            foreach (var sub in d.SubShaders)
+            for (int i = 0; i < d.SubShaders.Count; i++)
             {
-                if (sub.Lod is not int lod) return SelectionUnknown(api, keeps, "without SubShader LODs", "this host does not send them");
+                var sub = d.SubShaders[i];
+                if (sub.Lod is not int lod) { SelectionUnknown(api, keeps, "without SubShader LODs", "this host does not send them"); return -1; }
                 if (lod > limit || !Unbound.Runtime.ShaderDeclarations.RunsUnder(Unbound.Runtime.ShaderDeclarations.Tag(sub.Tags, "RenderPipeline"), pipeline))
                     continue;
                 // One the device does not run is passed over, as the renderer passes it over.
                 if (sub.Runs == false) continue;
                 if (sub.Runs == null)
-                    return SelectionUnknown(api, keeps, "with a SubShader the device may not run", "whether it runs it is not known");
-                return sub;
+                {
+                    SelectionUnknown(api, keeps, "with a SubShader the device may not run", "whether it runs it is not known");
+                    return -1;
+                }
+                return i;
             }
             var first = d.SubShaders[0];
             if (first.Runs != true)
-                return SelectionUnknown(api, keeps, "with no SubShader in reach", "a first SubShader the device may not run is not measured");
-            return first;
+            {
+                SelectionUnknown(api, keeps, "with no SubShader in reach", "a first SubShader the device may not run is not measured");
+                return -1;
+            }
+            return 0;
         }
 
         /// <summary>Warns once per query and condition and gives no answer (the caller keeps its

@@ -362,6 +362,8 @@ pub struct DeclaredPass {
     /// The `UsePass` target (`"Shader/PASS"`) of a pass no shader in the resources resolves
     /// (empty for every other pass: a resolved `UsePass` is the named pass, its name and tags).
     pub use_pass: String,
+    /// Whether this serialized pass is a `GrabPass` (`m_Type == 2`).
+    pub is_grab_pass: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -378,8 +380,8 @@ pub type DeclarationMap = std::collections::BTreeMap<String, Declarations>;
 /// serialized-file reader's handling of shaders' parsed forms changes. The cache is ours (not
 /// the import cache, not the texture cache): an entry is keyed by this version and the resource
 /// files' bytes, and carries both, so a stale or foreign entry is never used. 3: SubShaders
-/// carry their LOD ([`DeclaredSubShader::lod`]).
-const DECLARATIONS_VERSION: u32 = 3;
+/// carry their LOD ([`DeclaredSubShader::lod`]). 4: Passes carry `is_grab_pass` (`m_Type == 2`).
+const DECLARATIONS_VERSION: u32 = 4;
 
 /// Magic of a declarations cache entry: then the version (u32 LE), the 32-byte input key and the
 /// postcard payload.
@@ -565,6 +567,7 @@ fn tag_pairs(tags: Option<&Value>) -> Vec<(String, String)> {
 /// A serialized pass's `m_Type` for a `UsePass` (0: a pass of its own, 2: a `GrabPass`). Its
 /// `m_UseName` names the pass (`"Shader/PASS"`); its own state and tags are empty.
 const PASS_TYPE_USE: i64 = 1;
+const PASS_TYPE_GRAB: i64 = 2;
 
 /// Replaces every `UsePass` pass by the pass it names, its name and tags, as Unity does when it
 /// loads the shader (canonical shaderkeywords builtin.Nature/Terrain/*.passLightModes: the
@@ -658,14 +661,16 @@ fn read_declarations(parsed: &Value) -> Declarations {
                             tags.push((k, v));
                         }
                     }
+                    let pass_type = int(pass, "m_Type");
                     DeclaredPass {
                         name: state.map(|s| str_of(s, "m_Name")).unwrap_or("").to_string(),
                         tags,
-                        use_pass: if int(pass, "m_Type") == PASS_TYPE_USE {
+                        use_pass: if pass_type == PASS_TYPE_USE {
                             str_of(pass, "m_UseName").to_string()
                         } else {
                             String::new()
                         },
+                        is_grab_pass: pass_type == PASS_TYPE_GRAB,
                     }
                 })
                 .collect(),
@@ -772,6 +777,7 @@ mod tests {
                         name: "MAIN".into(),
                         tags: vec![("LIGHTMODE".into(), "FORWARDBASE".into())],
                         use_pass: String::new(),
+                        is_grab_pass: false,
                     }],
                 }],
                 keywords: vec![DeclaredKeyword {
@@ -790,6 +796,7 @@ mod tests {
             name: name.into(),
             tags: vec![("LIGHTMODE".into(), light_mode.into())],
             use_pass: String::new(),
+            is_grab_pass: false,
         }
     }
 

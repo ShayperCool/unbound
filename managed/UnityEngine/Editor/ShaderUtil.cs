@@ -372,6 +372,256 @@ namespace UnityEditor
             for (int i = 0; i < count; i++) names[i] = first.shader.GetPropertyName(i);
             return names;
         }
+
+        public static ShaderData GetShaderData(Shader shader) => new ShaderData(shader);
+
+        public static ShaderInfo GetShaderInfo(Shader shader)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            return new ShaderInfo
+            {
+                m_Name = shader.name ?? "",
+                m_Supported = shader.isSupported,
+                m_HasErrors = ShaderHasError(shader),
+                m_HasWarnings = ShaderHasWarnings(shader),
+            };
+        }
+
+        public static ShaderInfo[] GetAllShaderInfo()
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var list = new List<ShaderInfo>();
+            foreach (var name in ShaderDeclarations.AllShaderNames())
+            {
+                if (string.IsNullOrEmpty(name) || !seen.Add(name)) continue;
+                list.Add(new ShaderInfo { m_Name = name, m_Supported = true, m_HasErrors = false, m_HasWarnings = false });
+            }
+            foreach (var shader in Resources.FindObjectsOfTypeAll<Shader>())
+            {
+                if (shader == null || string.IsNullOrEmpty(shader.name) || !seen.Add(shader.name)) continue;
+                list.Add(new ShaderInfo
+                {
+                    m_Name = shader.name,
+                    m_Supported = shader.isSupported,
+                    m_HasErrors = false,
+                    m_HasWarnings = false,
+                });
+            }
+            return list.ToArray();
+        }
+
+        internal static int GetShaderActiveSubshaderIndex(Shader shader)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            int idx = shader.ActiveSubShaderIndex("ShaderUtil.GetShaderActiveSubshaderIndex", "returns 0");
+            return idx >= 0 ? idx : 0;
+        }
+
+        internal static int GetShaderSubshaderCount(Shader shader)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            return shader.subshaderCount;
+        }
+
+        internal static int GetShaderSerializedSubshaderCount(Shader shader)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            if (d.SubShadersKnown && d.SerializedSubShaderCount is int sc) return sc;
+            if (d.SubShadersKnown) return d.SubShaders.Count;
+            Stubs.Ignored("ShaderUtil.GetShaderSerializedSubshaderCount", "returns subshaderCount for a shader whose serialized SubShaders are not known");
+            return shader.subshaderCount;
+        }
+
+        internal static int GetShaderTotalPassCount(Shader shader, int subShaderIndex)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            if (!d.SubShadersKnown) return subShaderIndex == 0 ? shader.passCount : 0;
+            return subShaderIndex >= 0 && subShaderIndex < d.SubShaders.Count ? d.SubShaders[subShaderIndex].Passes.Count : 0;
+        }
+
+        internal static int GetSubshaderLOD(Shader shader, int subShaderIndex)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            if (d.SubShadersKnown && subShaderIndex >= 0 && subShaderIndex < d.SubShaders.Count && d.SubShaders[subShaderIndex].Lod is int lod)
+                return lod;
+            Stubs.Ignored("ShaderUtil.GetSubshaderLOD", "returns 0 for a shader whose SubShader LOD is not known");
+            return 0;
+        }
+
+        internal static bool IsGrabPass(Shader shader, int subShaderIndex, int passId)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return false;
+            var grabs = d.SubShaders[subShaderIndex].IsGrabPass;
+            return passId >= 0 && passId < grabs.Count && grabs[passId];
+        }
+
+        internal static string GetShaderPassName(Shader shader, int subShaderIndex, int passId)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return "";
+            var names = d.SubShaders[subShaderIndex].PassNames;
+            return passId >= 0 && passId < names.Count ? (names[passId] ?? "") : "";
+        }
+
+        internal static string GetShaderPassSourceCode(Shader shader, int subShaderIndex, int passId)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return "";
+            var sub = d.SubShaders[subShaderIndex];
+            if (passId < 0 || passId >= sub.SourceCodes.Count) return "";
+            return sub.SourceCodes[passId] ?? "";
+        }
+
+        internal static int FindSerializedSubShaderTagValue(Shader shader, int subShaderIndex, int tagName)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            int max = d.SerializedSubShaderCount ?? d.SubShaders.Count;
+            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= max || subShaderIndex >= d.SubShaders.Count) return 0;
+            var value = ShaderDeclarations.Tag(d.SubShaders[subShaderIndex].Tags, Shader.IDToTag(tagName));
+            return value != null ? Shader.TagToID(value) : 0;
+        }
+
+        internal static int FindPassTagValue(Shader shader, int subShaderIndex, int passIndex, int tagName)
+        {
+            if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return 0;
+            var sub = d.SubShaders[subShaderIndex];
+            if (passIndex < 0 || passIndex >= sub.Passes.Count) return 0;
+            // In Unity 6000.0 (tests/projects/graphicsrest sdata.multi.p1), GrabPass has no LightMode tag in ShaderData.Pass.FindTagValue.
+            if (passIndex < sub.IsGrabPass.Count && sub.IsGrabPass[passIndex]) return 0;
+            var value = ShaderDeclarations.Tag(sub.Passes[passIndex], Shader.IDToTag(tagName));
+            return value != null ? Shader.TagToID(value) : 0;
+        }
+
+        static byte StageMaskOf(ShaderType shaderType) => shaderType switch
+        {
+            ShaderType.Vertex => 1 << 0,
+            ShaderType.Fragment => 1 << 1,
+            ShaderType.Geometry => 1 << 2,
+            ShaderType.Hull => 1 << 3,
+            ShaderType.Domain => 1 << 4,
+            ShaderType.RayTracing => 1 << 5,
+            _ => 0,
+        };
+
+        internal static bool PassHasShaderStage(Shader s, int subshaderIndex, int passIndex, ShaderType shaderType)
+        {
+            if (s == null) throw new ArgumentNullException(nameof(s));
+            var d = ShaderDeclarations.Of(s);
+            if (!d.SubShadersKnown || subshaderIndex < 0 || subshaderIndex >= d.SubShaders.Count) return false;
+            var sub = d.SubShaders[subshaderIndex];
+            if (passIndex < 0 || passIndex >= sub.Stages.Count) return false;
+            if (sub.Stages[passIndex] is byte mask) return (mask & StageMaskOf(shaderType)) != 0;
+            Stubs.Ignored("ShaderUtil.PassHasShaderStage", "stage metadata is not known for this pass (built-in or GLSL pass); answers false");
+            return false;
+        }
+
+        static bool TryGetPassStageKeywords(Shader s, in PassIdentifier passIdentifier, out (string Name, byte StageMask)[] keywords, out byte passStages, string api)
+        {
+            keywords = null;
+            passStages = 0;
+            if (s == null) return false;
+            var d = ShaderDeclarations.Of(s);
+            if (!d.SubShadersKnown)
+            {
+                Stubs.Ignored(api, "shader SubShader declarations are not known; answers empty/false");
+                return false;
+            }
+            int subIdx = (int)passIdentifier.SubshaderIndex;
+            int passIdx = (int)passIdentifier.PassIndex;
+            if (subIdx < 0 || subIdx >= d.SubShaders.Count) return false;
+            var sub = d.SubShaders[subIdx];
+            if (passIdx < 0 || passIdx >= sub.Passes.Count) return false;
+            passStages = passIdx < sub.Stages.Count && sub.Stages[passIdx] is byte st ? st : (byte)0x7F;
+            if (passIdx < sub.StageKeywords.Count && sub.StageKeywords[passIdx] != null)
+            {
+                keywords = sub.StageKeywords[passIdx];
+                return true;
+            }
+            Stubs.Ignored(api, "per-pass stage keywords are not known for this pass (built-in, surface, fixed-function, or GLSL); answers empty/false");
+            return false;
+        }
+
+        static bool KeywordMatchesStage(byte kwMask, byte passStages, ShaderType? filterStage)
+        {
+            if (filterStage is not ShaderType st) return true;
+            byte bit = StageMaskOf(st);
+            if (bit == 0 || (passStages & bit) == 0) return false;
+            return (kwMask & bit) != 0;
+        }
+
+        public static bool PassHasKeyword(Shader s, in PassIdentifier passIdentifier, in LocalKeyword keyword) =>
+            PassHasKeywordCore(s, passIdentifier, keyword.m_Index, null, "ShaderUtil.PassHasKeyword");
+
+        public static bool PassHasKeyword(Shader s, in PassIdentifier passIdentifier, in LocalKeyword keyword, ShaderType shaderType) =>
+            PassHasKeywordCore(s, passIdentifier, keyword.m_Index, shaderType, "ShaderUtil.PassHasKeyword");
+
+        public static bool PassHasKeyword(Shader s, in PassIdentifier passIdentifier, in LocalKeyword keyword, ShaderType shaderType, ShaderCompilerPlatform shaderCompilerPlatform)
+        {
+            Stubs.Ignored("ShaderUtil.PassHasKeyword(ShaderCompilerPlatform)", "per-compiler-platform filtering is not distinct; answers from the shader's declared stage keywords");
+            return PassHasKeywordCore(s, passIdentifier, keyword.m_Index, shaderType, "ShaderUtil.PassHasKeyword");
+        }
+
+        static bool PassHasKeywordCore(Shader s, in PassIdentifier passIdentifier, uint keywordIndex, ShaderType? filterStage, string api)
+        {
+            if (!TryGetPassStageKeywords(s, passIdentifier, out var kws, out var passStages, api)) return false;
+            var d = ShaderDeclarations.Of(s);
+            if (!d.KeywordsKnown || keywordIndex >= (uint)d.Keywords.Count) return false;
+            string name = d.Keywords[(int)keywordIndex].Name;
+            // Unity's 4 built-in stereo keywords occupy indices 0..3 of every shader's keywordSpace and are active on non-grab passes.
+            if (keywordIndex < 4 && passStages != 0)
+                return filterStage == null || (passStages & StageMaskOf(filterStage.Value)) != 0;
+            foreach (var (kwName, mask) in kws)
+                if (kwName == name && KeywordMatchesStage(mask, passStages, filterStage)) return true;
+            return false;
+        }
+
+        public static LocalKeyword[] GetPassKeywords(Shader s, in PassIdentifier passIdentifier) =>
+            GetPassKeywordsCore(s, passIdentifier, null, "ShaderUtil.GetPassKeywords");
+
+        public static LocalKeyword[] GetPassKeywords(Shader s, in PassIdentifier passIdentifier, ShaderType shaderType) =>
+            GetPassKeywordsCore(s, passIdentifier, shaderType, "ShaderUtil.GetPassKeywords");
+
+        public static LocalKeyword[] GetPassKeywords(Shader s, in PassIdentifier passIdentifier, ShaderType shaderType, ShaderCompilerPlatform shaderCompilerPlatform)
+        {
+            Stubs.Ignored("ShaderUtil.GetPassKeywords(ShaderCompilerPlatform)", "per-compiler-platform filtering is not distinct; answers from the shader's declared stage keywords");
+            return GetPassKeywordsCore(s, passIdentifier, shaderType, "ShaderUtil.GetPassKeywords");
+        }
+
+        static LocalKeyword[] GetPassKeywordsCore(Shader s, in PassIdentifier passIdentifier, ShaderType? filterStage, string api)
+        {
+            if (!TryGetPassStageKeywords(s, passIdentifier, out var kws, out var passStages, api)) return Array.Empty<LocalKeyword>();
+            var d = ShaderDeclarations.Of(s);
+            if (!d.KeywordsKnown) return Array.Empty<LocalKeyword>();
+            var space = s.keywordSpace;
+            var result = new List<LocalKeyword>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            if (passStages != 0 && (filterStage == null || (passStages & StageMaskOf(filterStage.Value)) != 0))
+            {
+                for (int i = 0; i < Math.Min(4, d.Keywords.Count); i++)
+                {
+                    if (seen.Add(d.Keywords[i].Name))
+                        result.Add(new LocalKeyword(space, d.Keywords[i].Name, i));
+                }
+            }
+            foreach (var (kwName, mask) in kws)
+            {
+                if (!KeywordMatchesStage(mask, passStages, filterStage)) continue;
+                int idx = d.IndexOf(kwName);
+                if (idx >= 0 && seen.Add(kwName))
+                    result.Add(new LocalKeyword(space, kwName, idx));
+            }
+            return result.ToArray();
+        }
     }
 
     /// <summary>Default textures of a shader's texture properties, which materials made with it
