@@ -61,6 +61,9 @@ public static class EditorAddTagReopenProbe
             case "flow-tab-value":
             case "empty-layer-entries":
             case "first-tag":
+            case "tabbed-tag-body":
+            case "empty-sorting-map":
+            case "tag-body-boundary":
             case "flow-boundaries": RecordSettingsEdits(); break;
         }
     }
