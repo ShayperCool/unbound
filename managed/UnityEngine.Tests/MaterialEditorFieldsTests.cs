@@ -92,10 +92,12 @@ ENDCG } }
             var procOnly = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEProc\" { SubShader { Pass { CGPROGRAM\n#pragma instancing_options procedural:Setup\nENDCG } } }", false);
             var surfDef = ShaderUtil.CreateShaderAsset("Shader \"Tests/MESurf\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert\nENDCG } }", false);
             var surfNoInst = ShaderUtil.CreateShaderAsset("Shader \"Tests/MESurfNo\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert noinstancing // off\nENDCG } }", false);
+            var commentSlashStar = ShaderUtil.CreateShaderAsset("Shader \"http://Tests/MEComment1\" { SubShader { Pass { CGPROGRAM\n// /* note\n#pragma multi_compile_instancing\n// */\nENDCG } } }", false);
+            var multilineBlockEnd = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEComment2\" { SubShader { Pass { CGPROGRAM\nfloat x; /*\n*/ #pragma multi_compile_instancing\nENDCG } } }", false);
             var inc = ShaderUtil.CreateShaderAsset(IncludePragmaSrc, false);
             var usePass = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEUsePass\" { SubShader { UsePass \"Standard/FORWARD\" } }", false);
-            var fallback = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEFallback\" { SubShader { Pass { } } Fallback \"Standard\" }", false);
-            var multiSub = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEMultiSub\" { SubShader { Tags { \"RenderPipeline\"=\"UniversalPipeline\" } Pass { CGPROGRAM\n#pragma multi_compile_instancing\nENDCG } } SubShader { Pass { } } }", false);
+            var fallback = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEFallback\" { SubShader { Pass { } } FallBack \"Standard\" }", false);
+            var multiSub = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEMultiSub\" { Subshader { Tags { \"RenderPipeline\"=\"UniversalPipeline\" } Pass { CGPROGRAM\n#pragma multi_compile_instancing\nENDCG } } Subshader { Pass { } } }", false);
             var excl = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEExcl\" { SubShader { Pass { CGPROGRAM\n#pragma exclude_renderers d3d11\n#pragma multi_compile_instancing\nENDCG } } }", false);
             var diskStyle = Shader.Create("Tests/MEDiskUnreadable", 2000);
 
@@ -104,6 +106,8 @@ ENDCG } }
             Assert.False(ShaderUtil.HasInstancing(procOnly));
             Assert.True(ShaderUtil.HasInstancing(surfDef));
             Assert.False(ShaderUtil.HasInstancing(surfNoInst));
+            Assert.True(ShaderUtil.HasInstancing(commentSlashStar));
+            Assert.True(ShaderUtil.HasInstancing(multilineBlockEnd));
 
             const string unknownKey = "ShaderUtil.HasInstancing of a shader Unbound cannot read";
             var capture = new LogCapture();

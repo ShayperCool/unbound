@@ -201,13 +201,15 @@ namespace Unbound.Runtime
                 shader.m_PipelineEditors.Add((m.Groups[1].Value, m.Groups[2].Value));
         }
 
-        static readonly Regex s_BlockComment = new Regex(@"/\*.*?\*/", RegexOptions.Singleline | RegexOptions.Compiled);
-        static readonly Regex s_LineComment = new Regex(@"//[^\n]*", RegexOptions.Compiled);
-        static readonly Regex s_SubShaderDecl = new Regex(@"\bSubShader\b", RegexOptions.Compiled);
-        static readonly Regex s_UsePassDecl = new Regex(@"\bUsePass\b", RegexOptions.Compiled);
-        static readonly Regex s_FallbackDecl = new Regex(@"\bFallback\s+""[^""]+""", RegexOptions.Compiled);
-        static readonly Regex s_RenderPipelineTag = new Regex(@"""RenderPipeline""\s*=", RegexOptions.Compiled);
-        static readonly Regex s_LodDecl = new Regex(@"\bLOD\s+\d+", RegexOptions.Compiled);
+        static readonly Regex s_NonNewline = new Regex(@"[^\r\n]", RegexOptions.Compiled);
+        static readonly Regex s_SubShaderDecl = new Regex(@"\bSubShader\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_UsePassDecl = new Regex(@"\bUsePass\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_FallbackDecl = new Regex(@"\bFallback\s+""[^""]+""", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_RenderPipelineTag = new Regex(@"""RenderPipeline""\s*=", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_LodDecl = new Regex(@"\bLOD\s+\d+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        static string BlankComments(string source) =>
+            s_SourceTrivia.Replace(source, m => m.Value[0] == '"' ? m.Value : s_NonNewline.Replace(m.Value, " "));
 
         /// <summary>Whether simple single-SubShader in-memory ShaderLab source declares GPU instancing
         /// (<c>#pragma multi_compile_instancing</c> or <c>#pragma surface ...</c> without <c>noinstancing</c>).
@@ -218,7 +220,7 @@ namespace Unbound.Runtime
         internal static bool? HasInstancing(string source)
         {
             if (string.IsNullOrEmpty(source)) return false;
-            string stripped = s_LineComment.Replace(s_BlockComment.Replace(source, " "), "");
+            string stripped = BlankComments(source);
             if (s_SubShaderDecl.Matches(stripped).Count > 1
                 || s_UsePassDecl.IsMatch(stripped)
                 || s_FallbackDecl.IsMatch(stripped)
@@ -283,8 +285,7 @@ namespace Unbound.Runtime
         {
             open = -1;
             closed = false;
-            source = s_SourceTrivia.Replace(source, m => m.Value[0] == '"'
-                ? m.Value : Regex.Replace(m.Value, @"[^\r\n]", " "));
+            source = BlankComments(source);
             foreach (Match m in s_PropertiesBlock.Matches(source))
                 if (m.Value[0] != '"') { open = m.Index + m.Length - 1; break; }
             if (open < 0) return null;
