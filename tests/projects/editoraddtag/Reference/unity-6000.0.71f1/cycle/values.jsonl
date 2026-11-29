@@ -1,0 +1,14 @@
+{"k":"edit.initial","v":"False|False|False|False|False|False|0"}
+{"k":"edit.added","v":"False|False|True|False|True|False|1"}
+{"k":"play.initial","v":"True|False|True|False|True|False|1"}
+{"k":"play.added","v":"True|True|True|False|True|False|2"}
+{"k":"play.saved","v":"True|True|True|False|True|False|2"}
+{"k":"play.genericLayer","v":"True|Play layer boundary|-1|-1|3|False|False|False"}
+{"k":"play.renderingLayerAdd","v":"True|Play layer boundary|1|-1|4|False|False|False"}
+{"k":"play.renderingLayerRename","v":"True|Play layer boundary|-1|1|5|False|False|False"}
+{"k":"play.renderingLayerRemove","v":"True|Play layer boundary|-1|-1|6|False|False|False"}
+{"k":"play.renderingLayerRetained","v":"True|Play layer boundary|1|-1|7|False|False|False"}
+{"k":"edit.afterPlay","v":"False|False|True|False|True|False|1"}
+{"k":"edit.saved","v":"False|False|False|False|True|True|0"}
+{"k":"edit.layers","v":"True||-1|-1|0|False|False|False"}
+{"k":"complete","v":true}
