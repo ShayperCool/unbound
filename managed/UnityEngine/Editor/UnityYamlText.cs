@@ -833,14 +833,24 @@ namespace Unbound.Runtime
         static void ReadCompactRenderingName(string text, List<Line> lines, ref int at,
             int sequenceIndent, int itemIndent, ref int? resumedIndent, List<YText> items)
         {
-            var initial = CompactRenderingField(text, IsCompactRenderingChild(lines, at, itemIndent));
-            if (initial == CompactField.EndsBody)
+            StringBuilder value;
+            var tail = CompactFlowQuoteTail(text);
+            if (tail != null)
             {
-                DiscardTagManagerBody(lines, ref at);
                 items.Add(YText.Scalar(""));
-                return;
+                value = new StringBuilder(tail);
             }
-            var value = initial == CompactField.Literal ? new StringBuilder(text) : null;
+            else
+            {
+                var initial = CompactRenderingField(text, IsCompactRenderingChild(lines, at, itemIndent));
+                if (initial == CompactField.EndsBody)
+                {
+                    DiscardTagManagerBody(lines, ref at);
+                    items.Add(YText.Scalar(""));
+                    return;
+                }
+                value = initial == CompactField.Literal ? new StringBuilder(text) : null;
+            }
             bool afterBlank = false;
             bool extraSlot = false;
             while (true)
@@ -868,7 +878,7 @@ namespace Unbound.Runtime
                 bool item = IsItem(next.Text);
                 if (next.Indent >= itemIndent)
                 {
-                    var field = CompactRenderingField(token, IsCompactRenderingChild(lines, at + 1, itemIndent));
+                    var field = CompactRenderingField(token, IsCompactRenderingChild(lines, at + 1, next.Indent));
                     if (field == CompactField.EndsBody)
                     {
                         value = null;
@@ -900,11 +910,11 @@ namespace Unbound.Runtime
 
         enum CompactField { Literal, Structured, EndsBody }
 
-        static bool IsCompactRenderingChild(List<Line> lines, int at, int itemIndent)
+        static bool IsCompactRenderingChild(List<Line> lines, int at, int minimumIndent)
         {
             if (at >= lines.Count) return false;
             var child = lines[at];
-            if (child.Indent < itemIndent || child.EmptyLinesBefore != 0) return false;
+            if (child.Indent < minimumIndent || child.EmptyLinesBefore != 0) return false;
             var token = child.Text.TrimStart(' ', '\t');
             return !token.StartsWith('#') && (IsItem(child.Text) ||
                 CompactRenderingField(token, hasChild: true) == CompactField.Structured);
@@ -914,6 +924,7 @@ namespace Unbound.Runtime
         {
             int separator = PlainKeyEnd(text, true);
             if (separator < 0) return CompactField.Literal;
+            if (CompactFlowQuoteTail(text) != null) return CompactField.EndsBody;
             if (text[0] is '\'' or '"')
             {
                 int close = ClosingQuote(text, 1, text[0]);
@@ -930,6 +941,55 @@ namespace Unbound.Runtime
                 value = value[(at + 1)..].TrimStart(" \t");
             }
             return value.IsEmpty && !hasChild ? CompactField.EndsBody : CompactField.Structured;
+        }
+
+        static string CompactFlowQuoteTail(string text)
+        {
+            var flow = text.StartsWith("- ", StringComparison.Ordinal) ? text.Substring(2).TrimStart(' ', '\t') : text;
+            if (!flow.StartsWith('[') && !flow.StartsWith('{')) return null;
+            int separator = PlainKeyEnd(flow, true);
+            if (separator < 0) return null;
+            int depth = 0;
+            bool scalarStart = true;
+            for (int at = 0; at < flow.Length; at++)
+            {
+                char c = flow[at];
+                switch (c)
+                {
+                    case '[' or '{':
+                        depth++;
+                        scalarStart = true;
+                        break;
+                    case ']' or '}':
+                        if (--depth == 0) return null;
+                        scalarStart = false;
+                        break;
+                    case ',' or ':':
+                        scalarStart = true;
+                        break;
+                    case '\'' or '"' when scalarStart:
+                        int close = ClosingQuote(flow, at + 1, c);
+                        if (close < 0 || (c == '"' && !ValidHeaderEscapes(flow.AsSpan(at + 1, close - at - 1))))
+                            return null;
+                        var tail = flow.AsSpan(close + 1).TrimStart(" \t");
+                        int boundary = tail.IndexOfAny(',', ']', '}');
+                        if (at > separator && !tail.StartsWith(":") && boundary >= 0)
+                        {
+                            var rest = tail[(boundary + 1)..].TrimStart(" \t");
+                            if (tail[boundary] != ',' || (!rest.IsEmpty && rest[0] is ']' or '}'))
+                                return tail.ToString();
+                        }
+                        at = close;
+                        scalarStart = false;
+                        break;
+                    case ' ' or '\t':
+                        break;
+                    default:
+                        scalarStart = false;
+                        break;
+                }
+            }
+            return null;
         }
 
         // Count structural delimiters in a tabbed block header and detect an absent final value.
