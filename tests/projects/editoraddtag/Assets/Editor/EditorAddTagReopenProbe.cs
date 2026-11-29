@@ -74,6 +74,9 @@ public static class EditorAddTagReopenProbe
             case "quoted-sorting-fields":
             case "numeric-sorting-fields":
             case "block-collection-break":
+            case "sorting-tab-name":
+            case "sorting-item-padding":
+            case "quoted-tab-key":
             case "flow-boundaries": RecordSettingsEdits(); break;
             case "sorting-default-removal": RecordSortingDefaultRemoval(); break;
         }
