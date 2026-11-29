@@ -60,7 +60,8 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'block-collection-break': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'sorting-tab-name': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'sorting-item-padding': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'quoted-tab-key': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'quoted-tab-key': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-scalar': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -77,7 +78,8 @@ COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator',
               'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary', 'sorting-tab-field', 'tabbed-tag-hash',
               'nested-rendering-item', 'sorting-map', 'sorting-map-values', 'sorting-default-removal',
               'block-sorting-maps', 'block-structured-names', 'quoted-sorting-fields', 'numeric-sorting-fields',
-              'block-collection-break', 'sorting-tab-name', 'sorting-item-padding', 'quoted-tab-key')
+              'block-collection-break', 'sorting-tab-name', 'sorting-item-padding', 'quoted-tab-key',
+              'tabbed-block-scalar')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -142,7 +144,7 @@ def assemble_editor_session(root, profile):
                 fixture += b'  m_RenderingLayers: [Custom0, "~", "Draw, Last"]  \n'
             else:
                 fixture += b'  m_RenderingLayers: [Custom0,\n    "~", "Draw, Last"]  \n'
-        if profile == 'padded-fields':
+        if profile in ('padded-fields', 'tabbed-block-scalar'):
             fixture = fixture.replace(b'  tags:\n', b'  tags:  \n', 1)
             fixture = fixture.replace(b'  layers:\n  - Default\n  - TransparentFX\n  - Ignore Raycast\n',
                                       b'  layers:\n  - First\n  - Second\n  - Third\n', 1)
@@ -219,6 +221,8 @@ def assemble_editor_session(root, profile):
             fixture = fixture.replace(b'  - name: null\n    uniqueID: 42\n    locked: 0\n', item, 1)
         if profile == 'quoted-tab-key':
             fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'  "tags":\t[Ordinary]\n', 1)
+        if profile == 'tabbed-block-scalar':
+            fixture = fixture.replace(b'  - ~\n', b'  - | # Marker:\tcomment\n', 1)
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
