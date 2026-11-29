@@ -143,7 +143,7 @@ public static class UitkNavRunner
             p.SetValue(null, false);
             bool afterFalse = (bool)p.GetValue(null);
             p.SetValue(null, orig);
-            Emit($"navvis.{name}", $"rt={afterTrue},{afterFalse}");
+            Emit($"navvis.{name}", $"init={orig}|rt={afterTrue},{afterFalse}");
         }
 
         #pragma warning disable 618
@@ -153,7 +153,7 @@ public static class UitkNavRunner
         NavMeshVisualizationSettings.showNavigation = 0;
         int after0 = NavMeshVisualizationSettings.showNavigation;
         NavMeshVisualizationSettings.showNavigation = origShow;
-        Emit("navvis.showNavigation", $"rt={after1},{after0}");
+        Emit("navvis.showNavigation", $"init={origShow}|rt={after1},{after0}");
         #pragma warning restore 618
     }
 
@@ -166,7 +166,20 @@ public static class UitkNavRunner
         var sceneDataProp = typeof(UnityEditor.AI.NavMeshBuilder).GetProperty("sceneNavMeshData", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
         var sceneData = sceneDataProp?.GetValue(null) as UnityEngine.Object;
         Emit("navb.sceneData", sceneData == null ? "null" : sceneData.GetType().FullName);
-        Emit("navb.clearAll", TryEval(() => { UnityEditor.AI.NavMeshBuilder.ClearAllNavMeshes(); return "ok"; }));
+        var navData = new UnityEngine.AI.NavMeshData();
+        try
+        {
+            sceneDataProp?.SetValue(null, navData);
+            var afterSet = sceneDataProp?.GetValue(null) as UnityEngine.Object;
+            Emit("navb.sceneData.afterSet", ReferenceEquals(afterSet, navData));
+            Emit("navb.clearAll", TryEval(() => { UnityEditor.AI.NavMeshBuilder.ClearAllNavMeshes(); return "ok"; }));
+            var afterClear = sceneDataProp?.GetValue(null) as UnityEngine.Object;
+            Emit("navb.sceneData.afterClear", afterClear == null ? "null" : afterClear.GetType().FullName);
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(navData);
+        }
         Emit("navb.cancel", TryEval(() => { UnityEditor.AI.NavMeshBuilder.Cancel(); return "ok"; }));
         #pragma warning restore 618
 
@@ -208,6 +221,9 @@ public static class UitkNavRunner
         {
             UnityEngine.Object.DestroyImmediate(win);
         }
+        // Destroyed EditorWindow managed wrapper still accesses fields without throwing NRE
+        Emit("uitk.aa.destroyed", TryEval(() => UIElementsEntryPoint.GetAntiAliasing(win)));
+        Emit("uitk.amu.destroyed", TryEval(() => AssetMonitoringUtilities.GetResetPanelRenderingOnAssetChange(win)));
 
         // Unity.UI.Builder.VisualElementExtensions.GetFirstAncestorWithClass
         Type veeType = null;
@@ -242,13 +258,53 @@ public static class UitkNavRunner
             Emit("uitk.vee.missing", Call(c, "nope"));
         }
 
-        // UIElementsUtility.GetCurrentIMGUIContainer
+        // UIElementsUtility.GetCurrentIMGUIContainer + real IMGUIContainer.DoOnGUI + begin/end callbacks
         var utilType = typeof(VisualElement).Assembly.GetType("UnityEngine.UIElements.UIElementsUtility");
         var getCur = utilType?.GetMethod("GetCurrentIMGUIContainer", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
         Emit("uitk.util.found", getCur != null);
         if (getCur != null)
         {
             Emit("uitk.util.outside", TryEval(() => getCur.Invoke(null, null) == null ? "null" : "nonnull"));
+
+            var beginField = utilType.GetField("s_BeginContainerCallback", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            var endField = utilType.GetField("s_EndContainerCallback", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            var doOnGui = typeof(IMGUIContainer).GetMethod("DoOnGUI", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (beginField != null && endField != null && doOnGui != null)
+            {
+                var log = new List<string>();
+                Action<IMGUIContainer> onBegin = c =>
+                    log.Add($"begin:{c?.name}:cur={((IMGUIContainer)getCur.Invoke(null, null))?.name ?? "null"}");
+                Action<IMGUIContainer> onEnd = c =>
+                    log.Add($"end:{c?.name}:cur={((IMGUIContainer)getCur.Invoke(null, null))?.name ?? "null"}");
+                var prevBegin = beginField.GetValue(null) as Action<IMGUIContainer>;
+                var prevEnd = endField.GetValue(null) as Action<IMGUIContainer>;
+                beginField.SetValue(null, prevBegin + onBegin);
+                endField.SetValue(null, prevEnd + onEnd);
+                var owner = ScriptableObject.CreateInstance<UitkNavProbeWindow>();
+                try
+                {
+                    owner.Show();
+                    var container = new IMGUIContainer { name = "ProbeIMGUI" };
+                    owner.rootVisualElement.Add(container);
+                    Action handler = () =>
+                        log.Add($"in:cur={((IMGUIContainer)getCur.Invoke(null, null))?.name ?? "null"}");
+                    var ev = new Event { type = EventType.Layout };
+                    var parms = doOnGui.GetParameters();
+                    if (parms.Length == 7 && parms[1].ParameterType == typeof(Matrix4x4))
+                        doOnGui.Invoke(container, new object[] { ev, Matrix4x4.identity, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), handler, false });
+                    else if (parms.Length == 7 && parms[1].ParameterType == typeof(Vector2))
+                        doOnGui.Invoke(container, new object[] { ev, Vector2.zero, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), handler, false });
+                    Emit("uitk.util.doOnGui", string.Join(";", log));
+                    Emit("uitk.util.afterDoOnGui", getCur.Invoke(null, null) == null ? "null" : "nonnull");
+                }
+                finally
+                {
+                    owner.Close();
+                    if (owner != null) UnityEngine.Object.DestroyImmediate(owner);
+                    beginField.SetValue(null, prevBegin);
+                    endField.SetValue(null, prevEnd);
+                }
+            }
         }
     }
 }

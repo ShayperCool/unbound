@@ -8021,8 +8021,6 @@ namespace UnityEditor
         internal global::UnityEditor.UIElements.SerializableJsonDictionary viewDataDictionary { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.viewDataDictionary"); return default; } }
         internal static global::System.Collections.Generic.List<global::UnityEditor.EditorWindow> activeEditorWindows { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.activeEditorWindows"); return new global::System.Collections.Generic.List<global::UnityEditor.EditorWindow>(); } }
         internal bool disableInputEvents { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.disableInputEvents"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.disableInputEvents"); } }
-        internal int antiAliasing { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.antiAliasing"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.antiAliasing"); } }
-        internal bool resetPanelRenderingOnAssetChange { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.resetPanelRenderingOnAssetChange"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.resetPanelRenderingOnAssetChange"); } }
         [global::Unbound.Stub]
         internal unsafe partial class OverlayShortcutContext : global::UnityEditor.ShortcutManagement.IShortcutContext
         {

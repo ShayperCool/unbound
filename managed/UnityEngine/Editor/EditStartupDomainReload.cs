@@ -102,6 +102,7 @@ namespace UnityEditor
             typeof(SortingLayer),
             typeof(EditorGUI),
             typeof(UnityEngine.UIElements.UIElementsRuntimeUtility),
+            typeof(UnityEngine.UIElements.UIElementsUtility),
             typeof(CustomRenderTextureManager),
             typeof(UnityEngine.Video.VideoPlayer),
             typeof(Physics),
@@ -304,6 +305,7 @@ namespace UnityEditor
             Unbound.MonoMarshal.RemoveDomainDelegates(oldContext);
             PlayerLoopDriver.ResetForDomainReload(oldContext);
             UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
+            UnityEngine.UIElements.UIElementsUtility.ClearContainerStack();
         }
 
         internal static void StripAllDomainDelegates(AssemblyLoadContext oldContext)
