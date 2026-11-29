@@ -300,10 +300,9 @@ namespace UnityEngine
             : settings.bakedGI && probes != null ? probes
             // (What the bake does not make yet, or makes only where measured:
             // tests/projects/bakedbuffers bakes with the filtering UnmadeFiltering allows, with
-            // ambient occlusion and any Indirect Intensity across directional lightmaps and every
-            // Lighting Mode.)
+            // ambient occlusion (including Extract Ambient Occlusion) and any Indirect Intensity
+            // across directional lightmaps and every Lighting Mode.)
             : settings.bakedGI && UnmadeFiltering(settings) is { } filtering ? filtering
-            : settings.bakedGI && settings.ao && settings.extractAO ? "the ambient occlusion extracted to a texture of its own (Extract Ambient Occlusion) is not made"
             : folder == null ? "an untitled scene's is not measured"
             : !Compat.BakeFilesMeasured ? $"of Unity {Application.unityVersion} it is not measured (its release family)"
             : renderPipeline && (!settings.bakedGI || settings.directionalityMode != LightmapsMode.NonDirectional || settings.mixedBakeMode != MixedLightingMode.IndirectOnly)
@@ -362,6 +361,7 @@ namespace UnityEngine
             {
                 indirectExponent = settings.aoExponentIndirect,
                 directExponent = settings.aoExponentDirect,
+                extract = settings.extractAO,
                 filtering = Filtering(settings) == null ? null
                     : settings.filteringMode == LightingSettings.FilterMode.Auto ? new { denoise = true, filter = (object)new { gaussian = 1f } }
                     : Part(settings.denoiserTypeAO, settings.filterTypeAO, settings.filteringGaussianRadiusAO, settings.filteringAtrousPositionSigmaAO),
@@ -394,7 +394,7 @@ namespace UnityEngine
                 && (settings.denoiserTypeDirect == LightingSettings.DenoiserType.OpenImage
                     || settings.denoiserTypeIndirect == LightingSettings.DenoiserType.OpenImage
                     || settings.ao
-                        && (settings.aoExponentIndirect > 1.1920929e-7f || settings.aoExponentDirect > 1.1920929e-7f)
+                        && (settings.extractAO || settings.aoExponentIndirect > 1.1920929e-7f || settings.aoExponentDirect > 1.1920929e-7f)
                         && settings.denoiserTypeAO == LightingSettings.DenoiserType.OpenImage);
 
         /// <summary>Why Open Image Denoise cannot be had in this process (null: it can, or no
@@ -486,17 +486,20 @@ namespace UnityEngine
         const int NoLightmap = 0xFFFE;
 
         /// <summary>The names of a lightmap's images, as the Editor writes them beside the scene.</summary>
-        internal const string LightImage = "light.exr", DirectionsImage = "dir.png", ShadowmaskImage = "shadowmask.png";
+        internal const string LightImage = "light.exr", DirectionsImage = "dir.png", ShadowmaskImage = "shadowmask.png", AoImageSuffix = "ao.exr";
 
-        static string LightmapImage(int index, string kind) => $"Lightmap-{index}_comp_{kind}";
+        static string LightmapImage(int index, string kind) => kind == AoImageSuffix
+            ? $"Lightmap-{index}_{kind}"
+            : $"Lightmap-{index}_comp_{kind}";
 
         /// <summary>Writes the lightmaps' images of a bake with baked global illumination beside
         /// its scene (those an earlier bake left beyond them are deleted), imported as lightmaps;
-        /// their GUIDs, the lightmapped renderers and the lights as the lighting data keeps them
-        /// (none for a bake of the environment alone).</summary>
-        static (object[] Lightmaps, object[] Renderers, object[] Lights) WriteLightmaps(string folder, BakeResult baked, LightmapCompression compression)
+        /// their GUIDs, extracted ambient occlusion GUIDs, the lightmapped renderers and the lights
+        /// as the lighting data keeps them (none for a bake of the environment alone).</summary>
+        static (object[] Lightmaps, string[] AoTextures, object[] Renderers, object[] Lights) WriteLightmaps(string folder, BakeResult baked, LightmapCompression compression)
         {
             var lightmaps = new List<object>();
+            var aoTextures = new List<string>();
             int count = baked?.Images.Length ?? 0;
             for (int i = 0; i < count; i++)
             {
@@ -511,24 +514,26 @@ namespace UnityEngine
                     ? WriteLightmapImage(folder + "/" + LightmapImage(i, ShadowmaskImage), baked.Shadowmasks[i], UnityEditor.TextureImporterType.Shadowmask, compression)
                     : null;
                 lightmaps.Add(new { light, directions, shadowmask });
+                if (i < baked.AoTextures.Length)
+                    aoTextures.Add(WriteAoImage(folder + "/" + LightmapImage(i, AoImageSuffix), baked.AoTextures[i], compression));
             }
-            // Images an earlier bake left: beyond this bake's lightmaps, and the directions or
-            // shadowmask this bake does not make. (A bake of the environment alone leaves them:
-            // not measured.)
+            // Images an earlier bake left: beyond this bake's lightmaps, and the directions,
+            // shadowmask or extracted AO this bake does not make. (A bake of the environment alone
+            // leaves them: not measured.)
             if (baked != null)
                 for (int i = 0; ; i++)
                 {
                     bool any = false;
-                    foreach (var kind in new[] { LightImage, DirectionsImage, ShadowmaskImage })
+                    foreach (var kind in new[] { LightImage, DirectionsImage, ShadowmaskImage, AoImageSuffix })
                     {
                         string path = folder + "/" + LightmapImage(i, kind);
                         if (UnityEditor.AssetDatabase.AssetPathToGUID(path).Length == 0) continue;
                         any = true;
-                        if (Stale(i, kind, count, baked.Directions.Length, baked.Shadowmasks.Length)) UnityEditor.AssetDatabase.DeleteAsset(path);
+                        if (Stale(i, kind, count, baked.Directions.Length, baked.Shadowmasks.Length, baked.AoTextures.Length)) UnityEditor.AssetDatabase.DeleteAsset(path);
                     }
                     if (!any && i >= count) break;
                 }
-            if (baked == null) return (Array.Empty<object>(), Array.Empty<object>(), Array.Empty<object>());
+            if (baked == null) return (Array.Empty<object>(), Array.Empty<string>(), Array.Empty<object>(), Array.Empty<object>());
             var renderers = new List<object>();
             // Every renderer of the bake, one without a lightmap of its own (lit by light probes,
             // Scale In Lightmap 0) with the index for none and its own placement
@@ -538,15 +543,41 @@ namespace UnityEngine
             var lights = new List<object>();
             foreach (var (fileId, bakeType, mixedMode, channel, probeIndex) in baked.Lights)
                 lights.Add(new { fileId, bakeType, mixedMode, channel, probeIndex });
-            return (lightmaps.ToArray(), renderers.ToArray(), lights.ToArray());
+            return (lightmaps.ToArray(), aoTextures.ToArray(), renderers.ToArray(), lights.ToArray());
         }
 
         /// <summary>Whether the image `kind` of lightmap `index` an earlier bake wrote is one this
-        /// bake, with `count` lightmaps, `directions` directional images and `shadowmasks`
-        /// shadowmask images, does not make (then deleted). (Whether the Editor's bake deletes an
-        /// earlier bake's images it does not make again is not measured.)</summary>
-        internal static bool Stale(int index, string kind, int count, int directions, int shadowmasks) =>
-            index >= count || (kind == DirectionsImage && index >= directions) || (kind == ShadowmaskImage && index >= shadowmasks);
+        /// bake, with `count` lightmaps, `directions` directional images, `shadowmasks` shadowmask
+        /// images and `aoTextures` extracted AO images, does not make (then deleted). (Whether the
+        /// Editor's bake deletes an earlier bake's images it does not make again is not measured.)</summary>
+        internal static bool Stale(int index, string kind, int count, int directions, int shadowmasks, int aoTextures = 0) =>
+            index >= count
+            || (kind == DirectionsImage && index >= directions)
+            || (kind == ShadowmaskImage && index >= shadowmasks)
+            || (kind == AoImageSuffix && index >= aoTextures);
+
+        /// <summary>Writes an extracted ambient occlusion image (`Lightmap-N_ao.exr`) and imports
+        /// it as the Editor does (tests/projects/bakedbuffers `AoExtract*` written/*.meta): Default
+        /// texture type, Alpha8 format, alpha from input, aniso 3, streaming mipmaps off, and the
+        /// Lighting Settings' lightmap compression. Its GUID.</summary>
+        static string WriteAoImage(string path, byte[] bytes, LightmapCompression compression)
+        {
+            string guid = UnityEditor.AssetDatabase.WriteBakedFile(path, bytes);
+            if (UnityEditor.AssetImporter.GetAtPath(path) is UnityEditor.TextureImporter importer)
+            {
+                importer.textureType = UnityEditor.TextureImporterType.Default;
+                importer.streamingMipmaps = false;
+                importer.anisoLevel = 3;
+                importer.wrapMode = TextureWrapMode.Clamp;
+                importer.alphaSource = UnityEditor.TextureImporterAlphaSource.FromInput;
+                var platform = importer.GetDefaultPlatformTextureSettings();
+                platform.format = UnityEditor.TextureImporterFormat.Alpha8;
+                platform.textureCompression = TextureCompressionOf(compression);
+                importer.SetPlatformTextureSettings(platform);
+                importer.SaveAndReimport();
+            }
+            return guid;
+        }
 
         /// <summary>Writes one of a lightmap's images and imports it as the Editor imports it:
         /// mipmap streaming, aniso 3, the texture compression of the lightmap compression (none,
@@ -658,7 +689,7 @@ namespace UnityEngine
             }
             else if (UnityEditor.AssetDatabase.AssetPathToGUID(imagePath).Length > 0)
                 UnityEditor.AssetDatabase.DeleteAsset(imagePath);
-            var (lightmaps, renderers, lights) = WriteLightmaps(folder, baked, settings.lightmapCompression);
+            var (lightmaps, aoTextures, renderers, lights) = WriteLightmaps(folder, baked, settings.lightmapCompression);
             var coefficients = new float[27];
             if (probe is { } sh)
                 for (int c = 0; c < 3; c++)
@@ -671,6 +702,7 @@ namespace UnityEngine
                 ambientProbe = coefficients,
                 reflectionGuid = string.IsNullOrEmpty(imageGuid) ? null : imageGuid,
                 lightmaps,
+                aoTextures,
                 renderers,
                 lights,
                 lightProbes,

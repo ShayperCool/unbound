@@ -46,12 +46,16 @@ namespace UnityEngine.Tests
             };
             Assert.Null(WithDenoiser("offline", () => RealtimeGI.UnmadeFiltering(settings)));
             // The ambient occlusion target's denoiser counts only with ambient occlusion on and a
-            // positive exponent (exponents <= f32::EPSILON skip AO denoising).
+            // positive exponent or Extract Ambient Occlusion (zero exponents without extractAO
+            // skip AO denoising).
             settings.ao = true;
             Assert.Contains("Open Image Denoise", WithDenoiser("offline", () => RealtimeGI.UnmadeFiltering(settings)));
             settings.aoExponentIndirect = 0f;
             settings.aoExponentDirect = 0f;
             Assert.Null(WithDenoiser("offline", () => RealtimeGI.UnmadeFiltering(settings)));
+            settings.extractAO = true;
+            Assert.Contains("Open Image Denoise", WithDenoiser("offline", () => RealtimeGI.UnmadeFiltering(settings)));
+            settings.extractAO = false;
             settings.aoExponentDirect = 0.5f;
             Assert.Contains("Open Image Denoise", WithDenoiser("offline", () => RealtimeGI.UnmadeFiltering(settings)));
             settings.aoExponentIndirect = 1f;

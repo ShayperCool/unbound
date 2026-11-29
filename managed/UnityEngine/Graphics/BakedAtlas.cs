@@ -1054,9 +1054,10 @@ namespace UnityEngine
     internal sealed class BakeResult
     {
         internal byte[][] Images;
-        /// <summary>Each lightmap's directions (Lightmap-N_comp_dir.png) and shadowmask
-        /// (Lightmap-N_comp_shadowmask.png), where the bake made them (else empty).</summary>
-        internal byte[][] Directions, Shadowmasks;
+        /// <summary>Each lightmap's directions (Lightmap-N_comp_dir.png), shadowmask
+        /// (Lightmap-N_comp_shadowmask.png), and extracted ambient occlusion (Lightmap-N_ao.exr),
+        /// where the bake made them (else empty).</summary>
+        internal byte[][] Directions, Shadowmasks, AoTextures;
         internal List<(long FileId, int Lightmap, float[] ScaleOffset)> Renderers;
         internal List<(long FileId, int BakeType, int MixedMode, int Channel, int ProbeIndex)> Lights;
         /// <summary>Whether what the lighting data keeps of every light is measured.</summary>
@@ -1078,6 +1079,7 @@ namespace UnityEngine
                 : Array.Empty<byte[]>();
             result.Directions = Decoded("directionImages");
             result.Shadowmasks = Decoded("shadowmaskImages");
+            result.AoTextures = Decoded("aoImages");
             if (root.TryGetProperty("lightProbes", out var probes) && probes.ValueKind == JsonValueKind.Object)
                 result.LightProbes = probes.Clone();
             foreach (var (_, fileId, lightmap, scaleOffset) in BakedAtlas.Placed(root, sent))

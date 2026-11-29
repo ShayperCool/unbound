@@ -368,10 +368,14 @@ def probe_coefficients(data):
     return [values[4 * (c * count + p) + k] for p in range(count) for c in range(9) for k in range(3)]
 
 
-def native(label):
+def native(label, names=None):
     out = WORK/label
     if out.exists():
         sys.exit(f'refusing to overwrite {out}')
+    selected = names.split(',') if names else scenes()
+    unknown = [s for s in selected if s not in set(scenes())]
+    if unknown:
+        sys.exit(f'unknown scenes: {unknown}')
     project_copy(PROBE, out/'project', package_cache=False)
     (out/'raw').mkdir()
     # The Editor loads its lightmapper's plug-ins by bare name from its Data/Tools folder, which
@@ -379,12 +383,14 @@ def native(label):
     tools = str(editor_path().parent/'Data/Tools')
     env = {'BAKED_BUFFERS_OUT': str(out/'raw'),
            'LD_LIBRARY_PATH': tools + (':' + os.environ['LD_LIBRARY_PATH'] if os.environ.get('LD_LIBRARY_PATH') else '')}
+    if names:
+        env['BAKED_BUFFERS_SCENES'] = ','.join(selected)
     code = editor(out, 'BuffersRecord.Record', env, label, progress=out/'raw/progress.txt')
     if code or not (out/'raw/log.txt').is_file():
         return code or 1
     log = dict(line.split(': ', 1) for line in (out/'raw/log.txt').read_text().splitlines() if ': ' in line)
     missing = []
-    for scene in scenes():
+    for scene in selected:
         target = out/'reference'/scene
         target.mkdir(parents=True)
         scene_digest = digest(out/'raw'/scene, log.get(scene, 'not baked'))
@@ -417,8 +423,10 @@ def native(label):
             for meta in sorted(written.glob('*.meta')):
                 (target/'written'/meta.name).write_bytes(normalized(meta.name, meta.read_bytes(), written))
             # The directions' and the shadowmask's images (by their texels: their bytes are
-            # those of the texels).
+            # those of the texels), and any extracted AO EXRs.
             for image in sorted(written.glob('*.png')):
+                shutil.copy2(image, target/'written'/image.name)
+            for image in sorted(written.glob('*_ao.exr')):
                 shutil.copy2(image, target/'written'/image.name)
         # A whole bake that failed (wholeBake.txt: False, or no answer) makes the capture not one
         # to publish.
@@ -472,10 +480,15 @@ def repeats(name, first, other):
     return all(x == y if flagged and k % 4 == 3 else abs(x - y) <= tolerance * max(1.0, abs(x)) for k, (x, y) in enumerate(zip(a[3], b[3])))
 
 
-def publish(labels):
+def publish(labels, names=None):
     if len(labels) < 2:
         sys.exit('publishing needs two independent repeats')
     captures = [tree(WORK/label/'reference') for label in labels]
+    wanted = set(names.split(',')) if names else None
+    if wanted is not None:
+        outside = [name for name in captures[0] if Path(name).parts[0] not in wanted]
+        if outside:
+            sys.exit(f'captures contain scenes outside --scene: {outside[:5]}')
     differing = [name for capture in captures[1:] for name in sorted(captures[0].keys() | capture.keys())
                  if not repeats(name, captures[0].get(name, b''), capture.get(name))]
     if not captures[0] or differing:
@@ -483,7 +496,8 @@ def publish(labels):
     target = reference_root(PROBE)
     # What the reference has stays as it is: the captures must repeat it.
     present = tree(target) if target.exists() else {}
-    changed = [name for name, data in present.items() if not repeats(name, data, captures[0].get(name))]
+    checked = {k: v for k, v in present.items() if wanted is None or Path(k).parts[0] in wanted}
+    changed = [name for name, data in checked.items() if not repeats(name, data, captures[0].get(name))]
     if changed:
         sys.exit(f'the captures differ from the reference in {changed}; not publishing')
     for name, data in captures[0].items():
@@ -1199,6 +1213,32 @@ def ambient_occlusion_difference(got, want):
     return f'{len(off)} of {len(want)} texels differ, first at {off[:6]}' if off else None
 
 
+def ao_exr_difference(got_bytes, want_bytes):
+    """An extracted ambient occlusion EXR (Lightmap-N_ao.exr): 32-bit RGBA with RGB == 1 and
+    A matching the Editor's within LIGHTMAP_TOLERANCE."""
+    gw, gh, gch = read_exr(got_bytes)
+    ww, wh, wch = read_exr(want_bytes)
+    if (gw, gh) != (ww, wh):
+        return f'size {gw}x{gh}, expected {ww}x{wh}'
+    if set(gch) != set(wch):
+        return f'channels {sorted(gch)}, expected {sorted(wch)}'
+    problems = []
+    for c in ('R', 'G', 'B'):
+        off = [k for k, (g, w) in enumerate(zip(gch[c], wch[c])) if not abs(g - w) <= 1e-6]
+        if off:
+            problems.append(f'channel {c}: {len(off)} texels differ, first at {off[:6]}')
+    off_a = []
+    worst = 0.0
+    for k, (g, w) in enumerate(zip(gch['A'], wch['A'])):
+        err = abs(g - w) / max(1.0, abs(w))
+        if not err <= LIGHTMAP_TOLERANCE:
+            off_a.append(k)
+            worst = max(worst, err)
+    if off_a:
+        problems.append(f'channel A: {len(off_a)} texels differ (worst {worst:.3g}, tolerance {LIGHTMAP_TOLERANCE:.3g}), first at {off_a[:6]}')
+    return '; '.join(problems) or None
+
+
 def material_difference(got, want):
     """Each instance's albedo and emission images: their sizes, and their texels within the tolerance."""
     if len(got) != len(want):
@@ -1342,6 +1382,9 @@ def compare(label):
         for image in sorted((reference_scene/'written').glob('*.png')) if (reference_scene/'written').is_dir() else []:
             record(scene + '.written/' + image.name, 'not written' if not (mine/image.name).is_file()
                    else image_difference((mine/image.name).read_bytes(), image.read_bytes(), IMAGE_TOLERANCE))
+        for image in sorted((reference_scene/'written').glob('*_ao.exr')) if (reference_scene/'written').is_dir() else []:
+            record(scene + '.written/' + image.name, 'not written' if not (mine/image.name).is_file()
+                   else ao_exr_difference((mine/image.name).read_bytes(), image.read_bytes()))
     print(f'lightmaps: {stitched[0]} texels the Editor stitched along seams')
     keys = {key for key, _ in records}
     for key in sorted(set(known) - keys):
@@ -1437,7 +1480,7 @@ def main():
     parser.add_argument('mode', choices=['create', 'native', 'engine', 'publish', 'compare', 'check', 'replay'])
     parser.add_argument('labels', nargs='*')
     parser.add_argument('--label')
-    parser.add_argument('--scene', help='create: add these scenes only (comma-separated)')
+    parser.add_argument('--scene', help='create/native/publish: only these scenes (comma-separated)')
     args = parser.parse_args()
     labels = args.labels + ([args.label] if args.label else [])
     if any(Path(label).name != label or label in ('.', '..') for label in labels):
@@ -1445,9 +1488,9 @@ def main():
     if args.mode == 'create':
         return create(args.scene)
     if args.mode == 'native':
-        return native(labels[0] if labels else private_label('native'))
+        return native(labels[0] if labels else private_label('native'), args.scene)
     if args.mode == 'publish':
-        return publish(labels)
+        return publish(labels, args.scene)
     if args.mode == 'replay':
         return replay(labels[0])
     if args.mode in ('engine', 'compare') and not labels:

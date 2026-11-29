@@ -72,9 +72,12 @@ public static class BuffersRecord
             EditorSettings.asyncShaderCompilation = false;
             var scenes = new List<string>(Directory.GetFiles("Assets/Scenes", "*.unity"));
             scenes.Sort(StringComparer.Ordinal);
+            var only = Environment.GetEnvironmentVariable("BAKED_BUFFERS_SCENES");
+            var wanted = string.IsNullOrEmpty(only) ? null : new HashSet<string>(only.Split(','), StringComparer.Ordinal);
             foreach (var path in scenes)
             {
                 var name = Path.GetFileNameWithoutExtension(path);
+                if (wanted != null && !wanted.Contains(name)) continue;
                 EditorSceneManager.OpenScene(path.Replace('\\', '/'));
                 // The scenes named Linear* bake with lights whose intensity multiplies their
                 // linear colour (a project setting); ShadowmaskUnstitched* bakes with
