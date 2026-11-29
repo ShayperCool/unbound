@@ -19,6 +19,31 @@ namespace UnityEditor
         internal Object[] m_Targets = Array.Empty<Object>();
         internal Object m_Context;
         internal SerializedObject m_SerializedObject;
+        bool m_FirstInspectedEditor;
+
+        internal bool firstInspectedEditor
+        {
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            get
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.firstInspectedEditor");
+                    return default;
+                }
+                return m_FirstInspectedEditor;
+            }
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            set
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.firstInspectedEditor");
+                    return;
+                }
+                m_FirstInspectedEditor = value;
+            }
+        }
 
         public Editor() { }
 

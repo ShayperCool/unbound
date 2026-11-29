@@ -180,6 +180,32 @@ namespace UnityEditor
 
         // ---------------------------------------------------------------- drawing
 
+        static float s_LineHeight = kSingleLineHeight;
+
+        internal static float lineHeight
+        {
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            get
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUI.lineHeight");
+                    return default;
+                }
+                return s_LineHeight;
+            }
+            [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+            set
+            {
+                if (!Compat.EditorMaterialEditorMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUI.lineHeight");
+                    return;
+                }
+                s_LineHeight = value;
+            }
+        }
+
         /// <summary>Editor controls draw only in an editor window's OnGUI; outside one the Editor's
         /// throw (its GUI state is not there).</summary>
         internal static void RequireGUI()

@@ -59,6 +59,28 @@ namespace UnityEditor
                 textfieldStyle, sliderStyle, thumbStyle, sliderBackground, thumbStyleExtent);
         }
 
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static float PowerSlider(Rect position, string label, float sliderValue, float leftValue, float rightValue, float power)
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.PowerSlider");
+                return default;
+            }
+            return PowerSlider(position, EditorGUIUtility.TempContent(label), sliderValue, leftValue, rightValue, EditorStyles.numberField, power);
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]
+        internal static float PowerSlider(Rect position, GUIContent label, float sliderValue, float leftValue, float rightValue, float power)
+        {
+            if (!Unbound.Runtime.Compat.EditorMaterialEditorMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.PowerSlider");
+                return default;
+            }
+            return PowerSlider(position, label, sliderValue, leftValue, rightValue, EditorStyles.numberField, power);
+        }
+
         internal static float PowerSlider(Rect position, GUIContent label, float sliderValue, float leftValue, float rightValue, GUIStyle textfieldStyle, float power)
         {
             int id = GUIUtility.GetControlID(s_SliderHash, FocusType.Keyboard, position);

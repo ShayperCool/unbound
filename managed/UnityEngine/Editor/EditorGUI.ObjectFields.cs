@@ -151,6 +151,25 @@ namespace UnityEditor
         public static Object ObjectField(Rect position, GUIContent label, Object obj, Type objType) =>
             ObjectField(position, label, obj, objType, true);
 
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal static void GetRectsForMiniThumbnailField(Rect position, out Rect thumbRect, out Rect labelRect)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.GetRectsForMiniThumbnailField");
+                thumbRect = default;
+                labelRect = default;
+                return;
+            }
+            thumbRect = IndentedRect(position);
+            thumbRect.y -= (kObjectFieldMiniThumbnailHeight - kSingleLineHeight) * 0.5f;
+            thumbRect.height = kObjectFieldMiniThumbnailHeight;
+            thumbRect.width = kObjectFieldMiniThumbnailWidth;
+
+            float labelStartX = thumbRect.x + 2f * kIndentPerLevel;
+            labelRect = new Rect(labelStartX, position.y, thumbRect.x + EditorGUIUtility.labelWidth - labelStartX, position.height);
+        }
+
         internal static GameObject GetGameObjectFromObject(Object obj)
         {
             var go = obj as GameObject;
