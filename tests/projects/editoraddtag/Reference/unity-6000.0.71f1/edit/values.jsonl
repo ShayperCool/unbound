@@ -1,0 +1,97 @@
+{"k":"cold.sameFile","v":"True"}
+{"k":"cold.dirty","v":"True"}
+{"k":"thread.value","v":"UnityException|AddTag can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.null","v":"UnityException|AddTag can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"thread.added","v":"False"}
+{"k":"thread.dirtyDelta","v":"0"}
+{"k":"initial.playing","v":"False"}
+{"k":"initial.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst"}
+{"k":"initial.serialized","v":"1"}
+{"k":"plain.call","v":"ok"}
+{"k":"plain.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First"}
+{"k":"plain.sameFile","v":"True"}
+{"k":"plain.dirtySinceStart","v":"1"}
+{"k":"plain.serializedBeforeUpdate","v":"1"}
+{"k":"plain.serializedAfterUpdate","v":"2"}
+{"k":"plain.serializedLastTag","v":"First"}
+{"k":"plain.assign","v":"First"}
+{"k":"plain.find","v":"True"}
+{"k":"duplicate.call","v":"ok"}
+{"k":"duplicate.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First"}
+{"k":"duplicate.sameFile","v":"True"}
+{"k":"duplicate.dirtySinceStart","v":"2"}
+{"k":"builtin.call","v":"ok"}
+{"k":"builtin.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First"}
+{"k":"builtin.sameFile","v":"True"}
+{"k":"builtin.dirtySinceStart","v":"3"}
+{"k":"null.call","v":"ok"}
+{"k":"null.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First"}
+{"k":"null.sameFile","v":"True"}
+{"k":"null.dirtySinceStart","v":"4"}
+{"k":"empty.call","v":"ok"}
+{"k":"empty.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First"}
+{"k":"empty.sameFile","v":"True"}
+{"k":"empty.dirtySinceStart","v":"5"}
+{"k":"case.call","v":"ok"}
+{"k":"case.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first"}
+{"k":"case.sameFile","v":"True"}
+{"k":"case.dirtySinceStart","v":"6"}
+{"k":"whitespace.call","v":"ok"}
+{"k":"whitespace.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   "}
+{"k":"whitespace.sameFile","v":"True"}
+{"k":"whitespace.dirtySinceStart","v":"7"}
+{"k":"padded.call","v":"ok"}
+{"k":"padded.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag "}
+{"k":"padded.sameFile","v":"True"}
+{"k":"padded.dirtySinceStart","v":"8"}
+{"k":"colon.call","v":"ok"}
+{"k":"colon.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat"}
+{"k":"colon.sameFile","v":"True"}
+{"k":"colon.dirtySinceStart","v":"9"}
+{"k":"hash.call","v":"ok"}
+{"k":"hash.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet"}
+{"k":"hash.sameFile","v":"True"}
+{"k":"hash.dirtySinceStart","v":"10"}
+{"k":"newline.call","v":"ok"}
+{"k":"newline.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog"}
+{"k":"newline.sameFile","v":"True"}
+{"k":"newline.dirtySinceStart","v":"11"}
+{"k":"nonbreaking.call","v":"ok"}
+{"k":"nonbreaking.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| "}
+{"k":"nonbreaking.sameFile","v":"True"}
+{"k":"nonbreaking.dirtySinceStart","v":"12"}
+{"k":"unicode.call","v":"ok"}
+{"k":"unicode.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| |Café"}
+{"k":"unicode.sameFile","v":"True"}
+{"k":"unicode.dirtySinceStart","v":"13"}
+{"k":"emoji.call","v":"ok"}
+{"k":"emoji.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| |Café|Cat💎Dog"}
+{"k":"emoji.sameFile","v":"True"}
+{"k":"emoji.dirtySinceStart","v":"14"}
+{"k":"long.call","v":"ok"}
+{"k":"long.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| |Café|Cat💎Dog|longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer"}
+{"k":"long.sameFile","v":"True"}
+{"k":"long.dirtySinceStart","v":"15"}
+{"k":"width.plainKeep.call","v":"ok"}
+{"k":"width.plainKeep.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| |Café|Cat💎Dog|longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B"}
+{"k":"width.plainKeep.sameFile","v":"True"}
+{"k":"width.plainKeep.dirtySinceStart","v":"16"}
+{"k":"width.plainWrap.call","v":"ok"}
+{"k":"width.plainWrap.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| |Café|Cat💎Dog|longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B"}
+{"k":"width.plainWrap.sameFile","v":"True"}
+{"k":"width.plainWrap.dirtySinceStart","v":"17"}
+{"k":"width.quoted.call","v":"ok"}
+{"k":"width.quoted.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| |Café|Cat💎Dog|longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B| CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC D"}
+{"k":"width.quoted.sameFile","v":"True"}
+{"k":"width.quoted.dirtySinceStart","v":"18"}
+{"k":"width.escaped.call","v":"ok"}
+{"k":"width.escaped.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| |Café|Cat💎Dog|longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B| CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC D|éEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE F"}
+{"k":"width.escaped.sameFile","v":"True"}
+{"k":"width.escaped.dirtySinceStart","v":"19"}
+{"k":"saveOne.file","v":"JVlBTUwgMS4xCiVUQUcgIXUhIHRhZzp1bml0eTNkLmNvbSwyMDExOgotLS0gIXUhNzggJjEKVGFnTWFuYWdlcjoKICBzZXJpYWxpemVkVmVyc2lvbjogMwogIHRhZ3M6IFtdCiAgbGF5ZXJzOgogIC0gRGVmYXVsdAogIC0gVHJhbnNwYXJlbnRGWAogIC0gSWdub3JlIFJheWNhc3QKICAtIAogIC0gV2F0ZXIKICAtIFVJCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIG1fU29ydGluZ0xheWVyczoKICAtIG5hbWU6IERlZmF1bHQKICAgIHVuaXF1ZUlEOiAwCiAgICBsb2NrZWQ6IDAKICBtX1JlbmRlcmluZ0xheWVyczoKICAtIERlZmF1bHQK"}
+{"k":"saveOne.dirty","v":"True"}
+{"k":"saveAll.file","v":"JVlBTUwgMS4xCiVUQUcgIXUhIHRhZzp1bml0eTNkLmNvbSwyMDExOgotLS0gIXUhNzggJjEKVGFnTWFuYWdlcjoKICBzZXJpYWxpemVkVmVyc2lvbjogMwogIHRhZ3M6CiAgLSBDb2xkRmlyc3QKICAtIEZpcnN0CiAgLSBmaXJzdAogIC0gJyAgICcKICAtICcgVGFnICcKICAtICdGYW5jeTogQ2F0JwogIC0gQ2F0ICNwZXQKICAtICdDYXQKCiAgICBEb2cnCiAgLSAiXF8iCiAgLSAiQ2FmXHhFOSIKICAtICJDYXRcVTAwMDFGNDhFRG9nIgogIC0gbG9uZ2VyIGxvbmdlciBsb25nZXIgbG9uZ2VyIGxvbmdlciBsb25nZXIgbG9uZ2VyIGxvbmdlciBsb25nZXIgbG9uZ2VyIGxvbmdlcgogICAgbG9uZ2VyIGxvbmdlciBsb25nZXIgbG9uZ2VyIGxvbmdlciBsb25nZXIgbG9uZ2VyIGxvbmdlciBsb25nZXIKICAtIEFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSBCCiAgLSBBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBCiAgICBCCiAgLSAnIENDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDCiAgICBEJwogIC0gIlx4RTlFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRQogICAgRiIKICBsYXllcnM6CiAgLSBEZWZhdWx0CiAgLSBUcmFuc3BhcmVudEZYCiAgLSBJZ25vcmUgUmF5Y2FzdAogIC0gCiAgLSBXYXRlcgogIC0gVUkKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgbV9Tb3J0aW5nTGF5ZXJzOgogIC0gbmFtZTogRGVmYXVsdAogICAgdW5pcXVlSUQ6IDAKICAgIGxvY2tlZDogMAogIG1fUmVuZGVyaW5nTGF5ZXJzOgogIC0gRGVmYXVsdAo="}
+{"k":"saveAll.dirty","v":"False"}
+{"k":"saveAll.held","v":"First"}
+{"k":"saveAll.tags","v":"Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|ColdFirst|First|first|   | Tag |Fancy: Cat|Cat #pet|Cat\nDog| |Café|Cat💎Dog|longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer longer|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA B| CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC D|éEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE F"}
+{"k":"complete","v":true}

@@ -1,0 +1,27 @@
+{
+  "commands": [
+    "python3 tests/projects/editoraddtag/run.py gate"
+  ],
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/EditorSession.cs",
+    "managed/UnityEngine/Editor/EditorState.cs",
+    "managed/UnityEngine/Editor/InternalEditorUtility.Tags.cs",
+    "managed/UnityEngine/Editor/SerializedFiles.cs",
+    "managed/UnityEngine/Editor/SerializedObject.cs",
+    "managed/UnityEngine/Editor/SettingsAssets.cs",
+    "managed/UnityEngine/Editor/UnityYamlText.cs",
+    "managed/UnityEngine/Generated/6000.0/UnityEditor.CoreModule.g.cs",
+    "managed/UnityEngine/Graphics/Srp/RenderingLayers.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/Components.cs",
+    "managed/UnityEngine/Runtime/MainThreadCheck.cs",
+    "crates/unbound-project/src/settings.rs",
+    "crates/unbound-yaml/src/parse.rs",
+    "tests/projects/analyticssession/Packages",
+    "tests/projects/analyticssession/ProjectSettings",
+    "tests/projects/imguiskin/Assets/Editor",
+    "tests/projects/imguiskin/Assets/Scenes",
+    "tests/value_probe.py"
+  ]
+}
