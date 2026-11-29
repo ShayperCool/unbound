@@ -20,9 +20,11 @@ REOPEN_VARIABLE = 'EDITOR_ADD_TAG_REOPEN_OUT'
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
             'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read',
             'layers': 'EditorAddTagReopenProbe.RecordLayerNames',
-            'continuations': 'EditorAddTagReopenProbe.ReadContinuations'}
+            'continuations': 'EditorAddTagReopenProbe.ReadContinuations',
+            'dash': 'EditorAddTagReopenProbe.ReadDashName'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
-           'continuations': 'EditorAddTagReopenProbe.WriteContinuations'}
+           'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
+           'dash': 'EditorAddTagReopenProbe.WriteDashName'}
 
 
 def verify_method(root, method):
@@ -53,7 +55,7 @@ def verify_profile(root, profile):
 
 def assemble_editor_session(root, profile):
     project = value_probe.assemble(PROBE, root, BASE)
-    if profile in ('layers', 'continuations'):
+    if profile in ('layers', 'continuations', 'dash'):
         fixture = (PROBE/'Fixtures'/'TagManager.asset').read_bytes()
         if profile == 'continuations':
             names = (PROBE/'Fixtures'/'TagContinuations.txt').read_bytes()
@@ -168,7 +170,7 @@ def main():
             verify_profile(root, args.profile)
         return value_probe.publish(PROBE, args.labels, profile=args.profile)
     results = []
-    for profile in ('edit', 'cycle', 'reopen', 'layers', 'continuations'):
+    for profile in ('edit', 'cycle', 'reopen', 'layers', 'continuations', 'dash'):
         if args.profile in (profile, None):
             results.append(gate_editor_session(profile, f'{args.label}-{profile}'))
     if args.profile in ('play', None):

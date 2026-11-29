@@ -33,6 +33,8 @@ public static class EditorAddTagReopenProbe
             case "layers": RecordLayerNames(); break;
             case "continuations-write": WriteContinuations(); break;
             case "continuations-read": ReadContinuations(); break;
+            case "dash-write": WriteDashName(); break;
+            case "dash-read": ReadDashName(); break;
         }
     }
 
@@ -46,15 +48,14 @@ public static class EditorAddTagReopenProbe
     public static void Read() => EditorApplication.delayCall += Capture;
 
     static readonly string LongSortingName = new string('W', 76) + " #sort";
+    static readonly string DashSortingName = new string('W', 69) + " xxxxxxx - Foreground";
 
     public static void WriteContinuations() => EditorApplication.delayCall += () =>
     {
         using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
         var live = InternalEditorUtility.tags;
         bool allLive = ReadTags(settings).All(live.Contains);
-        SortingName(settings).stringValue = LongSortingName;
-        settings.ApplyModifiedProperties();
-        AssetDatabase.SaveAssets();
+        SaveSortingName(settings, LongSortingName);
         CaptureContinuations(allLive);
     };
 
@@ -63,19 +64,54 @@ public static class EditorAddTagReopenProbe
     static SerializedProperty SortingName(SerializedObject settings) =>
         settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(1).FindPropertyRelative("name");
 
+    static void SaveSortingName(SerializedObject settings, string name)
+    {
+        SortingName(settings).stringValue = name;
+        settings.ApplyModifiedProperties();
+        AssetDatabase.SaveAssets();
+    }
+
     static void CaptureContinuations(bool? liveBeforeWrite = null)
     {
         using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
         var serialized = ReadTags(settings);
         var liveTags = InternalEditorUtility.tags;
-        var lines = File.ReadAllLines(SettingsPath);
-        int sorting = Array.FindIndex(lines, line => line.StartsWith("  - name: WWWW", StringComparison.Ordinal));
         Finish(new[] {
             Encode("tags.serialized", string.Join("|", serialized)),
             Encode("tags.allLive", (liveBeforeWrite ?? serialized.All(liveTags.Contains)).ToString()),
             Encode("sorting.name", SortingLayer.IDToName(42) + "|" + SortingLayer.NameToID(LongSortingName) + "|" + SortingName(settings).stringValue),
-            Encode("sorting.lines", sorting < 0 ? "" : string.Join("\n", lines.Skip(sorting).Take(2))),
+            Encode("sorting.lines", SavedSortingLines()),
         });
+    }
+
+    public static void WriteDashName() => EditorApplication.delayCall += () =>
+    {
+        using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
+        SaveSortingName(settings, DashSortingName);
+        CaptureDashName();
+    };
+
+    public static void ReadDashName() => EditorApplication.delayCall += CaptureDashName;
+
+    static void CaptureDashName()
+    {
+        using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
+        var sorting = settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(1);
+        var rendering = settings.FindProperty("m_RenderingLayers");
+        var renderingNames = Enumerable.Range(0, rendering.arraySize).Select(i => rendering.GetArrayElementAtIndex(i).stringValue);
+        Finish(new[] {
+            Encode("sorting.serialized", sorting.FindPropertyRelative("name").stringValue + "|" + sorting.FindPropertyRelative("uniqueID").longValue),
+            Encode("sorting.live", SortingLayer.IDToName(42) + "|" + SortingLayer.NameToID(DashSortingName)),
+            Encode("sorting.lines", SavedSortingLines()),
+            Encode("rendering.serialized", string.Join("|", renderingNames)),
+        });
+    }
+
+    static string SavedSortingLines()
+    {
+        var lines = File.ReadAllLines(SettingsPath);
+        int sorting = Array.FindIndex(lines, line => line.StartsWith("  - name: WWWW", StringComparison.Ordinal));
+        return sorting < 0 ? "" : string.Join("\n", lines.Skip(sorting).Take(2));
     }
 
     public static void RecordLayerNames() => EditorApplication.delayCall += () =>
