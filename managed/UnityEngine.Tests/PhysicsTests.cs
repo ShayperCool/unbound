@@ -113,6 +113,18 @@ namespace UnityEngine.Tests
             Assert.Same(rb, collider.attachedRigidbody);
             Assert.Null(collider.attachedArticulationBody);
 
+            // Reparenting from Rigidbody to ArticulationBody without SyncTransforms must not report both non-null.
+            child.transform.SetParent(mid.transform);
+            collider.enabled = true;
+            Physics.SyncTransforms();
+            Assert.Same(rb, collider.attachedRigidbody);
+            child.transform.SetParent(owner.transform);
+            Assert.Same(rb, collider.attachedRigidbody);
+            Assert.Null(collider.attachedArticulationBody);
+            Physics.SyncTransforms();
+            Assert.Null(collider.attachedRigidbody);
+            Assert.Same(articulation, collider.attachedArticulationBody);
+
             // An outer Rigidbody with a closer ArticulationBody also never reports both non-null.
             var outerRbObj = Make("unmeasured outer rb", Vector3.zero);
             var outerRb = outerRbObj.AddComponent<Rigidbody>();
@@ -166,12 +178,31 @@ namespace UnityEngine.Tests
             unedited.transform.SetParent(rootB.transform, true);
             Assert.Equal(-4f, uneditedBody.parentAnchorPosition.x, 4);
 
+            // Same-articulation-parent reparent under an empty holder keeps parentAnchorPosition unchanged.
+            var holder = Make("anchor-holder", Vector3.zero);
+            holder.transform.SetParent(rootB.transform, false);
+            unedited.transform.localPosition = Vector3.right * 2f;
+            unedited.transform.SetParent(holder.transform, true);
+            Assert.Equal(-4f, uneditedBody.parentAnchorPosition.x, 4);
+
             // Disable parent -> move child -> re-enable parent matches immediately before Step.
             var rootBBody = rootB.GetComponent<ArticulationBody>();
             rootBBody.enabled = false;
             unedited.transform.localPosition = Vector3.right * 8f;
             rootBBody.enabled = true;
             Assert.Equal(8f, uneditedBody.parentAnchorPosition.x, 4);
+
+            // Disable intermediate parent matches leaf to grandparent immediately before Step.
+            var top = Make("anchor-top", Vector3.zero);
+            top.AddComponent<ArticulationBody>().immovable = true;
+            var mid = Make("anchor-mid", Vector3.right * 3f);
+            mid.transform.SetParent(top.transform, false);
+            var midBody = mid.AddComponent<ArticulationBody>();
+            var leaf = Make("anchor-leaf", Vector3.right * 3f);
+            leaf.transform.SetParent(mid.transform, false);
+            var leafBody = leaf.AddComponent<ArticulationBody>();
+            midBody.enabled = false;
+            Assert.Equal(6f, leafBody.parentAnchorPosition.x, 4);
         }
 
         GameObject Ground(string name = "ground", float y = 0f)

@@ -21,4 +21,8 @@
 {"k":"lifecycle/reparent-after","v":[-8,-8]}
 {"k":"lifecycle/reenable-parent-before","v":8}
 {"k":"lifecycle/reenable-parent-after","v":[8,8]}
+{"k":"lifecycle/disable-middle-before","v":6}
+{"k":"lifecycle/disable-middle-after","v":[6,6]}
+{"k":"lifecycle/reparent-same-parent-before","v":0}
+{"k":"lifecycle/reparent-same-parent-after","v":[0,0.486404419]}
 {"k":"complete","v":true}

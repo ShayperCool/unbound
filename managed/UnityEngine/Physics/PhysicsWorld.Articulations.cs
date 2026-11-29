@@ -56,12 +56,14 @@ namespace Unbound.Runtime
             return null;
         }
 
-        internal static void ArticulationHierarchyChanged(Transform moved = null)
+        internal static void ArticulationHierarchyChanged(Transform moved = null, Transform oldParent = null)
         {
             bool any = Mark(s_Default);
             foreach (var space in s_Locals) any |= Mark(space);
             if (!any || moved == null || !moved.m_GameObject.ActiveInHierarchyNoThrow) return;
-            MatchReparentedArticulations(moved);
+            var newParent = FindArticulation(moved.m_Parent, registeredOnly: true);
+            if (newParent == null || ReferenceEquals(newParent, FindArticulation(oldParent, registeredOnly: true))) return;
+            MatchSubtreeArticulations(moved, newParent);
 
             static bool Mark(Space space)
             {
@@ -71,32 +73,27 @@ namespace Unbound.Runtime
             }
         }
 
-        static void MatchReparentedArticulations(Transform current)
+        internal static void MatchArticulationChildren(Transform parentTransform, ArticulationBody newParent)
+        {
+            if (parentTransform == null || newParent == null) return;
+            foreach (var child in parentTransform.m_Children)
+                if (child.m_GameObject.ActiveInHierarchyNoThrow)
+                    MatchSubtreeArticulations(child, newParent);
+        }
+
+        static void MatchSubtreeArticulations(Transform current, ArticulationBody newParent)
         {
             foreach (var component in current.m_GameObject.m_Components)
                 if (component is ArticulationBody body && !body.m_Destroyed && body.m_Space != null)
                 {
-                    var parent = FindArticulation(current.m_Parent, registeredOnly: true);
-                    if (parent != null && SpaceOf(parent.m_GameObject) == SpaceOf(body.m_GameObject))
-                        body.MatchAnchorsTo(parent);
+                    if (SpaceOf(newParent.m_GameObject) == SpaceOf(body.m_GameObject))
+                        body.MatchAnchorsTo(newParent);
                     // Descendants below an articulation body keep that body as their parent.
                     return;
                 }
             foreach (var child in current.m_Children)
                 if (child.m_GameObject.ActiveInHierarchyNoThrow)
-                    MatchReparentedArticulations(child);
-        }
-
-        internal static void MatchArticulationChildren(ArticulationBody parent)
-        {
-            var space = parent.m_Space;
-            if (space == null) return;
-            foreach (var body in space.Articulations)
-            {
-                if (body == parent) continue;
-                if (ReferenceEquals(FindArticulation(body.transform.m_Parent, registeredOnly: true), parent))
-                    body.MatchAnchorsTo(parent);
-            }
+                    MatchSubtreeArticulations(child, newParent);
         }
 
         static void ClearArticulations(Space space)
@@ -148,6 +145,11 @@ namespace Unbound.Runtime
             body.SetNativeLink(0);
             body.m_ParentBody = null;
             space.ArticulationsDirty = space.StructureDirty = true;
+            if (!body.m_GameObject.m_Destroyed && body.transform.m_Parent != null)
+            {
+                var grandparent = FindArticulation(body.transform.m_Parent, registeredOnly: true);
+                if (grandparent != null) MatchArticulationChildren(body.transform, grandparent);
+            }
         }
 
         internal static int ArticulationDofStarts(ArticulationBody body, List<int> starts)
