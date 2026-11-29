@@ -148,26 +148,30 @@ namespace UnityEngine
         void Render()
         {
             var target = m_RenderTarget;
+            RenderTexture created = null;
             if (target == null)
             {
                 int size = Mathf.Clamp(Mathf.NextPowerOfTwo(m_Resolution), 16, 2048);
                 var format = m_Hdr ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.ARGB32;
                 if (m_RealtimeTexture == null || m_RealtimeTexture.width != size || m_RealtimeTexture.format != format)
                 {
-                    if (m_RealtimeTexture != null) Object.DestroyImmediate(m_RealtimeTexture);
                     using (ObjectRegistry.AsAssets())
-                        m_RealtimeTexture = new RenderTexture(size, size, 16, format)
+                        created = new RenderTexture(size, size, 16, format)
                         {
                             dimension = TextureDimension.Cube,
                             useMipMap = true,
                             // Its mips are the glossy convolution (ConvolveRealtime).
                             autoGenerateMips = false,
-                            name = "Reflection probe " + name,
+                            // Measured: tests/projects/urprealtimeprobe scene_ldr.filter_mode, hdr.filter_mode.
+                            filterMode = FilterMode.Trilinear,
+                            // Measured: tests/projects/urprealtimeprobe every_frame_cull_second.self_tex_name.
+                            name = name,
                             hideFlags = HideFlags.HideAndDontSave,
                         };
-                    m_RealtimeTexture.Create();
+                    created.Create();
+                    target = created;
                 }
-                target = m_RealtimeTexture;
+                else target = m_RealtimeTexture;
             }
             else if (target.dimension != TextureDimension.Cube) return;
             if (s_Camera == null)
@@ -190,9 +194,22 @@ namespace UnityEngine
             camera.cameraType = CameraType.Reflection;
             var previousRendering = s_Rendering;
             s_Rendering = this;
-            try { FrameBuilder.RenderCubeFaces(camera, transform.position, target, 63); }
+            try
+            {
+                FrameBuilder.RenderCubeFaces(camera, transform.position, target, 63);
+                ConvolveRealtime(target);
+            }
+            catch
+            {
+                if (created != null) Object.DestroyImmediate(created);
+                throw;
+            }
             finally { s_Rendering = previousRendering; }
-            ConvolveRealtime(target);
+            if (created != null)
+            {
+                if (m_RealtimeTexture != null) Object.DestroyImmediate(m_RealtimeTexture);
+                m_RealtimeTexture = created;
+            }
         }
     }
 }

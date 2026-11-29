@@ -953,6 +953,34 @@ namespace UnityEngine.Rendering
             return new ScriptableRenderContext { m_Ptr = (IntPtr)(++s_Next) };
         }
 
+        internal static RenderScope EnterRender(List<Camera> cameras, out ScriptableRenderContext context)
+        {
+            var scope = new RenderScope(s_Cameras, s_Camera, Culling.PushRender());
+            context = Begin(cameras);
+            return scope;
+        }
+
+        internal readonly struct RenderScope : IDisposable
+        {
+            readonly List<Camera> m_PreviousCameras;
+            readonly Camera m_PreviousCamera;
+            readonly List<(Camera Camera, int Count)> m_PreviousEmitting;
+
+            internal RenderScope(List<Camera> previousCameras, Camera previousCamera, List<(Camera Camera, int Count)> previousEmitting)
+            {
+                m_PreviousCameras = previousCameras;
+                m_PreviousCamera = previousCamera;
+                m_PreviousEmitting = previousEmitting;
+            }
+
+            public void Dispose()
+            {
+                Culling.EndRender(m_PreviousEmitting);
+                s_Cameras = m_PreviousCameras;
+                s_Camera = m_PreviousCamera;
+            }
+        }
+
         /// <summary>The camera the last SetupCameraProperties set up.</summary>
         internal static Camera CurrentCamera => s_Camera;
 
@@ -1367,11 +1395,37 @@ namespace Unbound.Runtime
             return (camera.cameraType == CameraType.Preview ? 0 : 1) + camera.m_EmittedUI;
         }
 
-        /// <summary>Drops the emissions no culling took when a pipeline's render ends.</summary>
-        internal static void EndRender()
+        /// <summary>Saves any outer render's emitted UI state before a nested pipeline render.</summary>
+        internal static List<(Camera Camera, int Count)> PushRender()
+        {
+            if (s_Emitting.Count == 0) return null;
+            var saved = new List<(Camera, int)>(s_Emitting.Count);
+            foreach (var camera in s_Emitting)
+            {
+                saved.Add((camera, camera.m_EmittedUI));
+                camera.m_EmittedUI = 0;
+            }
+            s_Emitting.Clear();
+            return saved;
+        }
+
+        /// <summary>Drops the emissions no culling took when a pipeline's render ends, restoring
+        /// any outer render's emissions when nested.</summary>
+        internal static void EndRender(List<(Camera Camera, int Count)> restore = null)
         {
             foreach (var camera in s_Emitting) camera.m_EmittedUI = 0;
             s_Emitting.Clear();
+            if (restore != null)
+            {
+                foreach (var (camera, count) in restore)
+                {
+                    if (count > 0)
+                    {
+                        camera.m_EmittedUI = count;
+                        s_Emitting.Add(camera);
+                    }
+                }
+            }
         }
 
         static readonly List<Light> s_VisibleLights = new List<Light>();
