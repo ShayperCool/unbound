@@ -25,6 +25,22 @@ namespace UnityEditor
             return s.HasProceduralInstancingPass("ShaderUtil.HasProceduralInstancing");
         }
 
+        /// <summary>Whether a pass of the shader's active SubShader supports GPU instancing
+        /// (<c>#pragma multi_compile_instancing</c>, or a surface shader without <c>noinstancing</c>);
+        /// no shader: ArgumentNullException (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/materialeditorfields instancing.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal static bool HasInstancing(Shader s)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ShaderUtil.HasInstancing");
+                return default;
+            }
+            if (s == null) throw new ArgumentNullException(nameof(s));
+            return s.HasInstancingPass("ShaderUtil.HasInstancing");
+        }
+
         /// <summary>True, as the Unity 6000.0.71f1 Editor answers on the measured GPU (tests/projects/smallstubs).</summary>
         [Unbound.EditorFaithful("true on the measured Linux GPU Editor (tests/projects/smallstubs shader.hardwareSupportsRectRenderTexture); the macOS Metal Editor's answer is unmeasured")]
         public static bool hardwareSupportsRectRenderTexture => true;

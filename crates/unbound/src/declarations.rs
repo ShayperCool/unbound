@@ -83,13 +83,15 @@ impl Unknown {
 }
 
 /// A known empty choice list and opaque choices remain distinct in every provider reply.
-/// `procedural_instancing` is whether the pass's program declares procedural instancing (null:
-/// not known).
+/// `procedural_instancing` is whether the pass's program declares procedural instancing, and
+/// `instancing` is whether the pass enables GPU instancing (`#pragma multi_compile_instancing` or
+/// a surface shader without `noinstancing`; null: not known).
 fn pass_json(
     name: &str,
     tags: &[(String, String)],
     choices: Result<Vec<Vec<String>>, Unknown>,
     procedural_instancing: Option<bool>,
+    instancing: Option<bool>,
 ) -> Value {
     let (sets, reason, transient) = match choices {
         Ok(sets) => (Some(sets), String::new(), false),
@@ -97,11 +99,13 @@ fn pass_json(
     };
     json!({"name": name, "tags": tags_json(tags), "keyword_sets": sets,
         "keyword_sets_reason": reason, "keyword_sets_transient": transient,
-        "procedural_instancing": procedural_instancing})
+        "procedural_instancing": procedural_instancing, "instancing": instancing})
 }
 
 /// The keyword of a procedural instancing variant (`#pragma instancing_options procedural:...`).
 const PROCEDURAL_INSTANCING_KEYWORD: &str = "PROCEDURAL_INSTANCING_ON";
+/// The keyword of a GPU instancing variant (`#pragma multi_compile_instancing`).
+const INSTANCING_KEYWORD: &str = "INSTANCING_ON";
 
 /// Whether a program declares procedural instancing: `#pragma instancing_options` with a
 /// `procedural:<function>` option, what particle instancing needs (the built-in particle
@@ -122,6 +126,42 @@ fn procedural_instancing(code: &str) -> Option<bool> {
         }
     }
     Some(found)
+}
+
+/// Whether a program declares GPU instancing (`#pragma multi_compile_instancing`, or a surface
+/// shader without `noinstancing`, matching the Unity 6000.0.71f1 Editor,
+/// tests/projects/materialeditorfields instancing.*). An `#include_with_pragmas` without a direct
+/// instancing pragma leaves it unknown.
+fn instancing(code: &str, surface: bool) -> Option<bool> {
+    let mut saw_include_with_pragmas = false;
+    for line in code.lines() {
+        let Some(rest) = line.trim_start().strip_prefix('#') else {
+            continue;
+        };
+        let mut words = rest.split_whitespace();
+        match words.next() {
+            Some("include_with_pragmas") => saw_include_with_pragmas = true,
+            Some("pragma") if words.next() == Some("multi_compile_instancing") => {
+                return Some(true);
+            }
+            _ => {}
+        }
+    }
+    if surface {
+        if !surface_options(code).iter().any(|o| o == "noinstancing") {
+            return Some(true);
+        }
+        return if saw_include_with_pragmas {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    if saw_include_with_pragmas {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// The resource files' sizes and modification times when they were read: a change reads them
@@ -225,11 +265,15 @@ fn builtin_subshaders(builtin: &Builtin) -> Result<Vec<Value>, Unknown> {
         )));
     }
     // The serialized form names the shader's keywords, not each pass's pragmas: a shader whose
-    // keyword space has the procedural instancing keyword is taken to declare it in every pass.
+    // keyword space has the procedural/GPU instancing keyword is taken to declare it in every pass.
     let procedural = builtin
         .keywords
         .iter()
         .any(|k| k.name == PROCEDURAL_INSTANCING_KEYWORD);
+    let has_instancing = builtin
+        .keywords
+        .iter()
+        .any(|k| k.name == INSTANCING_KEYWORD);
     Ok(builtin
         .subshaders
         .iter()
@@ -237,7 +281,7 @@ fn builtin_subshaders(builtin: &Builtin) -> Result<Vec<Value>, Unknown> {
             json!({
                 "tags": tags_json(&sub.tags),
                 "passes": sub.passes.iter().map(|p| pass_json(&p.name, &p.tags,
-                    Err(Unknown::fixed("serialized built-in variant choices are not read")), Some(procedural))).collect::<Vec<_>>(),
+                    Err(Unknown::fixed("serialized built-in variant choices are not read")), Some(procedural), Some(has_instancing))).collect::<Vec<_>>(),
                 "lod": sub.lod,
                 // The serialized form does not say which devices a SubShader runs on; a built-in
                 // SubShader is taken as one the device runs, as the renderer does.
@@ -844,22 +888,23 @@ impl State {
                     runs = None;
                 }
                 if let Some(program) = pass.program.as_ref().filter(|p| p.surface) {
-                    if let Some(option) = surface_options(&program.code).first() {
+                    let options = surface_options(&program.code);
+                    if let Some(option) = options.iter().find(|o| o.as_str() != "noinstancing") {
                         return Err(Unknown::fixed(format!(
                             "surface shader option `{option}` is not measured"
                         )));
                     }
                     if !surface_done {
                         surface_done = true;
-                        for generated in unbound_shaders::keywords::surface_passes(
-                            &surface_options(&program.code),
-                        ) {
+                        let surface_instancing = instancing(&program.code, true);
+                        for generated in unbound_shaders::keywords::surface_passes(&options) {
                             let tags = one_tag("LightMode", generated.light_mode);
                             passes.push(pass_json(
                                 generated.name,
                                 &tags,
                                 Err(Unknown::fixed("surface variant choices are not read")),
                                 procedural_instancing(&program.code),
+                                surface_instancing,
                             ));
                         }
                     }
@@ -879,7 +924,18 @@ impl State {
                     (None, None) => Some(false),
                     (Some(_), _) => None,
                 };
-                passes.push(pass_json(&name, &tags, choices, procedural));
+                let pass_instancing = match (&pass.use_pass, &pass.program) {
+                    (None, Some(program)) => instancing(&program.code, false),
+                    (None, None) => Some(false),
+                    (Some(_), _) => None,
+                };
+                passes.push(pass_json(
+                    &name,
+                    &tags,
+                    choices,
+                    procedural,
+                    pass_instancing,
+                ));
             }
             out.push(json!({
                 "tags": tags_json(&canonical_tags(sub.tags.iter())),

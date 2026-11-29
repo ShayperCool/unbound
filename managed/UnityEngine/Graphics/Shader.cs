@@ -57,6 +57,8 @@ namespace UnityEngine
         /// asset type.</summary>
         internal string m_CustomEditor;
         internal readonly List<(string Editor, string Pipeline)> m_PipelineEditors = new List<(string, string)>();
+        /// <summary>Whether an in-memory shader created from source declares GPU instancing (null: unknown or not created from source).</summary>
+        internal bool? m_SourceInstancing;
 
         internal string customEditor
         {

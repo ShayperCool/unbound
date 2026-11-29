@@ -260,6 +260,33 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Whether a pass of the active SubShader declares GPU instancing
+        /// (<c>#pragma multi_compile_instancing</c>, or a surface shader without <c>noinstancing</c>),
+        /// for <paramref name="api"/> (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/materialeditorfields instancing.*).</summary>
+        internal bool HasInstancingPass(string api)
+        {
+            var decl = Unbound.Runtime.ShaderDeclarations.Of(this);
+            if (!decl.SubShadersKnown)
+            {
+                if (m_SourceInstancing.HasValue) return m_SourceInstancing.Value;
+                Unbound.Runtime.Stubs.Ignored(api + " of a shader Unbound cannot read", "answers false (its SubShaders are not known)");
+                return false;
+            }
+            var active = ActiveSubShader(api, "answers false");
+            if (active == null) return false;
+            bool unknown = false;
+            foreach (var inst in active.Instancing)
+            {
+                if (inst == true) return true;
+                unknown |= inst == null;
+            }
+            if (unknown)
+                Unbound.Runtime.Stubs.Ignored(api + " of a shader whose passes are not all read",
+                    "answers false for a pass Unbound cannot read (a UsePass, an include with pragmas, an older host)");
+            return false;
+        }
+
         /// <summary>
         /// The SubShader Shader.passCount, Shader.renderQueue and Material.GetTag without
         /// fallbacks answer from: the first of its own then its Fallback chain's SubShaders that

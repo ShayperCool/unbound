@@ -112,6 +112,7 @@ fn opaque_choices_keep_their_reason_and_retry_state() {
         &[],
         Err(Unknown::fixed("unreadable choices")),
         None,
+        None,
     );
     assert!(opaque["keyword_sets"].is_null());
     assert_eq!(opaque["keyword_sets_reason"], "unreadable choices");
@@ -121,15 +122,19 @@ fn opaque_choices_keep_their_reason_and_retry_state() {
         &[],
         Err(Unknown::transient("includes unavailable")),
         Some(true),
+        Some(true),
     );
     assert!(retry["keyword_sets"].is_null());
     assert_eq!(retry["keyword_sets_transient"], true);
-    let empty = pass_json("Empty", &[], Ok(Vec::new()), Some(false));
+    let empty = pass_json("Empty", &[], Ok(Vec::new()), Some(false), Some(false));
     assert_eq!(empty["keyword_sets"], json!([]));
-    // Whether the pass declares procedural instancing: unknown, yes, no.
+    // Whether the pass declares procedural / GPU instancing: unknown, yes, no.
     assert!(opaque["procedural_instancing"].is_null());
     assert_eq!(retry["procedural_instancing"], true);
     assert_eq!(empty["procedural_instancing"], false);
+    assert!(opaque["instancing"].is_null());
+    assert_eq!(retry["instancing"], true);
+    assert_eq!(empty["instancing"], false);
     assert_eq!(empty["keyword_sets_reason"], "");
     assert_eq!(empty["keyword_sets_transient"], false);
 }
@@ -1085,7 +1090,7 @@ fn unresolved_builtin_use_passes_are_unknown_not_tagless() {
     assert_eq!(resolved["subshaders_known"], true, "{resolved}");
     assert_eq!(
         resolved["subshaders"][0]["passes"][1],
-        json!({ "name": "Picking", "tags": [["LIGHTMODE", "Picking"]], "keyword_sets": null, "keyword_sets_reason": "serialized built-in variant choices are not read", "keyword_sets_transient": false, "procedural_instancing": false })
+        json!({ "name": "Picking", "tags": [["LIGHTMODE", "Picking"]], "keyword_sets": null, "keyword_sets_reason": "serialized built-in variant choices are not read", "keyword_sets_transient": false, "procedural_instancing": false, "instancing": false })
     );
 
     let unresolved = ask(&provider, "Tests/Unresolved");
@@ -1273,6 +1278,31 @@ fn procedural_instancing_is_read_from_the_instancing_options() {
     assert_eq!(
         procedural_instancing("#include_with_pragmas \"Inst.hlsl\"\n"),
         None
+    );
+}
+
+#[test]
+fn instancing_is_read_from_pragmas_and_surface_options() {
+    assert_eq!(
+        instancing("#pragma multi_compile_instancing\n", false),
+        Some(true)
+    );
+    assert_eq!(
+        instancing("#pragma instancing_options procedural:Setup\n", false),
+        Some(false)
+    );
+    assert_eq!(instancing("#pragma vertex vert\n", false), Some(false));
+    assert_eq!(
+        instancing("#include_with_pragmas \"Inst.hlsl\"\n", false),
+        None
+    );
+    assert_eq!(
+        instancing("#pragma surface surf Lambert\n", true),
+        Some(true)
+    );
+    assert_eq!(
+        instancing("#pragma surface surf Lambert noinstancing\n", true),
+        Some(false)
     );
 }
 
