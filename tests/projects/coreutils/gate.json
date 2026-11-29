@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/coreutils/run.py gate"
+  ],
+  "summary": "coreutils: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Core/CoreUtils.cs",
+    "managed/UnityEngine/Core/Events.cs",
+    "managed/UnityEngine/Editor/EditorTypes.cs",
+    "managed/UnityEngine/Editor/UnityEventTools.cs",
+    "managed/UnityEngine/Networking/UnityWebRequest.cs",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}

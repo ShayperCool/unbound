@@ -3655,6 +3655,12 @@
       "type": "UnityEngine.Analytics.AnalyticsSessionInfo"
     },
     {
+      "category": "struct",
+      "module": "UnityEngine.UnityAnalyticsCommonModule",
+      "status": "open-generic",
+      "type": "UnityEngine.Analytics.IAnalytic+DataList`1"
+    },
+    {
       "category": "component",
       "module": "UnityEngine.Physics2DModule",
       "status": "candidate",
@@ -8462,6 +8468,12 @@
     },
     {
       "category": "class",
+      "module": "UnityEngine.CoreModule",
+      "status": "static",
+      "type": "UnityEngine.Snapping"
+    },
+    {
+      "category": "class",
       "module": "UnityEngine.GameCenterModule",
       "status": "static",
       "type": "UnityEngine.Social"
@@ -8753,6 +8765,12 @@
       "module": "UnityEngine.TerrainModule",
       "status": "static",
       "type": "UnityEngine.TerrainUtils.TerrainUtility"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.CoreModule",
+      "status": "candidate",
+      "type": "UnityEngine.TestTools.ExcludeFromCoverageAttribute"
     },
     {
       "category": "class",
