@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
+using UnityEngine.Video;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -8,6 +10,27 @@ namespace UnityEngine.Tests
     {
         enum Cell { A = 1, B = 2, C = 5 }
         enum Small : byte { X = 1, Y = 7 }
+
+        class HexCollectionHolder : MonoBehaviour
+        {
+            public byte[] bytes;
+            public sbyte[] sbytes;
+            public bool[] bools;
+            public short[] shorts;
+            public ushort[] ushorts;
+            public int[] ints;
+            public uint[] uints;
+            public long[] longs;
+            public ulong[] ulongs;
+            public List<int> intList;
+            public Small[] smallEnums;
+            public Cell[] cellEnums;
+        }
+
+        sealed class NullResolver : IReferenceResolver
+        {
+            public Object Resolve(ObjectRef reference, Type expected) => null;
+        }
 
         [Fact]
         public void EnumsUseTheirUnderlyingSize()
@@ -73,6 +96,126 @@ namespace UnityEngine.Tests
             );
             var enumList = BuiltinReaders.HexArrayWithOps(enumNode, typeof(Small), v => (Small)(byte)v.AsInt());
             Assert.Equal(new object[] { Small.Y, Small.Y }, enumList);
+
+            // Out-of-bounds index op pads intermediate slots with default(T) and writes the target.
+            var oobNode = Map(
+                ("__unbound_hex", Scalar("0a000000")),
+                ("ops", Seq(
+                    Map(("index", Scalar("3")), ("value", Scalar("99")))
+                ))
+            );
+            var oobList = BuiltinReaders.HexArrayWithOps(oobNode, typeof(int), v => v.AsInt());
+            Assert.Equal(new object[] { 10, 0, 0, 99 }, oobList);
+        }
+
+        [Fact]
+        public void ReadFieldsHandlesHexOpLogsForAllPrimitiveWidthsAndLists()
+        {
+            var go = new GameObject("hex-collection-test");
+            try
+            {
+                var h = go.AddComponent<HexCollectionHolder>();
+                var body = Map(
+                    ("bytes", Map(("__unbound_hex", Scalar("0a14")), ("ops", Seq(Map(("size", Scalar("3"))), Map(("index", Scalar("2")), ("value", Scalar("30"))))))),
+                    ("sbytes", Map(("__unbound_hex", Scalar("fb")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("12"))))))),
+                    ("bools", Map(("__unbound_hex", Scalar("0100")), ("ops", Seq(Map(("size", Scalar("3"))), Map(("index", Scalar("2")), ("value", Scalar("1"))))))),
+                    ("shorts", Map(("__unbound_hex", Scalar("85ff")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("456"))))))),
+                    ("ushorts", Map(("__unbound_hex", Scalar("e803")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("2000"))))))),
+                    ("ints", Map(("__unbound_hex", Scalar("05df62fb")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("456875869"))))))),
+                    ("uints", Map(("__unbound_hex", Scalar("01000000")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("4000000000"))))))),
+                    ("longs", Map(("__unbound_hex", Scalar("ffffffffffffffff")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("5000000000"))))))),
+                    ("ulongs", Map(("__unbound_hex", Scalar("0100000000000000")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("9000000000"))))))),
+                    ("intList", Map(("__unbound_hex", Scalar("64000000c8000000")), ("ops", Seq(Map(("size", Scalar("3"))), Map(("index", Scalar("2")), ("value", Scalar("300"))))))),
+                    ("smallEnums", Map(("__unbound_hex", Scalar("01")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("7"))))))),
+                    ("cellEnums", Map(("__unbound_hex", Scalar("01000000")), ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("5")))))))
+                );
+                new YamlReader(new NullResolver()).ReadScriptObject(h, body);
+                Assert.Equal(new byte[] { 10, 20, 30 }, h.bytes);
+                Assert.Equal(new sbyte[] { -5, 12 }, h.sbytes);
+                Assert.Equal(new[] { true, false, true }, h.bools);
+                Assert.Equal(new short[] { -123, 456 }, h.shorts);
+                Assert.Equal(new ushort[] { 1000, 2000 }, h.ushorts);
+                Assert.Equal(new[] { -77406459, 456875869 }, h.ints);
+                Assert.Equal(new uint[] { 1u, 4000000000u }, h.uints);
+                Assert.Equal(new[] { -1L, 5000000000L }, h.longs);
+                Assert.Equal(new[] { 1UL, 9000000000UL }, h.ulongs);
+                Assert.Equal(new List<int> { 100, 200, 300 }, h.intList);
+                Assert.Equal(new[] { Small.X, Small.Y }, h.smallEnums);
+                Assert.Equal(new[] { Cell.A, Cell.C }, h.cellEnums);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void ClothReadIndicesSupportsHexOpLogAndSequence()
+        {
+            var go = new GameObject("cloth-hex-test");
+            try
+            {
+                var cloth = go.AddComponent<Cloth>();
+                var opLog = Map(
+                    ("m_SelfAndInterCollisionIndices", Map(
+                        ("__unbound_hex", Scalar("01000000")),
+                        ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("7")))))
+                    )),
+                    ("m_VirtualParticleIndices", Seq(Scalar("3"), Scalar("9")))
+                );
+                cloth.ReadSerialized(opLog, new NullResolver());
+                var selfIndices = new List<uint>();
+                cloth.GetSelfAndInterCollisionIndices(selfIndices);
+                Assert.Equal(new List<uint> { 1u, 7u }, selfIndices);
+                var virtIndices = new List<uint>();
+                cloth.GetVirtualParticleIndices(virtIndices);
+                Assert.Equal(new List<uint> { 3u, 9u }, virtIndices);
+            }
+            finally { Object.DestroyImmediate(go); }
+        }
+
+        [Fact]
+        public void VideoPlayerReadAudioTracksSupportsHexOpLogSequenceAndInvalidHexFallback()
+        {
+            var go = new GameObject("video-hex-test");
+            try
+            {
+                var vp = go.AddComponent<VideoPlayer>();
+                // Hex op log preserving track 0 while overriding track 1.
+                var opLog = Map(
+                    ("m_EnabledAudioTracks", Map(
+                        ("__unbound_hex", Scalar("01")),
+                        ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("0")))))
+                    )),
+                    ("m_DirectAudioMutes", Map(
+                        ("__unbound_hex", Scalar("00")),
+                        ("ops", Seq(Map(("size", Scalar("2"))), Map(("index", Scalar("1")), ("value", Scalar("1")))))
+                    ))
+                );
+                vp.ReadSerialized(opLog, new NullResolver());
+                Assert.True(vp.IsAudioTrackEnabled(0));
+                Assert.False(vp.IsAudioTrackEnabled(1));
+                Assert.False(vp.GetDirectAudioMute(0));
+                Assert.True(vp.GetDirectAudioMute(1));
+
+                // YKind.Seq form.
+                var seqBody = Map(
+                    ("m_EnabledAudioTracks", Seq(Scalar("0"), Scalar("1"))),
+                    ("m_DirectAudioMutes", Seq(Scalar("1"), Scalar("0")))
+                );
+                vp.ReadSerialized(seqBody, new NullResolver());
+                Assert.False(vp.IsAudioTrackEnabled(0));
+                Assert.True(vp.IsAudioTrackEnabled(1));
+                Assert.True(vp.GetDirectAudioMute(0));
+                Assert.False(vp.GetDirectAudioMute(1));
+
+                // Invalid hex preserves original defaults: enabled defaults true, mute defaults false.
+                var badHex = Map(
+                    ("m_EnabledAudioTracks", Scalar("ZZ")),
+                    ("m_DirectAudioMutes", Scalar("ZZ"))
+                );
+                vp.ReadSerialized(badHex, new NullResolver());
+                Assert.True(vp.IsAudioTrackEnabled(0));
+                Assert.False(vp.GetDirectAudioMute(0));
+            }
+            finally { Object.DestroyImmediate(go); }
         }
     }
 }

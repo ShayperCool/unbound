@@ -981,6 +981,9 @@ namespace Unbound.Runtime
                         if (size < list.Count) list.RemoveRange(size, list.Count - size);
                         else
                         {
+                            // Copy the last element on growth, matching unbound_scene::path::set for
+                            // YAML sequences (hand-trimmed overrides omitting an intermediate slot
+                            // after Array.size growth are unmeasured; the Editor writes them out).
                             object filler = list.Count > 0 ? list[list.Count - 1] : defaultValue;
                             while (list.Count < size) list.Add(filler);
                         }

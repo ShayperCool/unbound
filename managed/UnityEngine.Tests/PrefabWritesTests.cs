@@ -14,6 +14,7 @@ namespace UnityEngine.Tests
         public int count = 3;
         public string label = "plain";
         public List<string> words = new List<string>();
+        public int[] layers = new[] { 10, 20, 30 };
         public Transform link;
     }
 
@@ -472,6 +473,58 @@ namespace UnityEngine.Tests
             Assert.Equal("own", own.label);
             Assert.Contains("label: from asset", FileText());
             Assert.Throws<ArgumentException>(() => PrefabUtility.SavePrefabAsset(m_AssetPart));
+        }
+
+        [Fact]
+        public void ASavedPrefabAssetsHexArrayChangeReachesUnmodifiedInstancesAndPreservesShrunkOverrides()
+        {
+            var plain = Instance();
+            var shrunk = Instance();
+            var shrunkHolder = shrunk.GetComponent<PrefabTestHolder>();
+            shrunkHolder.layers = new[] { 10 };
+            PrefabUtility.RecordPrefabInstancePropertyModifications(shrunkHolder);
+
+            var shrunkEdited = Instance();
+            var shrunkEditedHolder = shrunkEdited.GetComponent<PrefabTestHolder>();
+            shrunkEditedHolder.layers = new[] { 77 };
+            PrefabUtility.RecordPrefabInstancePropertyModifications(shrunkEditedHolder);
+
+            var empty = Instance();
+            var emptyHolder = empty.GetComponent<PrefabTestHolder>();
+            emptyHolder.layers = Array.Empty<int>();
+            PrefabUtility.RecordPrefabInstancePropertyModifications(emptyHolder);
+
+            // 1. In-place edit on the prefab asset propagates to unmodified instance, updates
+            //    unoverridden element [0] on the size-only shrunk instance without re-expanding it,
+            //    and preserves both element and size overrides on shrunkEdited and empty.
+            var assetHolder = m_Asset.GetComponent<PrefabTestHolder>();
+            assetHolder.layers = new[] { 99, 20, 30 };
+            assetHolder.label = "merged";
+            PrefabUtility.SavePrefabAsset(m_Asset, out var saved);
+            Assert.True(saved);
+            Assert.Equal(new[] { 99, 20, 30 }, plain.GetComponent<PrefabTestHolder>().layers);
+            Assert.Equal("merged", plain.GetComponent<PrefabTestHolder>().label);
+            Assert.Equal(new[] { 99 }, shrunkHolder.layers);
+            Assert.Equal("merged", shrunkHolder.label);
+            Assert.Equal(new[] { 77 }, shrunkEditedHolder.layers);
+            Assert.Equal("merged", shrunkEditedHolder.label);
+            Assert.Empty(emptyHolder.layers);
+            Assert.Equal("merged", emptyHolder.label);
+
+            // 2. Growing and shrinking the prefab asset's packed-hex array also propagates cleanly.
+            assetHolder.layers = new[] { 99, 20, 30, 40 };
+            PrefabUtility.SavePrefabAsset(m_Asset, out saved);
+            Assert.True(saved);
+            Assert.Equal(new[] { 99, 20, 30, 40 }, plain.GetComponent<PrefabTestHolder>().layers);
+            Assert.Equal(new[] { 99 }, shrunkHolder.layers);
+            Assert.Equal(new[] { 77 }, shrunkEditedHolder.layers);
+
+            assetHolder.layers = new[] { 5, 6 };
+            PrefabUtility.SavePrefabAsset(m_Asset, out saved);
+            Assert.True(saved);
+            Assert.Equal(new[] { 5, 6 }, plain.GetComponent<PrefabTestHolder>().layers);
+            Assert.Equal(new[] { 5 }, shrunkHolder.layers);
+            Assert.Equal(new[] { 77 }, shrunkEditedHolder.layers);
         }
 
         /// <summary>A dirty prefab asset is written by SaveAssetIfDirty of any of its objects and

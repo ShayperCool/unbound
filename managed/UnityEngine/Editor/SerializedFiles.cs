@@ -637,9 +637,17 @@ namespace Unbound.Runtime
             /// <summary>Arrays of these are written as one hex string of the elements' little-endian
             /// bytes; arrays of floats, doubles and everything else as sequences (measured:
             /// tests/projects/scenesave).</summary>
-            static bool IsHexElement(Shape shape) =>
+            internal static bool IsHexElement(Shape shape) =>
                 shape is Shape.Bool or Shape.SByte or Shape.Byte or Shape.Short or Shape.UShort or Shape.Int
                     or Shape.UInt or Shape.Long or Shape.ULong or Shape.Char or Shape.Enum;
+
+            internal static string FormatHexElement(object value, Shape shape) => shape switch
+            {
+                Shape.Bool => (bool)value ? "1" : "0",
+                Shape.Char => ((int)(char)value).ToString(CultureInfo.InvariantCulture),
+                Shape.Enum => Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture),
+                _ => Convert.ToString(value, CultureInfo.InvariantCulture),
+            };
 
             static string Hex(IList list, Type elementType)
             {

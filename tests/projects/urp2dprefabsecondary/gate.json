@@ -11,6 +11,8 @@
     "managed/UnityEngine/Video/VideoPlayer.cs",
     "managed/UnityEngine/Editor/SerializedFiles.cs",
     "managed/UnityEngine/Editor/PrefabOverrides.cs",
+    "managed/UnityEngine/Editor/PrefabAssets.cs",
+    "managed/UnityEngine/Editor/PrefabInstances.cs",
     "managed/UnityEngine/Editor/TextureGenerator.cs",
     "managed/UnityEngine/Graphics/Sprite.cs",
     "tests/projects/urp2d/Assets/DefaultVolumeProfile.asset",
