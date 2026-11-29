@@ -60,6 +60,9 @@ namespace Unbound.Runtime
         /// <summary>A preview scene of the Editor's (a prefab's contents loaded for editing, or one
         /// EditorSceneManager.NewPreviewScene made): not listed by SceneManager.</summary>
         internal bool IsPreview;
+        /// <summary>The scene's culling mask (DefaultSceneCullingMask for normal scenes; an allocated
+        /// bit in 0..59 for preview scenes when allocated).</summary>
+        internal ulong CullingMask = UnityEditor.SceneManagement.SceneCullingMasks.DefaultSceneCullingMask;
         /// <summary>A scene EditorSceneManager.CreateSceneAsset builds to write a new scene file:
         /// its render settings name no skybox material (tests/projects/projectwindowutil
         /// create.scene).</summary>
@@ -74,6 +77,23 @@ namespace Unbound.Runtime
         internal static readonly List<SceneData> Loaded = new List<SceneData>();
         static int s_NextHandle = 2;
         static SceneData s_Active;
+        static ulong s_UsedPreviewMasks;
+        const int PreviewCullingMaskBitCount = 60;
+
+        static ulong AllocatePreviewCullingMask()
+        {
+            for (int bit = 0; bit < PreviewCullingMaskBitCount; bit++)
+            {
+                ulong mask = 1UL << bit;
+                if ((s_UsedPreviewMasks & mask) == 0)
+                {
+                    s_UsedPreviewMasks |= mask;
+                    return mask;
+                }
+            }
+            Debug.LogError("Maximum number of simultaneous preview scenes with allocated culling masks reached.");
+            return 0UL;
+        }
 
         /// <summary>The active scene: its RenderSettings are the ones in effect.</summary>
         internal static SceneData Active
@@ -103,12 +123,13 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A preview scene of the Editor's: loaded, in no list of loaded scenes.</summary>
-        internal static SceneData CreatePreview(string name, string path)
+        internal static SceneData CreatePreview(string name, string path, bool allocateSceneCullingMask = true)
         {
             var scene = Create(name, path, -1);
             scene.IsPreview = true;
             scene.IsLoaded = true;
             scene.LoadingState = Scene.LoadingState.Loaded;
+            scene.CullingMask = allocateSceneCullingMask ? AllocatePreviewCullingMask() : 0UL;
             return scene;
         }
 
@@ -158,6 +179,8 @@ namespace Unbound.Runtime
         {
             s_Scenes.Remove(scene.Handle.Value);
             Loaded.Remove(scene);
+            if (scene.IsPreview && scene.CullingMask != 0)
+                s_UsedPreviewMasks &= ~scene.CullingMask;
             LightProbes.SceneForgotten(scene.Handle.Value);
             // Also for scenes closed without an unload (leaving Play mode).
             SceneNavMesh.SceneUnloaded(scene.Handle.Value);

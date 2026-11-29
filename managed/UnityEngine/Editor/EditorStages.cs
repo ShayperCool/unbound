@@ -204,6 +204,7 @@ namespace UnityEditor.SceneManagement
         GameObject m_OpenedFromInstanceRoot;
         Stage m_ContextStage;
         Mode m_Mode;
+        int m_InitialSceneDirtyID;
         // A PrefabStage made with CreateInstance has no asset path: null (6000.0.71f1 Editor,
         // tests/projects/defaultstate); unmeasured releases keep "".
         string m_AssetPath = Unbound.Runtime.Compat.DefaultConstructorStateMeasured ? null : "";
@@ -230,6 +231,42 @@ namespace UnityEditor.SceneManagement
         internal override bool isValid => m_ContentsRoot != null && scene.IsValid() && m_ContentsRoot.scene == scene;
 
         internal override bool isAssetMissing => string.IsNullOrEmpty(m_AssetPath) || AssetDatabase.LoadMainAssetAtPath(m_AssetPath) == null;
+
+        internal override bool SupportsSaving() => true;
+
+        internal override bool hasUnsavedChanges => scene.IsValid() && scene.dirtyID != m_InitialSceneDirtyID;
+
+        public override ulong GetCombinedSceneCullingMaskForCamera()
+        {
+            if (m_Mode == Mode.InIsolation)
+                return GetSceneCullingMask();
+
+            if (m_Mode == Mode.InContext)
+            {
+                var stageHistory = StageNavigationManager.instance.stageHistory;
+                if (stageHistory.Count > 0 && ReferenceEquals(this, stageHistory[stageHistory.Count - 1]))
+                {
+                    ulong mask = GetSceneCullingMask();
+                    for (int i = stageHistory.Count - 2; i >= 0; i--)
+                    {
+                        var stage = stageHistory[i];
+                        if (stage != null)
+                        {
+                            mask |= stage.GetSceneCullingMask();
+                            if (stage is PrefabStage prefabStage && prefabStage.mode != Mode.InContext)
+                                break;
+                        }
+                    }
+                    mask &= ~SceneCullingMasks.MainStagePrefabInstanceObjectsOpenInPrefabMode;
+                    return mask;
+                }
+                Debug.LogError("We should only call GetOverrideSceneCullingMask() for the current stage");
+                return 0;
+            }
+
+            Debug.LogError("Unhandled PrefabStage.Mode");
+            return 0;
+        }
 
         internal override Stage GetContextStage() => m_ContextStage ?? this;
 
@@ -303,29 +340,49 @@ namespace UnityEditor.SceneManagement
             var relPath = SceneFiles.ProjectRelative(m_AssetPath);
             var file = PrefabAssets.FileAt(relPath);
             if (file == null) return false;
-            m_ContentsRoot = PrefabContents.Load(file, relPath, s => scene = s);
+            m_ContentsRoot = PrefabContents.Load(file, relPath, s => scene = s, scenePath: "");
             if (m_ContentsRoot == null) return false;
             if (!scene.IsValid()) scene = m_ContentsRoot.scene;
+            if (!isValid) return false;
+            m_InitialSceneDirtyID = scene.dirtyID;
             prefabStageOpened?.Invoke(this);
             return true;
         }
 
         protected override void OnCloseStage()
         {
-            if (isValid)
-                prefabStageClosing?.Invoke(this);
-            if (m_ContentsRoot != null && (!scene.IsValid() || m_ContentsRoot.scene != scene))
-                DestroyImmediate(m_ContentsRoot);
-            m_ContentsRoot = null;
-            m_OpenedFromInstanceObject = null;
-            m_OpenedFromInstanceRoot = null;
-            m_ContextStage = null;
-            m_AssetPath = null;
-            if (scene.IsValid())
+            try
             {
-                EditorSceneManager.ClosePreviewScene(scene);
-                scene = default;
+                if (isValid)
+                    prefabStageClosing?.Invoke(this);
             }
+            finally
+            {
+                if (m_ContentsRoot != null && (!scene.IsValid() || m_ContentsRoot.scene != scene))
+                    DestroyImmediate(m_ContentsRoot);
+                m_ContentsRoot = null;
+                m_OpenedFromInstanceObject = null;
+                m_OpenedFromInstanceRoot = null;
+                m_ContextStage = null;
+                m_AssetPath = null;
+                if (scene.IsValid())
+                {
+                    EditorSceneManager.ClosePreviewScene(scene);
+                    scene = default;
+                }
+            }
+        }
+
+        internal static void RemoveDomainDelegates(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            prefabStageOpened = StageNavigationManager.StripDelegate(prefabStageOpened, oldContext);
+            prefabStageClosing = StageNavigationManager.StripDelegate(prefabStageClosing, oldContext);
+            prefabSaving = StageNavigationManager.StripDelegate(prefabSaving, oldContext);
+            prefabSaved = StageNavigationManager.StripDelegate(prefabSaved, oldContext);
+            prefabStageDirtied = StageNavigationManager.StripDelegate(prefabStageDirtied, oldContext);
+            prefabStageSavedAsNewPrefab = StageNavigationManager.StripDelegate(prefabStageSavedAsNewPrefab, oldContext);
+            prefabStageReloaded = StageNavigationManager.StripDelegate(prefabStageReloaded, oldContext);
         }
 
         /// <summary>Whether the GameObject is the prefab's contents root or below it.</summary>
@@ -463,6 +520,8 @@ namespace UnityEditor.SceneManagement
         internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
+            RemoveDomainDelegates(oldContext);
+            PrefabStage.RemoveDomainDelegates(oldContext);
             var mgr = s_CreatedInstance;
             if (mgr != null && mgr.m_NavigationHistory != null && mgr.stageHistory.Count > 1)
             {
@@ -488,7 +547,7 @@ namespace UnityEditor.SceneManagement
             mgr.afterSuccessfullySwitchedToStage = StripDelegate(mgr.afterSuccessfullySwitchedToStage, oldContext);
         }
 
-        static T StripDelegate<T>(T current, System.Runtime.Loader.AssemblyLoadContext oldContext) where T : Delegate
+        internal static T StripDelegate<T>(T current, System.Runtime.Loader.AssemblyLoadContext oldContext) where T : Delegate
         {
             if (current == null) return null;
             Delegate kept = null;

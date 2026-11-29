@@ -38030,9 +38030,7 @@ namespace UnityEditor.SceneManagement
         [global::Unbound.Stub] internal static global::UnityEditor.SavedBool s_PatchAllOverriddenProperties;
         internal const global::UnityEngine.HideFlags kVisibleEnvironmentObjectHideFlags = (global::UnityEngine.HideFlags)60;
         internal const global::UnityEngine.HideFlags kNotVisibleEnvironmentObjectHideFlags = (global::UnityEngine.HideFlags)61;
-        [global::Unbound.Stub] public override ulong GetCombinedSceneCullingMaskForCamera() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.GetCombinedSceneCullingMaskForCamera"); return default; }
         [global::Unbound.Stub] internal override global::UnityEngine.Color GetBackgroundColor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.GetBackgroundColor"); return default; }
-        [global::Unbound.Stub] internal override bool SupportsSaving() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.SupportsSaving"); return default; }
         [global::Unbound.Stub] internal bool HasPatchedPropertyModificationsFor(global::UnityEngine.Object obj, string partialPropertyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.HasPatchedPropertyModificationsFor"); return default; }
         [global::Unbound.Stub] internal bool ContainsTransformPrefabPropertyPatchingFor(global::UnityEngine.GameObject[] gameObjects, string partialPropertyName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.ContainsTransformPrefabPropertyPatchingFor"); return default; }
         [global::Unbound.Stub] internal override void SyncSceneViewToStage(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.SyncSceneViewToStage"); }
@@ -38062,7 +38060,6 @@ namespace UnityEditor.SceneManagement
         internal bool analyticsDidUserModify { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.analyticsDidUserModify"); return default; } }
         internal bool analyticsDidUserSave { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.analyticsDidUserSave"); return default; } }
         internal override bool showOptionsButton { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.showOptionsButton"); return default; } }
-        internal override bool hasUnsavedChanges { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.hasUnsavedChanges"); return default; } }
         internal bool showingSavingLabel { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.showingSavingLabel"); return default; } }
         internal global::UnityEngine.Texture2D prefabFileIcon { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.prefabFileIcon"); return default; } }
         internal bool autoSave { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.autoSave"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.PrefabStage.autoSave"); } }

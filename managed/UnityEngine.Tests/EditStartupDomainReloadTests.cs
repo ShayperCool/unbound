@@ -1019,20 +1019,35 @@ public sealed class DomainReloadTestStage : PreviewSceneStage
             var alc = new System.Runtime.Loader.AssemblyLoadContext("PrefabStageReloadTestAlc", isCollectible: true);
             var weak = new WeakReference(alc, trackResurrection: true);
             var source = @"
+using System;
 using UnityEngine;
+using UnityEditor.SceneManagement;
 public sealed class DomainPrefabMarker : MonoBehaviour { }
+public static class DomainClosingListener
+{
+    public static int Calls;
+    public static void OnClosing(PrefabStage _)
+    {
+        Calls++;
+        throw new InvalidOperationException(""domain closing listener should have been stripped before stage teardown"");
+    }
+    public static void Subscribe() => PrefabStage.prefabStageClosing += OnClosing;
+}
 ";
             var bytes = CompileCollectibleAssembly("PrefabStageReloadTestAsm", source);
             using var ms = new MemoryStream(bytes);
             var asm = alc.LoadFromStream(ms);
             var markerType = asm.GetType("DomainPrefabMarker");
+            var listenerType = asm.GetType("DomainClosingListener");
 
             var stage = UnityEditor.SceneManagement.PrefabStageUtility.OpenPrefab(pfPath);
             Assert.NotNull(stage);
             stage.prefabContentsRoot.AddComponent(markerType);
+            listenerType.GetMethod("Subscribe").Invoke(null, null);
 
             typeof(EditStartupDomainReload).GetMethod("ClearDomainState", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { alc });
             EditStartupDomainReload.StripAllDomainDelegates(alc);
+            Assert.Equal(0, (int)listenerType.GetField("Calls").GetValue(null));
             ScriptMessages.ClearCache();
             alc.Unload();
             return weak;
