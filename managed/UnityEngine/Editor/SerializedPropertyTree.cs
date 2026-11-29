@@ -1639,9 +1639,13 @@ namespace Unbound.Runtime
         internal static string ManagedTypeName(Type type)
         {
             if (type == null) return "";
-            if (!type.ContainsGenericParameters && !type.HasElementType
-                && ManagedReferenceIds.TryTypeParts(type, out var cls, out var ns, out var asm))
-                return asm + " " + (ns.Length == 0 ? cls : ns + "." + cls);
+            if (!type.ContainsGenericParameters && !type.HasElementType)
+            {
+                if (ManagedReferenceIds.TryTypeParts(type, out var cls, out var ns, out var asm))
+                    return asm + " " + (ns.Length == 0 ? cls : ns + "." + cls);
+                Stubs.Ignored("SerializedProperty.managedReferenceFullTypename",
+                    $"falls back to .NET type name for '{type.FullName ?? type.Name}' because its Mono or Unity module assembly is not known");
+            }
             return type.Assembly.GetName().Name + " " + (type.FullName ?? type.Name).Replace('+', '/');
         }
     }

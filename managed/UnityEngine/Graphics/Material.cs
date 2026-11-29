@@ -413,10 +413,13 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>A copy; of a variant, a variant of the same parent with the same overrides and
-        /// locks (canonical variant.instance and variant.newFrom). It has every setting of the source,
-        /// its GI flags and double-sided GI too ("copying all properties", 6000.0), but not the names
-        /// set from script that its shader does not declare (<see cref="ForgetScriptNamesOutsideShader"/>).</summary>
+        /// <summary>A copy; of a variant, a variant of the same parent with the same overrides
+        /// (canonical variant.newFrom; <c>new Material(source)</c> does not copy property locks,
+        /// whereas <c>Object.Instantiate</c> via <see cref="CloneObject"/> does: canonical
+        /// variant.instance and tests/projects/scenesave material-variants copyOfA.lockBeforeParent).
+        /// It has every setting of the source, its GI flags and double-sided GI too ("copying all
+        /// properties", 6000.0), but not the names set from script that its shader does not declare
+        /// (<see cref="ForgetScriptNamesOutsideShader"/>).</summary>
         public Material(Material source) : this(source, measureProfilerAllocation: true) => ForgetScriptNamesOutsideShader();
 
         internal Material(Material source, bool measureProfilerAllocation, bool copyLocks = false)
@@ -872,7 +875,6 @@ namespace UnityEngine
                 var nextParent = value == this ? null : value;
                 if (oldParent == nextParent) return;
                 m_Parent = nextParent;
-                m_Sheet = null;
                 if (nextParent == null)
                 {
                     m_Own = null;
@@ -882,6 +884,8 @@ namespace UnityEngine
                     m_State.m_SerializedInstancing = m_EnableInstancing;
                     m_State.m_SerializedDoubleSidedGI = m_DoubleSidedGI;
                     m_State.m_SerializedGIFlags = m_GIFlags;
+                    // Keep any non-shader entries already in m_Sheet while filling shader properties.
+                    if (m_Sheet != null) TouchSheet(profileAccess: false, validateDeferred: false);
                 }
                 else if (oldParent == null)
                 {
@@ -892,9 +896,12 @@ namespace UnityEngine
                     if ((m_State.m_OwnSerialized & MaterialSerializedProperty.EnableInstancingVariants) == 0) m_State.m_SerializedInstancing = false;
                     if ((m_State.m_OwnSerialized & MaterialSerializedProperty.DoubleSidedGI) == 0) m_State.m_SerializedDoubleSidedGI = false;
                     if ((m_State.m_OwnSerialized & MaterialSerializedProperty.LightmapFlags) == 0) m_State.m_SerializedGIFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
-                    m_InheritQueue = m_InheritFlags = m_InheritKeywords = false;
+                    // Differences already flagged overridden queue/flags in m_OwnSerialized; unoverridden
+                    // ones inherit live from the parent (also across SerializedObject apply and reparent).
+                    m_InheritQueue = m_InheritFlags = true;
+                    m_InheritKeywords = false;
                 }
-                // Reparenting an existing variant keeps its override set and m_ModifiedSerializedProperties
+                // Reparenting an existing variant keeps its override set, m_Sheet, and m_ModifiedSerializedProperties
                 // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave material-variants).
                 m_InheritedVersion = -1;
                 MarkDirty();
@@ -2573,7 +2580,7 @@ namespace UnityEngine
                         m_Own.Add(Shader.PropertyToID(name));
                 var modified = (MaterialSerializedProperty)body.Long("m_ModifiedSerializedProperties");
                 m_State.m_OwnSerialized = modified;
-                m_InheritQueue = (modified & MaterialSerializedProperty.CustomRenderQueue) == 0 && m_CustomRenderQueue < 0;
+                m_InheritQueue = (modified & MaterialSerializedProperty.CustomRenderQueue) == 0;
                 m_InheritFlags = true;
                 bool ownKeywords = (body.Get("m_ValidKeywords")?.Count ?? 0) + (body.Get("m_InvalidKeywords")?.Count ?? 0) > 0;
                 m_InheritKeywords = !ownKeywords;

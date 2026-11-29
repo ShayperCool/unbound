@@ -65,12 +65,28 @@ namespace UnityEngine.Tests
 
         static bool ConfigureMonoFramework()
         {
-            var candidates = new[]
+            var candidates = new List<string>();
+            var envUnity = Environment.GetEnvironmentVariable("UNBOUND_UNITY");
+            if (!string.IsNullOrEmpty(envUnity))
             {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                    "Unity/Hub/Editor/6000.0.71f1/Editor/Data/MonoBleedingEdge/lib/mono/4.5"),
-                "/Applications/Unity/Hub/Editor/6000.0.71f1/Unity.app/Contents/MonoBleedingEdge/lib/mono/4.5",
-            };
+                candidates.Add(Path.Combine(envUnity, "Data/MonoBleedingEdge/lib/mono/4.5"));
+                candidates.Add(Path.Combine(envUnity, "Contents/MonoBleedingEdge/lib/mono/4.5"));
+            }
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            candidates.Add(Path.Combine(home, "Unity/Hub/Editor/6000.0.71f1/Editor/Data/MonoBleedingEdge/lib/mono/4.5"));
+            candidates.Add("/Applications/Unity/Hub/Editor/6000.0.71f1/Unity.app/Contents/MonoBleedingEdge/lib/mono/4.5");
+            var xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+            var editorsDir = Path.Combine(string.IsNullOrEmpty(xdg) ? Path.Combine(home, ".cache") : xdg, "unbound", "editors");
+            if (Directory.Exists(editorsDir))
+            {
+                foreach (var entry in Directory.GetDirectories(editorsDir))
+                {
+                    candidates.Add(Path.Combine(entry, "Editor/Data/MonoBleedingEdge/lib/mono/4.5"));
+                    candidates.Add(Path.Combine(entry, "Unity.app/Contents/MonoBleedingEdge/lib/mono/4.5"));
+                    candidates.Add(Path.Combine(entry, "Data/MonoBleedingEdge/lib/mono/4.5"));
+                    candidates.Add(Path.Combine(entry, "Contents/MonoBleedingEdge/lib/mono/4.5"));
+                }
+            }
             foreach (var dir in candidates)
             {
                 if (File.Exists(Path.Combine(dir, "mscorlib.dll")))
@@ -217,9 +233,41 @@ namespace UnityEngine.Tests
             // Open generic and element top-level types are refused loudly.
             Assert.Throws<NotSupportedException>(() => ManagedReferenceIds.TypeText(typeof(TypeTextBox<>)));
             Assert.Throws<NotSupportedException>(() => ManagedReferenceIds.TypeText(typeof(int[])));
+            // System.Object resolves to mscorlib even without FrameworkDir configured.
+            Assert.Equal("mscorlib System.Object", SerializedTree.ManagedTypeName(typeof(object)));
+            Assert.Equal("{class: 'TypeTextBox`1[[System.Object, mscorlib]]', ns: UnityEngine.Tests, asm: " + Assembly + "}",
+                ManagedReferenceIds.TypeText(typeof(TypeTextBox<object>)));
+
+            // ManagedTypeName reports loudly via Stubs.Ignored when falling back on a closed unmapped type.
+            Stubs.Forget("SerializedProperty.managedReferenceFullTypename");
+            var prev = Debug.unityLogger.logHandler;
+            var capture = new WarningCapture();
+            try
+            {
+                Debug.unityLogger.logHandler = capture;
+                var fallback = SerializedTree.ManagedTypeName(typeof(TypeTextBox<HashSet<int>>));
+                Assert.Contains("TypeTextBox`1", fallback);
+                Assert.Contains(capture.Warnings, w => w.Contains("SerializedProperty.managedReferenceFullTypename"));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prev;
+                Stubs.Forget("SerializedProperty.managedReferenceFullTypename");
+            }
+
             // A plain class is written as before.
             Assert.Equal("{class: ManagedReferenceTypeTextTests, ns: UnityEngine.Tests, asm: " + Assembly + "}",
                 ManagedReferenceIds.TypeText(typeof(ManagedReferenceTypeTextTests)));
+        }
+
+        sealed class WarningCapture : ILogHandler
+        {
+            public readonly List<string> Warnings = new List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Warning) Warnings.Add(string.Format(format, args));
+            }
+            public void LogException(Exception exception, Object context) { }
         }
     }
 }
