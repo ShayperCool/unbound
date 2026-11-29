@@ -613,8 +613,26 @@ namespace Unbound.Runtime
                 if (id == 0 || !docs.TryGetValue(id, out var doc)) return now;
                 var body = doc.Body.Clone();
                 Rename(body, file, refs);
-                foreach (var (path, value) in PrefabValues.Flatten(body))
-                    if (now.ContainsKey(path)) now[path] = value;
+                if (source is MonoBehaviour) PrefabValues.ExpandHexFields(body, source.GetType());
+                var disk = PrefabValues.Flatten(body);
+                var replacedArrays = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var (path, _) in disk)
+                    if (path.EndsWith(".Array.size", StringComparison.Ordinal) && now.ContainsKey(path))
+                        replacedArrays.Add(path.Substring(0, path.Length - "size".Length));
+                if (replacedArrays.Count > 0)
+                {
+                    var stale = new List<string>();
+                    foreach (var k in now.Keys)
+                        foreach (var prefix in replacedArrays)
+                            if (k.StartsWith(prefix, StringComparison.Ordinal)) { stale.Add(k); break; }
+                    foreach (var k in stale) now.Remove(k);
+                }
+                foreach (var (path, value) in disk)
+                {
+                    if (now.ContainsKey(path)) { now[path] = value; continue; }
+                    foreach (var prefix in replacedArrays)
+                        if (path.StartsWith(prefix, StringComparison.Ordinal)) { now[path] = value; break; }
+                }
                 return now;
             };
         }

@@ -95,6 +95,49 @@ namespace Unbound.Runtime
             return YText.Map();
         }
 
+        /// <summary>Expands packed-hex primitive/enum array scalars inside a serialized
+        /// <see cref="MonoBehaviour"/> document into YAML sequences matching
+        /// <see cref="Fields(Object, Func{Object, Object}, ValueReferences)"/>.</summary>
+        internal static void ExpandHexFields(YText body, Type type)
+        {
+            if (body == null || body.Kind != YKind.Map || type == null) return;
+            foreach (var member in SerializationRules.Members(type))
+            {
+                int idx = -1;
+                for (int i = 0; i < body.Keys.Count; i++)
+                    if (YText.UnquoteKey(body.Keys[i]) == member.Name) { idx = i; break; }
+                if (idx < 0) continue;
+                var v = body.Values[idx];
+                if (member.Shape == Shape.Array || member.Shape == Shape.List)
+                {
+                    if (UnityYamlWriter.Writer.IsHexElement(member.ElementShape) && v.Kind == YKind.Scalar)
+                    {
+                        var hex = (v.Text ?? "").Trim();
+                        var seq = YText.Seq();
+                        if (hex.Length > 0 && (hex.Length & 1) == 0)
+                        {
+                            try
+                            {
+                                var decoded = BuiltinReaders.HexArray(hex, member.ElementType);
+                                for (int i = 0; i < decoded.Count; i++)
+                                    seq.Items.Add(YText.Scalar(UnityYamlWriter.Writer.FormatHexElement(decoded[i], member.ElementShape)));
+                            }
+                            catch (FormatException) { continue; }
+                        }
+                        body.Values[idx] = seq;
+                    }
+                    else if (SerializationRules.IsComposite(member.ElementShape) && v.Kind == YKind.Seq)
+                    {
+                        foreach (var item in v.Items) ExpandHexFields(item, member.ElementType);
+                    }
+                }
+                else if (SerializationRules.IsComposite(member.Shape) && v.Kind == YKind.Map)
+                {
+                    ExpandHexFields(v, member.Field.FieldType);
+                }
+            }
+        }
+
         /// <summary>The values of a body by property path; references stay whole maps.</summary>
         internal static List<(string Path, YText Value)> Flatten(YText body)
         {

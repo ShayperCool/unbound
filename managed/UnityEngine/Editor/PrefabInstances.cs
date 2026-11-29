@@ -344,6 +344,22 @@ namespace Unbound.Runtime
                 var values = PrefabValues.Flatten(PrefabValues.Fields(source, ToInstance, refs));
                 if (snapshot.Values.TryGetValue(o, out var overrides))
                 {
+                    foreach (var (path, value) in overrides)
+                    {
+                        if (!path.EndsWith(".Array.size", StringComparison.Ordinal)) continue;
+                        if (!int.TryParse(value.Text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int newSize) || newSize < 0) continue;
+                        string dataPrefix = path.Substring(0, path.Length - "size".Length) + "data[";
+                        for (int i = values.Count - 1; i >= 0; i--)
+                        {
+                            var p = values[i].Path;
+                            if (!p.StartsWith(dataPrefix, StringComparison.Ordinal)) continue;
+                            int close = p.IndexOf(']', dataPrefix.Length);
+                            if (close > dataPrefix.Length
+                                && int.TryParse(p.AsSpan(dataPrefix.Length, close - dataPrefix.Length), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int elemIdx)
+                                && elemIdx >= newSize)
+                                values.RemoveAt(i);
+                        }
+                    }
                     var at = new Dictionary<string, int>(StringComparer.Ordinal);
                     for (int i = 0; i < values.Count; i++) at[values[i].Path] = i;
                     foreach (var (path, value) in overrides)

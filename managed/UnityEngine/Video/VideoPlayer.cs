@@ -1017,13 +1017,13 @@ namespace UnityEngine.Video
         {
             var targets = body.Get("m_TargetAudioSources")?.Seq().ToList() ?? new List<YNode>();
             var volumes = body.Get("m_DirectAudioVolumes")?.Seq().ToList() ?? new List<YNode>();
-            bool[] ReadFlags(string key)
+            bool[] ReadFlags(string key, bool fallback)
             {
                 var node = body.Get(key);
                 if (node == null) return Array.Empty<bool>();
                 if (BuiltinReaders.IsHexOpLog(node))
                 {
-                    var values = BuiltinReaders.HexArrayWithOps(node, typeof(bool), v => v.AsBool());
+                    var values = BuiltinReaders.HexArrayWithOps(node, typeof(bool), v => v.AsBool(fallback));
                     var arr = new bool[values.Count];
                     for (int i = 0; i < values.Count; i++) arr[i] = (bool)values[i];
                     return arr;
@@ -1032,17 +1032,17 @@ namespace UnityEngine.Video
                 {
                     var items = node.Items;
                     var arr = new bool[items.Length];
-                    for (int i = 0; i < items.Length; i++) arr[i] = items[i].AsBool();
+                    for (int i = 0; i < items.Length; i++) arr[i] = items[i].AsBool(fallback);
                     return arr;
                 }
                 var hex = node.AsString();
                 var res = new bool[hex.Length / 2];
                 for (int i = 0; i < res.Length; i++)
-                    res[i] = byte.TryParse(hex.AsSpan(2 * i, 2), System.Globalization.NumberStyles.HexNumber, null, out var b) && b != 0;
+                    res[i] = byte.TryParse(hex.AsSpan(2 * i, 2), System.Globalization.NumberStyles.HexNumber, null, out var b) ? b != 0 : fallback;
                 return res;
             }
-            var enabledFlags = ReadFlags("m_EnabledAudioTracks");
-            var muteFlags = ReadFlags("m_DirectAudioMutes");
+            var enabledFlags = ReadFlags("m_EnabledAudioTracks", true);
+            var muteFlags = ReadFlags("m_DirectAudioMutes", false);
             int count = Math.Max(Math.Max(targets.Count, volumes.Count), Math.Max(enabledFlags.Length, muteFlags.Length));
             m_Tracks.Clear();
             for (int i = 0; i < count; i++)
