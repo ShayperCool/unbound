@@ -9,6 +9,7 @@
     "managed/UnityEngine/Editor/SerializedObject.cs",
     "managed/UnityEngine/Editor/SerializedPropertyTree.cs",
     "managed/UnityEngine/UIElements/Core/VisualElement.cs",
+    "managed/UnityEngine/UIElements/Assets/UiAssets.cs",
     "managed/UnityEngine/UIElements/Editor/DropdownOptionListItem.cs",
     "tests/projects/analyticssession/ProjectSettings/",
     "tests/projects/imguiskin/Assets/Scenes/",

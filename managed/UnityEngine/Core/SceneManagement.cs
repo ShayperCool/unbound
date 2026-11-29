@@ -931,23 +931,39 @@ namespace UnityEngine.SceneManagement
         {
             if (string.IsNullOrEmpty(path)) return false;
             var normalized = Unbound.Runtime.SceneFiles.ProjectRelative(path).Replace('\\', '/');
-            if (System.IO.File.Exists(System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, normalized)))
-                return true;
+            if (!normalized.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
+                return false;
+            if (!string.IsNullOrEmpty(UnityEngine.ProjectInfo.ProjectPath))
+            {
+                var inProject = System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, normalized);
+                if (System.IO.File.Exists(inProject)) return true;
+            }
             var physical = UnityEditor.FileUtil.GetPhysicalPath(normalized);
-            if (!string.IsNullOrEmpty(physical) && System.IO.File.Exists(physical))
+            if (!string.IsNullOrEmpty(physical) && System.IO.Path.IsPathRooted(physical) && System.IO.File.Exists(physical))
                 return true;
             if (!Unbound.Runtime.Native.IsReady) return false;
-            try { return Unbound.Runtime.AssetDatabaseRuntime.InfoByPath(normalized) != null; }
+            try
+            {
+                var info = Unbound.Runtime.AssetDatabaseRuntime.InfoByPath(normalized);
+                return info != null && !string.Equals(info.Kind, "folder", StringComparison.OrdinalIgnoreCase);
+            }
             catch (Exception) { return false; }
         }
 
         internal static void ClearLoadedForSetup()
         {
-            foreach (var other in SceneRegistry.Loaded.ToArray())
+            bool outer = t_EditorOpen;
+            t_EditorOpen |= !EditorSession.IsPlaying;
+            try
             {
-                if (other.IsLoaded) UnloadNow(other);
-                else SceneRegistry.Forget(other);
+                foreach (var other in SceneRegistry.Loaded.ToArray())
+                {
+                    if (other.IsLoaded) UnloadNow(other, keepDontSave: true);
+                    else SceneRegistry.Forget(other);
+                }
             }
+            finally { t_EditorOpen = outer; }
+            Resources.UnloadUnusedAssetsInternal();
         }
 
         /// <summary>EditorSceneManager.OpenScene(..., OpenSceneMode.AdditiveWithoutLoading): registers

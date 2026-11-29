@@ -1661,14 +1661,14 @@ namespace UnityEditor
                 if (n.PropertyType == SerializedPropertyType.ExposedReference)
                 {
                     if (value != null && value is not Object)
-                        throw new ArgumentException($"Cannot assign a value of type '{value.GetType()}' to property '{n.Path}' of type '{typeof(Object)}'.");
+                        throw new InvalidCastException($"The value passed to boxedValue on \"{n.Path}\" cannot be cast to expected propertyType {n.PropertyType}.");
                     exposedReferenceValue = value as Object;
                     return;
                 }
                 if (n.Shape == Shape.PropertyName)
                 {
                     if (value != null && value is not string)
-                        throw new ArgumentException($"Cannot assign a value of type '{value.GetType()}' to property '{n.Path}' of type '{typeof(string)}'.");
+                        throw new InvalidCastException($"The value passed to boxedValue on \"{n.Path}\" cannot be cast to expected propertyType {n.PropertyType}.");
                     stringValue = value as string;
                     return;
                 }

@@ -16,7 +16,11 @@
 {"k":"esm.move.invalidDstAfter","v":"OrderD(u),OrderC,OrderB,OrderA"}
 {"k":"esm.unloaded.dup","v":"True|loaded=False|scenes=OrderD(u),OrderC,OrderB,OrderA|cb=opening:OrderD:AdditiveWithoutLoading;opened:OrderD:AdditiveWithoutLoading"}
 {"k":"esm.unloaded.missing","v":"ERR:ArgumentException|cb="}
+{"k":"esm.unloaded.nonScene","v":"ERR:ArgumentException|cb="}
+{"k":"esm.unloaded.folder","v":"ERR:ArgumentException|cb="}
 {"k":"esm.unloaded.loadInPlace","v":"True|loaded=True|scenes=OrderD,OrderC,OrderB,OrderA|cb=opening:OrderD:Additive;opened:OrderD:Additive"}
+{"k":"esm.unloaded.markDirty","v":"False|dirty=False"}
+{"k":"esm.unloaded.markAllDirty","v":"unl=False|loaded=True"}
 {"k":"esm.unloaded.closeLastLoaded","v":"False|active=OrderA|activeLoaded=True|scenes=OrderD(u),OrderA"}
 {"k":"esm.unloaded.restoreSetup","v":"OrderD(u),OrderA|active=OrderA"}
 {"k":"sp.exp.type","v":"ExposedReference"}
@@ -42,6 +46,8 @@
 {"k":"sp.exp.boxedSetNull","v":"null"}
 {"k":"sp.exp.nameBoxedType","v":"String"}
 {"k":"sp.exp.nameBoxedSet","v":"custom-boxed-name"}
+{"k":"sp.exp.boxedWrongType","v":"ERR:InvalidCastException"}
+{"k":"sp.exp.nameBoxedWrongType","v":"ERR:InvalidCastException"}
 {"k":"sp.exp.defaultFallback","v":"DefaultGo"}
 {"k":"sp.exp.noCtx.get","v":"DefaultGo"}
 {"k":"sp.exp.noCtx.setImmediate","v":"Target1|dirty=False"}

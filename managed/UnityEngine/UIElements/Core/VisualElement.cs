@@ -857,6 +857,7 @@ namespace UnityEngine.UIElements
 
         internal void AddStyleSheetPath(string sheetPath)
         {
+            if (sheetPath == null) throw new ArgumentNullException(nameof(sheetPath));
             var sheet = UiResources.Load(sheetPath, typeof(StyleSheet), computedValues.dpiScaling) as StyleSheet;
             if (sheet == null)
             {
