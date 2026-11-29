@@ -78,19 +78,23 @@ const DIRECTIONAL_RADIUS: f32 = 5.0;
 
 /// The directional image of a lightmap: per texel the direct and indirect directions (as
 /// [`super::directional::Toward::encode`] gives them) blended by each one's length times its
-/// light's luminance; filled where the light does not stand and `padding` rings out, then
-/// every other texel from halved images. Where the lightmap is filtered, `filtered` is its
-/// direct light and indirect and sky's light as processed ([`composite::Composed::parts`])
-/// and how its images are processed: the light weighs the directions as processed, and the
-/// image is filtered before it is filled; where it is not filtered and has ambient occlusion,
-/// `occlusion` is each texel's factor of its direct and of its indirect light, which the
-/// directions are weighed by. 32-bit floats, before stitching and rounding.
+/// light's luminance (the indirect luminance further multiplied by `indirect_scale`, as in the
+/// Unity 6000.0.71f1 Editor, tests/projects/bakedbuffers `IntensityDirectional*`); filled where
+/// the light does not stand and `padding` rings out, then every other texel from halved images.
+/// Where the lightmap is filtered, `filtered` is its direct light and indirect and sky's light as
+/// processed ([`composite::Composed::parts`]) and how its images are processed: the light weighs
+/// the directions as processed, and the image is filtered before it is filled; where it is not
+/// filtered and has ambient occlusion, `occlusion` is each texel's factor of its direct and of
+/// its indirect light, which the directions are weighed by. 32-bit floats, before stitching and
+/// rounding.
+#[allow(clippy::too_many_arguments)]
 pub fn directional(
     b: &Buffers,
     toward_direct: &[[f32; 4]],
     toward_indirect: Option<&[[f32; 4]]>,
     backface_tolerance: f32,
     padding: u32,
+    indirect_scale: f32,
     filtered: Option<(&[Vec<[f32; 4]>; 2], &Post)>,
     occlusion: Option<&[Vec<f32>; 2]>,
 ) -> Result<Vec<[f32; 4]>> {
@@ -108,7 +112,7 @@ pub fn directional(
                 .map(|k| {
                     let mut t = indirect_raw[k];
                     for c in 0..3 {
-                        t[c] = environment[k][c] + t[c];
+                        t[c] = t[c] * indirect_scale + environment[k][c] * indirect_scale;
                     }
                     t[3] = indirect_marks[k];
                     t
@@ -137,7 +141,11 @@ pub fn directional(
             }
             let lum = |c: [f32; 4]| lanes(std::array::from_fn(|n| c[n] * LUMINANCE[n]));
             let (ld, li) = (lengths(dd), lengths(di));
-            let (md, mi) = (lum(d[k]), lum(i[k]));
+            let md = lum(d[k]);
+            // Measured on Unity 6000.0.71f1 (tests/projects/bakedbuffers `IntensityDirectional*`):
+            // indirect light's luminance weight is multiplied by `indirect_scale` again on top of
+            // the already-scaled indirect buffer.
+            let mi = lum(i[k]).map(|v| v * indirect_scale);
             std::array::from_fn(|n| {
                 let wd = ld[n] * md[n];
                 let wi = li[n] * mi[n];
@@ -318,12 +326,71 @@ mod tests {
         // Directions of equal lengths.
         let dd = [1.0, 0.5, 0.5, 1.0];
         let di = [0.5, 1.0, 0.5, 0.0];
-        let out = directional(&b, &[dd; 4], Some(&[di; 4]), 0.9, 0, None, None).unwrap();
+        let out = directional(&b, &[dd; 4], Some(&[di; 4]), 0.9, 0, 1.0, None, None).unwrap();
         assert_eq!(out[0], dd);
         // (No light either way: the indirect direction.)
         assert_eq!(out[1], di);
         assert_eq!(out[2], [0.75, 0.75, 0.5, 0.5]);
         assert_eq!(out[3], di);
+    }
+
+    /// With an Indirect Intensity other than 1 (tests/projects/bakedbuffers
+    /// `IntensityDirectional*`), indirect light is multiplied by it and the directional blend's
+    /// indirect luminance weight is multiplied by it again: equal raw direct and indirect light
+    /// with Indirect Intensity 2 gives direct weight 1 against indirect weight 4 (t = 1/5).
+    #[test]
+    fn indirect_intensity_weighs_the_directions_twice() {
+        let used = [true; 4];
+        let light = [1.0, 1.0, 1.0, 1.0];
+        let b = Buffers {
+            width: 4,
+            height: 1,
+            used: &used,
+            validity: None,
+            direct: &[light; 4],
+            indirect: Some(&[light; 4]),
+            environment: None,
+        };
+        let dd = [1.0, 0.5, 0.5, 1.0];
+        let di = [0.5, 1.0, 0.5, 0.0];
+        let t = 1.0 / 5.0;
+        let want = [0.5 * t + 0.5, 1.0 - 0.5 * t, 0.5, t];
+        // Unfiltered: indirect scaled by 2, luminance multiplied by 2 again.
+        let out = directional(&b, &[dd; 4], Some(&[di; 4]), 0.9, 0, 2.0, None, None).unwrap();
+        assert!(
+            out[0].iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6),
+            "{:?}",
+            out[0]
+        );
+        // Filtered: processed indirect part is already scaled by 2, luminance multiplied by 2 again.
+        let charts = [0, 1, 2, 3];
+        let post = Post {
+            width: 4,
+            height: 1,
+            charts: &charts,
+            normals: None,
+            denoiser: None,
+        };
+        let parts = [vec![light; 4], vec![[2.0, 2.0, 2.0, 1.0]; 4]];
+        let filtered = directional(
+            &b,
+            &[dd; 4],
+            Some(&[di; 4]),
+            0.9,
+            0,
+            2.0,
+            Some((&parts, &post)),
+            None,
+        )
+        .unwrap();
+        assert!(
+            filtered[0]
+                .iter()
+                .zip(&want)
+                .all(|(a, b)| (a - b).abs() < 1e-6),
+            "{:?}",
+            filtered[0]
+        );
     }
 
     /// Unfiltered with ambient occlusion, the directions are weighed by the light multiplied by
@@ -345,7 +412,17 @@ mod tests {
         let dd = [1.0, 0.5, 0.5, 1.0];
         let di = [0.5, 1.0, 0.5, 0.0];
         let factors = [vec![1.0; 4], vec![0.5; 4]];
-        let out = directional(&b, &[dd; 4], Some(&[di; 4]), 0.9, 0, None, Some(&factors)).unwrap();
+        let out = directional(
+            &b,
+            &[dd; 4],
+            Some(&[di; 4]),
+            0.9,
+            0,
+            1.0,
+            None,
+            Some(&factors),
+        )
+        .unwrap();
         let t = 2.0 / 3.0;
         let want = [0.5 * t + 0.5, 1.0 - 0.5 * t, 0.5, t];
         assert!(
@@ -383,7 +460,7 @@ mod tests {
         };
         let dd = [1.0, 0.5, 0.5, 1.0];
         let di = [0.5, 1.0, 0.5, 0.0];
-        let raw = directional(&b, &[dd; 4], Some(&[di; 4]), 0.9, 0, None, None).unwrap();
+        let raw = directional(&b, &[dd; 4], Some(&[di; 4]), 0.9, 0, 1.0, None, None).unwrap();
         assert!(raw.iter().all(|t| *t == dd), "{raw:?}");
         let parts = [vec![dark; 4], vec![light; 4]];
         let out = directional(
@@ -392,6 +469,7 @@ mod tests {
             Some(&[di; 4]),
             0.9,
             0,
+            1.0,
             Some((&parts, &post)),
             None,
         )
@@ -419,7 +497,7 @@ mod tests {
         };
         let dd = [1.0, 0.5, 0.5, 1.0];
         let di = [0.5, 1.0, 0.5, 0.0];
-        let out = directional(&b, &[dd; 4], Some(&[di; 4]), 0.9, 0, None, None).unwrap();
+        let out = directional(&b, &[dd; 4], Some(&[di; 4]), 0.9, 0, 1.0, None, None).unwrap();
         assert_eq!(out[0], [0.75, 0.75, 0.5, 0.5]);
         assert_eq!(out[1], dd);
     }

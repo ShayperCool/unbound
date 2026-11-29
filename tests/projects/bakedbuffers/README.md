@@ -263,22 +263,33 @@ from their first surface on whatever the Min Bounces.
   lightmaps; each written image is imported with the texture compression CompressedLQ,
   Compressed or CompressedHQ (its `.meta`; the textures' formats are the texture importer's).
 - `IntensityTwice`, `IntensityHalf` (the scene of `Probes`), `IntensityAuto` (the coloured scene
-  under the sun, the Auto filtering): Indirect Intensity 2, 0.5 and 2. The buffers are those of
-  an Indirect Intensity of 1; the lightmap's indirect and sky's light is multiplied by it (the
-  scenes cannot tell before the denoiser and Gaussian filters from after: both commute with the
-  factor), and the light probes' indirect light before the direct and indirect light are summed
-  and Remove Ringing takes the sum (`lightingData.json`).
-- `AoOn`, `AoExponents`, `AoInfinite`, `AoFiltered`, `AoAuto`, `AoDirectional` (4, 128): the
+  under the sun, the Auto filtering), `IntensityDirectional`, `IntensityDirectionalAuto`,
+  `IntensityShadowmask`, `IntensitySubtractive`, `IntensityAtrous` (the coloured scene with
+  Indirect Intensity 2: directional lightmaps unfiltered and under Auto filtering; Shadowmask and
+  Subtractive Lighting Modes under mixed and baked lights; and Advanced filtering with an indirect
+  A-Trous filter of position sigma 1.5): Indirect Intensity 2, 0.5 and 2. The buffers are those of
+  an Indirect Intensity of 1; the lightmap's indirect and sky's light is multiplied by it before
+  filtering (including A-Trous), the directional lightmap weights indirect directionality by the
+  indirect light's luminance times `indirectScale` again, and the light probes' indirect light is
+  multiplied before the direct and indirect light are summed and Remove Ringing takes the sum
+  (`lightingData.json`).
+- `AoOn`, `AoExponents`, `AoInfinite`, `AoFiltered`, `AoAuto`, `AoDirectional`, `AoAtrous`,
+  `AoOidn`, `AoOidnDefaultDirect`, `AoShadowmask`, `AoSubtractive` (4, 128): the
   coloured scene under the sun with ambient occlusion: Max Distance 1 and the new Lighting
   Settings' exponents (indirect 1, direct 0); Max Distance 0.5 with exponents 2.5 and 0.7; Max
   Distance 0 (the Manual calls it an infinitely long ray: in the Editor no surface occludes, only
   rays below the sample's triangle do) with exponents 1 and 1; and with exponents 1 and 1 under
   Advanced Gaussian filters (direct 1, indirect 5, ambient occlusion 2), the Auto filtering and
-  directional lightmaps. Each part of the light is multiplied by the texel's ambient occlusion
-  raised to the part's exponent (where the lightmap is filtered after the part is processed, the
-  ambient occlusion first processed as the ambient occlusion target is); the bake raises it not
-  exactly but by an approximate power (2 to the exponent times an approximate base-2 logarithm:
-  up to about 0.5% above the exact power between powers of two). `AoFilteredExponents`,
+  directional lightmaps; with exponents 2.5 and 0.7 under an Advanced A-Trous ambient occlusion
+  filter (position sigma 1.5), under Advanced Open Image Denoise on the ambient occlusion target
+  without a filter (and with exponents 1 and 0 in `AoOidnDefaultDirect`, where the zero direct
+  exponent skips building and denoising direct ambient occlusion), and in the Shadowmask and
+  Subtractive Lighting Modes under Auto filtering. Each part of the light whose exponent is above
+  zero (above `f32::EPSILON`) is multiplied by the texel's ambient occlusion raised to the part's
+  exponent (where the lightmap is filtered after the part is processed, the ambient occlusion
+  first processed as the ambient occlusion target is); the bake raises it not exactly but by an
+  approximate power (2 to the exponent times an approximate base-2 logarithm: up to about 0.5%
+  above the exact power between powers of two). `AoFilteredExponents`,
   `AoTargetNone`: exponents 2.5 and 0.7 under the Advanced Gaussian filters, the ambient
   occlusion target's filter Gaussian (radius 2) and None (the image is raised first, then
   processed); `AoDirectionalDefault`, `AoDirectionalFiltered`: directional lightmaps with
@@ -287,6 +298,10 @@ from their first surface on whatever the Min Bounces.
   occlusion on, the texels' rays are still sent: the ambient occlusion and the back faces they
   meet are as with bounces, the indirect light none; under a sky with light it is said and not
   written: whether the sky's light then reaches the texels is not measured).
+- `ShadowmaskNone`, `ShadowmaskUnstitched` (the coloured scene, Shadowmask Lighting Mode):
+  a baked sun alone (no mixed light on a shadowmask channel: no shadowmask image is written, and
+  `m_ShadowMask` is null), and mixed and baked lights with `EditorSettings.shadowmaskStitching`
+  off (the shadowmask image is written without seam stitching).
 
 The scenes above them have the default sky (`Bare`, `Charts`, `Samples`, `Shapes`: the default
 skybox, with the default Lighting Settings' picked directions) or none (a black sky: one picked
@@ -364,7 +379,7 @@ bakes them in the Editor's process and writes each lightmap's buffers unprocesse
   indirect Gaussian of radius 2, A-Trous, none, Open Image Denoise; also with no filter at all);
   the shadowmask is denoised and filtered as the direct light is, not as the ambient occlusion
   target (`FilterDirectional*`, `FilterShadowmask*`). Not measured: the directional image of
-  charts that reach the lightmap's border, ambient occlusion with these images.
+  charts that reach the lightmap's border.
 - `lightingData.json`, the lighting data the whole bake writes beside the scene
   (`LightingData.asset`) as its fields (`unbound dump`), normalized as `tests/baked_files.py`
   says (the GUIDs of the assets the bake made, new with every bake): its bytes change from bake
@@ -438,15 +453,12 @@ recorder runs the whole bake again (up to three times) and keeps its answer; a c
 whole bake of a scene still failed is not published. Not measured: back-face texels that no
 texel holding its own light reaches (a chart all of whose texels met back faces: Unbound keeps
 their light and spreads none from them), Backface Tolerances other than 0.9 and padding other
-than 2 (the runner refuses another Backface Tolerance), directional lightmaps
-and the Shadowmask and Subtractive modes with an Indirect Intensity other than 1, and the
-indirect light's A-Trous filter with one (said, not written), the OptiX denoiser (the Editor runs
+than 2 (the runner refuses another Backface Tolerance), the OptiX denoiser (the Editor runs
 it only on Windows), the Editor's denoiser on macOS (another build of the library, on another
 processor), the texels beyond the padding; of the filters: the A-Trous filter with 4 x 4 samples a texel (only 2 x
 2 measured; it reads each texel's first sample's normal), charts reaching the lightmap's border, filter radii
-and sigmas other than those above; of ambient occlusion (each said and not written): its
-target's A-Trous filter or a denoiser under the Advanced filtering, the Shadowmask and
-Subtractive modes, Extract Ambient Occlusion; and said: its buffer of lower-LOD renderers.
+and sigmas other than those above; of ambient occlusion: Extract Ambient Occlusion (said and not
+written), and its buffer of lower-LOD renderers (said).
 
 `residuals.json` names the known differences, each with the exact text the comparison gives it
 (another text, or none, fails the run); the lightmap made of a buffer with a residual differs

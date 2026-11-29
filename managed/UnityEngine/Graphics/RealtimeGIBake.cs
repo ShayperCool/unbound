@@ -294,32 +294,16 @@ namespace UnityEngine
         /// tests/projects/apvbake). <paramref name="editable"/>: whether a path is of the project's
         /// own assets (AssetDatabase's answer by default).</summary>
         internal static string Unwritten(LightingSettings settings, string folder, bool environmentMade, bool renderPipeline,
-            bool lightmapsMade, string probes, Func<string, bool> editable = null, bool shadowmaskMade = true, bool probeGroups = false) =>
+            bool lightmapsMade, string probes, Func<string, bool> editable = null, bool probeGroups = false) =>
             settings == null ? "a scene without Lighting Settings (the defaults') is not written yet"
             : settings.realtimeGI ? "Unbound writes it for a bake without realtime global illumination"
             : settings.bakedGI && probes != null ? probes
             // (What the bake does not make yet, or makes only where measured:
-            // tests/projects/bakedbuffers bakes with the filtering UnmadeFiltering allows, with the
-            // ambient occlusion below and with any Indirect Intensity (non-directional, Baked
-            // Indirect), its directional lightmaps in every Lighting Mode.)
+            // tests/projects/bakedbuffers bakes with the filtering UnmadeFiltering allows, with
+            // ambient occlusion and any Indirect Intensity across directional lightmaps and every
+            // Lighting Mode.)
             : settings.bakedGI && UnmadeFiltering(settings) is { } filtering ? filtering
             : settings.bakedGI && settings.ao && settings.extractAO ? "the ambient occlusion extracted to a texture of its own (Extract Ambient Occlusion) is not made"
-            // (Ambient occlusion: measured without filtering, with the Auto filtering and with
-            // the ambient occlusion target's Gaussian filter or none, in the Baked Indirect mode.)
-            : settings.bakedGI && settings.ao && settings.filteringMode == LightingSettings.FilterMode.Advanced
-                && (settings.filterTypeAO == LightingSettings.FilterType.ATrous || settings.denoiserTypeAO != LightingSettings.DenoiserType.None)
-                ? "ambient occlusion with its target's A-Trous filter or a denoiser is not measured"
-            : settings.bakedGI && settings.ao && settings.mixedBakeMode != MixedLightingMode.IndirectOnly
-                ? "ambient occlusion in the Shadowmask or Subtractive Lighting Mode is not measured"
-            : settings.bakedGI && settings.indirectScale != 1f && settings.directionalityMode == LightmapsMode.CombinedDirectional
-                ? "directional lightmaps with an Indirect Intensity other than 1 are not measured"
-            : settings.bakedGI && settings.indirectScale != 1f && settings.mixedBakeMode != MixedLightingMode.IndirectOnly
-                ? "an Indirect Intensity other than 1 in the Shadowmask or Subtractive Lighting Mode is not measured"
-            // (Measured with filters that commute with the factor: none, Gaussian, Open Image
-            // Denoise; the A-Trous filter weighs the light's differences, which the factor changes.)
-            : settings.bakedGI && settings.indirectScale != 1f && settings.filteringMode == LightingSettings.FilterMode.Advanced
-                && settings.filterTypeIndirect == LightingSettings.FilterType.ATrous
-                ? "an Indirect Intensity other than 1 with the indirect light's A-Trous filter is not measured"
             : folder == null ? "an untitled scene's is not measured"
             : !Compat.BakeFilesMeasured ? $"of Unity {Application.unityVersion} it is not measured (its release family)"
             : renderPipeline && (!settings.bakedGI || settings.directionalityMode != LightmapsMode.NonDirectional || settings.mixedBakeMode != MixedLightingMode.IndirectOnly)
@@ -330,7 +314,6 @@ namespace UnityEngine
             : !environmentMade ? "this bake did not make all of the environment lighting (said)"
             : !(editable ?? UnityEditor.AssetDatabase.Editable)(folder) ? "the scene is not in the project's own assets"
             : settings.bakedGI && !lightmapsMade ? "this bake did not make all of its lightmaps' light (said)"
-            : settings.bakedGI && !shadowmaskMade ? "a bake in the Shadowmask Lighting Mode without a light on a shadowmask channel is not measured"
             : null;
 
         /// <summary>What a bake does to its lightmaps' direct light and indirect and sky's light,
@@ -394,8 +377,8 @@ namespace UnityEngine
         internal static string UnmadeFiltering(LightingSettings settings) =>
             settings.filteringMode == LightingSettings.FilterMode.None ? null
             : settings.filteringMode == LightingSettings.FilterMode.Advanced
-                && (Unmade(settings.denoiserTypeDirect) || Unmade(settings.denoiserTypeIndirect))
-                ? $"lightmaps with the {DenoiserName(Unmade(settings.denoiserTypeDirect) ? settings.denoiserTypeDirect : settings.denoiserTypeIndirect)} denoiser are not made"
+                && (Unmade(settings.denoiserTypeDirect) || Unmade(settings.denoiserTypeIndirect) || (settings.ao && Unmade(settings.denoiserTypeAO)))
+                ? $"lightmaps with the {DenoiserName(Unmade(settings.denoiserTypeDirect) ? settings.denoiserTypeDirect : Unmade(settings.denoiserTypeIndirect) ? settings.denoiserTypeIndirect : settings.denoiserTypeAO)} denoiser are not made"
             // Unity's default Lighting Settings (Auto) denoise: where the release's Open Image
             // Denoise cannot be had (no release for the platform, offline), the lightmaps are not
             // made denoised, said, and the bake keeps its layout.
@@ -410,7 +393,9 @@ namespace UnityEngine
             || settings.filteringMode == LightingSettings.FilterMode.Advanced
                 && (settings.denoiserTypeDirect == LightingSettings.DenoiserType.OpenImage
                     || settings.denoiserTypeIndirect == LightingSettings.DenoiserType.OpenImage
-                    || settings.ao && settings.denoiserTypeAO == LightingSettings.DenoiserType.OpenImage);
+                    || settings.ao
+                        && (settings.aoExponentIndirect > 1.1920929e-7f || settings.aoExponentDirect > 1.1920929e-7f)
+                        && settings.denoiserTypeAO == LightingSettings.DenoiserType.OpenImage);
 
         /// <summary>Why Open Image Denoise cannot be had in this process (null: it can, or no
         /// engine runs, as in tools and tests); asked of the engine once (tests replace it).</summary>
@@ -633,7 +618,6 @@ namespace UnityEngine
             var lightProbes = LightProbesOf(file, baked, out string probes);
             string unwritten = Unwritten(settings, folder, Native.IsReady && environment.Made, Rendering.GraphicsSettings.currentRenderPipeline != null,
                 baked?.Images is { Length: > 0 }, probes,
-                shadowmaskMade: settings == null || settings.mixedBakeMode != MixedLightingMode.Shadowmask || baked == null || baked.Shadowmasks.Length == baked.Images.Length,
                 probeGroups: HasProbeGroups(file));
             if (unwritten != null)
             {

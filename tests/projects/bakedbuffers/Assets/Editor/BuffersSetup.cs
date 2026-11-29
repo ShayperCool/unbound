@@ -930,6 +930,7 @@ public static class BuffersSetup
             WhiteSun();
             Save(scene, "IntensityAuto");
         }
+        IntensityCombos();
     }
 
     /// <summary>The coloured scene under a sun with compressed lightmaps (low, normal and high
@@ -1490,6 +1491,125 @@ public static class BuffersSetup
             s.directionalityMode = LightmapsMode.CombinedDirectional;
         });
         Ao("AoNoBounce", 1f, 1f, 1f, s => s.maxBounces = 0);
+        AoCombos();
+    }
+
+    /// <summary>Ambient occlusion in the remaining measured combinations: Advanced A-Trous and
+    /// Open Image Denoise targets (with direct exponent 0.7 and with the default direct exponent 0),
+    /// and in the Shadowmask and Subtractive Lighting Modes under Auto filtering.</summary>
+    static void AoCombos()
+    {
+        void AoAdv(string name, float indirect, float direct, Action<LightingSettings> tune)
+        {
+            var scene = Coloured(name, 64, 1);
+            var s = Lightmapping.lightingSettings;
+            s.ao = true;
+            s.aoMaxDistance = 1f;
+            s.aoExponentIndirect = indirect;
+            s.aoExponentDirect = direct;
+            s.filteringMode = LightingSettings.FilterMode.Advanced;
+            s.denoiserTypeDirect = s.denoiserTypeIndirect = s.denoiserTypeAO = LightingSettings.DenoiserType.None;
+            s.filterTypeDirect = s.filterTypeIndirect = s.filterTypeAO = LightingSettings.FilterType.Gaussian;
+            s.filteringGaussianRadiusDirect = 1f;
+            s.filteringGaussianRadiusIndirect = 5f;
+            s.filteringGaussianRadiusAO = 2f;
+            tune(s);
+            WhiteSun();
+            Save(scene, name);
+        }
+        AoAdv("AoAtrous", 2.5f, 0.7f, s =>
+        {
+            s.filterTypeAO = LightingSettings.FilterType.ATrous;
+            s.filteringAtrousPositionSigmaAO = 1.5f;
+        });
+        AoAdv("AoOidn", 2.5f, 0.7f, s =>
+        {
+            s.denoiserTypeAO = LightingSettings.DenoiserType.OpenImage;
+            s.filterTypeAO = LightingSettings.FilterType.None;
+        });
+        AoAdv("AoOidnDefaultDirect", 1f, 0f, s =>
+        {
+            s.denoiserTypeAO = LightingSettings.DenoiserType.OpenImage;
+            s.filterTypeAO = LightingSettings.FilterType.None;
+        });
+        foreach (var (name, mixed) in new[] { ("AoShadowmask", MixedLightingMode.Shadowmask), ("AoSubtractive", MixedLightingMode.Subtractive) })
+        {
+            var scene = Coloured(name, 64, 1);
+            var s = Lightmapping.lightingSettings;
+            s.mixedBakeMode = mixed;
+            s.ao = true;
+            s.aoMaxDistance = 1f;
+            s.aoExponentIndirect = 2.5f;
+            s.aoExponentDirect = 0.7f;
+            s.filteringMode = LightingSettings.FilterMode.Auto;
+            NewLight("MixedSun", LightType.Directional, Vector3.zero, new Vector3(50f, -30f, 0f), Color.white, 2f, LightmapBakeType.Mixed);
+            NewLight("MixedBulb", LightType.Point, new Vector3(1.013f, 2.017f, -0.991f), Vector3.zero, new Color(1f, 0.9f, 0.7f), 2f, LightmapBakeType.Mixed).range = 6f;
+            NewLight("BakedBulb", LightType.Point, new Vector3(-1.21f, 1.53f, 1.07f), Vector3.zero, new Color(0.6f, 0.8f, 1f), 2f).range = 5f;
+            Save(scene, name);
+        }
+    }
+
+    /// <summary>Indirect Intensity other than 1 in the remaining measured combinations: directional
+    /// lightmaps (unfiltered and Auto-filtered), Shadowmask and Subtractive Lighting Modes (with
+    /// light probes), and Advanced A-Trous indirect filtering.</summary>
+    static void IntensityCombos()
+    {
+        foreach (var (name, mode) in new[] { ("IntensityDirectional", LightingSettings.FilterMode.None), ("IntensityDirectionalAuto", LightingSettings.FilterMode.Auto) })
+        {
+            var scene = Coloured(name, 64, 1);
+            var s = Lightmapping.lightingSettings;
+            s.indirectScale = 2f;
+            s.directionalityMode = LightmapsMode.CombinedDirectional;
+            s.filteringMode = mode;
+            WhiteSun();
+            Save(scene, name);
+        }
+        foreach (var (name, mixed) in new[] { ("IntensityShadowmask", MixedLightingMode.Shadowmask), ("IntensitySubtractive", MixedLightingMode.Subtractive) })
+        {
+            var scene = Coloured(name, 64, 1);
+            var s = Lightmapping.lightingSettings;
+            s.mixedBakeMode = mixed;
+            s.indirectScale = 2f;
+            NewLight("MixedSun", LightType.Directional, Vector3.zero, new Vector3(50f, -30f, 0f), Color.white, 2f, LightmapBakeType.Mixed);
+            NewLight("MixedBulb", LightType.Point, new Vector3(1.013f, 2.017f, -0.991f), Vector3.zero, new Color(1f, 0.9f, 0.7f), 2f, LightmapBakeType.Mixed).range = 6f;
+            NewLight("BakedBulb", LightType.Point, new Vector3(-1.21f, 1.53f, 1.07f), Vector3.zero, new Color(0.6f, 0.8f, 1f), 2f).range = 5f;
+            Save(scene, name);
+        }
+        {
+            var scene = Coloured("IntensityAtrous", 64, 1);
+            var s = Lightmapping.lightingSettings;
+            s.indirectScale = 2f;
+            s.filteringMode = LightingSettings.FilterMode.Advanced;
+            s.denoiserTypeDirect = s.denoiserTypeIndirect = s.denoiserTypeAO = LightingSettings.DenoiserType.None;
+            s.filterTypeDirect = LightingSettings.FilterType.Gaussian;
+            s.filteringGaussianRadiusDirect = 1f;
+            s.filterTypeIndirect = LightingSettings.FilterType.ATrous;
+            s.filteringAtrousPositionSigmaIndirect = 1.5f;
+            s.filterTypeAO = LightingSettings.FilterType.None;
+            WhiteSun();
+            Save(scene, "IntensityAtrous");
+        }
+    }
+
+    /// <summary>Shadowmask Lighting Mode without any light on a shadowmask channel, and with
+    /// EditorSettings.shadowmaskStitching disabled (toggled by BuffersRecord for
+    /// ShadowmaskUnstitched*).</summary>
+    static void ShadowmaskCombos()
+    {
+        {
+            var scene = Coloured("ShadowmaskNone", 64, 1);
+            Lightmapping.lightingSettings.mixedBakeMode = MixedLightingMode.Shadowmask;
+            WhiteSun();
+            Save(scene, "ShadowmaskNone");
+        }
+        {
+            var scene = Coloured("ShadowmaskUnstitched", 64, 1);
+            Lightmapping.lightingSettings.mixedBakeMode = MixedLightingMode.Shadowmask;
+            NewLight("MixedSun", LightType.Directional, Vector3.zero, new Vector3(50f, -30f, 0f), Color.white, 2f, LightmapBakeType.Mixed);
+            NewLight("MixedBulb", LightType.Point, new Vector3(1.013f, 2.017f, -0.991f), Vector3.zero, new Color(1f, 0.9f, 0.7f), 2f, LightmapBakeType.Mixed).range = 6f;
+            NewLight("BakedBulb", LightType.Point, new Vector3(-1.21f, 1.53f, 1.07f), Vector3.zero, new Color(0.6f, 0.8f, 1f), 2f).range = 5f;
+            Save(scene, "ShadowmaskUnstitched");
+        }
     }
 
     /// <summary>The coloured scene under a sun denoised: the Auto filtering, and the Advanced
@@ -1576,7 +1696,7 @@ public static class BuffersSetup
                 ("ModeSubtractive", () => Modes("ModeSubtractive", MixedLightingMode.Subtractive)),
                 ("ModeShadowmask", () => Modes("ModeShadowmask", MixedLightingMode.Shadowmask)),
                 ("Bounce", Bounces), ("Glow", Glow), ("Roof", Roof), ("Textured", Textured), ("Levels", Levels), ("Sky", Skies), ("Spare", Spare),
-                ("SkyRealtime", RealtimeSkies), ("SpareEmpty", SpareEmpty), ("Spread", Spread), ("Far", Far), ("Masks", Masks), ("MasksBright", MasksBright), ("MasksEdges", MasksEdges), ("Probes", Probes), ("ProbesGrid", ProbesGrid), ("ProbesReach", ProbesReach), ("ProbesSky", ProbesSky), ("Directional", Directional), ("Lod", Lod), ("Filter", Filtered), ("Denoise", Denoised), ("Intensity", Intensities), ("Ao", Occluded), ("Compress", Compressed), ("Soft", SoftLights), ("Linear", LinearLights), ("Cookie", Cookies),
+                ("SkyRealtime", RealtimeSkies), ("SpareEmpty", SpareEmpty), ("Spread", Spread), ("Far", Far), ("Masks", Masks), ("MasksBright", MasksBright), ("MasksEdges", MasksEdges), ("Probes", Probes), ("ProbesGrid", ProbesGrid), ("ProbesReach", ProbesReach), ("ProbesSky", ProbesSky), ("Directional", Directional), ("Lod", Lod), ("Filter", Filtered), ("Denoise", Denoised), ("Intensity", Intensities), ("Ao", Occluded), ("Shadowmask", ShadowmaskCombos), ("Compress", Compressed), ("Soft", SoftLights), ("Linear", LinearLights), ("Cookie", Cookies),
             };
             var only = Environment.GetEnvironmentVariable("BAKED_BUFFERS_SCENES");
             var wanted = string.IsNullOrEmpty(only) ? null : new HashSet<string>(only.Split(','));

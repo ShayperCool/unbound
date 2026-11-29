@@ -798,12 +798,6 @@ impl<'a> Buffers<'a> {
         indirect_scale: f32,
         ambient_occlusion: Option<AmbientOcclusionData>,
     ) -> Result<()> {
-        // (The managed side asks for neither: the directions would weigh the light unscaled
-        // where it is not filtered, and the combination is not measured.)
-        anyhow::ensure!(
-            !(directional && indirect_scale != 1.0),
-            "directional lightmaps with an Indirect Intensity other than 1 are not made"
-        );
         let index = self.lightmaps.len();
         self.write(format!("occupancy{index}.u8"), g.occupancy.clone())?;
         self.write(
@@ -929,7 +923,10 @@ impl<'a> Buffers<'a> {
                         .map_or(Default::default(), PartFilteringData::part),
                 });
         let denoises = filtering.is_some_and(|f| f.denoises())
-            || ambient_occlusion.is_some_and(|ao| ao.with.denoise);
+            || ambient_occlusion.is_some_and(|ao| {
+                ao.with.denoise
+                    && (ao.indirect_exponent > f32::EPSILON || ao.direct_exponent > f32::EPSILON)
+            });
         let denoiser =
             match denoises.then_some(()) {
                 Some(_) => Some(unbound_project::denoiser::library().context(
@@ -1012,6 +1009,7 @@ impl<'a> Buffers<'a> {
                     bounced.map(|b| b.directionality.as_slice()),
                     backface_tolerance,
                     padding,
+                    indirect_scale,
                     parts.as_ref().map(|parts| (parts, &post)),
                     occlusion.as_ref(),
                 )?;
