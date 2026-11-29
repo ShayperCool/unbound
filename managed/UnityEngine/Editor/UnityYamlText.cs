@@ -608,11 +608,13 @@ namespace Unbound.Runtime
 
         // ---------------------------------------------------------------- writing
 
-        internal static string Write(List<YTextDocument> docs)
+        internal static string Write(List<YTextDocument> docs, bool tagManagerScalars = false)
         {
             var sb = new StringBuilder(Preamble);
             foreach (var doc in docs)
             {
+                // TagManager saves its object documents without trailing untagged records.
+                if (tagManagerScalars && doc != docs[0] && !TryTagManagerHeader(doc.Header, out _, out _)) continue;
                 sb.Append(doc.Header).Append('\n');
                 sb.Append(doc.ClassName).Append(":\n");
                 WriteMap(sb, doc.Body, 2);

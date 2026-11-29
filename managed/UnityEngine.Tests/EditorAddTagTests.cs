@@ -102,6 +102,23 @@ namespace UnityEngine.Tests
             });
         }
 
+        [Theory]
+        [InlineData("--- # trailing separator\n")]
+        [InlineData("--- &2\nTagManager:\n  tags:\n  - Second\n")]
+        public void SavingTagManagerOmitsTrailingUntaggedDocuments(string trailing)
+        {
+            const string body = "  tags:\n  - Ordinary\n";
+            WithTagManager(body + trailing, (path, file) =>
+            {
+                file.Dirty = true;
+
+                SettingsAssets.Save(file);
+
+                Assert.False(file.Dirty);
+                Assert.Equal(UnityYamlText.Preamble + "--- !u!78 &1\nTagManager:\n" + body, File.ReadAllText(path));
+            });
+        }
+
         static void WithTagManager(string body, Action<string, SettingsFile> check)
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
