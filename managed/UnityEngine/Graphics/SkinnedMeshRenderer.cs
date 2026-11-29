@@ -713,18 +713,18 @@ namespace UnityEngine
                 // even when that bound is only the mesh's (multi-bone) or outlived its mesh
                 // (skinnedbounds static/swap). A loaded renderer without an authored bound has
                 // only its mesh-space bounds, so it keeps the renderer-space fallback.
-                return m_HasLocalBounds && !m_Deserialized ? TransformBounds(localBounds, RootMatrix) : base.GetWorldBounds();
+                return m_HasLocalBounds && !m_Deserialized ? TransformBoundsToWorld(localBounds, RootMatrix) : base.GetWorldBounds();
             }
             if (!m_UpdateWhenOffscreen && m_Enabled && gameObject.activeInHierarchy)
             {
                 // The first query (including after a local-bounds write) captures this box until
                 // culling refreshes it, even if animation changes the root later in the frame.
                 if (m_CullingBounds is { } cached) return cached;
-                var world = TransformBounds(localBounds, RootMatrix);
+                var world = TransformBoundsToWorld(localBounds, RootMatrix);
                 m_CullingBounds = world;
                 return world;
             }
-            return TransformBounds(localBounds, RootMatrix);
+            return TransformBoundsToWorld(localBounds, RootMatrix);
         }
 
         internal override void PrepareCullingBounds()
@@ -732,7 +732,7 @@ namespace UnityEngine
             if (!Compat.SkinnedBoundsMeasured) return;
             ReportBoundsLimitation();
             if (!HasMeasuredCullingBounds) { m_CullingBounds = null; return; }
-            m_CullingBounds = TransformBounds(localBounds, RootMatrix);
+            m_CullingBounds = TransformBoundsToWorld(localBounds, RootMatrix);
         }
 
         /// <summary>The mesh has bones to skin it by.</summary>
