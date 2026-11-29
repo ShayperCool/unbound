@@ -50,7 +50,7 @@ namespace UnityEditor
         internal static void BeforePlayMode(SceneData startScene = null)
         {
             try { LoadForPlayMode(startScene); }
-            finally { EditorSession.FixPlayModeBuildList(); }
+            finally { if (EditorSession.IsPlaying) EditorSession.FixPlayModeBuildList(); }
         }
 
         static void LoadForPlayMode(SceneData startScene)
@@ -259,7 +259,7 @@ namespace UnityEditor
             }
             try
             {
-                PlayModeDomainLoading = enteringPlayMode;
+                PlayModeDomainLoading = enteredPlayMode;
                 DomainLoading = true;
                 DidReloadScriptsMethods();
             }

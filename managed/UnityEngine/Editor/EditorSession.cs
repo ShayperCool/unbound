@@ -100,6 +100,7 @@ namespace Unbound.Runtime
         {
             s_EnteringPlayMode = false;
             IsPlaying = entered;
+            if (!entered) AnimationSystem.EndPlayModeEntry();
         }
 
         internal static void Request(bool play)
@@ -150,12 +151,19 @@ namespace Unbound.Runtime
                 RememberVirtualPlayerEditScenes();
         }
 
+        internal static void ClearVirtualPlayerEditScenes()
+        {
+            s_VirtualPlayerEditScenes = null;
+            s_VirtualPlayerRestoreProblem = null;
+        }
+
         internal static bool CanFinishDirectPlayStartup(out string problem)
         {
             if (VirtualPlayerActivation.SynchronizesPlayMode && !KeepsScenesForPlay && s_VirtualPlayerRestoreProblem != null)
             {
                 problem = s_VirtualPlayerRestoreProblem;
                 s_EditModeStartRoots = null;
+                ClearVirtualPlayerEditScenes();
                 return false;
             }
             problem = null;
@@ -164,6 +172,7 @@ namespace Unbound.Runtime
 
         static void RememberVirtualPlayerEditScenes()
         {
+            Undo.FlushDirtiness();
             s_VirtualPlayerEditScenes = EditorSceneManager.GetSceneManagerSetup();
             s_VirtualPlayerRestoreProblem = VirtualPlayerEditSetupProblem(s_VirtualPlayerEditScenes);
         }
@@ -196,6 +205,7 @@ namespace Unbound.Runtime
             EditorSceneManager.PreparedSceneSetup[] preparedInitial = null;
             if (synchronize && !KeepsScenesForPlay)
             {
+                Undo.FlushDirtiness();
                 var initialSetup = EditorSceneManager.GetSceneManagerSetup();
                 if ((VirtualPlayerUnsavedSetupProblem(initialSetup) is { } editProblem)
                     || !EditorSceneManager.TryPrepareSceneSetup(initialSetup, out preparedInitial, out editProblem))
@@ -234,8 +244,9 @@ namespace Unbound.Runtime
                             if (item.HasDocuments && !string.IsNullOrEmpty(item.Setup.path))
                                 reuse[item.Setup.path] = item;
                     }
-                    if (VirtualPlayerUnsavedSetupProblem(currentSetup) == null
-                        && EditorSceneManager.TryPrepareSceneSetup(currentSetup, out preparedReload, out _, reuse))
+                    var fallbackProblem = VirtualPlayerUnsavedSetupProblem(currentSetup);
+                    if (fallbackProblem == null
+                        && EditorSceneManager.TryPrepareSceneSetup(currentSetup, out preparedReload, out fallbackProblem, reuse))
                     {
                         if (preparedReload.Length > 0)
                             foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
@@ -244,6 +255,7 @@ namespace Unbound.Runtime
                     {
                         // ExitingEditMode already notified subscribers (including virtual-player sync);
                         // keep the live scene objects instead of discarding edits or splitting Play state.
+                        if (!string.IsNullOrEmpty(fallbackProblem)) Debug.LogWarning(fallbackProblem);
                         keep = true;
                         StopOpenScenesForPlay();
                     }
@@ -1366,8 +1378,9 @@ namespace Unbound.Runtime
                             scene.LoadingState = Scene.LoadingState.Loaded;
             }
             if (!reloaded) return;
-            foreach (var scene in scenes)
-                SceneManager.Internal_SceneLoaded(new Scene(scene.Handle), SceneManagerInternal.PlayModeEntry);
+            for (int i = 0; i < scenes.Length; i++)
+                SceneManager.Internal_SceneLoaded(new Scene(scenes[i].Handle),
+                    i == 0 ? SceneManagerInternal.PlayModeEntry : LoadSceneMode.Additive);
         }
 
         static void Unlink(Transform t)
@@ -1402,7 +1415,7 @@ namespace Unbound.Runtime
         {
             var setup = s_VirtualPlayerEditScenes;
             EditorSceneManager.PreparedSceneSetup[] preparedRestore = null;
-            if (setup != null)
+            if (VirtualPlayerActivation.SynchronizesPlayMode && setup != null)
             {
                 string stopProblem = s_VirtualPlayerRestoreProblem;
                 if (stopProblem == null && setup.Length > 0)
