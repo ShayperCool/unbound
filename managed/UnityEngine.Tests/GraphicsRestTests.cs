@@ -254,42 +254,60 @@ namespace UnityEngine.Tests
                 Xunit.Assert.Empty(ShaderUtil.GetPassKeywords(shader, pidFallback));
 
                 // Out-of-range GetSubshaderLOD on a known shader returns 0 quietly without Stubs.Ignored.
-                Xunit.Assert.Equal(0, sd.GetSerializedSubshader(1).LevelOfDetail);
+                var prevLog = Debug.unityLogger.logHandler;
+                var capturedLogs = new System.Collections.Generic.List<string>();
+                Debug.unityLogger.logHandler = new CapturingLogHandler(capturedLogs);
+                try
+                {
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.GetSubshaderLOD");
+                    Xunit.Assert.Equal(0, sd.GetSerializedSubshader(1).LevelOfDetail);
+                    Xunit.Assert.DoesNotContain(capturedLogs, m => m.Contains("ShaderUtil.GetSubshaderLOD", StringComparison.Ordinal));
 
-                // serialized_subshaders_known: false must NOT silently fall back to copying SubShaders.
-                const string unknownSerName = "Tests/GraphicsRestUnknownSer";
-                const string unknownSerJson = """
-                {
-                  "found": true,
-                  "builtin": false,
-                  "serialized_subshader_count": 2,
-                  "serialized_subshaders_known": false,
-                  "serialized_subshaders": null,
-                  "subshaders_known": true,
-                  "keywords_known": true,
-                  "transient": false,
-                  "reason": "",
-                  "subshaders": [
-                    {"tags": [["Custom", "GL"]], "lod": 200, "runs": true, "passes": [{"name": "P0", "tags": [], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_LIVE", 127]]}]}
-                  ],
-                  "keywords": [
-                    {"name": "STEREO_INSTANCING_ON", "local": false, "dynamic": false},
-                    {"name": "UNITY_SINGLE_PASS_STEREO", "local": false, "dynamic": false},
-                    {"name": "STEREO_MULTIVIEW_ON", "local": false, "dynamic": false},
-                    {"name": "STEREO_CUBEMAP_RENDER_ON", "local": false, "dynamic": false},
-                    {"name": "KW_LIVE", "local": false, "dynamic": false}
-                  ]
+                    // serialized_subshaders_known: false must NOT silently fall back to copying SubShaders,
+                    // and must emit loud Stubs.Ignored diagnostics when queried.
+                    const string unknownSerName = "Tests/GraphicsRestUnknownSer";
+                    const string unknownSerJson = """
+                    {
+                      "found": true,
+                      "builtin": false,
+                      "serialized_subshader_count": 2,
+                      "serialized_subshaders_known": false,
+                      "serialized_subshaders": null,
+                      "subshaders_known": true,
+                      "keywords_known": true,
+                      "transient": false,
+                      "reason": "",
+                      "subshaders": [
+                        {"tags": [["Custom", "GL"]], "lod": 200, "runs": true, "passes": [{"name": "P0", "tags": [], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_LIVE", 127]]}]}
+                      ],
+                      "keywords": [
+                        {"name": "STEREO_INSTANCING_ON", "local": false, "dynamic": false},
+                        {"name": "UNITY_SINGLE_PASS_STEREO", "local": false, "dynamic": false},
+                        {"name": "STEREO_MULTIVIEW_ON", "local": false, "dynamic": false},
+                        {"name": "STEREO_CUBEMAP_RENDER_ON", "local": false, "dynamic": false},
+                        {"name": "KW_LIVE", "local": false, "dynamic": false}
+                      ]
+                    }
+                    """;
+                    Unbound.Runtime.ShaderDeclarations.s_CallForTests = (op, arg) =>
+                    {
+                        if (op == "shader-declarations" && arg.Contains(unknownSerName, StringComparison.Ordinal)) return unknownSerJson;
+                        return "{\"found\":false}";
+                    };
+                    var unknownSerShader = ShaderUtil.CreateShaderAsset($"Shader \"{unknownSerName}\" {{ SubShader {{ Pass {{}} }} }}");
+                    var unknownSd = ShaderUtil.GetShaderData(unknownSerShader);
+                    capturedLogs.Clear();
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.FindSerializedSubShaderTagValue");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.GetPassKeywords");
+                    Xunit.Assert.Equal(ShaderTagId.none, unknownSd.GetSerializedSubshader(0).FindTagValue(new ShaderTagId("Custom")));
+                    Xunit.Assert.Empty(ShaderUtil.GetPassKeywords(unknownSerShader, new PassIdentifier(0, 0)));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.FindSerializedSubShaderTagValue", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.GetPassKeywords", StringComparison.Ordinal));
                 }
-                """;
-                Unbound.Runtime.ShaderDeclarations.s_CallForTests = (op, arg) =>
+                finally
                 {
-                    if (op == "shader-declarations" && arg.Contains(unknownSerName, StringComparison.Ordinal)) return unknownSerJson;
-                    return "{\"found\":false}";
-                };
-                var unknownSerShader = ShaderUtil.CreateShaderAsset($"Shader \"{unknownSerName}\" {{ SubShader {{ Pass {{}} }} }}");
-                var unknownSd = ShaderUtil.GetShaderData(unknownSerShader);
-                Xunit.Assert.Equal(ShaderTagId.none, unknownSd.GetSerializedSubshader(0).FindTagValue(new ShaderTagId("Custom")));
-                Xunit.Assert.Empty(ShaderUtil.GetPassKeywords(unknownSerShader, new PassIdentifier(0, 0)));
+                    Debug.unityLogger.logHandler = prevLog;
+                }
             }
             finally
             {
@@ -405,6 +423,16 @@ namespace UnityEngine.Tests
                 UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(testScene);
             }
 #pragma warning restore 0618
+        }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            readonly System.Collections.Generic.List<string> m_Messages;
+            internal CapturingLogHandler(System.Collections.Generic.List<string> messages) => m_Messages = messages;
+            public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args)
+                => m_Messages.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            public void LogException(Exception exception, UnityEngine.Object context)
+                => m_Messages.Add(exception?.ToString() ?? string.Empty);
         }
     }
 }

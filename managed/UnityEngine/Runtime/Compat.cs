@@ -38,8 +38,9 @@ namespace Unbound.Runtime
         internal static bool AnnotationTableMeasured => Family == ReleaseFamily.Unity6000_0;
 
         // The files a script's bake of the environment alone writes beside its scene
-        // (LightingData.asset, ReflectionProbe-0.exr and their .meta files), measured on
-        // 6000.0.71f1 (tests/projects/bakeenvironment written/).
+        // (LightingData.asset, ReflectionProbe-0.exr and their .meta files), and the 6000.0
+        // LightingSettings.sampling fixed-to-Fixed behaviour, measured on 6000.0.71f1
+        // (tests/projects/bakeenvironment written/, tests/projects/graphicsrest lm.mut.samplingAfterAuto).
         internal static bool BakeFilesMeasured => Family == ReleaseFamily.Unity6000_0;
 
         // Edit-mode Lightmapping.AdditionalBakeDelegate stepping, Lightmapping.Cancel() /
