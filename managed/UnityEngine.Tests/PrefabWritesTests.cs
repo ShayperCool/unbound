@@ -17,6 +17,11 @@ namespace UnityEngine.Tests
         public Transform link;
     }
 
+    public class PrefabHexArrayHolder : MonoBehaviour
+    {
+        public int[] layers = new[] { -77406459 };
+    }
+
     /// <summary>
     /// Prefab writes as the Unity 6000.0.71f1 Editor does them (tests/projects/scenesave
     /// prefab-writes, prefab-api): overrides applied to the prefab's file and merged into every
@@ -190,6 +195,24 @@ namespace UnityEngine.Tests
             // A disabled state goes through the setter.
             PrefabValues.Write(holder, new[] { ("m_Enabled", YText.Scalar("0")) }, refs);
             Assert.False(holder.enabled);
+        }
+
+        [Fact]
+        public void ValuesFlattenAndSetPrimitiveHexArraysByPropertyPath()
+        {
+            var go = new GameObject("hex-paths");
+            m_Made.Add(go);
+            var holder = go.AddComponent<PrefabHexArrayHolder>();
+            var refs = new ValueReferences();
+            var flat = PrefabValues.ByPath(PrefabValues.Flatten(PrefabValues.Fields(holder, null, refs)));
+            Assert.Equal("1", flat["layers.Array.size"].Text);
+            Assert.Equal("-77406459", flat["layers.Array.data[0]"].Text);
+            PrefabValues.Write(holder, new[]
+            {
+                ("layers.Array.size", YText.Scalar("2")),
+                ("layers.Array.data[1]", YText.Scalar("456875869")),
+            }, refs);
+            Assert.Equal(new[] { -77406459, 456875869 }, holder.layers);
         }
 
         [Fact]

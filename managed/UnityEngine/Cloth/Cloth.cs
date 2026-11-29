@@ -879,6 +879,12 @@ namespace UnityEngine
                 for (int i = 0; i + 3 < bytes.Length; i += 4) into.Add(BitConverter.ToUInt32(bytes, i));
                 return;
             }
+            if (BuiltinReaders.IsHexOpLog(node))
+            {
+                var values = BuiltinReaders.HexArrayWithOps(node, typeof(uint), v => unchecked((uint)v.AsLong(0)));
+                for (int i = 0; i < values.Count; i++) into.Add((uint)values[i]);
+                return;
+            }
             foreach (var item in node.Seq()) into.Add(unchecked((uint)item.AsLong(0)));
         }
 
