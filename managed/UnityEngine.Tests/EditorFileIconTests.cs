@@ -26,6 +26,10 @@ namespace UnityEngine.Tests
         [InlineData(false, "assets/a.ASSET")]
         [InlineData(true, "Assets\\A.asset")]
         [InlineData(false, "Assets/Folder.asset")]
+        [InlineData(false, "Assets//A.asset")]
+        [InlineData(true, "Assets///A.mp4")]
+        [InlineData(false, "Assets/\\A.mp4")]
+        [InlineData(true, "Assets\\\\Folder.asset")]
         public void IndexedPathsReportUnavailableCachedIcons(bool useDefault, string path)
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
@@ -40,8 +44,13 @@ namespace UnityEngine.Tests
             CheckDiagnostic(useDefault, path, "per-asset cached icons");
         }
 
-        [Fact]
-        public void IndexedSettingsPathDoesNotLoadSettingsObject()
+        [Theory]
+        [InlineData("ProjectSettings/TagManager.asset")]
+        [InlineData("projectsettings/tagmanager.asset")]
+        [InlineData("ProjectSettings/TagManager.ASSET")]
+        [InlineData("ProjectSettings///TagManager.asset")]
+        [InlineData("ProjectSettings\\/TagManager.ASSET")]
+        public void IndexedSettingsPathDoesNotLoadSettingsObject(string alias)
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
             using var engine = MainThreadCheck.Engine();
@@ -63,7 +72,7 @@ namespace UnityEngine.Tests
                 SettingsAssets.Reset();
                 int loaded = Resources.FindObjectsOfTypeAll<UnityEditor.TagManager>().Length;
 
-                CheckDiagnostic(useDefault: false, path, "per-asset cached icons");
+                CheckDiagnostic(useDefault: false, alias, "per-asset cached icons");
 
                 Assert.Equal(loaded, Resources.FindObjectsOfTypeAll<UnityEditor.TagManager>().Length);
             }
@@ -73,6 +82,26 @@ namespace UnityEngine.Tests
                 SettingsAssets.Reset();
                 project.Delete(recursive: true);
             }
+        }
+
+        [Theory]
+        [InlineData("/Assets/A.asset")]
+        [InlineData("//Assets/A.asset")]
+        [InlineData("./Assets/A.asset")]
+        [InlineData("Assets/./A.asset")]
+        [InlineData("Assets/../Assets/A.asset")]
+        public void OutOfIndexPathUsesGenericAssetIcon(string path)
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+            using var listing = AssetDatabase.ListForTests("""
+                [{"guid":"10000000000000000000000000000001","path":"Assets/A.asset","kind":"asset","importer":"NativeFormatImporter","labels":[]}]
+                """);
+            var generic = EditorGUIUtility.FindTexture("GameManager Icon");
+
+            Assert.NotNull(generic);
+            Assert.Same(generic, InternalEditorUtility.FindIconForFile(path));
+            Assert.Same(generic, InternalEditorUtility.GetIconForFile(path));
         }
 
         static void CheckDiagnostic(bool useDefault, string path, string context)

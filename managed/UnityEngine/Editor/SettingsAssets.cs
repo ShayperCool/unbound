@@ -151,31 +151,31 @@ namespace Unbound.Runtime
             }
         }
 
-        static string FileName(string assetPath)
+        static string FileName(string assetPath, StringComparison comparison)
         {
             if (assetPath == null) return null;
             var p = assetPath.Replace('\\', '/');
-            if (!p.StartsWith("ProjectSettings/", StringComparison.Ordinal) || !p.EndsWith(".asset", StringComparison.Ordinal)) return null;
+            if (!p.StartsWith("ProjectSettings/", comparison) || !p.EndsWith(".asset", comparison)) return null;
             var name = p.Substring("ProjectSettings/".Length, p.Length - "ProjectSettings/".Length - ".asset".Length);
             return name.IndexOf('/') >= 0 ? null : name;
         }
 
-        static SettingsFile FileAtPath(string assetPath)
+        static SettingsFile FileAtPath(string assetPath, StringComparison comparison)
         {
-            var name = FileName(assetPath);
+            var name = FileName(assetPath, comparison);
             return name != null && Files.TryGetValue(name, out var file) ? file : null;
         }
 
         /// <summary>The file at a path when it is a settings asset the project has.</summary>
         internal static SettingsFile AtPath(string assetPath)
         {
-            var file = FileAtPath(assetPath);
+            var file = FileAtPath(assetPath, StringComparison.Ordinal);
             return file != null && Load(file) ? file : null;
         }
 
         internal static bool HasFileAtPath(string assetPath)
         {
-            var file = FileAtPath(assetPath);
+            var file = FileAtPath(assetPath, StringComparison.OrdinalIgnoreCase);
             return file != null && (file.Documents != null ||
                 (!string.IsNullOrEmpty(ProjectInfo.ProjectPath) && File.Exists(file.FilePath)));
         }

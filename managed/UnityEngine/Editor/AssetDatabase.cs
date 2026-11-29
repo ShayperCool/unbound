@@ -112,8 +112,14 @@ namespace UnityEditor
             return ListedEntry(path)?.Guid ?? "";
         }
 
-        internal static bool HasIndexedIconPath(string path) =>
-            SettingsAssets.HasFileAtPath(path) || ListedEntry(path) != null;
+        internal static bool HasIndexedIconPath(string path)
+        {
+            path = path.Replace('\\', '/');
+            if (path.StartsWith('/')) return false;
+            if (path.Contains("//", StringComparison.Ordinal))
+                path = string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries));
+            return SettingsAssets.HasFileAtPath(path) || ListedEntry(path) != null;
+        }
 
         static Entry ListedEntry(string path)
         {
