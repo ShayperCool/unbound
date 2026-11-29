@@ -68,6 +68,7 @@ public static class EditorAddTagReopenProbe
             case "tabbed-tag-hash":
             case "nested-rendering-item":
             case "sorting-map":
+            case "sorting-map-values":
             case "flow-boundaries": RecordSettingsEdits(); break;
         }
     }
