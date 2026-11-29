@@ -3,6 +3,7 @@
 {"k":"scene_ldr.present","v":"true"}
 {"k":"scene_ldr.has_rt","v":"true"}
 {"k":"scene_ldr.rt_info","v":"ARGB32 R8G8B8A8_SRGB 32 mips=6 srgb=True"}
+{"k":"scene_ldr.filter_mode","v":"Trilinear"}
 {"k":"scene_ldr.decode","v":"1.0000,1.0000,0.0000,0.0000"}
 {"k":"scene_ldr.face0.r","v":0.9020}
 {"k":"scene_ldr.face0.g","v":0.1020}
@@ -42,6 +43,7 @@
 {"k":"hdr.finished_after","v":"true"}
 {"k":"hdr.has_rt","v":"true"}
 {"k":"hdr.rt_info","v":"ARGBHalf R16G16B16A16_SFloat 32 mips=6 srgb=False"}
+{"k":"hdr.filter_mode","v":"Trilinear"}
 {"k":"hdr.decode","v":"1.0000,1.0000,0.0000,0.0000"}
 {"k":"hdr.face0.r","v":0.7871}
 {"k":"hdr.face0.g","v":0.0100}
@@ -76,9 +78,29 @@
 {"k":"hdr_spheres.rough_sphere.r","v":0.3373}
 {"k":"hdr_spheres.rough_sphere.g","v":0.4078}
 {"k":"hdr_spheres.rough_sphere.b","v":0.8471}
+{"k":"every_frame_cull_first.cam_fov","v":90.0000}
+{"k":"every_frame_cull_first.cam_ortho","v":"false"}
+{"k":"every_frame_cull_first.cull_ok","v":"true"}
+{"k":"every_frame_cull_first.visible_count","v":1.0000}
+{"k":"every_frame_cull_first.self_visible","v":"true"}
+{"k":"every_frame_cull_first.self_tex_null","v":"true"}
+{"k":"every_frame_cull_first.self_tex_name","v":"null"}
+{"k":"every_frame_cull_first.self_tex_same_rt","v":"false"}
+{"k":"every_frame_cull_first.self_tex_width","v":-1.0000}
+{"k":"every_frame_cull_first.recorded","v":"true"}
 {"k":"every_frame.before.face4.r","v":1.0000}
 {"k":"every_frame.before.face4.g","v":0.5529}
 {"k":"every_frame.before.face4.b","v":0.2275}
+{"k":"every_frame_cull_second.cam_fov","v":90.0000}
+{"k":"every_frame_cull_second.cam_ortho","v":"false"}
+{"k":"every_frame_cull_second.cull_ok","v":"true"}
+{"k":"every_frame_cull_second.visible_count","v":1.0000}
+{"k":"every_frame_cull_second.self_visible","v":"true"}
+{"k":"every_frame_cull_second.self_tex_null","v":"false"}
+{"k":"every_frame_cull_second.self_tex_name","v":"EveryFrameProbe"}
+{"k":"every_frame_cull_second.self_tex_same_rt","v":"true"}
+{"k":"every_frame_cull_second.self_tex_width","v":32.0000}
+{"k":"every_frame_cull_second.recorded","v":"true"}
 {"k":"every_frame.after.face4.r","v":1.0000}
 {"k":"every_frame.after.face4.g","v":0.2275}
 {"k":"every_frame.after.face4.b","v":1.0000}
