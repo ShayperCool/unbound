@@ -43,7 +43,10 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'flow-recovery': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'flow-tab-value': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'empty-layer-entries': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'first-tag': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'first-tag': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-tag-body': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'empty-sorting-map': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tag-body-boundary': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -56,7 +59,8 @@ WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
               'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
-              'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag')
+              'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag',
+              'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -148,6 +152,16 @@ def assemble_editor_session(root, profile):
                                       b'  m_RenderingLayers: [Default, A:\tB]\n', 1)
         if profile == 'first-tag':
             fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'  tags:  \n', 1)
+        if profile == 'tabbed-tag-body':
+            fixture = fixture.replace(b'  tags:\n', b'  tags:\t\n', 1)
+            fixture = fixture.replace(b'  m_RenderingLayers:\n  - Default\n  - ~\n',
+                                      b'  m_RenderingLayers: [Default, {name: Wrong}, After]\n', 1)
+        if profile == 'empty-sorting-map':
+            fixture = fixture[:fixture.index(b'  m_SortingLayers:\n')] + (
+                b'  m_SortingLayers: {}\n  m_RenderingLayers:\n  - Default\n  - ~\n'
+            )
+        if profile == 'tag-body-boundary':
+            fixture = fixture.replace(b'  tags:\n', b'  tags:  \n  # note before tags\n', 1)
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
