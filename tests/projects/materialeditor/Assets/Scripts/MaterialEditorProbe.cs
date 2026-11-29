@@ -121,6 +121,45 @@ public sealed class MaterialEditorProbe : MonoBehaviour
     CustomEditorForRenderPipeline ""ProbeShaderGUIA"" ""UnityEngine.Material""
 }";
 
+    const string ShaderDupRpSrc = @"Shader ""Probe/DupRp""
+{
+    Properties { _Val (""Val"", Float) = 1 }
+    SubShader { Pass { } }
+    CustomEditorForRenderPipeline ""ProbeShaderGUIA"" ""UnityEngine.Material""
+    CustomEditorForRenderPipeline ""ProbeShaderGUIB"" ""UnityEngine.Material""
+}";
+
+    const string TexTestShaderSrc = @"Shader ""Probe/TexTest""
+{
+    Properties
+    {
+        _MainTex (""Main Tex"", 2D) = ""white"" {}
+        _SecondTex (""Second Tex"", 2D) = ""white"" {}
+        _NonModTex (""NonMod Tex"", 2D) = ""white"" {}
+    }
+    SubShader { Pass { } }
+}";
+
+    const string ShaderMulti1Src = @"Shader ""Probe/Multi1""
+{
+    Properties
+    {
+        _Common (""Common"", Float) = 1
+        _Only1 (""Only1"", Float) = 2
+    }
+    SubShader { Pass { } }
+}";
+
+    const string ShaderMulti2Src = @"Shader ""Probe/Multi2""
+{
+    Properties
+    {
+        _Common (""Common"", Float) = 3
+        _Only2 (""Only2"", Float) = 4
+    }
+    SubShader { Pass { } }
+}";
+
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void StartProbe()
     {
@@ -255,6 +294,7 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         var shaderA = ShaderUtil.CreateShaderAsset(ShaderASrc, false);
         var shaderA2 = ShaderUtil.CreateShaderAsset(ShaderA2Src, false);
         var shaderB = ShaderUtil.CreateShaderAsset(ShaderBSrc, false);
+        var shaderDupRp = ShaderUtil.CreateShaderAsset(ShaderDupRpSrc, false);
 
         var shaderCustomEditorProp = typeof(Shader).GetProperty("customEditor", BindingFlags.Instance | BindingFlags.NonPublic);
         Record("shader/plain.customEditor", shaderCustomEditorProp.GetValue(plainShader) ?? "<null>");
@@ -268,6 +308,7 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         Record("shader/B.rpNullType", ShaderUtil.GetCustomEditorForRenderPipeline(shaderB, (Type)null) ?? "<null>");
         Record("shader/B.rpMiss", ShaderUtil.GetCustomEditorForRenderPipeline(shaderB, "No.Such.Pipeline") ?? "<null>");
         Record("shader/null.rp", ShaderUtil.GetCustomEditorForRenderPipeline(null, "UnityEngine.Material") ?? "<null>");
+        Record("shader/dupRp.result", ShaderUtil.GetCustomEditorForRenderPipeline(shaderDupRp, "UnityEngine.Material") ?? "<null>");
 
         // 3. EditorMaterialUtility
         var disableProp = typeof(EditorMaterialUtility).GetProperty("disableApplyMaterialPropertyDrawers", BindingFlags.Static | BindingFlags.NonPublic);
@@ -280,6 +321,7 @@ public sealed class MaterialEditorProbe : MonoBehaviour
 
         var defTex = new Texture2D(2, 2) { name = "DefaultTex" };
         var altTex = new Texture2D(2, 2) { name = "AltTex" };
+        var nonModTex = new Texture2D(2, 2) { name = "NonModTex" };
         EditorMaterialUtility.SetShaderDefaults(plainShader, new[] { "_MainTex" }, new Texture[] { defTex });
         Record("emu/getDefaultTex.hit", ((Texture)getDefaultTex.Invoke(null, new object[] { plainShader, "_MainTex" }))?.name ?? "<null>");
         Record("emu/getDefaultTex.miss", ((Texture)getDefaultTex.Invoke(null, new object[] { plainShader, "_NoSuch" }))?.name ?? "<null>");
@@ -295,6 +337,26 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         EditorMaterialUtility.ResetDefaultTextures(matReset, true);
         Record("emu/resetDefault.override", matReset.GetTexture("_MainTex")?.name ?? "<null>");
         Record("emu/resetDefault.nullMat", CatchType(() => EditorMaterialUtility.ResetDefaultTextures(null, false)));
+
+        var texShader = ShaderUtil.CreateShaderAsset(TexTestShaderSrc, false);
+        EditorMaterialUtility.SetShaderNonModifiableDefaults(texShader, new[] { "_NonModTex" }, new Texture[] { nonModTex });
+        Record("emu/getDefaultTex.nonMod", ((Texture)getDefaultTex.Invoke(null, new object[] { texShader, "_NonModTex" }))?.name ?? "<null>");
+        var matTex = new Material(texShader) { name = "TexTestMat" };
+        matTex.SetTexture("_SecondTex", altTex);
+        EditorMaterialUtility.ResetDefaultTextures(matTex, false);
+        Record("emu/resetDefault.noDef.noOverride", matTex.GetTexture("_SecondTex")?.name ?? "<null>");
+        EditorMaterialUtility.ResetDefaultTextures(matTex, true);
+        Record("emu/resetDefault.noDef.override", matTex.GetTexture("_SecondTex")?.name ?? "<null>");
+        Record("emu/resetDefault.nonMod.afterReset", matTex.GetTexture("_NonModTex")?.name ?? "<null>");
+
+        var texShader2 = ShaderUtil.CreateShaderAsset(TexTestShaderSrc, false);
+        EditorMaterialUtility.SetShaderNonModifiableDefaults(texShader2, new[] { "_MainTex" }, new Texture[] { defTex });
+        EditorMaterialUtility.SetShaderDefaults(texShader2, new[] { "_MainTex" }, new Texture[] { altTex });
+        Record("emu/getDefaultTex.nonModThenDef", ((Texture)getDefaultTex.Invoke(null, new object[] { texShader2, "_MainTex" }))?.name ?? "<null>");
+        var matTex2 = new Material(texShader2) { name = "TexTestMat2" };
+        matTex2.SetTexture("_MainTex", null);
+        EditorMaterialUtility.ResetDefaultTextures(matTex2, true);
+        Record("emu/resetDefault.nonModThenDef", matTex2.GetTexture("_MainTex")?.name ?? "<null>");
 
         // 4. EditorGUIUtility GetBoldDefaultFont / SetBoldDefaultFont
         var getBold = typeof(EditorGUIUtility).GetMethod("GetBoldDefaultFont", BindingFlags.Static | BindingFlags.NonPublic);
@@ -314,7 +376,11 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         Record("matState/allowLocking.default", (bool)allowLockProp.GetValue(baseMat));
         allowLockProp.SetValue(baseMat, false);
         Record("matState/allowLocking.setFalse", (bool)allowLockProp.GetValue(baseMat));
-        allowLockProp.SetValue(baseMat, true);
+        var soAllow = new SerializedObject(baseMat);
+        Record("matState/allowLocking.serializedFalse", soAllow.FindProperty("m_AllowLocking").boolValue);
+        soAllow.FindProperty("m_AllowLocking").boolValue = true;
+        soAllow.ApplyModifiedPropertiesWithoutUndo();
+        Record("matState/allowLocking.appliedTrue", (bool)allowLockProp.GetValue(baseMat));
 
         var serPropEnum = typeof(Material).Assembly.GetType("UnityEngine.MaterialSerializedProperty");
         var getStateInt = typeof(Material).GetMethod("GetPropertyState", BindingFlags.Instance | BindingFlags.NonPublic, null,
@@ -350,12 +416,71 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         varMat.renderQueue = 2500;
         RecordSerState("matState/ser.var.queue.set", varMat, "CustomRenderQueue");
 
-        // 6. MaterialEditor non-GUI statics & constants
+        var varSer = new Material(plainShader) { name = "VarSer", parent = baseMat };
+        varSer.RevertAllPropertyOverrides();
+        RecordSerState("matState/ser.revert.queue", varSer, "CustomRenderQueue");
+        RecordSerState("matState/ser.revert.gi", varSer, "LightmapFlags");
+        RecordSerState("matState/ser.revert.inst", varSer, "EnableInstancingVariants");
+        RecordSerState("matState/ser.revert.dsgi", varSer, "DoubleSidedGI");
+        // Set same values as parent
+        varSer.renderQueue = baseMat.renderQueue;
+        varSer.globalIlluminationFlags = baseMat.globalIlluminationFlags;
+        varSer.enableInstancing = baseMat.enableInstancing;
+        varSer.doubleSidedGI = baseMat.doubleSidedGI;
+        RecordSerState("matState/ser.same.queue", varSer, "CustomRenderQueue");
+        RecordSerState("matState/ser.same.gi", varSer, "LightmapFlags");
+        RecordSerState("matState/ser.same.inst", varSer, "EnableInstancingVariants");
+        RecordSerState("matState/ser.same.dsgi", varSer, "DoubleSidedGI");
+        // Set different values and mutate parent afterwards
+        varSer.RevertAllPropertyOverrides();
+        varSer.renderQueue = 2500;
+        varSer.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
+        varSer.enableInstancing = true;
+        varSer.doubleSidedGI = true;
+        baseMat.renderQueue = 2600;
+        baseMat.globalIlluminationFlags = MaterialGlobalIlluminationFlags.BakedEmissive;
+        baseMat.enableInstancing = false;
+        baseMat.doubleSidedGI = false;
+        Record("matState/ser.afterParentEdit.queue", varSer.renderQueue);
+        Record("matState/ser.afterParentEdit.gi", (int)varSer.globalIlluminationFlags);
+        Record("matState/ser.afterParentEdit.inst", varSer.enableInstancing);
+        Record("matState/ser.afterParentEdit.dsgi", varSer.doubleSidedGI);
+        allowLockProp.SetValue(varSer, false);
+        var varSerCopy = new Material(varSer);
+        RecordSerState("matState/ser.copy.queue", varSerCopy, "CustomRenderQueue");
+        RecordSerState("matState/ser.copy.inst", varSerCopy, "EnableInstancingVariants");
+        Record("matState/ser.copy.allowLocking", (bool)allowLockProp.GetValue(varSerCopy));
+        // Restore baseMat defaults for later tests
+        baseMat.renderQueue = -1;
+        baseMat.globalIlluminationFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
+
+        // 6. MaterialEditor & ShaderUtil GetMaterialPropertyNames, statics & constants
         Record("me/kMiniTextureFieldLabelIndentLevel", MaterialEditor.kMiniTextureFieldLabelIndentLevel);
         Record("me/propNames.plain", string.Join(",", MaterialEditor.GetMaterialPropertyNames(new Object[] { baseMat })));
         Record("me/propNames.empty", MaterialEditor.GetMaterialPropertyNames(Array.Empty<Object>()).Length);
         Record("me/propNames.null", CatchType(() => MaterialEditor.GetMaterialPropertyNames(null)));
         Record("me/propNames.nullElem", CatchType(() => MaterialEditor.GetMaterialPropertyNames(new Object[] { null })));
+
+        var shaderM1 = ShaderUtil.CreateShaderAsset(ShaderMulti1Src, false);
+        var shaderM2 = ShaderUtil.CreateShaderAsset(ShaderMulti2Src, false);
+        var matM1 = new Material(shaderM1) { name = "MatM1" };
+        var matM2 = new Material(shaderM2) { name = "MatM2" };
+        var notAMat = new GameObject("NotAMat");
+        var suGetPropNames = typeof(ShaderUtil).GetMethod("GetMaterialPropertyNames", BindingFlags.Static | BindingFlags.NonPublic);
+        string CallPropNames(Func<string[]> fn)
+        {
+            try { return "ok:" + string.Join(",", fn()); }
+            catch (TargetInvocationException tie) { return "throw:" + (tie.InnerException?.GetType().Name ?? tie.GetType().Name); }
+            catch (Exception e) { return "throw:" + e.GetType().Name; }
+        }
+        Record("me/propNames.multiShader", CallPropNames(() => MaterialEditor.GetMaterialPropertyNames(new Object[] { matM1, matM2 })));
+        Record("me/propNames.nonMat", CallPropNames(() => MaterialEditor.GetMaterialPropertyNames(new Object[] { notAMat })));
+        Record("me/propNames.mixedNonMat", CallPropNames(() => MaterialEditor.GetMaterialPropertyNames(new Object[] { matM1, notAMat })));
+        Record("su/propNames.multiShader", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { new Object[] { matM1, matM2 } })));
+        Record("su/propNames.empty", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { Array.Empty<Object>() })));
+        Record("su/propNames.null", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { null })));
+        Record("su/propNames.nonMat", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { new Object[] { notAMat } })));
+        Record("su/propNames.mixedNonMat", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { new Object[] { matM1, notAMat } })));
 
         var getTexType = typeof(MaterialEditor).GetMethod("GetTextureTypeFromDimension", BindingFlags.Static | BindingFlags.NonPublic);
         foreach (TextureDimension dim in new[] { TextureDimension.Unknown, TextureDimension.None, TextureDimension.Any, TextureDimension.Tex2D, TextureDimension.Tex3D, TextureDimension.Cube, TextureDimension.Tex2DArray, TextureDimension.CubeArray })
@@ -427,12 +552,24 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         ProbeShaderGUIB.Events.Clear();
         subEd.ShaderChanges.Clear();
 
+        Undo.IncrementCurrentGroup();
         subEd.SetShader(shaderB);
+        Undo.FlushUndoRecordObjects();
         Record("me/setShader.A2toB.shader", customMat.shader.name);
         Record("me/setShader.A2toB.gui", subEd.customShaderGUI?.GetType().Name ?? "<null>");
         Record("me/setShader.A2toB.eventsA", string.Join("|", ProbeShaderGUIA.Events));
         Record("me/setShader.A2toB.eventsB", string.Join("|", ProbeShaderGUIB.Events));
         Record("me/setShader.A2toB.onShaderChanged", string.Join("|", subEd.ShaderChanges));
+
+        subEd.ShaderChanges.Clear();
+        Undo.PerformUndo();
+        Record("me/setShader.undo.shader", customMat.shader.name);
+        Record("me/setShader.undo.gui", subEd.customShaderGUI?.GetType().Name ?? "<null>");
+        Record("me/setShader.undo.onShaderChanged", string.Join("|", subEd.ShaderChanges));
+
+        ProbeShaderGUIA.Events.Clear();
+        ProbeShaderGUIB.Events.Clear();
+        subEd.SetShader(shaderB, false);
 
         ProbeShaderGUIB.Events.Clear();
         subEd.SetShader(plainShader, false);
@@ -486,11 +623,19 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         Object.DestroyImmediate(subEd);
         Object.DestroyImmediate(defTex);
         Object.DestroyImmediate(altTex);
+        Object.DestroyImmediate(nonModTex);
         Object.DestroyImmediate(matReset);
+        Object.DestroyImmediate(matTex);
+        Object.DestroyImmediate(matTex2);
         Object.DestroyImmediate(baseMat);
         Object.DestroyImmediate(baseMat2);
         Object.DestroyImmediate(varMat);
         Object.DestroyImmediate(varMat2);
+        Object.DestroyImmediate(varSer);
+        Object.DestroyImmediate(varSerCopy);
+        Object.DestroyImmediate(matM1);
+        Object.DestroyImmediate(matM2);
+        Object.DestroyImmediate(notAMat);
         Object.DestroyImmediate(customMat);
     }
 

@@ -49,7 +49,8 @@ namespace UnityEngine.Tests
             var saved = MaterialTypeTree.FileBody(material, _ => YText.Scalar("{fileID: 0}"));
             Assert.Null(saved.Get("serializedVersion"));
             Assert.Null(saved.Get("m_Parent"));
-            Assert.Null(saved.Get("m_AllowLocking"));
+            Assert.Null(saved.Get("m_BuildTextureStacks"));
+            Assert.Equal("1", saved.Get("m_AllowLocking").Raw);
         }
 
         [Fact]
