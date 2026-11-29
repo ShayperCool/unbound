@@ -412,6 +412,9 @@ namespace Unbound.Runtime
             bool typedList = tagManagerScalars && key is ("tags" or "layers" or "m_SortingLayers" or "m_RenderingLayers");
             if (typedList && rest.StartsWith("\t"))
             {
+                while (at < lines.Count && (lines[at].Indent > indent ||
+                       lines[at].Indent == indent && IsItem(lines[at].Text)))
+                    at++;
                 map.Add(key, YText.Seq(flow: true));
                 return;
             }
@@ -462,9 +465,11 @@ namespace Unbound.Runtime
             bool implicitItems = false;
             while (!TakeFlowDelimiter(raw, ref at, ']'))
             {
-                var item = maps ? ReadTagManagerFlowMap(raw, ref at) : ReadTagManagerFlowScalar(raw, ref at);
+                bool mapping = at < raw.Length && raw[at] == '{';
+                var item = maps || mapping ? ReadTagManagerFlowMap(raw, ref at) : ReadTagManagerFlowScalar(raw, ref at);
                 if (item == null) return null;
                 if (maps || item.TagManagerQuote) list.Items.Add(item);
+                else if (mapping) list.Items.Add(YText.Scalar(""));
                 else
                 {
                     bool terminal = at < raw.Length && raw[at] == ']';
