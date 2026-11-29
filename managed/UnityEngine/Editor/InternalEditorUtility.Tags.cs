@@ -30,6 +30,7 @@ namespace UnityEditorInternal
                 Stubs.NotImplemented(api + ": TagManager settings without a tag list");
                 return;
             }
+            SettingsAssets.RecordPlayTagManagerEdit(file);
             if (!string.IsNullOrEmpty(tag) && !Unbound.Runtime.TagManager.IsDefined(tag))
             {
                 tags.Flow = false;
