@@ -239,6 +239,7 @@ impl<'a> Parser<'a> {
     }
 
     fn discard_tag_manager_body(&mut self) {
+        // Keep the next document marker available to the enclosing reader.
         while self
             .lines
             .get(self.pos)
@@ -456,18 +457,23 @@ impl<'a> Parser<'a> {
                         self.discard_tag_manager_body();
                         return Ok(Value::Null);
                     }
-                    let line = self.pos;
-                    self.pos += 1;
-                    if let Some(lines) = physical {
-                        if next.indent == 0 && tag_manager_header(next.text).is_some() {
-                            bail!("line {}: unterminated flow collection", number + 1);
+                    if physical.is_some()
+                        && next.indent == 0
+                        && tag_manager_header(next.text).is_some()
+                    {
+                        if typed_item {
+                            return Ok(Value::Null);
                         }
+                        bail!("line {}: unterminated flow collection", number + 1);
+                    }
+                    if let Some(lines) = physical {
                         text.push('\n');
-                        text.push_str(lines[line]);
+                        text.push_str(lines[self.pos]);
                     } else if !next.comment {
                         text.push(' ');
                         text.push_str(next.text);
                     }
+                    self.pos += 1;
                 }
                 let mut flow = Flow {
                     chars: text.as_bytes(),

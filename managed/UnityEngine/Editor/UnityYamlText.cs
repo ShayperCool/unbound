@@ -512,7 +512,10 @@ namespace Unbound.Runtime
                     return YText.Scalar("");
                 }
                 if (boundary == FlowContinuation.Quoted && continuation.Indent == 0 && TryTagManagerHeader(continuation.Text, out _, out _))
-                    return null;
+                {
+                    at = next;
+                    return YText.Scalar("");
+                }
                 if (arrayField && (continuation.Indent < indent ||
                     (continuation.Indent == indent && !continuation.Text.AsSpan().TrimStart(" \t").StartsWith(mapping ? "}" : "]"))))
                     return null;

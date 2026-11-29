@@ -602,25 +602,34 @@ fn tag_manager_incomplete_block_collection_at_eof_leaves_an_empty_slot() {
 }
 
 #[test]
-fn tag_manager_typed_flow_discards_non_header_lines_at_column_zero() {
-    let text = concat!(
-        "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
-        "  - | # Marker:\tcomment\n    Body\n",
-        "   - [First,\n]\n  - Tail\n  tags: [Discarded]\n",
-        "--- !u!78 &2\nTagManager:\n  tags: [Following]\n",
-    );
-    let documents = super::parse_documents_with(text, true).unwrap();
-    assert_eq!(documents.len(), 2);
-    let body = &documents[0].body;
-    let rendering = body
-        .get("m_RenderingLayers")
-        .and_then(Value::as_seq)
-        .unwrap();
-    assert_eq!(rendering[0].as_str(), Some("Default"));
-    assert_eq!(rendering[1..], [Value::Null, Value::Null]);
-    assert!(body.get("tags").is_none());
-    let tags = documents[1].body.get("tags").and_then(Value::as_seq).unwrap();
-    assert_eq!(tags[0].as_str(), Some("Following"));
+fn tag_manager_typed_flow_recovery_preserves_the_next_document() {
+    for remaining in [
+        "[First,\n]\n  - Tail\n  tags: [Discarded]\n",
+        "[\"First\n",
+        "{name: \"First\n",
+    ] {
+        let text = format!(
+            concat!(
+                "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
+                "  - | # Marker:\tcomment\n    Body\n",
+                "   - {remaining}",
+                "--- !u!78 &2\nTagManager:\n  tags: [Following]\n",
+            ),
+            remaining = remaining,
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        assert_eq!(documents.len(), 2);
+        let body = &documents[0].body;
+        let rendering = body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(rendering[0].as_str(), Some("Default"));
+        assert_eq!(rendering[1..], [Value::Null, Value::Null]);
+        assert!(body.get("tags").is_none());
+        let tags = documents[1].body.get("tags").and_then(Value::as_seq).unwrap();
+        assert_eq!(tags[0].as_str(), Some("Following"));
+    }
 }
 
 #[test]
