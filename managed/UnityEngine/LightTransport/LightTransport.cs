@@ -543,6 +543,7 @@ namespace UnityEngine.LightTransport
                     Range = item.Range,
                     SpotAngle = item.SpotAngle,
                     ShadowmaskChannel = -1,
+                    Luminance = item.Luminance,
                 });
             }
             return (lightsJson, lightMetas);
@@ -585,6 +586,7 @@ namespace UnityEngine.LightTransport
             public float Range;
             public float SpotAngle;
             public int ShadowmaskChannel;
+            public float? Luminance;
         }
 
         public unsafe partial class BakeInput
@@ -814,32 +816,50 @@ namespace UnityEngine.LightTransport
             if (bakeInput == null || bakeInput.Lights.Length == 0 || count == 0 || maxLights <= 0)
                 return result;
             var lights = bakeInput.Lights;
+            var candidates = new List<(int Index, int Channel, float Score)>(lights.Length);
             for (int p = 0; p < count; p++)
             {
                 Vector3 pos = probePositions[p];
-                int slot = 0;
-                int usedChannels = 0;
-                for (int li = 0; li < lights.Length && slot < maxLights; li++)
+                if (float.IsNaN(pos.x) || float.IsNaN(pos.y) || float.IsNaN(pos.z))
+                    continue;
+                candidates.Clear();
+                for (int li = 0; li < lights.Length; li++)
                 {
                     ref readonly var light = ref lights[li];
                     if (light.Mode != 1 || light.ShadowmaskChannel < 0 || light.ShadowmaskChannel >= 32) continue;
-                    int chBit = 1 << light.ShadowmaskChannel;
-                    if ((usedChannels & chBit) != 0) continue;
-                    if (light.Kind != 0)
+                    float lum = light.Luminance ?? 1f;
+                    if (float.IsNaN(lum)) continue;
+                    float score;
+                    if (light.Kind == 0)
+                    {
+                        score = lum;
+                    }
+                    else
                     {
                         Vector3 fromLight = pos - light.Position;
                         float distSq = fromLight.sqrMagnitude;
-                        if (!(light.Range > 0f) || !(distSq < light.Range * light.Range)) continue;
-                        if (light.Kind == 2 && distSq > 1e-12f)
-                        {
-                            float halfAngleRad = Mathf.Clamp(light.SpotAngle, 0f, 180f) * 0.5f * Mathf.Deg2Rad;
-                            float cosHalf = Mathf.Cos(halfAngleRad);
-                            float dirDot = Vector3.Dot(fromLight / Mathf.Sqrt(distSq), light.Forward.normalized);
-                            if (!(dirDot >= cosHalf)) continue;
-                        }
+                        float r2 = light.Range * light.Range;
+                        if (!(light.Range > 0f && distSq <= r2)) continue;
+                        score = lum / (1f + (25f / r2) * distSq);
                     }
+                    candidates.Add((li, light.ShadowmaskChannel, score));
+                }
+                // Descending by attenuated luminance, preserving bake order on ties (matches
+                // light_probes::occlusion and Unity 6000.0.71f1 UrpShadowmask/UrpSubtractive).
+                candidates.Sort((a, b) =>
+                {
+                    int cmp = b.Score.CompareTo(a.Score);
+                    return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+                });
+                int slot = 0;
+                int usedChannels = 0;
+                for (int ci = 0; ci < candidates.Count && slot < maxLights; ci++)
+                {
+                    var c = candidates[ci];
+                    int chBit = 1 << c.Channel;
+                    if ((usedChannels & chBit) != 0) continue;
                     usedChannels |= chBit;
-                    result[p * maxLights + slot] = li;
+                    result[p * maxLights + slot] = c.Index;
                     slot++;
                 }
             }

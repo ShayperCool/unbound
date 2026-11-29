@@ -230,9 +230,8 @@ namespace UnityEngine.Tests
             var environment = new LightingSettings { bakedGI = false, realtimeGI = false };
             // (The project's own assets: Assets/ here.)
             System.Func<string, bool> own = path => path.StartsWith("Assets/", System.StringComparison.Ordinal);
-            string Unwritten(LightingSettings settings, string folder, bool made, bool pipeline = false, bool lightmaps = false, string probes = null,
-                bool probeGroups = false) =>
-                RealtimeGI.Unwritten(settings, folder, made, pipeline, lightmaps, probes, own, probeGroups);
+            string Unwritten(LightingSettings settings, string folder, bool made, bool lightmaps = false, string probes = null) =>
+                RealtimeGI.Unwritten(settings, folder, made, lightmaps, probes, own);
             try
             {
                 using (TestRelease.Pin(TestRelease.Measured))
@@ -423,36 +422,33 @@ namespace UnityEngine.Tests
                     // an untitled scene, a scene of a package the project does not hold: not written.
                     Assert.Contains("did not make", Unwritten(environment, "Assets/Scenes/Lit", false));
                     Assert.Contains("untitled", Unwritten(environment, null, true));
-                    // A render pipeline asset's bake is measured across Baked Indirect, Directional,
+                    // Baked GI combinations are written across Baked Indirect, Directional,
                     // Shadowmask, Subtractive, compressed lightmaps, LightProbeGroups, and
-                    // environment-only bakes on 6000.0 (tests/projects/apvbake, tests/projects/urpbake).
+                    // environment-only bakes on 6000.0 (tests/projects/bakedbuffers, apvbake, urpbake).
                     environment.lightmapCompression = LightmapCompression.None;
                     environment.bakedGI = true;
                     environment.directionalityMode = LightmapsMode.NonDirectional;
                     environment.mixedBakeMode = MixedLightingMode.IndirectOnly;
-                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, pipeline: true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.lightmapCompression = LightmapCompression.HighQuality;
-                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, pipeline: true, lightmaps: true));
                     Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.lightmapCompression = LightmapCompression.None;
-                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, pipeline: true, lightmaps: true, probeGroups: true));
                     environment.directionalityMode = LightmapsMode.CombinedDirectional;
-                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, pipeline: true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.directionalityMode = LightmapsMode.NonDirectional;
                     environment.mixedBakeMode = MixedLightingMode.Shadowmask;
-                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, pipeline: true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.mixedBakeMode = MixedLightingMode.Subtractive;
-                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, pipeline: true, lightmaps: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, lightmaps: true));
                     environment.mixedBakeMode = MixedLightingMode.IndirectOnly;
                     environment.bakedGI = false;
-                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true, pipeline: true));
+                    Assert.Null(Unwritten(environment, "Assets/Scenes/Lit", true));
                     Assert.Contains("own assets", Unwritten(environment, "Packages/com.unity.render-pipelines.core/Samples/Lit", true));
                 }
-                // Another release family: not measured, not written (built-in and render pipeline alike).
+                // Another release family: not measured, not written.
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
                     Assert.Contains("not measured", Unwritten(environment, "Assets/Scenes/Lit", true));
-                    Assert.Contains("not measured", Unwritten(environment, "Assets/Scenes/Lit", true, pipeline: true));
                 }
             }
             finally

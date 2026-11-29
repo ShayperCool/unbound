@@ -86,6 +86,38 @@ public static class UrpBakeRecord
                     sceneLog.Add("wrote " + path);
                 }
                 File.WriteAllLines(Path.Combine(sceneOut, "log.txt"), sceneLog);
+                // Export default reflection cubemap texels (after copying written/ so the baked
+                // .exr and .meta stay unmodified) so ReflectionProbe-0.exr pixel data is verified.
+                var refl = ReflectionProbe.defaultTexture as Cubemap;
+                if (refl != null)
+                {
+                    var asset = AssetDatabase.GetAssetPath(refl);
+                    if (!string.IsNullOrEmpty(asset) && asset.StartsWith("Assets/", StringComparison.Ordinal))
+                    {
+                        if (!refl.isReadable)
+                        {
+                            var importer = (TextureImporter)AssetImporter.GetAtPath(asset);
+                            importer.isReadable = true;
+                            importer.textureCompression = TextureImporterCompression.Uncompressed;
+                            importer.SaveAndReimport();
+                            refl = AssetDatabase.LoadAssetAtPath<Cubemap>(asset);
+                        }
+                        if (refl != null && refl.isReadable)
+                        {
+                            File.WriteAllText(Path.Combine(sceneOut, "cube_size.txt"), refl.width.ToString());
+                            using (var w = new BinaryWriter(File.Create(Path.Combine(sceneOut, "cube.f32"))))
+                                for (int level = 0; level < refl.mipmapCount; level++)
+                                    for (int face = 0; face < 6; face++)
+                                        foreach (var p in refl.GetPixels((CubemapFace)face, level))
+                                        {
+                                            w.Write(p.r);
+                                            w.Write(p.g);
+                                            w.Write(p.b);
+                                            w.Write(p.a);
+                                        }
+                        }
+                    }
+                }
                 log.Add($"{name}: baked={baked} lines={sceneLog.Count}");
             }
             File.WriteAllLines(Path.Combine(output, "summary.txt"), log);

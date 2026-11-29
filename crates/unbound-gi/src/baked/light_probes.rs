@@ -407,7 +407,7 @@ fn occlusion_importance(light: &Light, p: [f32; 3]) -> Option<f32> {
     let dz = light.position[2] - p[2];
     let d2 = dx * dx + dy * dy + dz * dz;
     let r2 = light.range * light.range;
-    if d2 > r2 {
+    if !(light.range > 0.0 && d2 <= r2) {
         return None;
     }
     let atten = if r2 > 0.0 {
@@ -684,6 +684,21 @@ mod tests {
             occlusion(&[[0.0, -1.0, 0.0]], &lights, &channels, &floor, None)[0].occlusion[0],
             0.0
         );
+        // Non-positive or NaN range, and NaN probe positions, are rejected rather than included.
+        let mut neg_range = spot(Mode::Mixed);
+        neg_range.kind = Kind::Point;
+        neg_range.range = -5.0;
+        let mut nan_range = neg_range.clone();
+        nan_range.range = f32::NAN;
+        let invalid = occlusion(
+            &[[0.0, -1.0, 0.0], [f32::NAN, 0.0, 0.0]],
+            &[neg_range, nan_range],
+            &[Some(0), Some(1)],
+            &Scene::new([]),
+            None,
+        );
+        assert_eq!(invalid[0].lights, [-1, -1, -1, -1]);
+        assert_eq!(invalid[1].lights, [-1, -1, -1, -1]);
     }
 
     #[test]

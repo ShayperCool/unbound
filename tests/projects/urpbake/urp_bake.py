@@ -37,6 +37,44 @@ SCENES = [
 EXR_TOLERANCE = 3.5e-3
 PNG_TOLERANCE = 2
 DATA_TOLERANCE = 2e-3
+CUBE_TOLERANCE = 2e-2
+
+
+def read_floats(data):
+    from array import array
+    a = array('f')
+    a.frombytes(data)
+    if sys.byteorder != 'little':
+        a.byteswap()
+    return a
+
+
+def cube_difference(got, want, size, tol=CUBE_TOLERANCE):
+    """Compare every mip level and face of a reflection cubemap (as in bakeenvironment)."""
+    if len(got) != len(want):
+        return f'{len(got)} values, expected {len(want)}'
+    problems, at, level = [], 0, 0
+    while at < len(want):
+        side = max(1, size >> level)
+        count = 6 * side * side * 4
+        if at + count > len(want):
+            return f'truncated at mip {level}'
+        g = got[at:at + count]
+        w = want[at:at + count]
+        peak = max((abs(v) for v in w), default=0.0)
+        limit = tol * max(1.0, peak)
+        worst = 0.0
+        bad = 0
+        for gv, wv in zip(g, w):
+            d = abs(gv - wv)
+            if not math.isfinite(gv) or d > limit:
+                bad += 1
+                worst = max(worst, d)
+        if bad:
+            problems.append(f'mip {level}: {bad}/{count} values exceed {limit:.4g} (worst {worst:.4g})')
+        at += count
+        level += 1
+    return '; '.join(problems) if problems else None
 
 
 def exr_header(data):
@@ -74,16 +112,16 @@ def editor(out, method, env, label, *, vulkan=False):
     return int(result.get('exit_code') != 0 or bool(result.get('forced_exit')))
 
 
-def create():
+def create(force=False):
     target = PROBE/'Assets/Scenes'
-    if any(target.glob('*.unity')):
+    if not force and any(target.glob('*.unity')):
         sys.exit(f'refusing to overwrite {target}')
     out = WORK/private_label('create')
     project_copy(PROBE, out/'project', package_cache=False)
     if editor(out, 'UrpBakeSetup.Create', {}, 'create'):
         return 1
     for path in sorted((out/'project/Assets/Scenes').iterdir()):
-        if not (target/path.name).exists():
+        if force or not (target/path.name).exists():
             shutil.copy2(path, target/path.name)
     return 0
 
@@ -182,10 +220,14 @@ def decode_scene(scene_dir, scene_name):
             images[name] = path.read_bytes()
         elif name.endswith('.meta'):
             metas[name] = baked_files.normalized(name, path.read_bytes(), folder).decode('utf-8', errors='replace')
-    return log_text, ld, images, metas
+    cube = None
+    if (scene_dir/'cube.f32').is_file() and (scene_dir/'cube_size.txt').is_file():
+        cube = (int((scene_dir/'cube_size.txt').read_text().strip()), (scene_dir/'cube.f32').read_bytes())
+    return log_text, ld, images, metas, cube
 
 
 def compare_dirs(ref_root, got_raw, only=None):
+    import zlib
     selected = [s for s in SCENES if not only or s in only.split(',')]
     failures = []
     passed = 0
@@ -195,11 +237,14 @@ def compare_dirs(ref_root, got_raw, only=None):
         if not gdir.is_dir():
             failures.append(f'{name}: missing output directory')
             continue
-        g_log, g_ld, g_imgs, g_metas = decode_scene(gdir, name)
+        g_log, g_ld, g_imgs, g_metas, g_cube = decode_scene(gdir, name)
         r_log = (rdir/'log.txt').read_text()
         r_ld = json.loads((rdir/'lighting_data.json').read_text()) if (rdir/'lighting_data.json').is_file() else None
         r_metas = json.loads((rdir/'metas.json').read_text()) if (rdir/'metas.json').is_file() else {}
         r_imgs = {p.name: p.read_bytes() for p in sorted(rdir.iterdir()) if p.suffix in ('.exr', '.png')}
+        r_cube = None
+        if (rdir/'cube.f32.z').is_file() and (rdir/'cube_size.txt').is_file():
+            r_cube = (int((rdir/'cube_size.txt').read_text().strip()), zlib.decompress((rdir/'cube.f32.z').read_bytes()))
         scene_errs = []
         if g_log != r_log:
             scene_errs.append(f'log differs:\n  want: {r_log.splitlines()}\n  got:  {g_log.splitlines()}')
@@ -222,6 +267,15 @@ def compare_dirs(ref_root, got_raw, only=None):
                 d = image_diff(iname, rbytes, g_imgs[iname], EXR_TOLERANCE, PNG_TOLERANCE)
                 if d:
                     scene_errs.append(f'image {iname}: {d}')
+        if (r_cube is None) != (g_cube is None):
+            scene_errs.append(f'reflection cube presence differs: want={r_cube is not None} got={g_cube is not None}')
+        elif r_cube is not None:
+            if r_cube[0] != g_cube[0]:
+                scene_errs.append(f'reflection cube size differs: want={r_cube[0]} got={g_cube[0]}')
+            else:
+                cd = cube_difference(read_floats(g_cube[1]), read_floats(r_cube[1]), r_cube[0])
+                if cd:
+                    scene_errs.append(f'reflection cube: {cd}')
         if scene_errs:
             failures.append(f'{name}:\n  ' + '\n  '.join(scene_errs))
         else:
@@ -235,16 +289,18 @@ def compare_dirs(ref_root, got_raw, only=None):
     return 0
 
 
-def publish(label1, label2, release):
+def publish(label1, label2, release, only=None):
+    import zlib
     raw1 = WORK/label1/'raw'
     raw2 = WORK/label2/'raw'
     ref = PROBE/'Reference'/f'unity-{release}'
-    if ref.exists():
+    selected = [s for s in SCENES if not only or s in only.split(',')]
+    if not only and ref.exists():
         shutil.rmtree(ref)
-    ref.mkdir(parents=True)
-    for name in SCENES:
-        l1, ld1, imgs1, metas1 = decode_scene(raw1/'scenes'/name, name)
-        l2, ld2, imgs2, metas2 = decode_scene(raw2/'scenes'/name, name)
+    ref.mkdir(parents=True, exist_ok=True)
+    for name in selected:
+        l1, ld1, imgs1, metas1, cube1 = decode_scene(raw1/'scenes'/name, name)
+        l2, ld2, imgs2, metas2, cube2 = decode_scene(raw2/'scenes'/name, name)
         if l1 != l2:
             sys.exit(f'{name}: log.txt differs between repeats')
         if metas1 != metas2:
@@ -258,7 +314,17 @@ def publish(label1, label2, release):
             err = image_diff(iname, imgs1[iname], imgs2[iname], 1e-4, 1)
             if err:
                 sys.exit(f'{name}: {iname} differs between repeats: {err}')
+        if (cube1 is None) != (cube2 is None):
+            sys.exit(f'{name}: cube presence differs between repeats')
+        if cube1 is not None:
+            if cube1[0] != cube2[0]:
+                sys.exit(f'{name}: cube size differs between repeats')
+            cerr = cube_difference(read_floats(cube1[1]), read_floats(cube2[1]), cube1[0], tol=1e-3)
+            if cerr:
+                sys.exit(f'{name}: cube differs between repeats: {cerr}')
         sref = ref/name
+        if sref.exists():
+            shutil.rmtree(sref)
         sref.mkdir()
         (sref/'log.txt').write_text(l1)
         if ld1 is not None:
@@ -266,14 +332,18 @@ def publish(label1, label2, release):
         (sref/'metas.json').write_text(json.dumps(metas1, indent=2, sort_keys=True) + '\n')
         for iname, data in imgs1.items():
             (sref/iname).write_bytes(data)
-    print(f'published {len(SCENES)} scenes to {ref}')
+        if cube1 is not None:
+            (sref/'cube_size.txt').write_text(f'{cube1[0]}\n')
+            (sref/'cube.f32.z').write_bytes(zlib.compress(cube1[1], 6))
+    print(f'published {len(selected)} scenes to {ref}')
     return 0
 
 
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('create')
+    cr = sub.add_parser('create')
+    cr.add_argument('--force', action='store_true')
     n = sub.add_parser('native')
     n.add_argument('--label', required=True)
     n.add_argument('--only', default=None)
@@ -281,6 +351,7 @@ def main():
     pub.add_argument('label1')
     pub.add_argument('label2')
     pub.add_argument('--release', default='6000.0.71f1')
+    pub.add_argument('--only', default=None)
     e = sub.add_parser('engine')
     e.add_argument('--label', required=True)
     e.add_argument('--only', default=None)
@@ -293,11 +364,11 @@ def main():
     chk.add_argument('--only', default=None)
     args = p.parse_args()
     if args.cmd == 'create':
-        return create()
+        return create(args.force)
     if args.cmd == 'native':
         return native(args.label, args.only)
     if args.cmd == 'publish':
-        return publish(args.label1, args.label2, args.release)
+        return publish(args.label1, args.label2, args.release, args.only)
     if args.cmd == 'engine':
         return engine(args.label, args.only)
     if args.cmd == 'compare':
