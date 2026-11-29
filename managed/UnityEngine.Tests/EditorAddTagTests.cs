@@ -67,6 +67,9 @@ namespace UnityEngine.Tests
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
             Assert.Equal("\"EscapedFirst\\uD83D\\uDC8E\"", YamlScalars.Text("EscapedFirst💎", 0, 0, breaks: false));
+            Assert.Equal("A_B", YText.Scalar("\"A\\_B\"").Text);
+            Assert.Equal("U0001F48E", YText.Scalar("\"\\U0001F48E\"").Text);
+            Assert.Equal("abvfeNLP", YText.Scalar("\"\\a\\b\\v\\f\\e\\N\\L\\P\"").Text);
         }
 
         [Theory]

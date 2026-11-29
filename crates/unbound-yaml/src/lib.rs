@@ -104,14 +104,23 @@ fn normalize_tag_manager_sorting(sorting: &mut Value) {
             Value::Map(map) => map,
             _ => Map::default(),
         };
-        let (name, id) = if index == 0 { ("Default", "0") } else { ("", "1") };
+        let (name, default_id) = if index == 0 { ("Default", 0) } else { ("", 1) };
         if layer.get("name").is_none() {
             layer.insert("name", Value::Scalar(name.into()));
         }
-        if layer.get("uniqueID").is_none() {
-            layer.insert("uniqueID", Value::Scalar(id.into()));
-        }
-        has_default |= layer.get("uniqueID").and_then(Value::as_i64).unwrap_or(0) as u32 == 0;
+        let id = layer.get("uniqueID").map_or(default_id, |field| {
+            field
+                .as_str()
+                .and_then(|text| {
+                    parse::decimal_prefix(
+                        text.trim_start_matches(|c: char| c.is_ascii_whitespace()),
+                    )
+                })
+                .and_then(|(prefix, _)| prefix.parse::<i64>().ok())
+                .unwrap_or(0) as u32
+        });
+        layer.insert("uniqueID", Value::Scalar(id.to_string()));
+        has_default |= id == 0;
         layers.push(Value::Map(layer));
     }
     if !has_default {

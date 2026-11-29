@@ -32,26 +32,27 @@ impl Line<'_> {
 
 /// Unity recognizes a serialized class and object ID at the start of a tagged header.
 pub(crate) fn tag_manager_header(text: &str) -> Option<(i32, i64)> {
-    fn decimal(text: &str) -> Option<(&str, &str)> {
-        let sign = usize::from(text.starts_with(['+', '-']));
-        let digits = text.as_bytes()[sign..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        (digits != 0).then(|| text.split_at(sign + digits))
-    }
     let space = |c: char| c.is_ascii_whitespace();
     let class = text
         .strip_prefix("---")?
         .trim_start_matches(space)
         .strip_prefix("!u!")?;
-    let (class, rest) = decimal(class.trim_start_matches(space))?;
+    let (class, rest) = decimal_prefix(class.trim_start_matches(space))?;
     let file = rest.trim_start_matches(space).strip_prefix('&')?;
-    let (file, _) = decimal(file.trim_start_matches(space))?;
+    let (file, _) = decimal_prefix(file.trim_start_matches(space))?;
     Some((
         class.parse().unwrap_or_default(),
         file.parse().unwrap_or_default(),
     ))
+}
+
+pub(crate) fn decimal_prefix(text: &str) -> Option<(&str, &str)> {
+    let sign = usize::from(text.starts_with(['+', '-']));
+    let digits = text.as_bytes()[sign..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    (digits != 0).then(|| text.split_at(sign + digits))
 }
 
 pub(crate) struct Parser<'a> {
@@ -203,13 +204,17 @@ impl<'a> Parser<'a> {
         if !comment || !self.peek_content().is_some_and(|next| next.indent == indent && next.is_seq_item()) {
             return false;
         }
+        self.discard_body_lines(indent);
+        true
+    }
+
+    fn discard_body_lines(&mut self, indent: usize) {
         // Leave the next document available to the enclosing reader.
         while self.lines.get(self.pos).is_some_and(|next|
             next.is_blank() || next.comment || next.indent >= indent)
         {
             self.pos += 1;
         }
-        true
     }
 
     fn parse_seq(&mut self, indent: usize, sorting_entries: bool) -> Result<Value> {
@@ -319,7 +324,15 @@ impl<'a> Parser<'a> {
             b'{' | b'[' => {
                 let physical = self.tag_manager_lines.as_deref();
                 let mut text = self.physical_suffix(rest).to_owned();
-                while !flow_balanced(&text, physical.is_some()) {
+                loop {
+                    match flow_boundary(&text, physical.is_some()) {
+                        FlowBoundary::Complete => break,
+                        FlowBoundary::StopsBlock if sequence_indent.is_some() => {
+                            self.discard_body_lines(1);
+                            return Ok(Value::Null);
+                        }
+                        _ => {}
+                    }
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
@@ -492,7 +505,13 @@ fn starts_block_map(content: &str, tab_separator: bool) -> bool {
     }
 }
 
-fn flow_balanced(text: &str, tag_manager: bool) -> bool {
+enum FlowBoundary {
+    Complete,
+    Continues,
+    StopsBlock,
+}
+
+fn flow_boundary(text: &str, tag_manager: bool) -> FlowBoundary {
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
     let mut scalar_start = true;
@@ -522,7 +541,7 @@ fn flow_balanced(text: &str, tag_manager: bool) -> bool {
                     b'}' | b']' => {
                         depth -= 1;
                         if tag_manager && depth == 0 {
-                            return true;
+                            return FlowBoundary::Complete;
                         }
                         collections.pop();
                     }
@@ -550,7 +569,22 @@ fn flow_balanced(text: &str, tag_manager: bool) -> bool {
         }
         i += 1;
     }
-    depth <= 0 && quote.is_none()
+    if depth <= 0 && quote.is_none() {
+        return FlowBoundary::Complete;
+    }
+    // Within a block item, a bare sequence opener or a break in a plain map value
+    // ends this settings body. A quoted value and a completed entry can wrap.
+    let last = text
+        .trim_end_matches(|c: char| c.is_ascii_whitespace())
+        .as_bytes()
+        .last();
+    let unfinished_map_value = matches!(collections.last(), Some(Some(false)))
+        && !matches!(last, Some(b'\'' | b'"' | b']' | b'}'));
+    if tag_manager && quote.is_none() && (last == Some(&b'[') || unfinished_map_value) {
+        FlowBoundary::StopsBlock
+    } else {
+        FlowBoundary::Continues
+    }
 }
 
 fn quoted_closed(text: &str, quote: u8, tag_manager: bool) -> bool {

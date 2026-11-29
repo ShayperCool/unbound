@@ -371,6 +371,55 @@ fn tag_manager_sorting_collections_read_values_in_source_order() {
 }
 
 #[test]
+fn tag_manager_sorting_ids_read_the_decimal_prefix() {
+    for (text, id) in [
+        ("4.2e1", 4),
+        ("+17", 17),
+        ("-19.75", 4_294_967_277),
+        ("0x2A", 0),
+        ("' 0043 follow'", 43),
+        ("absent", 0),
+    ] {
+        let document = format!(
+            "--- !u!78 &1\nTagManager:\n  m_SortingLayers:\n  - name: Default\n    uniqueID: 0\n  - name: Custom\n    uniqueID: {text}\n"
+        );
+        let documents = super::parse_documents_with(&document, true).unwrap();
+        let layers = documents[0]
+            .body
+            .get("m_SortingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(layers[1].get("uniqueID").and_then(Value::as_i64), Some(id));
+    }
+}
+
+#[test]
+fn tag_manager_block_collections_stop_at_the_measured_breaks() {
+    for (item, has_following) in [
+        ("[First,\n    More]", true),
+        ("[First\n    Tail]", true),
+        ("[\"First:\n    Tail\"]", true),
+        ("{\n    key: Value}", true),
+        ("[\n    Dropped]", false),
+        ("{key: Wrong\n    Tail}", false),
+    ] {
+        let text = format!(
+            "--- !u!78 &1\nTagManager:\n  tags:\n  - Ordinary\n  - {item}\n  - Following\n  m_RenderingLayers: [Default, ~]\n"
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let body = &documents[0].body;
+        let tags = body.get("tags").and_then(Value::as_seq).unwrap();
+        assert_eq!(tags[0].as_str(), Some("Ordinary"));
+        assert!(tags[1].as_str().is_none());
+        assert_eq!(
+            tags.get(2).and_then(Value::as_str),
+            has_following.then_some("Following")
+        );
+        assert_eq!(body.get("m_RenderingLayers").is_some(), has_following);
+    }
+}
+
+#[test]
 fn tag_manager_flow_mapping_items_do_not_erase_following_names() {
     for (flow, expected) in [
         ("[Default, {name: [Wrong]}, After]", vec!["Default", "", "After"]),

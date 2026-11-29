@@ -1174,7 +1174,7 @@ namespace Unbound.Runtime
         static string DoubleQuoted(string s)
         {
             var sb = new StringBuilder("\"");
-            bool escapeSupplementary = Compat.EditorYamlSupplementaryEscapesMeasured;
+            bool escapeSupplementary = Compat.EditorYamlExtendedEscapesMeasured;
             for (int i = 0; i < s.Length; i++)
             {
                 char c = s[i];
