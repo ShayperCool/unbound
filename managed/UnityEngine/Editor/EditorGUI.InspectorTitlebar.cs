@@ -498,6 +498,19 @@ namespace UnityEditor
             return ResolveTypeThumbnail(managedType);
         }
 
+        static bool ReferencesCollectibleAssembly(Type type)
+        {
+            if (type == null) return false;
+            if (type.Assembly.IsCollectible) return true;
+            if (type.HasElementType && ReferencesCollectibleAssembly(type.GetElementType())) return true;
+            if (type.IsGenericType)
+            {
+                foreach (var arg in type.GetGenericArguments())
+                    if (ReferencesCollectibleAssembly(arg)) return true;
+            }
+            return false;
+        }
+
         static Texture2D ResolveTypeThumbnail(Type type)
         {
             if (type == null || !typeof(Object).IsAssignableFrom(type)) return null;
@@ -521,7 +534,7 @@ namespace UnityEditor
                 }
             }
             icon ??= EditorIcons.OwnClassIcon(typeof(DefaultAsset));
-            if (!type.Assembly.IsCollectible)
+            if (!ReferencesCollectibleAssembly(type))
                 cache[type] = icon;
             return icon;
         }
