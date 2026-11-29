@@ -1,0 +1,31 @@
+{"k":"layer.uss","v":"unity-layer-field|unity-layer-field__label|unity-layer-field__input"}
+{"k":"layer.def","v":"label=|val=0|text=Default|hasUss=True|choices=0,1,2,4,5"}
+{"k":"layer.ctorLabelVal","v":"label=MyLayer|val=5|text=UI"}
+{"k":"layer.ctorVal","v":"label=|val=4|text=Water"}
+{"k":"layer.setInvalid","v":"val=5|text=UI|notified=0"}
+{"k":"layer.setNoNotifyInvalid","v":"val=5|text=UI"}
+{"k":"layer.setValid","v":"val=1|text=TransparentFX|notified=1"}
+{"k":"layer.setNoNotifyValid","v":"val=2|text=Ignore Raycast|notified=1"}
+{"k":"layer.fmtCallbacks","v":"sel=True|item=True|warns=2|LayerField doesn't support the formatting of the selected value.;LayerField doesn't support the formatting of the list items."}
+{"k":"layer.uxml.create","v":"UnityEditor.UIElements.LayerField"}
+{"k":"layer.uxml.deser","v":"val=5|text=UI"}
+{"k":"tag.uss","v":"unity-tag-field|unity-tag-field__label|unity-tag-field__input"}
+{"k":"tag.def","v":"label=|val=null|text=|hasUss=True|hasUntagged=True|hasPlayer=True"}
+{"k":"tag.ctorLabelVal","v":"label=MyTag|val=Player|text=Player"}
+{"k":"tag.ctorInvalid","v":"val=null|text="}
+{"k":"tag.setInvalid","v":"val=Player|text=Player|notified=0"}
+{"k":"tag.setValid","v":"val=MainCamera|text=MainCamera|notified=0"}
+{"k":"tag.setNoNotifyValid","v":"val=Respawn|text=Respawn|notified=0"}
+{"k":"tag.fmtCallbacks","v":"sel=True|item=True|warns=2|TagField doesn't support the formatting of the selected value.;TagField doesn't support the formatting of the list items."}
+{"k":"tag.uxml.create","v":"UnityEditor.UIElements.TagField"}
+{"k":"tag.uxml.deserValid","v":"val=Player|text=Player"}
+{"k":"tag.uxml.deserEmpty","v":"val=|text=Player"}
+{"k":"uxml.button.icon","v":"true"}
+{"k":"uxml.foldout","v":"text=Section A|click=False|val=False"}
+{"k":"uxml.imgui.create","v":"UnityEngine.UIElements.IMGUIContainer"}
+{"k":"uxml.template","v":"id=MyTpl|sameSrc=True"}
+{"k":"uxml.textInput","v":"max=12|pwd=True|mask=#|ro=True|del=True|selF=False|selM=False|dc=False|tc=False|emoji=False|hideMob=True|kb=NumberPad|ac=True"}
+{"k":"uxml.textInput.baseCreate","v":"ERR:MissingMethodException"}
+{"k":"panel.createEditor.found","v":"true"}
+{"k":"panel.createEditor.state","v":"ctx=Editor|hasTree=True|hasDisp=True|sameDisp=True|ownerMatch=True"}
+{"k":"complete","v":true}

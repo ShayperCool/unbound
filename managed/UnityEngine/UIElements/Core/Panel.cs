@@ -541,6 +541,9 @@ namespace UnityEngine.UIElements
 
         internal VisualTreeUpdater visualTreeUpdater => m_VisualTreeUpdater;
 
+        internal static Panel CreateEditorPanel(ScriptableObject ownerObject) =>
+            new Panel(ownerObject, ContextType.Editor, EventDispatcher.editorDispatcher);
+
         public Panel(ScriptableObject ownerObject, ContextType contextType, EventDispatcher dispatcher, InitEditorUpdaterFunction initEditorUpdater = null)
         {
             m_VisualTreeUpdater = new VisualTreeUpdater(this);

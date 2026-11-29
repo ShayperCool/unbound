@@ -1,0 +1,14 @@
+{
+  "commands": [
+    "python3 tests/projects/uitkrest/run.py gate"
+  ],
+  "summary": "uitkrest.*: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/TagAndLayerFields.cs",
+    "managed/UnityEngine/UIElements/Controls/Button.cs",
+    "managed/UnityEngine/UIElements/Controls/ControlUxmlData.cs",
+    "managed/UnityEngine/UIElements/Core/Panel.cs",
+    "managed/UnityEngine/UIElements/Events/EventBase.cs",
+    "tests/projects/uitkrest/"
+  ]
+}
