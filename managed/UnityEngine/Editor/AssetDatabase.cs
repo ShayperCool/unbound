@@ -838,7 +838,7 @@ namespace UnityEditor
         public static string projectGenerationRootNamespace
         {
             get => SettingsAssets.Value("EditorSettings", "m_ProjectGenerationRootNamespace");
-            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_ProjectGenerationRootNamespace", YText.Scalar(UnityYamlWriter.Scalar(value ?? ""))));
+            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_ProjectGenerationRootNamespace", YText.Scalar(UnityYamlWriter.Scalar(value ?? ""))), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
         }
 
         public enum NamingScheme
@@ -854,7 +854,7 @@ namespace UnityEditor
         public static bool shadowmaskStitching
         {
             get => SettingsAssets.Value("EditorSettings", "m_ShadowmaskStitching").Trim() != "0";
-            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_ShadowmaskStitching", YText.Scalar(value ? "1" : "0")));
+            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_ShadowmaskStitching", YText.Scalar(value ? "1" : "0")), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
         }
 
         /// <summary>The project's naming scheme for duplicated GameObjects (EditorSettings.asset
@@ -864,7 +864,7 @@ namespace UnityEditor
         {
             get => int.TryParse(SettingsAssets.Value("EditorSettings", "m_GameObjectNamingScheme"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
                 ? (NamingScheme)value : NamingScheme.SpaceParenthesis;
-            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_GameObjectNamingScheme", YText.Scalar(((int)value).ToString(CultureInfo.InvariantCulture))));
+            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_GameObjectNamingScheme", YText.Scalar(((int)value).ToString(CultureInfo.InvariantCulture))), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
         }
 
         /// <summary>The digits of the number (EditorSettings.asset m_GameObjectNamingDigits; 1
@@ -873,7 +873,7 @@ namespace UnityEditor
         {
             get => int.TryParse(SettingsAssets.Value("EditorSettings", "m_GameObjectNamingDigits"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
                 ? value : 1;
-            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_GameObjectNamingDigits", YText.Scalar(value.ToString(CultureInfo.InvariantCulture))));
+            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_GameObjectNamingDigits", YText.Scalar(value.ToString(CultureInfo.InvariantCulture))), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
         }
 
         /// <summary>The line endings of new scripts and text assets (EditorSettings.asset
@@ -883,7 +883,7 @@ namespace UnityEditor
         {
             get => int.TryParse(SettingsAssets.Value("EditorSettings", "m_LineEndingsForNewScripts"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
                 ? (LineEndingsMode)value : LineEndingsMode.OSNative;
-            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_LineEndingsForNewScripts", YText.Scalar(((int)value).ToString(CultureInfo.InvariantCulture))));
+            set => SettingsAssets.Edit("EditorSettings", body => body.Set("m_LineEndingsForNewScripts", YText.Scalar(((int)value).ToString(CultureInfo.InvariantCulture))), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
         }
 
         static volatile bool s_Loaded;
@@ -964,15 +964,23 @@ namespace UnityEditor
             s_ForceAssetUnloadAndGCOnSceneLoad = ForceAssetUnloadAndGCOnSceneLoadDefault;
         }
 
-        /// <summary>Keeps cached <see cref="s_SpritePackerMode"/> synchronized when a
-        /// <see cref="SerializedObject"/> applies changes to EditorSettings.asset without
-        /// clobbering sibling cached fields whose setters do not write through to SettingsAssets.</summary>
+        /// <summary>Keeps cached fields synchronized when a <see cref="SerializedObject"/> applies
+        /// changes to EditorSettings.asset.</summary>
         internal static void ApplyCachedSettings(YNode body)
         {
             if (body == null) return;
             Load();
             lock (s_LoadLock)
+            {
                 s_SpritePackerMode = body.Int("m_SpritePackerMode", s_SpritePackerMode);
+                if (Compat.SettingsPersistenceMeasured)
+                {
+                    s_EnterPlayModeOptionsEnabled = body.Bool("m_EnterPlayModeOptionsEnabled", s_EnterPlayModeOptionsEnabled);
+                    s_EnterPlayModeOptions = (EnterPlayModeOptions)body.Int("m_EnterPlayModeOptions", (int)s_EnterPlayModeOptions);
+                    s_InspectorUseIMGUIDefaultInspector = body.Bool("m_InspectorUseIMGUIDefaultInspector", s_InspectorUseIMGUIDefaultInspector);
+                    s_ForceAssetUnloadAndGCOnSceneLoad = body.Bool("m_ForceAssetUnloadAndGCOnSceneLoad", s_ForceAssetUnloadAndGCOnSceneLoad);
+                }
+            }
         }
 
         internal static void ResetCachedSettings()
@@ -1001,7 +1009,7 @@ namespace UnityEditor
                 Load();
                 s_SpritePackerMode = value;
                 if (SettingsAssets.ReadBody("EditorSettings") != null)
-                    SettingsAssets.Edit("EditorSettings", body => body.Set("m_SpritePackerMode", YText.Scalar(value.ToString(CultureInfo.InvariantCulture))));
+                    SettingsAssets.Edit("EditorSettings", body => body.Set("m_SpritePackerMode", YText.Scalar(value.ToString(CultureInfo.InvariantCulture))), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
             }
         }
 
@@ -1027,19 +1035,62 @@ namespace UnityEditor
         internal static bool inspectorUseIMGUIDefaultInspector
         {
             get { Load(); return s_InspectorUseIMGUIDefaultInspector; }
-            set { Load(); s_InspectorUseIMGUIDefaultInspector = value; }
+            set
+            {
+                Load();
+                s_InspectorUseIMGUIDefaultInspector = value;
+                if (!Compat.SettingsPersistenceMeasured) return;
+                if (SettingsAssets.ReadBody("EditorSettings") == null)
+                    Stubs.Ignored("UnityEditor.EditorSettings.m_InspectorUseIMGUIDefaultInspector", "the project has no readable EditorSettings.asset");
+                else
+                    SettingsAssets.Edit("EditorSettings", body => body.Set("m_InspectorUseIMGUIDefaultInspector", YText.Scalar(value ? "1" : "0")), keptFromPlayMode: true);
+            }
         }
 
+        /// <summary>In Unity 6000.0, enterPlayModeOptionsEnabled reflects whether
+        /// <see cref="enterPlayModeOptions"/> is non-None: setting false clears options to None and
+        /// setting true from None enables DisableDomainReload | DisableSceneReload (measured on
+        /// Unity 6000.0.71f1, tests/projects/scenesave settings-persistence es.init/epmOff/epmOn/soOff/epmOnFrom1).</summary>
         public static bool enterPlayModeOptionsEnabled
         {
-            get { Load(); return s_EnterPlayModeOptionsEnabled; }
-            set { Load(); s_EnterPlayModeOptionsEnabled = value; }
+            get
+            {
+                Load();
+                return Compat.SettingsPersistenceMeasured ? s_EnterPlayModeOptions != EnterPlayModeOptions.None : s_EnterPlayModeOptionsEnabled;
+            }
+            set
+            {
+                Load();
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    s_EnterPlayModeOptionsEnabled = value;
+                    return;
+                }
+                if (!value)
+                {
+                    if (s_EnterPlayModeOptions != EnterPlayModeOptions.None)
+                        enterPlayModeOptions = EnterPlayModeOptions.None;
+                }
+                else if (s_EnterPlayModeOptions == EnterPlayModeOptions.None)
+                {
+                    enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload | EnterPlayModeOptions.DisableSceneReload;
+                }
+            }
         }
 
         public static EnterPlayModeOptions enterPlayModeOptions
         {
             get { Load(); return s_EnterPlayModeOptions; }
-            set { Load(); s_EnterPlayModeOptions = value; }
+            set
+            {
+                Load();
+                s_EnterPlayModeOptions = value;
+                if (!Compat.SettingsPersistenceMeasured) return;
+                if (SettingsAssets.ReadBody("EditorSettings") == null)
+                    Stubs.Ignored("UnityEditor.EditorSettings.m_EnterPlayModeOptions", "the project has no readable EditorSettings.asset");
+                else
+                    SettingsAssets.Edit("EditorSettings", body => body.Set("m_EnterPlayModeOptions", YText.Scalar(((int)value).ToString(CultureInfo.InvariantCulture))), keptFromPlayMode: true);
+            }
         }
 
         /// <summary>Whether a Single scene load in the Editor is followed by an unused-asset unload
@@ -1048,7 +1099,16 @@ namespace UnityEditor
         public static bool forceAssetUnloadAndGCOnSceneLoad
         {
             get { Load(); return s_ForceAssetUnloadAndGCOnSceneLoad; }
-            set { Load(); s_ForceAssetUnloadAndGCOnSceneLoad = value; }
+            set
+            {
+                Load();
+                s_ForceAssetUnloadAndGCOnSceneLoad = value;
+                if (!Compat.SettingsPersistenceMeasured) return;
+                if (SettingsAssets.ReadBody("EditorSettings") == null)
+                    Stubs.Ignored("UnityEditor.EditorSettings.m_ForceAssetUnloadAndGCOnSceneLoad", "the project has no readable EditorSettings.asset");
+                else
+                    SettingsAssets.Edit("EditorSettings", body => body.Set("m_ForceAssetUnloadAndGCOnSceneLoad", YText.Scalar(value ? "1" : "0")), keptFromPlayMode: true);
+            }
         }
     }
 

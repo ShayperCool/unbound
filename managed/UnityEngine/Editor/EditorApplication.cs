@@ -400,7 +400,16 @@ namespace UnityEditor
                 else ProjectInfo.BundleVersion = value;
             }
         }
-        public static bool runInBackground { get => Application.runInBackground; set => Application.runInBackground = value; }
+        public static bool runInBackground
+        {
+            get => Application.runInBackground;
+            set
+            {
+                if (Compat.SettingsPersistenceMeasured && SettingsAssets.ReadBody("ProjectSettings") == null)
+                    Stubs.Ignored("UnityEditor.PlayerSettings.runInBackground", "the project has no readable ProjectSettings.asset");
+                Application.runInBackground = value;
+            }
+        }
         public static ColorSpace colorSpace
         {
             get => QualitySettings.activeColorSpace;
@@ -410,10 +419,76 @@ namespace UnityEditor
                     Stubs.Ignored("PlayerSettings.colorSpace", "cannot change while playing (the project's color space stays)");
             }
         }
-        public static int defaultScreenWidth { get; set; } = 1024;
-        public static int defaultScreenHeight { get; set; } = 768;
-        public static bool allowUnsafeCode { get; set; }
-        public static bool stripEngineCode { get; set; }
+        static int s_DefaultScreenWidth = 1024;
+        static int s_DefaultScreenHeight = 768;
+        static bool s_AllowUnsafeCode;
+        static bool s_StripEngineCode;
+
+        internal static void ResetFallbackSettings()
+        {
+            s_DefaultScreenWidth = 1024;
+            s_DefaultScreenHeight = 768;
+            s_AllowUnsafeCode = false;
+            s_StripEngineCode = false;
+            Application.ResetRunInBackground();
+        }
+
+        public static int defaultScreenWidth
+        {
+            get => Compat.SettingsPersistenceMeasured && SettingsAssets.ReadBody("ProjectSettings") != null
+                ? StoredInt("defaultScreenWidth", 1024) : s_DefaultScreenWidth;
+            set
+            {
+                s_DefaultScreenWidth = value;
+                if (!Compat.SettingsPersistenceMeasured) return;
+                if (SettingsAssets.ReadBody("ProjectSettings") == null)
+                    Stubs.Ignored("UnityEditor.PlayerSettings.defaultScreenWidth", "the project has no readable ProjectSettings.asset");
+                else
+                    Store("defaultScreenWidth", value);
+            }
+        }
+        public static int defaultScreenHeight
+        {
+            get => Compat.SettingsPersistenceMeasured && SettingsAssets.ReadBody("ProjectSettings") != null
+                ? StoredInt("defaultScreenHeight", 768) : s_DefaultScreenHeight;
+            set
+            {
+                s_DefaultScreenHeight = value;
+                if (!Compat.SettingsPersistenceMeasured) return;
+                if (SettingsAssets.ReadBody("ProjectSettings") == null)
+                    Stubs.Ignored("UnityEditor.PlayerSettings.defaultScreenHeight", "the project has no readable ProjectSettings.asset");
+                else
+                    Store("defaultScreenHeight", value);
+            }
+        }
+        public static bool allowUnsafeCode
+        {
+            get => Compat.SettingsPersistenceMeasured && SettingsAssets.ReadBody("ProjectSettings") != null
+                ? StoredInt("allowUnsafeCode", 0) != 0 : s_AllowUnsafeCode;
+            set
+            {
+                s_AllowUnsafeCode = value;
+                if (!Compat.SettingsPersistenceMeasured) return;
+                if (SettingsAssets.ReadBody("ProjectSettings") == null)
+                    Stubs.Ignored("UnityEditor.PlayerSettings.allowUnsafeCode", "the project has no readable ProjectSettings.asset");
+                else
+                    Store("allowUnsafeCode", value ? 1 : 0);
+            }
+        }
+        public static bool stripEngineCode
+        {
+            get => Compat.SettingsPersistenceMeasured && SettingsAssets.ReadBody("ProjectSettings") != null
+                ? StoredInt("stripEngineCode", 1) != 0 : s_StripEngineCode;
+            set
+            {
+                s_StripEngineCode = value;
+                if (!Compat.SettingsPersistenceMeasured) return;
+                if (SettingsAssets.ReadBody("ProjectSettings") == null)
+                    Stubs.Ignored("UnityEditor.PlayerSettings.stripEngineCode", "the project has no readable ProjectSettings.asset");
+                else
+                    Store("stripEngineCode", value ? 1 : 0);
+            }
+        }
 
         internal static List<(string Guid, long FileId)> s_PreloadedRefs = new List<(string, long)>();
         internal static Object[] s_Preloaded;

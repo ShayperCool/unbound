@@ -135,6 +135,13 @@ namespace Unbound.Runtime
         /// (tests/projects/playersettingsrest). Other families emit an unmeasured warning on fallback reads.</summary>
         internal static bool PlayerSettingsDefaultsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>VersionControlSettings.mode validation and persistence, EditorSettings unified
+        /// enterPlayModeOptionsEnabled/enterPlayModeOptions and persistence after leaving Play mode,
+        /// and PlayerSettings runInBackground/defaultScreenWidth/defaultScreenHeight/allowUnsafeCode/
+        /// stripEngineCode persistence measured on Unity 6000.0.71f1
+        /// (tests/projects/scenesave settings-persistence and settings-persistence-play).</summary>
+        internal static bool SettingsPersistenceMeasured => Family == ReleaseFamily.Unity6000_0;
+
         // An importer's SerializedObject over its native type tree, measured on 6000.0.71f1
         // (tests/projects/importerserialized). Elsewhere it reflects over the managed importer.
         internal static bool ImporterTypeTreesMeasured => Family == ReleaseFamily.Unity6000_0;
