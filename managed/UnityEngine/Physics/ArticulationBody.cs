@@ -194,6 +194,13 @@ namespace UnityEngine
             JointFramesChanged();
         }
 
+        internal void MatchAnchorsTo(ArticulationBody parent)
+        {
+            if (!m_MatchAnchors || parent == null) return;
+            MatchParentAnchors(ref m_Settings, parent);
+            JointFramesChanged();
+        }
+
         void MatchParentAnchors(ref B3.ArticulationLinkDef settings, ArticulationBody parent)
         {
             settings.ParentAnchorPosition = parent.transform.InverseTransformPoint(transform.TransformPoint(settings.ChildAnchorPosition));
@@ -298,8 +305,11 @@ namespace UnityEngine
         internal override void OnEngineEnable()
         {
             PhysicsWorld.Add(this);
-            if (m_Space != null && m_MatchAnchors && Parent is { } parent)
-                MatchParentAnchors(ref m_Settings, parent);
+            if (m_Space != null)
+            {
+                MatchAnchorsTo(Parent);
+                PhysicsWorld.MatchArticulationChildren(this);
+            }
         }
 
         internal override void OnAddedByScript()

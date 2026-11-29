@@ -10,4 +10,15 @@
 {"k":"retired/exit","v":[1,0]}
 {"k":"mesh/articulation-message","v":"Concave Mesh Colliders are not supported when used with ArticulationBody GameObjects.\nEither make the Mesh Collider convex, or approximate its shape with a set of primitive Colliders. Scene hierarchy path \"MeshArticulation/ControlMesh\", Mesh asset path \"Library/unity default resources\", Mesh name \"Cube\""}
 {"k":"mesh/rigid-message","v":"Concave Mesh Colliders are not supported when used with dynamic Rigidbody GameObjects.\nEither make the Mesh Collider convex, or make the Rigidbody kinematic. Scene hierarchy path \"MeshRigidBody/ControlMesh\", Mesh asset path \"Library/unity default resources\", Mesh name \"Cube\""}
+{"k":"lifecycle/add-active-before","v":0}
+{"k":"lifecycle/add-active-after","v":[0,2]}
+{"k":"lifecycle/inactive-unedited-before","v":4}
+{"k":"lifecycle/inactive-unedited-after","v":[4,4]}
+{"k":"lifecycle/inactive-edited-before","v":5}
+{"k":"lifecycle/reenable-child-before","v":6}
+{"k":"lifecycle/reenable-child-after","v":[6,6]}
+{"k":"lifecycle/reparent-before","v":-8}
+{"k":"lifecycle/reparent-after","v":[-8,-8]}
+{"k":"lifecycle/reenable-parent-before","v":8}
+{"k":"lifecycle/reenable-parent-after","v":[8,8]}
 {"k":"complete","v":true}
