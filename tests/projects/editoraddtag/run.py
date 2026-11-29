@@ -51,7 +51,12 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'tabbed-tag-hash': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'nested-rendering-item': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'sorting-map': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'sorting-map-values': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'sorting-map-values': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'sorting-default-removal': 'EditorAddTagReopenProbe.RecordSortingDefaultRemoval',
+            'block-sorting-maps': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'block-structured-names': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'quoted-sorting-fields': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'numeric-sorting-fields': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -66,7 +71,8 @@ COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator',
               'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
               'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag',
               'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary', 'sorting-tab-field', 'tabbed-tag-hash',
-              'nested-rendering-item', 'sorting-map', 'sorting-map-values')
+              'nested-rendering-item', 'sorting-map', 'sorting-map-values', 'sorting-default-removal',
+              'block-sorting-maps', 'block-structured-names', 'quoted-sorting-fields', 'numeric-sorting-fields')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -173,7 +179,7 @@ def assemble_editor_session(root, profile):
             fixture = fixture.replace(b'  - ~\n', b'  - CustomDraw\n', 1)
         if profile == 'tabbed-tag-hash':
             fixture = fixture.replace(b'  tags:\n', b'  tags:\t\n  # note\n', 1)
-        if profile == 'nested-rendering-item':
+        if profile in ('nested-rendering-item', 'sorting-default-removal'):
             fixture = fixture.replace(b'  m_RenderingLayers:\n  - Default\n  - ~\n',
                                       b'  m_RenderingLayers: [Default, {name: [Wrong]}, After]\n', 1)
         if profile in ('sorting-map', 'sorting-map-values'):
@@ -182,6 +188,21 @@ def assemble_editor_session(root, profile):
             fixture = fixture[:fixture.index(b'  m_SortingLayers:\n')] + (
                 b'  m_SortingLayers: ' + sorting + b'\n  m_RenderingLayers: [Default, Extra]\n'
             )
+        if profile == 'block-sorting-maps':
+            fixture = fixture.replace(
+                b'  - name: null\n    uniqueID: 42\n    locked: 0\n',
+                b'  - {name:"Next", uniqueID: 42, locked: 0}\n', 1)
+        if profile == 'block-structured-names':
+            fixture = fixture.replace(b'  - Ordinary\n', b'  - Ordinary\n  - [WrongTag]\n  - After tag\n', 1)
+            fixture = fixture.replace(b'  - ~\n', b'  - [WrongLayer]\n  - After\n', 1)
+        if profile == 'quoted-sorting-fields':
+            fixture = fixture.replace(
+                b'  - name: null\n    uniqueID: 42\n    locked: 0\n',
+                b"  - 'name': Main\n    'uniqueID': 42\n    'locked': 0\n", 1)
+        if profile == 'numeric-sorting-fields':
+            fixture = fixture.replace(
+                b'  - name: null\n    uniqueID: 42\n    locked: 0\n',
+                b'  - name: Main\n    uniqueID: 4.2e1\n    locked: 0\n', 1)
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project

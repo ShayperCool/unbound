@@ -69,7 +69,12 @@ public static class EditorAddTagReopenProbe
             case "nested-rendering-item":
             case "sorting-map":
             case "sorting-map-values":
+            case "block-sorting-maps":
+            case "block-structured-names":
+            case "quoted-sorting-fields":
+            case "numeric-sorting-fields":
             case "flow-boundaries": RecordSettingsEdits(); break;
+            case "sorting-default-removal": RecordSortingDefaultRemoval(); break;
         }
     }
 
@@ -284,7 +289,11 @@ public static class EditorAddTagReopenProbe
         });
     }
 
-    public static void RecordSettingsEdits() => EditorApplication.delayCall += () =>
+    public static void RecordSettingsEdits() => EditorApplication.delayCall += () => CaptureSettingsEdits(false);
+
+    public static void RecordSortingDefaultRemoval() => EditorApplication.delayCall += () => CaptureSettingsEdits(true);
+
+    static void CaptureSettingsEdits(bool removeDefaultSortingLayer)
     {
         var target = AssetDatabase.LoadMainAssetAtPath(SettingsPath);
         var rows = new List<string>();
@@ -314,6 +323,8 @@ public static class EditorAddTagReopenProbe
         }
 
         Observe("before");
+        if (removeDefaultSortingLayer)
+            settings.FindProperty("m_SortingLayers").DeleteArrayElementAtIndex(0);
         var layers = settings.FindProperty("layers");
         layers.GetArrayElementAtIndex(1).stringValue = "Reassigned built-in";
         layers.GetArrayElementAtIndex(8).stringValue = "Changed user layer";
@@ -324,7 +335,7 @@ public static class EditorAddTagReopenProbe
         Observe("saved");
         rows.Add(Encode("settingsBytes", Convert.ToBase64String(File.ReadAllBytes(SettingsPath))));
         Finish(rows);
-    };
+    }
 
     static void Capture()
     {
