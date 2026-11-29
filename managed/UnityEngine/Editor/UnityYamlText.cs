@@ -709,9 +709,9 @@ namespace Unbound.Runtime
                 int itemIndent = indent + 2;
                 if (tagManagerScalars)
                 {
-                    var value = rest.TrimStart(' ');
-                    itemIndent += rest.Length - value.Length;
-                    rest = value;
+                    var trimmed = rest.TrimStart(' ');
+                    itemIndent += rest.Length - trimmed.Length;
+                    rest = trimmed;
                 }
                 if (IsItem(rest))
                 {
