@@ -230,6 +230,8 @@ namespace Unbound.Runtime
                 Loaded.Add(Active);
                 if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
                     RenderSettings.RefreshBaseline(Active);
+                if (Compat.NewObjectDocumentsMeasured)
+                    Active.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;
             }
             return Active;
         }
