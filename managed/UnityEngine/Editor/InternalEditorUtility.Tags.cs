@@ -41,21 +41,11 @@ namespace UnityEditorInternal
             if (!string.IsNullOrEmpty(tag) && !Unbound.Runtime.TagManager.IsDefined(tag))
             {
                 tags.Flow = false;
-                tags.Items.Add(YText.Scalar(SerializeTag(tag)));
+                tags.Items.Add(YText.Scalar(SettingsAssets.SerializeTagManagerName(tag, 5, 4)));
                 Unbound.Runtime.TagManager.SetProjectTags(new[] { tag });
             }
             file.Dirty = true;
             EditorUtility.SetDirty(file.Object);
-        }
-
-        static string SerializeTag(string tag)
-        {
-            const int sequenceColumn = 5;
-            const int continuationIndent = 4;
-            string value = YamlScalars.Text(tag, sequenceColumn, continuationIndent, true);
-            if (value[0] == '"')
-                value = "\"" + UnityYamlText.WrapPlain(value[1..^1], sequenceColumn + 1, continuationIndent) + "\"";
-            return value;
         }
 
         static bool ValidTagText(ReadOnlySpan<char> text)

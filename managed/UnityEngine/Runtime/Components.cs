@@ -490,7 +490,9 @@ namespace Unbound.Runtime
             "Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController",
         };
 
-        internal static string[] Layers = { "Default", "TransparentFX", "Ignore Raycast", "", "Water", "UI", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "" };
+        internal static string[] Layers = DefaultLayers();
+
+        internal static string[] DefaultLayers() => new[] { "Default", "TransparentFX", "Ignore Raycast", "", "Water", "UI", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "" };
 
         static readonly string[] s_Builtin = { "Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController" };
         static readonly List<string> s_Ordered = new List<string>(s_Builtin);

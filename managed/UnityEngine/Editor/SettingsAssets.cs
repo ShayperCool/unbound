@@ -89,7 +89,6 @@ namespace Unbound.Runtime
         internal bool Dirty;
         /// <summary>Serialized text before Play-mode edits that are discarded when Play mode ends.</summary>
         internal string PrePlayText;
-        internal bool TagManagerQuoteInterrupted;
 
         internal string AssetPath => "ProjectSettings/" + Name + ".asset";
         internal string FilePath => Path.Combine(ProjectInfo.ProjectPath ?? "", "ProjectSettings", Name + ".asset");
@@ -257,13 +256,9 @@ namespace Unbound.Runtime
             if (!text.StartsWith("%YAML", StringComparison.Ordinal)) return false;
             bool tagManager = file.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured;
             file.Documents = UnityYamlText.Parse(text, tagManager);
-            file.TagManagerQuoteInterrupted = tagManager && file.Documents.Any(doc => HasInterruptedQuote(doc.Body));
             file.LoadedPath = file.FilePath;
             return true;
         }
-
-        static bool HasInterruptedQuote(YText value) =>
-            value.QuoteEndsAtHeader || value.Values.Any(HasInterruptedQuote) || value.Items.Any(HasInterruptedQuote);
 
         static bool Load(SettingsFile file)
         {
@@ -429,6 +424,7 @@ namespace Unbound.Runtime
             }
             var rendering = body.Get("m_RenderingLayers")?.Seq().Select(t => t.AsString()).ToArray();
             if (rendering != null && rendering.Length > 0) RenderingLayerMask.s_Names = rendering;
+            else if (Compat.TagManagerScalarLayoutMeasured) RenderingLayerMask.s_Names = new[] { "Default" };
         }
 
         static void ApplyPlayer(YNode body)
@@ -587,15 +583,11 @@ namespace Unbound.Runtime
             foreach (var f in s_Files?.Values ?? Enumerable.Empty<SettingsFile>())
             {
                 if (!f.Dirty || f.Documents == null || (only != null && f != only)) continue;
-                if (f.TagManagerQuoteInterrupted)
-                {
-                    Stubs.Ignored("UnityEditor.AssetDatabase.SaveAssets", "TagManager settings contain a quote interrupted by a document header");
-                    continue;
-                }
                 try
                 {
                     bool tagManager = f.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured;
-                    File.WriteAllText(f.FilePath, UnityYamlText.Write(f.Documents, tagManager));
+                    var documents = tagManager ? f.Documents.Select(SerializeTagManager).ToList() : f.Documents;
+                    File.WriteAllText(f.FilePath, UnityYamlText.Write(documents));
                     UnityEditor.ProjectImports.Wrote(f.FilePath);
                     if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
                     f.Dirty = false;
@@ -606,6 +598,63 @@ namespace Unbound.Runtime
                     Debug.LogError($"Unbound: saving {f.AssetPath}: {e.Message}");
                 }
             }
+        }
+
+        static YTextDocument SerializeTagManager(YTextDocument document)
+        {
+            var source = document.Body.ToNode();
+            var body = YText.Map();
+            body.Add("serializedVersion", YText.Scalar("3"));
+            body.Add("tags", SerializeTagManagerNames(source.Get("tags")?.Seq().Select(tag => tag.AsString()) ?? Array.Empty<string>()));
+
+            var layers = TagManager.DefaultLayers();
+            int index = 0;
+            foreach (var layer in source.Get("layers")?.Seq() ?? Array.Empty<YNode>())
+            {
+                if (index == layers.Length) break;
+                layers[index++] = layer.AsString();
+            }
+            body.Add("layers", SerializeTagManagerNames(layers));
+
+            var sorting = YText.Seq();
+            foreach (var layer in source.Get("m_SortingLayers")?.Seq() ?? Array.Empty<YNode>())
+                sorting.Items.Add(SerializeSortingLayer(layer.Str("name"), unchecked((uint)layer.Long("uniqueID")), layer.Bool("locked")));
+            if (sorting.Items.Count == 0) sorting.Items.Add(SerializeSortingLayer("Default", 0, false));
+            body.Add("m_SortingLayers", sorting);
+
+            var rendering = source.Get("m_RenderingLayers")?.Seq().Select(layer => layer.AsString()).ToArray();
+            body.Add("m_RenderingLayers", SerializeTagManagerNames(rendering is { Length: > 0 } ? rendering : new[] { "Default" }));
+            return new YTextDocument
+            {
+                Header = FormattableString.Invariant($"--- !u!78 &{document.FileId}"),
+                ClassName = "TagManager",
+                Body = body,
+            };
+        }
+
+        static YText SerializeSortingLayer(string name, uint id, bool locked)
+        {
+            var layer = YText.Map();
+            layer.Add("name", YText.Scalar(SerializeTagManagerName(name, 11, 6)));
+            layer.Add("uniqueID", YText.Scalar(id.ToString(CultureInfo.InvariantCulture)));
+            layer.Add("locked", YText.Scalar(locked ? "1" : "0"));
+            return layer;
+        }
+
+        static YText SerializeTagManagerNames(IEnumerable<string> names)
+        {
+            var list = YText.Seq();
+            foreach (var name in names)
+                list.Items.Add(YText.Scalar(SerializeTagManagerName(name, 5, 4)));
+            return list;
+        }
+
+        internal static string SerializeTagManagerName(string name, int column, int indent)
+        {
+            string value = YamlScalars.Text(name, column, indent, true);
+            if (value.StartsWith('"'))
+                value = "\"" + UnityYamlText.WrapPlain(value[1..^1], column + 1, indent) + "\"";
+            return value;
         }
     }
 
@@ -655,7 +704,7 @@ namespace Unbound.Runtime
             {
                 var value = body.Get(s.Name);
                 if (tagManager && s.Name == "m_RenderingLayers" &&
-                    (value == null || (value.Kind == YKind.Seq && value.Items.Count == 0)))
+                    (value == null || value.Kind != YKind.Seq || value.Items.Count == 0))
                 {
                     value = YText.Seq();
                     value.Items.Add(YText.Scalar("Default"));
