@@ -112,10 +112,13 @@ namespace UnityEngine
             var e = local.extents;
             if (e.x == 0f && e.y == 0f && e.z == 0f) return false;
             bounds = Renderer.TransformBounds(local, transform.worldToLocalMatrix * renderer.BoundsMatrix);
-            if (Compat.BoundsTransformMeasured && (!IsFinite(bounds.center) || !IsFinite(bounds.extents)))
-                Log.Engine(LogType.Assert, "Invalid AABB result", this);
+            if (Compat.BoundsTransformMeasured && !IsFiniteBounds(bounds))
+                Log.Engine(LogType.Assert, "Invalid AABB result", this, respectStackTraceSetting: true);
             return true;
         }
+
+        internal static bool IsFiniteBounds(Bounds bounds) =>
+            IsFinite(bounds.center) && IsFinite(bounds.extents);
 
         static bool IsFinite(Vector3 value) =>
             float.IsFinite(value.x) && float.IsFinite(value.y) && float.IsFinite(value.z);
@@ -996,9 +999,16 @@ namespace UnityEngine
                 float radius = 1f;
                 if (RendererLocalBounds(out var b))
                 {
-                    centre = FittedOffset(b.center);
-                    float r = b.extents.y <= b.extents.x ? b.extents.x : b.extents.y;
-                    if (r > 0f) radius = r;
+                    if (Compat.BoundsTransformMeasured && !IsFiniteBounds(b))
+                    {
+                        radius = 0f;
+                    }
+                    else
+                    {
+                        centre = FittedOffset(b.center);
+                        float r = b.extents.y <= b.extents.x ? b.extents.x : b.extents.y;
+                        if (r > 0f) radius = r;
+                    }
                 }
                 m_Paths = new List<Vector2[]> { RegularPolygon(5, new Vector2(radius, radius), centre) };
             }
