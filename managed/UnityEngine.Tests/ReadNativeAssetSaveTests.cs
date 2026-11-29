@@ -165,9 +165,12 @@ namespace UnityEngine.Tests
                     Assert.Equal(expected, EditorUtility.IsDirty(clip));
                 }
 
-                // Measured dirtying APIs on 6000.0.71f1:
+                // Dirtying APIs on 6000.0.71f1 (tests/projects/scenesave native-saves, tests/projects/animclipsaves):
+                ExpectDirty(() => clip.frameRate = clip.frameRate, true);
                 ExpectDirty(() => clip.frameRate = 30f, true);
+                ExpectDirty(() => clip.wrapMode = clip.wrapMode, true);
                 ExpectDirty(() => clip.wrapMode = WrapMode.Loop, true);
+                ExpectDirty(() => clip.localBounds = clip.localBounds, true);
                 ExpectDirty(() => clip.localBounds = new Bounds(Vector3.one, Vector3.one), true);
                 ExpectDirty(() => clip.SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 2f, 3f)), true);
                 Assert.False(clip.hasGenericRootTransform);
@@ -178,10 +181,11 @@ namespace UnityEngine.Tests
                 ExpectDirty(() => AnimationUtility.SetObjectReferenceCurve(clip, EditorCurveBinding.PPtrCurve("", typeof(MeshRenderer), "m_Materials.Array.data[0]"), new[] { new ObjectReferenceKeyframe { time = 0f, value = null } }), true);
                 ExpectDirty(() => AnimationUtility.SetAnimationClipSettings(clip, AnimationUtility.GetAnimationClipSettings(clip)), true);
                 ExpectDirty(() => AnimationUtility.SetAnimationEvents(clip, new[] { new AnimationEvent { time = 0.25f, functionName = "OnHit" } }), true);
-                ExpectDirty(() => AnimationUtility.SetAdditiveReferencePose(clip, null, 0f), true);
+                ExpectDirty(() => AnimationUtility.SetAdditiveReferencePose(clip, null, 0f), false);
+                ExpectDirty(() => AnimationUtility.SetAdditiveReferencePose(clip, null, 0.5f), true);
                 ExpectDirty(() => clip.ClearCurves(), true);
 
-                // Measured non-dirtying APIs on 6000.0.71f1:
+                // Non-dirtying APIs on 6000.0.71f1 (tests/projects/animclipsaves):
                 ExpectDirty(() => clip.AddEvent(new AnimationEvent { time = 0.1f, functionName = "Tick" }), false);
                 ExpectDirty(() => clip.events = Array.Empty<AnimationEvent>(), false);
                 ExpectDirty(() => clip.legacy = true, false);
@@ -193,9 +197,20 @@ namespace UnityEngine.Tests
                     Assert.Null(Rewrite(moveText, o => { ((AnimationClip)o).SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 1f, 2f)); return o; }));
                 }
 
-                // Loaded clips with compressed curves, Euler editor curves, or motion float curves are refused (kept as read).
-                Assert.Null(Rewrite(moveText.Replace("  m_Compressed: 0\n", "  m_Compressed: 1\n"), o => o));
-                Assert.Null(Rewrite(moveText.Replace("  m_HasMotionFloatCurves: 0\n", "  m_HasMotionFloatCurves: 1\n"), o => o));
+                // Loaded clips with compressed curves, compressed rotation curves, Euler editor curves, or motion float curves are refused (kept as read).
+                var compressedText = moveText.Replace("  m_Compressed: 0\n", "  m_Compressed: 1\n");
+                var motionFloatText = moveText.Replace("  m_HasMotionFloatCurves: 0\n", "  m_HasMotionFloatCurves: 1\n");
+                var compressedRotText = moveText.Replace("  m_CompressedRotationCurves: []\n", "  m_CompressedRotationCurves:\n  - m_Path: \n");
+                var eulerEditorText = moveText.Replace("  m_EulerEditorCurves: []\n", "  m_EulerEditorCurves:\n  - serializedVersion: 2\n");
+                Assert.Null(Rewrite(compressedText, o => o));
+                Assert.Null(Rewrite(motionFloatText, o => o));
+                Assert.Null(Rewrite(compressedRotText, o => o));
+                Assert.Null(Rewrite(eulerEditorText, o => o));
+                // ClearCurves clears curve-only loaded unwritable reasons (compressed rotation / Euler editor) but keeps clip-level flags refused.
+                Assert.NotNull(Rewrite(compressedRotText, o => { ((AnimationClip)o).ClearCurves(); return o; }));
+                Assert.NotNull(Rewrite(eulerEditorText, o => { ((AnimationClip)o).ClearCurves(); return o; }));
+                Assert.Null(Rewrite(compressedText, o => { ((AnimationClip)o).ClearCurves(); return o; }));
+                Assert.Null(Rewrite(motionFloatText, o => { ((AnimationClip)o).ClearCurves(); return o; }));
                 // Unmodeled m_UseHighQualityCurve: 0 is preserved on in-place save.
                 var lowQuality = Rewrite(moveText.Replace("  m_UseHighQualityCurve: 1\n", "  m_UseHighQualityCurve: 0\n"), o =>
                 {
@@ -207,7 +222,8 @@ namespace UnityEngine.Tests
                 Assert.Contains("  m_SampleRate: 30\n", lowQuality);
 
                 // A loaded clip with m_EditorCurves and m_ClipBindingConstant keeps both when frameRate changes,
-                // and drops both when SetCurve edits it (while keeping m_HasGenericRootTransform: 1).
+                // drops both when SetCurve edits it (keeping m_HasGenericRootTransform: 1), and removes stale
+                // synthesized sibling axes when SetEditorCurve edits a partial Transform vector axis.
                 var editorAnim = Reference("Reference/unity-6000.0.71f1/clip-assets/files/Assets/Clips/Editor.anim");
                 var editorRateSaved = Rewrite(editorAnim, o => { ((AnimationClip)o).frameRate = 30f; return o; });
                 Assert.NotNull(editorRateSaved);
@@ -223,6 +239,40 @@ namespace UnityEngine.Tests
                 Assert.Contains("    genericBindings: []\n", editorSetCurveSaved);
                 Assert.Contains("    m_StopTime: 2\n", editorSetCurveSaved);
                 Assert.Contains("  m_HasGenericRootTransform: 1\n", editorSetCurveSaved);
+
+                var editorSetEditorCurveSaved = Rewrite(editorAnim, o =>
+                {
+                    AnimationUtility.SetEditorCurve((AnimationClip)o, EditorCurveBinding.FloatCurve("Child", typeof(Transform), "m_LocalPosition.z"), AnimationCurve.Linear(0f, 0f, 2f, 8f));
+                    return o;
+                });
+                Assert.NotNull(editorSetEditorCurveSaved);
+                int posStart = editorSetEditorCurveSaved.IndexOf("  m_PositionCurves:", StringComparison.Ordinal);
+                int scaleStart = editorSetEditorCurveSaved.IndexOf("  m_ScaleCurves:", StringComparison.Ordinal);
+                var posSection = editorSetEditorCurveSaved.Substring(posStart, scaleStart - posStart);
+                Assert.Contains("time: 0\n", posSection);
+                Assert.Contains("time: 2\n", posSection);
+                Assert.DoesNotContain("time: 1\n", posSection);
+                Assert.Contains("    m_StopTime: 2\n", editorSetEditorCurveSaved);
+
+                // Range updates on loaded clips with non-zero startTime / zero stopTime are gated on Compat.
+                var addStartText = File.ReadAllText(Path.Combine(Repo(), "tests", "projects", "animatoradditive", "Assets", "Resources", "AddStart.anim"));
+                var poseText = File.ReadAllText(Path.Combine(Repo(), "tests", "projects", "animatorapi", "Assets", "Clips", "Pose.anim"));
+                ClipReader.Read(clip, TestYaml.DocumentBody(addStartText), new NullResolver());
+                Assert.Equal(0.25f, AnimationUtility.GetAnimationClipSettings(clip).startTime);
+                clip.SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 2f, 2f));
+                Assert.Equal(0f, AnimationUtility.GetAnimationClipSettings(clip).startTime);
+                Assert.Equal(2f, AnimationUtility.GetAnimationClipSettings(clip).stopTime);
+                ClipReader.Read(clip, TestYaml.DocumentBody(poseText), new NullResolver());
+                Assert.Equal(0f, clip.length);
+                clip.ClearCurves();
+                Assert.Equal(1f, clip.length);
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    ClipReader.Read(clip, TestYaml.DocumentBody(addStartText), new NullResolver());
+                    clip.SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 2f, 2f));
+                    Assert.Equal(0.25f, AnimationUtility.GetAnimationClipSettings(clip).startTime);
+                    Assert.Equal(1f, AnimationUtility.GetAnimationClipSettings(clip).stopTime);
+                }
 
                 // Reloading an existing clip instance as legacy clears m_SerializedGenericRoot and hasGenericRootTransform.
                 ClipReader.Read(clip, TestYaml.DocumentBody(moveText), new NullResolver());
@@ -311,18 +361,24 @@ namespace UnityEngine.Tests
             var failures = new List<string>();
             foreach (var file in ProjectFiles(root)
                          .Where(f => f.EndsWith(".asset", StringComparison.Ordinal) || f.EndsWith(".physicMaterial", StringComparison.Ordinal)
-                             || f.EndsWith(".file", StringComparison.Ordinal)))
+                             || f.EndsWith(".anim", StringComparison.Ordinal) || f.EndsWith(".file", StringComparison.Ordinal)))
             {
                 var relative = Path.GetRelativePath(root, file).Replace('\\', '/');
                 var text = File.ReadAllText(file);
                 if (!text.StartsWith(UnityYamlText.Preamble, StringComparison.Ordinal)) continue;
-                if (!text.Contains("--- !u!43 &") && !text.Contains("--- !u!28 &") && !text.Contains("--- !u!134 &")) continue;
+                if (!text.Contains("--- !u!43 &") && !text.Contains("--- !u!28 &") && !text.Contains("--- !u!74 &") && !text.Contains("--- !u!134 &")) continue;
                 string written;
                 try { written = Rewrite(text); }
                 catch (Exception e) { failures.Add(file + ": " + e.GetType().Name + " " + e.Message); continue; }
                 checkedFiles++;
                 if (written == null) { m_Output.WriteLine("kept as read: " + file); continue; }
-                if (written != text.Replace("\r\n", "\n") && !(relative == SNormMinimumMesh && written == text.Replace(SNormMinimum, SNormMinimumWritten)))
+                var normalized = text.Replace("\r\n", "\n");
+                // Loading and re-saving an uncompiled SetCurve-created clip with root position/rotation curves
+                // updates m_HasGenericRootTransform from 0 to 1, matching Unity 6000.0.71f1 (native-saves Move.anim).
+                bool expectedClipRootUpgrade = text.Contains("--- !u!74 &")
+                    && normalized.Contains("  m_HasGenericRootTransform: 0\n")
+                    && written == normalized.Replace("  m_HasGenericRootTransform: 0\n", "  m_HasGenericRootTransform: 1\n");
+                if (written != normalized && !expectedClipRootUpgrade && !(relative == SNormMinimumMesh && written == text.Replace(SNormMinimum, SNormMinimumWritten)))
                 {
                     var a = text.Replace("\r\n", "\n").Split('\n');
                     var b = written.Split('\n');
