@@ -214,6 +214,7 @@ namespace Unbound.Runtime
             PlayerSettings.Android.s_BundleVersionCode = 1;
             PlayerSettings.iOS.s_BuildNumber = "1";
             PlayerSettings.iOS.s_BuildNumberSet = false;
+            PlayerSettings.ResetSessionOnlyState();
         }
 
         internal static SettingsFile Of(Object o) => o is null ? null : s_ByObject.TryGetValue(o, out var f) ? f : null;
@@ -341,6 +342,7 @@ namespace Unbound.Runtime
             ProjectInfo.BundleVersion = body.Str("bundleVersion", ProjectInfo.BundleVersion);
             PlayerSettings.s_ProductGuid = PlayerSettings.ParseProductGuid(body.Str("productGUID", null));
             PlayerSettings.RefreshApplicationIdentifier();
+            PlayerSettings.SyncStackTraceTypesToApplication();
             ProjectSettingsText.Invalidate();
         }
 

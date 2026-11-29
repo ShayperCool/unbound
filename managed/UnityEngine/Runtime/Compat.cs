@@ -123,6 +123,12 @@ namespace Unbound.Runtime
         /// es.etc.*). Other release families are unmeasured.</summary>
         internal static bool EditorSettingsEtcOffsetsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Per-platform PlayerSettings defaults (default scripting backend, managed stripping
+        /// level, architecture, static/dynamic batching, graphics jobs, default graphics APIs, and
+        /// Android minimum target API level) measured on Unity 6000.0.71f1
+        /// (tests/projects/playersettingsrest). Other families emit an unmeasured warning on fallback reads.</summary>
+        internal static bool PlayerSettingsDefaultsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         // An importer's SerializedObject over its native type tree, measured on 6000.0.71f1
         // (tests/projects/importerserialized). Elsewhere it reflects over the managed importer.
         internal static bool ImporterTypeTreesMeasured => Family == ReleaseFamily.Unity6000_0;
