@@ -106,6 +106,8 @@ namespace Unbound.Runtime
             set => s_Current = value;
         }
 
+        internal static void ResetForDomainReload() => s_Current = null;
+
         /// <summary>The measured manual Destroy delivery uses these three scripting points.
         /// Custom loops omitting one retain the prior end-of-frame drain instead of stranding
         /// requests. This fallback preserves our previous behavior; it is not a measured Unity

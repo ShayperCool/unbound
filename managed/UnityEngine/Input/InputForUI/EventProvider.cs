@@ -162,6 +162,19 @@ namespace UnityEngine.InputForUI
             if (s_focusStateBeforeMock != Application.isFocused)
                 s_impl?.OnFocusChanged(Application.isFocused);
         }
+
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            _registrations.RemoveAll(r => Unbound.Runtime.GameDomain.BelongsTo(r.handler, oldContext));
+            if (s_implMockBackup != null && Unbound.Runtime.GameDomain.BelongsTo(s_implMockBackup.GetType(), oldContext))
+                s_implMockBackup = null;
+            if (s_impl != null && Unbound.Runtime.GameDomain.BelongsTo(s_impl.GetType(), oldContext))
+            {
+                Shutdown();
+                s_impl = new InputManagerProvider();
+            }
+        }
     }
 
     /// <summary>Checks of the event stream. Unity ships them all disabled (the list it builds is

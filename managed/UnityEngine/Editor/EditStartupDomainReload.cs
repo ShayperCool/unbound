@@ -105,6 +105,13 @@ namespace UnityEditor
             typeof(UnityEngine.Video.VideoPlayer),
             typeof(Physics),
             typeof(UnityEngine.XR.InputDevices),
+            typeof(CanvasRenderer),
+            typeof(TextGenerator),
+            typeof(TextGenerationSettings),
+            typeof(UnityEditor.UIElements.Bindings.SerializedObjectBindingContext),
+            typeof(UnityEditor.ShortcutManagement.ContextManager),
+            typeof(AudioSettings.Mobile),
+            typeof(RemoteSettings),
         };
 
         /// <summary>Performs the Edit-startup-to-Play domain reload in process. Returns true when
@@ -166,7 +173,7 @@ namespace UnityEditor
             foreach (var guid in domainGuids)
             {
                 var file = AssetDatabaseRuntime.LoadedOrNull(guid);
-                if (AssetDatabase.CreatedHasChanges(guid))
+                if (AssetDatabase.IsCreated(guid))
                 {
                     if (AssetDatabase.TryCaptureCreated(guid, out var path, out var yaml, out var mainFileId, out var unsaved,
                             out var mainRemoved, out var addedFileIds, out var dirty))
@@ -286,6 +293,8 @@ namespace UnityEditor
             Unbound.UIElements.UxmlBuilder.ClearDomainCaches();
             Unbound.NativeCallbackRoots.RemoveDomainDelegates(oldContext);
             Unbound.MonoMarshal.RemoveDomainDelegates(oldContext);
+            PlayerLoopDriver.ResetForDomainReload();
+            UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
         }
 
         internal static void StripAllDomainDelegates(AssemblyLoadContext oldContext)
@@ -298,6 +307,7 @@ namespace UnityEditor
             UnityEditor.MPE.ChannelService.RemoveDomainHandlers(oldContext);
             EditorApplication.RemoveDomainDelayedCallbacks(oldContext);
             Toolbar.RemoveDomainSubToolbars(oldContext);
+            DragAndDrop.RemoveDomainDropHandlers(oldContext);
         }
 
         static void StripStaticDelegates(Type owner, AssemblyLoadContext oldContext)

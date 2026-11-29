@@ -77,6 +77,9 @@ namespace UnityEngine.Tests
                 var createdGuid = "33333333333333333333333333333333";
                 var createdPath = "Assets/StartupProbeAsset.asset";
                 File.WriteAllText(Path.Combine(tempDir, createdPath), "");
+                var cleanCreatedGuid = "33333333333333333333333333333334";
+                var cleanCreatedPath = "Assets/CleanStartupProbeAsset.asset";
+                File.WriteAllText(Path.Combine(tempDir, cleanCreatedPath), "");
 
                 var scriptObj = new MonoScript(Array.Empty<byte>(), "StartupProbeAsset", scriptGuid) { IsPersistentAsset = true };
                 var scriptFile = new LoadedFile { Guid = scriptGuid, Path = "Assets/Editor/StartupProbeAsset.cs", MainObject = scriptObj };
@@ -92,7 +95,7 @@ namespace UnityEngine.Tests
                 EditorApplication.CallbackFunction hostHandler = () => hostUpdateRuns++;
                 EditorApplication.update = hostHandler;
 
-                RunEditStartupInDomain1(asmName, createdGuid, createdPath);
+                RunEditStartupInDomain1(asmName, createdGuid, createdPath, cleanCreatedGuid, cleanCreatedPath);
 
                 bool collected = EditStartupDomainReload.Reload();
                 Assert.True(collected);
@@ -115,11 +118,12 @@ namespace UnityEngine.Tests
                 // Domain 1 static fields reset in Domain 2.
                 var holder = domain2Asm.GetType("StartupHolder");
                 Assert.Same(holder, Type.GetType($"StartupHolder, {asmName}", throwOnError: false));
+                Assert.Same(domain2Asm.GetType("StartupUxmlData"), UnityEngine.UIElements.UxmlUtility.ParseType($"StartupUxmlData, {asmName}"));
                 Assert.False((bool)holder.GetField("StaticFlag").GetValue(null));
                 Assert.False((bool)holder.GetField("UpdateQueued").GetValue(null));
                 Assert.Equal(0, (int)holder.GetField("UpdateRuns").GetValue(null));
 
-                // Domain 1 EditorApplication.update, CallDelayed, onBeforeRender, and ChannelService delegates were stripped; host delegate preserved.
+                // Domain 1 delegates, wrapped SRP subscribers, DragAndDrop handlers, PlayerLoop, and InputForUI state were cleared; host delegate preserved.
                 EditorApplication.update?.Invoke();
                 BeforeRenderHelper.Invoke();
                 EditorApplication.RunEditorCallbacksNow();
@@ -128,6 +132,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, (int)holder.GetField("DelayedRuns").GetValue(null));
                 Assert.Equal(0, (int)holder.GetField("BeforeRenderRuns").GetValue(null));
                 Assert.DoesNotContain(UnityEditor.MPE.ChannelService.s_Handlers.Values, list => list.Count > 0);
+                Assert.Null(PlayerLoopDriver.CurrentLoop.subSystemList?.FirstOrDefault().updateDelegate);
 
                 // SessionState survived the domain reload.
                 Assert.Equal("kept-value", SessionState.GetString("q861.reload.test", ""));
@@ -144,6 +149,16 @@ namespace UnityEngine.Tests
                 Assert.Equal(42, (int)restoredAsset.GetType().GetField("Value").GetValue(restoredAsset));
                 Assert.True(EditorUtility.IsDirty(restoredAsset));
 
+                // Clean CreateAsset entry also stayed tracked in s_Created with Domain 2's CLR type.
+                Assert.True(AssetDatabase.IsCreated(cleanCreatedGuid));
+                var restoredCleanFile = AssetDatabaseRuntime.LoadedOrNull(cleanCreatedGuid);
+                Assert.NotNull(restoredCleanFile);
+                Assert.NotNull(restoredCleanFile.MainObject);
+                Assert.Same(domain2Asm, restoredCleanFile.MainObject.GetType().Assembly);
+                Assert.False(EditorUtility.IsDirty(restoredCleanFile.MainObject));
+
+                AssetDatabase.RemoveCreatedForDomainReload(cleanCreatedGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(cleanCreatedGuid);
                 AssetDatabase.RemoveCreatedForDomainReload(createdGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(createdGuid);
                 AssetDatabaseRuntime.EvictForDomainReload(engineGuid);
@@ -302,6 +317,62 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void IsolatedEditStartupExitLeavesSessionNotPlayingWithoutReload()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-exit-startup-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevReadOnly = ProjectInfo.ReadOnly;
+            var prevFilter = GameDomain.ImageFilter;
+            var prevPlaying = EditorSession.IsPlaying;
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
+                ProjectInfo.ReadOnly = true;
+                Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+                GameDomain.ImageFilter = null;
+                EditorSession.IsPlaying = true;
+
+                var asmName = "ExitStartupProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var dllPath = EmitAssembly(tempDir, asmName, @"
+using UnityEditor;
+public class ExitPostprocessor : AssetPostprocessor
+{
+    static void OnPostprocessAllAssets(string[] i, string[] d, string[] m, string[] mf, bool r) => EditorApplication.Exit(0);
+}");
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/Editor/ExitPostprocessor.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/Editor/ExitPostprocessor.cs" },
+                };
+
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+                var changes = new ProjectImports.Changes { Imported = new[] { "Assets/Startup.txt" }, First = false };
+                bool quit = EditorInitialization.RunIsolatedEditStartupImportForStart(changes);
+                Assert.True(quit);
+                Assert.False(EditorSession.IsPlaying);
+                Assert.True(AssemblyLoadContext.GetLoadContext(GameDomain.Find(asmName)).IsCollectible);
+            }
+            finally
+            {
+                typeof(PlayerLoopDriver).GetField("s_QuitRequested", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, false);
+                typeof(PlayerLoopDriver).GetField("s_EditorExit", BindingFlags.Static | BindingFlags.NonPublic)?.SetValue(null, false);
+                EditorSession.IsPlaying = prevPlaying;
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                ProjectInfo.ReadOnly = prevReadOnly;
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         static EditStartupDomainReload.CapturedAsset CaptureExistingYamlAndNonYamlInDomain1(string asmName, string yamlGuid, string yamlDisk, string yamlRel)
         {
@@ -321,7 +392,7 @@ namespace UnityEngine.Tests
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static void RunEditStartupInDomain1(string asmName, string createdGuid, string createdPath)
+        static void RunEditStartupInDomain1(string asmName, string createdGuid, string createdPath, string cleanCreatedGuid, string cleanCreatedPath)
         {
             var domain1Asm = GameDomain.Find(asmName);
             Assert.NotNull(domain1Asm);
@@ -343,6 +414,13 @@ namespace UnityEngine.Tests
                 typeof(Action<int, byte[]>), holder.GetMethod("OnChannel", BindingFlags.Static | BindingFlags.NonPublic));
             UnityEditor.MPE.ChannelService.GetOrCreateChannel("q861-test", chanHandler);
 
+            var inputMethod = typeof(EditStartupDomainReloadTests)
+                .GetMethod(nameof(ConsumeInputFor), BindingFlags.Static | BindingFlags.NonPublic)
+                .MakeGenericMethod(holder);
+            var inputHandler = (UnityEngine.InputForUI.EventConsumer)Delegate.CreateDelegate(
+                typeof(UnityEngine.InputForUI.EventConsumer), inputMethod);
+            UnityEngine.InputForUI.EventProvider.Subscribe(inputHandler);
+
             Assert.NotEmpty(Unity.Properties.TypeUtility.GetTypeDisplayName(holder));
             var uxmlData = Activator.CreateInstance(domain1Asm.GetType("StartupUxmlData"));
             Assert.NotNull(UnityEngine.UIElements.UxmlSerializedDataUtility.CopySerialized(uxmlData));
@@ -353,6 +431,11 @@ namespace UnityEngine.Tests
             assetType.GetField("Value").SetValue(asset, 42);
             AssetDatabase.TrackCreated(createdGuid, createdPath, asset);
             EditorUtility.SetDirty(asset);
+
+            var cleanAsset = ScriptableObject.CreateInstance(assetType);
+            cleanAsset.name = "CleanStartupProbeAsset";
+            AssetDatabase.TrackCreated(cleanCreatedGuid, cleanCreatedPath, cleanAsset);
+            EditorUtility.ClearDirty(cleanAsset);
         }
 
         static string CompileProbeAssembly(string dir, string asmName)
@@ -360,7 +443,10 @@ namespace UnityEngine.Tests
             const string source = @"
 using System;
 using UnityEditor;
+using UnityEditor.Rendering;
 using UnityEngine;
+using UnityEngine.LowLevel;
+using UnityEngine.Rendering;
 
 public class StartupProbeAsset : ScriptableObject
 {
@@ -388,6 +474,13 @@ public static class StartupHolder
         SessionState.SetString(""q861.reload.test"", ""kept-value"");
         EditorApplication.update += OnUpdate;
         Application.onBeforeRender += OnBeforeRender;
+        GraphicsSettings.Subscribe<RenderingLayersLimitSettings>(OnSrpChanged);
+        AudioSettings.Mobile.OnMuteStateChanged += OnMuteChanged;
+        RemoteSettings.Completed += OnRemoteCompleted;
+        DragAndDrop.AddDropHandler(OnProjectDrop);
+        var loop = PlayerLoop.GetDefaultPlayerLoop();
+        loop.subSystemList[0].updateDelegate += OnLoopTick;
+        PlayerLoop.SetPlayerLoop(loop);
     }
 
     static void OnUpdate()
@@ -399,9 +492,16 @@ public static class StartupHolder
     static void OnDelayed() => DelayedRuns++;
     static void OnBeforeRender() => BeforeRenderRuns++;
     static void OnChannel(int id, byte[] data) { }
+    static void OnSrpChanged(RenderingLayersLimitSettings s, string p) { }
+    static void OnMuteChanged(bool muted) { }
+    static void OnRemoteCompleted(bool wasUpdated, bool settingsChanged, int response) { }
+    static DragAndDropVisualMode OnProjectDrop(int id, string path, bool perform) => DragAndDropVisualMode.None;
+    static void OnLoopTick() { }
 }";
             return EmitAssembly(dir, asmName, source);
         }
+
+        static bool ConsumeInputFor<T>(in UnityEngine.InputForUI.Event ev) => false;
 
         static string CompileSeparateInitAssembly(string dir, string asmName)
         {

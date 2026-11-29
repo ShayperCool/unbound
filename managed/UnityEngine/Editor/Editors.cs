@@ -460,6 +460,13 @@ namespace UnityEditor
             m_DropHandlers = null;
         }
 
+        internal static void RemoveDomainDropHandlers(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (m_DropHandlers == null || oldContext == null) return;
+            foreach (var list in m_DropHandlers.Values)
+                list.RemoveAll(d => GameDomain.BelongsTo(d, oldContext));
+        }
+
         /// <summary>Adds a handler for a view; one already added throws (null is a handler too)
         /// (measured: tests/projects/editorload drop.*).</summary>
         internal static void AddDropHandler(int dropDstId, Delegate handler)

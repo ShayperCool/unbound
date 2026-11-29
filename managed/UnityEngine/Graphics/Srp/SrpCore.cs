@@ -943,19 +943,23 @@ namespace UnityEngine.Rendering
             s_GlobalSettings.Clear();
             if (oldContext != null)
             {
+                var removeWrapped = new List<Delegate>();
+                var removedHandlers = new HashSet<Action<IRenderPipelineGraphicsSettings, string>>();
+                foreach (var pair in s_Wrapped)
+                    if (GameDomain.BelongsTo(pair.Key, oldContext) || GameDomain.BelongsTo(pair.Value, oldContext))
+                    {
+                        removeWrapped.Add(pair.Key);
+                        removedHandlers.Add(pair.Value);
+                    }
+                foreach (var d in removeWrapped) s_Wrapped.Remove(d);
                 var removeTypes = new List<Type>();
                 foreach (var pair in s_Subscribers)
                 {
                     if (GameDomain.BelongsTo(pair.Key, oldContext)) { removeTypes.Add(pair.Key); continue; }
-                    pair.Value.RemoveAll(d => GameDomain.BelongsTo(d, oldContext));
+                    pair.Value.RemoveAll(d => removedHandlers.Contains(d) || GameDomain.BelongsTo(d, oldContext));
                     if (pair.Value.Count == 0) removeTypes.Add(pair.Key);
                 }
                 foreach (var t in removeTypes) s_Subscribers.Remove(t);
-                var removeWrapped = new List<Delegate>();
-                foreach (var pair in s_Wrapped)
-                    if (GameDomain.BelongsTo(pair.Key, oldContext) || GameDomain.BelongsTo(pair.Value, oldContext))
-                        removeWrapped.Add(pair.Key);
-                foreach (var d in removeWrapped) s_Wrapped.Remove(d);
             }
         }
 

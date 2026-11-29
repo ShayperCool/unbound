@@ -327,6 +327,9 @@ namespace UnityEditor
             s_Refused.Remove(guid);
         }
 
+        internal static bool IsCreated(string guid) =>
+            !string.IsNullOrEmpty(guid) && s_Created.TryGetValue(guid, out var created) && Live(created);
+
         internal static bool TryCaptureCreated(string guid, out string path, out string yaml, out long mainFileId, out bool unsaved,
             out bool mainRemoved, out List<long> addedFileIds, out List<(long FileId, int DirtyCount)> dirty)
         {
@@ -337,7 +340,7 @@ namespace UnityEditor
             mainRemoved = false;
             addedFileIds = null;
             dirty = null;
-            if (!s_Created.TryGetValue(guid, out var created) || !Live(created) || !HasChanges(created)) return false;
+            if (!s_Created.TryGetValue(guid, out var created) || !Live(created)) return false;
             try { yaml = created.Text(); }
             catch (NotSupportedException e)
             {
