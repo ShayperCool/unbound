@@ -635,7 +635,7 @@ fn tag_manager_typed_flow_recovery_preserves_the_next_document() {
 #[test]
 fn tag_manager_generic_sequences_keep_their_flow_continuations() {
     let text = concat!(
-        "--- !u!78 &1\nTagManager:\n  unknown:\n  - [First,\n  ]\n",
+        "--- !u!78 &1\nTagManager:\n  unknown:\n  - [First,\n  ]\n  - - [Nested,\n    ]\n",
         "  m_RenderingLayers:\n  - Default\n  - - [Second,\n    ]\n  - Tail\n",
         "  tags: [Following]\n",
     );
@@ -643,13 +643,14 @@ fn tag_manager_generic_sequences_keep_their_flow_continuations() {
     let body = &documents[0].body;
     let unknown = body.get("unknown").and_then(Value::as_seq).unwrap();
     assert_eq!(unknown[0].as_seq().unwrap()[0].as_str(), Some("First"));
+    let nested = unknown[1].as_seq().unwrap()[0].as_seq().unwrap();
+    assert_eq!(nested[0].as_str(), Some("Nested"));
     let rendering = body
         .get("m_RenderingLayers")
         .and_then(Value::as_seq)
         .unwrap();
     assert_eq!(rendering[2].as_str(), Some("Tail"));
-    let nested = rendering[1].as_seq().unwrap()[0].as_seq().unwrap();
-    assert_eq!(nested[0].as_str(), Some("Second"));
+    assert_eq!(rendering[1].as_str(), Some("- [Second, ]"));
     let tags = body.get("tags").and_then(Value::as_seq).unwrap();
     assert_eq!(tags[0].as_str(), Some("Following"));
 }
