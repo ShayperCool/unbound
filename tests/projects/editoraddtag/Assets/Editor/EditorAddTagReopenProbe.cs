@@ -72,6 +72,12 @@ public static class EditorAddTagReopenProbe
             case "compact-rendering-tab-header":
             case "compact-rendering-tab-field":
             case "compact-rendering-unicode-key":
+            case "compact-rendering-head-child-map":
+            case "compact-rendering-continued-child-map":
+            case "compact-rendering-tab-space-key":
+            case "compact-rendering-terminal-tail":
+            case "compact-rendering-scalar-escape":
+            case "compact-rendering-flow-map":
             case "tabbed-tag-body":
             case "empty-sorting-map":
             case "tag-body-boundary":
