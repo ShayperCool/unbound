@@ -221,6 +221,8 @@ def expected_workflow():
         "play.pipeline": pipeline,
         "play.initializers": lifecycle["play.initializers"],
         "play.initializersAtAwake": lifecycle["play.initializersAtAwake"],
+        "play.additive.loaded": lifecycle["play.additive.loaded"].lower(),
+        "play.sceneLoaded": lifecycle["play.sceneLoaded"],
         "stop.unpause.scene": editor["stop.unpause.scene"],
         "stop.unpause.playing": "false",
         "stop.edit.hadUnpaused": "true",
@@ -237,9 +239,7 @@ def expected_workflow():
         rows[phase + ".scene"] = editor["stopped.scene"] if stopped else editor["edit.initial.scene"]
     return {
         "main.txt": {**rows, "stop.additive.restored": lifecycle["stop.additive.restored"].lower()},
-        "clone.txt": {"initial.playing": "false",
-                      "play.additive.loaded": lifecycle["play.additive.loaded"].lower(),
-                      "play.sceneLoaded": lifecycle["play.sceneLoaded"], **rows},
+        "clone.txt": {"initial.playing": "false", **rows},
     }
 
 

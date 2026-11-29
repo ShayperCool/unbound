@@ -23,6 +23,7 @@ internal static class MppmPlayStateProbe
     static bool s_OpenedEditSetup;
     static bool s_UnpausedAtStop;
     static bool s_FirstStopObserved;
+    static bool s_RecordedPlayEntry;
     static readonly System.Collections.Generic.List<string> s_FirstPlaySceneLoaded = new System.Collections.Generic.List<string>();
 
     static MppmPlayStateProbe()
@@ -32,12 +33,11 @@ internal static class MppmPlayStateProbe
         EditorApplication.update += Tick;
         EditorApplication.pauseStateChanged += ObservePause;
         EditorApplication.playModeStateChanged += ObservePlayState;
-        if (IsClone)
-            SceneManager.sceneLoaded += (scene, mode) =>
-            {
-                if (!s_FirstStopObserved && !Seen("clone", "playing"))
-                    s_FirstPlaySceneLoaded.Add(scene.name + ":" + (int)mode);
-            };
+        SceneManager.sceneLoaded += (scene, mode) =>
+        {
+            if (!s_FirstStopObserved && !s_RecordedPlayEntry)
+                s_FirstPlaySceneLoaded.Add(scene.name + ":" + (int)mode);
+        };
     }
 
     static void ObservePause(PauseState state)
@@ -86,11 +86,9 @@ internal static class MppmPlayStateProbe
         Record("play.pipeline", MppmLifecycleProbe.SceneLoadPipelineTag ?? "");
         Record("play.initializers", MppmLifecycleProbe.Initializers.ToString());
         Record("play.initializersAtAwake", control?.InitializersAtAwake.ToString() ?? "");
-        if (IsClone)
-        {
-            Record("play.additive.loaded", SceneManager.GetSceneByPath(AdditiveScenePath).isLoaded ? "true" : "false");
-            Record("play.sceneLoaded", string.Join(",", s_FirstPlaySceneLoaded));
-        }
+        Record("play.additive.loaded", SceneManager.GetSceneByPath(AdditiveScenePath).isLoaded ? "true" : "false");
+        Record("play.sceneLoaded", string.Join(",", s_FirstPlaySceneLoaded));
+        s_RecordedPlayEntry = true;
     }
 
     static void Tick()

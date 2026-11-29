@@ -843,6 +843,16 @@ namespace UnityEngine.SceneManagement
             return data;
         }
 
+        internal static SceneData PrepareUntitledPlayModeScene()
+        {
+            var data = SceneRegistry.Create("", "", -1);
+            data.IsLoaded = true;
+            data.LoadingState = Scene.LoadingState.Loaded;
+            SceneRegistry.Loaded.Add(data);
+            SceneRegistry.Active = data;
+            return data;
+        }
+
         /// <summary>Loads a scene by path, also one outside the build settings (as the Editor can);
         /// <paramref name="playModeEntry"/>: the scene Play mode starts with.</summary>
         internal static Scene LoadPath(string path, bool playModeEntry = false, SceneData prepared = null, bool additive = false,
@@ -888,9 +898,20 @@ namespace UnityEngine.SceneManagement
             // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave build-index-play
             // byName.open).
             int buildIndex = opened ? SceneUtility.GetBuildIndexByScenePath(path) : -1;
+            bool editor = opened && !Unbound.Runtime.EditorSession.IsPlaying;
+            // Measured (Unity 6000.0.71f1 Editor): EditorSceneManager.OpenScene(..., OpenSceneMode.Additive)
+            // on a scene already open and loaded in Edit mode returns the existing handle without
+            // opening a duplicate scene (EditorSceneManager.OpenScene still fires sceneOpening/sceneOpened).
+            if (editor && additive && !string.IsNullOrEmpty(path))
+            {
+                var normalized = path.Replace('\\', '/');
+                var existing = SceneRegistry.Loaded.Find(s => s.IsLoaded && !string.IsNullOrEmpty(s.Path)
+                    && string.Equals(s.Path.Replace('\\', '/'), normalized, StringComparison.OrdinalIgnoreCase));
+                if (existing != null)
+                    return new Scene(existing.Handle);
+            }
             var data = SceneRegistry.Create(Path.GetFileNameWithoutExtension(path), path, buildIndex);
             data.OpenedInEditor = opened;
-            bool editor = opened && !Unbound.Runtime.EditorSession.IsPlaying;
             bool outer = t_EditorOpen;
             t_EditorOpen |= editor;
             try { Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single), documents: documents, prepared: hasDocuments); }

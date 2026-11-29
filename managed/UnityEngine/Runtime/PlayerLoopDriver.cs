@@ -479,6 +479,18 @@ namespace Unbound.Runtime
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
                 EditorSession.PlayOpenScenes(reloaded: false);
             }
+            else if (EditorSession.TakeDirectPlayReload(out var directReload, out var directFirstScene))
+            {
+                try
+                {
+                    UnityEditor.SceneManagement.EditorSceneManager.OpenPreparedSceneSetup(
+                        directReload, playModeEntry: true, firstPrepared: directFirstScene ?? initialScene);
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
+                }
+            }
             else if (!string.IsNullOrEmpty(firstScene))
             {
                 try
