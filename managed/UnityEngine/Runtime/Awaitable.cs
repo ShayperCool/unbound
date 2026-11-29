@@ -529,7 +529,7 @@ namespace UnityEngine
 
         public bool IsCompleted => Thread.CurrentThread.ManagedThreadId == m_MainThreadId;
 
-        public void OnCompleted(Action continuation) => m_Context.Post(_ => continuation(), null);
+        public void OnCompleted(Action continuation) => m_Context.Post(static s => ((Action)s)(), continuation);
 
         [Unbound.EditorFaithful("a thread switch has no result: Unity's GetResult does nothing too")]
         public void GetResult() { }

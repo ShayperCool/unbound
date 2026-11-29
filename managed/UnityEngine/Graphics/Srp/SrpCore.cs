@@ -928,12 +928,12 @@ namespace UnityEngine.Rendering
         {
             if (instance == null || string.IsNullOrEmpty(propertyName)) return;
             OnIRenderPipelineGraphicsSettingsChange?.Invoke(instance, propertyName);
-            if (s_Subscribers.TryGetValue(instance.GetType(), out var callbacks))
-                foreach (var entry in callbacks.ToArray()) entry.Wrapped(instance, propertyName);
+            if (s_Subscribers.TryGetValue(instance.GetType(), out var entry) && entry.Handler != null)
+                entry.Invoke(entry.Handler, instance, propertyName);
         }
 
-        static readonly Dictionary<Type, List<(Delegate Original, Action<IRenderPipelineGraphicsSettings, string> Wrapped)>> s_Subscribers =
-            new Dictionary<Type, List<(Delegate Original, Action<IRenderPipelineGraphicsSettings, string> Wrapped)>>();
+        static readonly Dictionary<Type, (Delegate Handler, Action<Delegate, IRenderPipelineGraphicsSettings, string> Invoke)> s_Subscribers =
+            new Dictionary<Type, (Delegate Handler, Action<Delegate, IRenderPipelineGraphicsSettings, string> Invoke)>();
 
         internal static void ResetForDomainReload(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
@@ -944,37 +944,44 @@ namespace UnityEngine.Rendering
             if (oldContext != null)
             {
                 var removeTypes = new List<Type>();
+                var updated = new List<(Type Key, Delegate Handler, Action<Delegate, IRenderPipelineGraphicsSettings, string> Invoke)>();
                 foreach (var pair in s_Subscribers)
                 {
                     if (GameDomain.BelongsTo(pair.Key, oldContext)) { removeTypes.Add(pair.Key); continue; }
-                    pair.Value.RemoveAll(e => GameDomain.BelongsTo(e.Original, oldContext) || GameDomain.BelongsTo(e.Wrapped, oldContext));
-                    if (pair.Value.Count == 0) removeTypes.Add(pair.Key);
+                    Delegate kept = null;
+                    bool changed = false;
+                    if (pair.Value.Handler != null)
+                    {
+                        foreach (var single in pair.Value.Handler.GetInvocationList())
+                        {
+                            if (GameDomain.BelongsTo(single, oldContext)) changed = true;
+                            else kept = Delegate.Combine(kept, single);
+                        }
+                    }
+                    if (!changed) continue;
+                    if (kept == null) removeTypes.Add(pair.Key);
+                    else updated.Add((pair.Key, kept, pair.Value.Invoke));
                 }
                 foreach (var t in removeTypes) s_Subscribers.Remove(t);
+                foreach (var item in updated) s_Subscribers[item.Key] = (item.Handler, item.Invoke);
             }
         }
 
         public static void Subscribe<TChild>(Action<TChild, string> callback) where TChild : class, IRenderPipelineGraphicsSettings
         {
             if (callback == null) return;
-            Action<IRenderPipelineGraphicsSettings, string> wrapped = (s, p) => callback((TChild)s, p);
-            if (!s_Subscribers.TryGetValue(typeof(TChild), out var list))
-                s_Subscribers[typeof(TChild)] = list = new List<(Delegate, Action<IRenderPipelineGraphicsSettings, string>)>();
-            list.Add((callback, wrapped));
+            if (s_Subscribers.TryGetValue(typeof(TChild), out var entry))
+                s_Subscribers[typeof(TChild)] = (Delegate.Combine(entry.Handler, callback), entry.Invoke);
+            else
+                s_Subscribers[typeof(TChild)] = (callback, static (d, s, p) => ((Action<TChild, string>)d)((TChild)s, p));
         }
 
         public static void Unsubscribe<TChild>(Action<TChild, string> callback) where TChild : class, IRenderPipelineGraphicsSettings
         {
-            if (callback == null || !s_Subscribers.TryGetValue(typeof(TChild), out var list)) return;
-            for (int i = list.Count - 1; i >= 0; i--)
-            {
-                if (Equals(list[i].Original, callback))
-                {
-                    list.RemoveAt(i);
-                    break;
-                }
-            }
-            if (list.Count == 0) s_Subscribers.Remove(typeof(TChild));
+            if (callback == null || !s_Subscribers.TryGetValue(typeof(TChild), out var entry)) return;
+            var remaining = Delegate.Remove(entry.Handler, callback);
+            if (remaining == null) s_Subscribers.Remove(typeof(TChild));
+            else s_Subscribers[typeof(TChild)] = (remaining, entry.Invoke);
         }
 
         public static void ForEach(Action<IRenderPipelineGraphicsSettings> callback)

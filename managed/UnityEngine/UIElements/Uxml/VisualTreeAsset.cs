@@ -642,26 +642,25 @@ namespace Unbound.UIElements
         /// <summary>A tag's namespace-qualified type name, as the importer reports it.</summary>
         internal static string TypeName(UxmlNode node) => FullName(node);
 
-        // A type by its full name, in the engine or any loaded assembly.
+        // A type by its full name, in the engine, the active game domain, or another non-stale loaded assembly.
         static Type FindType(string full)
         {
             Type found = typeof(VisualElement).Assembly.GetType(full);
-            if (found == null)
+            if (found != null) return found;
+            foreach (var assembly in Unbound.Runtime.GameDomain.Assemblies())
             {
-                foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-                {
-                    try
-                    {
-                        found = assembly.GetType(full);
-                    }
-                    catch (Exception)
-                    {
-                        found = null;
-                    }
-                    if (found != null) break;
-                }
+                try { found = assembly.GetType(full); }
+                catch (Exception) { found = null; }
+                if (found != null) return found;
             }
-            return found;
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (Unbound.Runtime.GameDomain.IsStaleCollectible(assembly)) continue;
+                try { found = assembly.GetType(full); }
+                catch (Exception) { found = null; }
+                if (found != null) return found;
+            }
+            return null;
         }
 
         /// <summary>Where the element of a UXML tag comes from.</summary>
