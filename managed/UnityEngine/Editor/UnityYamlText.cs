@@ -418,7 +418,7 @@ namespace Unbound.Runtime
 
         static void Entry(YText map, string text, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
-            if (tagManagerScalars) text = text.TrimStart('\t');
+            if (tagManagerScalars) text = text.TrimStart(' ', '\t');
             int colon = KeyEnd(text, tagManagerScalars);
             if (colon < 0)
             {
@@ -833,7 +833,7 @@ namespace Unbound.Runtime
         static void ReadCompactRenderingName(string text, List<Line> lines, ref int at,
             int sequenceIndent, int itemIndent, ref int? resumedIndent, List<YText> items)
         {
-            var initial = CompactRenderingField(text);
+            var initial = CompactRenderingField(text, IsCompactRenderingChild(lines, at, itemIndent));
             if (initial == CompactField.EndsBody)
             {
                 DiscardTagManagerBody(lines, ref at);
@@ -868,7 +868,7 @@ namespace Unbound.Runtime
                 bool item = IsItem(next.Text);
                 if (next.Indent >= itemIndent)
                 {
-                    var field = CompactRenderingField(token);
+                    var field = CompactRenderingField(token, IsCompactRenderingChild(lines, at + 1, itemIndent));
                     if (field == CompactField.EndsBody)
                     {
                         value = null;
@@ -900,9 +900,18 @@ namespace Unbound.Runtime
 
         enum CompactField { Literal, Structured, EndsBody }
 
-        static CompactField CompactRenderingField(string text)
+        static bool IsCompactRenderingChild(List<Line> lines, int at, int itemIndent)
         {
-            if (text.StartsWith('[') || text.StartsWith('{')) return CompactField.Literal;
+            if (at >= lines.Count) return false;
+            var child = lines[at];
+            if (child.Indent < itemIndent || child.EmptyLinesBefore != 0) return false;
+            var token = child.Text.TrimStart(' ', '\t');
+            return !token.StartsWith('#') && (IsItem(child.Text) ||
+                CompactRenderingField(token, hasChild: true) == CompactField.Structured);
+        }
+
+        static CompactField CompactRenderingField(string text, bool hasChild)
+        {
             int separator = PlainKeyEnd(text, true);
             if (separator < 0) return CompactField.Literal;
             if (text[0] is '\'' or '"')
@@ -910,10 +919,17 @@ namespace Unbound.Runtime
                 int close = ClosingQuote(text, 1, text[0]);
                 separator = close + 1;
                 if (close < 0 || separator >= text.Length || text[separator] != ':' ||
-                    (text[0] == '"' && !ValidHeaderEscapes(text.AsSpan(1, close - 1))))
+                    (text[0] == '"' && !ValidHeaderEscapes(text.AsSpan(1, close - 1), requireScalar: true)))
                     return CompactField.EndsBody;
             }
-            return text.AsSpan(separator + 1).Trim(" \t").IsEmpty ? CompactField.EndsBody : CompactField.Structured;
+            var value = text.AsSpan(separator + 1).TrimStart(" \t");
+            while (!value.IsEmpty && value[0] is not ('\'' or '"' or '[' or '{'))
+            {
+                int at = PlainKeyEnd(value, true);
+                if (at < 0) break;
+                value = value[(at + 1)..].TrimStart(" \t");
+            }
+            return value.IsEmpty && !hasChild ? CompactField.EndsBody : CompactField.Structured;
         }
 
         // Count structural delimiters in a tabbed block header and detect an absent final value.
@@ -950,7 +966,7 @@ namespace Unbound.Runtime
             return true;
         }
 
-        static bool ValidHeaderEscapes(ReadOnlySpan<char> text)
+        static bool ValidHeaderEscapes(ReadOnlySpan<char> text, bool requireScalar = false)
         {
             const string singleCharacterEscapes = "0abtnvfre \t\"\\/N_LP";
             for (int at = 0; at < text.Length; at++)
@@ -966,8 +982,13 @@ namespace Unbound.Runtime
                     _ => -1
                 };
                 if (digits < 0 || digits >= text.Length - at) return false;
+                int start = at + 1;
                 for (int i = 0; i < digits; i++)
                     if (!char.IsAsciiHexDigit(text[++at])) return false;
+                if (requireScalar && digits != 0 &&
+                    (!uint.TryParse(text.Slice(start, digits), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint scalar) ||
+                     scalar > 0x10ffff || scalar is >= 0xd800 and <= 0xdfff))
+                    return false;
             }
             return true;
         }
