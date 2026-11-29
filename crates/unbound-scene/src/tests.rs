@@ -760,3 +760,94 @@ fn postprocessed_prefabs_are_what_instances_expand_and_the_raw_documents_stay() 
     assert_eq!(boss.body.get("m_Name").unwrap().as_str(), Some("Boss"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn flattens_packed_hex_array_prefab_and_variant_overrides() {
+    let base_guid = Guid::parse("00000000000000000000000000001111").unwrap();
+    let variant_guid = Guid::parse("00000000000000000000000000002222").unwrap();
+    let base = "%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 101}
+  - component: {fileID: 102}
+  m_Name: LightBase
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Father: {fileID: 0}
+--- !u!114 &102
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_ApplyToSortingLayers: 05df62fb
+";
+    let variant = "%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &20
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 102, guid: 00000000000000000000000000001111, type: 3}
+      propertyPath: m_ApplyToSortingLayers.Array.size
+      value: 2
+      objectReference: {fileID: 0}
+    - target: {fileID: 102, guid: 00000000000000000000000000001111, type: 3}
+      propertyPath: m_ApplyToSortingLayers.Array.data[1]
+      value: 456875869
+      objectReference: {fileID: 0}
+  m_SourcePrefab: {fileID: 100100000, guid: 00000000000000000000000000001111, type: 3}
+--- !u!4 &201 stripped
+Transform:
+  m_CorrespondingSourceObject: {fileID: 101, guid: 00000000000000000000000000001111, type: 3}
+  m_PrefabInstance: {fileID: 20}
+";
+    let scene = "%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &50
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 0}
+    m_Modifications:
+    - target: {fileID: 114, guid: 00000000000000000000000000002222, type: 3}
+      propertyPath: m_ApplyToSortingLayers.Array.size
+      value: 3
+      objectReference: {fileID: 0}
+    - target: {fileID: 114, guid: 00000000000000000000000000002222, type: 3}
+      propertyPath: m_ApplyToSortingLayers.Array.data[2]
+      value: 777
+      objectReference: {fileID: 0}
+  m_SourcePrefab: {fileID: 100100000, guid: 00000000000000000000000000002222, type: 3}
+--- !u!4 &501 stripped
+Transform:
+  m_CorrespondingSourceObject: {fileID: 101, guid: 00000000000000000000000000001111, type: 3}
+  m_PrefabInstance: {fileID: 50}
+";
+    let fixture = Fixture(
+        [
+            (base_guid, parse_documents(base).unwrap()),
+            (variant_guid, parse_documents(variant).unwrap()),
+        ]
+        .into(),
+    );
+    let docs = flatten(&parse_documents(scene).unwrap(), &fixture, &mut Vec::new()).unwrap();
+    let mb = docs.iter().find(|d| d.class_id == 114).unwrap();
+    let layers = mb.body.get("m_ApplyToSortingLayers").unwrap();
+    assert_eq!(
+        layers.get(crate::path::HEX_BASE_KEY).unwrap().as_str(),
+        Some("05df62fb")
+    );
+    let ops = layers
+        .get(crate::path::HEX_OPS_KEY)
+        .unwrap()
+        .as_seq()
+        .unwrap();
+    assert_eq!(ops.len(), 4);
+    assert_eq!(ops[0].get("size").unwrap().as_i64(), Some(2));
+    assert_eq!(ops[1].get("index").unwrap().as_i64(), Some(1));
+    assert_eq!(ops[1].get("value").unwrap().as_i64(), Some(456875869));
+    assert_eq!(ops[2].get("size").unwrap().as_i64(), Some(3));
+    assert_eq!(ops[3].get("index").unwrap().as_i64(), Some(2));
+    assert_eq!(ops[3].get("value").unwrap().as_i64(), Some(777));
+}

@@ -614,6 +614,11 @@ namespace Unbound.Runtime
 
             // ------------------------------------------------------------ fields
 
+            /// <summary>When true, writes primitive/enum arrays as YAML sequences instead of packed
+            /// hex strings (used by <c>PrefabValues</c> so array property paths
+            /// <c>.Array.size</c>/<c>.Array.data[i]</c> flatten and apply cleanly).</summary>
+            internal bool ExpandHexArrays;
+
             internal void Fields(object obj, Type type, int level, bool guiStatePayload = false)
             {
                 foreach (var member in SerializationRules.Members(type, guiStatePayload))
@@ -671,7 +676,7 @@ namespace Unbound.Runtime
                 {
                     var list = value as IList;
                     if (elementShape == Shape.ManagedReference) m_HasManagedReferences = true;
-                    if (IsHexElement(elementShape))
+                    if (IsHexElement(elementShape) && !ExpandHexArrays)
                     {
                         Line(level, name, Hex(list, elementType));
                         return;

@@ -654,11 +654,19 @@ namespace Unbound.Runtime
         {
             IList items;
             int count;
-            if (node.Kind == YKind.Scalar && ((elementShape <= Shape.Double && elementShape >= Shape.Bool) || elementShape == Shape.Char || elementShape == Shape.Enum))
+            bool hexElement = (elementShape <= Shape.Double && elementShape >= Shape.Bool) || elementShape == Shape.Char || elementShape == Shape.Enum;
+            if (node.Kind == YKind.Scalar && hexElement)
             {
                 // Arrays of primitives and enums may be written as one hex string of their
                 // little-endian bytes.
                 var values = BuiltinReaders.HexArray(node.Scalar, elementType);
+                count = values.Count;
+                items = values;
+            }
+            else if (BuiltinReaders.IsHexOpLog(node) && hexElement)
+            {
+                var values = BuiltinReaders.HexArrayWithOps(node, elementType,
+                    v => ReadValue(v, elementType, elementShape, null, Shape.Unsupported, null, depth + 1));
                 count = values.Count;
                 items = values;
             }
@@ -947,6 +955,48 @@ namespace Unbound.Runtime
                 Buffer.BlockCopy(bytes, 0, array, 0, bytes.Length);
             }
             return array;
+        }
+
+        internal static bool IsHexOpLog(YNode node) =>
+            node != null && node.Kind == YKind.Map && node.Get("__unbound_hex") != null;
+
+        /// <summary>Decodes a packed-hex array node produced by <c>unbound_scene::path::set</c>
+        /// when prefab modifications resize or edit a packed-hex scalar, replaying the recorded
+        /// <c>size</c> and <c>index</c> operations in order using <paramref name="elementType"/>.</summary>
+        internal static IList HexArrayWithOps(YNode node, Type elementType, Func<YNode, object> readElement)
+        {
+            var baseHex = node.Str("__unbound_hex");
+            var baseArray = HexArray(baseHex, elementType);
+            var list = new List<object>(baseArray.Count);
+            for (int i = 0; i < baseArray.Count; i++) list.Add(baseArray[i]);
+            object defaultValue = elementType.IsValueType ? Activator.CreateInstance(elementType) : null;
+            var ops = node.Get("ops");
+            if (ops != null)
+            {
+                foreach (var op in ops.Seq())
+                {
+                    if (op.Get("size") is YNode sizeNode)
+                    {
+                        int size = Math.Max(0, sizeNode.AsInt());
+                        if (size < list.Count) list.RemoveRange(size, list.Count - size);
+                        else
+                        {
+                            object filler = list.Count > 0 ? list[list.Count - 1] : defaultValue;
+                            while (list.Count < size) list.Add(filler);
+                        }
+                    }
+                    else if (op.Get("index") is YNode indexNode)
+                    {
+                        int index = indexNode.AsInt(-1);
+                        if (index >= 0)
+                        {
+                            while (list.Count <= index) list.Add(defaultValue);
+                            list[index] = readElement(op.Get("value") ?? YNode.Null);
+                        }
+                    }
+                }
+            }
+            return list;
         }
     }
 

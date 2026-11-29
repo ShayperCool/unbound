@@ -1017,16 +1017,39 @@ namespace UnityEngine.Video
         {
             var targets = body.Get("m_TargetAudioSources")?.Seq().ToList() ?? new List<YNode>();
             var volumes = body.Get("m_DirectAudioVolumes")?.Seq().ToList() ?? new List<YNode>();
-            string enabled = body.Str("m_EnabledAudioTracks"), mutes = body.Str("m_DirectAudioMutes");
-            bool Flag(string hex, int i, bool fallback) =>
-                hex.Length >= 2 * i + 2 && byte.TryParse(hex.AsSpan(2 * i, 2), System.Globalization.NumberStyles.HexNumber, null, out var b) ? b != 0 : fallback;
-            int count = Math.Max(Math.Max(targets.Count, volumes.Count), Math.Max(enabled.Length, mutes.Length) / 2);
+            bool[] ReadFlags(string key)
+            {
+                var node = body.Get(key);
+                if (node == null) return Array.Empty<bool>();
+                if (BuiltinReaders.IsHexOpLog(node))
+                {
+                    var values = BuiltinReaders.HexArrayWithOps(node, typeof(bool), v => v.AsBool());
+                    var arr = new bool[values.Count];
+                    for (int i = 0; i < values.Count; i++) arr[i] = (bool)values[i];
+                    return arr;
+                }
+                if (node.Kind == YKind.Seq)
+                {
+                    var items = node.Items;
+                    var arr = new bool[items.Length];
+                    for (int i = 0; i < items.Length; i++) arr[i] = items[i].AsBool();
+                    return arr;
+                }
+                var hex = node.AsString();
+                var res = new bool[hex.Length / 2];
+                for (int i = 0; i < res.Length; i++)
+                    res[i] = byte.TryParse(hex.AsSpan(2 * i, 2), System.Globalization.NumberStyles.HexNumber, null, out var b) && b != 0;
+                return res;
+            }
+            var enabledFlags = ReadFlags("m_EnabledAudioTracks");
+            var muteFlags = ReadFlags("m_DirectAudioMutes");
+            int count = Math.Max(Math.Max(targets.Count, volumes.Count), Math.Max(enabledFlags.Length, muteFlags.Length));
             m_Tracks.Clear();
             for (int i = 0; i < count; i++)
             {
                 var r = i < targets.Count ? targets[i].AsRef() : default;
                 var source = r.IsNull ? null : resolver.Resolve(r, typeof(AudioSource)) as AudioSource;
-                m_Tracks[(ushort)i] = (Flag(enabled, i, true), i < volumes.Count ? volumes[i].AsFloat(1f) : 1f, Flag(mutes, i, false), source);
+                m_Tracks[(ushort)i] = (i < enabledFlags.Length ? enabledFlags[i] : true, i < volumes.Count ? volumes[i].AsFloat(1f) : 1f, i < muteFlags.Length && muteFlags[i], source);
             }
             m_TargetDefaulted = true;
         }

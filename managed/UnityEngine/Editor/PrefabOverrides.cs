@@ -83,7 +83,7 @@ namespace Unbound.Runtime
                 case GameObject go:
                     return SceneFiles.Body(w => SceneFiles.WriteGameObject(w, go, Array.Empty<long>()), ids, locations, references);
                 case MonoBehaviour mb:
-                    return SceneFiles.Body(w => { w.Header(mb); w.Fields(mb, mb.GetType(), 1); }, ids, locations, references);
+                    return SceneFiles.Body(w => { w.ExpandHexArrays = true; w.Header(mb); w.Fields(mb, mb.GetType(), 1); }, ids, locations, references);
                 case Component c:
                     return SceneFiles.Body(w =>
                     {
