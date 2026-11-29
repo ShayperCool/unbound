@@ -788,40 +788,135 @@ namespace UnityEditor
     [global::System.Serializable]
     public partial struct GUID : IEquatable<GUID>, IComparable, IComparable<GUID>
     {
-        readonly string m_Value;
+        uint m_Value0, m_Value1, m_Value2, m_Value3;
+
+        GUID(uint v0, uint v1, uint v2, uint v3)
+        {
+            m_Value0 = v0;
+            m_Value1 = v1;
+            m_Value2 = v2;
+            m_Value3 = v3;
+        }
 
         public GUID(string hexRepresentation)
         {
-            m_Value = (hexRepresentation ?? "").ToLowerInvariant();
+            m_Value0 = 0;
+            m_Value1 = 0;
+            m_Value2 = 0;
+            m_Value3 = 0;
+            TryParse(hexRepresentation, out this);
         }
 
-        public bool Empty() => string.IsNullOrEmpty(m_Value) || m_Value.Trim('0').Length == 0;
+        public bool Empty() => m_Value0 == 0 && m_Value1 == 0 && m_Value2 == 0 && m_Value3 == 0;
 
         public bool IsEmpty() => Empty();
 
-        public override string ToString() => string.IsNullOrEmpty(m_Value) ? "00000000000000000000000000000000" : m_Value;
+        public override string ToString()
+        {
+            Span<char> chars = stackalloc char[32];
+            WriteWord(chars, 0, m_Value0);
+            WriteWord(chars, 8, m_Value1);
+            WriteWord(chars, 16, m_Value2);
+            WriteWord(chars, 24, m_Value3);
+            return new string(chars);
+        }
 
         public override bool Equals(object obj) => obj is GUID other && Equals(other);
 
-        public bool Equals(GUID obj) => ToString() == obj.ToString();
+        public bool Equals(GUID obj) => this == obj;
 
-        public override int GetHashCode() => ToString().GetHashCode();
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int hashCode = (int)m_Value0;
+                hashCode = (hashCode * 397) ^ (int)m_Value1;
+                hashCode = (hashCode * 397) ^ (int)m_Value2;
+                hashCode = (hashCode * 397) ^ (int)m_Value3;
+                return hashCode;
+            }
+        }
 
-        public int CompareTo(object obj) => obj is GUID other ? CompareTo(other) : 1;
+        public int CompareTo(object obj)
+        {
+            if (obj == null) return 1;
+            return CompareTo((GUID)obj);
+        }
 
-        public int CompareTo(GUID rhs) => string.CompareOrdinal(ToString(), rhs.ToString());
+        public int CompareTo(GUID rhs)
+        {
+            if (this < rhs) return -1;
+            if (this > rhs) return 1;
+            return 0;
+        }
 
-        public static bool operator ==(GUID x, GUID y) => x.Equals(y);
+        public static bool operator ==(GUID x, GUID y) =>
+            x.m_Value0 == y.m_Value0 && x.m_Value1 == y.m_Value1 && x.m_Value2 == y.m_Value2 && x.m_Value3 == y.m_Value3;
 
-        public static bool operator !=(GUID x, GUID y) => !x.Equals(y);
+        public static bool operator !=(GUID x, GUID y) => !(x == y);
+
+        public static bool operator <(GUID x, GUID y)
+        {
+            if (x.m_Value0 != y.m_Value0) return x.m_Value0 < y.m_Value0;
+            if (x.m_Value1 != y.m_Value1) return x.m_Value1 < y.m_Value1;
+            if (x.m_Value2 != y.m_Value2) return x.m_Value2 < y.m_Value2;
+            return x.m_Value3 < y.m_Value3;
+        }
+
+        public static bool operator >(GUID x, GUID y) => !(x < y) && x != y;
+
+        [Obsolete("Use TryParse instead")]
+        public bool ParseExact(string hex) => TryParse(hex, out this);
 
         public static bool TryParse(string hex, out GUID result)
         {
-            result = new GUID(hex);
-            return hex != null && hex.Length == 32;
+            result = default;
+            if (hex == null || hex.Length != 32) return false;
+            if (!TryReadWord(hex, 0, out uint v0) || !TryReadWord(hex, 8, out uint v1)
+                || !TryReadWord(hex, 16, out uint v2) || !TryReadWord(hex, 24, out uint v3))
+                return false;
+            result = new GUID(v0, v1, v2, v3);
+            return !result.Empty();
         }
 
         public static GUID Generate() => new GUID(Guid.NewGuid().ToString("N"));
+
+        /// <summary>Packs a 64-bit integer into a GUID as Unity 6000.0.71f1 does (low/high 32-bit
+        /// words in m_Value0/m_Value1 and 0x80 in m_Value2; tests/projects/editortoolsapi).</summary>
+        internal static GUID CreateGUIDFromSInt64(long value) =>
+            new GUID((uint)value, (uint)((ulong)value >> 32), 0x80u, 0u);
+
+        static bool TryReadWord(string hex, int offset, out uint word)
+        {
+            uint v = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                int nibble = HexNibble(hex[offset + i]);
+                if (nibble < 0)
+                {
+                    word = 0;
+                    return false;
+                }
+                v |= (uint)nibble << (i * 4);
+            }
+            word = v;
+            return true;
+        }
+
+        static void WriteWord(Span<char> dst, int offset, uint word)
+        {
+            const string Hex = "0123456789abcdef";
+            for (int i = 0; i < 8; i++)
+                dst[offset + i] = Hex[(int)((word >> (i * 4)) & 0xFu)];
+        }
+
+        static int HexNibble(char c)
+        {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        }
     }
 
     public enum LineEndingsMode

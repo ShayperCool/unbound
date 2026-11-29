@@ -236,5 +236,72 @@ namespace UnityEditor
             foreach (string file in Directory.GetFiles(path, "*", SearchOption.AllDirectories)) size += new FileInfo(file).Length;
             return size;
         }
+
+        /// <summary>Whether an open-for-edit asset's file on disk carries the read-only attribute
+        /// (matches Unity 6000.0.71f1, tests/projects/editortoolsapi).</summary>
+        internal static bool IsReadOnly(UnityEngine.Object asset)
+        {
+            if (!AssetDatabase.IsOpenForEdit(asset, StatusQueryOptions.UseCachedIfPossible))
+                return false;
+            string assetPath = AssetDatabase.GetAssetPath(asset);
+            if (string.IsNullOrEmpty(assetPath)) return false;
+            string absolutePath = PathToAbsolutePath(assetPath);
+            if (!File.Exists(absolutePath) && !Directory.Exists(absolutePath)) return false;
+            return (File.GetAttributes(absolutePath) & FileAttributes.ReadOnly) != 0;
+        }
+
+        internal static bool HasReadOnly(IEnumerable<UnityEngine.Object> assets)
+        {
+            foreach (UnityEngine.Object asset in assets)
+                if (IsReadOnly(asset))
+                    return true;
+            return false;
+        }
+
+        /// <summary>Clears the read-only attribute on a file or on every file in a directory tree.</summary>
+        internal static bool MakeWritable(string path)
+        {
+            string absolutePath = PathToAbsolutePath(path);
+            if (Directory.Exists(absolutePath))
+            {
+                foreach (var file in GetAllFilesRecursive(absolutePath))
+                    new FileInfo(file).IsReadOnly = false;
+                return true;
+            }
+            if (File.Exists(absolutePath))
+            {
+                new FileInfo(absolutePath).IsReadOnly = false;
+                return true;
+            }
+            return false;
+        }
+
+        internal static bool WriteTextFileToDisk(string path, string content) =>
+            WriteTextFileToDisk(path, content, out _);
+
+        /// <summary>Writes UTF-8 text to <paramref name="path"/> after ensuring editability and
+        /// clearing read-only when present, returning any I/O or editability error in
+        /// <paramref name="message"/> (matches Unity 6000.0.71f1, tests/projects/editortoolsapi).</summary>
+        internal static bool WriteTextFileToDisk(string path, string content, out string message)
+        {
+            if (AssetDatabase.IsOpenForEdit(path, out message) || AssetDatabase.MakeEditable(path))
+            {
+                string absolutePath = PathToAbsolutePath(path);
+                if (File.Exists(absolutePath) && (File.GetAttributes(absolutePath) & FileAttributes.ReadOnly) != 0)
+                    MakeWritable(path);
+                try
+                {
+                    File.WriteAllText(absolutePath, content);
+                    return true;
+                }
+                catch (Exception e)
+                {
+                    message = e.Message;
+                }
+            }
+            if (string.IsNullOrEmpty(message))
+                message = "Failed to write file " + path + " to disk.\nVerify that the file is not read-only or locked.";
+            return false;
+        }
     }
 }
