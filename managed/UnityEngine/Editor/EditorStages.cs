@@ -88,7 +88,7 @@ namespace UnityEditor.SceneManagement
         /// <summary>Puts a root GameObject in one of the stage's scenes.</summary>
         internal abstract void PlaceGameObjectInStage(GameObject rootGameObject);
 
-        internal virtual ulong GetSceneCullingMask() => 0;
+        internal virtual ulong GetSceneCullingMask() => SceneCullingMasks.DefaultSceneCullingMask;
 
         public virtual ulong GetCombinedSceneCullingMaskForCamera() => GetSceneCullingMask();
 
@@ -135,18 +135,20 @@ namespace UnityEditor.SceneManagement
         [Unbound.EditorFaithful("MainStage is always open in Unity's MainStage.OnOpenStage (returns true)")]
         protected internal override bool OnOpenStage() => true;
 
-        [Unbound.EditorFaithful("MainStage is never closed (Unity's MainStage.OnCloseStage is empty)")]
-        protected override void OnCloseStage() { }
+        protected override void OnCloseStage()
+        {
+            Debug.LogError("The MainStage should not be destroyed. This is not supported.");
+        }
 
-        /// <summary>A root not in one of the main stage's scenes goes to the active scene; one that
-        /// is stays, and so does a GameObject with a parent or none (measured: tests/projects/scenesave
-        /// stage.place*, no exception).</summary>
+        /// <summary>A root not in the main stage goes to the active scene; one that already belongs
+        /// to the main stage (including persistent prefab assets) stays, as does a GameObject with a
+        /// parent or none (measured: tests/projects/scenesave stage.place*, sceneprefabrest
+        /// stage.handle.defaultScene).</summary>
         internal override void PlaceGameObjectInStage(GameObject rootGameObject)
         {
             if (rootGameObject == null || rootGameObject.transform.parent != null) return;
-            var scene = rootGameObject.scene;
-            if (scene.IsValid() && scene.isLoaded && !EditorSceneManager.IsPreviewScene(scene)) return;
-            SceneManager.MoveGameObjectToScene(rootGameObject, SceneManager.GetActiveScene());
+            if (StageUtility.GetStageHandle(rootGameObject) != StageUtility.GetMainStageHandle())
+                SceneManager.MoveGameObjectToScene(rootGameObject, SceneManager.GetActiveScene());
         }
     }
 
@@ -216,10 +218,7 @@ namespace UnityEditor.SceneManagement
 
         public GameObject openedFromInstanceObject => m_OpenedFromInstanceObject;
 
-        public GameObject openedFromInstanceRoot =>
-            m_OpenedFromInstanceRoot != null
-                ? m_OpenedFromInstanceRoot
-                : (m_OpenedFromInstanceObject == null ? null : PrefabUtility.GetOutermostPrefabInstanceRoot(m_OpenedFromInstanceObject));
+        public GameObject openedFromInstanceRoot => m_OpenedFromInstanceRoot;
 
         public Mode mode => m_Mode;
 
@@ -274,9 +273,18 @@ namespace UnityEditor.SceneManagement
             throw new ArgumentException($"'prefabInstanceObject' is not related to the Prefab at path: '{prefabAssetPath}'", nameof(instanceObj));
         }
 
-        protected override void OnEnable() => base.OnEnable();
+        protected override void OnEnable()
+        {
+            base.OnEnable();
+            if (!m_AllPrefabStages.Contains(this))
+                m_AllPrefabStages.Add(this);
+        }
 
-        protected override void OnDisable() => base.OnDisable();
+        protected override void OnDisable()
+        {
+            m_AllPrefabStages.Remove(this);
+            base.OnDisable();
+        }
 
         [Unbound.EditorFaithful("re-entering an open PrefabStage returns to its loaded preview scene")]
         protected internal override void OnReturnToStage() { }
@@ -298,8 +306,6 @@ namespace UnityEditor.SceneManagement
             m_ContentsRoot = PrefabContents.Load(file, relPath, s => scene = s);
             if (m_ContentsRoot == null) return false;
             if (!scene.IsValid()) scene = m_ContentsRoot.scene;
-            if (!m_AllPrefabStages.Contains(this))
-                m_AllPrefabStages.Add(this);
             prefabStageOpened?.Invoke(this);
             return true;
         }
@@ -308,7 +314,6 @@ namespace UnityEditor.SceneManagement
         {
             if (isValid)
                 prefabStageClosing?.Invoke(this);
-            m_AllPrefabStages.Remove(this);
             if (m_ContentsRoot != null && (!scene.IsValid() || m_ContentsRoot.scene != scene))
                 DestroyImmediate(m_ContentsRoot);
             m_ContentsRoot = null;
@@ -843,8 +848,8 @@ namespace UnityEditor.SceneManagement
         internal static bool IsPrefabStageScene(Scene scene)
         {
             if (!scene.IsValid()) return false;
-            foreach (var stage in StageNavigationManager.instance.stageHistory)
-                if (stage is PrefabStage ps && ps.scene == scene)
+            foreach (var ps in PrefabStage.allPrefabStages)
+                if (ps != null && ps.scene == scene)
                     return true;
             return false;
         }

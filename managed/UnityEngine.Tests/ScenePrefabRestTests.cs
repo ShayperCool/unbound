@@ -253,8 +253,13 @@ namespace UnityEngine.Tests
                     closingEvents++;
                     orderLog.Add("closing");
                 };
+                bool sawPrefabStageSceneInChanged = false;
                 Action<Stage, Stage> onStageChanged = (prev, next) =>
+                {
+                    if (prev is PrefabStage prevPs)
+                        sawPrefabStageSceneInChanged = PrefabStageUtility.IsPrefabStageScene(prevPs.scene);
                     orderLog.Add($"changed:prevAlive={prev != null}:next={next?.GetType().Name}");
+                };
                 PrefabStage.prefabStageOpened += onOpened;
                 PrefabStage.prefabStageClosing += onClosing;
                 snm.stageChanged += onStageChanged;
@@ -303,7 +308,12 @@ namespace UnityEngine.Tests
                     Assert.Equal(PrefabStage.Mode.InIsolation, clamped.mode);
 
                     orderLog.Clear();
+                    sawPrefabStageSceneInChanged = false;
+                    var openedScene = stage.scene;
+                    Assert.True(PrefabStageUtility.IsPrefabStageScene(openedScene));
                     StageUtility.GoToMainStage();
+                    Assert.True(sawPrefabStageSceneInChanged);
+                    Assert.False(PrefabStageUtility.IsPrefabStageScene(openedScene));
                     Assert.Equal(1, closingEvents);
                     Assert.Equal(new[] { "changed:prevAlive=True:next=MainStage", "closing" }, orderLog);
                     Assert.True(extraRoot == null);
@@ -327,7 +337,8 @@ namespace UnityEngine.Tests
                     Assert.True(movedRoot == null);
                     Assert.Null(stage2.assetPath);
 
-                    // MainStage.PlaceGameObjectInStage moves a root GO from a preview scene into the active scene.
+                    // MainStage.PlaceGameObjectInStage moves a root GO from a preview scene into the active scene,
+                    // and leaves a persistent Prefab asset untouched (StageUtility.GetStageHandle(asset) == Main).
                     var prevScene = EditorSceneManager.NewPreviewScene();
                     var prevGo = new GameObject("PreviewRoot");
                     SceneManager.MoveGameObjectToScene(prevGo, prevScene);
@@ -335,6 +346,9 @@ namespace UnityEngine.Tests
                     Assert.Equal(SceneManager.GetActiveScene(), prevGo.scene);
                     Object.DestroyImmediate(prevGo);
                     EditorSceneManager.ClosePreviewScene(prevScene);
+
+                    StageUtility.PlaceGameObjectInCurrentStage(assetRoot);
+                    Assert.False(assetRoot.scene.IsValid());
 
                     // StageHandle.Contains throws on invalid handle and matches Unity MainStage/preview behavior.
                     Assert.Throws<Exception>(() => default(StageHandle).Contains(plain));
@@ -345,14 +359,51 @@ namespace UnityEngine.Tests
                     Assert.Equal(StageUtility.GetMainStageHandle(), StageUtility.GetStageHandle(assetRoot));
                     Assert.Null(snm.mainStage.GetErrorMessage());
 
-                    // Stage.DiscardChanges throws NotImplementedException when SupportsSaving && hasUnsavedChanges; Internal_SaveCurrentStage skips unmodified stage.
+                    // PrefabStage tracks allPrefabStages in OnEnable/OnDisable (matching Stage.allStages), and
+                    // IsPrefabStageScene checks allPrefabStages so it stays true during stageChanged on exit.
+                    var standalonePrefabStage = ScriptableObject.CreateInstance<PrefabStage>();
+                    try
+                    {
+                        Assert.Contains(standalonePrefabStage, Stage.allStages);
+                        Assert.Contains(standalonePrefabStage, PrefabStage.allPrefabStages);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(standalonePrefabStage);
+                    }
+                    Assert.DoesNotContain(standalonePrefabStage, Stage.allStages);
+                    Assert.DoesNotContain(standalonePrefabStage, PrefabStage.allPrefabStages);
+
+                    // Stage.DiscardChanges: no-op unless SupportsSaving && hasUnsavedChanges; Internal_SaveCurrentStage skips unmodified stage.
                     var unsavedStage = ScriptableObject.CreateInstance<TestPreviewStage>();
-                    unsavedStage.SupportSave = true;
-                    unsavedStage.Unsaved = true;
-                    Assert.Throws<NotImplementedException>(() => unsavedStage.DiscardChanges());
-                    Object.DestroyImmediate(unsavedStage);
+                    try
+                    {
+                        unsavedStage.DiscardChanges(); // !SupportsSaving && !hasUnsavedChanges -> no throw
+                        unsavedStage.SupportSave = true;
+                        unsavedStage.DiscardChanges(); // SupportsSaving && !hasUnsavedChanges -> no throw
+                        StageUtility.GoToStage(unsavedStage, true);
+                        StageNavigationManager.Internal_SaveCurrentStage(); // SupportsSaving && !hasUnsavedChanges -> skips Save()
+                        unsavedStage.Unsaved = true;
+                        Assert.Throws<NotImplementedException>(() => unsavedStage.DiscardChanges());
+                        Assert.Throws<NotImplementedException>(() => StageNavigationManager.Internal_SaveCurrentStage());
+                    }
+                    finally
+                    {
+                        StageUtility.GoToMainStage();
+                        if (unsavedStage != null) Object.DestroyImmediate(unsavedStage);
+                    }
+
+                    // Destroying a secondary StageNavigationManager must not clobber s_CreatedInstance.
                     var tmpMgr = ScriptableObject.CreateInstance<StageNavigationManager>();
                     Object.DestroyImmediate(tmpMgr);
+                    Assert.Same(snm, StageNavigationManager.instance);
+                    var createdField = typeof(StageNavigationManager).GetField("s_CreatedInstance", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                    Assert.Same(snm, createdField.GetValue(null));
+                    Action<Stage, Stage> dummyChanged = (_, _) => { };
+                    snm.stageChanged += dummyChanged;
+                    StageNavigationManager.RemoveDomainDelegates(System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(ScenePrefabRestTests).Assembly));
+                    var stageChangedField = typeof(StageNavigationManager).GetField("stageChanged", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                    Assert.Null(stageChangedField.GetValue(snm));
 
                     // Nested prefab instance inside outer prefab (including variant-marked nested child & added unrelated override).
                     var innerFile = new LoadedFile { Path = "Assets/InnerNested.prefab", Guid = "inner-nested-guid" };
@@ -439,6 +490,15 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class TestDirectStage : Stage
+        {
+            internal override int sceneCount => 0;
+            internal override Scene GetSceneAt(int index) => default;
+            internal override void PlaceGameObjectInStage(GameObject rootGameObject) { }
+            protected internal override bool OnOpenStage() => true;
+            protected override void OnCloseStage() { }
+        }
+
         sealed class TestPreviewStage : PreviewSceneStage
         {
             public bool FailOpen;
@@ -476,7 +536,16 @@ namespace UnityEngine.Tests
 
             try
             {
-                // Unopened PreviewSceneStage culling mask is 0; Save() returns true when !SupportsSaving || !hasUnsavedChanges
+                // Direct Stage subclass uses DefaultSceneCullingMask; unopened PreviewSceneStage culling mask is 0.
+                var directStage = ScriptableObject.CreateInstance<TestDirectStage>();
+                try
+                {
+                    Assert.Equal(SceneCullingMasks.DefaultSceneCullingMask, directStage.GetCombinedSceneCullingMaskForCamera());
+                }
+                finally
+                {
+                    Object.DestroyImmediate(directStage);
+                }
                 Assert.Equal(0UL, good.GetSceneCullingMask());
                 Assert.True(good.Save());
                 good.SupportSave = true;
