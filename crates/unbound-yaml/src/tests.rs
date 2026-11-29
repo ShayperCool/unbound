@@ -285,6 +285,23 @@ fn tag_manager_flow_names_keep_apostrophes_and_quoted_padding() {
 }
 
 #[test]
+fn tag_manager_flow_keeps_plain_folding_and_skips_comments_outside_quotes() {
+    let text = "--- !u!78 &1\nTagManager:\n  m_RenderingLayers: [Default,\n    # note\n    Plain\n    Wrapped, \"Left\n    #literal\"]\n  m_SortingLayers: [{name:\n    Main, uniqueID: 42}]\n";
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let body = &documents[0].body;
+    let names = body.get("m_RenderingLayers").unwrap().as_seq().unwrap();
+    assert_eq!(
+        names.iter().map(|name| name.as_str().unwrap()).collect::<Vec<_>>(),
+        ["Default", "Plain Wrapped", "Left #literal"]
+    );
+    assert_eq!(
+        body.get("m_SortingLayers").unwrap().as_seq().unwrap()[0]
+            .get("name").unwrap().as_str(),
+        Some("Main")
+    );
+}
+
+#[test]
 fn reads_multiline_double_quoted_and_blank_lines() {
     let text = "a: \"first\n  second\n\n  third\"\nb: 'x\n\n  y'\nc: |\n  line1\n  line2\nd: 1\n";
     let value = parse_value(text).unwrap();
