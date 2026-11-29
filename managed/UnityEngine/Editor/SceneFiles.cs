@@ -1488,8 +1488,14 @@ namespace Unbound.Runtime
             if (ReadNativeKeys(o) is string[] keys && EditorUtility.IsDirty(o) && Compat.ReadAssetSavesMeasured)
             {
                 if (!UnityYamlWriter.WritesNew(o)) return false;
-                var text = UnityYamlWriter.Write(new[] { o }, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [o] = doc.FileId });
-                var written = UnityYamlText.Parse(text)[0].Body;
+                YText written;
+                if (o is AnimationClip clip)
+                    written = SceneFiles.Body(w => w.AnimationClipBody(clip), ids, locations, references);
+                else
+                {
+                    var text = UnityYamlWriter.Write(new[] { o }, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [o] = doc.FileId });
+                    written = UnityYamlText.Parse(text)[0].Body;
+                }
                 if (!SameSerialization(doc.Body, written, keys)) return false;
                 var kept = YText.Map();
                 foreach (var key in keys) kept.Set(key, written.Get(key));
@@ -1518,7 +1524,8 @@ namespace Unbound.Runtime
         /// <summary>The keys of a native asset read from its file that SaveAssets writes from the
         /// object, the rest of its document kept as the file has it: its name (a rename is an edit,
         /// tests/projects/tmpatlas op.Rename), a mesh's geometry, a texture's size, format, sampler
-        /// settings, colour space and data, a physics material's values
+        /// settings, colour space and data, a physics material's values, an animation clip's curves,
+        /// settings, bindings and events
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave native-saves,
         /// tests/projects/tmpatlas exit.Assets/Tex/*; the keys are those its API changes and Unbound
         /// reads back whole). Null for other types.</summary>
@@ -1527,7 +1534,17 @@ namespace Unbound.Runtime
             Mesh => s_MeshKeys,
             Texture2D => s_Texture2DKeys,
             PhysicsMaterial => s_PhysicsMaterialKeys,
+            AnimationClip => s_AnimationClipKeys,
             _ => null,
+        };
+
+        static readonly string[] s_AnimationClipKeys =
+        {
+            "m_Name", "m_Legacy",
+            "m_RotationCurves", "m_EulerCurves", "m_PositionCurves", "m_ScaleCurves",
+            "m_FloatCurves", "m_PPtrCurves", "m_SampleRate", "m_WrapMode", "m_Bounds",
+            "m_ClipBindingConstant", "m_AnimationClipSettings",
+            "m_EditorCurves", "m_HasGenericRootTransform", "m_Events",
         };
 
         static readonly string[] s_MeshKeys =

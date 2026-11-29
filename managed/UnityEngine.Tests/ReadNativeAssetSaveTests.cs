@@ -39,6 +39,7 @@ namespace UnityEngine.Tests
         {
             43 => new Mesh(),
             28 => new Texture2D(1, 1),
+            74 => new AnimationClip(),
             134 => new PhysicsMaterial(),
             _ => null,
         };
@@ -52,6 +53,7 @@ namespace UnityEngine.Tests
             {
                 case Mesh m: m.ReadSerialized(body, new NullResolver()); break;
                 case Texture2D t: t.ReadSerialized(body, new NullResolver()); break;
+                case AnimationClip c: c.ReadSerialized(body, new NullResolver()); break;
                 case PhysicsMaterial p: p.ReadSerialized(body, new NullResolver()); break;
             }
         }
@@ -101,7 +103,7 @@ namespace UnityEngine.Tests
         public void ARenamedReadAssetIsWrittenWithItsNewName()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
-            foreach (var path in new[] { "Assets/Native/Tri.asset", "Assets/Native/Alpha.asset", "Assets/Native/Bouncy.physicMaterial" })
+            foreach (var path in new[] { "Assets/Native/Tri.asset", "Assets/Native/Alpha.asset", "Assets/Native/Bouncy.physicMaterial", "Assets/Native/Move.anim" })
             {
                 var written = Rewrite(Reference(path), o => { o.name = "Renamed"; return o; });
                 Assert.NotNull(written);
@@ -136,6 +138,93 @@ namespace UnityEngine.Tests
                 ((PhysicsMaterial)o).bounciness = 0.9f;
                 return o;
             }));
+            Assert.Equal(Reference(saved + "clip.file"), Rewrite(Reference("Assets/Native/Move.anim"), o =>
+            {
+                ((AnimationClip)o).SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 1f, 2f));
+                return o;
+            }));
+        }
+
+        [Fact]
+        public void ReadAnimationClipDirtyingAndUnwritableSafeguardsMatchMeasuredRules()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var moveText = Reference("Assets/Native/Move.anim");
+            var clip = new AnimationClip();
+            try
+            {
+                clip.ReadSerialized(TestYaml.DocumentBody(moveText), new NullResolver());
+                clip.IsPersistentAsset = true;
+                Assert.False(EditorUtility.IsDirty(clip));
+                Assert.True(clip.hasGenericRootTransform);
+
+                void ExpectDirty(Action edit, bool expected)
+                {
+                    EditorUtility.ClearDirty(clip);
+                    edit();
+                    Assert.Equal(expected, EditorUtility.IsDirty(clip));
+                }
+
+                // Measured dirtying APIs on 6000.0.71f1:
+                ExpectDirty(() => clip.frameRate = 30f, true);
+                ExpectDirty(() => clip.wrapMode = WrapMode.Loop, true);
+                ExpectDirty(() => clip.localBounds = new Bounds(Vector3.one, Vector3.one), true);
+                ExpectDirty(() => clip.SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 2f, 3f)), true);
+                Assert.False(clip.hasGenericRootTransform);
+                Assert.Equal(2f, clip.length);
+                ExpectDirty(() => clip.EnsureQuaternionContinuity(), true);
+                ExpectDirty(() => AnimationUtility.SetEditorCurve(clip, EditorCurveBinding.FloatCurve("", typeof(Light), "m_Range"), AnimationCurve.Linear(0f, 1f, 1f, 2f)), true);
+                Assert.True(clip.hasGenericRootTransform);
+                ExpectDirty(() => AnimationUtility.SetObjectReferenceCurve(clip, EditorCurveBinding.PPtrCurve("", typeof(MeshRenderer), "m_Materials.Array.data[0]"), new[] { new ObjectReferenceKeyframe { time = 0f, value = null } }), true);
+                ExpectDirty(() => AnimationUtility.SetAnimationClipSettings(clip, AnimationUtility.GetAnimationClipSettings(clip)), true);
+                ExpectDirty(() => AnimationUtility.SetAnimationEvents(clip, new[] { new AnimationEvent { time = 0.25f, functionName = "OnHit" } }), true);
+                ExpectDirty(() => AnimationUtility.SetAdditiveReferencePose(clip, null, 0f), true);
+                ExpectDirty(() => clip.ClearCurves(), true);
+
+                // Measured non-dirtying APIs on 6000.0.71f1:
+                ExpectDirty(() => clip.AddEvent(new AnimationEvent { time = 0.1f, functionName = "Tick" }), false);
+                ExpectDirty(() => clip.events = Array.Empty<AnimationEvent>(), false);
+                ExpectDirty(() => clip.legacy = true, false);
+
+                // Unmeasured release family leaves read clips clean and keeps files as read.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    ExpectDirty(() => clip.SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 1f, 2f)), false);
+                    Assert.Null(Rewrite(moveText, o => { ((AnimationClip)o).SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 1f, 2f)); return o; }));
+                }
+
+                // Loaded clips with compressed curves, Euler editor curves, or motion float curves are refused (kept as read).
+                Assert.Null(Rewrite(moveText.Replace("  m_Compressed: 0\n", "  m_Compressed: 1\n"), o => o));
+                Assert.Null(Rewrite(moveText.Replace("  m_HasMotionFloatCurves: 0\n", "  m_HasMotionFloatCurves: 1\n"), o => o));
+                // Unmodeled m_UseHighQualityCurve: 0 is preserved on in-place save.
+                var lowQuality = Rewrite(moveText.Replace("  m_UseHighQualityCurve: 1\n", "  m_UseHighQualityCurve: 0\n"), o =>
+                {
+                    ((AnimationClip)o).frameRate = 30f;
+                    return o;
+                });
+                Assert.NotNull(lowQuality);
+                Assert.Contains("  m_UseHighQualityCurve: 0\n", lowQuality);
+                Assert.Contains("  m_SampleRate: 30\n", lowQuality);
+
+                // A loaded clip with m_EditorCurves and m_ClipBindingConstant keeps both when frameRate changes,
+                // and drops both when SetCurve edits it (while keeping m_HasGenericRootTransform: 1).
+                var editorAnim = Reference("Reference/unity-6000.0.71f1/clip-assets/files/Assets/Clips/Editor.anim");
+                var editorRateSaved = Rewrite(editorAnim, o => { ((AnimationClip)o).frameRate = 30f; return o; });
+                Assert.NotNull(editorRateSaved);
+                Assert.Equal(editorAnim.Replace("  m_SampleRate: 60\n", "  m_SampleRate: 30\n"), editorRateSaved);
+
+                var editorSetCurveSaved = Rewrite(editorAnim, o =>
+                {
+                    ((AnimationClip)o).SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 2f, 3f));
+                    return o;
+                });
+                Assert.NotNull(editorSetCurveSaved);
+                Assert.Contains("  m_EditorCurves: []\n", editorSetCurveSaved);
+                Assert.Contains("    genericBindings: []\n", editorSetCurveSaved);
+                Assert.Contains("    m_StopTime: 2\n", editorSetCurveSaved);
+                Assert.Contains("  m_HasGenericRootTransform: 1\n", editorSetCurveSaved);
+            }
+            finally { Object.DestroyImmediate(clip); }
         }
 
         /// <summary>A document in an older serialization (its keys unprefixed, another version) is

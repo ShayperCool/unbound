@@ -87,16 +87,49 @@ namespace UnityEditor
                 : EditorCurveBinding.FloatCurve(c.Binding.Path, type, c.Binding.Attribute);
         }
 
-        static List<ClipCurve> SortedRuntimeCurves(AnimationClip clip) =>
-            clip.CurvesAsImported().Select((c, i) => (c, i)).OrderBy(p => p.c.Binding.Path, StringComparer.Ordinal)
-                .ThenBy(p => CurveKindOrder(p.c.Binding)).ThenBy(p => p.i)
-                .Select(p => p.c).ToList();
+        static List<ClipCurve> SortedRuntimeCurves(AnimationClip clip)
+        {
+            var imported = clip.CurvesAsImported();
+            if (!Unbound.Runtime.Compat.ClipBindingsAndGenericRootMeasured)
+                return imported.Select((c, i) => (c, i)).OrderBy(p => p.c.Binding.Path, StringComparer.Ordinal)
+                    .ThenBy(p => CurveKindOrder(p.c.Binding)).ThenBy(p => p.i)
+                    .Select(p => p.c).ToList();
+            var result = new List<ClipCurve>(imported.Count);
+            var groups = new List<(int Kind, string Path, List<(int Axis, ClipCurve Curve)> Curves)>();
+            foreach (var c in imported)
+            {
+                if (AnimationClipFiles.IsVectorComponent(c, out int kind, out int axis))
+                {
+                    var path = c.Binding.Path ?? "";
+                    var group = groups.Find(g => g.Kind == kind && g.Path == path);
+                    if (group.Curves == null)
+                    {
+                        group = (kind, path, new List<(int, ClipCurve)>());
+                        groups.Add(group);
+                    }
+                    group.Curves.Add((axis, c));
+                }
+                else
+                    result.Add(c);
+            }
+            for (int kind = 0; kind < AnimationClipFiles.VectorKinds.Length; kind++)
+            {
+                foreach (var group in groups)
+                {
+                    if (group.Kind != kind) continue;
+                    group.Curves.Sort((a, b) => a.Axis.CompareTo(b.Axis));
+                    foreach (var entry in group.Curves) result.Add(entry.Curve);
+                }
+            }
+            return result;
+        }
 
         /// <summary>The float curves' bindings: the clip's authored editor curves in their own
-        /// order when present (<c>m_EditorCurves</c> or <see cref="SetEditorCurve"/>), else the
-        /// imported runtime curves sorted by path and Transform kind (Unity 6000.0.71f1,
-        /// tests/projects/editorui, tests/projects/animatorapi <c>clip.*.bindings</c>,
-        /// tests/projects/animrest <c>modebindings.*</c>).</summary>
+        /// order when present (<c>m_EditorCurves</c> or <see cref="SetEditorCurve"/>), else on
+        /// 6000.0 the non-Transform float curves in insertion/file order followed by Transform
+        /// vector curves by kind (rotation, Euler angles, position, scale) and path order
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave clip-assets,
+        /// tests/projects/editorui, tests/projects/animatorapi, tests/projects/animrest).</summary>
         public static EditorCurveBinding[] GetCurveBindings(AnimationClip clip)
         {
             if (clip == null) throw new ArgumentNullException(nameof(clip));
@@ -217,8 +250,10 @@ namespace UnityEditor
             clip.m_BindingsBuilt = true;
             clip.Compile();
             clip.m_EditorCurvesSynced = true;
+            clip.m_HasRange = false;
             clip.m_Version++;
             clip.HoldLength(held);
+            clip.MarkAssetEdited();
             if (notify) CurveWasModified(clip, binding, curve != null ? CurveModifiedType.CurveModified : CurveModifiedType.CurveDeleted);
         }
 
@@ -574,6 +609,7 @@ namespace UnityEditor
             clip.m_KeepOriginalPositionXZ = srcClipInfo.keepOriginalPositionXZ;
             clip.m_HeightFromFeet = srcClipInfo.heightFromFeet;
             clip.m_Version++;
+            clip.MarkAssetEdited();
         }
 
         /// <summary>A reference clip must animate every curve of the clip; without one the clip
@@ -596,6 +632,7 @@ namespace UnityEditor
             clip.m_AdditiveReferencePoseClip = referenceClip;
             clip.m_AdditiveReferencePoseTime = time;
             clip.m_Version++;
+            clip.MarkAssetEdited();
         }
 
         public static AnimationEvent[] GetAnimationEvents(AnimationClip clip)
@@ -610,6 +647,7 @@ namespace UnityEditor
             clip.events = events ?? Array.Empty<AnimationEvent>();
             clip.m_BindingsBuilt = true;
             clip.Compile();
+            clip.MarkAssetEdited();
             // The clip changed as a whole; the binding names no curve but has the Object type (measured).
             CurveWasModified(clip, new EditorCurveBinding { type = typeof(Object) }, CurveModifiedType.ClipModified);
         }

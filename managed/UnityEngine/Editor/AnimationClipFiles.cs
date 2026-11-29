@@ -90,6 +90,7 @@ namespace Unbound.Runtime
         /// form in a file is not measured.</summary>
         internal static string Unwritable(AnimationClip clip)
         {
+            if (clip.m_UnwritableLoadedReason != null) return clip.m_UnwritableLoadedReason;
             foreach (var c in clip.m_Curves)
             {
                 if (c.Curve == null) return "it holds a player clip's compiled curves";
@@ -108,7 +109,7 @@ namespace Unbound.Runtime
             // Transform vectors set by SetCurve beside editor curves: how they are listed is not
             // measured.
             if (clip.m_EditorCurvesSynced)
-                foreach (var c in clip.m_Curves)
+                foreach (var c in clip.m_EditorCurves ?? clip.m_Curves)
                     if (c.Flags == 0 && IsVectorComponent(c, out _, out _))
                         return "it holds Transform curves set by SetCurve and curves set by AnimationUtility.SetEditorCurve, whose listing in a clip file is not measured";
             if (!clip.m_BindingsBuilt) return null;
@@ -256,15 +257,12 @@ namespace Unbound.Runtime
             return changing;
         }
 
-        /// <summary>Whether a built clip's root has position or rotation curves (Euler angles
-        /// too): its m_HasGenericRootTransform (scale alone does not count: engine-assets Rich).</summary>
-        internal static bool GenericRoot(AnimationClip clip, List<VectorGroup> groups)
-        {
-            if (!clip.m_BindingsBuilt) return false;
-            foreach (var g in groups)
-                if (g.Path.Length == 0 && VectorKinds[g.Kind].Head != "m_LocalScale") return true;
-            return false;
-        }
+        /// <summary>Whether the clip's serialized <c>m_HasGenericRootTransform</c> is set: computed
+        /// on load or AnimationUtility compile and kept across SetCurve edits (scale alone does not
+        /// count; matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave native-saves,
+        /// clip-assets, engine-assets Rich).</summary>
+        internal static bool GenericRoot(AnimationClip clip, List<VectorGroup> groups) =>
+            clip.m_SerializedGenericRoot;
 
         /// <summary>The class id a curve names its class by (shared with <see cref="ClassIds.IdOf"/>,
         /// returning -1 when unknown so <see cref="Unnamed"/> can reject it).</summary>
@@ -353,7 +351,7 @@ namespace Unbound.Runtime
                 Vector3("m_Extent", clip.m_Bounds.extents, 2);
                 BindingTable(clip, groups);
                 ClipSettings(clip);
-                FloatCurves("m_EditorCurves", clip.m_EditorCurvesSynced ? clip.m_Curves : new List<ClipCurve>());
+                FloatCurves("m_EditorCurves", clip.m_EditorCurvesSynced ? (clip.m_EditorCurves ?? clip.m_Curves) : new List<ClipCurve>());
                 Line(1, "m_EulerEditorCurves", "[]");
                 Bool("m_HasGenericRootTransform", AnimationClipFiles.GenericRoot(clip, groups));
                 Bool("m_HasMotionFloatCurves", false);
