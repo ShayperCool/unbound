@@ -131,7 +131,11 @@ public static class EditorToolsApiProbe
         }
         Row("cp.name2path.null", Catch(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName(null)));
         Row("cp.name2path.dir_dll", Catch(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("Library/ScriptAssemblies/EditorToolsApiSubAsm.dll")));
+        Row("cp.name2path.upper_dll", Catch(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("EditorToolsApiSubAsm.DLL")));
         Row("cp.name2path.empty_asmdef", Catch(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("EditorToolsApiEmptyAsm")));
+        Row("cp.defines.name", CompilationPipeline.GetDefinesFromAssemblyName("EditorToolsApiSubAsm") != null);
+        Row("cp.defines.dir_dll", CompilationPipeline.GetDefinesFromAssemblyName("Library/ScriptAssemblies/EditorToolsApiSubAsm.dll") != null);
+        Row("cp.rspdefines.dir_dll", CompilationPipeline.GetResponseFileDefinesFromAssemblyName("Library/ScriptAssemblies/EditorToolsApiSubAsm.dll") != null);
         Row("cp.guid2ref.null", CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID(null));
         Row("cp.guid2ref.empty", CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID(""));
         Row("cp.guid2ref.abc", CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID("abc"));
@@ -186,8 +190,10 @@ public static class EditorToolsApiProbe
             var okBad = write3.Invoke(null, argsBad);
             Row("fu.write3.baddir", okBad + "|has_msg=" + !string.IsNullOrEmpty(argsBad[2] as string));
 
-            var builtinMat = Resources.GetBuiltinResource<Material>("Default-Material.mat");
-            Row("fu.isro.builtin", Catch(() => isRO.Invoke(null, new object[] { builtinMat })));
+            var builtinMat = AssetDatabase.GetBuiltinExtraResource<Material>("Default-Material.mat");
+            var builtinMesh = Resources.GetBuiltinResource<Mesh>("Cube.fbx");
+            Row("fu.isro.builtin_extra", (builtinMat != null) + "|" + CatchTypeOnly(() => isRO.Invoke(null, new object[] { builtinMat })));
+            Row("fu.isro.builtin_mesh", (builtinMesh != null) + "|" + CatchTypeOnly(() => isRO.Invoke(null, new object[] { builtinMesh })));
             Row("fu.write3.empty_path", CatchTypeOnly(() => write3.Invoke(null, new object[] { "", "x", null })));
 
             // Divergent control: re-mark file read-only on disk before denying IsOpenForEdit so
@@ -448,7 +454,7 @@ public static class EditorToolsApiProbe
 
     static string FormatException(Exception e)
     {
-        if (e is NullReferenceException || e is InvalidCastException || e is DirectoryNotFoundException)
+        if (e is NullReferenceException || e is InvalidCastException)
             return "ex:" + e.GetType().Name;
         return "ex:" + e.GetType().Name + ":" + e.Message.Replace("\r\n", "\n");
     }

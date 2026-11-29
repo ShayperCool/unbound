@@ -244,10 +244,9 @@ namespace UnityEditor
             if (!AssetDatabase.IsOpenForEdit(asset, StatusQueryOptions.UseCachedIfPossible))
                 return false;
             string assetPath = AssetDatabase.GetAssetPath(asset);
-            if (string.IsNullOrEmpty(assetPath)) return false;
-            string absolutePath = PathToAbsolutePath(assetPath);
-            if (!File.Exists(absolutePath) && !Directory.Exists(absolutePath)) return false;
-            return (File.GetAttributes(absolutePath) & FileAttributes.ReadOnly) != 0;
+            if (!string.IsNullOrEmpty(assetPath))
+                return (File.GetAttributes(PathToAbsolutePath(assetPath)) & FileAttributes.ReadOnly) != 0;
+            return false;
         }
 
         internal static bool HasReadOnly(IEnumerable<UnityEngine.Object> assets)
