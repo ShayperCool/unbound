@@ -49,6 +49,9 @@ pub struct RuntimeState {
     scripted_extensions: RwLock<Option<ScriptedExtensions>>,
     /// The project's release (for what is measured in another one).
     release: String,
+    /// Asset paths whose `.meta` was created as the project opened (before managed code loaded):
+    /// drained once by `startup-new-metas` so their preprocessors see `importSettingsMissing`.
+    startup_new_metas: std::sync::Mutex<Vec<String>>,
     /// TextCore's COLR layers select native hinting in the measured release family.
     pub(crate) font_colr_native_hinting: bool,
     backend: RwLock<Arc<dyn RenderBackend>>,
@@ -100,6 +103,12 @@ struct TextureSprites {
 }
 
 static STATE: OnceLock<RuntimeState> = OnceLock::new();
+static STARTUP_NEW_METAS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Records files whose `.meta` was written as the project opened, before [`initialize`] runs.
+pub fn record_startup_new_metas(files: Vec<PathBuf>) {
+    *STARTUP_NEW_METAS.lock().unwrap() = files;
+}
 
 pub fn state() -> &'static RuntimeState {
     STATE.get().expect("the runtime state is not initialized")
@@ -162,7 +171,7 @@ impl RuntimeState {
         let db = self.db();
         for request in paths {
             match self.import_path(request, &db, &taken) {
-                Ok(Some((asset, conflict, own_section))) => {
+                Ok(Some((asset, conflict, own_section, new_meta))) => {
                     let mut result = json!({
                         "guid": asset.guid.to_string(),
                         "kind": listed_kind(&asset),
@@ -176,6 +185,9 @@ impl RuntimeState {
                     }
                     if own_section {
                         result["ownSection"] = json!(true);
+                    }
+                    if new_meta {
+                        result["newMeta"] = json!(true);
                     }
                     found.push(result);
                     taken.insert(asset.guid, request.path.to_ascii_lowercase());
@@ -215,6 +227,7 @@ impl RuntimeState {
             unbound_project::assetdb::Asset,
             Option<(Guid, String)>,
             bool,
+            bool,
         )>,
     > {
         let file = self
@@ -240,7 +253,8 @@ impl RuntimeState {
         let meta = unbound_assets::new_meta::meta_path(&file);
         // A new .meta naming a project's ScriptedImporter, whose fields the managed side writes.
         let mut own_section = false;
-        if !meta.exists() {
+        let new_meta = !meta.exists();
+        if new_meta {
             anyhow::ensure!(
                 self.editable_roots
                     .iter()
@@ -343,6 +357,7 @@ impl RuntimeState {
             },
             conflict,
             own_section,
+            new_meta,
         )))
     }
 
@@ -416,6 +431,7 @@ impl RuntimeState {
     fn import_found(&self) -> Vec<serde_json::Value> {
         // What still gets none was warned of as the project opened.
         let (files, own_sections) = self.write_new_metas(false);
+        let new_files: std::collections::HashSet<PathBuf> = files.iter().cloned().collect();
         let requests: Vec<ImportPath> = files
             .iter()
             .filter_map(|file| {
@@ -440,6 +456,13 @@ impl RuntimeState {
             .map(|(request, mut result)| {
                 result["path"] = json!(request.path);
                 self.mark_own_section(&request.path, &mut result, &own_sections);
+                if result.get("error").is_none()
+                    && self
+                        .file_of(&request.path)
+                        .is_some_and(|file| new_files.contains(&file))
+                {
+                    result["newMeta"] = json!(true);
+                }
                 result
             })
             .collect()
@@ -453,7 +476,8 @@ impl RuntimeState {
     /// looked at. Returns each path that changed: what it is now, or for a gone asset its former
     /// GUID as `removed` (none when the GUID is listed again elsewhere: the asset moved).
     fn refresh_assets(&self) -> Vec<serde_json::Value> {
-        let (_, own_sections) = self.write_new_metas(true);
+        let (new_files_vec, own_sections) = self.write_new_metas(true);
+        let new_files: std::collections::HashSet<PathBuf> = new_files_vec.into_iter().collect();
         let roots: Vec<_> = self
             .asset_roots
             .iter()
@@ -497,6 +521,13 @@ impl RuntimeState {
             .map(|(request, mut result)| {
                 result["path"] = json!(request.path);
                 self.mark_own_section(&request.path, &mut result, &own_sections);
+                if result.get("error").is_none()
+                    && self
+                        .file_of(&request.path)
+                        .is_some_and(|file| new_files.contains(&file))
+                {
+                    result["newMeta"] = json!(true);
+                }
                 if let Some(guid) = gone
                     .get(request.path.as_str())
                     .filter(|_| result.get("error").is_none())
@@ -557,14 +588,27 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         true,
         unbound_compat::AudioOutputRules::for_version(project.version),
     );
+    let asset_roots: Vec<(PathBuf, String)> = project
+        .asset_root_dirs()
+        .into_iter()
+        .map(|(dir, path)| (dir.to_path_buf(), path))
+        .collect();
+    let startup_new_metas: Vec<String> = std::mem::take(&mut *STARTUP_NEW_METAS.lock().unwrap())
+        .into_iter()
+        .filter_map(|file| {
+            asset_roots.iter().find_map(|(dir, root)| {
+                let rest = file.strip_prefix(dir).ok()?;
+                Some(format!(
+                    "{root}/{}",
+                    rest.to_string_lossy().replace('\\', "/")
+                ))
+            })
+        })
+        .collect();
     let state = RuntimeState {
         project_root: project.root.clone(),
         unity_data: project.install.data.clone(),
-        asset_roots: project
-            .asset_root_dirs()
-            .into_iter()
-            .map(|(dir, path)| (dir.to_path_buf(), path))
-            .collect(),
+        asset_roots,
         scan_roots: project
             .project_roots()
             .into_iter()
@@ -580,6 +624,7 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
         guid_only_cubes: Default::default(),
         scripted_extensions: RwLock::new(None),
         release: project.version.to_string(),
+        startup_new_metas: std::sync::Mutex::new(startup_new_metas),
         font_colr_native_hinting: project.version.measured_family()
             == Some(unbound_compat::MeasuredFamily::Unity6000_0),
         new_meta: unbound_assets::new_meta::MetaContext::for_install(
@@ -1196,6 +1241,10 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             Ok(json!({ "assets": s.import_paths(&r.paths) }).to_string())
         }
         "asset-refresh" => Ok(json!({ "assets": s.refresh_assets() }).to_string()),
+        "startup-new-metas" => {
+            let paths = std::mem::take(&mut *s.startup_new_metas.lock().unwrap());
+            Ok(json!(paths).to_string())
+        }
         "texture-platforms" => {
             // The installation's platform modules a texture's settings list, with each entry at
             // its defaults (what the Editor adds to a texture's .meta when it saves its settings).
@@ -5019,6 +5068,7 @@ mod tests {
             guid_only_cubes: Default::default(),
             scripted_extensions: RwLock::new(None),
             release: "6000.0.71f1".to_string(),
+            startup_new_metas: Default::default(),
             font_colr_native_hinting: true,
             new_meta: unbound_assets::new_meta::MetaContext::default(),
             db: RwLock::new(db),
@@ -5109,6 +5159,85 @@ mod tests {
                     && r.get("error").is_some()
             }),
             "duplicate-GUID copy under read-only must report an error: {results:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn import_and_refresh_mark_new_meta_only_when_created() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-new-meta-flag-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let existing_guid = "22222222222222222222222222222222";
+        let existing_meta = format!(
+            "fileFormatVersion: 2\nguid: {existing_guid}\nTextScriptImporter:\n  userData: \n"
+        );
+        std::fs::write(assets.join("Existing.txt"), "hello").unwrap();
+        std::fs::write(assets.join("Existing.txt.meta"), &existing_meta).unwrap();
+
+        let state = test_runtime_state(&dir, false);
+
+        // 1. Direct import_paths: new file without .meta gets newMeta=true; existing file does not.
+        std::fs::write(assets.join("DirectFresh.txt"), "fresh").unwrap();
+        let direct = state.import_paths(&[
+            ImportPath {
+                path: "Assets/DirectFresh.txt".to_string(),
+                main: None,
+                baked: false,
+            },
+            ImportPath {
+                path: "Assets/Existing.txt".to_string(),
+                main: None,
+                baked: false,
+            },
+        ]);
+        assert_eq!(
+            direct[0].get("newMeta").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(direct[1].get("newMeta"), None);
+
+        // 2. Re-importing DirectFresh.txt now that its .meta exists must NOT set newMeta.
+        let reimport = state.import_paths(&[ImportPath {
+            path: "Assets/DirectFresh.txt".to_string(),
+            main: None,
+            baked: false,
+        }]);
+        assert_eq!(reimport[0].get("newMeta"), None);
+
+        // 3. refresh_assets: brand-new file gets newMeta=true, while externally edited existing .meta does not.
+        std::fs::write(assets.join("RefreshFresh.txt"), "refreshed").unwrap();
+        let edited_meta = format!(
+            "fileFormatVersion: 2\nguid: {existing_guid}\nlabels:\n- Edited\nTextScriptImporter:\n  userData: \n"
+        );
+        std::fs::write(assets.join("Existing.txt.meta"), &edited_meta).unwrap();
+        let refreshed = state.refresh_assets();
+        let fresh_entry = refreshed
+            .iter()
+            .find(|r| r.get("path").and_then(|v| v.as_str()) == Some("Assets/RefreshFresh.txt"))
+            .expect("RefreshFresh.txt must appear in refresh results");
+        assert_eq!(
+            fresh_entry.get("newMeta").and_then(|v| v.as_bool()),
+            Some(true),
+            "newly created .meta via refresh must carry newMeta=true: {fresh_entry:?}"
+        );
+        let edited_entry = refreshed
+            .iter()
+            .find(|r| r.get("path").and_then(|v| v.as_str()) == Some("Assets/Existing.txt"))
+            .expect("edited Existing.txt must appear in refresh results");
+        assert_eq!(
+            edited_entry.get("newMeta"),
+            None,
+            "existing asset with edited .meta must not carry newMeta: {edited_entry:?}"
         );
 
         std::fs::remove_dir_all(&dir).ok();
