@@ -656,6 +656,41 @@ fn tag_manager_generic_sequences_keep_their_flow_continuations() {
 }
 
 #[test]
+fn tag_manager_compact_rendering_names_follow_the_value_column() {
+    for (tail, name, resumed_name, keeps_fields) in [
+        ("[First,\n    ]\n", Some("- [First, ]"), None, true),
+        ("[First,\n   ]\n", Some("- [First,"), None, false),
+        ("[First,\n]\n", Some("- [First,"), None, false),
+        ("First\n   Continued\n", Some("- First"), None, false),
+        ("First\n   - Next\n", Some("- First"), Some("Next"), true),
+        ("First\n    name: Next\n", None, None, true),
+    ] {
+        let text = format!(
+            concat!(
+                "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
+                "  - - {tail}  - Tail\n  tags: [Following]\n",
+            ),
+            tail = tail,
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let body = &documents[0].body;
+        let rendering = body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(rendering[1].as_str(), name);
+        if let Some(resumed_name) = resumed_name {
+            assert_eq!(rendering[2].as_str(), Some(resumed_name));
+        }
+        assert_eq!(rendering.len(), 2 + usize::from(resumed_name.is_some()) + usize::from(keeps_fields));
+        if keeps_fields {
+            assert_eq!(rendering.last().and_then(Value::as_str), Some("Tail"));
+        }
+        assert_eq!(body.get("tags").is_some(), keeps_fields);
+    }
+}
+
+#[test]
 fn tag_manager_bare_dash_ends_a_names_list_without_adding_a_slot() {
     for (padding, keeps_tail) in [("", false), (" ", true)] {
         let text = format!(
