@@ -11,6 +11,7 @@
     "managed/UnityEngine/Graphics/ReflectionProbe.Convolution.cs",
     "managed/UnityEngine/Graphics/Srp/SrpCore.cs",
     "managed/UnityEngine/Graphics/Srp/SrpContext.cs",
+    "managed/UnityEngine/Graphics/Srp/SrpData.cs",
     "tests/projects/urpoverlayui/Assets/DefaultVolumeProfile.asset",
     "tests/projects/urpoverlayui/Assets/DefaultVolumeProfile.asset.meta",
     "tests/projects/urpoverlayui/Assets/Settings/",

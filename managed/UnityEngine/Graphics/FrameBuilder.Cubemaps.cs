@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -23,6 +24,8 @@ namespace Unbound.Runtime
                 new Vector4(-Vector3.Dot(side, p), -Vector3.Dot(u, p), Vector3.Dot(f, p), 1f));
         }
 
+        static readonly List<Camera> s_CubeCamera = new List<Camera>(1);
+
         /// <summary>Renders the camera's view of the faces in <paramref name="faceMask"/> into a
         /// cube render texture, from <paramref name="position"/>, with its clearing, culling mask
         /// and clip planes; its own matrices, target and viewport are left as they were.</summary>
@@ -32,7 +35,21 @@ namespace Unbound.Runtime
             var descriptor = new RenderTextureDescriptor(size, size, cube.graphicsFormat, 24);
             var face = RenderTexture.GetTemporary(descriptor);
             var state = camera.SaveRenderState();
+            var active = RenderTexture.active;
             bool inverted = GL.invertCulling;
+            bool srp = GraphicsSettings.currentRenderPipeline != null;
+            List<Camera> single = null;
+            bool borrowed = false;
+            if (srp)
+            {
+                if (s_CubeCamera.Count == 0)
+                {
+                    single = s_CubeCamera;
+                    borrowed = true;
+                }
+                else single = new List<Camera>(1);
+                single.Add(camera);
+            }
             Halos.CubeFaces++;
             try
             {
@@ -45,14 +62,24 @@ namespace Unbound.Runtime
                 {
                     if ((faceMask & (1 << i)) == 0) continue;
                     camera.worldToCameraMatrix = CubeFaceView(i, position);
-                    RenderCamera(camera);
+                    if (srp)
+                    {
+                        if (!RenderPipelineManager.Render(single))
+                        {
+                            EmitLightingGlobals();
+                            RenderCamera(camera);
+                        }
+                    }
+                    else RenderCamera(camera);
                     Graphics.CopyElement(face, 0, 0, cube, i, 0);
                 }
             }
             finally
             {
+                if (borrowed) s_CubeCamera.Clear();
                 Halos.CubeFaces--;
                 GL.invertCulling = inverted;
+                RenderTexture.active = active;
                 camera.RestoreRenderState(state);
                 RenderTexture.ReleaseTemporary(face);
             }

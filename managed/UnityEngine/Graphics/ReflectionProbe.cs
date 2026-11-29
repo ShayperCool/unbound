@@ -283,12 +283,14 @@ namespace UnityEngine
             internal bool Alive;
             internal ReflectionProbeMode Mode;
             internal bool Pending;
+            internal bool Rendering;
             internal Texture Texture;
             internal Vector4 Decode;
             internal Placement Placement;
 
             internal bool Same(in ProbeState other) =>
-                ReferenceEquals(Probe, other.Probe) && Alive == other.Alive && Mode == other.Mode && Pending == other.Pending
+                ReferenceEquals(Probe, other.Probe) && Alive == other.Alive && Mode == other.Mode
+                && Pending == other.Pending && Rendering == other.Rendering
                 && ReferenceEquals(Texture, other.Texture) && FloatBits.Same(Decode, other.Decode)
                 && FloatBits.Same(Placement.Position, other.Placement.Position) && FloatBits.Same(Placement.Offset, other.Placement.Offset)
                 && FloatBits.Same(Placement.Size, other.Placement.Size) && Placement.Importance == other.Placement.Importance
@@ -343,6 +345,7 @@ namespace UnityEngine
                     Alive = true,
                     Mode = probe.m_Mode,
                     Pending = probe.m_Mode == ReflectionProbeMode.Custom && probe.m_CustomFrame >= frame,
+                    Rendering = ReferenceEquals(probe, s_Rendering),
                     Texture = probe.texture,
                     Decode = probe.textureHDRDecodeValues,
                     Placement = probe.Drawn,
@@ -503,8 +506,9 @@ namespace UnityEngine
             var placement = probe.Drawn;
             var box = placement.Bounds;
             if (renderer is Bounds drawn && placement.BoxProjection) box.Encapsulate(drawn);
-            bool pending = probe.m_Mode == ReflectionProbeMode.Custom && probe.m_CustomFrame >= Time.frameCount;
-            properties[cube] = pending ? Black : probe.texture ?? Black;
+            bool black = ReferenceEquals(probe, s_Rendering)
+                || (probe.m_Mode == ReflectionProbeMode.Custom && probe.m_CustomFrame >= Time.frameCount);
+            properties[cube] = black ? Black : probe.texture ?? Black;
             properties[hdr] = BoxedVectors.Of(boxes, slot, probe.textureHDRDecodeValues);
             properties[min] = BoxedVectors.Of(boxes, slot + 1, new Vector4(box.min.x, box.min.y, box.min.z, weight));
             properties[max] = BoxedVectors.Of(boxes, slot + 2, new Vector4(box.max.x, box.max.y, box.max.z, maxW));

@@ -662,7 +662,8 @@ namespace UnityEngine.Rendering
             m_Importance = placement.Importance;
             m_BoxProjection = placement.BoxProjection ? 1 : 0;
             m_InstanceId = probe.GetInstanceID();
-            m_TextureId = probe.texture != null ? probe.texture.GetInstanceID() : 0;
+            var tex = ReferenceEquals(probe, ReflectionProbe.s_Rendering) ? ReflectionProbe.Black : probe.texture;
+            m_TextureId = tex != null ? tex.GetInstanceID() : 0;
         }
 
         public Texture texture => Unbound.Runtime.ObjectRegistry.FindById(m_TextureId) as Texture;
