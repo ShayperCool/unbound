@@ -14,6 +14,80 @@ namespace UnityEditor
     /// </summary>
     public sealed partial class PrefabUtility
     {
+        internal static partial class GameObjectStyles
+        {
+            public static Texture2D gameObjectIcon = EditorGUIUtility.LoadIconRequired("UnityEngine/GameObject Icon");
+            public static Texture2D prefabIcon = EditorGUIUtility.LoadIconRequired("Prefab Icon");
+        }
+
+        /// <summary>The Hierarchy/Inspector icon for <paramref name="gameObject"/>
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabdebug pf.icon.*).</summary>
+        public static Texture2D GetIconForGameObject(GameObject gameObject)
+        {
+            if (gameObject == null) throw new ArgumentNullException(nameof(gameObject));
+            if (IsAnyPrefabInstanceRoot(gameObject))
+            {
+                if (IsPrefabAssetMissing(gameObject))
+                    return GameObjectStyles.prefabIcon;
+                return GetPrefabAssetType(gameObject) switch
+                {
+                    PrefabAssetType.Variant => EditorGUIUtility.LoadIconRequired("PrefabVariant Icon"),
+                    PrefabAssetType.Model => EditorGUIUtility.LoadIconRequired("PrefabModel Icon"),
+                    _ => GameObjectStyles.prefabIcon,
+                };
+            }
+            return GameObjectStyles.gameObjectIcon;
+        }
+
+        /// <summary>True when adding <paramref name="prefabAssetThatWillBeAdded"/> inside
+        /// <paramref name="prefabAssetThatIsAddedTo"/> would create a direct or transitive nesting or
+        /// variant cycle (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabdebug pf.cyclic.*).</summary>
+        internal static bool CheckIfAddingPrefabWouldResultInCyclicNesting(Object prefabAssetThatIsAddedTo, Object prefabAssetThatWillBeAdded)
+        {
+            if (prefabAssetThatIsAddedTo == null || prefabAssetThatWillBeAdded == null) return false;
+            if (!IsPartOfPrefabAsset(prefabAssetThatIsAddedTo) || !IsPartOfPrefabAsset(prefabAssetThatWillBeAdded)) return false;
+            string targetGuid = GuidOf(prefabAssetThatIsAddedTo);
+            string addedGuid = GuidOf(prefabAssetThatWillBeAdded);
+            if (string.IsNullOrEmpty(targetGuid) || string.IsNullOrEmpty(addedGuid)) return false;
+            if (string.Equals(targetGuid, addedGuid, StringComparison.OrdinalIgnoreCase)) return true;
+
+            var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { addedGuid };
+            var queue = new Queue<string>();
+            queue.Enqueue(addedGuid);
+            while (queue.Count > 0)
+            {
+                string currentGuid = queue.Dequeue();
+                GameObject root;
+                try { root = AssetDatabaseRuntime.LoadMain(currentGuid, typeof(GameObject)) as GameObject; }
+                catch (Exception) { continue; }
+                if (root == null) continue;
+                if (CollectNestedDependencies(root.transform, targetGuid, visited, queue))
+                    return true;
+            }
+            return false;
+        }
+
+        static bool CollectNestedDependencies(Transform t, string targetGuid, HashSet<string> visited, Queue<string> queue)
+        {
+            var link = PrefabLinks.Of(t.m_GameObject);
+            if (link != null)
+            {
+                if (CheckDepGuid(link.Instance?.SourceGuid, targetGuid, visited, queue)) return true;
+                if (CheckDepGuid(link.SourceGuid, targetGuid, visited, queue)) return true;
+            }
+            for (int i = 0; i < t.m_Children.Count; i++)
+                if (CollectNestedDependencies(t.m_Children[i], targetGuid, visited, queue)) return true;
+            return false;
+        }
+
+        static bool CheckDepGuid(string depGuid, string targetGuid, HashSet<string> visited, Queue<string> queue)
+        {
+            if (string.IsNullOrEmpty(depGuid)) return false;
+            if (string.Equals(depGuid, targetGuid, StringComparison.OrdinalIgnoreCase)) return true;
+            if (visited.Add(depGuid)) queue.Enqueue(depGuid);
+            return false;
+        }
+
         static GameObject GameObjectOf(Object o) => o as GameObject ?? (o as Component)?.m_GameObject;
 
         static bool InPrefabAsset(Object o)

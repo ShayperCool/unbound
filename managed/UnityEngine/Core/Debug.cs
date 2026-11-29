@@ -278,6 +278,31 @@ namespace UnityEngine
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogWarning(object message, Object context) => unityLogger.Log(LogType.Warning, message, context);
 
+        /// <summary>Compiler/source-location warning logged without a managed stack trace
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabdebug dbg.warn4.*).</summary>
+        internal static void LogWarning(string message, string fileName, int lineNumber, int columnNumber) =>
+            LogWithoutStacktrace(LogType.Warning, message);
+
+        /// <summary>Player build error logged without a managed stack trace
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabdebug dbg.buildErr.*).</summary>
+        [ThreadAndSerializationSafe]
+        internal static void LogPlayerBuildError(string message, string file, int line, int column) =>
+            LogWithoutStacktrace(LogType.Error, message);
+
+        static void LogWithoutStacktrace(LogType logType, string message)
+        {
+            var text = message ?? "";
+            if (unityLogger.logHandler is DebugLogHandler handler)
+            {
+                if (unityLogger.IsLogTypeAllowed(logType))
+                    handler.LogFormat(logType, LogOption.NoStacktrace, 0, null, text);
+            }
+            else
+            {
+                unityLogger.Log(logType, (object)text);
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void LogWarningFormat(string format, params object[] args) => unityLogger.LogFormat(LogType.Warning, format, args);
 

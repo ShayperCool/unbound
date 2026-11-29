@@ -14,6 +14,12 @@ namespace UnityEditor
         UserAction = 1,
     }
 
+    public enum PrefabUnpackMode
+    {
+        OutermostRoot = 0,
+        Completely = 1,
+    }
+
     /// <summary>A property change an edit records for Undo: the value before and after.</summary>
     public partial struct UndoPropertyModification
     {
@@ -123,6 +129,22 @@ namespace UnityEditor
 
         public static List<ObjectOverride> GetObjectOverrides(GameObject prefabInstance, bool includeDefaultOverrides = false) =>
             PrefabOverridesUtility.GetObjectOverrides(prefabInstance, includeDefaultOverrides);
+
+        /// <summary>True when <paramref name="instanceRoot"/> is a non-asset prefab instance root with
+        /// any property, added-GameObject, added-component, removed-component, or removed-GameObject
+        /// overrides (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabdebug pf.hasOv.*).</summary>
+        public static bool HasPrefabInstanceAnyOverrides(GameObject instanceRoot, bool includeDefaultOverrides)
+        {
+            if (instanceRoot == null || !IsPartOfNonAssetPrefabInstance(instanceRoot) || !IsAnyPrefabInstanceRoot(instanceRoot))
+                return false;
+            if (GetObjectOverrides(instanceRoot, includeDefaultOverrides).Count > 0) return true;
+            if (GetAddedGameObjects(instanceRoot).Count > 0) return true;
+            if (GetAddedComponents(instanceRoot).Count > 0) return true;
+            if (GetRemovedComponents(instanceRoot).Count > 0) return true;
+            var outer = GetOutermostPrefabInstanceRoot(instanceRoot);
+            var data = outer == null ? null : PrefabLinks.Of(outer)?.Instance;
+            return data != null && data.RemovedGameObjects > 0;
+        }
     }
 }
 
