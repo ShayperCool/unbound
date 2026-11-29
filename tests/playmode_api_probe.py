@@ -1,4 +1,4 @@
-"""Shared runner for small Play-mode API probes with exact key/value records."""
+"""Shared runner for small API probes with exact key/value records."""
 import argparse
 import json
 import os
@@ -63,7 +63,7 @@ def stage(probe, destination, release, configure=None):
     return destination
 
 
-def main(probe, output_variable, *, compare_rows=compare, configure=None, profile=None):
+def main(probe, output_variable, *, compare_rows=compare, configure=None, profile=None, edit_mode=False):
     probe = Path(probe).resolve()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('editor', 'publish', 'unbound'))
@@ -107,9 +107,12 @@ def main(probe, output_variable, *, compare_rows=compare, configure=None, profil
     out = work/'out'
     out.mkdir()
     env = dict(os.environ, **{output_variable: str(out), 'UNBOUND_MANAGED_DIR': str(runtime/'managed')})
-    command = [str(LAUNCHER), '--kind', 'engine-gpu', 'timeout', '300', str(runtime/'unbound'),
-               'run', '-p', str(project), '--no-watch', '--headless', '120', '--size', '64x32',
-               '--player-prefs', str(work/'prefs')]
+    command = [str(LAUNCHER), '--kind', 'engine-gpu', 'timeout', '300', str(runtime/'unbound')]
+    if edit_mode:
+        command += ['test', '-p', str(project), '--platform', 'EditMode', '--results', str(work/'results.xml')]
+    else:
+        command += ['run', '-p', str(project), '--no-watch', '--headless', '120', '--size', '64x32',
+                    '--player-prefs', str(work/'prefs')]
     with (out/'unbound.log').open('w') as log:
         result = subprocess.run(command, cwd=project, env=env, stdout=log, stderr=subprocess.STDOUT)
     problem = complete(out)
