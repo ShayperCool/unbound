@@ -87,6 +87,8 @@ namespace Unbound.Runtime
         internal string LoadedPath;
         internal Object Object;
         internal bool Dirty;
+        /// <summary>Serialized text before Play-mode edits that are discarded when Play mode ends.</summary>
+        internal string PrePlayText;
 
         internal string AssetPath => "ProjectSettings/" + Name + ".asset";
         internal string FilePath => Path.Combine(ProjectInfo.ProjectPath ?? "", "ProjectSettings", Name + ".asset");
@@ -217,11 +219,13 @@ namespace Unbound.Runtime
             UnityEditor.EditorBuildSettings.Reset();
             UnityEditor.EditorSettings.ResetCachedSettings();
             UnityEditor.Presets.Preset.ResetDefaultsCache();
+            UnityEditor.VersionControlSettings.Reset();
             s_ByObject.Clear();
             PlayerSettings.Android.s_BundleVersionCode = 1;
             PlayerSettings.iOS.s_BuildNumber = "1";
             PlayerSettings.iOS.s_BuildNumberSet = false;
             PlayerSettings.ResetSessionOnlyState();
+            PlayerSettings.ResetFallbackSettings();
             ProjectSettingsText.Invalidate();
         }
 
@@ -288,6 +292,11 @@ namespace Unbound.Runtime
         {
             file.Dirty = true;
             if (file.Object != null) EditorUtility.SetDirty(file.Object);
+            ApplyBody(file);
+        }
+
+        static void ApplyBody(SettingsFile file)
+        {
             var body = file.Body?.ToNode();
             if (body == null) return;
             try
@@ -298,6 +307,7 @@ namespace Unbound.Runtime
                     case "TagManager": ApplyTags(body); break;
                     case "ProjectSettings": ApplyPlayer(body); break;
                     case "EditorSettings": UnityEditor.EditorSettings.ApplyCachedSettings(body); break;
+                    case "VersionControlSettings": UnityEditor.VersionControlSettings.Reset(); break;
                     case "DynamicsManager": Physics.EnsureSettings(); Physics.ReadSettings(body); break;
                     case "Physics2DSettings": Physics2D.EnsureSettings(); Physics2D.ReadSettings(body); break;
                     case "TimeManager": ApplyTime(body); break;
@@ -353,6 +363,7 @@ namespace Unbound.Runtime
             PlayerSettings.s_ProductGuid = PlayerSettings.ParseProductGuid(body.Str("productGUID", null));
             PlayerSettings.RefreshApplicationIdentifier();
             PlayerSettings.SyncStackTraceTypesToApplication();
+            Application.Internal_SyncRunInBackground(body.Bool("runInBackground", true));
             ProjectSettingsText.Invalidate();
         }
 
@@ -388,6 +399,8 @@ namespace Unbound.Runtime
         {
             var file = AtPath("ProjectSettings/" + name + ".asset");
             if (file?.Body == null) return;
+            if (EditorApplication.isPlaying && !keptFromPlayMode && file.PrePlayText == null && file.Documents != null)
+                file.PrePlayText = UnityYamlText.Write(file.Documents);
             change(file.Body);
             if (name == "ProjectSettings") ProjectSettingsText.Invalidate();
             if (string.Equals(name, "PresetManager", StringComparison.OrdinalIgnoreCase))
@@ -396,6 +409,21 @@ namespace Unbound.Runtime
             {
                 file.Dirty = true;
                 if (file.Object != null) EditorUtility.SetDirty(file.Object);
+            }
+        }
+
+        /// <summary>Discards Play-mode edits to settings files that do not persist across Play mode
+        /// (such as ProjectSettings.asset), restoring their pre-Play state while keeping files edited
+        /// with <c>keptFromPlayMode: true</c> (EditorBuildSettings, EditorSettings, VersionControlSettings).</summary>
+        internal static void RevertPlayModeEdits()
+        {
+            foreach (var f in s_Files?.Values ?? Enumerable.Empty<SettingsFile>())
+            {
+                if (f.PrePlayText == null) continue;
+                f.Documents = UnityYamlText.Parse(f.PrePlayText);
+                f.PrePlayText = null;
+                if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
+                ApplyBody(f);
             }
         }
 
@@ -428,18 +456,26 @@ namespace Unbound.Runtime
 
         /// <summary>Writes a PPtr field of a settings file using the same YAML format as
         /// <see cref="TypeTreeSerialized"/>; returns false when the settings file is not readable.</summary>
-        internal static bool WriteObjectRef(string name, string key, Object value)
+        internal static bool WriteObjectRef(string name, string key, Object value, bool keptFromPlayMode = false)
         {
             var file = AtPath("ProjectSettings/" + name + ".asset");
             if (file?.Body == null) return false;
+            if (EditorApplication.isPlaying && !keptFromPlayMode && file.PrePlayText == null && file.Documents != null)
+                file.PrePlayText = UnityYamlText.Write(file.Documents);
             var map = TypeTreeSerialized.RefMap(value == null ? default : file.Reference(value));
             file.Body.Set(key, map);
-            if (!EditorApplication.isPlaying)
+            if (!EditorApplication.isPlaying || keptFromPlayMode)
             {
                 file.Dirty = true;
                 if (file.Object != null) EditorUtility.SetDirty(file.Object);
             }
             return true;
+        }
+
+        static bool MatchesOnDisk(SettingsFile f, string content)
+        {
+            try { return File.Exists(f.FilePath) && File.ReadAllText(f.FilePath) == content; }
+            catch { return false; }
         }
 
         /// <summary>The Editor quits: settings edited in Edit mode and not saved yet are written
@@ -456,13 +492,23 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>The edited settings files a save would write (none in Play mode).</summary>
+        /// <summary>The edited settings files a save would write (none in Play mode, and none whose
+        /// serialized content already matches the file on disk).</summary>
         internal static List<SettingsFile> Unsaved()
         {
             var files = new List<SettingsFile>();
             if (EditorApplication.isPlaying) return files;
             foreach (var f in s_Files?.Values ?? Enumerable.Empty<SettingsFile>())
-                if (f.Dirty && f.Documents != null) files.Add(f);
+            {
+                if (!f.Dirty || f.Documents == null) continue;
+                if (MatchesOnDisk(f, UnityYamlText.Write(f.Documents)))
+                {
+                    f.Dirty = false;
+                    if (f.Object != null) EditorUtility.ClearDirty(f.Object);
+                    continue;
+                }
+                files.Add(f);
+            }
             return files;
         }
 
@@ -476,8 +522,12 @@ namespace Unbound.Runtime
                 if (!f.Dirty || f.Documents == null || (only != null && f != only)) continue;
                 try
                 {
-                    File.WriteAllText(f.FilePath, UnityYamlText.Write(f.Documents));
-                    UnityEditor.ProjectImports.Wrote(f.FilePath);
+                    var content = UnityYamlText.Write(f.Documents);
+                    if (!MatchesOnDisk(f, content))
+                    {
+                        File.WriteAllText(f.FilePath, content);
+                        UnityEditor.ProjectImports.Wrote(f.FilePath);
+                    }
                     if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
                     f.Dirty = false;
                     if (f.Object != null) EditorUtility.ClearDirty(f.Object);

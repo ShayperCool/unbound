@@ -1563,6 +1563,7 @@ namespace Unbound.Runtime
             if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
             DestroyPlayModeObjects();
             EndLeavingPlayMode();
+            SettingsAssets.RevertPlayModeEdits();
             s_VirtualPlayerEditScenes = null;
             s_VirtualPlayerRestoreProblem = null;
             if (preparedRestore is { Length: > 0 })

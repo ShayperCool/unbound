@@ -533,18 +533,44 @@ namespace UnityEditor
 {
     public sealed partial class VersionControlSettings : Object
     {
-        /// <summary>A mode a script set this session (not written to the settings).</summary>
+        /// <summary>A mode a script set this session when no VersionControlSettings.asset is
+        /// readable or on an unmeasured Unity release family.</summary>
         static string s_SetMode;
 
+        internal static void Reset() => s_SetMode = null;
+
+        /// <summary>The built-in VCS modes accepted by VersionControlSettings.mode in Unity 6000.0.71f1
+        /// without an external VCS package (tests/projects/scenesave settings-persistence vcs.edge.*);
+        /// other values are ignored without throwing or logging.</summary>
+        static bool IsAcceptedMode(string value) => value is "Visible Meta Files" or "Hidden Meta Files" or "Perforce";
+
         /// <summary>The project's version control mode (ProjectSettings/VersionControlSettings.asset
-        /// m_Mode as the settings hold it; "Visible Meta Files" without it, vcsqueries settings.mode).</summary>
+        /// m_Mode as the settings hold it; "Visible Meta Files" without it, vcsqueries settings.mode).
+        /// Setting an accepted mode writes ProjectSettings/VersionControlSettings.asset on SaveAssets
+        /// and Editor exit (also after leaving Play mode; matches Unity 6000.0.71f1,
+        /// tests/projects/scenesave settings-persistence and settings-persistence-play).</summary>
         public static string mode
         {
             get => s_SetMode ?? (SettingsAssets.ReadBody("VersionControlSettings")?.Get("m_Mode")?.Text is { Length: > 0 } mode ? mode : "Visible Meta Files");
             set
             {
-                Stubs.Ignored("UnityEditor.VersionControlSettings.mode setter", "keeps the mode for the session: Unbound does not write it into ProjectSettings yet");
-                s_SetMode = value ?? "";
+                if (!Compat.SettingsPersistenceMeasured)
+                {
+                    Stubs.Ignored("UnityEditor.VersionControlSettings.mode setter", "keeps the mode for the session on unmeasured Unity release families");
+                    s_SetMode = value ?? "";
+                    return;
+                }
+                if (!IsAcceptedMode(value)) return;
+                if (SettingsAssets.ReadBody("VersionControlSettings") == null)
+                {
+                    Stubs.Ignored("UnityEditor.VersionControlSettings.mode", "the project has no readable VersionControlSettings.asset");
+                    s_SetMode = value;
+                    return;
+                }
+                s_SetMode = null;
+                SettingsAssets.Edit("VersionControlSettings",
+                    body => body.Set("m_Mode", YText.Scalar(UnityYamlWriter.Scalar(value))),
+                    keptFromPlayMode: true);
             }
         }
 

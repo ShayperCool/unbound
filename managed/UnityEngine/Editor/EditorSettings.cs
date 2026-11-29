@@ -93,7 +93,7 @@ namespace UnityEditor
                 Stubs.Ignored("UnityEditor.EditorSettings." + key, "the project has no readable EditorSettings.asset");
                 return;
             }
-            SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(UnityYamlWriter.Scalar(value ?? ""))));
+            SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(UnityYamlWriter.Scalar(value ?? ""))), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
         }
 
         static int ReadInt(string key, int fallback) =>
@@ -107,7 +107,7 @@ namespace UnityEditor
                 Stubs.Ignored("UnityEditor.EditorSettings." + key, "the project has no readable EditorSettings.asset");
                 return;
             }
-            SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(value.ToString(CultureInfo.InvariantCulture))));
+            SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(value.ToString(CultureInfo.InvariantCulture))), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
         }
 
         static bool ReadBool(string key, bool fallback)
@@ -125,7 +125,7 @@ namespace UnityEditor
                 Stubs.Ignored("UnityEditor.EditorSettings." + key, "the project has no readable EditorSettings.asset");
                 return;
             }
-            SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(value ? "1" : "0")));
+            SettingsAssets.Edit("EditorSettings", body => body.Set(key, YText.Scalar(value ? "1" : "0")), keptFromPlayMode: Compat.SettingsPersistenceMeasured);
         }
 
         internal static EditorSettings GetEditorSettings() =>
@@ -219,7 +219,7 @@ namespace UnityEditor
             get => SettingsAssets.ReadObjectRef("EditorSettings", "m_PrefabRegularEnvironment") as SceneAsset;
             set
             {
-                if (!SettingsAssets.WriteObjectRef("EditorSettings", "m_PrefabRegularEnvironment", value))
+                if (!SettingsAssets.WriteObjectRef("EditorSettings", "m_PrefabRegularEnvironment", value, keptFromPlayMode: Compat.SettingsPersistenceMeasured))
                     Stubs.Ignored("UnityEditor.EditorSettings.prefabRegularEnvironment", "the project has no readable EditorSettings.asset");
             }
         }
@@ -229,7 +229,7 @@ namespace UnityEditor
             get => SettingsAssets.ReadObjectRef("EditorSettings", "m_PrefabUIEnvironment") as SceneAsset;
             set
             {
-                if (!SettingsAssets.WriteObjectRef("EditorSettings", "m_PrefabUIEnvironment", value))
+                if (!SettingsAssets.WriteObjectRef("EditorSettings", "m_PrefabUIEnvironment", value, keptFromPlayMode: Compat.SettingsPersistenceMeasured))
                     Stubs.Ignored("UnityEditor.EditorSettings.prefabUIEnvironment", "the project has no readable EditorSettings.asset");
             }
         }
