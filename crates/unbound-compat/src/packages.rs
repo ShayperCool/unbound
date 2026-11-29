@@ -1,5 +1,5 @@
 //! Package resolution measured in tests/projects/packageresolve.
-use crate::UnityVersion;
+use crate::{MeasuredFamily, UnityVersion};
 
 /// How a release's Package Manager resolves a project without `Packages/packages-lock.json`.
 /// Other releases keep the highest version asked for until they are measured.
@@ -17,7 +17,8 @@ impl PackageResolutionRules {
     pub fn for_version(version: UnityVersion) -> Self {
         Self {
             editor_minimum_versions: version == UnityVersion::new(6000, 0, 71),
-            builtin_feature_defaults: version.measured_family().is_some(),
+            builtin_feature_defaults: version.measured_family()
+                == Some(MeasuredFamily::Unity6000_0),
         }
     }
 }
