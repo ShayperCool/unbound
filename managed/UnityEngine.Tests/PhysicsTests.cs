@@ -90,35 +90,88 @@ namespace UnityEngine.Tests
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
             var owner = Make("unmeasured articulation", Vector3.zero);
-            owner.SetActive(false);
             var articulation = owner.AddComponent<ArticulationBody>();
             var child = Make("unmeasured collider", Vector3.right);
-            child.SetActive(false);
             child.transform.SetParent(owner.transform);
             var collider = child.AddComponent<BoxCollider>();
-            collider.enabled = false;
 
+            // Active enabled collider and disabled collider agree on unmeasured releases.
             Assert.Same(articulation, collider.attachedArticulationBody);
+            collider.enabled = false;
+            Assert.Same(articulation, collider.attachedArticulationBody);
+            collider.enabled = true;
+
+            // A closer Rigidbody owns the collider; attachedArticulationBody must not also be non-null.
+            var mid = Make("unmeasured closer rb", Vector3.zero);
+            mid.transform.SetParent(owner.transform);
+            var rb = mid.AddComponent<Rigidbody>();
+            child.transform.SetParent(mid.transform);
+            Physics.SyncTransforms();
+            Assert.Same(rb, collider.attachedRigidbody);
+            Assert.Null(collider.attachedArticulationBody);
+            collider.enabled = false;
+            Assert.Same(rb, collider.attachedRigidbody);
+            Assert.Null(collider.attachedArticulationBody);
+
+            // An outer Rigidbody with a closer ArticulationBody also never reports both non-null.
+            var outerRbObj = Make("unmeasured outer rb", Vector3.zero);
+            var outerRb = outerRbObj.AddComponent<Rigidbody>();
+            owner.transform.SetParent(outerRbObj.transform);
+            child.transform.SetParent(owner.transform);
+            collider.enabled = true;
+            Physics.SyncTransforms();
+            Assert.Same(outerRb, collider.attachedRigidbody);
+            Assert.Null(collider.attachedArticulationBody);
+
             child.transform.SetParent(null);
+            Physics.SyncTransforms();
             Assert.Null(collider.attachedArticulationBody);
         }
 
         [Fact]
-        public void InactiveArticulationAnchorEditDefersMatchingUntilActivation()
+        public void ArticulationParentAnchorUpdatesOnActivationReparentAndParentReenable()
         {
-            var root = Make("inactive-anchor-root", Vector3.zero);
-            var rootBody = root.AddComponent<ArticulationBody>();
-            rootBody.immovable = true;
-            var child = Make("inactive-anchor-child", Vector3.right * 2f);
-            child.SetActive(false);
-            child.transform.SetParent(root.transform, false);
-            var childBody = child.AddComponent<ArticulationBody>();
-            childBody.anchorPosition = Vector3.right;
-            Assert.Equal(0f, childBody.parentAnchorPosition.x, 4);
+            var rootA = Make("anchor-root-a", Vector3.zero);
+            rootA.AddComponent<ArticulationBody>().immovable = true;
+            var rootB = Make("anchor-root-b", Vector3.right * 10f);
+            rootB.AddComponent<ArticulationBody>().immovable = true;
 
-            child.transform.localPosition = Vector3.right * 4f;
-            child.SetActive(true);
-            Assert.Equal(5f, childBody.parentAnchorPosition.x, 4);
+            // Unedited inactive -> activate matches immediately before Step.
+            var unedited = Make("anchor-unedited", Vector3.right * 2f);
+            unedited.SetActive(false);
+            unedited.transform.SetParent(rootA.transform, false);
+            var uneditedBody = unedited.AddComponent<ArticulationBody>();
+            unedited.transform.localPosition = Vector3.right * 4f;
+            unedited.SetActive(true);
+            Assert.Equal(4f, uneditedBody.parentAnchorPosition.x, 4);
+
+            // Edited inactive -> activate matches immediately before Step.
+            var edited = Make("anchor-edited", Vector3.right * 2f);
+            edited.SetActive(false);
+            edited.transform.SetParent(rootA.transform, false);
+            var editedBody = edited.AddComponent<ArticulationBody>();
+            editedBody.anchorPosition = Vector3.right;
+            Assert.Equal(0f, editedBody.parentAnchorPosition.x, 4);
+            edited.transform.localPosition = Vector3.right * 4f;
+            edited.SetActive(true);
+            Assert.Equal(5f, editedBody.parentAnchorPosition.x, 4);
+
+            // Disable -> move -> re-enable child matches immediately before Step.
+            uneditedBody.enabled = false;
+            unedited.transform.localPosition = Vector3.right * 6f;
+            uneditedBody.enabled = true;
+            Assert.Equal(6f, uneditedBody.parentAnchorPosition.x, 4);
+
+            // Reparent active child to rootB (world X=6 relative to rootB X=10 -> local -4).
+            unedited.transform.SetParent(rootB.transform, true);
+            Assert.Equal(-4f, uneditedBody.parentAnchorPosition.x, 4);
+
+            // Disable parent -> move child -> re-enable parent matches immediately before Step.
+            var rootBBody = rootB.GetComponent<ArticulationBody>();
+            rootBBody.enabled = false;
+            unedited.transform.localPosition = Vector3.right * 8f;
+            rootBBody.enabled = true;
+            Assert.Equal(8f, uneditedBody.parentAnchorPosition.x, 4);
         }
 
         GameObject Ground(string name = "ground", float y = 0f)

@@ -56,14 +56,46 @@ namespace Unbound.Runtime
             return null;
         }
 
-        internal static void ArticulationHierarchyChanged()
+        internal static void ArticulationHierarchyChanged(Transform moved = null)
         {
-            Mark(s_Default);
-            foreach (var space in s_Locals) Mark(space);
+            bool any = Mark(s_Default);
+            foreach (var space in s_Locals) any |= Mark(space);
+            if (!any || moved == null || !moved.m_GameObject.ActiveInHierarchyNoThrow) return;
+            MatchReparentedArticulations(moved);
 
-            static void Mark(Space space)
+            static bool Mark(Space space)
             {
-                if (space.Articulations.Count > 0) space.ArticulationsDirty = space.StructureDirty = true;
+                if (space.Articulations.Count == 0) return false;
+                space.ArticulationsDirty = space.StructureDirty = true;
+                return true;
+            }
+        }
+
+        static void MatchReparentedArticulations(Transform current)
+        {
+            foreach (var component in current.m_GameObject.m_Components)
+                if (component is ArticulationBody body && !body.m_Destroyed && body.m_Space != null)
+                {
+                    var parent = FindArticulation(current.m_Parent, registeredOnly: true);
+                    if (parent != null && SpaceOf(parent.m_GameObject) == SpaceOf(body.m_GameObject))
+                        body.MatchAnchorsTo(parent);
+                    // Descendants below an articulation body keep that body as their parent.
+                    return;
+                }
+            foreach (var child in current.m_Children)
+                if (child.m_GameObject.ActiveInHierarchyNoThrow)
+                    MatchReparentedArticulations(child);
+        }
+
+        internal static void MatchArticulationChildren(ArticulationBody parent)
+        {
+            var space = parent.m_Space;
+            if (space == null) return;
+            foreach (var body in space.Articulations)
+            {
+                if (body == parent) continue;
+                if (ReferenceEquals(FindArticulation(body.transform.m_Parent, registeredOnly: true), parent))
+                    body.MatchAnchorsTo(parent);
             }
         }
 

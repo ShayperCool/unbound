@@ -173,13 +173,17 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("get_attachedArticulationBody");
+                if (!Compat.ArticulationPhysicsMeasured)
+                {
+                    if (this is CharacterController || W.FindRigidbody(this, registeredOnly: false) != null)
+                        return null;
+                    return W.FindArticulation(transform);
+                }
                 if (m_Registered)
                 {
                     W.Flush();
                     return m_Shape != 0 ? m_AttachedArticulation : null;
                 }
-                if (!Compat.ArticulationPhysicsMeasured)
-                    return this is CharacterController ? null : W.FindArticulation(transform);
                 return W.AuthoredColliderBody(this) as ArticulationBody;
             }
         }
@@ -689,6 +693,16 @@ namespace UnityEngine
                 }
                 return 0;
             }
+            if (!m_Convex && rigidbody != null && !rigidbody.m_IsKinematic)
+            {
+                if (!m_WarnedDynamic)
+                {
+                    m_WarnedDynamic = true;
+                    Debug.LogError(ConcaveUnsupportedMessage(mesh,
+                        "Concave Mesh Colliders are not supported when used with dynamic Rigidbody GameObjects.\nEither make the Mesh Collider convex, or make the Rigidbody kinematic."), this);
+                }
+                return 0;
+            }
             bool localFrame = m_Convex && Compat.ConvexColliderFrameMeasured;
             Vector3 hullPosition = Vector3.zero;
             Quaternion hullRotation = Quaternion.identity;
@@ -715,16 +729,6 @@ namespace UnityEngine
             {
                 fixed (Vector3* points = vertices)
                     return B3.ua3_shape_hull(body, def, points, vertices.Length, hullPosition, hullRotation, localFrame ? 1 : 0);
-            }
-            if (rigidbody != null && !rigidbody.m_IsKinematic)
-            {
-                if (!m_WarnedDynamic)
-                {
-                    m_WarnedDynamic = true;
-                    Debug.LogError(ConcaveUnsupportedMessage(mesh,
-                        "Concave Mesh Colliders are not supported when used with dynamic Rigidbody GameObjects.\nEither make the Mesh Collider convex, or make the Rigidbody kinematic."), this);
-                }
-                return 0;
             }
             var indices = new List<int>();
             for (int s = 0; s < mesh.subMeshCount; s++)

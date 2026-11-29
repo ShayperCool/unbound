@@ -205,6 +205,68 @@ public sealed class ArticulationControlsProbe : MonoBehaviour
         }
     }
 
+    static void AnchorLifecycle(TextWriter file)
+    {
+        Physics.gravity = Vector3.zero;
+
+        var activeRoot = Body("LifeActiveRoot", new Vector3(110, 0, 0));
+        activeRoot.immovable = true;
+        var activeChild = Body("LifeActiveChild", Vector3.right * 2, activeRoot.transform);
+        Row(file, "lifecycle/add-active-before", F(activeChild.parentAnchorPosition.x));
+        Step();
+        Row(file, "lifecycle/add-active-after", $"[{F(activeChild.parentAnchorPosition.x)},{F(activeChild.transform.localPosition.x)}]");
+
+        var inactRoot = Body("LifeInactRoot", new Vector3(120, 0, 0));
+        inactRoot.immovable = true;
+        var inactChild = Body("LifeInactChild", Vector3.right * 2, inactRoot.transform, active: false);
+        inactChild.transform.localPosition = Vector3.right * 4;
+        inactChild.gameObject.SetActive(true);
+        Row(file, "lifecycle/inactive-unedited-before", F(inactChild.parentAnchorPosition.x));
+        Step();
+        Row(file, "lifecycle/inactive-unedited-after", $"[{F(inactChild.parentAnchorPosition.x)},{F(inactChild.transform.localPosition.x)}]");
+
+        var editRoot = Body("LifeEditRoot", new Vector3(130, 0, 0));
+        editRoot.immovable = true;
+        var editChild = Body("LifeEditChild", Vector3.right * 2, editRoot.transform, active: false);
+        editChild.anchorPosition = Vector3.right;
+        editChild.transform.localPosition = Vector3.right * 4;
+        editChild.gameObject.SetActive(true);
+        Row(file, "lifecycle/inactive-edited-before", F(editChild.parentAnchorPosition.x));
+
+        var reenRoot = Body("LifeReenRoot", new Vector3(140, 0, 0));
+        reenRoot.immovable = true;
+        var reenChild = Body("LifeReenChild", Vector3.right * 2, reenRoot.transform);
+        Step();
+        reenChild.enabled = false;
+        reenChild.transform.localPosition = Vector3.right * 6;
+        reenChild.enabled = true;
+        Row(file, "lifecycle/reenable-child-before", F(reenChild.parentAnchorPosition.x));
+        Step();
+        Row(file, "lifecycle/reenable-child-after", $"[{F(reenChild.parentAnchorPosition.x)},{F(reenChild.transform.localPosition.x)}]");
+
+        var repRootA = Body("LifeRepRootA", new Vector3(150, 0, 0));
+        repRootA.immovable = true;
+        var repRootB = Body("LifeRepRootB", new Vector3(160, 0, 0));
+        repRootB.immovable = true;
+        var repChild = Body("LifeRepChild", Vector3.right * 2, repRootA.transform);
+        Step();
+        repChild.transform.SetParent(repRootB.transform, true);
+        Row(file, "lifecycle/reparent-before", F(repChild.parentAnchorPosition.x));
+        Step();
+        Row(file, "lifecycle/reparent-after", $"[{F(repChild.parentAnchorPosition.x)},{F(repChild.transform.localPosition.x)}]");
+
+        var parRoot = Body("LifeParRoot", new Vector3(170, 0, 0));
+        parRoot.immovable = true;
+        var parChild = Body("LifeParChild", Vector3.right * 2, parRoot.transform);
+        Step();
+        parRoot.enabled = false;
+        parChild.transform.localPosition = Vector3.right * 8;
+        parRoot.enabled = true;
+        Row(file, "lifecycle/reenable-parent-before", F(parChild.parentAnchorPosition.x));
+        Step();
+        Row(file, "lifecycle/reenable-parent-after", $"[{F(parChild.parentAnchorPosition.x)},{F(parChild.transform.localPosition.x)}]");
+    }
+
     void Start()
     {
         Directory.CreateDirectory(Output);
@@ -215,6 +277,7 @@ public sealed class ArticulationControlsProbe : MonoBehaviour
             DisplacedMatch(file);
             RetiredContact(file);
             MeshRejection(file);
+            AnchorLifecycle(file);
             Row(file, "complete", "true");
         }
         EditorApplication.Exit(0);
