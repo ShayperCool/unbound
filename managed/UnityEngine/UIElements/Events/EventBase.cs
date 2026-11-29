@@ -409,6 +409,8 @@ namespace UnityEngine.UIElements
 
         internal static EventDispatcher editorDispatcher => s_EditorEventDispatcher ??= CreateDefault();
 
+        internal static void ClearEditorDispatcher() => s_EditorEventDispatcher = null;
+
         internal static EventDispatcher CreateDefault() => new EventDispatcher();
 
         [Obsolete("Please use EventDispatcher.CreateDefault().")]
