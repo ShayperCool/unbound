@@ -84,6 +84,7 @@ public static class EditorAddTagReopenProbe
             case "compact-rendering-quoted-child-outer-field":
             case "compact-rendering-opening-flow-quoted-field":
             case "compact-rendering-quoted-flow-sequence":
+            case "compact-rendering-nested-quoted-flow-list":
             case "tabbed-tag-body":
             case "empty-sorting-map":
             case "tag-body-boundary":
