@@ -46,11 +46,19 @@ exact values, exact compressed blocks and visually close values are separate mea
 | Profile | Exact values / total | Listed residual values |
 |---|---:|---:|
 | Gamma | 8573 / 8663 | 90 |
-| Linear | 8553 / 8663 | 110 |
-| AndroidGamma | 7922 / 8663 | 741 |
-| AndroidLinear | 7903 / 8663 | 760 |
-| AndroidETC2 | 7877 / 8663 | 786 |
-| AndroidASTC | 8272 / 8663 | 391 |
+| Linear | 8555 / 8663 | 108 |
+| AndroidGamma | 7965 / 8663 | 698 |
+| AndroidLinear | 7952 / 8663 | 711 |
+| AndroidETC2 | 7920 / 8663 | 743 |
+| AndroidASTC | 8303 / 8663 | 360 |
+
+Since Q836 Android imports produce `EAC_R`, `EAC_RG`, `ETC2_RGBA1`, and uncompressed Automatic 2D
+Default HDR RGBM (`HdrBC6HQ100`, `HdrBC6HQ49`) using Unbound's independent encoders and 11-bit
+UNorm16 GPU decoding for EAC (cache v59), closing 144 listed residuals across the four Android
+profiles (39 each in AndroidGamma/AndroidLinear/AndroidETC2 and 27 in AndroidASTC; before Q836:
+7926/7913/7881/8276 exact values after the float-text fix). Non-exact compressed blocks and the
+1/255 level-0 half-step RGBM boundary on `HdrBC6HQ100`/`HdrBC6HQ49` remain counted as listed
+residuals.
 
 Since Q479 BC6H blocks decode to floats for CPU reads: a BC6H import's pixels are what its blocks
 decode to (cache v46), a texel read from blocks decodes to floats, and `GetPixels32` truncates
@@ -464,12 +472,14 @@ a missing compressed representation counts as zero exact blocks rather than disa
 | ETC2_RGB | 22 / 1372 | 78 / 7817 | 80 / 8831 | 22 / 1372 |
 | ETC2_RGBA8 | 113 / 6263 | 113 / 6263 | 113 / 6263 | 107 / 2744 |
 | ETC2_RGBA1 | 0 / 343 | 0 / 343 | 0 / 343 | 0 / 343 |
-| EAC_R | 0 / 1715 | 0 / 1715 | 0 / 1715 | 0 / 343 |
-| EAC_RG | 0 / 343 | 0 / 343 | 0 / 343 | 0 / 343 |
+| EAC_R | 459 / 1715 | 459 / 1715 | 459 / 1715 | 97 / 343 |
+| EAC_RG | 11 / 343 | 11 / 343 | 11 / 343 | 11 / 343 |
 
 Runtime ETC2_RGB compression is 53/1029 blocks exact in each quality; ETC2_RGBA8 is 0/603
 in each quality, in all four Android profiles. Runtime EAC counts and its CPU/GPU precision
-scope are recorded above. Import EAC/ETC2_RGBA1 still use diagnosed uncompressed storage. Native ETC uploads select
+scope are recorded above. Import EAC_R, EAC_RG and ETC2_RGBA1 now produce compressed blocks using
+Unbound's independent encoders (EAC imports upload decoded 11-bit UNorm16 GPU textures; ETC2_RGBA1
+imports upload decoded RGBA8 while retaining CPU blocks). Native ETC uploads select
 enabled device capabilities at upload time. Devices without ETC2 retain the prior BC7 fallback
 when BC is available, or decoded RGBA8 otherwise. Native hardware execution remains unverified.
 
@@ -574,7 +584,7 @@ residuals remain visible with the same comparator and tolerances.
 | DXT5 import filtering | WideNormal has one differing 2x1 mip block, 1/5592 import blocks. |
 | Runtime colour fitting | DXT1 differs in 2/353 blocks per quality; DXT5 differs in 7/628 Fast and 2/628 High. |
 | ISPC Fast ASTC | The format/quality tables retain each differing block, including visible Flat6 errors; ordinary-image Fast counts are also listed. |
-| ETC/EAC fitting and missing import formats | Independent approximate fitting remains counted; import EAC/ETC2_RGBA1 retain diagnosed fallbacks. Restricted encoder source stays outside scope. |
+| ETC/EAC fitting | Independent approximate fitting remains counted for ETC1/ETC2/ETC2_RGBA1/EAC_R/EAC_RG imports and runtime compression. Restricted encoder source stays outside scope. |
 | EAC GPU quantization | 45 of the 2048 channel values differ by one UNorm16 step; raw blocks and CPU bytes match. |
 | Native ETC/ASTC GPU execution | Feature/footprint and fallback controls pass; execution on supporting hardware remains unverified. |
 | Alpha8 GPU storage | Four bytes per texel remain necessary with the current view API; Unity-facing CPU data and wire packets retain one. |
