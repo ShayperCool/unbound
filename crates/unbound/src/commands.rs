@@ -125,6 +125,13 @@ fn open_in_editor_with_options(
             "imported {} new assets (their .meta files written)",
             imported.written.len()
         );
+        unbound_runtime::state::record_startup_new_metas(
+            imported
+                .written
+                .iter()
+                .map(|meta| meta.with_extension(""))
+                .collect(),
+        );
     }
     Ok(project)
 }
