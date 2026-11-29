@@ -431,6 +431,18 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         RecordSerState("matState/ser.same.gi", varSer, "LightmapFlags");
         RecordSerState("matState/ser.same.inst", varSer, "EnableInstancingVariants");
         RecordSerState("matState/ser.same.dsgi", varSer, "DoubleSidedGI");
+        // Set same rawRenderQueue as parent (-1 over -1, and 2500 over 2500)
+        varSer.RevertAllPropertyOverrides();
+        varSer.renderQueue = -1;
+        RecordSerState("matState/ser.sameRawNeg1.queue", varSer, "CustomRenderQueue");
+        baseMat.renderQueue = 2500;
+        varSer.RevertAllPropertyOverrides();
+        varSer.renderQueue = 2500;
+        RecordSerState("matState/ser.sameRaw2500.queue", varSer, "CustomRenderQueue");
+        baseMat.renderQueue = 2600;
+        Record("matState/ser.sameRaw2500.afterParentEdit", varSer.renderQueue);
+        baseMat.renderQueue = -1;
+
         // Set different values and mutate parent afterwards
         varSer.RevertAllPropertyOverrides();
         varSer.renderQueue = 2500;
@@ -476,11 +488,13 @@ public sealed class MaterialEditorProbe : MonoBehaviour
         Record("me/propNames.multiShader", CallPropNames(() => MaterialEditor.GetMaterialPropertyNames(new Object[] { matM1, matM2 })));
         Record("me/propNames.nonMat", CallPropNames(() => MaterialEditor.GetMaterialPropertyNames(new Object[] { notAMat })));
         Record("me/propNames.mixedNonMat", CallPropNames(() => MaterialEditor.GetMaterialPropertyNames(new Object[] { matM1, notAMat })));
+        Record("me/propNames.nonMatFirst", CallPropNames(() => MaterialEditor.GetMaterialPropertyNames(new Object[] { notAMat, matM1 })));
         Record("su/propNames.multiShader", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { new Object[] { matM1, matM2 } })));
         Record("su/propNames.empty", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { Array.Empty<Object>() })));
         Record("su/propNames.null", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { null })));
         Record("su/propNames.nonMat", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { new Object[] { notAMat } })));
         Record("su/propNames.mixedNonMat", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { new Object[] { matM1, notAMat } })));
+        Record("su/propNames.nonMatFirst", CallPropNames(() => (string[])suGetPropNames.Invoke(null, new object[] { new Object[] { notAMat, matM1 } })));
 
         var getTexType = typeof(MaterialEditor).GetMethod("GetTextureTypeFromDimension", BindingFlags.Static | BindingFlags.NonPublic);
         foreach (TextureDimension dim in new[] { TextureDimension.Unknown, TextureDimension.None, TextureDimension.Any, TextureDimension.Tex2D, TextureDimension.Tex3D, TextureDimension.Cube, TextureDimension.Tex2DArray, TextureDimension.CubeArray })

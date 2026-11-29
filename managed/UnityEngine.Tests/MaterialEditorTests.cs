@@ -668,22 +668,82 @@ Material:
             Assert.True(matUnres.GetShaderPassEnabled("ShadowCaster"));
             Assert.False(matUnres.allowLocking);
 
-            // Disabled pass edit alone is detected by SameAs and undone.
+            // Disabled pass edit alone is detected by SameAs (published in Undo.GetRecords) and undone.
+            var undoRecs = new List<string>();
+            var redoRecs = new List<string>();
             Undo.IncrementCurrentGroup();
-            Undo.RecordObject(mat, "Disable Pass");
+            Undo.RecordObject(mat, "Disable Pass Only");
             mat.SetShaderPassEnabled("ShadowCaster", false);
             Undo.FlushUndoRecordObjects();
+            Undo.GetRecords(undoRecs, redoRecs);
+            Assert.Contains("Disable Pass Only", undoRecs);
             Assert.False(mat.GetShaderPassEnabled("ShadowCaster"));
             Undo.PerformUndo();
             Assert.True(mat.GetShaderPassEnabled("ShadowCaster"));
 
-            // ElementBinding & FloatArray preserved across Undo.
+            // No-op disable+re-enable (or lock+unlock) on a fresh material must NOT trigger SameAs == false.
+            var freshMat = new Material(plain) { name = "FreshNoOpMat" };
+            var snapBefore = freshMat.CaptureUndoSnapshot();
+            freshMat.SetShaderPassEnabled("ShadowCaster", false);
+            freshMat.SetShaderPassEnabled("ShadowCaster", true);
+            freshMat.SetPropertyLock("_Val", true);
+            freshMat.SetPropertyLock("_Val", false);
+            Assert.True(snapBefore.SameAs(freshMat.CaptureUndoSnapshot()));
             Undo.IncrementCurrentGroup();
-            Undo.RecordObject(mat, "Edit Array");
+            Undo.RecordObject(freshMat, "NoOp Pass Toggle");
+            freshMat.SetShaderPassEnabled("ShadowCaster", false);
+            freshMat.SetShaderPassEnabled("ShadowCaster", true);
+            Undo.FlushUndoRecordObjects();
+            undoRecs.Clear();
+            redoRecs.Clear();
+            Undo.GetRecords(undoRecs, redoRecs);
+            Assert.DoesNotContain("NoOp Pass Toggle", undoRecs);
+
+            // Element / ElementBinding & FloatArray preserved across Undo.
+            int undeclId = Shader.PropertyToID("_UndeclaredRt");
+            mat.SetTexture(undeclId, rt, RenderTextureSubElement.Depth);
+            Assert.Null(mat.GetTexture(undeclId));
+            Undo.IncrementCurrentGroup();
+            Undo.RecordObject(mat, "Edit Array And Element");
             mat.SetFloatArray("_Arr", new[] { 9f, 10f });
+            mat.SetTexture(undeclId, rt);
+            Assert.False(mat.m_Textures[undeclId].ElementBinding);
+            Assert.Equal(RenderTextureSubElement.Default, mat.m_Textures[undeclId].Element);
             Undo.FlushUndoRecordObjects();
             Undo.PerformUndo();
             Assert.Equal(new[] { 1f, 2f }, mat.GetFloatArray("_Arr"));
+            Assert.Null(mat.GetTexture(undeclId));
+            Assert.True(mat.m_Textures.TryGetValue(undeclId, out var restoredSlot));
+            Assert.Same(rt, restoredSlot.Texture);
+            Assert.Equal(RenderTextureSubElement.Depth, restoredSlot.Element);
+            Assert.True(restoredSlot.ElementBinding);
+
+            // m_Sheet restored across shader-switch Undo (does not retain switched shader's extra properties).
+            var sheetMat = new Material(shaderA) { name = "SheetUndoMat" };
+            Assert.Empty(sheetMat.SheetNames(Material.SheetKind.Colors));
+            Undo.IncrementCurrentGroup();
+            Undo.RecordObject(sheetMat, "Switch Shader For Sheet");
+            sheetMat.shader = plain;
+            Assert.Contains(Shader.PropertyToID("_Color"), sheetMat.SheetNames(Material.SheetKind.Colors));
+            Undo.FlushUndoRecordObjects();
+            Undo.PerformUndo();
+            Assert.Equal("Tests/MECustomA", sheetMat.shader.name);
+            Assert.Empty(sheetMat.SheetNames(Material.SheetKind.Colors));
+
+            // EditorMaterialUtility.Set drains lazy ImportedTextures before enforcing mutual exclusion.
+            var impShader = ShaderUtil.CreateShaderAsset(PlainShaderSrc, false);
+            var texMeta = new Texture2D(2, 2) { name = "MetaTex" };
+            var texOverride = new Texture2D(2, 2) { name = "OverrideTex" };
+            impShader.m_NonModifiableTextures["_MainTex"] = texMeta;
+            EditorMaterialUtility.SetShaderDefaults(impShader, new[] { "_MainTex" }, new Texture[] { texOverride });
+            Assert.Same(texOverride, EditorMaterialUtility.GetShaderDefaultTexture(impShader, "_MainTex"));
+            Assert.Null(impShader.NonModifiableTexture("_MainTex"));
+            // Also verify lazy m_ImporterTextures list is drained by SetShaderDefaults before adding.
+            var impShader2 = ShaderUtil.CreateShaderAsset(PlainShaderSrc, false);
+            impShader2.m_ImporterTextures = new List<(string, ObjectRef, bool)> { ("_MainTex", default, true) };
+            EditorMaterialUtility.SetShaderDefaults(impShader2, new[] { "_MainTex" }, new Texture[] { texOverride });
+            Assert.Null(impShader2.m_ImporterTextures);
+            Assert.Same(texOverride, EditorMaterialUtility.GetShaderDefaultTexture(impShader2, "_MainTex"));
 
             // 2. Loaded variant with m_ModifiedSerializedProperties: 16 marks CustomRenderQueue overridden.
             var parentMat = new Material(plain) { name = "ParentMat" };
@@ -775,9 +835,9 @@ Material:
             string[] expectedIgnored =
             {
                 "EditorGUIUtility.SetBoldDefaultFont",
-                "MaterialEditor.GetPropertyHeight",
-                "MaterialEditor.ApplyMaterialPropertyDrawers",
-                "MaterialEditor.BeginAnimatedCheck",
+                "UnityEditor.MaterialEditor.GetPropertyHeight.MaterialPropertyDrawer",
+                "UnityEditor.MaterialEditor.ApplyMaterialPropertyDrawers.MaterialPropertyDrawer",
+                "UnityEditor.MaterialEditor.BeginAnimatedCheck.AnimationMode",
                 "MaterialProperty.EndProperty context menu",
                 "MaterialProperty.EndProperty lock action",
             };

@@ -415,6 +415,7 @@ namespace UnityEditor
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             if (names == null || textures == null) return;
             if (names.Length != textures.Length) throw new ArgumentException("The names and textures arrays must have the same length.");
+            shader.ImportedTextures();
             var into = nonModifiable ? shader.m_NonModifiableTextures : shader.m_DefaultTextures;
             var other = nonModifiable ? shader.m_DefaultTextures : shader.m_NonModifiableTextures;
             for (int i = 0; i < names.Length; i++)

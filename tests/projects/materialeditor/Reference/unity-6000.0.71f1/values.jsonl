@@ -50,6 +50,9 @@
 {"k":"matState/ser.same.gi","v":"False,False,False"}
 {"k":"matState/ser.same.inst","v":"False,False,False"}
 {"k":"matState/ser.same.dsgi","v":"False,False,False"}
+{"k":"matState/ser.sameRawNeg1.queue","v":"False,False,False"}
+{"k":"matState/ser.sameRaw2500.queue","v":"False,False,False"}
+{"k":"matState/ser.sameRaw2500.afterParentEdit","v":2600}
 {"k":"matState/ser.afterParentEdit.queue","v":2500}
 {"k":"matState/ser.afterParentEdit.gi","v":1}
 {"k":"matState/ser.afterParentEdit.inst","v":true}
@@ -65,11 +68,13 @@
 {"k":"me/propNames.multiShader","v":"ok:_Common,_Only1"}
 {"k":"me/propNames.nonMat","v":"ok:"}
 {"k":"me/propNames.mixedNonMat","v":"ok:_Common,_Only1"}
+{"k":"me/propNames.nonMatFirst","v":"ok:"}
 {"k":"su/propNames.multiShader","v":"ok:_Common,_Only1"}
 {"k":"su/propNames.empty","v":"ok:"}
 {"k":"su/propNames.null","v":"ok:"}
 {"k":"su/propNames.nonMat","v":"ok:"}
 {"k":"su/propNames.mixedNonMat","v":"ok:_Common,_Only1"}
+{"k":"su/propNames.nonMatFirst","v":"ok:"}
 {"k":"me/texType.Unknown","v":"<null>"}
 {"k":"me/texType.None","v":"<null>"}
 {"k":"me/texType.Any","v":"Texture"}
