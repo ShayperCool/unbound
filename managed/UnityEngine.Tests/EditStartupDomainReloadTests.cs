@@ -190,6 +190,7 @@ namespace UnityEngine.Tests
                 GameDomain.ImageFilter = prevFilter;
                 ProjectInfo.ProjectPath = prevProject;
                 ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                UnityEditor.MPE.ChannelService.CloseChannel("q861-test");
                 SessionState.EraseString("q861.reload.test");
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
