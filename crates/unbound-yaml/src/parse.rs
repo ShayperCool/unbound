@@ -370,14 +370,19 @@ impl<'a> Parser<'a> {
     ) {
         let physical = self.tag_manager_lines.as_ref().unwrap();
         let first = &physical[self.pos - 1][column..];
-        let initial =
-            compact_rendering_field(first, self.is_compact_rendering_child(self.pos, column));
-        if initial == CompactField::EndsBody {
-            self.discard_tag_manager_body();
+        let mut value = if let Some(tail) = compact_flow_quote_tail(first) {
             items.push(Value::Null);
-            return;
-        }
-        let mut value = (initial == CompactField::Literal).then(|| first.to_owned());
+            Some(tail.to_owned())
+        } else {
+            let initial =
+                compact_rendering_field(first, self.is_compact_rendering_child(self.pos, column));
+            if initial == CompactField::EndsBody {
+                self.discard_tag_manager_body();
+                items.push(Value::Null);
+                return;
+            }
+            (initial == CompactField::Literal).then(|| first.to_owned())
+        };
         let mut after_blank = false;
         let mut extra_slot = false;
         while let Some(next) = self.lines.get(self.pos) {
@@ -403,7 +408,7 @@ impl<'a> Parser<'a> {
                 // slot is empty. Consume its physical lines without parsing it as a name.
                 match compact_rendering_field(
                     token,
-                    self.is_compact_rendering_child(self.pos + 1, column),
+                    self.is_compact_rendering_child(self.pos + 1, next.indent),
                 ) {
                     CompactField::EndsBody => {
                         value = None;
@@ -445,12 +450,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn is_compact_rendering_child(&self, pos: usize, column: usize) -> bool {
+    fn is_compact_rendering_child(&self, pos: usize, min_indent: usize) -> bool {
+        let physical = self.tag_manager_lines.as_ref().unwrap();
         self.lines.get(pos).is_some_and(|child| {
-            let token = child.text.trim_start_matches([' ', '\t']);
-            child.indent >= column
+            let text = &physical[pos][child.indent..];
+            let token = text.trim_start_matches([' ', '\t']);
+            child.indent >= min_indent
                 && !token.starts_with('#')
-                && (child.is_seq_item()
+                && (text == "-"
+                    || text.starts_with("- ")
                     || compact_rendering_field(token, true) == CompactField::Structured)
         })
     }
@@ -752,6 +760,9 @@ fn compact_rendering_field(text: &str, has_child: bool) -> CompactField {
     let Some(mut separator) = plain_key_end(text, true) else {
         return CompactField::Literal;
     };
+    if compact_flow_quote_tail(text).is_some() {
+        return CompactField::EndsBody;
+    }
     let bytes = text.as_bytes();
     if matches!(bytes[0], b'\'' | b'"') {
         // Once the line has a mapping delimiter, a quoted key must end against its colon.
@@ -774,6 +785,60 @@ fn compact_rendering_field(text: &str, has_child: bool) -> CompactField {
         return CompactField::EndsBody;
     }
     CompactField::Structured
+}
+
+// After a mapping delimiter, the last quoted value can leave its closing flow text as a
+// separate token. A later flow entry keeps the quote inside the collection.
+fn compact_flow_quote_tail(text: &str) -> Option<&str> {
+    let flow = text
+        .strip_prefix("- ")
+        .unwrap_or(text)
+        .trim_start_matches([' ', '\t']);
+    if !flow.starts_with(['[', '{']) {
+        return None;
+    }
+    let separator = plain_key_end(flow, true)?;
+    let bytes = flow.as_bytes();
+    let mut depth = 0;
+    let mut scalar_start = true;
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'[' | b'{' => {
+                depth += 1;
+                scalar_start = true;
+            }
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+                scalar_start = false;
+            }
+            b',' | b':' => scalar_start = true,
+            b'\'' | b'"' if scalar_start => {
+                let end = quoted_token_end(bytes, at + 1, byte, false)?;
+                let tail = flow[end..].trim_start_matches([' ', '\t']);
+                if at > separator
+                    && !tail.starts_with(':')
+                    && let Some(boundary) = tail.find([',', ']', '}'])
+                    && (tail.as_bytes()[boundary] != b','
+                        || tail[boundary + 1..]
+                            .trim_start_matches([' ', '\t'])
+                            .starts_with([']', '}']))
+                {
+                    return Some(tail);
+                }
+                at = end;
+                scalar_start = false;
+                continue;
+            }
+            b' ' | b'\t' => {}
+            _ => scalar_start = false,
+        }
+        at += 1;
+    }
+    None
 }
 
 // Count structural delimiters in a tabbed block header and detect an absent final value.

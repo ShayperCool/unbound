@@ -730,8 +730,28 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
             &[None, Some("Tail")],
             true,
         ),
+        ("First\n      Key:\n    Child: Value\n", &[None], false),
+        ("First\n    Key:\n      Child:\u{a0}\n", &[None], false),
+        (
+            "First\n      Key:\n      Child: Value\n",
+            &[None, Some("Tail")],
+            true,
+        ),
         ("First\n    Key: \"Value\":\n", &[None, Some("Tail")], true),
         ("First\n    {Key: Value}\n", &[None, Some("Tail")], true),
+        ("First\n    {Key: \"Value: Next\"}\n", &[None], false),
+        ("First\n    {Key: \"Value\",}\n", &[None], false),
+        (
+            "First\n    {Key: \"Value: Next\", Other: Plain}\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        (
+            "{Key: \"Value: Next\"}\n",
+            &[None, Some("}"), Some("Tail")],
+            true,
+        ),
+        ("{Key:\"Value: Next\"}\n", &[None, Some("Tail")], true),
         ("First\n    {}\n", &[Some("- First {}"), Some("Tail")], true),
         ("First\n    \"\\uD800\": Value\n", &[None], false),
         (
