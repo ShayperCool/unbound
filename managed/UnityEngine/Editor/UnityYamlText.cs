@@ -708,12 +708,14 @@ namespace Unbound.Runtime
         static YText ParseSeq(List<Line> lines, ref int at, int indent, bool tagManagerScalars, TagManagerArray array = TagManagerArray.None)
         {
             var seq = YText.Seq();
-            while (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text))
+            bool resumeOutdented = false;
+            while (at < lines.Count && (lines[at].Indent == indent || resumeOutdented) && IsItem(lines[at].Text))
             {
-                var text = lines[at].Text;
-                at++;
+                resumeOutdented = false;
+                var line = lines[at++];
+                var text = line.Text;
                 var rest = text.Length > 2 ? text.Substring(2) : "";
-                int itemIndent = indent + 2;
+                int itemIndent = line.Indent + 2;
                 if (tagManagerScalars)
                 {
                     var trimmed = rest.TrimStart(' ');
@@ -747,8 +749,12 @@ namespace Unbound.Runtime
                 {
                     if (terminal)
                         DiscardTagManagerBody(lines, ref at);
-                    else if (DiscardTabbedBlockBody(lines, ref at, indent))
-                        slots++;
+                    else
+                    {
+                        var boundary = DiscardTabbedBlockBody(lines, ref at, indent);
+                        if (boundary == TabbedBlockEnd.EmptySlot) slots++;
+                        resumeOutdented = boundary == TabbedBlockEnd.OutdentedItem;
+                    }
                     for (int i = 0; i < slots; i++)
                         seq.Items.Add(YText.Scalar(""));
                     continue;
@@ -804,7 +810,8 @@ namespace Unbound.Runtime
                     at = closing + 1;
                 }
             }
-            return hasTab;
+            terminal |= !hasTab;
+            return true;
         }
 
         static void DiscardTagManagerBody(List<Line> lines, ref int at)
@@ -813,8 +820,9 @@ namespace Unbound.Runtime
                 at++;
         }
 
-        // Return whether a shallow whitespace boundary contributes an additional empty slot.
-        static bool DiscardTabbedBlockBody(List<Line> lines, ref int at, int indent)
+        enum TabbedBlockEnd { NextLine, EmptySlot, OutdentedItem }
+
+        static TabbedBlockEnd DiscardTabbedBlockBody(List<Line> lines, ref int at, int indent)
         {
             int? bodyIndent = null;
             while (at < lines.Count)
@@ -829,16 +837,18 @@ namespace Unbound.Runtime
                         at++;
                         continue;
                     }
+                    if (line.Indent > indent && IsItem(line.Text))
+                        return TabbedBlockEnd.OutdentedItem;
                     if (line.Indent <= indent && !text.IsEmpty && text[0] != '#'
                         && (DocumentMarker(line) || IsItem(line.Text) || KeyEnd(line.Text, tagManager: true) >= 0))
-                        return false;
+                        return TabbedBlockEnd.NextLine;
                 }
                 bool blankSlot = line.EmptyLinesBefore > 0
                     || (!line.UnterminatedLine && line.Text.AsSpan().Trim(' ').IsEmpty);
                 DiscardTagManagerBody(lines, ref at);
-                return blankSlot;
+                return blankSlot ? TabbedBlockEnd.EmptySlot : TabbedBlockEnd.NextLine;
             }
-            return lines[^1].TrailingBlankLine;
+            return lines[^1].TrailingBlankLine ? TabbedBlockEnd.EmptySlot : TabbedBlockEnd.NextLine;
         }
 
         static YText ReadValue(string raw, List<Line> lines, ref int at, int indent, bool tagManagerScalars, out string tail)
