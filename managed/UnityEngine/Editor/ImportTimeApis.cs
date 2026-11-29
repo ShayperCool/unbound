@@ -140,12 +140,15 @@ namespace UnityEditor.Presets
 
         internal const string DefaultPresetsNotice = "PresetManager default presets";
 
-        /// <summary>The settings file was read: says when it sets default presets, which Unbound
-        /// does not apply, in the layout of serializedVersion 2 (<c>m_DefaultPresets</c>) or the one
-        /// before (<c>m_DefaultList</c>, which projects of this release still hold).</summary>
+        /// <summary>The settings file was read: on the measured release family v2
+        /// <c>m_DefaultPresets</c> are applied to new imports and objects, while legacy v1
+        /// <c>m_DefaultList</c> (and any default presets on unmeasured release families) are not
+        /// applied and keep the notice.</summary>
         internal static void Loaded(Unbound.Runtime.YText body)
         {
-            if (Sets(body?.Get("m_DefaultPresets")) || Sets(body?.Get("m_DefaultList")))
+            bool hasV2 = Sets(body?.Get("m_DefaultPresets"));
+            bool hasV1 = Sets(body?.Get("m_DefaultList"));
+            if (!Unbound.Runtime.Compat.EditorTitlebarMeasured ? (hasV2 || hasV1) : (hasV1 && !hasV2))
                 Unbound.Runtime.Stubs.Ignored(DefaultPresetsNotice, "are not applied to new imports or objects yet");
         }
 

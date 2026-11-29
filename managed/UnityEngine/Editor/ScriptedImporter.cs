@@ -28,8 +28,10 @@ namespace UnityEditor
 
         public string assetPath { get { CheckImporterState("get_assetPath"); return NormalizeString(m_AssetPath); } }
 
-        [Unbound.EditorFaithful("every asset has its .meta once the Editor imported it")]
-        public bool importSettingsMissing { get { CheckImporterState("get_importSettingsMissing"); return false; } }
+        internal bool m_ImportSettingsMissing;
+
+        [Unbound.EditorFaithful("true while OnPreprocessAsset runs for a newly created .meta, false afterwards")]
+        public bool importSettingsMissing { get { CheckImporterState("get_importSettingsMissing"); return m_ImportSettingsMissing; } }
 
         string m_UserData = "", m_AssetBundleName = "", m_AssetBundleVariant = "";
         public string userData
@@ -746,8 +748,9 @@ namespace Unbound.Runtime
                 // first.import, first.post: a PSD importer's sprite postprocessors load the PSD).
                 using (AssetDatabaseRuntime.ImportCallbacks(info.Guid))
                 {
-                    AssetPostprocessorHooks.Run(UnityEditor.AssetPostprocessing.Hooks("OnPreprocessAsset"),
-                        new ImportSession(info.Path, ctx, importer), Array.Empty<object>());
+                    if (!UnityEditor.AssetPostprocessing.Preprocessed(info.Path))
+                        AssetPostprocessorHooks.Run(UnityEditor.AssetPostprocessing.Hooks("OnPreprocessAsset"),
+                            new ImportSession(info.Path, ctx, importer), Array.Empty<object>());
                     importer.OnImportAsset(ctx);
                 }
             }

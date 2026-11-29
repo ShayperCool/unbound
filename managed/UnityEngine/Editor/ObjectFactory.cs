@@ -83,6 +83,7 @@ namespace UnityEditor
             else if (!s_EngineDefaults.Contains(type.FullName) && type.GetConstructor(Type.EmptyTypes) != null) made = (Object)Activator.CreateInstance(type);
             else throw new NotSupportedException("Unbound: ObjectFactory.CreateInstance cannot make a default " + type.FullName + " as the Editor does yet");
             made.name = "";
+            UnityEditor.Presets.Preset.ApplyDefaultPresets(made);
             return made;
         }
 
@@ -109,7 +110,7 @@ namespace UnityEditor
             if (duplicate != Unbound.Runtime.ComponentFactory.DuplicateKind.None)
                 throw new ArgumentException(Unbound.Runtime.ComponentFactory.DuplicateMessage(gameObject, type, duplicate, existing));
             var before = new HashSet<Component>(gameObject.GetComponents<Component>());
-            var component = gameObject.AddComponent(type);
+            var component = Unbound.Runtime.ComponentFactory.Add(gameObject, type, UnityEditor.Presets.Preset.ApplyDefaultPresets);
             foreach (var added in gameObject.GetComponents<Component>())
             {
                 if (before.Contains(added)) continue;
@@ -150,6 +151,7 @@ namespace UnityEditor
         static GameObject CreateDefaultGameObject(string name)
         {
             var gameObject = new GameObject(name ?? "");
+            UnityEditor.Presets.Preset.ApplyDefaultPresets(gameObject.transform);
             Undo.RegisterCreatedObjectUndo(gameObject, "Create " + gameObject.name);
             componentWasAdded?.Invoke(gameObject.transform);
             return gameObject;
