@@ -325,12 +325,14 @@ fn tag_manager_recovers_discarded_lists_at_the_measured_boundary() {
         ("tags:  \n  # note before tags\n  - Ordinary", false),
     ] {
         let text = format!(
-            "--- !u!78 &1\nTagManager:\n  {tag_field}\n  m_RenderingLayers: [Default, ~]\n"
+            "--- !u!78 &1\nTagManager:\n  {tag_field}\n\n  m_RenderingLayers: [Default, ~]\n\n\
+             --- !u!78 &2\nTagManager:\n  tags: [Following]\n"
         );
         let documents = super::parse_documents_with(&text, true).unwrap();
         let body = &documents[0].body;
         assert!(body.get("tags").unwrap().as_seq().unwrap().is_empty());
         assert_eq!(body.get("m_RenderingLayers").is_some(), retains_rendering);
+        assert_eq!(documents[1].body.get("tags").unwrap().as_seq().unwrap()[0].as_str(), Some("Following"));
     }
 }
 
