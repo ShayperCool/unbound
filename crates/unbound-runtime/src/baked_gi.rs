@@ -373,6 +373,15 @@ pub(crate) struct LightData {
     pub(crate) range: f32,
     /// Spot Angle, in degrees.
     pub(crate) spot_angle: f32,
+    /// Inner Spot Angle, in degrees (for AnalyticAndInnerAngle).
+    #[serde(default)]
+    pub(crate) inner_spot_angle: f32,
+    /// Distance falloff: 0 legacy LUT, 1 URP InverseSquared.
+    #[serde(default)]
+    pub(crate) falloff: u8,
+    /// Spot angular falloff: 0 legacy LUT, 1 AnalyticAndInnerAngle.
+    #[serde(default)]
+    pub(crate) angular_falloff: u8,
     pub(crate) casts_shadows: bool,
     /// Its Baked Shadow Radius (point, spot) or Angle in radians (directional) where its
     /// shadows are soft, else 0.
@@ -435,6 +444,17 @@ impl LightData {
             ],
             range: self.range,
             cone_angle: self.spot_angle.to_radians(),
+            inner_cone_angle: self.inner_spot_angle.to_radians(),
+            falloff: match self.falloff {
+                0 => unbound_gi::baked::light::Falloff::Legacy,
+                1 => unbound_gi::baked::light::Falloff::InverseSquared,
+                other => anyhow::bail!("'{}': a light of falloff {other}", self.name),
+            },
+            angular_falloff: match self.angular_falloff {
+                0 => unbound_gi::baked::light::AngularFalloff::Lut,
+                1 => unbound_gi::baked::light::AngularFalloff::AnalyticAndInnerAngle,
+                other => anyhow::bail!("'{}': a light of angular falloff {other}", self.name),
+            },
             casts_shadows: self.casts_shadows,
             shadow_size: self.shadow_size,
             // And its up axis.
@@ -1775,7 +1795,7 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
 /// coefficients (of its direct light `lit` and its indirect light `bounced`; each group's
 /// Remove Ringing), the probes' occlusion entries where the Lighting Mode has them; and what
 /// of it is not measured: probes within 5 cm of each other, a group without Remove Ringing,
-/// more than one mixed light in the occlusion.
+/// more than four mixed lights in the occlusion.
 fn light_probes_data(
     points: &[Vec<[f32; 3]>],
     groups: &[&ProbeGroupData],
@@ -1808,8 +1828,8 @@ fn light_probes_data(
         Some("light probes within 5 cm of each other")
     } else if groups.iter().any(|g| !g.dering) {
         Some("a Light Probe Group without Remove Ringing")
-    } else if occlusion.is_some() && occluding > 1 {
-        Some("the probes' occlusion of more than one mixed light")
+    } else if occlusion.is_some() && occluding > 4 {
+        Some("the probes' occlusion of more than four mixed lights")
     } else {
         None
     };
@@ -2344,13 +2364,13 @@ mod tests {
             reply["unmeasured"],
             "a Light Probe Group without Remove Ringing"
         );
-        let reply = light_probes_data(&points, &[&a, &b], &light, &light, Some(Vec::new()), 2, 1.0);
+        let reply = light_probes_data(&points, &[&a, &b], &light, &light, Some(Vec::new()), 5, 1.0);
         assert_eq!(
             reply["unmeasured"],
-            "the probes' occlusion of more than one mixed light"
+            "the probes' occlusion of more than four mixed lights"
         );
-        // One mixed light's occlusion is measured.
-        let reply = light_probes_data(&points, &[&a, &b], &light, &light, Some(Vec::new()), 1, 1.0);
+        // Up to four mixed lights' occlusion is measured.
+        let reply = light_probes_data(&points, &[&a, &b], &light, &light, Some(Vec::new()), 3, 1.0);
         assert!(reply["unmeasured"].is_null());
     }
 

@@ -28,6 +28,28 @@ pub enum Mode {
     Baked,
 }
 
+/// Distance attenuation of a point or spot light.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Falloff {
+    /// Built-in render pipeline LUT falloff (tests/projects/bakedbuffers).
+    #[default]
+    Legacy,
+    /// URP smooth-windowed inverse-squared falloff: `(1 - (d/R)^4)^2 / max(d^2, 1e-4)`
+    /// (matches the Unity 6000.0.71f1 Editor, tests/projects/urpbake `UrpPoint`, `UrpSpot`).
+    InverseSquared,
+}
+
+/// Spot cone angular attenuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AngularFalloff {
+    /// Built-in render pipeline LUT cone falloff (tests/projects/bakedbuffers).
+    #[default]
+    Lut,
+    /// URP analytic inner/outer cone falloff: `clamp((cosA - cosOuter) / (cosInner - cosOuter), 0, 1)^2`
+    /// (matches the Unity 6000.0.71f1 Editor, tests/projects/urpbake `UrpSpot`).
+    AnalyticAndInnerAngle,
+}
+
 /// A light's cookie as the bake takes it: its alpha, one byte a texel, rows from its bottom,
 /// slice after slice (a point light's six cube faces: +x, -x, +y, -y, +z, -z).
 #[derive(Debug)]
@@ -84,6 +106,12 @@ pub struct Light {
     pub range: f32,
     /// A spot light's whole cone angle, in radians.
     pub cone_angle: f32,
+    /// A spot light's inner cone angle, in radians (used by `AngularFalloff::AnalyticAndInnerAngle`).
+    pub inner_cone_angle: f32,
+    /// Distance attenuation curve of a point or spot light.
+    pub falloff: Falloff,
+    /// Angular attenuation curve of a spot light.
+    pub angular_falloff: AngularFalloff,
     pub casts_shadows: bool,
     /// Where its baked shadows are soft: its Baked Shadow Radius (a point or spot light) or
     /// Angle in radians (a directional light); 0 where they are hard.
@@ -117,6 +145,24 @@ fn legacy_falloff(distance: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// URP smooth-windowed inverse-squared distance attenuation evaluated through the 1024-sample
+/// LUT matching the Unity 6000.0.71f1 Editor's Progressive CPU lightmapper
+/// (tests/projects/urpbake `UrpPoint`, `UrpSpot`).
+fn inverse_squared_lut(u: f32, range: f32) -> f32 {
+    let index = u * FALLOFF_SAMPLES as f32;
+    let low = (index as usize).min(FALLOFF_SAMPLES - 1);
+    let high = (index as usize + 1).min(FALLOFF_SAMPLES - 1);
+    let fraction = index - low as f32;
+    let eval = |k: usize| -> f32 {
+        let x = k as f32 / (FALLOFF_SAMPLES - 1) as f32;
+        let x2 = x * x;
+        let w = (1.0 - x2 * x2).clamp(0.0, 1.0);
+        let d = x * range;
+        (w * w) / (d * d).max(1e-4)
+    };
+    (1.0 - fraction) * eval(low) + fraction * eval(high)
 }
 
 /// The built-in pipeline's spot attenuation from the cone's edge (0) to its axis (1), in 255ths:
@@ -561,7 +607,10 @@ impl Light {
             return None;
         }
         if distance < AT_THE_LIGHT {
-            let at = tables.falloff(0.0);
+            let at = match self.falloff {
+                Falloff::Legacy => tables.falloff(0.0),
+                Falloff::InverseSquared => 1.0 / 1e-4,
+            };
             return Some(Arriving {
                 color: color.map(|c| c * at),
                 direction: [0.0; 3],
@@ -573,7 +622,11 @@ impl Light {
         if !(facing > 0.0) {
             return None;
         }
-        let mut scale = facing * tables.falloff(distance / self.range);
+        let dist_atten = match self.falloff {
+            Falloff::Legacy => tables.falloff(distance / self.range),
+            Falloff::InverseSquared => inverse_squared_lut(distance / self.range, self.range),
+        };
+        let mut scale = facing * dist_atten;
         if self.kind == Kind::Spot {
             let cone = (self.cone_angle * 0.5).cos();
             let along = dot(direction, self.forward.map(|v| -v));
@@ -581,10 +634,27 @@ impl Light {
                 // A cookie takes the cone's falloff's place: its square spans the cone.
                 scale *= self.spot_cookie(cookie, direction, along, cone)?;
             } else {
-                if !(along >= cone) {
-                    return None;
+                match self.angular_falloff {
+                    AngularFalloff::Lut => {
+                        if !(along >= cone) {
+                            return None;
+                        }
+                        scale *= tables.cone((along - cone) / (1.0 - cone));
+                    }
+                    AngularFalloff::AnalyticAndInnerAngle => {
+                        if !(along > cone) {
+                            return None;
+                        }
+                        let inner_cos = (self.inner_cone_angle * 0.5).cos();
+                        let denom = inner_cos - cone;
+                        let t = if denom > 1e-6 {
+                            ((along - cone) / denom).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        scale *= t * t;
+                    }
                 }
-                scale *= tables.cone((along - cone) / (1.0 - cone));
             }
         } else if let Some(cookie) = &self.cookie {
             scale *= self.point_cookie(cookie, to_light.map(|v| -v));
@@ -614,6 +684,9 @@ mod tests {
             right: [1.0, 0.0, 0.0],
             range: 10.0,
             cone_angle: 1.0,
+            inner_cone_angle: 0.0,
+            falloff: Falloff::Legacy,
+            angular_falloff: AngularFalloff::Lut,
             casts_shadows: true,
             shadow_size: 0.0,
             up: [0.0, 0.0, 1.0],
@@ -745,7 +818,10 @@ mod tests {
         let at = spot.arriving_around(&tables, [1.0; 3], below).unwrap();
         assert!(lit.color[0] > 0.0 && at.color[0] > 0.0);
         // At right angles to its axis (level with it): no light, not a number.
-        assert!(spot.arriving_around(&tables, [1.0; 3], [2.0, 2.0, 0.0]).is_none());
+        assert!(
+            spot.arriving_around(&tables, [1.0; 3], [2.0, 2.0, 0.0])
+                .is_none()
+        );
         // Beyond the square: dark.
         assert!(
             spot.arriving_around(&tables, [1.0; 3], [2.5, 0.0, 0.0])
@@ -815,5 +891,71 @@ mod tests {
                 "{point:?}"
             );
         }
+    }
+
+    #[test]
+    fn urp_inverse_squared_and_analytic_inner_angle_falloff() {
+        let tables = Tables::new();
+        let mut pt = light(Kind::Point);
+        pt.falloff = Falloff::InverseSquared;
+        pt.range = 5.5;
+        pt.position = [0.0, 2.0, 0.0];
+        // At distance 2.0 straight below: 1024-sample LUT of (1 - (d/R)^4)^2 / max(d^2, 1e-4).
+        let a = pt
+            .arriving(&tables, [1.0; 3], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .unwrap();
+        let expected = inverse_squared_lut(2.0 / 5.5, 5.5);
+        assert!(
+            near(a.color[0], expected),
+            "got {}, expected {expected}",
+            a.color[0]
+        );
+        // LUT evaluation matches analytic within ~0.25% (1024/1023 indexing).
+        let u = 2.0f32 / 5.5;
+        let analytic = (1.0 - u.powi(4)).powi(2) / 4.0;
+        assert!((a.color[0] - analytic).abs() / analytic < 0.003);
+        // Beyond range: none.
+        assert!(
+            pt.arriving(&tables, [1.0; 3], [6.0, 2.0, 0.0], [-1.0, 0.0, 0.0])
+                .is_none()
+        );
+
+        // Spot light with AnalyticAndInnerAngle: 64° outer, 24° inner.
+        let mut spot = light(Kind::Spot);
+        spot.falloff = Falloff::InverseSquared;
+        spot.angular_falloff = AngularFalloff::AnalyticAndInnerAngle;
+        spot.cone_angle = 64f32.to_radians();
+        spot.inner_cone_angle = 24f32.to_radians();
+        spot.range = 7.0;
+        spot.position = [0.0, 2.0, 0.0];
+        spot.forward = [0.0, -1.0, 0.0];
+        // Inside inner cone (0°): angular factor = 1.0.
+        let center = spot
+            .arriving(&tables, [1.0; 3], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .unwrap();
+        assert!(near(center.color[0], inverse_squared_lut(2.0 / 7.0, 7.0)));
+        // Mid-penumbra (22° off axis): t = (cos 22° - cos 32°) / (cos 12° - cos 32°), factor = t^2.
+        let x = 2.0 * 22f32.to_radians().tan();
+        let mid = spot
+            .arriving(&tables, [1.0; 3], [x, 0.0, 0.0], [0.0, 1.0, 0.0])
+            .unwrap();
+        let d2 = 4.0 + x * x;
+        let dist = d2.sqrt();
+        let cos_a = 2.0 / dist;
+        let cos_o = 32f32.to_radians().cos();
+        let cos_i = 12f32.to_radians().cos();
+        let t = ((cos_a - cos_o) / (cos_i - cos_o)).clamp(0.0, 1.0);
+        let exp_mid = cos_a * inverse_squared_lut(dist / 7.0, 7.0) * t * t;
+        assert!(
+            near(mid.color[0], exp_mid),
+            "got {}, expected {exp_mid}",
+            mid.color[0]
+        );
+        // Outside outer cone (35°): none.
+        let x_out = 2.0 * 35f32.to_radians().tan();
+        assert!(
+            spot.arriving(&tables, [1.0; 3], [x_out, 0.0, 0.0], [0.0, 1.0, 0.0])
+                .is_none()
+        );
     }
 }

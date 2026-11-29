@@ -1,0 +1,9 @@
+bakeStarted
+lightingDataUpdated
+bakeCompleted
+bake True
+wrote Assets/Scenes/UrpSubtractive.meta
+wrote Assets/Scenes/UrpSubtractive/LightingData.asset
+wrote Assets/Scenes/UrpSubtractive/LightingData.asset.meta
+wrote Assets/Scenes/UrpSubtractive/Lightmap-0_comp_light.exr
+wrote Assets/Scenes/UrpSubtractive/Lightmap-0_comp_light.exr.meta

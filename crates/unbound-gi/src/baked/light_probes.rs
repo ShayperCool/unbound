@@ -382,22 +382,48 @@ pub struct Occlusion {
     pub occlusion: [f32; 4],
 }
 
-/// The mixed lights a probe's occlusion lists: those with a shadowmask channel, the first four
-/// in the bake's order (their places in it and their channels).
+/// The mixed lights that take part in probe occlusion: those with a shadowmask channel
+/// (their places in the bake's order and their channels).
 pub fn occluding_lights(lights: &[Light], channels: &[Option<u8>]) -> Vec<(usize, u8)> {
     lights
         .iter()
         .zip(channels)
         .enumerate()
         .filter_map(|(i, (l, c))| (l.mode == Mode::Mixed).then_some((i, (*c)?)))
-        .take(4)
         .collect()
 }
 
-/// Each probe's occlusion entry: of each of [`occluding_lights`], 1 where its light reaches the
-/// probe (within its range and a spot light's cone) unshadowed, else 0. (Measured with one
-/// mixed spot light, its probes unshadowed: tests/projects/bakedbuffers `ProbesMore`,
-/// `ProbesSky*`; a shadowed probe and several lights are not measured.)
+/// How strongly a mixed light ranks for a probe at `p`, or `None` when a non-directional light's
+/// range does not reach `p` (directional lights always reach; point and spot lights are attenuated
+/// by `1 / (1 + 25 * d^2 / range^2)` times luminance `0.30 R + 0.59 G + 0.11 B`, matching the
+/// Unity 6000.0.71f1 Editor, tests/projects/urpbake `UrpShadowmask`, `UrpSubtractive`).
+fn occlusion_importance(light: &Light, p: [f32; 3]) -> Option<f32> {
+    let luminance = 0.30f32 * light.color[0] + 0.59f32 * light.color[1] + 0.11f32 * light.color[2];
+    if light.kind == super::light::Kind::Directional {
+        return Some(luminance);
+    }
+    let dx = light.position[0] - p[0];
+    let dy = light.position[1] - p[1];
+    let dz = light.position[2] - p[2];
+    let d2 = dx * dx + dy * dy + dz * dz;
+    let r2 = light.range * light.range;
+    if d2 > r2 {
+        return None;
+    }
+    let atten = if r2 > 0.0 {
+        1.0 / (1.0 + (25.0 / r2) * d2)
+    } else {
+        1.0
+    };
+    Some(luminance * atten)
+}
+
+/// Each probe's occlusion entry: up to four mixed lights from [`occluding_lights`] whose range
+/// reaches the probe, ranked per probe by [`occlusion_importance`] (descending; bake order on
+/// ties), with occlusion 1 where the light reaches the probe unshadowed (within its cone) else 0
+/// (or the fraction of unshadowed samples for a soft light). Measured for up to three mixed
+/// lights in Shadowmask and two in Subtractive (tests/projects/bakedbuffers `ProbesMore`,
+/// `ProbesSky*`, tests/projects/urpbake `UrpShadowmask`, `UrpSubtractive`).
 pub fn occlusion(
     positions: &[[f32; 3]],
     lights: &[Light],
@@ -416,7 +442,14 @@ pub fn occlusion(
                 channels: [255; 4],
                 occlusion: [0.0; 4],
             };
-            for (slot, &(index, channel)) in listed.iter().enumerate() {
+            let mut ranked: Vec<(usize, u8, f32)> = listed
+                .iter()
+                .filter_map(|&(index, channel)| {
+                    occlusion_importance(&lights[index], p).map(|score| (index, channel, score))
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+            for (slot, &(index, channel, _)) in ranked.iter().take(4).enumerate() {
                 let light = &lights[index];
                 entry.lights[slot] = index as i32;
                 entry.channels[slot] = channel;
@@ -604,6 +637,9 @@ mod tests {
             right: [1.0, 0.0, 0.0],
             range: 10.0,
             cone_angle: 60f32.to_radians(),
+            inner_cone_angle: 0.0,
+            falloff: crate::baked::light::Falloff::Legacy,
+            angular_falloff: crate::baked::light::AngularFalloff::Lut,
             casts_shadows: true,
             shadow_size: 0.0,
             up: [0.0, 1.0, 0.0],
@@ -621,11 +657,14 @@ mod tests {
             [5.0, -1.0, 0.0],  // outside the cone
         ];
         let open = occlusion(&probes, &lights, &channels, &Scene::new([]), None);
-        // Only the mixed light with a channel is listed, by its place in the bake's lights.
-        assert!(
-            open.iter()
-                .all(|e| e.lights == [1, -1, -1, -1] && e.channels == [0, 255, 255, 255])
-        );
+        // Only the mixed light with a channel is listed where the probe lies within its range;
+        // a probe beyond the light's range omits it.
+        assert_eq!(open[0].lights, [1, -1, -1, -1]);
+        assert_eq!(open[0].channels, [0, 255, 255, 255]);
+        assert_eq!(open[1].lights, [-1, -1, -1, -1]);
+        assert_eq!(open[1].channels, [255, 255, 255, 255]);
+        assert_eq!(open[2].lights, [1, -1, -1, -1]);
+        assert_eq!(open[2].channels, [0, 255, 255, 255]);
         assert_eq!(
             open.iter().map(|e| e.occlusion[0]).collect::<Vec<_>>(),
             [1.0, 0.0, 0.0]
@@ -649,12 +688,11 @@ mod tests {
 
     #[test]
     fn a_soft_mixed_lights_occlusion_is_the_part_of_its_samples_that_see_the_probe() {
-        let samples =
-            super::super::sampling::Samples::new(&vec![
+        let samples = super::super::sampling::Samples::new(&vec![
                 0;
                 super::super::sampling::BLUE_NOISE_BYTES
             ])
-            .unwrap();
+        .unwrap();
         let sampling = super::super::probes::Sampling::new(&samples, 128, [3]);
         // A soft mixed sun shining straight down, its disk 0.2 across one unit away.
         let mut sun = spot(Mode::Mixed);
@@ -679,5 +717,37 @@ mod tests {
         // Without sampling, the light's centre alone: all or nothing.
         let hard = occlusion(&probes[..1], &lights, &channels, &roof, None);
         assert!(hard[0].occlusion[0] == 0.0 || hard[0].occlusion[0] == 1.0);
+    }
+
+    #[test]
+    fn multiple_mixed_lights_are_ranked_per_probe_by_attenuated_luminance() {
+        let mut sun = spot(Mode::Mixed);
+        sun.kind = Kind::Directional;
+        sun.color = [1.3, 1.0764, 0.7852];
+        let mut mixed_spot = spot(Mode::Mixed);
+        mixed_spot.position = [-1.5, 2.8, -1.5];
+        mixed_spot.range = 7.5;
+        mixed_spot.color = [4.8306, 2.5484, 8.0];
+        let mut mixed_point = spot(Mode::Mixed);
+        mixed_point.kind = Kind::Point;
+        mixed_point.position = [0.5, 2.2, 0.5];
+        mixed_point.range = 6.0;
+        mixed_point.color = [1.0702, 3.9456, 2.2400];
+
+        let lights = [sun, mixed_spot, mixed_point];
+        let channels = [Some(0), Some(1), Some(2)];
+        let probes = [
+            [-1.5, 0.8, -1.5], // under spot: spot > sun > point
+            [1.5, 0.8, 1.5],   // near point: sun > point > spot
+            [0.0, 2.0, 0.0],   // very near point: point > spot > sun
+            [100.0, 0.0, 0.0], // beyond point & spot range: sun only
+        ];
+        let entries = occlusion(&probes, &lights, &channels, &Scene::new([]), None);
+        assert_eq!(entries[0].lights, [1, 0, 2, -1]);
+        assert_eq!(entries[0].channels, [1, 0, 2, 255]);
+        assert_eq!(entries[1].lights, [0, 2, 1, -1]);
+        assert_eq!(entries[2].lights, [2, 1, 0, -1]);
+        assert_eq!(entries[3].lights, [0, -1, -1, -1]);
+        assert_eq!(entries[3].channels, [0, 255, 255, 255]);
     }
 }

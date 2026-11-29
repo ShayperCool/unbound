@@ -1,0 +1,9 @@
+bakeStarted
+lightingDataUpdated
+bakeCompleted
+bake True
+wrote Assets/Scenes/UrpSoft.meta
+wrote Assets/Scenes/UrpSoft/LightingData.asset
+wrote Assets/Scenes/UrpSoft/LightingData.asset.meta
+wrote Assets/Scenes/UrpSoft/Lightmap-0_comp_light.exr
+wrote Assets/Scenes/UrpSoft/Lightmap-0_comp_light.exr.meta

@@ -555,46 +555,87 @@ namespace UnityEngine
                         if (data.mode == UnityEngine.Experimental.GlobalIllumination.LightMode.Unknown
                             || data.mode == UnityEngine.Experimental.GlobalIllumination.LightMode.Realtime)
                             continue;
-                        int kind = data.type == UnityEngine.Experimental.GlobalIllumination.LightType.Directional ? 0
-                            : data.type == UnityEngine.Experimental.GlobalIllumination.LightType.Point ? 1
-                            : data.type == UnityEngine.Experimental.GlobalIllumination.LightType.Spot ? 2 : -1;
+                        int kind = data.type switch
+                        {
+                            UnityEngine.Experimental.GlobalIllumination.LightType.Directional => 0,
+                            UnityEngine.Experimental.GlobalIllumination.LightType.Point => 1,
+                            UnityEngine.Experimental.GlobalIllumination.LightType.Spot => 2,
+                            UnityEngine.Experimental.GlobalIllumination.LightType.Rectangle => 3,
+                            UnityEngine.Experimental.GlobalIllumination.LightType.Disc => 4,
+                            _ => -1,
+                        };
                         if (kind < 0)
                         {
                             warn("light-type:" + path + fileId, $"{path}: '{light.name}' is a {data.type} light, which Unbound's bake (Lightmapping.Bake) does not bake yet.");
                             continue;
                         }
-                        if (UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity && kind != 0)
+                        bool srpMeasured = Compat.BakeFilesMeasured;
+                        if (kind >= 3 && (!srpMeasured || data.mode != UnityEngine.Experimental.GlobalIllumination.LightMode.Baked))
+                        {
+                            warn("light-area-mode:" + path + fileId, $"{path}: '{light.name}' is a {data.mode} {data.type} light through Lightmapping.RequestLightsDelegate, which Unbound's bake (Lightmapping.Bake) has not measured yet.");
+                            if (skipUnmeasured) continue;
+                        }
+                        if (UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity && kind != 0 && !srpMeasured)
                         {
                             warn("light-linear:" + path, $"{path}: non-directional lights whose intensity multiplies their linear colour (GraphicsSettings.lightsUseLinearIntensity) are not baked by Unbound's bake (Lightmapping.Bake) yet.");
                             if (skipUnmeasured) continue;
                         }
-                        if (kind != 0 && data.falloff != UnityEngine.Experimental.GlobalIllumination.FalloffType.Legacy)
+                        int falloff = 0;
+                        if (kind != 0)
                         {
-                            warn("light-falloff:" + path, $"{path}: non-directional lights with {data.falloff} falloff from Lightmapping.RequestLightsDelegate are not baked by Unbound's bake (Lightmapping.Bake) yet.");
-                            if (skipUnmeasured) continue;
+                            if (data.falloff == UnityEngine.Experimental.GlobalIllumination.FalloffType.Legacy)
+                                falloff = 0;
+                            else if (srpMeasured && data.falloff == UnityEngine.Experimental.GlobalIllumination.FalloffType.InverseSquared)
+                                falloff = kind < 3 ? 1 : 0;
+                            else
+                            {
+                                warn("light-falloff:" + path, $"{path}: non-directional lights with {data.falloff} falloff from Lightmapping.RequestLightsDelegate are not baked by Unbound's bake (Lightmapping.Bake) yet.");
+                                if (skipUnmeasured) continue;
+                            }
                         }
-                        if (kind == 2 && data.shape1 != (float)UnityEngine.Experimental.GlobalIllumination.AngularFalloffType.LUT)
+                        int angularFalloff = 0;
+                        if (kind == 2)
                         {
-                            warn("light-angular-falloff:" + path, $"{path}: spot lights with non-LUT angular falloff from Lightmapping.RequestLightsDelegate are not baked by Unbound's bake (Lightmapping.Bake) yet.");
-                            if (skipUnmeasured) continue;
+                            if (data.shape1 == (float)UnityEngine.Experimental.GlobalIllumination.AngularFalloffType.LUT)
+                                angularFalloff = 0;
+                            else if (srpMeasured && data.shape1 == (float)UnityEngine.Experimental.GlobalIllumination.AngularFalloffType.AnalyticAndInnerAngle)
+                                angularFalloff = 1;
+                            else
+                            {
+                                warn("light-angular-falloff:" + path, $"{path}: spot lights with non-LUT angular falloff from Lightmapping.RequestLightsDelegate are not baked by Unbound's bake (Lightmapping.Bake) yet.");
+                                if (skipUnmeasured) continue;
+                            }
                         }
-                        if (renderPipeline && data.mode == UnityEngine.Experimental.GlobalIllumination.LightMode.Mixed)
+                        if (renderPipeline && data.mode == UnityEngine.Experimental.GlobalIllumination.LightMode.Mixed && !srpMeasured)
                         {
                             warn("light-rp-mixed:" + path + fileId, $"{path}: '{light.name}' is a Mixed light with a render pipeline asset, which Unbound's bake (Lightmapping.Bake) has not measured yet.");
                             if (skipUnmeasured) continue;
                         }
-                        if (UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity && light.useColorTemperature)
+                        if (UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity && light.useColorTemperature && !srpMeasured)
                         {
                             warn("light-temp:" + path + fileId, $"{path}: '{light.name}' uses color temperature with GraphicsSettings.lightsUseLinearIntensity, which Unbound's bake (Lightmapping.Bake) has not measured yet.");
                             if (skipUnmeasured) continue;
                         }
                         if (light.cookie != null || data.cookieID != 0)
                             warn("light-cookie:" + path + fileId, $"{path}: '{light.name}' has a cookie through a render pipeline's light delegate, which Unbound's bake (Lightmapping.Bake) does not apply yet.");
-                        if (data.shape0 > 0f && data.shadow != 0)
-                            warn("light-soft:" + path + fileId, $"{path}: '{light.name}' has soft baked shadows (its Baked Shadow {(kind == 0 ? "Angle" : "Radius")}), which Unbound's bake (Lightmapping.Bake) bakes hard yet.");
+                        float shadowSize = 0f;
+                        if (kind < 3 && data.shape0 > 0f && data.shadow != 0)
+                        {
+                            if (srpMeasured && light.shadows == LightShadows.Soft)
+                                shadowSize = data.shape0;
+                            else
+                            {
+                                warn("light-soft:" + path + fileId, $"{path}: '{light.name}' has soft baked shadows (its Baked Shadow {(kind == 0 ? "Angle" : "Radius")}), which Unbound's bake (Lightmapping.Bake) bakes hard yet.");
+                                if (skipUnmeasured && light.shadows == LightShadows.Hard) continue;
+                            }
+                        }
                         int mode = data.mode == UnityEngine.Experimental.GlobalIllumination.LightMode.Mixed ? 1 : 2;
                         float di = data.color.intensity, ii = data.indirectColor.intensity;
                         float spotAngle = data.coneAngle * Mathf.Rad2Deg;
+                        float innerSpotAngle = data.innerConeAngle * Mathf.Rad2Deg;
+                        var size = kind == 3 ? new[] { data.shape0, data.shape1 }
+                            : kind == 4 ? new[] { data.shape0, 0f }
+                            : new[] { 0f, 0f };
                         var json = new
                         {
                             name = HierarchyPath(light.transform),
@@ -607,7 +648,12 @@ namespace UnityEngine
                             rotation = new[] { data.orientation.x, data.orientation.y, data.orientation.z, data.orientation.w },
                             range = data.range,
                             spotAngle,
+                            innerSpotAngle,
+                            falloff,
+                            angularFalloff,
                             castsShadows = data.shadow != 0,
+                            shadowSize,
+                            size,
                         };
                         lights.Add(new ExtractedLight(json, kind, mode, data.position, data.orientation * Vector3.forward, data.range, spotAngle));
                     }
@@ -637,13 +683,13 @@ namespace UnityEngine
                 }
                 // With GraphicsSettings.lightsUseLinearIntensity a light's intensity multiplies its
                 // linear colour (Light.ScaledColor); its falloff is the same (tests/projects/
-                // bakedbuffers Linear*).
-                if (UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity && light.useColorTemperature)
+                // bakedbuffers Linear*, tests/projects/urpbake UrpSoft).
+                if (UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity && light.useColorTemperature && !Compat.BakeFilesMeasured)
                 {
                     warn("light-temp:" + path + fileId, $"{path}: '{light.name}' uses color temperature with GraphicsSettings.lightsUseLinearIntensity, which Unbound's bake (Lightmapping.Bake) has not measured yet.");
                     if (skipUnmeasured) continue;
                 }
-                if (renderPipeline && light.lightmapBakeType == LightmapBakeType.Mixed)
+                if (renderPipeline && light.lightmapBakeType == LightmapBakeType.Mixed && !Compat.BakeFilesMeasured)
                 {
                     warn("light-rp-mixed:" + path + fileId, $"{path}: '{light.name}' is a Mixed light with a render pipeline asset, which Unbound's bake (Lightmapping.Bake) has not measured yet.");
                     if (skipUnmeasured) continue;
