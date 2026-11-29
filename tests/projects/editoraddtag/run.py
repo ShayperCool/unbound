@@ -25,6 +25,9 @@ COMPACT_RENDERING_ITEMS = {
     'compact-rendering-comment': b'  - - First\n  # comment\n  - After\n',
     'compact-rendering-blank': b'  - - First\n   \n    Second\n',
     'compact-rendering-block': b'  - - First\n    | # Label: text\n      Body\n',
+    'compact-rendering-tab-header': b'  - - First:\t\n    Body\n',
+    'compact-rendering-tab-field': b'  - - First\n  \ttags: [Tabbed]\n',
+    'compact-rendering-unicode-key': '  - - First\n    "Key"\u00a0: Value\n'.encode('utf-8'),
 }
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
             'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read',
