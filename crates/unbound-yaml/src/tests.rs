@@ -399,6 +399,28 @@ fn tag_manager_tabbed_block_scalar_retains_an_empty_rendering_slot() {
 }
 
 #[test]
+fn tag_manager_tabbed_block_scalar_discards_its_body() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n",
+        "  m_RenderingLayers:\n",
+        "  - Default\n",
+        "  - | # Marker:\tcomment\n",
+        "    Body\n",
+        "  - > # Folded:\tcomment\n",
+        "    Folded body\n",
+        "  - Tail\n",
+        "  tags: [Ordinary]\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let body = &documents[0].body;
+    let rendering = body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+    assert_eq!(rendering[1..3], [Value::Null, Value::Null]);
+    assert_eq!(rendering[3].as_str(), Some("Tail"));
+    let tags = body.get("tags").and_then(Value::as_seq).unwrap();
+    assert_eq!(tags[0].as_str(), Some("Ordinary"));
+}
+
+#[test]
 fn tag_manager_sorting_collections_read_values_in_source_order() {
     for (items, expected) in [
         ("{name: Custom, uniqueID: 42, locked: 0}", vec![("Default", 0), ("", 1), ("", 1)]),

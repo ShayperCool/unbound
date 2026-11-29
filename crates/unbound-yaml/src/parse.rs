@@ -361,6 +361,9 @@ impl<'a> Parser<'a> {
                 && sequence_indent.is_some()
                 && rest.contains(":\t") =>
             {
+                if rest.starts_with(['|', '>']) {
+                    self.discard_body_lines(parent_indent + 1);
+                }
                 Ok(Value::Null)
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),

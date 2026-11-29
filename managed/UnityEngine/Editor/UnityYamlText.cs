@@ -743,6 +743,11 @@ namespace Unbound.Runtime
                 }
                 if (tagManagerScalars && rest.Length > 0 && rest[0] is not '\'' and not '"' && rest.Contains(":\t", StringComparison.Ordinal))
                 {
+                    if (rest[0] is '|' or '>')
+                    {
+                        while (at < lines.Count && (lines[at].Text.Length == 0 || lines[at].Indent > indent))
+                            at++;
+                    }
                     seq.Items.Add(YText.Scalar(""));
                     continue;
                 }
