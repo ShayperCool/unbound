@@ -205,7 +205,7 @@ namespace Unbound.Runtime
             Array.Clear(m_RootTurns);
             Array.Clear(m_RootTurnWeights);
             Array.Clear(m_RootDeltas);
-            foreach (var (layer, layerIndex, run, clip, weight, _, _) in m_Contributions)
+            foreach (var (layer, layerIndex, run, clip, weight, _) in m_Contributions)
             {
                 if (baseLayerOnly && layerIndex != 0) continue;
                 // A layer of weight 0 moves nothing; its step only matters to a state that may hold it.
@@ -311,7 +311,7 @@ namespace Unbound.Runtime
             startRotation = parent == null ? t.localRotation : parent.rotation * t.localRotation;
             if (!genericBaseOnly)
             {
-                foreach (var (_, _, _, clip, _, _, _) in m_Contributions)
+                foreach (var (_, _, _, clip, _, _) in m_Contributions)
                     if (clip.HasHumanCurves && !clip.BodyMovesRoot(animator)) return false;
             }
             int pos = Bindings.ChannelOf(t, "position"), rot = Bindings.ChannelOf(t, "rotation");
@@ -331,7 +331,7 @@ namespace Unbound.Runtime
         /// it without the root's own channels showing it (for a controller playable).</summary>
         internal bool SampledRootNodeMotion()
         {
-            foreach (var (_, _, _, clip, _, _, _) in m_Contributions)
+            foreach (var (_, _, _, clip, _, _) in m_Contributions)
                 if (clip.MotionCurves() != null || clip.BodyMovesRoot(m_Animator)) return true;
             return false;
         }
@@ -351,28 +351,44 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>Only the generic base clip contributes root motion. An additive humanoid clip
-        /// above it can still change the pose. Unused clips do not determine the motion type.</summary>
-        internal bool HasGenericBaseMotion
+        /// <summary>The base layer runs a measured single-layer transition between a humanoid
+        /// single-clip state and a WriteDefaults generic single-clip state (6000.0.71f1,
+        /// tests/projects/humanoid genericCut.fade*).</summary>
+        internal bool HasMeasuredHumanGenericCrossfade
         {
             get
             {
                 if (Layers.Length == 0) return false;
                 var layer = Layers[0];
-                if (layer.Def.Additive || layer.Def.SyncedLayerIndex >= 0 || layer.Def.Mask != null || layer.Next != null
-                    || (!Compat.HumanGenericCrossfadeMotion && layer.Completed != null) || layer.Current == null
-                    || MotionOf(layer.Def, layer.Current.Def) is not AnimationClip { HasHumanCurves: false, legacy: false }) return false;
+                if (layer.Def.Additive || layer.Def.SyncedLayerIndex >= 0 || layer.Def.Mask != null
+                    || layer.Transition == null || layer.Current == null || layer.Next == null) return false;
                 for (int i = 1; i < Layers.Length; i++)
-                {
-                    var upper = Layers[i];
-                    if (upper.Evaluated == 0f) continue;
-                    if (i != 1 || Layers.Length != 2 || upper.Evaluated > 1f || !upper.Def.Additive || upper.Def.SyncedLayerIndex >= 0
-                        || upper.Next != null || upper.Completed != null || upper.Current == null
-                        || MotionOf(upper.Def, upper.Current.Def) is not AnimationClip { HasHumanCurves: true, legacy: false })
-                        return false;
-                }
-                return true;
+                    if (Layers[i].Evaluated != 0f) return false;
+                bool Human(StateRun run) => MotionOf(layer.Def, run.Def) is AnimationClip { HasHumanCurves: true, legacy: false };
+                bool Generic(StateRun run) => run.Def.WriteDefaults && MotionOf(layer.Def, run.Def) is AnimationClip { HasHumanCurves: false, legacy: false };
+                return Human(layer.Current) && Generic(layer.Next) || Generic(layer.Current) && Human(layer.Next);
             }
+        }
+
+        /// <summary>Only the generic base clip contributes root motion. An additive humanoid clip
+        /// above it can still change the pose. Unused clips do not determine the motion type.</summary>
+        internal bool HasGenericBaseMotion(bool allowCompleted = false)
+        {
+            if (Layers.Length == 0) return false;
+            var layer = Layers[0];
+            if (layer.Def.Additive || layer.Def.SyncedLayerIndex >= 0 || layer.Def.Mask != null || layer.Next != null
+                || (!allowCompleted && layer.Completed != null) || layer.Current == null
+                || MotionOf(layer.Def, layer.Current.Def) is not AnimationClip { HasHumanCurves: false, legacy: false }) return false;
+            for (int i = 1; i < Layers.Length; i++)
+            {
+                var upper = Layers[i];
+                if (upper.Evaluated == 0f) continue;
+                if (i != 1 || Layers.Length != 2 || upper.Evaluated > 1f || !upper.Def.Additive || upper.Def.SyncedLayerIndex >= 0
+                    || upper.Next != null || upper.Completed != null || upper.Current == null
+                    || MotionOf(upper.Def, upper.Current.Def) is not AnimationClip { HasHumanCurves: true, legacy: false })
+                    return false;
+            }
+            return true;
         }
 
         internal void ProcessRootMotion()
@@ -469,7 +485,7 @@ namespace Unbound.Runtime
             // Where the base layer's motion would bring the root by the end of the match.
             var toEnd = Vector3.zero;
             var turnToEnd = Quaternion.identity;
-            foreach (var (_, layerIndex, contribution, clip, weight, _, _) in m_Contributions)
+            foreach (var (_, layerIndex, contribution, clip, weight, _) in m_Contributions)
             {
                 if (layerIndex != 0 || contribution != run || weight <= 0f) continue;
                 double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset : 0.0;
@@ -549,7 +565,7 @@ namespace Unbound.Runtime
             t = Vector3.zero;
             q = new Quaternion(0f, 0f, 0f, 0f);
             float total = 0f;
-            foreach (var (_, layerIndex, run, clip, weight, _, _) in m_Contributions)
+            foreach (var (_, layerIndex, run, clip, weight, _) in m_Contributions)
             {
                 if (layerIndex != layer || weight <= 0f || !clip.HasHumanCurves) continue;
                 total += weight;
@@ -741,19 +757,6 @@ namespace Unbound.Runtime
                 return false;
             }
             human.ApplyMotion(blended, m_RootDeltaTime, out var rm);
-            if (animator.m_ApplyRootMotion || m_HasMonoMove || m_HasStateMove)
-            {
-                var t = animator.transform;
-                int pos = Bindings.ChannelOf(t, "position"), rot = Bindings.ChannelOf(t, "rotation");
-                for (int l = 0; l < count; l++)
-                {
-                    var p = m_LayerPoses[l].AnimationPose;
-                    ClearRootWeights(p.Weight, pos, rot);
-                    ClearRootWeights(p.Keep, pos, rot);
-                    ClearRootWeights(p.Fill, pos, rot);
-                    ClearRootWeights(p.Rest, pos, rot);
-                }
-            }
             if (!animator.m_ApplyRootMotion && !m_HasMonoMove) return true;
             animator.m_DeltaPosition = new Vector3(rm.DeltaPosition.x, rm.DeltaPosition.y, rm.DeltaPosition.z);
             animator.m_DeltaRotation = new Quaternion(rm.DeltaRotation.x, rm.DeltaRotation.y, rm.DeltaRotation.z, rm.DeltaRotation.w);
@@ -763,35 +766,25 @@ namespace Unbound.Runtime
             return true;
         }
 
-        bool LayerContributesHumanMotion(int i)
-        {
-            var layer = Layers[i];
-            if (layer.Def.Additive) return false;
-            if (i > 0 && (layer.Evaluated <= 0f || CoveredShare(i) <= 0f)) return false;
-            var mask = layer.Def.Mask;
-            return mask == null || !mask.MasksHumanoidParts || mask.m_HumanoidParts[0];
-        }
-
-        bool HasNonAdditiveHumanContribution()
-        {
-            foreach (var (_, layerIndex, _, clip, weight, sampled, _) in m_Contributions)
-                if (weight > 0f && clip.HasHumanCurves && sampled >= 0 && LayerContributesHumanMotion(layerIndex)) return true;
-            for (int i = 0; i < Layers.Length; i++)
-                if (Layers[i].Kept.HasHuman && HoldWeight(i, out _) > 0f && LayerContributesHumanMotion(i)) return true;
-            return false;
-        }
-
-        /// <summary>A generic clip's root motion sample when blended alongside humanoid clips on a
-        /// humanoid Animator: identity body and feet, zero gravity weight, its generic root step as
-        /// delta, and that step as both feet's slip over a non-zero clip step (matches the Unity
-        /// 6000.0.71f1 Editor, tests/projects/humanoid genericCut.fade*).</summary>
+        /// <summary>A generic clip's root motion sample when blended alongside a humanoid clip in a
+        /// measured base-layer cross-fade: identity body and feet, zero gravity weight, its generic
+        /// root step as delta, and that step as both feet's slip over a non-zero clip step (matches
+        /// the Unity 6000.0.71f1 Editor, tests/projects/humanoid genericCut.fade*).</summary>
         Unbound.Runtime.Humanoid.HumanRootMotionSample GenericHumanSample(StateRun run, AnimationClip clip, int pos, int rot)
         {
             var bound = Bindings.Bind(clip);
-            double offset = clip.isLooping ? run.Def.CycleOffset + clip.m_CycleOffset : 0.0;
+            double offset = clip.isLooping
+                ? run.Def.CycleOffset + (run.Def.CycleOffsetParameter >= 0 ? Floats[run.Def.CycleOffsetParameter] : 0f) + clip.m_CycleOffset
+                : 0.0;
             double prevNorm = ClipSampling.StateClipNormalized(run.MotionPrevious ?? run.Previous, clip.length);
             double curNorm = ClipSampling.StateClipNormalized(run.Normalized, clip.length);
             var (d, q) = MotionDelta(bound, clip, prevNorm + offset, curNorm + offset, pos, rot);
+            if (MathF.Abs(q.x) > 1e-5f || MathF.Abs(q.z) > 1e-5f)
+                Stubs.Ignored("AnimatorControllerPlayable cross-fade with non-yaw generic root rotation",
+                    "blends the clip's 3D rotation delta (only yaw rotation is measured)");
+            if (MathF.Abs(d.y) > 1e-5f)
+                Stubs.Ignored("AnimatorControllerPlayable cross-fade with vertical generic root translation",
+                    "blends the clip's Y translation delta (only horizontal translation is measured)");
             var delta = new Unbound.Runtime.Humanoid.Trs(
                 new Unbound.Runtime.Humanoid.F4(d.x, d.y, d.z, 0f),
                 new Unbound.Runtime.Humanoid.F4(q.x, q.y, q.z, q.w),
@@ -820,11 +813,12 @@ namespace Unbound.Runtime
         /// anything: what an AnimatorControllerPlayable's stream carries to its output. False
         /// when no humanoid clip plays.</summary>
         internal bool BlendHumanMotion(Unbound.Runtime.Humanoid.AnimatorHuman human,
-            out Unbound.Runtime.Humanoid.HumanRootMotionSample blended, bool allowAdditiveOverEmptyBase, bool allowAdditiveOverGenericBase = false)
+            out Unbound.Runtime.Humanoid.HumanRootMotionSample blended, bool allowAdditiveOverEmptyBase,
+            bool allowAdditiveOverGenericBase = false, bool allowGenericCrossfade = false)
         {
             blended = default;
             bool any = false;
-            bool blendGeneric = Compat.HumanGenericCrossfadeMotion && !allowAdditiveOverGenericBase && HasNonAdditiveHumanContribution();
+            bool blendGeneric = allowGenericCrossfade && Compat.HumanGenericCrossfadeMotion;
             int rootPos = -1, rootRot = -1;
             if (blendGeneric)
             {
@@ -840,7 +834,7 @@ namespace Unbound.Runtime
                 StateRun state = null;
                 float stateWeight = 0f;
                 bool additive = Layers[i].Def.Additive;
-                foreach (var (layer, layerIndex, run, clip, weight, sampled, share) in m_Contributions)
+                foreach (var (layer, layerIndex, run, clip, weight, sampled) in m_Contributions)
                 {
                     if (layerIndex != i || weight <= 0f) continue;
                     if (additive)
@@ -863,17 +857,17 @@ namespace Unbound.Runtime
                         sample = m_HumanClipSamples[sampled];
                         clipShare = m_HumanClipShares[sampled];
                     }
-                    else if (blendGeneric && (i == 0 || !LeavesHumanBelow(layer, run)))
+                    else if (blendGeneric && i == 0 && run.Def.WriteDefaults && MotionOf(layer.Def, run.Def) is AnimationClip)
                     {
                         sample = GenericHumanSample(run, clip, rootPos, rootRot);
-                        clipShare = share;
+                        clipShare = 1f;
                     }
                     else continue;
                     if (run != state)
                     {
                         AddStateMotion(stateWeight);
                         state = run;
-                        stateWeight = clipShare > 0f ? weight / clipShare : weight;
+                        stateWeight = weight / clipShare;
                     }
                     m_StateSamples.Add(sample);
                     m_StateShares.Add(clipShare);
