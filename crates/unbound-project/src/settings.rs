@@ -338,7 +338,14 @@ impl Settings {
 }
 
 fn first_document(path: &Path) -> Result<Option<Document>> {
-    let docs = match unbound_yaml::reads::read_documents(path) {
+    first_document_with(path, unbound_yaml::reads::read_documents)
+}
+
+fn first_document_with(
+    path: &Path,
+    read: fn(&Path) -> Result<Vec<Document>>,
+) -> Result<Option<Document>> {
+    let docs = match read(path) {
         Ok(docs) => docs,
         Err(error) if error.is::<std::io::Error>() => return Ok(None),
         Err(error) => return Err(error).with_context(|| path.display().to_string()),
@@ -555,7 +562,10 @@ impl Settings {
                 }
             }
         }
-        if let Some(tags) = first_document(&dir.join("TagManager.asset"))? {
+        if let Some(tags) = first_document_with(
+            &dir.join("TagManager.asset"),
+            unbound_yaml::reads::read_documents_with_literal_nulls,
+        )? {
             settings.tags = string_list(tags.body.get("tags"));
             settings.layers = string_list(tags.body.get("layers"));
         }

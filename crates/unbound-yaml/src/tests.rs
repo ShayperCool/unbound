@@ -127,6 +127,39 @@ fn reads_a_meta_file() {
 }
 
 #[test]
+fn comment_markers_in_scalar_continuations_are_kept() {
+    let text = "# heading\nitems:\n- 'Hash\n\n    #Tail'\n- next\ntext: |\n  # literal\n# separator\nflow: [\n  # between values\n  'part\n    # detail', end]\nlast: done\n";
+    let value = parse_value(text).unwrap();
+    let items = value.get("items").unwrap().as_seq().unwrap();
+    assert_eq!(items[0].as_str(), Some("Hash\n#Tail"));
+    assert_eq!(items[1].as_str(), Some("next"));
+    assert_eq!(value.get("text").unwrap().as_str(), Some("# literal\n"));
+    let flow = value.get("flow").unwrap().as_seq().unwrap();
+    assert_eq!(flow[0].as_str(), Some("part # detail"));
+    assert_eq!(flow[1].as_str(), Some("end"));
+    assert_eq!(value.get("last").unwrap().as_str(), Some("done"));
+}
+
+#[test]
+fn string_documents_preserve_null_spellings() {
+    let text = "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  flow: [null, ~]\n";
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let body = &documents[0].body;
+    let tags = body.get("tags").unwrap().as_seq().unwrap();
+    assert_eq!(tags[0].as_str(), Some("null"));
+    assert_eq!(tags[1].as_str(), Some("~"));
+    assert_eq!(tags[2], Value::Null);
+    let flow = body.get("flow").unwrap().as_seq().unwrap();
+    assert_eq!(flow, &tags[..2]);
+
+    let ordinary = parse_documents(text).unwrap();
+    assert_eq!(
+        ordinary[0].body.get("tags").unwrap().as_seq().unwrap(),
+        &[const { Value::Null }; 3]
+    );
+}
+
+#[test]
 fn reads_multiline_double_quoted_and_blank_lines() {
     let text = "a: \"first\n  second\n\n  third\"\nb: 'x\n\n  y'\nc: |\n  line1\n  line2\nd: 1\n";
     let value = parse_value(text).unwrap();

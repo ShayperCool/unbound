@@ -143,8 +143,21 @@ impl FileReads {
 /// Parse a settings file through the same reader used during startup. Diagnostics can observe
 /// the trees without invoking a game, creating a device or importing source content.
 pub fn read_documents(path: &Path) -> anyhow::Result<Vec<Document>> {
+    read_documents_with(path, false)
+}
+
+/// Reads Unity settings whose string fields can use unquoted `null` and `~` as literal values.
+/// Empty YAML values still represent missing data.
+pub fn read_documents_with_literal_nulls(path: &Path) -> anyhow::Result<Vec<Document>> {
+    read_documents_with(path, true)
+}
+
+fn read_documents_with(
+    path: &Path,
+    null_scalars_are_strings: bool,
+) -> anyhow::Result<Vec<Document>> {
     let text = std::fs::read_to_string(path)?;
-    let mut docs = crate::parse_documents(&text)?;
+    let mut docs = crate::parse_documents_with(&text, null_scalars_are_strings)?;
     FILE_READS.with(|slot| {
         if let Some(capture) = slot.borrow_mut().as_mut() {
             for doc in &mut docs {
