@@ -1900,6 +1900,8 @@ namespace Unbound.Runtime
                 foreach (var obj in ObjectRegistry.All(typeof(Object)))
                     if (!obj.IsPersistentAsset || (obj.HideFlagsNoThrow & HideFlags.DontUnloadUnusedAsset) != 0) Push(obj);
                 foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (GameDomain.IsStaleCollectible(assembly)) continue;
                     foreach (var field in StaticsOf(assembly))
                     {
                         object value;
@@ -1907,6 +1909,7 @@ namespace Unbound.Runtime
                         catch (Exception) { continue; }
                         Push(value);
                     }
+                }
                 foreach (var type in EngineRoots)
                     foreach (var field in type.GetFields(StaticFields))
                     {

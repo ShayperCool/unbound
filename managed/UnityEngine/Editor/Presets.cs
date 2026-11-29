@@ -166,8 +166,10 @@ namespace UnityEditor.Presets
         static Type ResolveManagedType(string fullName)
         {
             if (typeof(Object).Assembly.GetType(fullName) is Type builtIn) return builtIn;
+            foreach (var assembly in GameDomain.Assemblies())
+                if (assembly.GetType(fullName) is Type active) return active;
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-                if (assembly.GetType(fullName) is Type found) return found;
+                if (!GameDomain.IsStaleCollectible(assembly) && assembly.GetType(fullName) is Type found) return found;
             return null;
         }
     }

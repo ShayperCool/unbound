@@ -1053,6 +1053,7 @@ namespace Unbound.Runtime
                 }
                 foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
                 {
+                    if (GameDomain.IsStaleCollectible(asm)) continue;
                     var type = asm.GetType(fullName, false);
                     if (type != null) return type;
                 }
