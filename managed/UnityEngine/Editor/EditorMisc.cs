@@ -51,6 +51,13 @@ namespace UnityEditor
             static AndroidSdkVersions? s_MinSdkVersion, s_TargetSdkVersion;
             static AndroidSplashScreenScale? s_SplashScreenScale;
 
+            internal static void ResetBuildOnlyCache()
+            {
+                s_MinSdkVersion = null;
+                s_TargetSdkVersion = null;
+                s_SplashScreenScale = null;
+            }
+
             public static AndroidSdkVersions minSdkVersion
             {
                 get => s_MinSdkVersion ?? (AndroidSdkVersions)ProjectSettingsText.Int("AndroidMinSdkVersion", 23);
@@ -73,6 +80,8 @@ namespace UnityEditor
         public partial class iOS
         {
             static string s_TargetOSVersionString;
+
+            internal static void ResetBuildOnlyCache() => s_TargetOSVersionString = null;
 
             public static string targetOSVersionString
             {

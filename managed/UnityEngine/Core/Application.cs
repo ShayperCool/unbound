@@ -175,24 +175,45 @@ namespace UnityEngine
         public static bool isFocused => s_IsFocused;
         internal static void Internal_SetFocusState(bool value) => s_IsFocused = value;
         static bool s_RunInBackground = true;
-        internal static void ResetRunInBackground() => s_RunInBackground = true;
-        internal static void Internal_SyncRunInBackground(bool value) => s_RunInBackground = value;
+        static bool s_RunInBackgroundLoaded;
+        static string s_RunInBackgroundProject;
+        internal static void ResetRunInBackground()
+        {
+            s_RunInBackground = true;
+            s_RunInBackgroundLoaded = false;
+            s_RunInBackgroundProject = null;
+        }
+        internal static void Internal_SyncRunInBackground(bool value)
+        {
+            s_RunInBackground = value;
+            s_RunInBackgroundLoaded = true;
+            s_RunInBackgroundProject = ProjectInfo.ProjectPath;
+        }
         public static bool runInBackground
         {
             get
             {
                 if (Unbound.Runtime.Compat.SettingsPersistenceMeasured &&
-                    Unbound.Runtime.SettingsAssets.ReadBody("ProjectSettings")?.Get("runInBackground") is { } node)
-                    return node.Text.Trim() != "0";
+                    (!s_RunInBackgroundLoaded || !string.Equals(s_RunInBackgroundProject, ProjectInfo.ProjectPath, System.StringComparison.Ordinal)))
+                {
+                    s_RunInBackgroundProject = ProjectInfo.ProjectPath;
+                    s_RunInBackgroundLoaded = true;
+                    s_RunInBackground = Unbound.Runtime.SettingsAssets.ReadBody("ProjectSettings")?.Get("runInBackground") is { } node
+                        ? node.Text.Trim() != "0" : true;
+                }
                 return s_RunInBackground;
             }
             set
             {
                 s_RunInBackground = value;
-                if (Unbound.Runtime.Compat.SettingsPersistenceMeasured &&
-                    Unbound.Runtime.SettingsAssets.ReadBody("ProjectSettings") != null)
-                    Unbound.Runtime.SettingsAssets.Edit("ProjectSettings",
-                        body => body.Set("runInBackground", Unbound.Runtime.YText.Scalar(value ? "1" : "0")));
+                if (Unbound.Runtime.Compat.SettingsPersistenceMeasured)
+                {
+                    s_RunInBackgroundLoaded = true;
+                    s_RunInBackgroundProject = ProjectInfo.ProjectPath;
+                    if (Unbound.Runtime.SettingsAssets.ReadBody("ProjectSettings") != null)
+                        Unbound.Runtime.SettingsAssets.Edit("ProjectSettings",
+                            body => body.Set("runInBackground", Unbound.Runtime.YText.Scalar(value ? "1" : "0")));
+                }
             }
         }
         /// <summary>True from a LoadScene/LoadSceneAsync call (held loads too) until the scene is
