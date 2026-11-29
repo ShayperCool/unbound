@@ -529,6 +529,7 @@ namespace Unbound.Runtime
                 Debug.LogWarning($"Unbound: {path} is not saved: {reason}, and Unbound does not write a prefab after a prefab it holds was saved (the Editor loads it again).");
                 return null;
             }
+            PrefabUtility.RecordHierarchyInstances(source);
             var text = NewPrefabText(path, source);
             return text == null ? null : Imported(path, text);
         }

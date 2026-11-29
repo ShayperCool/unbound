@@ -45,25 +45,79 @@ public static class PrefabDebugRunner
         catch (Exception e) { return "ERR:" + e.GetType().Name; }
     }
 
+    static string s_OutDir;
+    static Queue<Action> s_Steps;
+    static int s_WaitTicks;
+    static List<string> s_OcEvents;
+    static ObjectChangeEvents.ObjectChangeEventsHandler s_OcHandler;
+
     public static void Record()
     {
         var dir = Environment.GetEnvironmentVariable("PREFAB_DEBUG_OUT");
         if (string.IsNullOrEmpty(dir)) return;
         Directory.CreateDirectory(dir);
-        int code = 0;
+        s_OutDir = dir;
+        s_Out.Clear();
+        s_Steps = new Queue<Action>();
+        s_WaitTicks = 0;
+
         try
         {
             RecordDebugLogs();
             RecordUndoSetSiblingIndex();
             RecordPrefabApis();
-
-            s_Out.Append("{\"k\":\"complete\",\"v\":true}\n");
-            File.WriteAllText(Path.Combine(dir, "values.jsonl"), s_Out.ToString(), new UTF8Encoding(false));
+            QueueObjectChangeEventSteps();
         }
         catch (Exception e)
         {
             Debug.LogException(e);
-            code = 1;
+            Finish(1);
+            return;
+        }
+
+        EditorApplication.update += Tick;
+    }
+
+    static void Tick()
+    {
+        if (s_WaitTicks > 0)
+        {
+            s_WaitTicks--;
+            return;
+        }
+        if (s_Steps == null || s_Steps.Count == 0)
+        {
+            EditorApplication.update -= Tick;
+            Finish(0);
+            return;
+        }
+        try
+        {
+            var step = s_Steps.Dequeue();
+            step();
+        }
+        catch (Exception e)
+        {
+            Debug.LogException(e);
+            EditorApplication.update -= Tick;
+            Finish(1);
+        }
+    }
+
+    static void Finish(int code)
+    {
+        if (s_OcHandler != null)
+        {
+            ObjectChangeEvents.changesPublished -= s_OcHandler;
+            s_OcHandler = null;
+        }
+        try
+        {
+            if (code == 0 && !string.IsNullOrEmpty(s_OutDir))
+            {
+                s_Out.Append("{\"k\":\"complete\",\"v\":true}\n");
+                File.WriteAllText(Path.Combine(s_OutDir, "values.jsonl"), s_Out.ToString(), new UTF8Encoding(false));
+            }
         }
         finally
         {
@@ -251,57 +305,116 @@ public static class PrefabDebugRunner
         r1.transform.SetSiblingIndex(-5);
         int rootCount = r1.scene.rootCount;
         Emit("undo.sib.directRootNeg", $"idx={r1.transform.GetSiblingIndex()}|last={rootCount - 1}|isLast={r1.transform.GetSiblingIndex() == rootCount - 1}");
+    }
 
-        // No-op Undo.SetSiblingIndex, dirtiness, and ObjectChangeEvents
-        var cleanScene = EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
-        Undo.ClearAll();
-        var ocEvents = new List<string>();
-        ObjectChangeEvents.ObjectChangeEventsHandler onOc = (ref ObjectChangeEventStream stream) =>
+    static void QueueObjectChangeEventSteps()
+    {
+        var getRecords = typeof(Undo).GetMethod("GetRecords",
+            BindingFlags.Static | BindingFlags.NonPublic,
+            null, new[] { typeof(List<string>), typeof(List<string>) }, null);
+
+        UnityEngine.SceneManagement.Scene cleanScene = default;
+        GameObject opParent = null, x0 = null, x1 = null, rootA = null, rootB = null;
+        s_OcEvents = new List<string>();
+        s_OcHandler = (ref ObjectChangeEventStream stream) =>
         {
             for (int i = 0; i < stream.length; i++)
-                ocEvents.Add(stream.GetEventType(i).ToString());
+            {
+                var kind = stream.GetEventType(i);
+                string detail = kind.ToString();
+                if (kind == ObjectChangeKind.ChangeChildrenOrder)
+                {
+                    stream.GetChangeChildrenOrderEvent(i, out var ev);
+                    detail += $"(parentMatch={opParent != null && ev.instanceId == opParent.GetInstanceID()})";
+                }
+                else if (kind == ObjectChangeKind.ChangeRootOrder)
+                {
+                    stream.GetChangeRootOrderEvent(i, out var ev);
+                    detail += $"(rootMatch={rootB != null && ev.instanceId == rootB.GetInstanceID()})";
+                }
+                s_OcEvents.Add(detail);
+            }
         };
-        ObjectChangeEvents.changesPublished += onOc;
-        try
-        {
-            var opParent = new GameObject("OpParent");
-            var x0 = new GameObject("X0"); x0.transform.SetParent(opParent.transform);
-            var x1 = new GameObject("X1"); x1.transform.SetParent(opParent.transform);
-            EditorSceneManager.SaveScene(cleanScene);
-            Undo.ClearAll();
-            ocEvents.Clear();
 
-            // No-op move (same index)
+        // Open clean scene, create hierarchy, save scene synchronously (Edit mode before Play mode starts),
+        // then wait 2 frames for initial events to drain before subscribing.
+        cleanScene = EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
+        Undo.ClearAll();
+        opParent = new GameObject("OpParent");
+        x0 = new GameObject("X0"); x0.transform.SetParent(opParent.transform);
+        x1 = new GameObject("X1"); x1.transform.SetParent(opParent.transform);
+        rootA = new GameObject("RootA");
+        rootB = new GameObject("RootB");
+        EditorSceneManager.SaveScene(cleanScene);
+        Undo.ClearAll();
+        s_WaitTicks = 2;
+
+        // Step 1: Resolve live scene objects (in case Play mode reloaded the saved scene), subscribe & perform No-op Undo.SetSiblingIndex
+        s_Steps.Enqueue(() =>
+        {
+            cleanScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+            if (opParent == null) opParent = GameObject.Find("OpParent");
+            if (x0 == null && opParent != null) x0 = opParent.transform.Find("X0")?.gameObject;
+            if (x1 == null && opParent != null) x1 = opParent.transform.Find("X1")?.gameObject;
+            if (rootA == null) rootA = GameObject.Find("RootA");
+            if (rootB == null) rootB = GameObject.Find("RootB");
+
+            ObjectChangeEvents.changesPublished += s_OcHandler;
+            s_OcEvents.Clear();
             Undo.IncrementCurrentGroup();
             Undo.SetSiblingIndex(x0.transform, 0, "NoOpSib");
+            s_WaitTicks = 2;
+        });
+
+        // Step 2: Emit No-op result & perform real child move
+        s_Steps.Enqueue(() =>
+        {
             var noopUndo = new List<string>();
             var noopRedo = new List<string>();
             if (getRecords != null) getRecords.Invoke(null, new object[] { noopUndo, noopRedo });
-            Emit("undo.sib.noop", $"dirty={cleanScene.isDirty}|records={string.Join(",", noopUndo)}|oc={string.Join(",", ocEvents)}");
+            Emit("undo.sib.noop", $"dirty={cleanScene.isDirty}|records={string.Join(",", noopUndo)}|oc={string.Join(",", s_OcEvents)}");
 
-            // Actual child move
-            ocEvents.Clear();
+            s_OcEvents.Clear();
             Undo.IncrementCurrentGroup();
             Undo.SetSiblingIndex(x1.transform, 0, "RealChildSib");
-            Emit("undo.sib.childEvent", $"dirty={cleanScene.isDirty}|oc={string.Join(",", ocEvents)}");
+            s_WaitTicks = 2;
+        });
 
-            ocEvents.Clear();
+        // Step 3: Emit child move result & perform Undo
+        s_Steps.Enqueue(() =>
+        {
+            Emit("undo.sib.childEvent", $"dirty={cleanScene.isDirty}|oc={string.Join(",", s_OcEvents)}");
+            s_OcEvents.Clear();
             Undo.PerformUndo();
-            Emit("undo.sib.childUndoEvent", $"oc={string.Join(",", ocEvents)}");
+            s_WaitTicks = 2;
+        });
 
-            // Actual root move
-            var rootA = new GameObject("RootA");
-            var rootB = new GameObject("RootB");
-            Undo.ClearAll();
-            ocEvents.Clear();
+        // Step 4: Emit child undo result & perform Redo
+        s_Steps.Enqueue(() =>
+        {
+            Emit("undo.sib.childUndoEvent", $"oc={string.Join(",", s_OcEvents)}");
+            s_OcEvents.Clear();
+            Undo.PerformRedo();
+            s_WaitTicks = 2;
+        });
+
+        // Step 5: Emit child redo result & perform root move
+        s_Steps.Enqueue(() =>
+        {
+            Emit("undo.sib.childRedoEvent", $"oc={string.Join(",", s_OcEvents)}");
+            s_OcEvents.Clear();
             Undo.IncrementCurrentGroup();
             Undo.SetSiblingIndex(rootB.transform, 0, "RealRootSib");
-            Emit("undo.sib.rootEvent", $"oc={string.Join(",", ocEvents)}");
-        }
-        finally
+            s_WaitTicks = 2;
+        });
+
+        // Step 6: Emit root move result & clean up
+        s_Steps.Enqueue(() =>
         {
-            ObjectChangeEvents.changesPublished -= onOc;
-        }
+            Emit("undo.sib.rootEvent", $"oc={string.Join(",", s_OcEvents)}");
+            ObjectChangeEvents.changesPublished -= s_OcHandler;
+            s_OcHandler = null;
+        });
     }
 
     static string IconDesc(Texture2D tex) => tex == null ? "null" : $"{tex.name}|{tex.width}x{tex.height}";
@@ -375,7 +488,17 @@ public static class PrefabDebugRunner
         UnityEngine.Object.DestroyImmediate(plainNestedTmp);
         Emit("pf.save.plainNestedVal", plainNestedAsset.transform.GetChild(0).GetComponent<PrefabDebugMarker>().value);
 
+        // SaveAsPrefabAssetAndConnect with unrecorded nested MonoBehaviour edit
+        var plainNestedConnTmp = new GameObject("PlainNestedConnRoot");
+        var nestedConnEdited = (GameObject)PrefabUtility.InstantiatePrefab(leafAsset, plainNestedConnTmp.transform);
+        nestedConnEdited.GetComponent<PrefabDebugMarker>().value = 88;
+        var plainNestedConnAsset = PrefabUtility.SaveAsPrefabAssetAndConnect(plainNestedConnTmp, "Assets/PlainNestedConnEdited.prefab", InteractionMode.AutomatedAction);
+        UnityEngine.Object.DestroyImmediate(plainNestedConnTmp);
+        Emit("pf.save.connectPlainNestedVal", plainNestedConnAsset.transform.GetChild(0).GetComponent<PrefabDebugMarker>().value);
+
         // 2. GetIconForGameObject
+        var modelAsset = AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Cube.obj");
+        var instModel = modelAsset != null ? (GameObject)PrefabUtility.InstantiatePrefab(modelAsset) : null;
         var plainGo = new GameObject("PlainGo");
         var instLeaf = (GameObject)PrefabUtility.InstantiatePrefab(leafAsset);
         var instTop = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
@@ -386,6 +509,9 @@ public static class PrefabDebugRunner
         Emit("pf.icon.null", TryEval(() => IconDesc(PrefabUtility.GetIconForGameObject(null))));
         Emit("pf.icon.plain", IconDesc(PrefabUtility.GetIconForGameObject(plainGo)));
         Emit("pf.icon.leafAsset", IconDesc(PrefabUtility.GetIconForGameObject(leafAsset)));
+        Emit("pf.icon.varAsset", IconDesc(PrefabUtility.GetIconForGameObject(varAsset)));
+        Emit("pf.icon.modelAsset", modelAsset != null ? IconDesc(PrefabUtility.GetIconForGameObject(modelAsset)) : "missing");
+        Emit("pf.icon.modelInst", instModel != null ? IconDesc(PrefabUtility.GetIconForGameObject(instModel)) : "missing");
         Emit("pf.icon.instLeaf", IconDesc(PrefabUtility.GetIconForGameObject(instLeaf)));
         Emit("pf.icon.instLeafChild", IconDesc(PrefabUtility.GetIconForGameObject(instLeaf.transform.GetChild(0).gameObject)));
         Emit("pf.icon.instVar", IconDesc(PrefabUtility.GetIconForGameObject(instVar)));
@@ -438,6 +564,8 @@ public static class PrefabDebugRunner
         PrefabUtility.RecordPrefabInstancePropertyModifications(instLeaf.GetComponent<PrefabDebugMarker>());
         Emit("pf.hasOv.propModFalse", PrefabUtility.HasPrefabInstanceAnyOverrides(instLeaf, false));
         Emit("pf.hasOv.propModTrue", PrefabUtility.HasPrefabInstanceAnyOverrides(instLeaf, true));
+        Emit("pf.hasOv.childModFalse", PrefabUtility.HasPrefabInstanceAnyOverrides(instLeaf.transform.GetChild(0).gameObject, false));
+        Emit("pf.hasOv.childModTrue", PrefabUtility.HasPrefabInstanceAnyOverrides(instLeaf.transform.GetChild(0).gameObject, true));
 
         // Added GameObject override on fresh instance
         var instAddGo = (GameObject)PrefabUtility.InstantiatePrefab(leafAsset);
@@ -462,6 +590,7 @@ public static class PrefabDebugRunner
         Emit("pf.hasOv.nestedClean", $"f={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv, false)}|t={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv, true)}");
         instTopOv.AddComponent<BoxCollider>();
         Emit("pf.hasOv.nestedOuterOnly", $"topF={PrefabUtility.HasPrefabInstanceAnyOverrides(instTopOv, false)}|midF={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv, false)}|midT={PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv, true)}");
+        Emit("pf.hasOv.nestedChildOuter", PrefabUtility.HasPrefabInstanceAnyOverrides(nestedMidOv.transform.GetChild(0).gameObject, false));
         var instTopOv2 = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
         var nestedMidOv2 = instTopOv2.transform.GetChild(0).gameObject;
         nestedMidOv2.AddComponent<SphereCollider>();
@@ -530,15 +659,24 @@ public static class PrefabDebugRunner
             var plainDirectErr = TryEval(() => PrefabUtility.UnpackPrefabInstanceAndReturnNewOutermostRoots(plainGo, PrefabUnpackMode.OutermostRoot));
             Emit("pf.unpack.plainDirect", $"err={plainDirectErr}|events={string.Join(";", events)}");
 
-            // UnpackPrefabInstance with InteractionMode.UserAction + Undo/Redo
+            // UnpackPrefabInstance with AutomatedAction vs UserAction on a CLEAN saved scene + Undo/Redo
+            var cleanUnpackScene = EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
+            var instTopAuto = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
             var instTopUser = (GameObject)PrefabUtility.InstantiatePrefab(topAsset);
             var midUser = instTopUser.transform.GetChild(0).gameObject;
-            var curScene = instTopUser.scene;
+            EditorSceneManager.SaveScene(cleanUnpackScene);
+            Undo.ClearAll();
+
+            PrefabUtility.UnpackPrefabInstance(instTopAuto, PrefabUnpackMode.OutermostRoot, InteractionMode.AutomatedAction);
+            Emit("pf.unpack.autoClean", $"dirty={cleanUnpackScene.isDirty}|topPart={PrefabUtility.IsPartOfPrefabInstance(instTopAuto)}");
+            EditorSceneManager.SaveScene(cleanUnpackScene);
+
             Undo.ClearAll();
             Undo.IncrementCurrentGroup();
             PrefabUtility.UnpackPrefabInstance(instTopUser, PrefabUnpackMode.OutermostRoot, InteractionMode.UserAction);
             bool afterUnpackTop = PrefabUtility.IsPartOfPrefabInstance(instTopUser);
             bool afterUnpackMidOut = PrefabUtility.IsOutermostPrefabInstanceRoot(midUser);
+            bool dirtyAfterUserUnpack = cleanUnpackScene.isDirty;
             Undo.PerformUndo();
             bool afterUndoTop = PrefabUtility.IsPartOfPrefabInstance(instTopUser);
             bool afterUndoMidOut = PrefabUtility.IsOutermostPrefabInstanceRoot(midUser);
@@ -549,7 +687,7 @@ public static class PrefabDebugRunner
                 $"unpack={afterUnpackTop}/{afterUnpackMidOut}|" +
                 $"undo={afterUndoTop}/{afterUndoMidOut}|" +
                 $"redo={afterRedoTop}/{afterRedoMidOut}|" +
-                $"dirty={curScene.isDirty}");
+                $"dirty={dirtyAfterUserUnpack}");
 
             // UnpackAllInstancesOfPrefab on leafAsset (with 2 fresh instances)
             var u1 = (GameObject)PrefabUtility.InstantiatePrefab(leafAsset);

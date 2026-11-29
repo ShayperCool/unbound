@@ -733,10 +733,16 @@ namespace UnityEditor
             Dictionary<(string Guid, long FileId), (PrefabInstanceData NewInst, ObjectRef NewTarget)> remappedTargets)
         {
             var seenPerInst = new Dictionary<PrefabInstanceData, HashSet<(long, string, string)>>(ReferenceEqualityComparer.Instance);
-            static void AddStored(PrefabInstanceData inst, HashSet<(long, string, string)> seen, ObjectRef target, string path, string value, ObjectRef objRef)
+            static void UpsertStored(PrefabInstanceData inst, HashSet<(long, string, string)> seen, ObjectRef target, string path, string value, ObjectRef objRef)
             {
-                var key = (target.FileId, (target.Guid ?? inst.SourceGuid ?? "").ToLowerInvariant(), path ?? "");
-                if (!seen.Add(key)) return;
+                var targetGuid = (target.Guid ?? inst.SourceGuid ?? "").ToLowerInvariant();
+                var key = (target.FileId, targetGuid, path ?? "");
+                if (!seen.Add(key))
+                {
+                    inst.Stored.RemoveAll(e => e.Target.FileId == target.FileId
+                        && string.Equals(e.Target.Guid ?? inst.SourceGuid, target.Guid ?? inst.SourceGuid, StringComparison.OrdinalIgnoreCase)
+                        && e.Path == path);
+                }
                 inst.Stored.Add((target, path, value, objRef));
             }
 
@@ -744,7 +750,7 @@ namespace UnityEditor
             {
                 var seen = new HashSet<(long, string, string)>();
                 seenPerInst[newInst] = seen;
-                // 1. Default overrides for the promoted instance root (matches InstantiatePrefab).
+                // 1. Default overrides from the live promoted instance root (matches Convert).
                 GameObject assetRoot = null;
                 if (!string.IsNullOrEmpty(newInst.SourceGuid))
                 {
@@ -755,41 +761,36 @@ namespace UnityEditor
                 {
                     foreach (var (target, path) in DefaultOverrides(assetRoot))
                         if (AssetDatabaseRuntime.TryGetLocation(target, out var targetGuid, out var targetId))
-                            AddStored(newInst, seen, new ObjectRef(targetId, targetGuid, 3), path, DefaultOverrideValue(target, path), default);
+                        {
+                            Object live = target is GameObject ? root : root.transform;
+                            UpsertStored(newInst, seen, new ObjectRef(targetId, targetGuid, 3), path, DefaultOverrideValue(live, path), default);
+                        }
                 }
-                // 2. Carried-over modifications from the promoted nested/variant instance inside the outer asset.
+                // 2. Carried-over modifications and ReferenceObjects from the promoted nested/variant instance (supersede Step 1 defaults).
                 foreach (var m in innerInst.Stored)
-                    AddStored(newInst, seen, m.Target, m.Path, m.Value, m.Reference);
+                    UpsertStored(newInst, seen, m.Target, m.Path, m.Value, m.Reference);
+                foreach (var kv in innerInst.ReferenceObjects)
+                    newInst.ReferenceObjects[kv.Key] = kv.Value;
             }
 
-            // 3. Carry over any outer instance modifications targeting objects promoted into a new instance.
+            // 3. Carry over any outer instance modifications and ReferenceObjects targeting objects promoted into a new instance.
             foreach (var m in outer.Stored)
             {
                 if (m.Target.IsNull) continue;
                 var key = ((m.Target.Guid ?? outer.SourceGuid ?? "").ToLowerInvariant(), m.Target.FileId);
                 if (!remappedTargets.TryGetValue(key, out var mapped)) continue;
                 var seen = seenPerInst[mapped.NewInst];
-                var targetKey = (mapped.NewTarget.FileId, (mapped.NewTarget.Guid ?? mapped.NewInst.SourceGuid ?? "").ToLowerInvariant(), m.Path ?? "");
-                if (seen.Contains(targetKey))
-                {
-                    // Outer override supersedes inner/default stored value for the same property.
-                    mapped.NewInst.Stored.RemoveAll(e => e.Target.FileId == mapped.NewTarget.FileId
-                        && string.Equals(e.Target.Guid ?? mapped.NewInst.SourceGuid, mapped.NewTarget.Guid ?? mapped.NewInst.SourceGuid, StringComparison.OrdinalIgnoreCase)
-                        && e.Path == m.Path);
-                }
-                else
-                {
-                    seen.Add(targetKey);
-                }
-                mapped.NewInst.Stored.Add((mapped.NewTarget, m.Path, m.Value, m.Reference));
+                UpsertStored(mapped.NewInst, seen, mapped.NewTarget, m.Path, m.Value, m.Reference);
+                if (outer.ReferenceObjects.TryGetValue((m.Target.FileId, m.Path), out var refObj))
+                    mapped.NewInst.ReferenceObjects[(mapped.NewTarget.FileId, m.Path)] = refObj;
             }
 
             // 4. Finalize target order and record promoted MonoBehaviour overrides so GetPropertyModifications
             // and SaveScene observe retained variant/nested values immediately.
-            foreach (var (_, (newInst, _)) in promoted)
+            foreach (var (_, (newInst, root)) in promoted)
             {
                 newInst.OrderByTarget();
-                foreach (var o in PrefabInstances.ObjectsOf(newInst))
+                foreach (var o in PrefabInstances.ObjectsOf(newInst, root))
                     if (o is MonoBehaviour) PrefabRecords.Record(o);
                 PrefabInstances.Record(newInst);
             }
@@ -877,18 +878,15 @@ namespace UnityEditor
                     throw new NotSupportedException($"Unbound makes new prefabs of plain GameObjects, prefab contents and prefab instance roots in scenes only (not {instanceRoot.name} to {path})");
                 if (variant) RequireVariantSource(instanceRoot, path);
                 RequireNewPrefabPath(path);
-                RecordHierarchyInstances(instanceRoot);
                 file = PrefabAssets.Create(path, instanceRoot);
                 success = file != null;
             }
             else if (contents != null && contents.File == file)
             {
-                RecordHierarchyInstances(instanceRoot);
                 success = PrefabContents.Save(contents);
             }
             else if (contents == null && !IsPartOfAnyPrefab(instanceRoot))
             {
-                RecordHierarchyInstances(instanceRoot);
                 success = PrefabContents.Replace(instanceRoot, file);
             }
             else throw new NotSupportedException($"Unbound saves a prefab's contents to its own file, or a plain GameObject over a prefab, only (not {instanceRoot.name} to {path})");
@@ -897,15 +895,16 @@ namespace UnityEditor
 
         // Saving an instance (or a plain hierarchy holding nested instances) takes script changes
         // into modifications (scenesave prefab-nested variant.*; prefabdebug pf.save.plainNestedVal,
-        // pf.unpack.var.state). Called only after path/mode validation succeeds.
-        static void RecordHierarchyInstances(GameObject root)
+        // pf.save.connectPlainNestedVal, pf.unpack.var.state). Called inside PrefabAssets.Create
+        // after CreateRefusal succeeds so refused writes leave state untouched.
+        internal static void RecordHierarchyInstances(GameObject root)
         {
             var seen = new HashSet<PrefabInstanceData>(ReferenceEqualityComparer.Instance);
             foreach (var t in root.GetComponentsInChildren<Transform>(true))
             {
                 if (PrefabLinks.Of(t.m_GameObject)?.Instance is PrefabInstanceData inst && seen.Add(inst))
                 {
-                    foreach (var o in PrefabInstances.ObjectsOf(inst))
+                    foreach (var o in PrefabInstances.ObjectsOf(inst, t.m_GameObject))
                         if (o is MonoBehaviour) PrefabRecords.Record(o);
                     PrefabInstances.Record(inst);
                 }

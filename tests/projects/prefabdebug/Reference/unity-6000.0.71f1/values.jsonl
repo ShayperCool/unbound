@@ -22,17 +22,17 @@
 {"k":"undo.sib.root","v":"moved=True|restored=True"}
 {"k":"undo.sib.directChildNeg","v":"D1,D2,D0"}
 {"k":"undo.sib.directRootNeg","v":"idx=0|last=4|isLast=False"}
-{"k":"undo.sib.noop","v":"dirty=True|records=NoOpSib|oc="}
-{"k":"undo.sib.childEvent","v":"dirty=True|oc="}
-{"k":"undo.sib.childUndoEvent","v":"oc="}
-{"k":"undo.sib.rootEvent","v":"oc="}
 {"k":"pf.styles.found","v":"true"}
 {"k":"pf.styles.goIcon","v":"d_GameObject Icon|256x256"}
 {"k":"pf.styles.pfIcon","v":"d_Prefab Icon|128x128"}
 {"k":"pf.save.plainNestedVal","v":"77"}
+{"k":"pf.save.connectPlainNestedVal","v":"88"}
 {"k":"pf.icon.null","v":"ERR:ArgumentNullException"}
 {"k":"pf.icon.plain","v":"d_GameObject Icon|256x256"}
 {"k":"pf.icon.leafAsset","v":"d_GameObject Icon|256x256"}
+{"k":"pf.icon.varAsset","v":"d_PrefabVariant Icon|256x256"}
+{"k":"pf.icon.modelAsset","v":"d_GameObject Icon|256x256"}
+{"k":"pf.icon.modelInst","v":"d_PrefabModel Icon|256x256"}
 {"k":"pf.icon.instLeaf","v":"d_Prefab Icon|128x128"}
 {"k":"pf.icon.instLeafChild","v":"d_GameObject Icon|256x256"}
 {"k":"pf.icon.instVar","v":"d_PrefabVariant Icon|256x256"}
@@ -63,12 +63,15 @@
 {"k":"pf.hasOv.child","v":"False"}
 {"k":"pf.hasOv.propModFalse","v":"true"}
 {"k":"pf.hasOv.propModTrue","v":"true"}
+{"k":"pf.hasOv.childModFalse","v":"true"}
+{"k":"pf.hasOv.childModTrue","v":"true"}
 {"k":"pf.hasOv.addGoFalse","v":"true"}
 {"k":"pf.hasOv.addGoTrue","v":"true"}
 {"k":"pf.hasOv.addCompFalse","v":"true"}
 {"k":"pf.hasOv.remCompFalse","v":"true"}
 {"k":"pf.hasOv.nestedClean","v":"f=False|t=True"}
 {"k":"pf.hasOv.nestedOuterOnly","v":"topF=True|midF=True|midT=True"}
+{"k":"pf.hasOv.nestedChildOuter","v":"true"}
 {"k":"pf.hasOv.nestedInnerOnly","v":"topF=True|midF=True"}
 {"k":"pf.unpack.null","v":"ERR:ArgumentNullException"}
 {"k":"pf.unpack.plain","v":"ERR:ArgumentException"}
@@ -83,6 +86,12 @@
 {"k":"pf.unpack.var.state","v":"part=True|val=20|roots=LeafVariant|hasOvF=True|hasOvT=True|hasValMod=True"}
 {"k":"pf.unpack.var.events","v":"unpacking:LeafVariant:OutermostRoot:part=True;unpacked:LeafVariant:OutermostRoot:part=True"}
 {"k":"pf.unpack.plainDirect","v":"err=UnityEngine.GameObject[]|events=unpacking:PlainGo:OutermostRoot:part=False;unpacked:PlainGo:OutermostRoot:part=False"}
+{"k":"pf.unpack.autoClean","v":"dirty=False|topPart=False"}
 {"k":"pf.unpack.userAction","v":"unpack=False/True|undo=True/False|redo=False/True|dirty=True"}
 {"k":"pf.unpackAll.state","v":"u1=False|u2=False"}
+{"k":"undo.sib.noop","v":"dirty=True|records=NoOpSib|oc=ChangeChildrenOrder(parentMatch=True)"}
+{"k":"undo.sib.childEvent","v":"dirty=True|oc=ChangeChildrenOrder(parentMatch=True)"}
+{"k":"undo.sib.childUndoEvent","v":"oc=ChangeChildrenOrder(parentMatch=True)"}
+{"k":"undo.sib.childRedoEvent","v":"oc=ChangeChildrenOrder(parentMatch=True)"}
+{"k":"undo.sib.rootEvent","v":"oc=ChangeRootOrder(rootMatch=True)"}
 {"k":"complete","v":true}
