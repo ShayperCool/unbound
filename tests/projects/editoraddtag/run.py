@@ -56,7 +56,8 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'block-sorting-maps': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'block-structured-names': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'quoted-sorting-fields': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'numeric-sorting-fields': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'numeric-sorting-fields': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'block-collection-break': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -72,7 +73,8 @@ COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator',
               'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag',
               'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary', 'sorting-tab-field', 'tabbed-tag-hash',
               'nested-rendering-item', 'sorting-map', 'sorting-map-values', 'sorting-default-removal',
-              'block-sorting-maps', 'block-structured-names', 'quoted-sorting-fields', 'numeric-sorting-fields')
+              'block-sorting-maps', 'block-structured-names', 'quoted-sorting-fields', 'numeric-sorting-fields',
+              'block-collection-break')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -203,6 +205,10 @@ def assemble_editor_session(root, profile):
             fixture = fixture.replace(
                 b'  - name: null\n    uniqueID: 42\n    locked: 0\n',
                 b'  - name: Main\n    uniqueID: 4.2e1\n    locked: 0\n', 1)
+        if profile == 'block-collection-break':
+            fixture = fixture.replace(
+                b'  - Ordinary\n',
+                b'  - Ordinary\n  - [First,\n    More]\n  - First survives\n  - [\n    Dropped]\n  - After stop\n', 1)
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
