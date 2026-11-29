@@ -1324,6 +1324,36 @@ fn instancing_is_read_from_pragmas_and_surface_options() {
         instancing("#pragma surface surf Lambert noinstancing//off\n", true),
         Some(false)
     );
+    assert_eq!(
+        instancing("#pragma multi_compile_instancing//on\n", false),
+        Some(true)
+    );
+    assert_eq!(
+        instancing("/* #pragma multi_compile_instancing */\n", false),
+        Some(false)
+    );
+    assert_eq!(
+        instancing(
+            "// /* note\n#pragma multi_compile_instancing\n// */\n",
+            false
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        instancing("float x; /*\n*/ #pragma multi_compile_instancing\n", false),
+        Some(true)
+    );
+    assert_eq!(
+        surface_options("#pragma surface surf Lambert /* note */ noinstancing /* tail */\n"),
+        vec!["noinstancing"]
+    );
+    assert_eq!(
+        instancing(
+            "#pragma surface surf Lambert /* note */ noinstancing /* tail */\n",
+            true
+        ),
+        Some(false)
+    );
 }
 
 /// A shader the device runs none of the SubShaders of has SubShaders not known, with or without
