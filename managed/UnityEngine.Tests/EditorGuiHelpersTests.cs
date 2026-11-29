@@ -83,23 +83,57 @@ namespace UnityEngine.Tests
                 Debug.unityLogger.logHandler = capture;
                 string[] matStubs =
                 {
-                    "UnityEditor.MaterialEditor.PropertiesDefaultGUI",
                     "UnityEditor.MaterialEditor.DefaultPreviewGUI",
                     "UnityEditor.MaterialEditor.DefaultPreviewSettingsGUI",
                 };
                 foreach (var s in matStubs) Unbound.Runtime.Stubs.Forget(s);
-                var matEditor = ScriptableObject.CreateInstance<MaterialEditor>();
+                var matEditor = (MaterialEditor)Editor.CreateEditor(mat);
+                float savedFw = EditorGUIUtility.fieldWidth;
+                float savedLw = EditorGUIUtility.labelWidth;
+                var prevEvent = Event.current;
+                var darkPopupField = typeof(EditorStyles).GetField("s_DarkPopup", BindingFlags.Static | BindingFlags.NonPublic)!;
+                var lightPopupField = typeof(EditorStyles).GetField("s_LightPopup", BindingFlags.Static | BindingFlags.NonPublic)!;
+                var savedDarkPopup = darkPopupField.GetValue(null);
+                var savedLightPopup = lightPopupField.GetValue(null);
+                var fakePopup = new GUIStyle { name = "MiniPopup", fixedHeight = 18 };
+                darkPopupField.SetValue(null, fakePopup);
+                lightPopupField.SetValue(null, fakePopup);
+                EditorStyles.SetToggleForTests(new GUIStyle { name = "toggle", fixedWidth = 14, fixedHeight = 14 });
                 try
                 {
-                    gui.OnGUI(matEditor, arr);
                     gui.OnMaterialPreviewGUI(matEditor, new Rect(0, 0, 64, 64), GUIStyle.none);
                     gui.OnMaterialInteractivePreviewGUI(matEditor, new Rect(0, 0, 64, 64), GUIStyle.none);
                     gui.OnMaterialPreviewSettingsGUI(matEditor);
                     foreach (var s in matStubs)
                         Assert.Contains(capture.Lines, l => l.Contains(s + " is not implemented yet"));
+
+                    // ShaderGUI.OnGUI delegates to MaterialEditor.PropertiesDefaultGUI (which calls SetDefaultGUIWidths).
+                    EditorGUIUtility.fieldWidth = 123f;
+                    foreach (var evType in new[] { EventType.Layout, EventType.Repaint })
+                    {
+                        Event.current = new Event { type = evType };
+                        GUIUtility.BeginGUI(0, 991, 1);
+                        try
+                        {
+                            GUILayout.BeginArea(new Rect(0, 0, 300, 100));
+                            gui.OnGUI(matEditor, Array.Empty<MaterialProperty>());
+                            GUILayout.EndArea();
+                        }
+                        finally
+                        {
+                            GUIUtility.EndGUI(1);
+                        }
+                    }
+                    Assert.Equal(64f, EditorGUIUtility.fieldWidth);
                 }
                 finally
                 {
+                    darkPopupField.SetValue(null, savedDarkPopup);
+                    lightPopupField.SetValue(null, savedLightPopup);
+                    EditorStyles.SetToggleForTests(null);
+                    Event.current = prevEvent;
+                    EditorGUIUtility.fieldWidth = savedFw;
+                    EditorGUIUtility.labelWidth = savedLw;
                     foreach (var s in matStubs) Unbound.Runtime.Stubs.Forget(s);
                     Debug.unityLogger.logHandler = prevHandler;
                     Object.DestroyImmediate(matEditor);
