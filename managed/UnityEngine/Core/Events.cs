@@ -131,7 +131,7 @@ namespace UnityEngine.Events
         /// passes the entry's argument whatever the event passes.</summary>
         public BaseInvokableCall GetRuntimeCall(UnityEventBase owner)
         {
-            if (m_CallState == UnityEventCallState.Off || !IsValid())
+            if (m_CallState == UnityEventCallState.Off || owner == null || !IsValid())
                 return null;
             if (m_CallState == UnityEventCallState.RuntimeOnly
                 && (!Unbound.Runtime.EditorSession.IsPlaying || (m_Target != null && !Application.IsPlaying(m_Target)))) return null;
@@ -280,9 +280,6 @@ namespace UnityEngine.Events
         /// <summary>The call of a method with the event's own arguments.</summary>
         internal abstract BaseInvokableCall GetDelegate(object target, MethodInfo theFunction);
 
-        /// <summary>The parameter types of the event's own signature.</summary>
-        internal abstract Type[] ArgumentTypes();
-
         protected abstract MethodInfo FindMethod_Impl(string name, Type targetObjType);
 
         protected MethodInfo FindMethod_Impl(string name, object targetObj) => FindMethod_Impl(name, targetObj.GetType());
@@ -385,7 +382,7 @@ namespace UnityEngine.Events
             }
             if (!ValidateRegistration(callback.Method, callback.Target, mode, objectArgumentType))
                 return false;
-            m_PersistentCalls.GetListener(index).Register(callback.Target as Object, callback.Target?.GetType() ?? callback.Method.DeclaringType, callback.Method.Name, mode);
+            m_PersistentCalls.GetListener(index).Register(callback.Target as Object, callback.Method.DeclaringType, callback.Method.Name, mode);
             DirtyPersistentCalls();
             return true;
         }
@@ -560,8 +557,6 @@ namespace UnityEngine.Events
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, Type.EmptyTypes);
 
-        internal override Type[] ArgumentTypes() => Type.EmptyTypes;
-
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke()
         {
@@ -592,7 +587,7 @@ namespace UnityEngine.Events
                 Debug.LogWarning("Registering a Listener requires an action");
                 return;
             }
-            RegisterPersistentListener(index, call.Target as Object, call.Target?.GetType() ?? call.Method.DeclaringType, call.Method);
+            RegisterPersistentListener(index, call.Target as Object, call.Method.DeclaringType, call.Method);
         }
     }
 
@@ -624,13 +619,11 @@ namespace UnityEngine.Events
                 Debug.LogWarning("Registering a Listener requires an action");
                 return;
             }
-            RegisterPersistentListener(index, call.Target as Object, call.Target?.GetType() ?? call.Method.DeclaringType, call.Method);
+            RegisterPersistentListener(index, call.Target as Object, call.Method.DeclaringType, call.Method);
         }
         public void RemoveListener(UnityAction<T0> call) => RemoveCall(call);
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0) });
-
-        internal override Type[] ArgumentTypes() => new[] { typeof(T0) };
 
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke(T0 arg0)
@@ -678,13 +671,11 @@ namespace UnityEngine.Events
                 Debug.LogWarning("Registering a Listener requires an action");
                 return;
             }
-            RegisterPersistentListener(index, call.Target as Object, call.Target?.GetType() ?? call.Method.DeclaringType, call.Method);
+            RegisterPersistentListener(index, call.Target as Object, call.Method.DeclaringType, call.Method);
         }
         public void RemoveListener(UnityAction<T0, T1> call) => RemoveCall(call);
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1) });
-
-        internal override Type[] ArgumentTypes() => new[] { typeof(T0), typeof(T1) };
 
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke(T0 arg0, T1 arg1)
@@ -733,13 +724,11 @@ namespace UnityEngine.Events
                 Debug.LogWarning("Registering a Listener requires an action");
                 return;
             }
-            RegisterPersistentListener(index, call.Target as Object, call.Target?.GetType() ?? call.Method.DeclaringType, call.Method);
+            RegisterPersistentListener(index, call.Target as Object, call.Method.DeclaringType, call.Method);
         }
         public void RemoveListener(UnityAction<T0, T1, T2> call) => RemoveCall(call);
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1), typeof(T2) });
-
-        internal override Type[] ArgumentTypes() => new[] { typeof(T0), typeof(T1), typeof(T2) };
 
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke(T0 arg0, T1 arg1, T2 arg2)
@@ -789,13 +778,11 @@ namespace UnityEngine.Events
                 Debug.LogWarning("Registering a Listener requires an action");
                 return;
             }
-            RegisterPersistentListener(index, call.Target as Object, call.Target?.GetType() ?? call.Method.DeclaringType, call.Method);
+            RegisterPersistentListener(index, call.Target as Object, call.Method.DeclaringType, call.Method);
         }
         public void RemoveListener(UnityAction<T0, T1, T2, T3> call) => RemoveCall(call);
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1), typeof(T2), typeof(T3) });
-
-        internal override Type[] ArgumentTypes() => new[] { typeof(T0), typeof(T1), typeof(T2), typeof(T3) };
 
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke(T0 arg0, T1 arg1, T2 arg2, T3 arg3)
