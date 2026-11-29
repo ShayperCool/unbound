@@ -41,6 +41,7 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'padded-fields': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'flow-boundaries': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'flow-recovery': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'flow-tab-value': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'empty-layer-entries': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'first-tag': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
@@ -55,7 +56,7 @@ WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
               'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
-              'flow-recovery', 'empty-layer-entries', 'first-tag')
+              'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -142,6 +143,9 @@ def assemble_editor_session(root, profile):
                 b'  m_SortingLayers: []\n'
                 b'  m_RenderingLayers: [Default, Plain\n\n    Wrapped]\n'
             )
+        if profile == 'flow-tab-value':
+            fixture = fixture.replace(b'  m_RenderingLayers:\n  - Default\n  - ~\n',
+                                      b'  m_RenderingLayers: [Default, A:\tB]\n', 1)
         if profile == 'first-tag':
             fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'  tags:  \n', 1)
         fixture += SETTINGS_TAILS.get(profile, b'')

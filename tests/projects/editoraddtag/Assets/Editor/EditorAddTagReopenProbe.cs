@@ -58,6 +58,7 @@ public static class EditorAddTagReopenProbe
             case "flow-save-read": ReadFlowSettings(); break;
             case "padded-fields":
             case "flow-recovery":
+            case "flow-tab-value":
             case "empty-layer-entries":
             case "first-tag":
             case "flow-boundaries": RecordSettingsEdits(); break;
