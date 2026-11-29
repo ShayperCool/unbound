@@ -808,6 +808,7 @@ fn compact_rendering_flow(text: &str) -> Option<CompactRenderingFlow<'_>> {
     let mut depth = 0;
     let mut scalar_start = true;
     let mut mapping_value = false;
+    let mut mapping_collection_depth = 0;
     let mut mapping_entry = false;
     let mut entries = 0;
     let mut quote_tail = None;
@@ -818,6 +819,9 @@ fn compact_rendering_flow(text: &str) -> Option<CompactRenderingFlow<'_>> {
         match byte {
             b'[' | b'{' => {
                 depth += 1;
+                if mapping_value && mapping_collection_depth == 0 {
+                    mapping_collection_depth = depth;
+                }
                 scalar_start = true;
                 mapping_value = false;
             }
@@ -829,6 +833,9 @@ fn compact_rendering_flow(text: &str) -> Option<CompactRenderingFlow<'_>> {
                         entries,
                         quote_tail,
                     });
+                }
+                if depth < mapping_collection_depth {
+                    mapping_collection_depth = 0;
                 }
                 if depth == 1 && nested_quote && quote_tail.is_some() {
                     quote_tail = Some(flow[at..].trim_start_matches([' ', '\t']));
@@ -857,7 +864,7 @@ fn compact_rendering_flow(text: &str) -> Option<CompactRenderingFlow<'_>> {
             }
             b'\'' | b'"' if scalar_start => {
                 at = quoted_token_end(bytes, at, byte, false)?;
-                if mapping_value {
+                if mapping_value || mapping_collection_depth != 0 {
                     quote_tail = Some(flow[at..].trim_start_matches([' ', '\t']));
                     nested_quote = depth > 1;
                 }
