@@ -1,0 +1,14 @@
+{
+  "commands": [
+    "python3 tests/projects/urpbake/urp_bake.py check"
+  ],
+  "summary": "PASS: \\d+/\\d+ URP baked GI scenes match reference",
+  "engine_paths": [
+    "crates/unbound-gi/src/baked",
+    "crates/unbound-runtime/src/baked_gi.rs",
+    "managed/UnityEngine/Graphics/BakedAtlas.cs",
+    "managed/UnityEngine/Graphics/RealtimeGIBake.cs",
+    "managed/UnityEngine/Editor/Lightmapping.cs",
+    "tests/projects/urpbake/"
+  ]
+}

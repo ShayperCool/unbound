@@ -234,7 +234,7 @@ namespace UnityEngine
                 RememberEnvironment(path, probe, reflection);
                 return default;
             }
-            if (Rendering.GraphicsSettings.currentRenderPipeline != null)
+            if (Rendering.GraphicsSettings.currentRenderPipeline != null && !Compat.BakeFilesMeasured)
                 Warn("bake-environment-pipeline:" + path, $"{path}: Lightmapping.Bake's environment lighting with a render pipeline asset is not measured; Unbound makes it as the built-in render pipeline's.");
             var parts = BakedParts(Rendering.SupportedRenderingFeatures.active, RenderSettings.ambientMode, RenderSettings.defaultReflectionMode);
             made = parts.Probe != EnvironmentPart.Kept && parts.Reflection != EnvironmentPart.Kept;
@@ -289,27 +289,23 @@ namespace UnityEngine
 
         /// <summary>Why a bake's lighting data is not written beside its scene's
         /// <paramref name="folder"/> (null: untitled), or null where it is: nothing is written, or
-        /// deleted, where any of it would not be the Editor's (with a render pipeline asset, only
-        /// non-directional Baked Indirect baked GI without LightProbeGroups is measured,
-        /// tests/projects/apvbake). <paramref name="editable"/>: whether a path is of the project's
-        /// own assets (AssetDatabase's answer by default).</summary>
+        /// deleted, where any of it would not be the Editor's (measured across built-in and URP
+        /// pipelines for environment-only, directional/non-directional, Baked Indirect, Shadowmask,
+        /// Subtractive, compressed lightmaps, and LightProbeGroups: tests/projects/bakedbuffers,
+        /// tests/projects/apvbake, tests/projects/urpbake). <paramref name="editable"/>: whether a
+        /// path is of the project's own assets (AssetDatabase's answer by default).</summary>
         internal static string Unwritten(LightingSettings settings, string folder, bool environmentMade, bool renderPipeline,
             bool lightmapsMade, string probes, Func<string, bool> editable = null, bool probeGroups = false) =>
             settings == null ? "a scene without Lighting Settings (the defaults') is not written yet"
             : settings.realtimeGI ? "Unbound writes it for a bake without realtime global illumination"
             : settings.bakedGI && probes != null ? probes
             // (What the bake does not make yet, or makes only where measured:
-            // tests/projects/bakedbuffers bakes with the filtering UnmadeFiltering allows, with
-            // ambient occlusion (including Extract Ambient Occlusion) and any Indirect Intensity
-            // across directional lightmaps and every Lighting Mode.)
+            // tests/projects/bakedbuffers and tests/projects/urpbake bake with the filtering
+            // UnmadeFiltering allows, with ambient occlusion (including Extract Ambient Occlusion)
+            // and any Indirect Intensity across directional lightmaps and every Lighting Mode.)
             : settings.bakedGI && UnmadeFiltering(settings) is { } filtering ? filtering
             : folder == null ? "an untitled scene's is not measured"
             : !Compat.BakeFilesMeasured ? $"of Unity {Application.unityVersion} it is not measured (its release family)"
-            : renderPipeline && (!settings.bakedGI || settings.directionalityMode != LightmapsMode.NonDirectional || settings.mixedBakeMode != MixedLightingMode.IndirectOnly)
-                ? "with a render pipeline asset only non-directional Baked Indirect baked GI is measured"
-            : renderPipeline && probeGroups ? "with a render pipeline asset LightProbeGroups are not measured"
-            : renderPipeline && settings.bakedGI && settings.lightmapCompression != LightmapCompression.None
-                ? "with a render pipeline asset compressed lightmaps are not measured"
             : !environmentMade ? "this bake did not make all of the environment lighting (said)"
             : !(editable ?? UnityEditor.AssetDatabase.Editable)(folder) ? "the scene is not in the project's own assets"
             : settings.bakedGI && !lightmapsMade ? "this bake did not make all of its lightmaps' light (said)"

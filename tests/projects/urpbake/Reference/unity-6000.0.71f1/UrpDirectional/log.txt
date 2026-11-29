@@ -1,0 +1,11 @@
+bakeStarted
+lightingDataUpdated
+bakeCompleted
+bake True
+wrote Assets/Scenes/UrpDirectional.meta
+wrote Assets/Scenes/UrpDirectional/LightingData.asset
+wrote Assets/Scenes/UrpDirectional/LightingData.asset.meta
+wrote Assets/Scenes/UrpDirectional/Lightmap-0_comp_dir.png
+wrote Assets/Scenes/UrpDirectional/Lightmap-0_comp_dir.png.meta
+wrote Assets/Scenes/UrpDirectional/Lightmap-0_comp_light.exr
+wrote Assets/Scenes/UrpDirectional/Lightmap-0_comp_light.exr.meta

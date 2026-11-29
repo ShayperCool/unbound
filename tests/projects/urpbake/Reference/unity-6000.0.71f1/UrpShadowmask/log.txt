@@ -1,0 +1,13 @@
+bakeStarted
+lightingDataUpdated
+bakeCompleted
+bake True
+wrote Assets/Scenes/UrpShadowmask.meta
+wrote Assets/Scenes/UrpShadowmask/LightingData.asset
+wrote Assets/Scenes/UrpShadowmask/LightingData.asset.meta
+wrote Assets/Scenes/UrpShadowmask/Lightmap-0_comp_dir.png
+wrote Assets/Scenes/UrpShadowmask/Lightmap-0_comp_dir.png.meta
+wrote Assets/Scenes/UrpShadowmask/Lightmap-0_comp_light.exr
+wrote Assets/Scenes/UrpShadowmask/Lightmap-0_comp_light.exr.meta
+wrote Assets/Scenes/UrpShadowmask/Lightmap-0_comp_shadowmask.png
+wrote Assets/Scenes/UrpShadowmask/Lightmap-0_comp_shadowmask.png.meta

@@ -1,0 +1,9 @@
+bakeStarted
+lightingDataUpdated
+bakeCompleted
+bake True
+wrote Assets/Scenes/UrpEnvOnly.meta
+wrote Assets/Scenes/UrpEnvOnly/LightingData.asset
+wrote Assets/Scenes/UrpEnvOnly/LightingData.asset.meta
+wrote Assets/Scenes/UrpEnvOnly/ReflectionProbe-0.exr
+wrote Assets/Scenes/UrpEnvOnly/ReflectionProbe-0.exr.meta

@@ -1,0 +1,111 @@
+[
+  {
+    "classId": 258,
+    "fields": {
+      "m_BakedCoefficients": [],
+      "m_BakedLightOcclusion": [],
+      "m_CorrespondingSourceObject": {
+        "fileID": "0"
+      },
+      "m_Data": {
+        "m_NonTetrahedralizedProbeSetIndexMap": [],
+        "m_Positions": [],
+        "m_ProbeSets": [],
+        "m_Tetrahedralization": {
+          "m_HullRays": [],
+          "m_Tetrahedra": []
+        }
+      },
+      "m_HasBeenEdited": "false",
+      "m_Name": "(Clone)",
+      "m_ObjectHideFlags": "9",
+      "m_PrefabAsset": {
+        "fileID": "0"
+      },
+      "m_PrefabInstance": {
+        "fileID": "0"
+      }
+    },
+    "fileId": 25800002,
+    "type": "LightProbes"
+  },
+  {
+    "classId": 1120,
+    "fields": {
+      "m_AOTextures": [],
+      "m_BakedAmbientProbeInLinear": {
+        "sh[ 0]": "0.18028386",
+        "sh[ 1]": "-0.005682283",
+        "sh[ 2]": "-0.012560707",
+        "sh[ 3]": "0.007252044",
+        "sh[ 4]": "0.0056999815",
+        "sh[ 5]": "-0.009872429",
+        "sh[ 6]": "0.010330164",
+        "sh[ 7]": "-0.010436303",
+        "sh[ 8]": "0.025035579",
+        "sh[ 9]": "0.22571427",
+        "sh[10]": "0.041343894",
+        "sh[11]": "-0.019753411",
+        "sh[12]": "0.011403254",
+        "sh[13]": "0.009111971",
+        "sh[14]": "-0.015783317",
+        "sh[15]": "0.014379995",
+        "sh[16]": "-0.015223784",
+        "sh[17]": "0.03443607",
+        "sh[18]": "0.3069231",
+        "sh[19]": "0.12748519",
+        "sh[20]": "-0.034053363",
+        "sh[21]": "0.019656604",
+        "sh[22]": "0.01636522",
+        "sh[23]": "-0.02834922",
+        "sh[24]": "0.017715566",
+        "sh[25]": "-0.022085316",
+        "sh[26]": "0.04046544"
+      },
+      "m_BakedReflectionProbeCubemaps": [
+        {
+          "fileID": "8900000",
+          "guid": "(new)",
+          "type": "2"
+        }
+      ],
+      "m_BakedReflectionProbes": [],
+      "m_CorrespondingSourceObject": {
+        "fileID": "0"
+      },
+      "m_EnlightenData": "556e69747946530000000008352e782e7800363030302e302e3731663100000000000000004a0000000a00000018000000c300000000000000000000000000001e000100500000000000",
+      "m_EnlightenDataVersion": "112",
+      "m_EnlightenSceneMapping": {
+        "m_Probesets": [],
+        "m_Renderers": [],
+        "m_SystemAtlases": [],
+        "m_Systems": [],
+        "m_TerrainChunks": []
+      },
+      "m_EnlightenSceneMappingRendererIDs": [],
+      "m_LightBakingOutputs": [],
+      "m_LightProbes": {
+        "fileID": "25800002"
+      },
+      "m_Lightmaps": [],
+      "m_LightmapsMode": "0",
+      "m_Lights": [],
+      "m_Name": "LightingData",
+      "m_ObjectHideFlags": "0",
+      "m_PrefabAsset": {
+        "fileID": "0"
+      },
+      "m_PrefabInstance": {
+        "fileID": "0"
+      },
+      "m_Scene": {
+        "fileID": "102900000",
+        "guid": "2f9cf94aa13206a3ea386b762e4729d6",
+        "type": "2"
+      },
+      "rendererData": {}
+    },
+    "fileId": 112000000,
+    "type": "LightingDataAsset"
+  }
+]
