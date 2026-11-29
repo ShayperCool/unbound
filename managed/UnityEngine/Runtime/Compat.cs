@@ -135,6 +135,11 @@ namespace Unbound.Runtime
         /// (tests/projects/playersettingsrest). Other families emit an unmeasured warning on fallback reads.</summary>
         internal static bool PlayerSettingsDefaultsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>EditorUserBuildSettings, EditorUserSettings, and BuildPipeline target/group name
+        /// mappings and defaults measured on Unity 6000.0.71f1
+        /// (tests/projects/editoruserbuildsettings). Other families keep reporting Stubs.NotImplemented.</summary>
+        internal static bool EditorUserBuildSettingsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>VersionControlSettings.mode validation and persistence, EditorSettings unified
         /// enterPlayModeOptionsEnabled/enterPlayModeOptions and persistence after leaving Play mode,
         /// and PlayerSettings runInBackground/defaultScreenWidth/defaultScreenHeight/allowUnsafeCode/

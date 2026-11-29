@@ -572,32 +572,9 @@ namespace UnityEditor
 
         // ---- Per-platform vectors: Batching, Graphics Jobs, Graphics APIs ----
 
-        static BuildTargetGroup TargetGroupOf(BuildTarget platform)
-        {
-            var g = BuildPipeline.GetBuildTargetGroup(platform);
-            if (g != BuildTargetGroup.Unknown) return g;
-            return platform switch
-            {
-                BuildTarget.WSAPlayer => BuildTargetGroup.WSA,
-                BuildTarget.PS4 => BuildTargetGroup.PS4,
-                BuildTarget.PS5 => BuildTargetGroup.PS5,
-                BuildTarget.XboxOne => BuildTargetGroup.XboxOne,
-                BuildTarget.GameCoreXboxOne => BuildTargetGroup.GameCoreXboxOne,
-                BuildTarget.GameCoreXboxSeries => BuildTargetGroup.GameCoreXboxSeries,
-                BuildTarget.Switch => BuildTargetGroup.Switch,
-                BuildTarget.Switch2 => BuildTargetGroup.Switch2,
-                BuildTarget.VisionOS => BuildTargetGroup.VisionOS,
-                BuildTarget.LinuxHeadlessSimulation => BuildTargetGroup.LinuxHeadlessSimulation,
-                BuildTarget.EmbeddedLinux => BuildTargetGroup.EmbeddedLinux,
-                BuildTarget.QNX => BuildTargetGroup.QNX,
-                BuildTarget.Kepler => BuildTargetGroup.Kepler,
-                _ => BuildTargetGroup.Unknown,
-            };
-        }
-
         static string BatchingKey(BuildTarget platform)
         {
-            var group = TargetGroupOf(platform);
+            var group = BuildPipeline.GetBuildTargetGroup(platform);
             return group == BuildTargetGroup.Unknown ? platform.ToString() : NamedBuildTarget.FromBuildTargetGroup(group).TargetName;
         }
 

@@ -1160,26 +1160,6 @@ namespace UnityEditor
         ETC2 = -1,
         ASTC = -1,
     }
-    public enum AndroidBuildSystem
-    {
-        [global::System.Obsolete("Internal build system has been deprecated. Use Gradle instead (UnityUpgradable) -> UnityEditor.AndroidBuildSystem.Gradle")] Internal = 0,
-        Gradle = 1,
-        [global::System.Obsolete("ADT/eclipse project export for Android is no longer supported - please use Gradle export instead")] ADT = 2,
-        VisualStudio = 3,
-    }
-    public enum AndroidBuildType
-    {
-        Debug = 0,
-        Development = 1,
-        Release = 2,
-    }
-    [global::System.Obsolete("UnityEditor.AndroidCreateSymbols has been deprecated. Use UnityEditor.Android.DebugSymbols.level instead")]
-    public enum AndroidCreateSymbols
-    {
-        Disabled = 0,
-        Public = 1,
-        Debugging = 2,
-    }
     [global::Unbound.Stub]
     public unsafe partial struct AndroidDeviceFilterData
     {
@@ -1197,25 +1177,11 @@ namespace UnityEditor
         None = 0U,
         DetectPresentationDisplay = 1U,
     }
-    [global::System.Obsolete("AndroidETC2Fallback is obsolete and has no effect. It will be removed in a subsequent Unity release.")]
-    public enum AndroidETC2Fallback
-    {
-        Quality32Bit = 0,
-        Quality16Bit = 1,
-        Quality32BitDownscaled = 2,
-    }
     public enum AndroidGamepadSupportLevel
     {
         SupportsDPad = 0,
         SupportsGamepad = 1,
         RequiresGamepad = 2,
-    }
-    [global::System.Obsolete("AndroidMinification enum is obsolete.")]
-    public enum AndroidMinification
-    {
-        None = 0,
-        Proguard = 1,
-        Gradle = 2,
     }
     public enum AndroidPreferredInstallLocation
     {
@@ -1795,12 +1761,6 @@ namespace UnityEditor
             [global::Unbound.Stub] public static readonly global::UnityEngine.GUIContent progressIcon;
             [global::Unbound.Stub] public static readonly global::UnityEngine.GUIContent progressHideIcon;
         }
-    }
-    internal enum AppleBuildAndRunType
-    {
-        Xcode = 0,
-        Xcodebuild = 1,
-        iOSDeploy = 2,
     }
     [global::System.Flags]
     public enum AppleMobileArchitecture : uint
@@ -4589,12 +4549,7 @@ namespace UnityEditor
     }
     unsafe partial class BuildPipeline
     {
-        [global::Unbound.Stub] internal static global::UnityEditor.BuildTargetGroup GetBuildTargetGroupByName(string platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetBuildTargetGroupByName"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.BuildTarget GetBuildTargetByName(string platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetBuildTargetByName"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.Scripting.ScriptCompilation.EditorScriptCompilationOptions GetScriptCompileFlags(global::UnityEditor.BuildOptions buildOptions, global::UnityEditor.BuildTarget buildTarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetScriptCompileFlags"); return default; }
-        [global::Unbound.Stub] internal static string GetBuildTargetGroupDisplayName(global::UnityEditor.BuildTargetGroup targetPlatformGroup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetBuildTargetGroupDisplayName"); return default; }
-        [global::Unbound.Stub] public static string GetBuildTargetName(global::UnityEditor.BuildTarget targetPlatform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetBuildTargetName"); return default; }
-        [global::Unbound.Stub] internal static string GetEditorTargetName() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetEditorTargetName"); return default; }
         [global::Unbound.Stub] internal static void ShowBuildProfileWindow() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.ShowBuildProfileWindow"); }
         [global::System.Obsolete("PushAssetDependencies has been made obsolete. Please use the new AssetBundle build system introduced in 5.0 and check BuildAssetBundles documentation for details.")] [global::Unbound.Stub] public static void PushAssetDependencies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.PushAssetDependencies"); }
         [global::System.Obsolete("PopAssetDependencies has been made obsolete. Please use the new AssetBundle build system introduced in 5.0 and check BuildAssetBundles documentation for details.")] [global::Unbound.Stub] public static void PopAssetDependencies() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.PopAssetDependencies"); }
@@ -4635,8 +4590,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static string GetBuildToolsDirectory(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetBuildToolsDirectory"); return default; }
         [global::Unbound.Stub] internal static string GetMonoRuntimeLibDirectory(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetMonoRuntimeLibDirectory"); return default; }
         [global::Unbound.Stub] internal static string CompatibilityProfileToClassLibFolder(global::UnityEditor.ApiCompatibilityLevel compatibilityLevel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.CompatibilityProfileToClassLibFolder"); return default; }
-        [global::Unbound.Stub] internal static string GetBuildTargetGroupName(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetBuildTargetGroupName"); return default; }
-        [global::Unbound.Stub] internal static string GetBuildTargetGroupName(global::UnityEditor.BuildTargetGroup buildTargetGroup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetBuildTargetGroupName"); return default; }
         [global::Unbound.Stub] public static global::UnityEditor.PlayerConnectionInitiateMode GetPlayerConnectionInitiateMode(global::UnityEditor.BuildTarget targetPlatform, global::UnityEditor.BuildOptions buildOptions) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildPipeline.GetPlayerConnectionInitiateMode"); return default; }
     }
     [global::Unbound.Stub]
@@ -5745,12 +5698,6 @@ namespace UnityEditor
         protected abstract void GenerateContent(global::UnityEngine.UIElements.VisualElement root, global::System.Collections.Generic.List<T> components);
         [global::Unbound.Stub] public global::UnityEngine.UIElements.VisualElement CreateContent(global::UnityEngine.GameObject obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ComponentContentGenerator<T>.CreateContent"); return default; }
         [global::Unbound.Stub] protected global::UnityEngine.UIElements.VisualElement AddInfoField(string label, string value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ComponentContentGenerator<T>.AddInfoField"); return default; }
-    }
-    internal enum Compression
-    {
-        None = 0,
-        Lz4 = 2,
-        Lz4HC = 3,
     }
     unsafe partial class ComputeShaderImporter
     {
@@ -7918,135 +7865,21 @@ namespace UnityEditor
     }
     unsafe partial class EditorUserBuildSettings
     {
-        internal const string kSettingArchitecture = "Architecture";
-        [global::System.Obsolete("UnityEditor.activeBuildTargetChanged has been deprecated.Use UnityEditor.Build.IActiveBuildTargetChanged instead.")] [global::Unbound.Stub] public static global::System.Action activeBuildTargetChanged;
-        [global::Unbound.Stub] internal static int GetSelectedSubtargetFor(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.GetSelectedSubtargetFor"); return default; }
-        [global::Unbound.Stub] internal static void SetSelectedSubtargetFor(global::UnityEditor.BuildTarget target, int subtarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SetSelectedSubtargetFor"); }
-        [global::Unbound.Stub] internal static int GetActiveSubtargetFor(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.GetActiveSubtargetFor"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEditor.Compression GetCompressionType(global::UnityEditor.BuildTargetGroup targetGroup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.GetCompressionType"); return default; }
-        [global::Unbound.Stub] internal static void SetCompressionType(global::UnityEditor.BuildTargetGroup targetGroup, global::UnityEditor.Compression type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SetCompressionType"); }
-        [global::Unbound.Stub] internal static string EncodeBase64(string plainText) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.EncodeBase64"); return default; }
-        [global::Unbound.Stub] internal static string DecodeBase64(string base64Text) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.DecodeBase64"); return default; }
         [global::Unbound.Stub] internal static void SetActivePlatformGuid(global::UnityEditor.GUID platformId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SetActivePlatformGuid"); }
         [global::Unbound.Stub] internal static bool SwitchActiveBuildTargetGuid(global::UnityEditor.GUID platformGuid) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTargetGuid"); return default; }
         [global::Unbound.Stub] internal static bool SwitchActiveBuildTargetAndSubtarget(global::UnityEditor.BuildTarget target, int subtarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTargetAndSubtarget"); return default; }
         [global::Unbound.Stub] internal static bool SwitchActiveBuildTargetAndSubtargetAsync(global::UnityEditor.BuildTarget target, int subtarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTargetAndSubtargetAsync"); return default; }
-        [global::Unbound.Stub] public static bool SwitchActiveBuildTargetAsync(global::UnityEditor.BuildTargetGroup targetGroup, global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTargetAsync"); return default; }
-        [global::Unbound.Stub] public static bool SwitchActiveBuildTarget(global::UnityEditor.Build.NamedBuildTarget namedBuildTarget, global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTarget"); return default; }
         [global::Unbound.Stub] internal static bool SwitchActiveBuildTargetAndSubtargetNoCheck(global::UnityEditor.BuildTarget target, int subtarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTargetAndSubtargetNoCheck"); return default; }
         [global::Unbound.Stub] internal static bool SwitchActiveBuildTargetNoCheck(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTargetNoCheck"); return default; }
-        [global::Unbound.Stub] public static void SetPlatformSettings(string platformName, string name, string value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SetPlatformSettings"); }
-        [global::Unbound.Stub] public static void SetPlatformSettings(string buildTargetGroup, string buildTarget, string name, string value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SetPlatformSettings"); }
-        [global::Unbound.Stub] public static string GetPlatformSettings(string platformName, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.GetPlatformSettings"); return default; }
-        [global::Unbound.Stub] public static string GetPlatformSettings(string buildTargetGroup, string platformName, string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.GetPlatformSettings"); return default; }
         [global::Unbound.Stub] internal static void CopyFromBuildProfile(global::UnityEngine.ScriptableObject buildProfile) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.CopyFromBuildProfile"); }
         [global::Unbound.Stub] internal static void CopyToBuildProfile(global::UnityEngine.ScriptableObject buildProfile) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.CopyToBuildProfile"); }
         [global::Unbound.Stub] internal static string[] GetActiveProfileScriptingDefines() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.GetActiveProfileScriptingDefines"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] internal static void SetActiveProfileScriptingDefines(string[] defines) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SetActiveProfileScriptingDefines"); }
         [global::Unbound.Stub] internal static global::UnityEditor.EditorBuildSettingsScene[] GetCachedActiveProfileScenes() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.GetCachedActiveProfileScenes"); return global::System.Array.Empty<global::UnityEditor.EditorBuildSettingsScene>(); }
         [global::Unbound.Stub] internal static void SetCachedActiveProfileScenes(global::UnityEditor.EditorBuildSettingsScene[] scenesList) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SetCachedActiveProfileScenes"); }
-        [global::System.Obsolete("Please use SwitchActiveBuildTarget(BuildTargetGroup targetGroup, BuildTarget target)")] [global::Unbound.Stub] public static bool SwitchActiveBuildTarget(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.SwitchActiveBuildTarget"); return default; }
-        [global::Unbound.Stub] internal static void Internal_ActiveBuildTargetChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.Internal_ActiveBuildTargetChanged"); }
-        internal static global::UnityEditor.AppleBuildAndRunType appleBuildAndRunType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.appleBuildAndRunType"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.appleBuildAndRunType"); } }
-        internal static string appleDeviceId { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.appleDeviceId"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.appleDeviceId"); } }
-        public static global::UnityEditor.BuildTarget selectedStandaloneTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedStandaloneTarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedStandaloneTarget"); } }
-        internal static global::UnityEditor.StandaloneBuildSubtarget selectedStandaloneBuildSubtarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedStandaloneBuildSubtarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedStandaloneBuildSubtarget"); } }
-        public static global::UnityEditor.PS4BuildSubtarget ps4BuildSubtarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.ps4BuildSubtarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.ps4BuildSubtarget"); } }
-        public static global::UnityEditor.PS4HardwareTarget ps4HardwareTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.ps4HardwareTarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.ps4HardwareTarget"); } }
-        public static bool explicitNullChecks { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.explicitNullChecks"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.explicitNullChecks"); } }
-        public static bool explicitDivideByZeroChecks { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.explicitDivideByZeroChecks"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.explicitDivideByZeroChecks"); } }
-        public static bool explicitArrayBoundsChecks { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.explicitArrayBoundsChecks"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.explicitArrayBoundsChecks"); } }
-        public static bool needSubmissionMaterials { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.needSubmissionMaterials"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.needSubmissionMaterials"); } }
-        [global::System.Obsolete("EditorUserBuildSettings.compressWithPsArc is obsolete and has no effect. It will be removed in a subsequent Unity release.")] public static bool compressWithPsArc { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.compressWithPsArc"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.compressWithPsArc"); } }
-        public static bool forceInstallation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.forceInstallation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.forceInstallation"); } }
-        public static bool movePackageToDiscOuterEdge { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.movePackageToDiscOuterEdge"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.movePackageToDiscOuterEdge"); } }
-        public static bool compressFilesInPackage { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.compressFilesInPackage"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.compressFilesInPackage"); } }
-        [global::System.Obsolete("Use EditorUserBuildSettings.standaloneBuildSubtarget instead.")] public static bool enableHeadlessMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.enableHeadlessMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.enableHeadlessMode"); } }
-        [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")] public static int streamingInstallLaunchRange { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.streamingInstallLaunchRange"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.streamingInstallLaunchRange"); } }
-        [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")] public static global::UnityEditor.XboxBuildSubtarget xboxBuildSubtarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxBuildSubtarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxBuildSubtarget"); } }
-        [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")] public static global::UnityEditor.XboxOneDeployMethod xboxOneDeployMethod { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneDeployMethod"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneDeployMethod"); } }
-        [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")] public static global::UnityEditor.XboxOneDeployDrive xboxOneDeployDrive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneDeployDrive"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneDeployDrive"); } }
-        [global::System.Obsolete("xboxOneUsername is deprecated, it is unnecessary and non-functional.")] public static string xboxOneUsername { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneUsername"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneUsername"); } }
-        [global::System.Obsolete("xboxOneNetworkSharePath is deprecated, it is unnecessary and non-functional.")] public static string xboxOneNetworkSharePath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneNetworkSharePath"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneNetworkSharePath"); } }
-        [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")] public static string xboxOneAdditionalDebugPorts { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneAdditionalDebugPorts"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneAdditionalDebugPorts"); } }
-        [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")] public static bool xboxOneRebootIfDeployFailsAndRetry { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneRebootIfDeployFailsAndRetry"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.xboxOneRebootIfDeployFailsAndRetry"); } }
-        public static global::UnityEditor.MobileTextureSubtarget androidBuildSubtarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidBuildSubtarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidBuildSubtarget"); } }
-        public static global::UnityEditor.WebGLTextureSubtarget webGLBuildSubtarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLBuildSubtarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLBuildSubtarget"); } }
-        public static string webGLClientBrowserPath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLClientBrowserPath"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLClientBrowserPath"); } }
-        public static global::UnityEditor.WebGLClientBrowserType webGLClientBrowserType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLClientBrowserType"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLClientBrowserType"); } }
-        internal static global::UnityEditor.WebGLClientPlatform webGLClientPlatform { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLClientPlatform"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLClientPlatform"); } }
-        [global::System.Obsolete("androidETC2Fallback is obsolete and has no effect. It will be removed in a subsequent Unity release.")] public static global::UnityEditor.AndroidETC2Fallback androidETC2Fallback { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidETC2Fallback"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidETC2Fallback"); } }
-        public static global::UnityEditor.AndroidBuildSystem androidBuildSystem { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidBuildSystem"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidBuildSystem"); } }
-        public static global::UnityEditor.AndroidBuildType androidBuildType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidBuildType"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidBuildType"); } }
-        [global::System.Obsolete("androidUseLegacySdkTools has been deprecated. It does not have any effect.")] public static bool androidUseLegacySdkTools { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidUseLegacySdkTools"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidUseLegacySdkTools"); } }
-        [global::System.Obsolete("androidCreateSymbolsZip has been deprecated. Use UnityEditor.Android.UserBuildSettings.DebugSymbols.level property")] public static bool androidCreateSymbolsZip { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidCreateSymbolsZip"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidCreateSymbolsZip"); } }
-        [global::System.Obsolete("androidCreateSymbols has been deprecated. Use UnityEditor.Android.UserBuildSettings.DebugSymbols.level property")] public static global::UnityEditor.AndroidCreateSymbols androidCreateSymbols { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidCreateSymbols"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidCreateSymbols"); } }
-        internal static string androidDeviceSocketAddress { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidDeviceSocketAddress"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidDeviceSocketAddress"); } }
-        internal static string androidCurrentDeploymentTargetId { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidCurrentDeploymentTargetId"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidCurrentDeploymentTargetId"); } }
-        [global::System.Obsolete("EditorUserBuildSettings.wsaSubtarget is obsolete and has no effect. It will be removed in a subsequent Unity release.")] public static global::UnityEditor.WSASubtarget wsaSubtarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaSubtarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaSubtarget"); } }
-        [global::System.Obsolete("EditorUserBuildSettings.wsaSDK is obsolete and has no effect.It will be removed in a subsequent Unity release.")] public static global::UnityEditor.WSASDK wsaSDK { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaSDK"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaSDK"); } }
-        public static global::UnityEditor.WSAUWPBuildType wsaUWPBuildType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaUWPBuildType"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaUWPBuildType"); } }
-        public static string wsaUWPSDK { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaUWPSDK"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaUWPSDK"); } }
-        public static string wsaMinUWPSDK { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaMinUWPSDK"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaMinUWPSDK"); } }
-        public static string wsaArchitecture { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaArchitecture"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaArchitecture"); } }
-        public static string wsaUWPVisualStudioVersion { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaUWPVisualStudioVersion"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaUWPVisualStudioVersion"); } }
-        public static string windowsDevicePortalAddress { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.windowsDevicePortalAddress"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.windowsDevicePortalAddress"); } }
-        public static string windowsDevicePortalUsername { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.windowsDevicePortalUsername"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.windowsDevicePortalUsername"); } }
-        public static string windowsDevicePortalPassword { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.windowsDevicePortalPassword"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.windowsDevicePortalPassword"); } }
-        public static global::UnityEditor.WSABuildAndRunDeployTarget wsaBuildAndRunDeployTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaBuildAndRunDeployTarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.wsaBuildAndRunDeployTarget"); } }
-        public static global::UnityEditor.WindowsBuildAndRunDeployTarget windowsBuildAndRunDeployTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.windowsBuildAndRunDeployTarget"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.windowsBuildAndRunDeployTarget"); } }
-        public static int overrideMaxTextureSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.overrideMaxTextureSize"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.overrideMaxTextureSize"); } }
-        public static global::UnityEditor.Build.OverrideTextureCompression overrideTextureCompression { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.overrideTextureCompression"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.overrideTextureCompression"); } }
         internal static global::UnityEditor.GUID activePlatformGuid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.activePlatformGuid"); return default; } }
-        [global::System.Obsolete("Use PlayerSettings.SetIl2CppCodeGeneration and PlayerSettings.GetIl2CppCodeGeneration instead.")] public static global::UnityEditor.Build.Il2CppCodeGeneration il2CppCodeGeneration { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.il2CppCodeGeneration"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.il2CppCodeGeneration"); } }
-        [global::System.Obsolete("Building with pre-built Engine option is no longer supported.")] public static bool webGLUsePreBuiltUnityEngine { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLUsePreBuiltUnityEngine"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.webGLUsePreBuiltUnityEngine"); } }
-        public static bool buildWithDeepProfilingSupport { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.buildWithDeepProfilingSupport"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.buildWithDeepProfilingSupport"); } }
-        public static bool waitForPlayerConnection { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.waitForPlayerConnection"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.waitForPlayerConnection"); } }
-        [global::System.Obsolete("EditorUserBuildSettings.symlinkLibraries is obsolete. Use EditorUserBuildSettings.symlinkSources instead (UnityUpgradable) -> [UnityEditor] EditorUserBuildSettings.symlinkSources")] public static bool symlinkLibraries { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.symlinkLibraries"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.symlinkLibraries"); } }
-        public static bool symlinkSources { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.symlinkSources"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.symlinkSources"); } }
-        internal static bool symlinkTrampoline { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.symlinkTrampoline"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.symlinkTrampoline"); } }
-        public static global::UnityEditor.XcodeBuildConfig iOSXcodeBuildConfig { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.iOSXcodeBuildConfig"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.iOSXcodeBuildConfig"); } }
-        public static global::UnityEditor.XcodeBuildConfig macOSXcodeBuildConfig { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.macOSXcodeBuildConfig"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.macOSXcodeBuildConfig"); } }
-        [global::System.Obsolete("iOSBuildConfigType is obsolete. Use iOSXcodeBuildConfig instead (UnityUpgradable) -> iOSXcodeBuildConfig")] public static global::UnityEditor.iOSBuildType iOSBuildConfigType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.iOSBuildConfigType"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.iOSBuildConfigType"); } }
-        public static bool switchCreateRomFile { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchCreateRomFile"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchCreateRomFile"); } }
-        public static bool switchEnableRomCompression { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableRomCompression"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableRomCompression"); } }
-        public static bool switchSaveADF { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchSaveADF"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchSaveADF"); } }
-        public static global::UnityEditor.SwitchRomCompressionType switchRomCompressionType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchRomCompressionType"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchRomCompressionType"); } }
-        public static int switchRomCompressionLevel { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchRomCompressionLevel"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchRomCompressionLevel"); } }
-        public static string switchRomCompressionConfig { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchRomCompressionConfig"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchRomCompressionConfig"); } }
-        public static bool switchNVNGraphicsDebugger { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNGraphicsDebugger"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNGraphicsDebugger"); } }
-        public static bool generateNintendoSwitchShaderInfo { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.generateNintendoSwitchShaderInfo"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.generateNintendoSwitchShaderInfo"); } }
-        public static bool switchNVNShaderDebugging { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNShaderDebugging"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNShaderDebugging"); } }
-        [global::System.Obsolete("switchNVNAftermath is deprecated, use switchNVNAftermathLevel instead.")] public static bool switchNVNAftermath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNAftermath"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNAftermath"); } }
-        public static int switchNVNAftermathLevel { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNAftermathLevel"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNAftermathLevel"); } }
-        [global::System.Obsolete("switchNVNDrawValidation is deprecated, use switchNVNDrawValidation_Heavy instead.")] public static bool switchNVNDrawValidation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNDrawValidation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNDrawValidation"); } }
-        public static bool switchNVNDrawValidation_Light { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNDrawValidation_Light"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNDrawValidation_Light"); } }
-        public static bool switchNVNDrawValidation_Heavy { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNDrawValidation_Heavy"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchNVNDrawValidation_Heavy"); } }
-        public static bool switchEnableMemoryTracker { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableMemoryTracker"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableMemoryTracker"); } }
-        public static bool switchWaitForMemoryTrackerOnStartup { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchWaitForMemoryTrackerOnStartup"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchWaitForMemoryTrackerOnStartup"); } }
-        public static bool switchEnableDebugPad { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableDebugPad"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableDebugPad"); } }
-        [global::System.Obsolete("EditorUserBuildSettings.switchRedirectWritesToHostMount is obsolete. Use EditorUserBuildSettings.switchEnableHostIO instead (UnityUpgradable) -> switchEnableHostIO")] public static bool switchRedirectWritesToHostMount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchRedirectWritesToHostMount"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchRedirectWritesToHostMount"); } }
-        public static bool switchEnableHostIO { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableHostIO"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableHostIO"); } }
-        public static bool switchHTCSScriptDebugging { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchHTCSScriptDebugging"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchHTCSScriptDebugging"); } }
-        public static bool switchUseLegacyNvnPoolAllocator { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchUseLegacyNvnPoolAllocator"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchUseLegacyNvnPoolAllocator"); } }
-        public static bool switchEnableUnpublishableErrors { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableUnpublishableErrors"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchEnableUnpublishableErrors"); } }
-        internal static global::UnityEditor.SwitchShaderCompilerConfig switchShaderCompilerConfig { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchShaderCompilerConfig"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.switchShaderCompilerConfig"); } }
-        public static bool installInBuildFolder { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.installInBuildFolder"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.installInBuildFolder"); } }
-        public static bool waitForManagedDebugger { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.waitForManagedDebugger"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.waitForManagedDebugger"); } }
-        public static int managedDebuggerFixedPort { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.managedDebuggerFixedPort"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.managedDebuggerFixedPort"); } }
         internal static bool isBuildProfileAvailable { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.isBuildProfileAvailable"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.isBuildProfileAvailable"); } }
         internal static global::UnityEditor.Build.Profile.BuildProfile activeBuildProfile { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.activeBuildProfile"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.activeBuildProfile"); } }
-        [global::System.Obsolete("forceOptimizeScriptCompilation is obsolete - will always return false. Control script optimization using the 'IL2CPP optimization level' configuration in Player Settings / Other.")] public static bool forceOptimizeScriptCompilation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.forceOptimizeScriptCompilation"); return default; } }
-        [global::System.Obsolete("androidDebugMinification is obsolete. Use PlayerSettings.Android.minifyDebug")] public static global::UnityEditor.AndroidMinification androidDebugMinification { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidDebugMinification"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidDebugMinification"); } }
-        [global::System.Obsolete("androidReleaseMinification is obsolete. Use PlayerSettings.Android.minifyRelease")] public static global::UnityEditor.AndroidMinification androidReleaseMinification { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidReleaseMinification"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.androidReleaseMinification"); } }
-        public static bool remoteDeviceInfo { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.remoteDeviceInfo"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.remoteDeviceInfo"); } }
-        public static string remoteDeviceAddress { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.remoteDeviceAddress"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.remoteDeviceAddress"); } }
-        public static string remoteDeviceUsername { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.remoteDeviceUsername"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.remoteDeviceUsername"); } }
-        public static string remoteDeviceExports { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.remoteDeviceExports"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.remoteDeviceExports"); } }
-        public static string pathOnRemoteDevice { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.pathOnRemoteDevice"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.pathOnRemoteDevice"); } }
-        [global::System.Obsolete("EditorUserBuildSettings.selectedEmbeddedLinuxArchitecture is deprecated. EmbeddedLinux.Settings.architecture instead. (UnityUpgradable) -> [UnityEditor.EmbeddedLinux.Extensions] UnityEditor.EmbeddedLinux.Settings.architecture")] public static global::UnityEditor.EmbeddedLinuxArchitecture selectedEmbeddedLinuxArchitecture { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedEmbeddedLinuxArchitecture"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedEmbeddedLinuxArchitecture"); } }
-        [global::System.Obsolete("EditorUserBuildSettings.selectedQnxOsVersion is deprecated. Use QNX.Settings.osVersion instead. (UnityUpgradable) -> [UnityEditor.QNX.Extensions] UnityEditor.QNX.Settings.osVersion")] public static global::UnityEditor.QNXOsVersion selectedQnxOsVersion { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedQnxOsVersion"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedQnxOsVersion"); } }
-        [global::System.Obsolete("EditorUserBuildSettings.selectedQnxArchitecture is deprecated. Use QNX.Settings.architecture instead. (UnityUpgradable) -> [UnityEditor.QNX.Extensions] UnityEditor.QNX.Settings.architecture")] public static global::UnityEditor.QNXArchitecture selectedQnxArchitecture { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedQnxArchitecture"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettings.selectedQnxArchitecture"); } }
     }
     [global::Unbound.Stub]
     internal unsafe static partial class EditorUserBuildSettingsUtils
@@ -8060,26 +7893,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static void Select(this global::UnityEditor.Build.BuildPlatform buildPlatform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettingsUtils.Select"); }
         [global::Unbound.Stub] public static bool SetActive(this global::UnityEditor.Build.BuildPlatform buildPlatform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettingsUtils.SetActive"); return default; }
         [global::Unbound.Stub] public static bool SetActive(this global::UnityEditor.Build.BuildPlatform buildPlatform, global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserBuildSettingsUtils.SetActive"); return default; }
-    }
-    unsafe partial class EditorUserSettings
-    {
-        [global::Unbound.Stub] internal static void SetPrivateConfigValue(string name, string value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.SetPrivateConfigValue"); }
-        [global::Unbound.Stub] internal static void SoftReset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.SoftReset"); }
-        public static bool AutomaticAdd { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.AutomaticAdd"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.AutomaticAdd"); } }
-        public static bool WorkOffline { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.WorkOffline"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.WorkOffline"); } }
-        public static bool showFailedCheckout { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.showFailedCheckout"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.showFailedCheckout"); } }
-        public static bool overwriteFailedCheckoutAssets { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.overwriteFailedCheckoutAssets"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.overwriteFailedCheckoutAssets"); } }
-        public static bool overlayIcons { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.overlayIcons"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.overlayIcons"); } }
-        public static bool hierarchyOverlayIcons { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.hierarchyOverlayIcons"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.hierarchyOverlayIcons"); } }
-        public static bool otherOverlayIcons { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.otherOverlayIcons"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.otherOverlayIcons"); } }
-        public static bool allowAsyncStatusUpdate { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.allowAsyncStatusUpdate"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.allowAsyncStatusUpdate"); } }
-        public static bool scanLocalPackagesOnConnect { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.scanLocalPackagesOnConnect"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.scanLocalPackagesOnConnect"); } }
-        internal static bool DebugCmd { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.DebugCmd"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.DebugCmd"); } }
-        internal static bool DebugOut { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.DebugOut"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.DebugOut"); } }
-        internal static bool DebugCom { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.DebugCom"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.DebugCom"); } }
-        public static bool artifactGarbageCollection { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.artifactGarbageCollection"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.artifactGarbageCollection"); } }
-        public static bool compressAssetsOnImport { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.compressAssetsOnImport"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.compressAssetsOnImport"); } }
-        public static global::UnityEditor.SemanticMergeMode semanticMergeMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.semanticMergeMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUserSettings.semanticMergeMode"); } }
     }
     unsafe partial class EditorUtility
     {
@@ -8285,21 +8098,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public void ClearElement() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ElementHighlighter.ClearElement"); }
         [global::Unbound.Stub] public void HighlightElement(global::UnityEngine.UIElements.VisualElement rootElement, global::UnityEngine.Rect elementRect, global::UnityEngine.GUIStyle style = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ElementHighlighter.HighlightElement"); }
         public bool IsEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ElementHighlighter.IsEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ElementHighlighter.IsEnabled"); } }
-    }
-    public enum EmbeddedArchitecture
-    {
-        Arm64 = 0,
-        [global::System.Obsolete("Arm32 has been removed in 2023.2")] Arm32 = 1,
-        X64 = 2,
-        [global::System.Obsolete("X86 has been removed in 2023.2")] X86 = 3,
-    }
-    [global::System.Obsolete("EmbeddedLinuxArchitecture is deprecated. Use EmbeddedArchitecture. (UnityUpgradable) -> EmbeddedArchitecture")]
-    public enum EmbeddedLinuxArchitecture
-    {
-        Arm64 = 0,
-        [global::System.Obsolete("Arm32 has been removed in 2023.2")] Arm32 = 1,
-        X64 = 2,
-        [global::System.Obsolete("X86 has been removed in 2023.2")] X86 = 3,
     }
     [global::Unbound.Stub]
     internal unsafe partial class EmissionModuleUI : global::UnityEditor.ModuleUI
@@ -13567,16 +13365,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] public MissingBuildPropertiesException() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MissingBuildPropertiesException.ctor"); }
     }
-    public enum MobileTextureSubtarget
-    {
-        Generic = 0,
-        DXT = 1,
-        PVRTC = 2,
-        [global::System.Obsolete("UnityEditor.MobileTextureSubtarget.ATC has been deprecated. Use UnityEditor.MobileTextureSubtarget.ETC instead (UnityUpgradable) -> UnityEditor.MobileTextureSubtarget.ETC")] ATC = 3,
-        ETC = 4,
-        ETC2 = 5,
-        ASTC = 6,
-    }
     internal enum ModeAction
     {
     }
@@ -14769,19 +14557,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public int GetCurrentOverrideCount(int assetIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.OverridesCounterForPrefabAssets.GetCurrentOverrideCount"); return default; }
         [global::Unbound.Stub] public bool MoveNext() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.OverridesCounterForPrefabAssets.MoveNext"); return default; }
         public bool changedCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.OverridesCounterForPrefabAssets.changedCount"); return default; } }
-    }
-    public enum PS4BuildSubtarget
-    {
-        PCHosted = 0,
-        Package = 1,
-        Iso = 2,
-        GP4Project = 3,
-    }
-    public enum PS4HardwareTarget
-    {
-        BaseOnly = 0,
-        [global::System.Obsolete("Enum member PS4HardwareTarget.NeoAndBase has been deprecated. Use PS4HardwareTarget.ProAndBase instead (UnityUpgradable) -> ProAndBase")] NeoAndBase = 1,
-        ProAndBase = 1,
     }
     [global::Unbound.Stub]
     internal unsafe partial class PackageExport : global::UnityEditor.EditorWindow
@@ -18355,19 +18130,6 @@ namespace UnityEditor
             Ok = 6,
         }
     }
-    [global::System.Obsolete("QNXArchitecture is deprecated. Use EmbeddedArchitecture. (UnityUpgradable) -> EmbeddedArchitecture")]
-    public enum QNXArchitecture
-    {
-        Arm64 = 0,
-        [global::System.Obsolete("Arm32 has been removed in 2023.2")] Arm32 = 1,
-        X64 = 2,
-        [global::System.Obsolete("X86 has been removed in 2023.2")] X86 = 3,
-    }
-    public enum QNXOsVersion
-    {
-        [global::System.Obsolete("Neutrino RTOS 7.0 has been removed in 2023.2")] Neutrino70 = 0,
-        Neutrino71 = 1,
-    }
     [global::Unbound.Stub]
     internal unsafe partial struct QualityCurvesTime
     {
@@ -20151,12 +19913,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void CopyInsertSelection() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SelectionCommands.CopyInsertSelection"); }
         [global::Unbound.Stub] internal static void PasteInsertSelection() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SelectionCommands.PasteInsertSelection"); }
     }
-    public enum SemanticMergeMode
-    {
-        Off = 0,
-        Premerge = 1,
-        Ask = 2,
-    }
     [global::Unbound.Stub]
     internal unsafe sealed partial class SerializationDebug
     {
@@ -21543,17 +21299,6 @@ namespace UnityEditor
             Manual = 4,
             TypesMax = 5,
         }
-    }
-    public enum SwitchRomCompressionType
-    {
-        None = 0,
-        Lz4 = 1,
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial struct SwitchShaderCompilerConfig
-    {
-        [global::Unbound.Stub] internal int glslcDebugLevel;
-        [global::Unbound.Stub] internal string debugInfoOutputPath;
     }
     [global::Unbound.Stub]
     internal unsafe partial class SyncVS
@@ -23411,39 +23156,11 @@ namespace UnityEditor
         public global::UnityEngine.Animator animator { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VisualizationBlendTree.animator"); return default; } }
         public bool controllerDirty { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VisualizationBlendTree.controllerDirty"); return default; } }
     }
-    public enum WSABuildAndRunDeployTarget
-    {
-        LocalMachine = 0,
-        [global::System.Obsolete("UnityEditor.WSABuildAndRunDeployTarget.WindowsPhone is obsolete.")] WindowsPhone = 1,
-        DevicePortal = 2,
-    }
     public enum WSABuildType
     {
         Debug = 0,
         Release = 1,
         Master = 2,
-    }
-    public enum WSASDK
-    {
-        SDK80 = 0,
-        SDK81 = 1,
-        PhoneSDK81 = 2,
-        UniversalSDK81 = 3,
-        UWP = 4,
-    }
-    [global::System.Obsolete("WSASubtarget is obsolete and has no effect. It will be removed in a subsequent Unity release.")]
-    public enum WSASubtarget
-    {
-        AnyDevice = 0,
-        PC = 1,
-        Mobile = 2,
-        HoloLens = 3,
-    }
-    public enum WSAUWPBuildType
-    {
-        XAML = 0,
-        D3D = 1,
-        ExecutableOnly = 2,
     }
     [global::Unbound.Stub]
     internal unsafe partial class WaveformPreview : global::System.IDisposable
@@ -23527,21 +23244,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public override string GetInfoString() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.WebCamTextureInspector.GetInfoString"); return default; }
         [global::Unbound.Stub] public WebCamTextureInspector() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.WebCamTextureInspector.ctor"); }
     }
-    public enum WebGLClientBrowserType
-    {
-        Default = 0,
-        Edge = 1,
-        Safari = 2,
-        Firefox = 3,
-        Chrome = 4,
-        Chromium = 5,
-    }
-    internal enum WebGLClientPlatform
-    {
-        Desktop = 0,
-        Android = 1,
-        iOS = 2,
-    }
     public enum WebGLCompressionFormat
     {
         Brotli = 0,
@@ -23578,13 +23280,6 @@ namespace UnityEditor
         Default = 0,
         LowPower = 1,
         HighPerformance = 2,
-    }
-    public enum WebGLTextureSubtarget
-    {
-        Generic = 0,
-        DXT = 1,
-        ETC2 = 3,
-        ASTC = 4,
     }
     public enum WebGLWasmArithmeticExceptions
     {
@@ -23731,11 +23426,6 @@ namespace UnityEditor
             SaveLayoutPreferences = 32,
         }
     }
-    public enum WindowsBuildAndRunDeployTarget
-    {
-        LocalMachine = 0,
-        DevicePortal = 2,
-    }
     public enum WindowsGamepadBackendHint
     {
         WindowsGamepadBackendHintDefault = 0,
@@ -23756,34 +23446,6 @@ namespace UnityEditor
         Loop = 2,
         PingPong = 4,
     }
-    public enum XboxBuildSubtarget
-    {
-        Development = 0,
-        Master = 1,
-        Debug = 2,
-    }
-    [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")]
-    public enum XboxOneDeployDrive
-    {
-        Default = 0,
-        Retail = 1,
-        Development = 2,
-        Ext1 = 3,
-        Ext2 = 4,
-        Ext3 = 5,
-        Ext4 = 6,
-        Ext5 = 7,
-        Ext6 = 8,
-        Ext7 = 9,
-    }
-    [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")]
-    public enum XboxOneDeployMethod
-    {
-        Push = 0,
-        RunFromPC = 2,
-        Package = 3,
-        PackageStreaming = 4,
-    }
     [global::System.Obsolete("The XDK Xbox One platform was removed in 2021.1")]
     public enum XboxOneEncryptionLevel
     {
@@ -23803,11 +23465,6 @@ namespace UnityEditor
     {
         Chunk = 1,
         File = 2,
-    }
-    public enum XcodeBuildConfig
-    {
-        Debug = 0,
-        Release = 1,
     }
     [global::System.Serializable]
     [global::Unbound.Stub]
@@ -23956,12 +23613,6 @@ namespace UnityEditor
         [global::System.Obsolete("iOSBackgroundMode.BluetoothPeripheral has been deprecated. Use ActsAsABluetoothLEAccessory instead (UnityUpgradable) -> ActsAsABluetoothLEAccessory")] BluetoothPeripheral = 64U,
         [global::System.Obsolete("iOSBackgroundMode.Fetch has been deprecated. Use BackgroundFetch instead (UnityUpgradable) -> BackgroundFetch")] Fetch = 128U,
         [global::System.Obsolete("iOSBackgroundMode.RemoteNotification has been deprecated. Use RemoteNotifications instead (UnityUpgradable) -> RemoteNotifications")] RemoteNotification = 256U,
-    }
-    [global::System.Obsolete("iOSBuildType is obsolete. Use XcodeBuildConfig instead (UnityUpgradable) -> XcodeBuildConfig")]
-    public enum iOSBuildType
-    {
-        Debug = 0,
-        Release = 1,
     }
     [global::Unbound.Stub]
     public unsafe partial class iOSDeviceRequirement
@@ -25143,20 +24794,6 @@ namespace UnityEditor.Build
     {
         [global::Unbound.Stub] internal static global::UnityEditor.Build.NamedBuildTarget FromActiveSettings(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Build.NamedBuildTarget.FromActiveSettings"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.Build.NamedBuildTarget FromTargetAndSubtarget(global::UnityEditor.BuildTarget target, int subtarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Build.NamedBuildTarget.FromTargetAndSubtarget"); return default; }
-    }
-    public enum OSArchitecture
-    {
-        x64 = 0,
-        ARM64 = 1,
-        x64ARM64 = 2,
-        x86 = 3,
-    }
-    public enum OverrideTextureCompression
-    {
-        NoOverride = 0,
-        ForceUncompressed = 1,
-        ForceFastCompressor = 2,
-        ForceNoCrunchCompression = 3,
     }
 }
 namespace UnityEditor.Build.Content
