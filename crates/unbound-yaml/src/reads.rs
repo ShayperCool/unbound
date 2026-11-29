@@ -146,15 +146,15 @@ pub fn read_documents(path: &Path) -> anyhow::Result<Vec<Document>> {
     read_documents_with(path, false)
 }
 
-/// Reads Unity settings with typed strings, including literal `null`, `~`, and wrapped
-/// strings whose continuation starts with `#`. Empty values still represent missing data.
-pub fn read_documents_with_literal_strings(path: &Path) -> anyhow::Result<Vec<Document>> {
+/// Reads the typed names and scalar continuations written by the measured TagManager serializer.
+/// Empty values still represent missing data.
+pub fn read_tag_manager_documents(path: &Path) -> anyhow::Result<Vec<Document>> {
     read_documents_with(path, true)
 }
 
-fn read_documents_with(path: &Path, literal_strings: bool) -> anyhow::Result<Vec<Document>> {
+fn read_documents_with(path: &Path, tag_manager_strings: bool) -> anyhow::Result<Vec<Document>> {
     let text = std::fs::read_to_string(path)?;
-    let mut docs = crate::parse_documents_with(&text, literal_strings)?;
+    let mut docs = crate::parse_documents_with(&text, tag_manager_strings)?;
     FILE_READS.with(|slot| {
         if let Some(capture) = slot.borrow_mut().as_mut() {
             for doc in &mut docs {
