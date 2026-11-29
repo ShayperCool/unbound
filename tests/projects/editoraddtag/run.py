@@ -46,7 +46,11 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'first-tag': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-tag-body': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'empty-sorting-map': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'tag-body-boundary': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'tag-body-boundary': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'sorting-tab-field': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-tag-hash': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'nested-rendering-item': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'sorting-map': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -60,7 +64,8 @@ COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
               'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
               'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag',
-              'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary')
+              'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary', 'sorting-tab-field', 'tabbed-tag-hash',
+              'nested-rendering-item', 'sorting-map')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -162,6 +167,19 @@ def assemble_editor_session(root, profile):
             )
         if profile == 'tag-body-boundary':
             fixture = fixture.replace(b'  tags:\n', b'  tags:  \n  # note before tags\n', 1)
+        if profile == 'sorting-tab-field':
+            fixture = fixture.replace(b'  - name: null\n', b'  - name:\tNext\n', 1)
+            fixture = fixture.replace(b'  - ~\n', b'  - CustomDraw\n', 1)
+        if profile == 'tabbed-tag-hash':
+            fixture = fixture.replace(b'  tags:\n', b'  tags:\t\n  # note\n', 1)
+        if profile == 'nested-rendering-item':
+            fixture = fixture.replace(b'  m_RenderingLayers:\n  - Default\n  - ~\n',
+                                      b'  m_RenderingLayers: [Default, {name: [Wrong]}, After]\n', 1)
+        if profile == 'sorting-map':
+            fixture = fixture[:fixture.index(b'  m_SortingLayers:\n')] + (
+                b'  m_SortingLayers: {name: Custom, uniqueID: 42}\n'
+                b'  m_RenderingLayers: [Default, Extra]\n'
+            )
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
