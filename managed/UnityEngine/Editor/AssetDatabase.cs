@@ -868,7 +868,11 @@ namespace UnityEditor
         [Obsolete("Use TryParse instead")]
         public bool ParseExact(string hex) => TryParse(hex, out this);
 
-        public static bool TryParse(string hex, out GUID result)
+        public static bool TryParse(string hex, out GUID result) =>
+            TryParseWords(hex, out result) && !result.Empty();
+
+        /// <summary>Parses 32 hex digits into Unity's 4-uint word layout, accepting the all-zero GUID.</summary>
+        internal static bool TryParseWords(string hex, out GUID result)
         {
             result = default;
             if (hex == null || hex.Length != 32) return false;
@@ -876,7 +880,7 @@ namespace UnityEditor
                 || !TryReadWord(hex, 16, out uint v2) || !TryReadWord(hex, 24, out uint v3))
                 return false;
             result = new GUID(v0, v1, v2, v3);
-            return !result.Empty();
+            return true;
         }
 
         public static GUID Generate() => new GUID(Guid.NewGuid().ToString("N"));

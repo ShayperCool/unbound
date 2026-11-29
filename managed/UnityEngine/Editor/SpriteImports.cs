@@ -21,23 +21,9 @@ namespace UnityEditor
         /// <summary>Unity's class name of a sprite, whose file id hash names its ID.</summary>
         const string SpriteClass = "Sprite";
 
-        /// <summary>The third word of an Editor-made sprite ID (crates/unbound-assets meta::sprite_id).</summary>
-        const uint SpriteIdWord = 0x80;
-
         /// <summary>The sprite ID the Editor gives a sprite whose file id is <paramref name="fileId"/>:
         /// a GUID of the id's low and high words and 0x80, in Unity's GUID text.</summary>
-        internal static string SpriteId(long fileId)
-        {
-            ulong id = (ulong)fileId;
-            return Word((uint)id) + Word((uint)(id >> 32)) + Word(SpriteIdWord) + Word(0);
-        }
-
-        static string Word(uint word)
-        {
-            var hex = word.ToString("x8", CultureInfo.InvariantCulture).ToCharArray();
-            Array.Reverse(hex);
-            return new string(hex);
-        }
+        internal static string SpriteId(long fileId) => GUID.CreateGUIDFromSInt64(fileId).ToString();
 
         /// <summary>The ID of a texture's single sprite: that of a sprite of no name, whatever the
         /// texture (tests/projects/spritemeta sprites.EmptyId, sprites.Bare).</summary>

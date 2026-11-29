@@ -218,47 +218,13 @@ namespace UnityEngine.U2D
         }
 
         /// <summary>Compares two 32-hex-digit Unity asset GUID strings in Unity's four unsigned
-        /// 32-bit word order, where each 8-hex-digit chunk stores nibbles from least significant
-        /// (<c>index + 0</c>) to most significant (<c>index + 7</c>).</summary>
+        /// 32-bit word order, falling back to ordinal case-insensitive comparison for non-GUID strings.</summary>
         internal static int CompareUnityGuid(string a, string b)
         {
-            if (TryParseUnityGuidWords(a, out uint a0, out uint a1, out uint a2, out uint a3)
-                && TryParseUnityGuidWords(b, out uint b0, out uint b1, out uint b2, out uint b3))
-            {
-                int c = a0.CompareTo(b0); if (c != 0) return c;
-                c = a1.CompareTo(b1); if (c != 0) return c;
-                c = a2.CompareTo(b2); if (c != 0) return c;
-                return a3.CompareTo(b3);
-            }
+            if (UnityEditor.GUID.TryParseWords(a, out var ga) && UnityEditor.GUID.TryParseWords(b, out var gb))
+                return ga.CompareTo(gb);
             return StringComparer.OrdinalIgnoreCase.Compare(a, b);
         }
-
-        static bool TryParseUnityGuidWords(string hex, out uint w0, out uint w1, out uint w2, out uint w3)
-        {
-            w0 = w1 = w2 = w3 = 0;
-            if (string.IsNullOrEmpty(hex) || hex.Length != 32) return false;
-            return TryParseWord(hex, 0, out w0)
-                && TryParseWord(hex, 8, out w1)
-                && TryParseWord(hex, 16, out w2)
-                && TryParseWord(hex, 24, out w3);
-        }
-
-        static bool TryParseWord(string hex, int offset, out uint word)
-        {
-            word = 0;
-            for (int nibble = 0; nibble < 8; nibble++)
-            {
-                int digit = HexDigit(hex[offset + nibble]);
-                if (digit < 0) return false;
-                word |= (uint)digit << (nibble * 4);
-            }
-            return true;
-        }
-
-        static int HexDigit(char c) =>
-            c >= '0' && c <= '9' ? c - '0' :
-            c >= 'a' && c <= 'f' ? c - 'a' + 10 :
-            c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 
         static Atlas BuildAtlas(AtlasJson a)
         {
