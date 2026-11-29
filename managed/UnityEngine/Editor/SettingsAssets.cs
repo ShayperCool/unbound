@@ -1292,7 +1292,15 @@ namespace Unbound.Runtime
             {
                 var s = (string)node.Value ?? "";
                 var raw = UnityYamlWriter.Scalar(s);
-                if (raw.Length > 0 && raw[0] != '\'' && raw[0] != '"') raw = UnityYamlText.WrapPlain(raw, column, indent + 2);
+                if (raw.Length > 0 && raw[0] != '\'' && raw[0] != '"')
+                {
+                    // A sorting layer's name starts on the sequence item's line.
+                    bool sortingName = node.Name == "name"
+                        && node.Parent is { IsElement: true, Parent.Parent.Name: "m_SortingLayers" }
+                        && Compat.TagManagerSortingNameWriteMeasured
+                        && TargetOf(node) is SettingsFile { Name: "TagManager" };
+                    raw = UnityYamlText.WrapPlain(raw, sortingName ? column - 1 : column, sortingName ? indent : indent + 2);
+                }
                 return YText.Scalar(raw);
             }
             if (node.Shape == Shape.Bool) return YText.Scalar((bool)node.Value ? "1" : "0");
