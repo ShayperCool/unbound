@@ -1225,7 +1225,7 @@ Preset:
                     AssetDatabase.List("[{\"guid\":\"cccccccccccccccccccccccccccccccc\",\"path\":\"Assets/Clip.wav\",\"kind\":\"audio\"}]");
                     try
                     {
-                        var bundleHook = typeof(AudioBundleOnlyPostprocessor).GetMethod(nameof(AudioBundleOnlyPostprocessor.OnPreprocessAsset));
+                        var bundleHook = typeof(AudioBundleOnlyPostprocessor).GetMethod(nameof(AudioBundleOnlyPostprocessor.ApplyBundles));
                         using (AssetImporter.Importing("Assets/Clip.wav", audio))
                         using (AssetPostprocessing.HooksForTests("OnPreprocessAsset", new List<(int, Type, System.Reflection.MethodInfo)>
                             { (0, typeof(AudioBundleOnlyPostprocessor), bundleHook) }))
@@ -1259,8 +1259,8 @@ Preset:
                     PrefabSessionReusePostprocessor.LastOnPreprocess = null;
                     try
                     {
-                        var preMethod = typeof(PrefabSessionReusePostprocessor).GetMethod(nameof(PrefabSessionReusePostprocessor.OnPreprocessAsset));
-                        var postMethod = typeof(PrefabSessionReusePostprocessor).GetMethod(nameof(PrefabSessionReusePostprocessor.OnPostprocessPrefab));
+                        var preMethod = typeof(PrefabSessionReusePostprocessor).GetMethod(nameof(PrefabSessionReusePostprocessor.CapturePreprocess));
+                        var postMethod = typeof(PrefabSessionReusePostprocessor).GetMethod(nameof(PrefabSessionReusePostprocessor.HandlePrefab));
                         using (AssetPostprocessing.HooksForTests("OnPreprocessAsset", new List<(int, Type, System.Reflection.MethodInfo)>
                             { (0, typeof(PrefabSessionReusePostprocessor), preMethod) }))
                         using (AssetPostprocessing.HooksForTests("OnPostprocessPrefab", new List<(int, Type, System.Reflection.MethodInfo)>
@@ -1300,14 +1300,16 @@ Preset:
 
         sealed class AudioBundleOnlyPostprocessor : AssetPostprocessor
         {
-            public void OnPreprocessAsset() => assetImporter?.SetBundleFields("PPBundle", "PPHD");
+            // Not a message name: other tests' editor domain must not see a postprocessor.
+            public void ApplyBundles() => assetImporter?.SetBundleFields("PPBundle", "PPHD");
         }
 
         sealed class PrefabSessionReusePostprocessor : AssetPostprocessor
         {
             internal static PrefabSessionReusePostprocessor LastOnPreprocess;
-            public void OnPreprocessAsset() => LastOnPreprocess = this;
-            public void OnPostprocessPrefab(GameObject _) { }
+            // Not message names: other tests' editor domain must not see a postprocessor.
+            public void CapturePreprocess() => LastOnPreprocess = this;
+            public void HandlePrefab(GameObject _) { }
         }
 
         [Fact]
