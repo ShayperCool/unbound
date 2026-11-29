@@ -113,8 +113,8 @@ namespace UnityEngine
                     // given: the decision WriteLightingData makes with what the bake made).
                     // (A renderer the bake does not take, said above, changes their light: none.)
                     bool lightmaps = settings != null && settings.bakedGI && Native.IsReady && !added
-                        && Unwritten(settings, FolderOf(scene), environment.Made, Rendering.GraphicsSettings.currentRenderPipeline != null,
-                            lightmapsMade: true, probes: null, probeGroups: HasProbeGroups(file)) == null;
+                        && Unwritten(settings, FolderOf(scene), environment.Made,
+                            lightmapsMade: true, probes: null) == null;
                     // (Its baked lightmaps and probes are said where they are not made; a renderer
                     // added after the load is said above.)
                     NoteBakeParts(file, settings, ScriptBake, bakedMade: lightmaps || added);
@@ -294,15 +294,16 @@ namespace UnityEngine
         /// Subtractive, compressed lightmaps, and LightProbeGroups: tests/projects/bakedbuffers,
         /// tests/projects/apvbake, tests/projects/urpbake). <paramref name="editable"/>: whether a
         /// path is of the project's own assets (AssetDatabase's answer by default).</summary>
-        internal static string Unwritten(LightingSettings settings, string folder, bool environmentMade, bool renderPipeline,
-            bool lightmapsMade, string probes, Func<string, bool> editable = null, bool probeGroups = false) =>
+        internal static string Unwritten(LightingSettings settings, string folder, bool environmentMade,
+            bool lightmapsMade, string probes, Func<string, bool> editable = null) =>
             settings == null ? "a scene without Lighting Settings (the defaults') is not written yet"
             : settings.realtimeGI ? "Unbound writes it for a bake without realtime global illumination"
             : settings.bakedGI && probes != null ? probes
             // (What the bake does not make yet, or makes only where measured:
-            // tests/projects/bakedbuffers and tests/projects/urpbake bake with the filtering
-            // UnmadeFiltering allows, with ambient occlusion (including Extract Ambient Occlusion)
-            // and any Indirect Intensity across directional lightmaps and every Lighting Mode.)
+            // tests/projects/bakedbuffers bakes with the filtering UnmadeFiltering allows, with
+            // ambient occlusion including Extract Ambient Occlusion, and any Indirect Intensity;
+            // tests/projects/urpbake measures URP combinations across directional lightmaps,
+            // every Lighting Mode, compressed lightmaps, LightProbeGroups, and environment-only.)
             : settings.bakedGI && UnmadeFiltering(settings) is { } filtering ? filtering
             : folder == null ? "an untitled scene's is not measured"
             : !Compat.BakeFilesMeasured ? $"of Unity {Application.unityVersion} it is not measured (its release family)"
@@ -631,9 +632,8 @@ namespace UnityEngine
         /// half floats; imported as a cube convolved for glossy reflection, clamped, trilinear),
         /// which the scene then reflects, or none (one an earlier bake wrote is deleted), and the
         /// lighting data (LightingData.asset), which the scene then names. Written for a measured
-        /// bake (built-in pipeline environment/baked GI, or render pipeline non-directional Baked
-        /// Indirect baked GI without LightProbeGroups: <see cref="Unwritten"/>); otherwise
-        /// nothing is written or deleted (said once): the lighting data of other bakes is not
+        /// bake (built-in and URP environment-only and baked GI combinations: <see cref="Unwritten"/>);
+        /// otherwise nothing is written or deleted (said once): the lighting data of other bakes is not
         /// written yet. The files are the Editor's but for the GUIDs of the new assets.
         /// </summary>
         internal static void WriteLightingData(Unbound.Runtime.SceneData scene, LoadedFile file, LightingSettings settings, EnvironmentBake environment,
@@ -643,9 +643,8 @@ namespace UnityEngine
             string folder = FolderOf(scene);
             // (Without the native side, as in managed tests, nothing is made or written.)
             var lightProbes = LightProbesOf(file, baked, out string probes);
-            string unwritten = Unwritten(settings, folder, Native.IsReady && environment.Made, Rendering.GraphicsSettings.currentRenderPipeline != null,
-                baked?.Images is { Length: > 0 }, probes,
-                probeGroups: HasProbeGroups(file));
+            string unwritten = Unwritten(settings, folder, Native.IsReady && environment.Made,
+                baked?.Images is { Length: > 0 }, probes);
             if (unwritten != null)
             {
                 string name = folder == null ? "an untitled scene" : scene.Path;

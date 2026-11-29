@@ -1706,6 +1706,17 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
                         .collect(),
                 )?;
                 counts = json!({ "indirect": settings.samples, "environment": settings.environment_samples });
+                let occluding = light_probes::occluding_lights(&baked_lights, &channels);
+                let mut seen_channels = [false; 4];
+                let shared_channel = occluding.iter().any(|&(_, ch)| {
+                    let i = ch as usize;
+                    if i >= 4 {
+                        return true;
+                    }
+                    let was = seen_channels[i];
+                    seen_channels[i] = true;
+                    was
+                });
                 light_probes = light_probes_data(
                     &groups,
                     &probe_groups(&request.probes),
@@ -1720,7 +1731,8 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
                             probe_sampling.as_ref(),
                         )
                     }),
-                    light_probes::occluding_lights(&baked_lights, &channels).len(),
+                    occluding.len(),
+                    shared_channel,
                     request.indirect_scale,
                 );
             }
@@ -1795,7 +1807,7 @@ fn bake(request: BakeRequest, buffers: Option<&Path>) -> Result<Json> {
 /// coefficients (of its direct light `lit` and its indirect light `bounced`; each group's
 /// Remove Ringing), the probes' occlusion entries where the Lighting Mode has them; and what
 /// of it is not measured: probes within 5 cm of each other, a group without Remove Ringing,
-/// more than four mixed lights in the occlusion.
+/// more than four mixed lights or shared shadowmask channels in the occlusion.
 fn light_probes_data(
     points: &[Vec<[f32; 3]>],
     groups: &[&ProbeGroupData],
@@ -1803,6 +1815,7 @@ fn light_probes_data(
     bounced: &[probes::Coefficients],
     occlusion: Option<Vec<light_probes::Occlusion>>,
     occluding: usize,
+    shared_channel: bool,
     indirect_scale: f32,
 ) -> Json {
     let mut sets = Vec::new();
@@ -1830,6 +1843,8 @@ fn light_probes_data(
         Some("a Light Probe Group without Remove Ringing")
     } else if occlusion.is_some() && occluding > 4 {
         Some("the probes' occlusion of more than four mixed lights")
+    } else if occlusion.is_some() && shared_channel {
+        Some("the probes' occlusion of mixed lights sharing a shadowmask channel")
     } else {
         None
     };
@@ -2341,7 +2356,7 @@ mod tests {
         let (a, b) = (group(1, true), group(2, true));
         let points = vec![vec![[0.0f32; 3], [1.0, 0.0, 0.0]], vec![[0.0, 1.0, 0.0]]];
         let light = vec![probes::Coefficients::default(); 3];
-        let reply = light_probes_data(&points, &[&a, &b], &light, &light, None, 0, 1.0);
+        let reply = light_probes_data(&points, &[&a, &b], &light, &light, None, 0, false, 1.0);
         assert_eq!(reply["sets"][1]["offset"], 2);
         assert_eq!(reply["sets"][1]["size"], 1);
         assert_eq!(
@@ -2351,26 +2366,58 @@ mod tests {
         assert_eq!(reply["coefficients"].as_array().unwrap().len(), 27 * 3);
         assert_eq!(reply["occlusion"], json!([]));
         assert!(reply["unmeasured"].is_null());
-        // Probes within 5 cm, a group without Remove Ringing, two mixed lights' occlusion.
+        // Probes within 5 cm, a group without Remove Ringing, >4 mixed lights or shared channels.
         let close = vec![vec![[0.0f32; 3], [0.01, 0.0, 0.0]], vec![[0.0, 1.0, 0.0]]];
-        let reply = light_probes_data(&close, &[&a, &b], &light, &light, None, 0, 1.0);
+        let reply = light_probes_data(&close, &[&a, &b], &light, &light, None, 0, false, 1.0);
         assert_eq!(
             reply["unmeasured"],
             "light probes within 5 cm of each other"
         );
         let plain = group(2, false);
-        let reply = light_probes_data(&points, &[&a, &plain], &light, &light, None, 0, 1.0);
+        let reply = light_probes_data(&points, &[&a, &plain], &light, &light, None, 0, false, 1.0);
         assert_eq!(
             reply["unmeasured"],
             "a Light Probe Group without Remove Ringing"
         );
-        let reply = light_probes_data(&points, &[&a, &b], &light, &light, Some(Vec::new()), 5, 1.0);
+        let reply = light_probes_data(
+            &points,
+            &[&a, &b],
+            &light,
+            &light,
+            Some(Vec::new()),
+            5,
+            false,
+            1.0,
+        );
         assert_eq!(
             reply["unmeasured"],
             "the probes' occlusion of more than four mixed lights"
         );
-        // Up to four mixed lights' occlusion is measured.
-        let reply = light_probes_data(&points, &[&a, &b], &light, &light, Some(Vec::new()), 3, 1.0);
+        let reply = light_probes_data(
+            &points,
+            &[&a, &b],
+            &light,
+            &light,
+            Some(Vec::new()),
+            2,
+            true,
+            1.0,
+        );
+        assert_eq!(
+            reply["unmeasured"],
+            "the probes' occlusion of mixed lights sharing a shadowmask channel"
+        );
+        // Up to four distinct-channel mixed lights' occlusion is measured.
+        let reply = light_probes_data(
+            &points,
+            &[&a, &b],
+            &light,
+            &light,
+            Some(Vec::new()),
+            4,
+            false,
+            1.0,
+        );
         assert!(reply["unmeasured"].is_null());
     }
 

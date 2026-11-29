@@ -244,10 +244,11 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void ComputeOcclusionLightIndicesFiltersSpotConesAndAvoidsDuplicateChannels()
+        public void ComputeOcclusionLightIndicesRanksByAttenuatedLuminanceAndAvoidsDuplicateChannels()
         {
-            // Two mixed spot lights whose range spheres overlap at (-2, 0, 3) but whose 30-deg cones
-            // do not overlap, so shadowmask::assign puts both on channel 0.
+            // Two mixed spot lights on different channels: range-only filtering includes a spot
+            // light even outside its cone, and per-probe ranking orders by attenuated luminance
+            // (matching Unity 6000.0.71f1 UrpShadowmask/UrpSubtractive).
             var input = new InputExtraction.BakeInput
             {
                 Lights = new[]
@@ -255,59 +256,61 @@ namespace UnityEngine.Tests
                     new InputExtraction.ExtractedLightMeta
                     {
                         Kind = 2, Mode = 1, Position = new Vector3(-2f, 3f, 3f),
-                        Forward = Vector3.down, Range = 6f, SpotAngle = 30f, ShadowmaskChannel = 0,
+                        Forward = Vector3.down, Range = 6f, SpotAngle = 30f, ShadowmaskChannel = 0, Luminance = 2f,
                     },
                     new InputExtraction.ExtractedLightMeta
                     {
                         Kind = 2, Mode = 1, Position = new Vector3(2f, 3f, 3f),
-                        Forward = Vector3.down, Range = 6f, SpotAngle = 30f, ShadowmaskChannel = 0,
+                        Forward = Vector3.down, Range = 6f, SpotAngle = 30f, ShadowmaskChannel = 1, Luminance = 2f,
                     },
                 }
             };
+            // At (-2, 0, 3), light 0 is closer (d=3) than light 1 (d=5), so order is [0, 1];
+            // at (2, 0, 3), light 1 is closer (d=3) than light 0 (d=5), so order flips to [1, 0].
             var positions = new[] { new Vector3(-2f, 0f, 3f), new Vector3(2f, 0f, 3f) };
             var indices = InputExtraction.ComputeOcclusionLightIndicesFromBakeInput(input, positions, 4U);
-            Assert.Equal(new[] { 0, -1, -1, -1, 1, -1, -1, -1 }, indices);
+            Assert.Equal(new[] { 0, 1, -1, -1, 1, 0, -1, -1 }, indices);
 
             // Two overlapping in-range lights sharing ShadowmaskChannel 0 must be deduplicated
-            // per probe (only the first light is kept), and a non-positive range light is rejected.
+            // per probe (highest-ranked light wins), and a non-positive range light is rejected.
             var overlapInput = new InputExtraction.BakeInput
             {
                 Lights = new[]
                 {
                     new InputExtraction.ExtractedLightMeta
                     {
-                        Kind = 1, Mode = 1, Position = Vector3.zero, Range = -5f, ShadowmaskChannel = 0,
+                        Kind = 1, Mode = 1, Position = Vector3.zero, Range = -5f, ShadowmaskChannel = 0, Luminance = 10f,
                     },
                     new InputExtraction.ExtractedLightMeta
                     {
-                        Kind = 1, Mode = 1, Position = Vector3.zero, Range = 10f, ShadowmaskChannel = 0,
+                        Kind = 1, Mode = 1, Position = Vector3.zero, Range = 10f, ShadowmaskChannel = 0, Luminance = 1f,
                     },
                     new InputExtraction.ExtractedLightMeta
                     {
-                        Kind = 0, Mode = 1, Position = Vector3.zero, Range = 0f, ShadowmaskChannel = 0,
+                        Kind = 0, Mode = 1, Position = Vector3.zero, Range = 0f, ShadowmaskChannel = 0, Luminance = 5f,
                     },
                     new InputExtraction.ExtractedLightMeta
                     {
-                        Kind = 0, Mode = 1, Position = Vector3.zero, Range = 0f, ShadowmaskChannel = 1,
+                        Kind = 0, Mode = 1, Position = Vector3.zero, Range = 0f, ShadowmaskChannel = 1, Luminance = 2f,
                     },
                 }
             };
+            // Light 2 (directional, lum=5, ch=0) outranks light 1 (point, lum=1, ch=0) and light 3 (dir, lum=2, ch=1).
             var dedup = InputExtraction.ComputeOcclusionLightIndicesFromBakeInput(overlapInput, new[] { new Vector3(1f, 0f, 0f) }, 4U);
-            Assert.Equal(new[] { 1, 3, -1, -1 }, dedup);
+            Assert.Equal(new[] { 2, 3, -1, -1 }, dedup);
 
-            // NaN range, spot angle, forward, or probe position must be rejected rather than passing comparisons.
+            // NaN range, luminance, or probe position must be rejected rather than passing comparisons.
             var nanLights = new InputExtraction.BakeInput
             {
                 Lights = new[]
                 {
                     new InputExtraction.ExtractedLightMeta { Kind = 1, Mode = 1, Position = Vector3.zero, Range = float.NaN, ShadowmaskChannel = 0 },
-                    new InputExtraction.ExtractedLightMeta { Kind = 2, Mode = 1, Position = Vector3.zero, Forward = Vector3.forward, Range = 10f, SpotAngle = float.NaN, ShadowmaskChannel = 1 },
-                    new InputExtraction.ExtractedLightMeta { Kind = 2, Mode = 1, Position = Vector3.zero, Forward = new Vector3(float.NaN, 0f, 0f), Range = 10f, SpotAngle = 60f, ShadowmaskChannel = 2 },
+                    new InputExtraction.ExtractedLightMeta { Kind = 1, Mode = 1, Position = Vector3.zero, Range = 10f, ShadowmaskChannel = 1, Luminance = float.NaN },
                     new InputExtraction.ExtractedLightMeta { Kind = 1, Mode = 1, Position = Vector3.zero, Range = 10f, ShadowmaskChannel = 3 },
                 }
             };
             var nanLightResult = InputExtraction.ComputeOcclusionLightIndicesFromBakeInput(nanLights, new[] { new Vector3(0f, 0f, 2f) }, 4U);
-            Assert.Equal(new[] { 3, -1, -1, -1 }, nanLightResult);
+            Assert.Equal(new[] { 2, -1, -1, -1 }, nanLightResult);
             var nanProbeResult = InputExtraction.ComputeOcclusionLightIndicesFromBakeInput(nanLights, new[] { new Vector3(float.NaN, 0f, 0f) }, 4U);
             Assert.Equal(new[] { -1, -1, -1, -1 }, nanProbeResult);
         }

@@ -506,8 +506,9 @@ namespace UnityEngine
             internal readonly Vector3 Forward;
             internal readonly float Range;
             internal readonly float SpotAngle;
+            internal readonly float Luminance;
 
-            internal ExtractedLight(object json, int kind, int mode, Vector3 position, Vector3 forward, float range, float spotAngle)
+            internal ExtractedLight(object json, int kind, int mode, Vector3 position, Vector3 forward, float range, float spotAngle, float luminance)
             {
                 Json = json;
                 Kind = kind;
@@ -516,6 +517,7 @@ namespace UnityEngine
                 Forward = forward;
                 Range = range;
                 SpotAngle = spotAngle;
+                Luminance = luminance;
             }
         }
 
@@ -623,14 +625,19 @@ namespace UnityEngine
                         {
                             if (srpMeasured && light.shadows == LightShadows.Soft)
                                 shadowSize = data.shape0;
+                            else if (light.shadows == LightShadows.Hard)
+                            {
+                                warn("light-soft:" + path + fileId, $"{path}: '{light.name}' has hard shadows with a Baked Shadow {(kind == 0 ? "Angle" : "Radius")}, which Unbound's bake (Lightmapping.Bake) has not measured yet.");
+                                if (skipUnmeasured) continue;
+                            }
                             else
                             {
                                 warn("light-soft:" + path + fileId, $"{path}: '{light.name}' has soft baked shadows (its Baked Shadow {(kind == 0 ? "Angle" : "Radius")}), which Unbound's bake (Lightmapping.Bake) bakes hard yet.");
-                                if (skipUnmeasured && light.shadows == LightShadows.Hard) continue;
                             }
                         }
                         int mode = data.mode == UnityEngine.Experimental.GlobalIllumination.LightMode.Mixed ? 1 : 2;
                         float di = data.color.intensity, ii = data.indirectColor.intensity;
+                        float r = data.color.red * di, g = data.color.green * di, b = data.color.blue * di;
                         float spotAngle = data.coneAngle * Mathf.Rad2Deg;
                         float innerSpotAngle = data.innerConeAngle * Mathf.Rad2Deg;
                         var size = kind == 3 ? new[] { data.shape0, data.shape1 }
@@ -642,7 +649,7 @@ namespace UnityEngine
                             fileId,
                             kind,
                             mode,
-                            color = new[] { data.color.red * di, data.color.green * di, data.color.blue * di },
+                            color = new[] { r, g, b },
                             indirectColor = new[] { data.indirectColor.red * ii, data.indirectColor.green * ii, data.indirectColor.blue * ii },
                             position = new[] { data.position.x, data.position.y, data.position.z },
                             rotation = new[] { data.orientation.x, data.orientation.y, data.orientation.z, data.orientation.w },
@@ -655,7 +662,8 @@ namespace UnityEngine
                             shadowSize,
                             size,
                         };
-                        lights.Add(new ExtractedLight(json, kind, mode, data.position, data.orientation * Vector3.forward, data.range, spotAngle));
+                        lights.Add(new ExtractedLight(json, kind, mode, data.position, data.orientation * Vector3.forward, data.range, spotAngle,
+                            0.30f * r + 0.59f * g + 0.11f * b));
                     }
                     return lights;
                 }
@@ -683,13 +691,14 @@ namespace UnityEngine
                 }
                 // With GraphicsSettings.lightsUseLinearIntensity a light's intensity multiplies its
                 // linear colour (Light.ScaledColor); its falloff is the same (tests/projects/
-                // bakedbuffers Linear*, tests/projects/urpbake UrpSoft).
-                if (UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity && light.useColorTemperature && !Compat.BakeFilesMeasured)
+                // bakedbuffers Linear*). Color temperature without a RequestLightsDelegate and
+                // Mixed lights under a delegate-less render pipeline remain unmeasured.
+                if (UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity && light.useColorTemperature)
                 {
                     warn("light-temp:" + path + fileId, $"{path}: '{light.name}' uses color temperature with GraphicsSettings.lightsUseLinearIntensity, which Unbound's bake (Lightmapping.Bake) has not measured yet.");
                     if (skipUnmeasured) continue;
                 }
-                if (renderPipeline && light.lightmapBakeType == LightmapBakeType.Mixed && !Compat.BakeFilesMeasured)
+                if (renderPipeline && light.lightmapBakeType == LightmapBakeType.Mixed)
                 {
                     warn("light-rp-mixed:" + path + fileId, $"{path}: '{light.name}' is a Mixed light with a render pipeline asset, which Unbound's bake (Lightmapping.Bake) has not measured yet.");
                     if (skipUnmeasured) continue;
@@ -740,7 +749,8 @@ namespace UnityEngine
                 };
                 // (Counted for the lights that are baked.)
                 if (cookie != null) cookieTexels += (long)light.cookie.width * light.cookie.height * (kind == 1 ? 6 : 1);
-                lights.Add(new ExtractedLight(json, kind, mode, position, t.forward, light.range, light.spotAngle));
+                lights.Add(new ExtractedLight(json, kind, mode, position, t.forward, light.range, light.spotAngle,
+                    0.30f * direct.r + 0.59f * direct.g + 0.11f * direct.b));
             }
             if (cookieTexels > MeasuredCookieTexels)
                 warn("light-cookies-many:" + path, $"{path}: its lights' cookies hold {cookieTexels} texels in all, more than Unbound's bake (Lightmapping.Bake) has measured ({MeasuredCookieTexels}): each is applied at its own size.");
@@ -832,13 +842,13 @@ namespace UnityEngine
         /// (times its intensity, and times its Indirect Multiplier, linear; when a render pipeline
         /// has registered a <see cref="UnityEngine.Experimental.GlobalIllumination.Lightmapping.RequestLightsDelegate"/>,
         /// converted through that delegate); rectangle and disc area lights with their size, soft baked
-        /// shadows with their Baked Shadow Radius or Angle. Said once per scene and left out or
-        /// simplified: non-directional lights of a RequestLightsDelegate under linear intensity or
-        /// with non-Legacy falloff, spot
-        /// lights with non-LUT angular falloff, color temperature under linear intensity, mixed
-        /// lights under a render pipeline asset, cookies through a RequestLightsDelegate or of a kind
-        /// the light does not take (ignored), a Baked Shadow Radius or Angle
-        /// with hard shadows.</summary>
+        /// shadows with their Baked Shadow Radius or Angle. On 6000.0, URP's delegate outputs
+        /// (InverseSquared falloff, AnalyticAndInnerAngle spot falloff, linear-intensity color
+        /// temperature, Mixed lights, Baked area lights, soft shadows) are baked; said once per scene
+        /// and left out or simplified: other custom-delegate falloffs/modes, built-in color temperature
+        /// under linear intensity, delegate-less render-pipeline Mixed lights, cookies through a
+        /// RequestLightsDelegate or of a kind the light does not take (ignored), a Baked Shadow Radius
+        /// or Angle with hard shadows.</summary>
         internal static List<object> Lights(LoadedFile file, string path, int maxBounces = 2)
         {
             var active = new List<(long FileId, Light Light)>();

@@ -509,11 +509,25 @@ namespace UnityEngine.Tests
                             outs[i] = d;
                         }
                     });
-                    var delLights = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(BakedAtlas.Lights(delegateFile, delegateFile.Path))).RootElement;
-                    Assert.Equal(1, delLights.GetArrayLength());
-                    Assert.Equal(3f, Channel(delLights[0], "color", 0), 4);
-                    Assert.Equal(1.5f, Channel(delLights[0], "indirectColor", 0), 4);
-                    Assert.Contains(capture.Logs, l => l.Contains("InverseSquared falloff"));
+                    // On 6000.0 (measured by tests/projects/urpbake), custom delegate accepts
+                    // InverseSquared falloff alongside Directional; on unmeasured releases it warns and skips.
+                    using (TestRelease.Pin(TestRelease.Measured))
+                    {
+                        var delLights = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(BakedAtlas.Lights(delegateFile, delegateFile.Path))).RootElement;
+                        Assert.Equal(2, delLights.GetArrayLength());
+                        Assert.Equal(3f, Channel(delLights[0], "color", 0), 4);
+                        Assert.Equal(1.5f, Channel(delLights[0], "indirectColor", 0), 4);
+                        Assert.Equal(1, delLights[1].GetProperty("falloff").GetInt32());
+                        Assert.DoesNotContain(capture.Logs, l => l.Contains("InverseSquared falloff"));
+                    }
+
+                    using (TestRelease.Pin(TestRelease.Unmeasured))
+                    {
+                        capture.Logs.Clear();
+                        var unmDelLights = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(BakedAtlas.Lights(delegateFile, "Assets/LitDelegateUnm.unity"))).RootElement;
+                        Assert.Equal(1, unmDelLights.GetArrayLength());
+                        Assert.Contains(capture.Logs, l => l.Contains("InverseSquared falloff"));
+                    }
 
                     // InitNoBake skips without warning.
                     capture.Logs.Clear();
@@ -540,7 +554,8 @@ namespace UnityEngine.Tests
                     Assert.Contains(capture.Logs, l => l.Contains("RequestLightsDelegate failed") && l.Contains("boom"));
                     Assert.True(BakedAtlas.LastApproximated);
 
-                    // Spot with Legacy falloff + AnalyticAndInnerAngle angular falloff is rejected loudly.
+                    // Spot with Legacy falloff + AnalyticAndInnerAngle angular falloff is accepted on 6000.0
+                    // (measured by tests/projects/urpbake UrpSpot) and rejected loudly on unmeasured releases.
                     capture.Logs.Clear();
                     BakedAtlas.ClearApproximated();
                     var angularFile = new LoadedFile { Path = "Assets/LitDelegateAngular.unity", Guid = "34000000000000000000000000000000" };
@@ -563,11 +578,24 @@ namespace UnityEngine.Tests
                         d.Init(ref sl);
                         outs[0] = d;
                     });
-                    Assert.Empty(BakedAtlas.Lights(angularFile, angularFile.Path));
-                    Assert.Contains(capture.Logs, l => l.Contains("non-LUT angular falloff"));
-                    Assert.True(BakedAtlas.LastApproximated);
+                    using (TestRelease.Pin(TestRelease.Measured))
+                    {
+                        var angLights = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(BakedAtlas.Lights(angularFile, angularFile.Path))).RootElement;
+                        Assert.Equal(1, angLights.GetArrayLength());
+                        Assert.Equal(1, angLights[0].GetProperty("angularFalloff").GetInt32());
+                        Assert.False(BakedAtlas.LastApproximated);
+                    }
+                    using (TestRelease.Pin(TestRelease.Unmeasured))
+                    {
+                        capture.Logs.Clear();
+                        BakedAtlas.ClearApproximated();
+                        Assert.Empty(BakedAtlas.Lights(angularFile, "Assets/LitDelegateAngularUnm.unity"));
+                        Assert.Contains(capture.Logs, l => l.Contains("non-LUT angular falloff"));
+                        Assert.True(BakedAtlas.LastApproximated);
+                    }
 
-                    // Delegate Point with Legacy falloff under lightsUseLinearIntensity = true is rejected loudly.
+                    // Delegate Point with Legacy falloff under lightsUseLinearIntensity = true: accepted on 6000.0,
+                    // rejected loudly on unmeasured releases.
                     capture.Logs.Clear();
                     BakedAtlas.ClearApproximated();
                     var linDelFile = new LoadedFile { Path = "Assets/LitDelegateLinear.unity", Guid = "35000000000000000000000000000000" };
@@ -590,11 +618,22 @@ namespace UnityEngine.Tests
                     UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity = true;
                     try
                     {
-                        Assert.Empty(BakedAtlas.Lights(linDelFile, linDelFile.Path));
-                        Assert.Contains(capture.Logs, l => l.Contains("lightsUseLinearIntensity"));
-                        Assert.True(BakedAtlas.LastApproximated);
+                        using (TestRelease.Pin(TestRelease.Measured))
+                        {
+                            Assert.Single(BakedAtlas.Lights(linDelFile, linDelFile.Path));
+                            Assert.False(BakedAtlas.LastApproximated);
+                        }
+                        using (TestRelease.Pin(TestRelease.Unmeasured))
+                        {
+                            capture.Logs.Clear();
+                            BakedAtlas.ClearApproximated();
+                            Assert.Empty(BakedAtlas.Lights(linDelFile, "Assets/LitDelegateLinearUnm.unity"));
+                            Assert.Contains(capture.Logs, l => l.Contains("lightsUseLinearIntensity"));
+                            Assert.True(BakedAtlas.LastApproximated);
+                        }
 
-                        // Delegate Directional with useColorTemperature = true under lightsUseLinearIntensity = true is rejected loudly.
+                        // Delegate Directional with useColorTemperature = true under lightsUseLinearIntensity = true:
+                        // accepted on 6000.0 (tests/projects/urpbake UrpSoft), rejected loudly on unmeasured releases.
                         capture.Logs.Clear();
                         BakedAtlas.ClearApproximated();
                         var delTempFile = new LoadedFile { Path = "Assets/LitDelegateTemp.unity", Guid = "36000000000000000000000000000000" };
@@ -614,14 +653,26 @@ namespace UnityEngine.Tests
                             d.Init(ref dl);
                             outs[0] = d;
                         });
-                        Assert.Empty(BakedAtlas.Lights(delTempFile, delTempFile.Path));
-                        Assert.Contains(capture.Logs, l => l.Contains("color temperature"));
-                        Assert.True(BakedAtlas.LastApproximated);
+                        using (TestRelease.Pin(TestRelease.Measured))
+                        {
+                            Assert.Single(BakedAtlas.Lights(delTempFile, delTempFile.Path));
+                            Assert.False(BakedAtlas.LastApproximated);
+                        }
+                        using (TestRelease.Pin(TestRelease.Unmeasured))
+                        {
+                            capture.Logs.Clear();
+                            BakedAtlas.ClearApproximated();
+                            Assert.Empty(BakedAtlas.Lights(delTempFile, "Assets/LitDelegateTempUnm.unity"));
+                            Assert.Contains(capture.Logs, l => l.Contains("color temperature"));
+                            Assert.True(BakedAtlas.LastApproximated);
+                        }
                         sun.useColorTemperature = false;
                     }
                     finally { UnityEngine.Rendering.GraphicsSettings.lightsUseLinearIntensity = before; }
 
-                    // Mixed light with a render pipeline asset is refused in both delegate and non-delegate paths.
+                    // Mixed light with a render pipeline asset: accepted via custom delegate on 6000.0
+                    // (tests/projects/urpbake UrpShadowmask/UrpSubtractive), refused on unmeasured releases
+                    // and always refused without a custom delegate.
                     var prevRp = UnityEngine.Rendering.GraphicsSettings.defaultRenderPipeline;
                     var stubRp = ScriptableObject.CreateInstance<StubPipelineAsset>();
                     var mixedSun = Make("MixedSun", LightType.Directional, LightmapBakeType.Mixed);
@@ -646,9 +697,19 @@ namespace UnityEngine.Tests
                             d.Init(ref dl);
                             outs[0] = d;
                         });
-                        Assert.Empty(BakedAtlas.Lights(rpMixedFile, "Assets/LitRpMixedDel.unity"));
-                        Assert.Contains(capture.Logs, l => l.Contains("Mixed light with a render pipeline asset"));
-                        Assert.True(BakedAtlas.LastApproximated);
+                        using (TestRelease.Pin(TestRelease.Measured))
+                        {
+                            Assert.Single(BakedAtlas.Lights(rpMixedFile, "Assets/LitRpMixedDel.unity"));
+                            Assert.False(BakedAtlas.LastApproximated);
+                        }
+                        using (TestRelease.Pin(TestRelease.Unmeasured))
+                        {
+                            capture.Logs.Clear();
+                            BakedAtlas.ClearApproximated();
+                            Assert.Empty(BakedAtlas.Lights(rpMixedFile, "Assets/LitRpMixedDelUnm.unity"));
+                            Assert.Contains(capture.Logs, l => l.Contains("Mixed light with a render pipeline asset"));
+                            Assert.True(BakedAtlas.LastApproximated);
+                        }
 
                         UnityEngine.Experimental.GlobalIllumination.Lightmapping.ResetDelegate();
                         capture.Logs.Clear();

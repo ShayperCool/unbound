@@ -40,11 +40,11 @@ public static class UrpBakeSetup
         return light;
     }
 
-    static void AddProbeGroup()
+    static void AddProbeGroup(params Vector3[] extra)
     {
         var go = new GameObject("Probes");
         var group = go.AddComponent<LightProbeGroup>();
-        group.probePositions = new[]
+        var list = new System.Collections.Generic.List<Vector3>
         {
             new Vector3(-1.5f, 0.8f, -1.5f),
             new Vector3( 1.5f, 0.8f, -1.5f),
@@ -53,6 +53,8 @@ public static class UrpBakeSetup
             new Vector3( 0.0f, 2.0f,  0.0f),
             new Vector3( 0.0f, 0.4f, -0.5f),
         };
+        if (extra != null) list.AddRange(extra);
+        group.probePositions = list.ToArray();
     }
 
     static LightingSettings MakeSettings(string name, bool bakedGI = true,
@@ -108,13 +110,14 @@ public static class UrpBakeSetup
     {
         try
         {
-            // 1. UrpPoint: Baked Point light with URP InverseSquared falloff + LightProbeGroup.
+            // 1. UrpPoint: Baked Point light with URP InverseSquared falloff + LightProbeGroup
+            // (including a near-light probe at d=0.005m, u < 1/1024, measuring the k=0 LUT clamp).
             BuildBaseScene("UrpPoint", false, MakeSettings("UrpPoint"), () =>
             {
                 AddLight("Point", LightType.Point, LightmapBakeType.Baked,
                     new Vector3(0.2f, 2.2f, 0.1f), Vector3.zero,
                     new Color(1.0f, 0.85f, 0.6f), 6.0f, 1.5f, range: 5.5f);
-                AddProbeGroup();
+                AddProbeGroup(new Vector3(0.2f, 2.205f, 0.1f));
             });
 
             // 2. UrpSpot: Baked Spot light with URP InverseSquared + AnalyticAndInnerAngle + LightProbeGroup.
@@ -160,7 +163,8 @@ public static class UrpBakeSetup
                 AddProbeGroup();
             });
 
-            // 5. UrpShadowmask: CombinedDirectional + Shadowmask + Mixed Sun/Point/Spot + Baked Point + LightProbeGroup.
+            // 5. UrpShadowmask: CombinedDirectional + Shadowmask + 4 Mixed lights (Sun/Point/Spot/Point2)
+            // + Baked Point + LightProbeGroup (including an out-of-range probe at (15, 0.8, 15)).
             BuildBaseScene("UrpShadowmask", false, MakeSettings("UrpShadowmask",
                 directionality: LightmapsMode.CombinedDirectional,
                 mixedMode: MixedLightingMode.Shadowmask), () =>
@@ -176,10 +180,13 @@ public static class UrpBakeSetup
                     new Color(0.8f, 0.6f, 1.0f), 8.0f, 1.0f, range: 7.5f);
                 spot.spotAngle = 60f;
                 spot.innerSpotAngle = 25f;
+                AddLight("MixedPoint2", LightType.Point, LightmapBakeType.Mixed,
+                    new Vector3(1.6f, 2.0f, -1.6f), Vector3.zero,
+                    new Color(0.9f, 0.7f, 0.4f), 4.5f, 1.0f, range: 5.5f);
                 AddLight("BakedPoint", LightType.Point, LightmapBakeType.Baked,
                     new Vector3(2.2f, 1.8f, 1.5f), Vector3.zero,
                     new Color(1.0f, 0.6f, 0.3f), 4.0f, 1.0f, range: 5.0f);
-                AddProbeGroup();
+                AddProbeGroup(new Vector3(15.0f, 0.8f, 15.0f));
             });
 
             // 6. UrpSubtractive: NonDirectional + Subtractive + Mixed Sun/Point + Baked Spot + LightProbeGroup.
