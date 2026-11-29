@@ -69,7 +69,7 @@ namespace UnityEngine.SceneManagement
         }
         public int buildIndex => PublicData?.BuildIndex ?? -1;
         public bool isDirty => Data?.IsDirty ?? false;
-        internal int dirtyID => 0;
+        internal int dirtyID => Data?.DirtyID ?? 0;
         public int rootCount => PublicData?.Roots.Count ?? 0;
         bool m_Value_isSubScene;
         /// <summary>An invalid scene reads true: the default Scene (handle 0) does in the Unity

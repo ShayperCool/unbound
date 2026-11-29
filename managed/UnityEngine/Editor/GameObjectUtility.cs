@@ -97,12 +97,8 @@ namespace UnityEditor
             return sceneCullingMask & ~SceneCullingMasks.MainStageExcludingPrefabInstanceObjectsOpenInPrefabMode;
         }
 
-        [Unbound.EditorFaithful("Unbound has no Prefab mode in context; no main-stage prefab instance is hidden for in-context editing")]
-        internal static bool IsPrefabInstanceHiddenForInContextEditing(GameObject go)
-        {
-            if (go == null) throw new ArgumentNullException(nameof(go));
-            return false;
-        }
+        internal static bool IsPrefabInstanceHiddenForInContextEditing(GameObject go) =>
+            StageUtility.IsPrefabInstanceHiddenForInContextEditing(go);
 
         [Obsolete("GetNavMeshArea has been deprecated. To relate a GameObject to an area type and retrieve their relation later, create a NavMeshBuildMarkup and pass it into UnityEngine.AI.NavMeshBuilder.CollectSources().")]
         public static int GetNavMeshArea(GameObject go)

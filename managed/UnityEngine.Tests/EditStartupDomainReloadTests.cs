@@ -1045,8 +1045,8 @@ public static class DomainClosingListener
             stage.prefabContentsRoot.AddComponent(markerType);
             listenerType.GetMethod("Subscribe").Invoke(null, null);
 
-            typeof(EditStartupDomainReload).GetMethod("ClearDomainState", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { alc });
             EditStartupDomainReload.StripAllDomainDelegates(alc);
+            typeof(EditStartupDomainReload).GetMethod("ClearDomainState", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { alc });
             Assert.Equal(0, (int)listenerType.GetField("Calls").GetValue(null));
             ScriptMessages.ClearCache();
             alc.Unload();

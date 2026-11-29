@@ -265,7 +265,7 @@ public static class ScenePrefabRestRunner
         var curAfterIso = curStageProp?.GetValue(snmInstance) as Stage;
         Emit("stage.open.iso", stIso == null ? "null" : $"path={stIso.assetPath}|mode={stIso.mode}|rootName={stIso.prefabContentsRoot?.name}|childCount={stIso.prefabContentsRoot?.transform.childCount}|sceneValid={stIso.scene.IsValid()}|isCur={PrefabStageUtility.GetCurrentPrefabStage() == stIso}|byGo={PrefabStageUtility.GetPrefabStage(stIso.prefabContentsRoot) == stIso}|snmCur={curAfterIso == stIso}|utilCur={StageUtility.GetCurrentStage() == stIso}|partOf={stIso.IsPartOfPrefabContents(stIso.prefabContentsRoot)}|plainPartOf={stIso.IsPartOfPrefabContents(plainGo)}");
         var supportsSaveCur = snmType?.GetMethod("Internal_CurrentNonMainStageSupportsSaving", BindingFlags.Static | BindingFlags.NonPublic);
-        Emit("stage.open.isoExtra", stIso == null ? "null" : $"sceneName={stIso.scene.name}|scenePath={stIso.scene.path}|cull={stIso.GetCombinedSceneCullingMaskForCamera()}|supportsSave={supportsSaveCur?.Invoke(null, null)}");
+        Emit("stage.open.isoExtra", stIso == null ? "null" : $"sceneName={stIso.scene.name}|scenePath={stIso.scene.path}|cull={stIso.GetCombinedSceneCullingMaskForCamera()}|goCull={stIso.prefabContentsRoot.sceneCullingMask}|supportsSave={supportsSaveCur?.Invoke(null, null)}");
 
         // StageHandle.FindComponentsOfType matches Stage.FindComponentsOfType for preview scenes
         var stageFound = stIso.FindComponentsOfType<Transform>();
@@ -309,7 +309,11 @@ public static class ScenePrefabRestRunner
         // OpenPrefab in Context from instance
         var stCtx = PrefabStageUtility.OpenPrefab(pfPath, pfInst);
         Emit("stage.open.ctx", stCtx == null ? "null" : $"mode={stCtx.mode}|fromInst={stCtx.openedFromInstanceObject == pfInst}|fromRoot={stCtx.openedFromInstanceRoot == pfInst}|isCur={PrefabStageUtility.GetCurrentPrefabStage() == stCtx}");
-        Emit("stage.open.ctxExtra", stCtx == null ? "null" : $"sceneName={stCtx.scene.name}|scenePath={stCtx.scene.path}|cull={stCtx.GetCombinedSceneCullingMaskForCamera()}");
+        ulong baseMask = SceneCullingMasks.MainStageSceneViewObjects;
+        ulong modInst = GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfInst);
+        ulong modChild = GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfInst.transform.GetChild(0).gameObject);
+        ulong modPlain = GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, plainGo);
+        Emit("stage.open.ctxExtra", stCtx == null ? "null" : $"sceneName={stCtx.scene.name}|scenePath={stCtx.scene.path}|cull={stCtx.GetCombinedSceneCullingMaskForCamera()}|goCull={stCtx.prefabContentsRoot.sceneCullingMask}|modInst={modInst}|modChild={modChild}|modPlain={modPlain}");
 
         // stageChanged fires BEFORE closing/destroying previousStage (previousStage still alive)
         var eventLog = new List<string>();
@@ -344,7 +348,11 @@ public static class ScenePrefabRestRunner
         var stReopen = PrefabStageUtility.OpenPrefab(pfPath);
         var isPathOpen = typeof(PrefabStageUtility).GetMethod("IsAssetPathOpenInAnyPrefabStage", BindingFlags.Static | BindingFlags.NonPublic);
         var isRootInAny = typeof(PrefabStageUtility).GetMethod("IsGameObjectThePrefabRootInAnyPrefabStage", BindingFlags.Static | BindingFlags.NonPublic);
-        Emit("stage.queries.open", $"pathOpen={isPathOpen?.Invoke(null, new object[] { pfPath })}|rootInAny={isRootInAny?.Invoke(null, new object[] { stReopen.prefabContentsRoot })}|plainInAny={isRootInAny?.Invoke(null, new object[] { plainGo })}");
+        var hasUnsavedProp = typeof(Stage).GetProperty("hasUnsavedChanges", BindingFlags.Instance | BindingFlags.NonPublic);
+        bool dirtyBefore = (bool)hasUnsavedProp.GetValue(stReopen);
+        EditorSceneManager.MarkSceneDirty(stReopen.scene);
+        bool dirtyAfter = (bool)hasUnsavedProp.GetValue(stReopen);
+        Emit("stage.queries.open", $"pathOpen={isPathOpen?.Invoke(null, new object[] { pfPath })}|rootInAny={isRootInAny?.Invoke(null, new object[] { stReopen.prefabContentsRoot })}|plainInAny={isRootInAny?.Invoke(null, new object[] { plainGo })}|dirtyBefore={dirtyBefore}|dirtyAfter={dirtyAfter}");
         EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
         Emit("stage.sceneOpened.backMain", $"{StageUtility.GetCurrentStage() is MainStage}|{PrefabStageUtility.GetCurrentPrefabStage() == null}");
 
