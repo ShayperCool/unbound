@@ -101,17 +101,23 @@ namespace UnityEditor
             typeof(SortingLayer),
             typeof(EditorGUI),
             typeof(UnityEngine.UIElements.UIElementsRuntimeUtility),
-            typeof(CustomRenderTexture),
+            typeof(CustomRenderTextureManager),
             typeof(UnityEngine.Video.VideoPlayer),
             typeof(Physics),
-            typeof(UnityEngine.XR.InputDevices),
+            typeof(UnityEngine.XR.XRDevice),
             typeof(CanvasRenderer),
-            typeof(TextGenerator),
-            typeof(TextGenerationSettings),
+            typeof(UnityEngine.TextCore.Text.TextGenerator),
+            typeof(UnityEngine.TextCore.Text.TextGenerationSettings),
             typeof(UnityEditor.UIElements.Bindings.SerializedObjectBindingContext),
             typeof(UnityEditor.ShortcutManagement.ContextManager),
             typeof(AudioSettings.Mobile),
             typeof(RemoteSettings),
+            typeof(EditorGUIUtility),
+            typeof(UnityEditor.VersionControl.Provider),
+            typeof(UnityEngine.Android.AndroidApplication),
+            typeof(UnityEngine.UnityConsent.EndUserConsent),
+            typeof(UnityEditor.Toolbars.PlayModeButtons),
+            typeof(IMGUITextHandle),
         };
 
         /// <summary>Performs the Edit-startup-to-Play domain reload in process. Returns true when
@@ -293,13 +299,19 @@ namespace UnityEditor
             Unbound.UIElements.UxmlBuilder.ClearDomainCaches();
             Unbound.NativeCallbackRoots.RemoveDomainDelegates(oldContext);
             Unbound.MonoMarshal.RemoveDomainDelegates(oldContext);
-            PlayerLoopDriver.ResetForDomainReload();
+            PlayerLoopDriver.ResetForDomainReload(oldContext);
             UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
         }
 
         internal static void StripAllDomainDelegates(AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
+            // Reset non-null-default delegate holders before generic static stripping so they
+            // return to their built-in default delegates instead of null.
+            if (GameDomain.BelongsTo(Lightmapping.GetAdditionalBakeDelegate(), oldContext))
+                Lightmapping.ResetAdditionalBakeDelegate();
+            if (GameDomain.BelongsTo(UnityEngine.Experimental.GlobalIllumination.Lightmapping.GetDelegate(), oldContext))
+                UnityEngine.Experimental.GlobalIllumination.Lightmapping.ResetDelegate();
             foreach (var type in s_DelegateOwners)
                 StripStaticDelegates(type, oldContext);
             EditorCompilationInterface.ClearDomainDelegates(oldContext);
