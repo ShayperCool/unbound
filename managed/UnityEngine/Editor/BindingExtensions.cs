@@ -1292,6 +1292,8 @@ namespace UnityEditor.UIElements.Bindings
                     if (prop.type == "ToggleButtonGroupState")
                         DefaultBind(element, prop, SerializedPropertyHelper.GetToggleStatePropertyValue, SerializedPropertyHelper.SetToggleStatePropertyValue, SerializedPropertyHelper.ValueEquals);
                     break;
+                case SerializedPropertyType.ExposedReference:
+                    break;
                 default:
                     Unbound.Runtime.Stubs.NotImplemented($"UnityEditor.UIElements.BindingExtensions.BindProperty ({prop.propertyType})");
                     break;

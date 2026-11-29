@@ -73,10 +73,27 @@ namespace UnityEngine.Tests
                 Assert.True(a.IsDirty);
                 Assert.True(b.IsDirty);
 
-                // SceneAssetExists rejects non-.unity paths, folders, and unrooted paths outside ProjectPath.
+                // SceneAssetExists rejects non-.unity paths, folders, and existing relative files in host CWD outside ProjectPath.
                 Assert.False(SceneManagerInternal.SceneAssetExists("Assets"));
                 Assert.False(SceneManagerInternal.SceneAssetExists("Assets/Resources/ProbeStyles.uss"));
                 Assert.False(SceneManagerInternal.SceneAssetExists("NonExistent/DoesNotExist.unity"));
+                var cwdRelFile = $"unbound_scene_exists_test_{Guid.NewGuid():N}.unity";
+                var cwdFullFile = System.IO.Path.Combine(System.IO.Directory.GetCurrentDirectory(), cwdRelFile);
+                var prevProjectPath = UnityEngine.ProjectInfo.ProjectPath;
+                var fakeProjectDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"unbound_proj_{Guid.NewGuid():N}");
+                System.IO.Directory.CreateDirectory(fakeProjectDir);
+                System.IO.File.WriteAllText(cwdFullFile, "");
+                try
+                {
+                    UnityEngine.ProjectInfo.ProjectPath = fakeProjectDir;
+                    Assert.False(SceneManagerInternal.SceneAssetExists(cwdRelFile));
+                }
+                finally
+                {
+                    UnityEngine.ProjectInfo.ProjectPath = prevProjectPath;
+                    if (System.IO.File.Exists(cwdFullFile)) System.IO.File.Delete(cwdFullFile);
+                    if (System.IO.Directory.Exists(fakeProjectDir)) System.IO.Directory.Delete(fakeProjectDir, true);
+                }
 
                 Assert.True(EditorSceneManager.CloseScene(new Scene(b.Handle), true));
                 Assert.Same(a, Unbound.Runtime.SceneRegistry.Active);
@@ -265,6 +282,32 @@ namespace UnityEngine.Tests
             Assert.IsType<ObjectField>(defItem[1]);
             Assert.Equal("", ((TextField)defItem[0]).bindingPath);
             Assert.Equal("", ((ObjectField)defItem[1]).bindingPath);
+            Assert.Equal(typeof(Sprite), ((ObjectField)defItem[1]).objectType);
+
+            // Binding a BindableElement to an ExposedReference<T> property logs no warning (matches Unity SerializedObjectBindingContext).
+            var bindDirGo = new GameObject("BindDir");
+            var bindDir = bindDirGo.AddComponent<PlayableDirector>();
+            var bindHolder = ScriptableObject.CreateInstance<Holder>();
+            var bindCapture = new CaptureLogHandler();
+            var prevBindHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = bindCapture;
+            Unbound.Runtime.Stubs.Forget("UnityEditor.UIElements.BindingExtensions.BindProperty (ExposedReference)");
+            try
+            {
+                using var bindPanel = new Panel(null, ContextType.Editor, EventDispatcher.CreateDefault());
+                var rootEl = new VisualElement();
+                var targetEl = new BindableElement { bindingPath = "goRef" };
+                rootEl.Add(targetEl);
+                bindPanel.visualTree.Add(rootEl);
+                rootEl.Bind(new SerializedObject(bindHolder, bindDir));
+                Assert.Empty(bindCapture.Entries);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevBindHandler;
+                Object.DestroyImmediate(bindHolder);
+                Object.DestroyImmediate(bindDirGo);
+            }
 
             var bound = new DropdownOptionListItem("m_Text", "m_Image");
             Assert.Equal("m_Text", ((TextField)bound[0]).bindingPath);
