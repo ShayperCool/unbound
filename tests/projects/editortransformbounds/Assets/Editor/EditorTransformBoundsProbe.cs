@@ -135,10 +135,72 @@ public static class EditorTransformBoundsProbe
         Object.DestroyImmediate(parentBone);
 
         RecordProjectionCases(rows, b);
+        RecordPolygonPhysics(rows, b);
         rows.Add("{\"k\":\"complete\",\"v\":true}");
         Directory.CreateDirectory(output);
         File.WriteAllLines(Path.Combine(output, "values.jsonl"), rows);
         EditorApplication.Exit(0);
+    }
+
+    static void RecordPolygonPhysics(List<string> rows, Bounds local)
+    {
+        var owner = new GameObject("Polygon physics");
+        var parent = new GameObject("Polygon scale parent");
+        owner.transform.SetParent(parent.transform, false);
+        try
+        {
+            var renderer = owner.AddComponent<MeshRenderer>();
+            renderer.localBounds = new Bounds(new Vector3(2, -3, float.PositiveInfinity), local.size);
+            var polygon = owner.AddComponent<PolygonCollider2D>();
+            Record("polygon.physics.invalidFit");
+            Object.DestroyImmediate(polygon);
+
+            renderer.localBounds = local;
+            parent.transform.localScale = owner.transform.localScale = new Vector3(1, 1e20f, 1);
+            polygon = owner.AddComponent<PolygonCollider2D>();
+            Record("polygon.physics.overflowY");
+            Object.DestroyImmediate(polygon);
+            parent.transform.localScale = owner.transform.localScale = Vector3.one;
+
+            renderer.localBounds = new Bounds(new Vector3(2, -3, float.PositiveInfinity), local.size);
+            polygon = owner.AddComponent<PolygonCollider2D>();
+            var triangle = new[] { Vector2.zero, Vector2.right, Vector2.up };
+            polygon.points = triangle;
+            Record("polygon.physics.replacement");
+            var coincident = Enumerable.Repeat(new Vector2(2, 3), 5).ToArray();
+            polygon.points = coincident;
+            Record("polygon.physics.coincident");
+            polygon.offset = Vector2.one;
+            owner.transform.localScale = new Vector3(2, 3, 1);
+            Record("polygon.physics.coincidentRebuild");
+            polygon.offset = Vector2.zero;
+            owner.transform.localScale = Vector3.one;
+
+            polygon.SetPath(0, triangle);
+            polygon.SetPath(1, coincident);
+            Record("polygon.physics.mixed");
+            polygon.SetPath(0, new Vector2[3]);
+            Record("polygon.physics.allCoincident");
+            polygon.pathCount = 1;
+            polygon.points = new[] { Vector2.zero, Vector2.right };
+            Record("polygon.physics.two");
+            polygon.pathCount = 0;
+            Record("polygon.physics.noPaths");
+
+            void Record(string key)
+            {
+                var points = string.Join(";", polygon.points.Select(point =>
+                    point.x.ToString("R", CultureInfo.InvariantCulture) + "," +
+                    point.y.ToString("R", CultureInfo.InvariantCulture)));
+                rows.Add(JsonUtility.ToJson(new TextRow { k = key,
+                    v = points + "|" + polygon.shapeCount + "|" + polygon.errorState }));
+            }
+        }
+        finally
+        {
+            parent.transform.localScale = owner.transform.localScale = Vector3.one;
+            Object.DestroyImmediate(parent);
+        }
     }
 
     static void RecordProjectionCases(List<string> rows, Bounds local)
