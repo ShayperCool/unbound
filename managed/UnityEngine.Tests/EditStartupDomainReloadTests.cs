@@ -137,6 +137,8 @@ namespace UnityEngine.Tests
                 // Domain 1 delegates, wrapped SRP subscribers, DragAndDrop handlers, PlayerLoop, InputForUI, Lightmapping, and MainThreadContext state were cleared; host delegate preserved.
                 EditorApplication.update?.Invoke();
                 EditorUserBuildSettings.Internal_ActiveBuildTargetChanged();
+                EditorUtility.audioMasterMute = !EditorUtility.audioMasterMute;
+                EditorUtility.audioMasterMute = !EditorUtility.audioMasterMute;
                 BeforeRenderHelper.Invoke();
                 EditorApplication.RunEditorCallbacksNow();
                 UnityEngine.Rendering.GraphicsSettings.CallOnIRenderPipelineGraphicsSettingsChange(
@@ -562,6 +564,13 @@ public static class StartupHolder
         GraphicsSettings.Subscribe<RenderingLayersLimitSettings>(OnSrpChanged);
         GraphicsSettings.Subscribe<RenderingLayersLimitSettings>((Action<RenderingLayersLimitSettings, string>)OnSrpChanged + hostSrpHandler);
         AudioSettings.Mobile.OnMuteStateChanged += OnMuteChanged;
+        var muteEvt = typeof(EditorUtility).GetEvent(""onAudioMasterMuteWasUpdated"", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        if (muteEvt != null)
+        {
+            Action<bool> muteCb = OnMuteChanged;
+            var muteDel = Delegate.CreateDelegate(muteEvt.EventHandlerType, muteCb.Target, muteCb.Method);
+            muteEvt.GetAddMethod(true).Invoke(null, new object[] { muteDel });
+        }
         RemoteSettings.Completed += OnRemoteCompleted;
         CustomRenderTextureManager.textureLoaded += OnCustomTexLoaded;
         UnityEditor.Lightmapping.SetAdditionalBakeDelegate(OnAdditionalBake);
