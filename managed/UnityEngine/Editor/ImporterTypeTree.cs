@@ -99,18 +99,24 @@ namespace Unbound.Runtime
             foreach (var s in m_Tree)
             {
                 var value = body.Get(s.Name);
-                if (value == null || !m_FromSection.Contains(s.Name)) continue;
+                bool common = s.Name == "m_UserData" || s.Name == "m_AssetBundleName" || s.Name == "m_AssetBundleVariant";
+                if (value == null || (!common && !m_FromSection.Contains(s.Name))) continue;
+                var raw = value.ToNode().AsString();
                 if (s.Name == "m_AssetBundleName" || s.Name == "m_AssetBundleVariant")
-                    value = Scalar(UnityEditor.AssetImporter.BundleName(value.ToNode().AsString()));
+                {
+                    raw = UnityEditor.AssetImporter.BundleName(raw);
+                    value = Scalar(raw);
+                }
                 var key = MetaKey(s.Name);
                 var container = m_Groups.TryGetValue(s.Name, out var group) ? section.Get(group) : section;
                 if (container == null || container.Kind != YKind.Map) continue;
+                if (common && !m_FromSection.Contains(s.Name) && container.Get(key) == null && string.IsNullOrEmpty(raw)) continue;
                 Set(container, key, FromTree(s, value, container.Get(key)));
             }
             m_Importer.m_Settings = section;
-            if (m_FromSection.Contains("m_UserData") && body.Get("m_UserData") is { } u)
+            if (body.Get("m_UserData") is { } u)
                 m_Importer.userData = u.ToNode().AsString();
-            if (m_FromSection.Contains("m_AssetBundleName") || m_FromSection.Contains("m_AssetBundleVariant"))
+            if (body.Get("m_AssetBundleName") != null || body.Get("m_AssetBundleVariant") != null)
                 m_Importer.SetBundleFields(
                     body.Get("m_AssetBundleName")?.ToNode().AsString() ?? m_Importer.assetBundleName,
                     body.Get("m_AssetBundleVariant")?.ToNode().AsString() ?? m_Importer.assetBundleVariant);
@@ -156,10 +162,14 @@ namespace Unbound.Runtime
                     m_FromSection.Add(s.Name);
                 }
             }
-            // Keep live AssetImporter common properties in sync with the TypeTree representation.
-            if (m_FromSection.Contains("m_UserData")) body.Set("m_UserData", Scalar(m_Importer.userData ?? ""));
-            if (m_FromSection.Contains("m_AssetBundleName")) body.Set("m_AssetBundleName", Scalar(m_Importer.assetBundleName ?? ""));
-            if (m_FromSection.Contains("m_AssetBundleVariant")) body.Set("m_AssetBundleVariant", Scalar(m_Importer.assetBundleVariant ?? ""));
+            // Keep live AssetImporter common properties in sync with the TypeTree representation,
+            // even when a minimal .meta section omitted those keys.
+            foreach (var s in m_Tree)
+            {
+                if (s.Name == "m_UserData") body.Set("m_UserData", Scalar(m_Importer.userData ?? ""));
+                else if (s.Name == "m_AssetBundleName") body.Set("m_AssetBundleName", Scalar(m_Importer.assetBundleName ?? ""));
+                else if (s.Name == "m_AssetBundleVariant") body.Set("m_AssetBundleVariant", Scalar(m_Importer.assetBundleVariant ?? ""));
+            }
             // The import's output: what the source image is, the size it imported at and the
             // compressed format it chose (the uncompressed format and usage mode are not given:
             // they read their defaults).

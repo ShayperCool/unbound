@@ -191,6 +191,7 @@ namespace UnityEditor
         internal virtual void ClearModifiedState()
         {
             m_SettingsChanged = false;
+            m_BundleFieldsChanged = false;
             EditorUtility.ClearDirty(this);
         }
     }

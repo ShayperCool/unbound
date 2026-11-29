@@ -836,7 +836,8 @@ namespace UnityEditor.Presets
                 }
                 else
                 {
-                    if (target is AssetImporter && token.Value.IndexOf('.') >= 0)
+                    if ((target is AssetImporter || (target is ScriptableObject so && IsAssetScriptableObject(so)))
+                        && token.Value.IndexOf('.') >= 0)
                     {
                         Stubs.NotImplemented(UnsupportedFilterNotice);
                         return false;

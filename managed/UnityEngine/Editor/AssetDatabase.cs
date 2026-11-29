@@ -69,6 +69,7 @@ namespace UnityEditor
         {
             s_Entries = null;
             s_UnicodeIconPaths = null;
+            UnityEditor.Presets.Preset.ResetDefaultsCache();
         }
 
         /// <summary>For tests: the listing of <paramref name="json"/> until disposed, then the one

@@ -50,14 +50,14 @@ namespace Unbound.SpeedTree
             if (!(AssetImporter.GetAtPath(info.Path) is SpeedTreeImporter importer))
                 throw new InvalidOperationException($"{info.Path}: its .meta names no SpeedTreeImporter");
             var tree = Read(info.Path);
-            var import = Pass(info, importer, tree);
+            var import = Pass(info, importer, tree, skipPreprocess: AssetPostprocessing.Preprocessed(info.Path));
             var replaced = new Dictionary<Texture, Texture>(ReferenceEqualityComparer.Instance);
             if (ColourMapsTransparent(import.ColourMapPaths(), replaced))
             {
                 // The remapped materials stay; the made ones are made again.
                 Repoint(import.MaterialsUsed(), replaced);
                 import.Discard();
-                import = Pass(info, importer, tree);
+                import = Pass(info, importer, tree, skipPreprocess: false);
             }
             importer.m_HasImported = true;
             var file = import.File();
@@ -68,7 +68,7 @@ namespace Unbound.SpeedTree
         }
 
         /// <summary>One pass of the import, with its own postprocessors.</summary>
-        static Builder Pass(AssetDatabaseRuntime.AssetInfo info, SpeedTreeImporter importer, SpeedTree8File tree)
+        static Builder Pass(AssetDatabaseRuntime.AssetInfo info, SpeedTreeImporter importer, SpeedTree8File tree, bool skipPreprocess = false)
         {
             var session = new ImportSession(info.Path, new AssetImportContext(info.Path), importer);
             var import = new Builder(importer, tree, info.Path);
@@ -78,7 +78,7 @@ namespace Unbound.SpeedTree
             {
                 using (AssetDatabaseRuntime.ImportCallbacks(info.Guid))
                 {
-                    if (!AssetPostprocessing.Preprocessed(info.Path))
+                    if (!skipPreprocess)
                         AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessAsset"), session, Array.Empty<object>());
                     AssetPostprocessorHooks.Run(AssetPostprocessing.Hooks("OnPreprocessSpeedTree"), session, Array.Empty<object>());
                 }
