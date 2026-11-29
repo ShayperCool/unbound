@@ -146,7 +146,9 @@ namespace UnityEditor.SceneManagement
         /// stage.handle.defaultScene).</summary>
         internal override void PlaceGameObjectInStage(GameObject rootGameObject)
         {
-            if (rootGameObject == null || rootGameObject.transform.parent != null) return;
+            if (rootGameObject == null) return;
+            if (rootGameObject.transform.parent != null)
+                throw new ArgumentException("GameObject must be a root GameObject.", nameof(rootGameObject));
             if (StageUtility.GetStageHandle(rootGameObject) != StageUtility.GetMainStageHandle())
                 SceneManager.MoveGameObjectToScene(rootGameObject, SceneManager.GetActiveScene());
         }
@@ -159,9 +161,10 @@ namespace UnityEditor.SceneManagement
 
         public override StageHandle stageHandle => StageHandle.GetStageHandle(scene);
 
-        internal override int sceneCount => scene.IsValid() ? 1 : 0;
+        internal override int sceneCount => 1;
 
-        internal override Scene GetSceneAt(int index) => index == 0 ? scene : default;
+        internal override Scene GetSceneAt(int index) =>
+            index == 0 ? scene : throw new IndexOutOfRangeException("PreviewSceneStage only has 1 scene.");
 
         internal override ulong GetSceneCullingMask() => EditorSceneManager.GetSceneCullingMask(scene);
 
@@ -345,6 +348,8 @@ namespace UnityEditor.SceneManagement
             if (!scene.IsValid()) scene = m_ContentsRoot.scene;
             if (!isValid) return false;
             m_InitialSceneDirtyID = scene.dirtyID;
+            if (m_Mode == Mode.InContext && m_OpenedFromInstanceRoot != null)
+                StageUtility.SetPrefabInstanceHiddenForInContextEditing(m_OpenedFromInstanceRoot, true);
             prefabStageOpened?.Invoke(this);
             return true;
         }
@@ -358,6 +363,8 @@ namespace UnityEditor.SceneManagement
             }
             finally
             {
+                if (m_Mode == Mode.InContext && m_OpenedFromInstanceRoot != null)
+                    StageUtility.SetPrefabInstanceHiddenForInContextEditing(m_OpenedFromInstanceRoot, false);
                 if (m_ContentsRoot != null && (!scene.IsValid() || m_ContentsRoot.scene != scene))
                     DestroyImmediate(m_ContentsRoot);
                 m_ContentsRoot = null;
@@ -535,6 +542,7 @@ namespace UnityEditor.SceneManagement
                 if (st == null || GameDomain.BelongsTo(st.GetType(), oldContext))
                     Stage.s_AllStages.RemoveAt(i);
             }
+            StageUtility.ClearDomainState();
         }
 
         internal static void RemoveDomainDelegates(System.Runtime.Loader.AssemblyLoadContext oldContext)

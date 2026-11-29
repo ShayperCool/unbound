@@ -27,6 +27,7 @@ namespace Unbound.Runtime
         internal int BuildIndex = -1;
         internal bool IsLoaded;
         internal bool IsDirty;
+        internal int DirtyID;
         internal Scene.LoadingState LoadingState;
         internal readonly List<GameObject> Roots = new List<GameObject>();
         /// <summary>The Editor's errors for the scene's instances of missing prefabs, which it logs

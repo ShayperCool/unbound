@@ -29,7 +29,7 @@
 {"k":"stage.open.missing","v":"ERR:ArgumentException"}
 {"k":"stage.open.nonInst","v":"ERR:ArgumentException"}
 {"k":"stage.open.iso","v":"path=Assets/StageTest.prefab|mode=InIsolation|rootName=StageTest|childCount=1|sceneValid=True|isCur=True|byGo=True|snmCur=True|utilCur=True|partOf=True|plainPartOf=False"}
-{"k":"stage.open.isoExtra","v":"sceneName=StageTest|scenePath=|cull=1|supportsSave=True"}
+{"k":"stage.open.isoExtra","v":"sceneName=StageTest|scenePath=|cull=1|goCull=1|supportsSave=True"}
 {"k":"stage.handle.find","v":"stage=2|handle=2|firstNonNull=True"}
 {"k":"stage.handle.invalid","v":"ERR:Exception"}
 {"k":"stage.handle.contains","v":"defAsset=ERR:Exception|defGo=ERR:Exception|mainAsset=True|mainGo=True|mainPrev=False|prevRoot=True"}
@@ -39,10 +39,10 @@
 {"k":"stage.open.unrelated","v":"ERR:ArgumentException"}
 {"k":"stage.open.clampIso","v":"mode=InIsolation|same=True"}
 {"k":"stage.open.ctx","v":"mode=InContext|fromInst=True|fromRoot=True|isCur=True"}
-{"k":"stage.open.ctxExtra","v":"sceneName=StageTest|scenePath=|cull=4611686018427387906"}
+{"k":"stage.open.ctxExtra","v":"sceneName=StageTest|scenePath=|cull=4611686018427387906|goCull=2|modInst=2305843009213693952|modChild=2305843009213693952|modPlain=6917529027641081856"}
 {"k":"stage.events.order","v":"changed:prevAlive=True:prevType=PrefabStage:nextType=MainStage|closing:True"}
 {"k":"stage.preview.custom","v":"maskBefore=0|switched=True|maskMatches=True|backMain=True|closed=1"}
-{"k":"stage.queries.open","v":"pathOpen=True|rootInAny=True|plainInAny=False"}
+{"k":"stage.queries.open","v":"pathOpen=True|rootInAny=True|plainInAny=False|dirtyBefore=False|dirtyAfter=True"}
 {"k":"stage.sceneOpened.backMain","v":"True|True"}
 {"k":"stage.backMain","v":"curIsMain=True|curPrefabNull=True|utilCurIsMain=True"}
 {"k":"complete","v":true}

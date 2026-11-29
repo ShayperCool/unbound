@@ -273,6 +273,11 @@ namespace UnityEngine.Tests
                     Assert.Equal("", stage.scene.path);
                     Assert.Equal("StageUnit", stage.scene.name);
                     Assert.Equal(stage.GetSceneCullingMask(), stage.GetCombinedSceneCullingMaskForCamera());
+                    if (Unbound.Runtime.Compat.DefaultConstructorStateMeasured)
+                        Assert.Equal(stage.GetSceneCullingMask(), stage.prefabContentsRoot.sceneCullingMask);
+                    else
+                        Assert.Equal(ulong.MaxValue, stage.prefabContentsRoot.sceneCullingMask);
+                    Assert.NotEqual(0UL, stage.prefabContentsRoot.sceneCullingMask & stage.GetCombinedSceneCullingMaskForCamera());
                     Assert.True(StageNavigationManager.Internal_CurrentNonMainStageSupportsSaving());
                     Assert.False(stage.hasUnsavedChanges);
                     {
@@ -288,6 +293,36 @@ namespace UnityEngine.Tests
                             Debug.unityLogger.logHandler = prevLog;
                         }
                         Assert.DoesNotContain(logs, m => m.Contains("NotImplemented", StringComparison.Ordinal));
+                    }
+
+                    // Dirtying the stage's scene via MarkSceneDirty or SetDirty advances scene.dirtyID,
+                    // flips hasUnsavedChanges to true, and causes Internal_SaveCurrentStage to reach PrefabStage.Save().
+                    {
+                        bool prevPlaying = Unbound.Runtime.EditorSession.IsPlaying;
+                        var logs = new List<string>();
+                        var prevLog = Debug.unityLogger.logHandler;
+                        Debug.unityLogger.logHandler = new SimpleCaptureLogHandler(logs);
+                        try
+                        {
+                            Unbound.Runtime.EditorSession.IsPlaying = false;
+                            int dirtyBefore = stage.scene.dirtyID;
+                            Assert.True(EditorSceneManager.MarkSceneDirty(stage.scene));
+                            Assert.NotEqual(dirtyBefore, stage.scene.dirtyID);
+                            Assert.True(stage.hasUnsavedChanges);
+                            int dirtyAfterMark = stage.scene.dirtyID;
+                            EditorUtility.SetDirty(stage.prefabContentsRoot);
+                            Assert.NotEqual(dirtyAfterMark, stage.scene.dirtyID);
+                            Assert.True(stage.hasUnsavedChanges);
+
+                            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneManagement.PrefabStage.Save");
+                            StageNavigationManager.Internal_SaveCurrentStage();
+                        }
+                        finally
+                        {
+                            Unbound.Runtime.EditorSession.IsPlaying = prevPlaying;
+                            Debug.unityLogger.logHandler = prevLog;
+                        }
+                        Assert.Contains(logs, m => m.Contains("PrefabStage.Save", StringComparison.Ordinal));
                     }
                     Assert.NotNull(stage.prefabContentsRoot);
                     Assert.True(stage.scene.IsValid());
@@ -373,6 +408,55 @@ namespace UnityEngine.Tests
                     Assert.Equal(closingBefore, closingEvents);
                     Assert.True(movedRoot == null);
                     Assert.Null(stage2.assetPath);
+
+                    // Throwing prefabStageClosing subscriber must still close preview scene and release preview mask bit.
+                    {
+                        int previewBefore = EditorSceneManager.previewSceneCount;
+                        var stageThrow = PrefabStageUtility.OpenPrefab(pfPath);
+                        var throwScene = stageThrow.scene;
+                        Assert.Equal(previewBefore + 1, EditorSceneManager.previewSceneCount);
+                        Action<PrefabStage> throwingListener = _ => throw new InvalidOperationException("intentional closing failure");
+                        PrefabStage.prefabStageClosing += throwingListener;
+                        try
+                        {
+                            StageUtility.GoToMainStage();
+                        }
+                        finally
+                        {
+                            PrefabStage.prefabStageClosing -= throwingListener;
+                        }
+                        Assert.False(throwScene.IsValid());
+                        Assert.Equal(previewBefore, EditorSceneManager.previewSceneCount);
+                    }
+
+                    // InContext PrefabStage hides openedFromInstanceRoot and its children for in-context editing
+                    // and restores them on close.
+                    {
+                        using var unitListing = AssetDatabase.ListForTests(
+                            "[{\"guid\":\"" + guid + "\",\"path\":\"" + pfPath + "\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}]");
+                        var pfInst = (GameObject)PrefabUtility.InstantiatePrefab(assetRoot);
+                        var pfChild = new GameObject("InstChild");
+                        pfChild.transform.SetParent(pfInst.transform);
+                        ulong baseMask = SceneCullingMasks.MainStageSceneViewObjects;
+                        ulong expectedHidden = baseMask & ~SceneCullingMasks.MainStageExcludingPrefabInstanceObjectsOpenInPrefabMode;
+                        try
+                        {
+                            Assert.Equal(baseMask, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfInst));
+                            var ctxStage = PrefabStageUtility.OpenPrefab(pfPath, pfInst);
+                            Assert.NotNull(ctxStage);
+                            Assert.Equal(PrefabStage.Mode.InContext, ctxStage.mode);
+                            Assert.Equal(expectedHidden, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfInst));
+                            Assert.Equal(expectedHidden, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfChild));
+                            Assert.Equal(baseMask, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, plain));
+                            StageUtility.GoToMainStage();
+                            Assert.Equal(baseMask, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfInst));
+                            Assert.Equal(baseMask, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfChild));
+                        }
+                        finally
+                        {
+                            Object.DestroyImmediate(pfInst);
+                        }
+                    }
 
                     // MainStage.PlaceGameObjectInStage moves a root GO from a preview scene into the active scene,
                     // and leaves a persistent Prefab asset untouched (StageUtility.GetStageHandle(asset) == Main).

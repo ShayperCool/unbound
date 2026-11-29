@@ -403,7 +403,9 @@ namespace UnityEditor.SceneManagement
         /// dirty, sceneDirtied raised when it was not.</summary>
         internal static void Dirty(SceneData data)
         {
-            if (data.IsDirty || !data.IsLoaded) return;
+            if (!data.IsLoaded) return;
+            data.DirtyID++;
+            if (data.IsDirty) return;
             data.IsDirty = true;
             sceneDirtied?.Invoke(new Scene(data.Handle));
         }
@@ -413,6 +415,7 @@ namespace UnityEditor.SceneManagement
             if (UnityEngine.Application.isPlaying) throw new InvalidOperationException(PlayModeRefusal);
             var data = scene.Data;
             if (data == null || !data.IsLoaded) return false;
+            data.DirtyID++;
             data.IsDirty = true;
             sceneDirtied?.Invoke(scene);
             // A change of the scene (measured: tests/projects/scenesave prefab-writes reload.event,
