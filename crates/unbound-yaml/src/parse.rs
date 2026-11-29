@@ -276,21 +276,27 @@ impl<'a> Parser<'a> {
             b'{' | b'[' => {
                 let physical = self.tag_manager_lines.as_deref();
                 let mut text = self.physical_suffix(rest).to_owned();
-                while !flow_balanced(&text, physical.is_some()) {
+                let (mut complete, mut quoted) = flow_state(&text, physical.is_some());
+                while !complete {
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
+                    let line = self.pos;
+                    self.pos += 1;
+                    if next.comment && (physical.is_none() || !quoted) {
+                        continue;
+                    }
                     if let Some(lines) = physical {
                         if next.indent == 0 && tag_manager_header(next.text).is_some() {
                             bail!("line {}: unterminated flow collection", number + 1);
                         }
                         text.push('\n');
-                        text.push_str(lines[self.pos]);
-                    } else if !next.comment {
+                        text.push_str(lines[line]);
+                    } else {
                         text.push(' ');
                         text.push_str(next.text);
                     }
-                    self.pos += 1;
+                    (complete, quoted) = flow_state(&text, physical.is_some());
                 }
                 let mut flow = Flow {
                     chars: text.as_bytes(),
@@ -443,7 +449,7 @@ fn starts_block_map(content: &str) -> bool {
     }
 }
 
-fn flow_balanced(text: &str, tag_manager: bool) -> bool {
+fn flow_state(text: &str, tag_manager: bool) -> (bool, bool) {
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
     let mut scalar_start = true;
@@ -467,25 +473,27 @@ fn flow_balanced(text: &str, tag_manager: bool) -> bool {
                     b'}' | b']' => {
                         depth -= 1;
                         if tag_manager && depth == 0 {
-                            return true;
+                            return (true, false);
                         }
                     }
                     b'\'' | b'"' if !tag_manager || scalar_start => quote = Some(c),
                     _ => {}
                 }
-                match c {
-                    b'{' | b'[' | b',' => scalar_start = true,
-                    b':' if bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) => {
-                        scalar_start = true;
+                if tag_manager {
+                    match c {
+                        b'{' | b'[' | b',' => scalar_start = true,
+                        b':' if bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) => {
+                            scalar_start = true;
+                        }
+                        b' ' | b'\t' | b'\n' => {}
+                        _ => scalar_start = false,
                     }
-                    b' ' | b'\t' | b'\n' => {}
-                    _ => scalar_start = false,
                 }
             }
         }
         i += 1;
     }
-    depth <= 0 && quote.is_none()
+    (depth <= 0 && quote.is_none(), quote.is_some())
 }
 
 fn quoted_closed(text: &str, quote: u8, tag_manager: bool) -> bool {
@@ -680,7 +688,8 @@ impl Flow<'_> {
                         b':' if matches!(
                             self.chars.get(self.pos + 1),
                             None | Some(b' ' | b',' | b'}' | b']')
-                        ) =>
+                        ) || self.literal_strings
+                            && self.chars.get(self.pos + 1).is_some_and(u8::is_ascii_whitespace) =>
                         {
                             break;
                         }
@@ -690,6 +699,15 @@ impl Flow<'_> {
                 let text = self.text[start..self.pos].trim();
                 Ok(if text.is_empty() {
                     Value::Null
+                } else if self.literal_strings && text.contains('\n') {
+                    let mut folded = String::with_capacity(text.len());
+                    for line in text.split('\n') {
+                        if !folded.is_empty() {
+                            folded.push(' ');
+                        }
+                        folded.push_str(line.trim());
+                    }
+                    Value::Scalar(folded)
                 } else {
                     scalar_or_null(text.to_string(), self.literal_strings)
                 })
