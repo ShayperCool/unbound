@@ -36,6 +36,18 @@ namespace UnityEditor
         [HideInInspector] internal int m_AntiAliasing = 1;
         [HideInInspector] internal bool m_ResetPanelRenderingOnAssetChange = true;
 
+        internal int antiAliasing
+        {
+            get => m_AntiAliasing;
+            set => m_AntiAliasing = value;
+        }
+
+        internal bool resetPanelRenderingOnAssetChange
+        {
+            get => m_ResetPanelRenderingOnAssetChange;
+            set => m_ResetPanelRenderingOnAssetChange = value;
+        }
+
         // Creation-time values recorded by defaultstate on 6000.0.71f1.
         const float DefaultWindowWidth = 320f, DefaultWindowHeight = 550f, DefaultMinimumSize = 50f;
         const int DefaultDepthBufferBits = 24;

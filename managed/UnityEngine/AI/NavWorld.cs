@@ -829,6 +829,7 @@ namespace Unbound.Runtime
     internal static class SceneNavMesh
     {
         static readonly Dictionary<int, int> s_ByScene = new Dictionary<int, int>();
+        static readonly Dictionary<int, Object> s_SceneAssets = new Dictionary<int, Object>();
 
         internal static void SceneLoaded(SceneData scene, YNode body, IReferenceResolver resolver)
         {
@@ -844,11 +845,41 @@ namespace Unbound.Runtime
                 return;
             }
             s_ByScene[handle] = NavWorld.AddData(data, data.position, data.rotation);
+            s_SceneAssets[handle] = data;
         }
 
         internal static void SceneUnloaded(int handle)
         {
             if (s_ByScene.Remove(handle, out int id)) NavWorld.RemoveData(id);
+            s_SceneAssets.Remove(handle);
+        }
+
+        internal static Object GetSceneData(SceneData scene)
+        {
+            if (scene == null) return null;
+            return s_SceneAssets.TryGetValue(scene.Handle.Value, out var data) ? data : null;
+        }
+
+        internal static void SetSceneData(SceneData scene, Object data)
+        {
+            if (scene == null) return;
+            int handle = scene.Handle.Value;
+            if (s_ByScene.Remove(handle, out int id)) NavWorld.RemoveData(id);
+            if (data == null)
+            {
+                s_SceneAssets.Remove(handle);
+                return;
+            }
+            s_SceneAssets[handle] = data;
+            if (data is NavMeshData navMeshData)
+                s_ByScene[handle] = NavWorld.AddData(navMeshData, navMeshData.position, navMeshData.rotation);
+        }
+
+        internal static void ClearAll()
+        {
+            s_ByScene.Clear();
+            s_SceneAssets.Clear();
+            NavMesh.RemoveAllNavMeshData();
         }
     }
 

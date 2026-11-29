@@ -9,34 +9,20 @@ namespace UnityEditor.UIElements
     /// Editor, tests/projects/uitknav uitk.aa.*).</summary>
     public static partial class UIElementsEntryPoint
     {
-        public static void SetAntiAliasing(this EditorWindow window, int aa)
-        {
-            if (window == null) throw new NullReferenceException();
-            window.m_AntiAliasing = aa;
-        }
+        public static void SetAntiAliasing(this EditorWindow window, int aa) => window.antiAliasing = aa;
 
-        public static int GetAntiAliasing(this EditorWindow window)
-        {
-            if (window == null) throw new NullReferenceException();
-            return window.m_AntiAliasing;
-        }
+        public static int GetAntiAliasing(this EditorWindow window) => window.antiAliasing;
     }
 
     /// <summary>Per-window panel rendering reset flag on asset change (matches the Unity 6000.0.71f1
     /// Editor, tests/projects/uitknav uitk.amu.*).</summary>
     public static partial class AssetMonitoringUtilities
     {
-        public static bool GetResetPanelRenderingOnAssetChange(EditorWindow window)
-        {
-            if (window == null) throw new NullReferenceException();
-            return window.m_ResetPanelRenderingOnAssetChange;
-        }
+        public static bool GetResetPanelRenderingOnAssetChange(EditorWindow window) =>
+            window.resetPanelRenderingOnAssetChange;
 
-        public static void SetResetPanelRenderingOnAssetChange(EditorWindow window, bool reset)
-        {
-            if (window == null) throw new NullReferenceException();
-            window.m_ResetPanelRenderingOnAssetChange = reset;
-        }
+        public static void SetResetPanelRenderingOnAssetChange(EditorWindow window, bool reset) =>
+            window.resetPanelRenderingOnAssetChange = reset;
     }
 }
 
@@ -88,9 +74,17 @@ namespace UnityEngine.UIElements
 
         internal static void PopContainer(IMGUIContainer container)
         {
-            if (s_ContainerStack.Count > 0) s_ContainerStack.Pop();
-            s_EndContainerCallback?.Invoke(container);
+            try
+            {
+                s_EndContainerCallback?.Invoke(container);
+            }
+            finally
+            {
+                if (s_ContainerStack.Count > 0) s_ContainerStack.Pop();
+            }
         }
+
+        internal static void ClearContainerStack() => s_ContainerStack.Clear();
 
         [Unbound.Stub] bool IUIElementsUtility.TakeCapture() { Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.TakeCapture"); return default; }
         [Unbound.Stub] bool IUIElementsUtility.ReleaseCapture() { Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.ReleaseCapture"); return default; }

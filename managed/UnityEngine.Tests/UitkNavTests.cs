@@ -1,9 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using Unbound.Runtime;
 using Unity.UI.Builder;
 using UnityEditor;
 using UnityEditor.AI;
 using UnityEditor.UIElements;
+using UnityEngine.AI;
+using UnityEngine.SceneManagement;
 using UnityEngine.UIElements;
 using Xunit;
 
@@ -12,6 +16,15 @@ namespace UnityEngine.Tests
     public sealed class UitkNavTests
     {
         sealed class DummyWindow : EditorWindow { }
+
+        sealed class CaptureLogHandler : ILogHandler
+        {
+            public readonly List<(LogType Type, string Message)> Logs = new List<(LogType, string)>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+                => Logs.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
+            public void LogException(Exception exception, Object context)
+                => Logs.Add((LogType.Exception, exception.ToString()));
+        }
 
         [Fact]
         public void NavMeshVisualizationSettingsAndHelpersMatchContract()
@@ -72,6 +85,75 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void NavMeshBuilderSceneDataSharesSceneNavMeshAndClearsAllScenes()
+        {
+            var prevLoaded = new List<SceneData>(SceneRegistry.Loaded);
+            var prevActive = SceneRegistry.Active;
+            var sA = SceneManagerInternal.NewEmpty(additive: true).Data;
+            sA.Path = "Assets/NavA.unity";
+            sA.Name = "NavA";
+            var sB = SceneManagerInternal.NewEmpty(additive: true).Data;
+            sB.Path = "Assets/NavB.unity";
+            sB.Name = "NavB";
+            var dataA = new NavMeshData();
+            var dataB = new NavMeshData();
+            try
+            {
+                SceneRegistry.Loaded.Clear();
+                SceneRegistry.Loaded.AddRange(new[] { sA, sB });
+                SceneRegistry.Active = sA;
+
+                #pragma warning disable 618
+                Assert.Null(UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
+                UnityEditor.AI.NavMeshBuilder.sceneNavMeshData = dataA;
+                Assert.Same(dataA, UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
+                Assert.Same(dataA, SceneNavMesh.GetSceneData(sA));
+
+                SceneRegistry.Active = sB;
+                Assert.Null(UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
+                UnityEditor.AI.NavMeshBuilder.sceneNavMeshData = dataB;
+                Assert.Same(dataB, UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
+
+                // ClearAllNavMeshes clears BOTH sA and sB even though sB is active
+                UnityEditor.AI.NavMeshBuilder.ClearAllNavMeshes();
+                Assert.Null(UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
+                SceneRegistry.Active = sA;
+                Assert.Null(UnityEditor.AI.NavMeshBuilder.sceneNavMeshData);
+                Assert.Null(SceneNavMesh.GetSceneData(sA));
+                Assert.Null(SceneNavMesh.GetSceneData(sB));
+
+                // navMeshSettingsObject returns a non-null Object and reports via Stubs.Ignored
+                var capture = new CaptureLogHandler();
+                var prevHandler = Debug.unityLogger.logHandler;
+                Debug.unityLogger.logHandler = capture;
+                Stubs.Forget("UnityEditor.AI.NavMeshBuilder.navMeshSettingsObject");
+                try
+                {
+                    var settings = UnityEditor.AI.NavMeshBuilder.navMeshSettingsObject;
+                    Assert.NotNull(settings);
+                    Assert.Contains(capture.Logs, l => l.Message.Contains("NavMeshBuilder.navMeshSettingsObject", StringComparison.Ordinal));
+                }
+                finally
+                {
+                    Debug.unityLogger.logHandler = prevHandler;
+                }
+                #pragma warning restore 618
+            }
+            finally
+            {
+                SceneNavMesh.SceneUnloaded(sA.Handle.Value);
+                SceneNavMesh.SceneUnloaded(sB.Handle.Value);
+                SceneRegistry.Loaded.Clear();
+                SceneRegistry.Loaded.AddRange(prevLoaded);
+                SceneRegistry.Active = prevActive;
+                SceneRegistry.Forget(sA);
+                SceneRegistry.Forget(sB);
+                Object.DestroyImmediate(dataA);
+                Object.DestroyImmediate(dataB);
+            }
+        }
+
+        [Fact]
         public void UitkEntryPointAssetMonitoringAndExtensionsMatchContract()
         {
             var win = ScriptableObject.CreateInstance<DummyWindow>();
@@ -80,19 +162,33 @@ namespace UnityEngine.Tests
                 Assert.Throws<NullReferenceException>(() => UIElementsEntryPoint.GetAntiAliasing(null));
                 Assert.Throws<NullReferenceException>(() => UIElementsEntryPoint.SetAntiAliasing(null, 4));
                 Assert.Equal(1, win.GetAntiAliasing());
+                Assert.Equal(1, win.antiAliasing);
                 win.SetAntiAliasing(4);
                 Assert.Equal(4, win.GetAntiAliasing());
+                Assert.Equal(4, win.antiAliasing);
+                win.antiAliasing = 8;
+                Assert.Equal(8, win.GetAntiAliasing());
 
                 Assert.Throws<NullReferenceException>(() => AssetMonitoringUtilities.GetResetPanelRenderingOnAssetChange(null));
                 Assert.Throws<NullReferenceException>(() => AssetMonitoringUtilities.SetResetPanelRenderingOnAssetChange(null, false));
                 Assert.True(AssetMonitoringUtilities.GetResetPanelRenderingOnAssetChange(win));
+                Assert.True(win.resetPanelRenderingOnAssetChange);
                 AssetMonitoringUtilities.SetResetPanelRenderingOnAssetChange(win, false);
                 Assert.False(AssetMonitoringUtilities.GetResetPanelRenderingOnAssetChange(win));
+                Assert.False(win.resetPanelRenderingOnAssetChange);
             }
             finally
             {
                 Object.DestroyImmediate(win);
             }
+
+            // Destroyed EditorWindow managed wrapper still reads/writes without throwing NRE (matches Unity C#)
+            Assert.Equal(8, win.GetAntiAliasing());
+            win.SetAntiAliasing(2);
+            Assert.Equal(2, win.GetAntiAliasing());
+            Assert.False(AssetMonitoringUtilities.GetResetPanelRenderingOnAssetChange(win));
+            AssetMonitoringUtilities.SetResetPanelRenderingOnAssetChange(win, true);
+            Assert.True(AssetMonitoringUtilities.GetResetPanelRenderingOnAssetChange(win));
 
             var gp = new VisualElement { name = "GP" };
             gp.AddToClassList("target");
@@ -108,26 +204,92 @@ namespace UnityEngine.Tests
             Assert.Same(c, c.GetFirstAncestorWithClass("self-cls"));
             Assert.Same(gp, c.GetFirstAncestorWithClass("target"));
             Assert.Null(c.GetFirstAncestorWithClass("missing"));
+        }
 
+        [Fact]
+        public void ImguiContainerDoOnGuiTracksContainerStackNestedCallsAndExceptions()
+        {
             Assert.Null(UIElementsUtility.GetCurrentIMGUIContainer());
+            var doOnGui = typeof(IMGUIContainer).GetMethod("DoOnGUI", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(doOnGui);
+
             var events = new List<string>();
-            Action<IMGUIContainer> onBegin = x => events.Add("begin:" + x.name);
-            Action<IMGUIContainer> onEnd = x => events.Add("end:" + x.name);
+            Action<IMGUIContainer> onBegin = x => events.Add($"begin:{x.name}:cur={UIElementsUtility.GetCurrentIMGUIContainer()?.name ?? "null"}");
+            Action<IMGUIContainer> onEnd = x => events.Add($"end:{x.name}:cur={UIElementsUtility.GetCurrentIMGUIContainer()?.name ?? "null"}");
             UIElementsUtility.s_BeginContainerCallback += onBegin;
             UIElementsUtility.s_EndContainerCallback += onEnd;
+
+            var owner = ScriptableObject.CreateInstance<DummyWindow>();
+            using var panel = new Panel(owner, ContextType.Editor, EventDispatcher.CreateDefault());
             try
             {
-                var container = new IMGUIContainer { name = "C1" };
-                UIElementsUtility.PushContainer(container);
-                Assert.Same(container, UIElementsUtility.GetCurrentIMGUIContainer());
-                UIElementsUtility.PopContainer(container);
+                var outer = new IMGUIContainer { name = "Outer" };
+                var inner = new IMGUIContainer { name = "Inner" };
+                panel.visualTree.Add(outer);
+                panel.visualTree.Add(inner);
+
+                // Single + nested DoOnGUI: s_EndContainerCallback sees the ending container still on stack
+                Action innerHandler = () =>
+                    events.Add($"in:Inner:cur={UIElementsUtility.GetCurrentIMGUIContainer()?.name ?? "null"}");
+                Action outerHandler = () =>
+                {
+                    events.Add($"in:Outer1:cur={UIElementsUtility.GetCurrentIMGUIContainer()?.name ?? "null"}");
+                    doOnGui.Invoke(inner, new object[] { new Event { type = EventType.Repaint }, Vector2.zero, new Rect(0, 0, 50, 50), false, new Rect(0, 0, 50, 50), innerHandler, false });
+                    events.Add($"in:Outer2:cur={UIElementsUtility.GetCurrentIMGUIContainer()?.name ?? "null"}");
+                };
+                doOnGui.Invoke(outer, new object[] { new Event { type = EventType.Repaint }, Vector2.zero, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), outerHandler, false });
+
                 Assert.Null(UIElementsUtility.GetCurrentIMGUIContainer());
-                Assert.Equal(new[] { "begin:C1", "end:C1" }, events);
+                Assert.Equal(new[]
+                {
+                    "begin:Outer:cur=Outer",
+                    "in:Outer1:cur=Outer",
+                    "begin:Inner:cur=Inner",
+                    "in:Inner:cur=Inner",
+                    "end:Inner:cur=Inner",
+                    "in:Outer2:cur=Outer",
+                    "end:Outer:cur=Outer",
+                }, events);
+
+                // Exception inside s_BeginContainerCallback must NOT leak the container on stack or skip RestoreGlobals
+                var savedColor = GUI.color;
+                Action<IMGUIContainer> throwBegin = _ => throw new InvalidOperationException("boom-begin");
+                UIElementsUtility.s_BeginContainerCallback += throwBegin;
+                try
+                {
+                    var tie = Assert.Throws<TargetInvocationException>(() =>
+                        doOnGui.Invoke(outer, new object[] { new Event { type = EventType.Repaint }, Vector2.zero, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), (Action)(() => { }), false }));
+                    Assert.IsType<InvalidOperationException>(tie.InnerException);
+                    Assert.Null(UIElementsUtility.GetCurrentIMGUIContainer());
+                    Assert.Equal(savedColor, GUI.color);
+                }
+                finally
+                {
+                    UIElementsUtility.s_BeginContainerCallback -= throwBegin;
+                }
+
+                // Exception inside s_EndContainerCallback must STILL pop stack and restore Event.current
+                var savedEvent = Event.current;
+                Action<IMGUIContainer> throwEnd = _ => throw new InvalidOperationException("boom-end");
+                UIElementsUtility.s_EndContainerCallback += throwEnd;
+                try
+                {
+                    var tie = Assert.Throws<TargetInvocationException>(() =>
+                        doOnGui.Invoke(outer, new object[] { new Event { type = EventType.Repaint }, Vector2.zero, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), (Action)(() => { }), false }));
+                    Assert.IsType<InvalidOperationException>(tie.InnerException);
+                    Assert.Null(UIElementsUtility.GetCurrentIMGUIContainer());
+                    Assert.Same(savedEvent, Event.current);
+                }
+                finally
+                {
+                    UIElementsUtility.s_EndContainerCallback -= throwEnd;
+                }
             }
             finally
             {
                 UIElementsUtility.s_BeginContainerCallback -= onBegin;
                 UIElementsUtility.s_EndContainerCallback -= onEnd;
+                Object.DestroyImmediate(owner);
             }
         }
     }

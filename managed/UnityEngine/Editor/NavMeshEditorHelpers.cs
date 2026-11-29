@@ -69,20 +69,21 @@ namespace UnityEditor.AI
 
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SceneData, Object> s_NavMeshSettings =
             new System.Runtime.CompilerServices.ConditionalWeakTable<SceneData, Object>();
-        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SceneData, Object> s_SceneNavMeshData =
-            new System.Runtime.CompilerServices.ConditionalWeakTable<SceneData, Object>();
 
         [Unbound.EditorFaithful("no asynchronous legacy NavMesh bake runs in Unbound (tests/projects/uitknav navb.isRunning)")]
         public static bool isRunning => false;
 
         /// <summary>The active scene's legacy NavMeshSettings object (matches the Unity 6000.0.71f1
-        /// Editor, tests/projects/uitknav navb.settingsObj).</summary>
+        /// Editor type identity, tests/projects/uitknav navb.settingsObj; serialized properties are
+        /// not yet exposed via SerializedObject).</summary>
         public static Object navMeshSettingsObject
         {
             get
             {
                 var active = SceneRegistry.Active;
                 if (active == null) return null;
+                Stubs.Ignored("UnityEditor.AI.NavMeshBuilder.navMeshSettingsObject",
+                    "NavMeshSettings serialized properties (m_BuildSettings, m_NavMeshData) are not yet exposed via SerializedObject");
                 if (!s_NavMeshSettings.TryGetValue(active, out var obj) || obj == null)
                 {
                     obj = ObjectConstruction.CreateWithBacking(typeof(Object));
@@ -95,26 +96,11 @@ namespace UnityEditor.AI
 
         internal static Object sceneNavMeshData
         {
-            get
-            {
-                var active = SceneRegistry.Active;
-                return active != null && s_SceneNavMeshData.TryGetValue(active, out var data) ? data : null;
-            }
-            set
-            {
-                var active = SceneRegistry.Active;
-                if (active == null) return;
-                s_SceneNavMeshData.Remove(active);
-                if (value != null) s_SceneNavMeshData.Add(active, value);
-            }
+            get => SceneNavMesh.GetSceneData(SceneRegistry.Active);
+            set => SceneNavMesh.SetSceneData(SceneRegistry.Active, value);
         }
 
-        public static void ClearAllNavMeshes()
-        {
-            NavMesh.RemoveAllNavMeshData();
-            var active = SceneRegistry.Active;
-            if (active != null) s_SceneNavMeshData.Remove(active);
-        }
+        public static void ClearAllNavMeshes() => SceneNavMesh.ClearAll();
 
         [Unbound.EditorFaithful("no asynchronous legacy NavMesh bake runs in Unbound (tests/projects/uitknav navb.cancel)")]
         public static void Cancel() { }
@@ -137,14 +123,14 @@ namespace UnityEditor.AI
         internal static Color32 heightMeshColor { get; set; } = k_DefaultHeightMeshColor;
         internal static float selectedSurfacesOpacity { get; set; } = k_DefaultSelectedSurfacesOpacity;
         internal static float unselectedSurfacesOpacity { get; set; } = k_DefaultUnselectedSurfacesOpacity;
-        internal static bool showNavMesh { get; set; }
+        internal static bool showNavMesh { get; set; } = true;
         internal static bool showHeightMesh { get; set; }
         internal static bool showNavMeshPortals { get; set; }
         internal static bool showNavMeshLinks { get; set; }
         internal static bool showProximityGrid { get; set; }
         internal static bool showHeightMeshBVTree { get; set; }
         internal static bool showHeightMaps { get; set; }
-        internal static bool showAgentPath { get; set; }
+        internal static bool showAgentPath { get; set; } = true;
         internal static bool showAgentPathInfo { get; set; }
         internal static bool showAgentNeighbours { get; set; }
         internal static bool showAgentWalls { get; set; }

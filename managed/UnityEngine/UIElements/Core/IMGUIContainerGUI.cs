@@ -142,9 +142,11 @@ namespace UnityEngine.UIElements
             var type = evt.type;
             if (type != EventType.Layout) ApplyFocusEvents();
             bool exited = false;
-            UIElementsUtility.PushContainer(this);
+            bool pushed = false;
             try
             {
+                pushed = true;
+                UIElementsUtility.PushContainer(this);
                 handler();
             }
             catch (Exception exception)
@@ -156,16 +158,22 @@ namespace UnityEngine.UIElements
             }
             finally
             {
-                UIElementsUtility.PopContainer(this);
                 if (evt.type != EventType.Layout && canAffectFocus)
                 {
                     SyncPanelFocus(type);
                     m_HasFocusableControls = GUIUtility.HasFocusableControls();
                 }
-                bool reportClips = !exited && evt.rawType != EventType.Ignore && evt.rawType != EventType.Used;
-                GUIUtility.EndContainerGUI(outer, layoutSize, reportClips);
-                Event.current = outerEvent;
-                RestoreGlobals(globals);
+                try
+                {
+                    if (pushed) UIElementsUtility.PopContainer(this);
+                }
+                finally
+                {
+                    bool reportClips = !exited && evt.rawType != EventType.Ignore && evt.rawType != EventType.Used;
+                    GUIUtility.EndContainerGUI(outer, layoutSize, reportClips);
+                    Event.current = outerEvent;
+                    RestoreGlobals(globals);
+                }
             }
             if (evt.type == EventType.Layout
                 && (!Mathf.Approximately(measuredWidth, layoutMeasuredWidth) || !Mathf.Approximately(measuredHeight, layoutMeasuredHeight)))
