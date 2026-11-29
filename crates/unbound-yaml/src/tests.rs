@@ -182,11 +182,23 @@ fn tag_manager_strings_leave_generic_nulls_and_comments_intact() {
 fn tag_manager_distinguishes_quoted_markers_from_document_boundaries() {
     let text = "--- !u!78 &1\nTagManager:\n  tags:\n  - 'Literal\n--- !u!78 &bad'\n  - Following\n--- # tail\n--- &2\nTagManager:\n  tags:\n  - Second\n";
     let documents = super::parse_documents_with(text, true).unwrap();
-    assert_eq!(documents.len(), 3);
+    assert_eq!(documents.len(), 1);
     let tags = documents[0].body.get("tags").unwrap().as_seq().unwrap();
     assert_eq!(tags[0].as_str(), Some("Literal --- !u!78 &bad"));
     assert_eq!(tags[1].as_str(), Some("Following"));
-    assert_eq!(documents[2].file_id, 2);
+}
+
+#[test]
+fn tag_manager_selects_objects_and_stops_at_document_end() {
+    let text = concat!(
+        "---\n--- &8\nIgnored:\n  list: [\n",
+        "--- !u!78 &1\nTagManager:\n  tags:\n  - Ordinary\n...\n",
+        "--- &2\nIgnored:\n  list: [\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    assert_eq!(documents.len(), 1);
+    let tags = documents[0].body.get("tags").unwrap().as_seq().unwrap();
+    assert_eq!(tags[0].as_str(), Some("Ordinary"));
 }
 
 #[test]
@@ -216,6 +228,35 @@ fn tag_manager_quoted_whitespace_preserves_value_characters() {
     assert_eq!(tags[0].as_str(), Some("Left\t Right"));
     assert_eq!(tags[1].as_str(), Some("LeftRight"));
     assert_eq!(tags[2].as_str(), Some("Left \u{a0}Right"));
+}
+
+#[test]
+fn tag_manager_quoted_items_preserve_padding_and_read_the_remaining_text() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n  tags:\n",
+        "  - \"Left\\  \n    Right\" # Comment\n",
+        "  - 'Plain  \n    Single'\n",
+        "  - \"Tail  \\\t  \n    End\"   \n",
+        "  - \"Double\" 'Second'\n",
+        "  - \"NoGap\"#Joined\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let tags = documents[0].body.get("tags").unwrap().as_seq().unwrap();
+    assert_eq!(
+        tags.iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "Left   Right",
+            "# Comment",
+            "Plain   Single",
+            "Tail  \t   End",
+            "Double",
+            "Second",
+            "NoGap",
+            "#Joined"
+        ]
+    );
 }
 
 #[test]

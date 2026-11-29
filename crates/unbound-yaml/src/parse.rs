@@ -112,6 +112,11 @@ impl<'a> Parser<'a> {
         None
     }
 
+    pub(crate) fn at_tag_manager_body(&mut self) -> bool {
+        self.peek_content()
+            .is_some_and(|line| line.indent == 0 && line.text == "TagManager:")
+    }
+
     /// The block at `min_indent` or deeper; `Null` when there is none.
     pub(crate) fn parse_block(&mut self, min_indent: usize) -> Result<Value> {
         let Some(line) = self.peek_content() else {
@@ -135,7 +140,9 @@ impl<'a> Parser<'a> {
     fn parse_map(&mut self, indent: usize) -> Result<Value> {
         let mut map = Map::default();
         while let Some(line) = self.peek_content() {
-            if self.tag_manager_lines.is_some() && line.is_document_marker() {
+            if self.tag_manager_lines.is_some()
+                && (line.is_document_marker() || (line.indent == 0 && line.text == "..."))
+            {
                 break;
             }
             if line.indent != indent || line.is_seq_item() {
@@ -192,11 +199,64 @@ impl<'a> Parser<'a> {
                 self.parse_block(column)?
             } else {
                 self.pos += 1;
+                if self.tag_manager_lines.is_some() && content.starts_with(['\'', '"']) {
+                    let (value, mut tail) =
+                        self.parse_quoted_value(self.quote_opening(content), line.number)?;
+                    items.push(Value::Scalar(value));
+                    while let Some(opening) = tail.as_deref().filter(|s| s.starts_with(['\'', '"']))
+                    {
+                        let (value, next) = self.parse_quoted_value(opening, line.number)?;
+                        items.push(Value::Scalar(value));
+                        tail = next;
+                    }
+                    if let Some(tail) = tail {
+                        items.push(Value::Scalar(tail.trim_end_matches([' ', '\t']).to_owned()));
+                    }
+                    continue;
+                }
                 self.parse_inline(content, indent, line.number, Some(column))?
             };
             items.push(item);
         }
         Ok(Value::Seq(items))
+    }
+
+    fn quote_opening(&self, rest: &'a str) -> &'a str {
+        self.tag_manager_lines.as_deref().map_or(rest, |lines| {
+            let line = lines[self.pos - 1];
+            // The block scanner reads the trimmed line. A quote keeps the physical suffix.
+            debug_assert!(line.trim_end().ends_with(rest));
+            let start = line.trim_end().len() - rest.len();
+            &line[start..]
+        })
+    }
+
+    fn parse_quoted_value(
+        &mut self,
+        opening: &str,
+        number: usize,
+    ) -> Result<(String, Option<String>)> {
+        let quote = opening.as_bytes()[0];
+        let physical = self.tag_manager_lines.as_deref();
+        let mut text = opening.to_string();
+        while !quoted_closed(&text, quote, physical.is_some()) {
+            let Some(next) = self.lines.get(self.pos) else {
+                bail!("line {}: unterminated quoted scalar", number + 1);
+            };
+            if physical.is_some() && next.indent == 0 && tag_manager_header(next.text).is_some() {
+                // A Unity object header ends this document, even across a quoted line.
+                text.push('\n');
+                text.push(quote as char);
+                break;
+            }
+            text.push('\n');
+            text.push_str(physical.map_or(next.text, |lines| lines[self.pos]));
+            self.pos += 1;
+        }
+        let (value, closing) = read_quoted(&text, 0, quote, physical.is_some())?;
+        let tail = text[closing..].trim_start_matches([' ', '\t']);
+        let tail = (physical.is_some() && !tail.is_empty()).then(|| tail.to_owned());
+        Ok((value, tail))
     }
 
     /// A value that starts on the line of its key or `-`; continuation lines are deeper than
@@ -231,34 +291,7 @@ impl<'a> Parser<'a> {
                 Ok(value)
             }
             b'\'' | b'"' => {
-                let quote = rest.as_bytes()[0];
-                let physical = self.tag_manager_lines.as_deref();
-                let opening = physical.map_or(rest, |lines| {
-                    let line = lines[self.pos - 1];
-                    // The block scanner reads the trimmed line. A quote keeps the physical suffix.
-                    debug_assert!(line.trim_end().ends_with(rest));
-                    let start = line.trim_end().len() - rest.len();
-                    &line[start..]
-                });
-                let mut text = opening.to_string();
-                while !quoted_closed(&text, quote, physical.is_some()) {
-                    let Some(next) = self.lines.get(self.pos) else {
-                        bail!("line {}: unterminated quoted scalar", number + 1);
-                    };
-                    if physical.is_some()
-                        && next.indent == 0
-                        && tag_manager_header(next.text).is_some()
-                    {
-                        // A Unity object header ends this document, even across a quoted line.
-                        text.push('\n');
-                        text.push(quote as char);
-                        break;
-                    }
-                    text.push('\n');
-                    text.push_str(physical.map_or(next.text, |lines| lines[self.pos]));
-                    self.pos += 1;
-                }
-                let (value, _) = read_quoted(&text, 0, quote, physical.is_some())?;
+                let (value, _) = self.parse_quoted_value(self.quote_opening(rest), number)?;
                 Ok(Value::Scalar(value))
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
@@ -448,7 +481,12 @@ fn read_quoted(text: &str, start: usize, quote: u8, tag_manager: bool) -> Result
             return Ok((out, i + 1));
         }
         if c == b'\n' {
-            out.push_str(text[segment_start..i].trim_end_matches(' '));
+            let segment = &text[segment_start..i];
+            out.push_str(if tag_manager {
+                segment
+            } else {
+                segment.trim_end_matches(' ')
+            });
             // Count the blank lines that follow.
             let mut breaks = 0;
             let mut j = i + 1;
