@@ -45,7 +45,6 @@ namespace UnityEditor.Connect
 
         public bool initialized => m_Initialized;
         public bool ready => m_Ready;
-        public bool online => m_Online;
         public bool loggedIn => m_LoggedIn;
         public bool workOffline => m_WorkOffline;
         public bool showLoginWindow => m_ShowLoginWindow;
@@ -205,20 +204,42 @@ namespace UnityEditor.Connect
         public string GetOrganizationName() => Measured(nameof(GetOrganizationName)) ? m_ProjectInfo.organizationName : default;
         public string GetOrganizationForeignKey() => Measured(nameof(GetOrganizationForeignKey)) ? m_ProjectInfo.organizationForeignKey : default;
 
-#pragma warning disable CS0067
-        public event StateChangedDelegate StateChanged;
-        public event ProjectRefreshedDelegate ProjectRefreshed;
-        public event ProjectStateChangedDelegate ProjectStateChanged;
-        public event UserStateChangedDelegate UserStateChanged;
-#pragma warning restore CS0067
+        StateChangedDelegate m_StateChanged;
+        ProjectRefreshedDelegate m_ProjectRefreshed;
+        ProjectStateChangedDelegate m_ProjectStateChanged;
+        UserStateChangedDelegate m_UserStateChanged;
+
+        public event StateChangedDelegate StateChanged
+        {
+            add { if (Measured(nameof(StateChanged))) m_StateChanged += value; }
+            remove { m_StateChanged -= value; }
+        }
+
+        public event ProjectRefreshedDelegate ProjectRefreshed
+        {
+            add { if (Measured(nameof(ProjectRefreshed))) m_ProjectRefreshed += value; }
+            remove { m_ProjectRefreshed -= value; }
+        }
+
+        public event ProjectStateChangedDelegate ProjectStateChanged
+        {
+            add { if (Measured(nameof(ProjectStateChanged))) m_ProjectStateChanged += value; }
+            remove { m_ProjectStateChanged -= value; }
+        }
+
+        public event UserStateChangedDelegate UserStateChanged
+        {
+            add { if (Measured(nameof(UserStateChanged))) m_UserStateChanged += value; }
+            remove { m_UserStateChanged -= value; }
+        }
 
         internal static void RemoveDomainDelegates(AssemblyLoadContext oldContext)
         {
             if (oldContext == null) return;
-            s_Instance.StateChanged = StripDelegate(s_Instance.StateChanged, oldContext);
-            s_Instance.ProjectRefreshed = StripDelegate(s_Instance.ProjectRefreshed, oldContext);
-            s_Instance.ProjectStateChanged = StripDelegate(s_Instance.ProjectStateChanged, oldContext);
-            s_Instance.UserStateChanged = StripDelegate(s_Instance.UserStateChanged, oldContext);
+            s_Instance.m_StateChanged = StripDelegate(s_Instance.m_StateChanged, oldContext);
+            s_Instance.m_ProjectRefreshed = StripDelegate(s_Instance.m_ProjectRefreshed, oldContext);
+            s_Instance.m_ProjectStateChanged = StripDelegate(s_Instance.m_ProjectStateChanged, oldContext);
+            s_Instance.m_UserStateChanged = StripDelegate(s_Instance.m_UserStateChanged, oldContext);
         }
 
         static T StripDelegate<T>(T current, AssemblyLoadContext oldContext) where T : Delegate

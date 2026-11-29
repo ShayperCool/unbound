@@ -57,18 +57,18 @@ namespace UnityEditor
     [Unbound.EditorFaithful("as the Editor with nobody signed in (measured: tests/projects/editor cloud.*, tests/projects/xrservices uc.*)")]
     public partial class CloudProjectSettings
     {
-        public static string userId => UnityEditor.Connect.UnityConnect.instance.m_UserInfo.userId;
-        public static string userName => UnityEditor.Connect.UnityConnect.instance.m_UserInfo.userName;
-        public static string accessToken => UnityEditor.Connect.UnityConnect.instance.m_UserInfo.accessToken;
+        public static string userId => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetUserId() : "";
+        public static string userName => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetUserName() : "anonymous";
+        public static string accessToken => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetAccessToken() : "";
         // Without a signed-in user the Editor reports no project identity, whatever
         // ProjectSettings.asset says (measured).
-        public static string projectId => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.projectId;
-        public static string projectName => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.projectName;
-        public static string organizationId => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.organizationId;
-        public static string organizationName => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.organizationName;
-        public static string organizationKey => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.organizationForeignKey;
-        public static CoppaCompliance coppaCompliance => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.COPPA;
-        public static bool projectBound => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.projectBound;
+        public static string projectId => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetProjectGUID() : "";
+        public static string projectName => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetProjectName() : "";
+        public static string organizationId => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetOrganizationId() : "";
+        public static string organizationName => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetOrganizationName() : "";
+        public static string organizationKey => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetOrganizationForeignKey() : "";
+        public static CoppaCompliance coppaCompliance => Compat.EditorUnityConnectMeasured ? UnityEditor.Connect.UnityConnect.instance.GetProjectInfo().COPPA : CoppaCompliance.CoppaUndefined;
+        public static bool projectBound => Compat.EditorUnityConnectMeasured && UnityEditor.Connect.UnityConnect.instance.GetProjectInfo().projectBound;
 
         public static void RefreshAccessToken(Action<bool> refresh) => refresh?.Invoke(false);
 
