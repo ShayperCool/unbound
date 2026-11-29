@@ -899,14 +899,16 @@ namespace UnityEngine.SceneManagement
             // byName.open).
             int buildIndex = opened ? SceneUtility.GetBuildIndexByScenePath(path) : -1;
             bool editor = opened && !Unbound.Runtime.EditorSession.IsPlaying;
-            // Measured (Unity 6000.0.71f1 Editor): EditorSceneManager.OpenScene(..., OpenSceneMode.Additive)
-            // on a scene already open and loaded in Edit mode returns the existing handle without
-            // opening a duplicate scene (EditorSceneManager.OpenScene still fires sceneOpening/sceneOpened).
+            // Measured (Unity 6000.0.71f1 Editor, tests/projects/mppmclones editor-lifecycle-controls.txt):
+            // EditorSceneManager.OpenScene(..., OpenSceneMode.Additive) on a scene already open and
+            // loaded in Edit mode returns the existing handle without opening a duplicate scene
+            // (EditorSceneManager.OpenScene still fires sceneOpening and sceneOpened).
             if (editor && additive && !string.IsNullOrEmpty(path))
             {
-                var normalized = path.Replace('\\', '/');
+                var normalized = Unbound.Runtime.SceneFiles.ProjectRelative(path).Replace('\\', '/');
                 var existing = SceneRegistry.Loaded.Find(s => s.IsLoaded && !string.IsNullOrEmpty(s.Path)
-                    && string.Equals(s.Path.Replace('\\', '/'), normalized, StringComparison.OrdinalIgnoreCase));
+                    && string.Equals(Unbound.Runtime.SceneFiles.ProjectRelative(s.Path).Replace('\\', '/'),
+                        normalized, StringComparison.OrdinalIgnoreCase));
                 if (existing != null)
                     return new Scene(existing.Handle);
             }

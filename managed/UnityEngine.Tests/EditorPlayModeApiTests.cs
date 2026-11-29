@@ -352,11 +352,14 @@ namespace UnityEngine.Tests
                 };
                 EditorApplication.playModeStateChanged += onPlayChange;
                 AssemblyReloadEvents.afterAssemblyReload += onAfterReload;
+                KeptSceneCounter.Calls.Clear();
+                KeptSceneEnterPlayMode.Active = true;
                 try
                 {
                     EditorInitialization.BeforePlayMode(scene);
 
                     Assert.Equal(0, exitingCount);
+                    Assert.Empty(KeptSceneCounter.Calls);
                     Assert.False(EditorSession.IsPlaying);
                     Assert.False(EditorSession.IsEnteringPlayMode);
                     Assert.False(EditorInitialization.PlayModeDomainLoading);
@@ -365,13 +368,15 @@ namespace UnityEngine.Tests
                     Assert.True(unsaved != null);
 
                     // Also verify the default reload path (EnterPlayModeOptions.None) refuses before ExitingEditMode
-                    // and clears IsEnteringPlayMode / PlayModeDomainLoading / s_PlayModeEntry before afterAssemblyReload.
+                    // and [InitializeOnEnterPlayMode], and clears IsEnteringPlayMode / PlayModeDomainLoading / s_PlayModeEntry before afterAssemblyReload.
                     capture.Warnings.Clear();
+                    KeptSceneCounter.Calls.Clear();
                     EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.None;
                     AnimationSystem.BeginPlayMode();
                     EditorInitialization.BeforePlayMode(scene);
 
                     Assert.Equal(0, exitingCount);
+                    Assert.Empty(KeptSceneCounter.Calls);
                     Assert.False(willChangeDuringAfterReload);
                     Assert.False(EditorSession.IsPlaying);
                     Assert.False(EditorSession.IsEnteringPlayMode);
@@ -382,6 +387,8 @@ namespace UnityEngine.Tests
                 }
                 finally
                 {
+                    KeptSceneEnterPlayMode.Active = false;
+                    KeptSceneCounter.Calls.Clear();
                     EditorApplication.playModeStateChanged -= onPlayChange;
                     AssemblyReloadEvents.afterAssemblyReload -= onAfterReload;
                 }
@@ -657,7 +664,8 @@ namespace UnityEngine.Tests
                 System.IO.File.WriteAllText(System.IO.Path.Combine(tempProject, relA), "%YAML 1.1\n");
                 System.IO.File.WriteAllText(System.IO.Path.Combine(tempProject, relB), "%YAML 1.1\n");
                 ProjectInfo.ProjectPath = tempProject;
-                AssetDatabase.List("[]");
+                AssetDatabase.List("[{\"guid\":\"11111111111111111111111111111111\",\"path\":\"" + relA + "\",\"kind\":\"scene\"},"
+                    + "{\"guid\":\"22222222222222222222222222222222\",\"path\":\"" + relB + "\",\"kind\":\"scene\"}]");
                 SceneLoader.DocumentReader = _ => new List<YDocument>();
 
                 UnityEngine.SceneManagement.SceneManager.sceneLoaded += onLoaded;
@@ -707,8 +715,52 @@ namespace UnityEngine.Tests
                 Assert.Equal(new[] { "MainA:4", "AddB:1" }, loadedModes);
                 Assert.Empty(unloadedNames);
 
-                // 3. Edit-mode OpenScene(Additive) on an already-loaded scene returns the same handle without duplicating it
-                // and still fires sceneOpening/sceneOpened (measured in Unity 6000.0.71f1 Editor).
+                // 2b. FixPlayModeBuildList includes all prepared startup scenes (including additive scenes not in EditorBuildSettings).
+                EditorSession.IsPlaying = false;
+                SceneRegistry.ClearPlayModeScenes();
+                var startForBuild = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relA);
+                scenes.Loaded("AddB", relB);
+                EditorSession.RememberInitialVirtualPlayerEditScenes();
+                EditorSession.EndEditModeStart(startForBuild);
+                EditorSession.FixPlayModeBuildList();
+                Assert.True(EditorSession.TakeDirectPlayReload(out var buildReload, out var buildFirst));
+                EditorSession.IsPlaying = true;
+                UnityEditor.SceneManagement.EditorSceneManager.OpenPreparedSceneSetup(buildReload, playModeEntry: true, firstPrepared: buildFirst);
+                Assert.True(UnityEngine.SceneManagement.SceneManager.sceneCountInBuildSettings >= 2);
+                Assert.True(UnityEngine.SceneManagement.SceneUtility.GetBuildIndexByScenePath(relB) >= 0);
+
+                // 2c. EnterPlayModeOptions.None + VP with post-ExitingEditMode dirtying (s_EditModeStartRoots == null)
+                // falls back to staged preparedInitial rather than setting PlaysStartSceneAsOpened on an unloaded scene.
+                EditorSession.IsPlaying = false;
+                EditorSettings.enterPlayModeOptionsEnabled = false;
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.None;
+                SceneRegistry.ClearPlayModeScenes();
+                var stubStart = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relA);
+                Assert.True(EditorSession.CanStartDirectPlayFromEditMode(out _, out var initialStaged));
+                stubStart.IsDirty = true;
+                EditorSession.RememberInitialVirtualPlayerEditScenes();
+                EditorSession.EndEditModeStart(stubStart, initialStaged);
+                Assert.False(EditorSession.PlaysStartSceneAsOpened);
+                Assert.True(EditorSession.TakeDirectPlayReload(out var fallbackReload, out var fallbackFirst));
+                Assert.Same(stubStart, fallbackFirst);
+                Assert.Single(fallbackReload);
+
+                // 2d. EndEditModeStart does not reuse a forgotten startScene (e.g. replaced by OpenScene(Single) during ExitingEditMode).
+                EditorSession.IsPlaying = false;
+                SceneRegistry.ClearPlayModeScenes();
+                var replacedStart = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relA);
+                var reopenedA = UnityEditor.SceneManagement.EditorSceneManager.OpenScene(relA, UnityEditor.SceneManagement.OpenSceneMode.Single);
+                UnityEditor.SceneManagement.EditorSceneManager.OpenScene(relB, UnityEditor.SceneManagement.OpenSceneMode.Additive);
+                Assert.Null(SceneRegistry.Get(replacedStart.Handle));
+                EditorSession.RememberInitialVirtualPlayerEditScenes();
+                EditorSession.EndEditModeStart(replacedStart);
+                Assert.True(EditorSession.TakeDirectPlayReload(out var replacedReload, out var replacedFirst));
+                Assert.NotSame(replacedStart, replacedFirst);
+                Assert.Same(replacedFirst, SceneRegistry.Get(replacedFirst.Handle));
+                Assert.Equal(2, replacedReload.Length);
+
+                // 3. Edit-mode OpenScene(Additive) on an already-loaded scene (relative or absolute path) returns the same
+                // handle without duplicating it and still fires sceneOpening/sceneOpened (measured in Unity 6000.0.71f1 Editor).
                 EditorSession.IsPlaying = false;
                 var openedEvents = new List<string>();
                 UnityEditor.SceneManagement.EditorSceneManager.SceneOpenedCallback onOpened = (s, m) => openedEvents.Add(s.name + ":" + s.handle + ":" + m);
@@ -720,11 +772,14 @@ namespace UnityEngine.Tests
                     Assert.Equal(2, UnityEngine.SceneManagement.SceneManager.sceneCount);
 
                     var s3 = UnityEditor.SceneManagement.EditorSceneManager.OpenScene(relB, UnityEditor.SceneManagement.OpenSceneMode.Additive);
+                    var s4 = UnityEditor.SceneManagement.EditorSceneManager.OpenScene(System.IO.Path.Combine(tempProject, relB), UnityEditor.SceneManagement.OpenSceneMode.Additive);
                     Assert.Equal(2, UnityEngine.SceneManagement.SceneManager.sceneCount);
                     Assert.Equal(s2.handle, s3.handle);
+                    Assert.Equal(s2.handle, s4.handle);
                     Assert.True(s3.isLoaded);
-                    Assert.Equal(3, openedEvents.Count);
+                    Assert.Equal(4, openedEvents.Count);
                     Assert.Equal($"AddB:{s2.handle}:Additive", openedEvents[2]);
+                    Assert.Equal($"AddB:{s2.handle}:Additive", openedEvents[3]);
                 }
                 finally
                 {

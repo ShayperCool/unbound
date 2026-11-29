@@ -218,11 +218,22 @@ namespace UnityEditor
             s_ExtensionsRegistered = true;
             MainView.Open();
             DomainLoading = true;
+            string preProblem = null;
+            UnityEditor.SceneManagement.EditorSceneManager.PreparedSceneSetup[] preparedInitial = null;
+            bool preRefused = false;
             try
             {
                 PlayModeDomainLoading = enteringPlayMode;
                 RunInitializeOnLoad();
-                if (enteringPlayMode) EnterPlayModeMethods();
+                if (enteringPlayMode && !EditorSession.KeepsScenesForPlay
+                    && !EditorSession.CanStartDirectPlayFromEditMode(out preProblem, out preparedInitial))
+                {
+                    preRefused = true;
+                    enteredPlayMode = false;
+                    PlayModeDomainLoading = false;
+                    EditorSession.EndEnteringPlayMode(entered: false);
+                }
+                if (enteringPlayMode && !preRefused) EnterPlayModeMethods();
                 ForEachStaticMethod(InitializeOnLoadMethod, method => Invoke(method));
             }
             catch
@@ -242,7 +253,11 @@ namespace UnityEditor
                 // reloaded: Unbound's single load stands for both).
                 if (EditorSession.KeepsScenesForPlay)
                     EditorSession.AsEditMode(() => EditorSession.OpenStartSceneInEditMode(startScene));
-                if (!EditorSession.CanStartDirectPlayFromEditMode(out var preProblem, out var preparedInitial))
+                if (preRefused)
+                {
+                    Debug.LogWarning(preProblem);
+                }
+                else if (!EditorSession.CanStartDirectPlayFromEditMode(out preProblem, out preparedInitial))
                 {
                     Debug.LogWarning(preProblem);
                     enteredPlayMode = false;
