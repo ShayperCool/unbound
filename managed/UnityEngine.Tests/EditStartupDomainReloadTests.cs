@@ -104,6 +104,13 @@ namespace UnityEngine.Tests
                 bool collected = EditStartupDomainReload.Reload();
                 Assert.True(collected);
 
+                // AssetPreview.ClearTypeThumbnailCache ran during domain reload and cleared s_TypeThumbnails.
+                var thumbCaches = (Dictionary<Type, Texture2D>[])typeof(AssetPreview)
+                    .GetField("s_TypeThumbnails", BindingFlags.Static | BindingFlags.NonPublic)
+                    .GetValue(null);
+                Assert.Empty(thumbCaches[0]);
+                Assert.Empty(thumbCaches[1]);
+
                 // No duplicate copies of the probe assembly remain in the AppDomain.
                 var loadedCopies = AppDomain.CurrentDomain.GetAssemblies()
                     .Where(a => a.GetName().Name == asmName)
@@ -485,6 +492,18 @@ public class ExitPostprocessor : AssetPostprocessor
             Assert.NotNull(UnityEngine.UIElements.UxmlSerializedDataUtility.CopySerialized(uxmlData));
 
             var assetType = domain1Asm.GetType("StartupProbeAsset");
+            var closedGenericAssetType = typeof(ScriptableSingleton<>).MakeGenericType(assetType);
+            Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(typeof(Camera)));
+            Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(assetType));
+            Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(closedGenericAssetType));
+            var thumbCaches = (Dictionary<Type, Texture2D>[])typeof(AssetPreview)
+                .GetField("s_TypeThumbnails", BindingFlags.Static | BindingFlags.NonPublic)
+                .GetValue(null);
+            int skinIndex = EditorGUIUtility.isProSkin ? 1 : 0;
+            Assert.True(thumbCaches[skinIndex].ContainsKey(typeof(Camera)));
+            Assert.False(thumbCaches[skinIndex].ContainsKey(assetType));
+            Assert.False(thumbCaches[skinIndex].ContainsKey(closedGenericAssetType));
+
             var asset = ScriptableObject.CreateInstance(assetType);
             asset.name = "StartupProbeAsset";
             assetType.GetField("Value").SetValue(asset, 42);
@@ -799,10 +818,12 @@ public partial class ReloadedUxmlElement : VisualElement {}");
                 Assert.Same(domain2Asm.GetType("ReloadedUxmlElement"), root[1].GetType());
                 Object.DestroyImmediate(vta);
 
-                // Sibling engine GetAssemblies() scanners (TypeResolver.Find, PresetType.ResolveManagedType, and
-                // AssetDatabaseRuntime.Reachability.Walk) also skip pinned stale collectible Domain 1.
+                // Sibling engine GetAssemblies() scanners (TypeResolver.Find, PresetType.ResolveManagedType,
+                // Unsupported.GetTypeFromFullName, and AssetDatabaseRuntime.Reachability.Walk) also skip pinned stale collectible Domain 1.
                 Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
                     TypeResolver.Find("ReloadedUxmlOnlyType", "", "NonMatchingAssemblyName"));
+                Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
+                    Unsupported.GetTypeFromFullName("ReloadedUxmlOnlyType"));
                 var resolveManaged = typeof(UnityEditor.Presets.PresetType)
                     .GetMethod("ResolveManagedType", BindingFlags.Static | BindingFlags.NonPublic);
                 Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),

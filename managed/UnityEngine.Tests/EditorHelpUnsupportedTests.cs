@@ -479,8 +479,15 @@ namespace UnityEngine.Tests
                 Assert.Same(icon, AssetPreview.GetMiniTypeThumbnailFromType(scriptType));
             }
 
+            var thumbCaches = (System.Collections.Generic.Dictionary<Type, Texture2D>[])typeof(AssetPreview)
+                .GetField("s_TypeThumbnails", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+                .GetValue(null);
+            Assert.True(thumbCaches[0].Count > 0 || thumbCaches[1].Count > 0);
             AssetPreview.ClearTypeThumbnailCache();
+            Assert.Empty(thumbCaches[0]);
+            Assert.Empty(thumbCaches[1]);
             Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(typeof(Camera)));
+            Assert.True(thumbCaches[0].Count > 0 || thumbCaches[1].Count > 0);
         }
 
         [Fact]
