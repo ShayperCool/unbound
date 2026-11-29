@@ -68,7 +68,9 @@ namespace UnityEngine.Tests
                 SceneManager.MoveGameObjectToScene(subObj, subScene);
                 SceneHierarchyHooks.provideSubScenes = () => new[]
                 {
-                    new SceneHierarchyHooks.SubSceneInfo { transform = child.transform, scene = subScene }
+                    new SceneHierarchyHooks.SubSceneInfo { transform = child.transform, scene = subScene },
+                    // Invalid trailing entry for the same scene must not overwrite the valid one.
+                    new SceneHierarchyHooks.SubSceneInfo { transform = null, scene = subScene },
                 };
 
                 Assert.False(SceneHierarchyHooks.CanMoveTransformToScene(child.transform, subScene));
@@ -147,9 +149,11 @@ namespace UnityEngine.Tests
                 var snm = StageNavigationManager.instance;
                 Assert.NotNull(snm);
                 Assert.IsType<MainStage>(snm.currentStage);
+                Assert.True(snm.mainStage.opened);
                 Assert.Same(snm.mainStage, snm.currentStage);
                 Assert.Same(snm.mainStage, StageUtility.GetCurrentStage());
                 Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
+                Assert.Throws<InvalidOperationException>(() => default(StageHandle).FindComponentsOfType<Transform>());
 
                 Assert.Throws<ArgumentNullException>(() => PrefabStageUtility.OpenPrefab(null));
                 Assert.Throws<ArgumentNullException>(() => PrefabStageUtility.OpenPrefab(""));
@@ -159,10 +163,18 @@ namespace UnityEngine.Tests
                 Assert.Throws<ArgumentException>(() => PrefabStageUtility.OpenPrefab(pfPath, plain));
 
                 int openedEvents = 0, closingEvents = 0;
+                var orderLog = new List<string>();
                 Action<PrefabStage> onOpened = _ => openedEvents++;
-                Action<PrefabStage> onClosing = _ => closingEvents++;
+                Action<PrefabStage> onClosing = _ =>
+                {
+                    closingEvents++;
+                    orderLog.Add("closing");
+                };
+                Action<Stage, Stage> onStageChanged = (prev, next) =>
+                    orderLog.Add($"changed:prevAlive={prev != null}:next={next?.GetType().Name}");
                 PrefabStage.prefabStageOpened += onOpened;
                 PrefabStage.prefabStageClosing += onClosing;
+                snm.stageChanged += onStageChanged;
                 try
                 {
                     var stage = PrefabStageUtility.OpenPrefab(pfPath);
@@ -180,14 +192,38 @@ namespace UnityEngine.Tests
                     Assert.Equal(stage.stageHandle, StageUtility.GetStageHandle(stage.scene));
                     Assert.True(stage.IsPartOfPrefabContents(stage.prefabContentsRoot));
                     Assert.False(stage.IsPartOfPrefabContents(plain));
+                    Assert.True(PrefabStageUtility.IsAssetPathOpenInAnyPrefabStage(pfPath));
+                    Assert.False(PrefabStageUtility.IsAssetPathOpenInAnyPrefabStage(pfPath.ToUpperInvariant()));
+                    Assert.True(PrefabStageUtility.IsGameObjectThePrefabRootInAnyPrefabStage(stage.prefabContentsRoot));
+                    Assert.False(PrefabStageUtility.IsGameObjectThePrefabRootInAnyPrefabStage(plain));
+
+                    // StageHandle.FindComponentsOfType agrees with Stage.FindComponentsOfType on preview scenes
+                    Assert.Equal(stage.FindComponentsOfType<Transform>().Length, stage.stageHandle.FindComponentsOfType<Transform>().Length);
+                    Assert.NotNull(stage.stageHandle.FindComponentOfType<Transform>());
+
+                    // PlaceGameObjectInCurrentStage preserves world position (worldPositionStays: true)
+                    stage.prefabContentsRoot.transform.position = new Vector3(10f, 0f, 0f);
+                    var placed = new GameObject("PlacedWorld");
+                    placed.transform.position = new Vector3(3f, 4f, 5f);
+                    StageUtility.PlaceGameObjectInCurrentStage(placed);
+                    Assert.Same(stage.prefabContentsRoot.transform, placed.transform.parent);
+                    Assert.Equal(new Vector3(3f, 4f, 5f), placed.transform.position);
+                    Assert.Equal(new Vector3(-7f, 4f, 5f), placed.transform.localPosition);
+
+                    // Extra root placed in stage.scene is destroyed on close via EditorSceneManager.ClosePreviewScene
+                    var extraRoot = new GameObject("ExtraPreviewRoot");
+                    SceneManager.MoveGameObjectToScene(extraRoot, stage.scene);
 
                     // Re-opening same path/mode reuses the stage
                     var clamped = PrefabStageUtility.OpenPrefab(pfPath, null, PrefabStage.Mode.InContext);
                     Assert.Same(stage, clamped);
                     Assert.Equal(PrefabStage.Mode.InIsolation, clamped.mode);
 
+                    orderLog.Clear();
                     StageUtility.GoToMainStage();
                     Assert.Equal(1, closingEvents);
+                    Assert.Equal(new[] { "changed:prevAlive=True:next=MainStage", "closing" }, orderLog);
+                    Assert.True(extraRoot == null);
                     Assert.IsType<MainStage>(snm.currentStage);
                     Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
                     Assert.Same(snm.mainStage, StageUtility.GetCurrentStage());
@@ -196,6 +232,7 @@ namespace UnityEngine.Tests
                 {
                     PrefabStage.prefabStageOpened -= onOpened;
                     PrefabStage.prefabStageClosing -= onClosing;
+                    snm.stageChanged -= onStageChanged;
                     StageUtility.GoToMainStage();
                 }
             }
@@ -206,6 +243,91 @@ namespace UnityEngine.Tests
                 AssetDatabaseRuntime.Invalidate(guid);
                 ProjectInfo.ProjectPath = prevProject;
                 try { Directory.Delete(project, true); } catch (IOException) { }
+            }
+        }
+
+        sealed class TestPreviewStage : PreviewSceneStage
+        {
+            public bool FailOpen;
+            public bool ThrowOpen;
+            public bool SupportSave;
+            public bool Unsaved;
+            public int CloseCount;
+
+            protected internal override bool OnOpenStage()
+            {
+                base.OnOpenStage();
+                if (ThrowOpen) throw new InvalidOperationException("boom-open");
+                return !FailOpen;
+            }
+
+            protected override void OnCloseStage()
+            {
+                CloseCount++;
+                base.OnCloseStage();
+            }
+
+            internal override bool SupportsSaving() => SupportSave;
+            internal override bool hasUnsavedChanges => Unsaved;
+        }
+
+        [Fact]
+        public void StageNavigationManager_HandlesPreviewCullingMaskAndFailedOpenRecovery()
+        {
+            var snm = StageNavigationManager.instance;
+            var good = ScriptableObject.CreateInstance<TestPreviewStage>();
+            var failing = ScriptableObject.CreateInstance<TestPreviewStage>();
+            failing.FailOpen = true;
+            var throwing = ScriptableObject.CreateInstance<TestPreviewStage>();
+            throwing.ThrowOpen = true;
+
+            try
+            {
+                // Unopened PreviewSceneStage culling mask is 0; Save() returns true when !SupportsSaving || !hasUnsavedChanges
+                Assert.Equal(0UL, good.GetSceneCullingMask());
+                Assert.True(good.Save());
+                good.SupportSave = true;
+                Assert.True(good.Save());
+                good.Unsaved = true;
+                Assert.Throws<NotImplementedException>(() => good.Save());
+                good.Unsaved = false;
+
+                StageUtility.GoToStage(good, true);
+                Assert.Same(good, snm.currentStage);
+                Assert.True(good.scene.IsValid());
+                Assert.Equal(EditorSceneManager.GetSceneCullingMask(good.scene), good.GetSceneCullingMask());
+
+                // Switching to a failing stage rolls back to MainStage and closes BOTH good and failing (via Stage.OnDestroy)
+                int rolledBackToMain = 0;
+                Action<Stage, Stage> onChanged = (_, next) => { if (next is MainStage) rolledBackToMain++; };
+                snm.stageChanged += onChanged;
+                try
+                {
+                    StageUtility.GoToStage(failing, true);
+                    Assert.Same(snm.mainStage, snm.currentStage);
+                    Assert.Equal(1, rolledBackToMain);
+                    Assert.Equal(1, good.CloseCount);
+                    Assert.Equal(1, failing.CloseCount);
+                    Assert.Single(snm.stageHistory);
+
+                    // Throwing OnOpenStage also rolls back cleanly without corrupting history
+                    StageUtility.GoToStage(throwing, true);
+                    Assert.Same(snm.mainStage, snm.currentStage);
+                    Assert.Equal(2, rolledBackToMain);
+                    Assert.Equal(1, throwing.CloseCount);
+                    Assert.Single(snm.stageHistory);
+                }
+                finally
+                {
+                    snm.stageChanged -= onChanged;
+                }
+            }
+            finally
+            {
+                StageUtility.GoToMainStage();
+                if (good != null) Object.DestroyImmediate(good);
+                if (failing != null) Object.DestroyImmediate(failing);
+                if (throwing != null) Object.DestroyImmediate(throwing);
             }
         }
     }

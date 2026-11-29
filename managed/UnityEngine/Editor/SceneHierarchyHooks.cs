@@ -43,7 +43,7 @@ namespace UnityEditor.SceneManagement
             var map = new Dictionary<Scene, SubSceneInfo>(infos.Length);
             foreach (var info in infos)
             {
-                if (info.scene.IsValid())
+                if (info.isValid && info.scene.IsValid())
                     map[info.scene] = info;
             }
             return map;
