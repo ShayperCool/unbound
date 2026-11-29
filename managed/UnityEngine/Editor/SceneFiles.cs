@@ -1541,10 +1541,10 @@ namespace Unbound.Runtime
         static readonly string[] s_AnimationClipKeys =
         {
             "m_Name", "m_Legacy",
-            "m_RotationCurves", "m_EulerCurves", "m_PositionCurves", "m_ScaleCurves",
+            "m_RotationCurves", "m_CompressedRotationCurves", "m_EulerCurves", "m_PositionCurves", "m_ScaleCurves",
             "m_FloatCurves", "m_PPtrCurves", "m_SampleRate", "m_WrapMode", "m_Bounds",
             "m_ClipBindingConstant", "m_AnimationClipSettings",
-            "m_EditorCurves", "m_HasGenericRootTransform", "m_Events",
+            "m_EditorCurves", "m_EulerEditorCurves", "m_HasGenericRootTransform", "m_Events",
         };
 
         static readonly string[] s_MeshKeys =

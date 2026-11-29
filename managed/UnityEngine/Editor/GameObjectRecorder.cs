@@ -328,8 +328,8 @@ namespace UnityEditor.Animations
             clip.frameRate = fps;
             float rate = clip.frameRate;
             // The cleared clip's length (one second, that of a clip without curves) against a frame;
-            // measured on clips without a stored range (a clip with one keeps its range's length
-            // here, unmeasured).
+            // on 6000.0 ClearCurves resets a stored range too (tests/projects/animclipsaves
+            // range.pose.afterClear; other release families keep a stored range).
             bool longEnough = clip.length >= 1f / fps;
             var curves = new AnimationCurve[m_FloatKeys.Count];
             for (int i = 0; i < curves.Length; i++) curves[i] = new AnimationCurve(m_FloatKeys[i].ToArray());

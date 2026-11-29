@@ -212,6 +212,20 @@ namespace UnityEditor
             clip.m_EditorCurves ??= SortedRuntimeCurves(clip);
             var path = binding.path ?? "";
             clip.m_Curves.RemoveAll(c => c.Binding.Path == path && c.Binding.Attribute == binding.propertyName && c.Binding.Matches(binding.type));
+            if (binding.type == typeof(Transform) && !string.IsNullOrEmpty(binding.propertyName))
+            {
+                int dot = binding.propertyName.LastIndexOf('.');
+                var head = dot > 0 ? binding.propertyName.Substring(0, dot) : null;
+                if (head != null && TransformKind(head) >= 0)
+                {
+                    var prefix = head + ".";
+                    // Remove unauthored synthesized sibling axes loaded from m_PositionCurves/etc.
+                    // so editing a partial Transform m_EditorCurves axis does not leave stale keys.
+                    clip.m_Curves.RemoveAll(c => c.Flags == 0 && c.Binding.Path == path && c.Binding.Matches(typeof(Transform))
+                        && c.Binding.Attribute != null && c.Binding.Attribute.StartsWith(prefix, StringComparison.Ordinal)
+                        && !clip.m_EditorCurves.Exists(e => e.Binding.Path == path && e.Binding.Attribute == c.Binding.Attribute && e.Binding.Matches(typeof(Transform))));
+                }
+            }
             int existingEditor = clip.m_EditorCurves.FindIndex(c => c.Binding.Path == path && c.Binding.Attribute == binding.propertyName && c.Binding.Matches(binding.type));
             if (curve != null)
             {
@@ -252,7 +266,7 @@ namespace UnityEditor
             clip.m_BindingsBuilt = true;
             clip.Compile();
             clip.m_EditorCurvesSynced = true;
-            clip.m_HasRange = false;
+            if (Unbound.Runtime.Compat.ClipBindingsAndGenericRootMeasured) clip.m_HasRange = false;
             clip.m_Version++;
             clip.HoldLength(held);
             clip.MarkAssetEdited();
@@ -630,11 +644,14 @@ namespace UnityEditor
                     return;
                 }
             }
+            bool changed = clip.m_HasAdditiveReferencePose != (referenceClip != null)
+                || !ReferenceEquals(clip.m_AdditiveReferencePoseClip, referenceClip)
+                || clip.m_AdditiveReferencePoseTime != time;
             clip.m_HasAdditiveReferencePose = referenceClip != null;
             clip.m_AdditiveReferencePoseClip = referenceClip;
             clip.m_AdditiveReferencePoseTime = time;
             clip.m_Version++;
-            clip.MarkAssetEdited();
+            if (changed) clip.MarkAssetEdited();
         }
 
         public static AnimationEvent[] GetAnimationEvents(AnimationClip clip)
