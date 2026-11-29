@@ -1,0 +1,25 @@
+{
+  "commands": [
+    "python3 tests/projects/urp2dprefabsecondary/run.py gate"
+  ],
+  "summary": "urp2dprefabsecondary: .*",
+  "engine_paths": [
+    "crates/unbound-scene/src/path.rs",
+    "crates/unbound-scene/src/flatten.rs",
+    "managed/UnityEngine/Runtime/Serialization.cs",
+    "managed/UnityEngine/Cloth/Cloth.cs",
+    "managed/UnityEngine/Video/VideoPlayer.cs",
+    "managed/UnityEngine/Editor/SerializedFiles.cs",
+    "managed/UnityEngine/Editor/PrefabOverrides.cs",
+    "managed/UnityEngine/Editor/TextureGenerator.cs",
+    "managed/UnityEngine/Graphics/Sprite.cs",
+    "tests/projects/urp2d/Assets/DefaultVolumeProfile.asset",
+    "tests/projects/urp2d/Assets/DefaultVolumeProfile.asset.meta",
+    "tests/projects/urp2d/Assets/Settings/",
+    "tests/projects/urp2d/Assets/Settings.meta",
+    "tests/projects/urp2d/Assets/UniversalRenderPipelineGlobalSettings.asset",
+    "tests/projects/urp2d/Assets/UniversalRenderPipelineGlobalSettings.asset.meta",
+    "tests/projects/urp2d/Packages/",
+    "tests/projects/urp2d/ProjectSettings/"
+  ]
+}
