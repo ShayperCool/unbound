@@ -1765,7 +1765,8 @@ mod tests {
 
         // Case 4: Real-engine deferred submission (`defer_voice_submission = true`): PlayOneShot
         // queued mid-drain before `update_suspension()` must not silence the remaining ambisonic
-        // buffer, and Pause()/UnPause() mid-drain must pause and resume the queued buffer cleanly.
+        // buffer, must not enter the decoded path when buffer 0 finishes before submission, and
+        // must play once submitted.
         let mut m = Mixer::new(MixerConfig::default());
         m.defer_voice_submission = true;
         m.plugins = PluginRegistry::new(String::new(), "OneShotAmbi".into());
@@ -1773,8 +1774,8 @@ mod tests {
             unsafe { m.register_audio_plugin(get_defs as *const c_void) },
             1
         );
-        let mut ambi_samples = vec![0.0f32; 500 * 4];
-        for f in 0..500 {
+        let mut ambi_samples = vec![0.0f32; 900 * 4];
+        for f in 0..900 {
             ambi_samples[f * 4] = 0.5;
         }
         let mut ambi = Clip::new(4, 48000, ambi_samples);
@@ -1799,7 +1800,7 @@ mod tests {
         ));
         m.update_suspension();
         let mut chunk = vec![0.0; 256 * 2];
-        m.render(&mut chunk, 2); // computes buffer 0 (0..1024), finishes main at 500
+        m.render(&mut chunk, 2); // computes buffer 0 (0..1024), finishes main at 900
         assert!(m.command(
             10,
             &AudioSourceCommand {
@@ -1809,46 +1810,220 @@ mod tests {
                 ..Default::default()
             }
         ));
-        // Before update_suspension(), chunk 1 (256..512) must keep draining frames 256..500.
+        // Before update_suspension(), chunks 1..3 (256..1024) must keep draining frames 256..900
+        // and chunk 4 (1024..1280) must stay silent without starting the unsubmitted one-shot.
         let mut chunk1 = vec![0.0; 256 * 2];
-        m.render(&mut chunk1, 2);
+        m.render(&mut chunk1, 2); // 256..512
         assert!(
             chunk1[100 * 2] > 0.45,
             "unsubmitted mid-drain PlayOneShot must not silence queued ambisonic frames (sample={})",
             chunk1[100 * 2]
         );
-        // Pause() mid-drain pauses output without dropping the remaining buffer; UnPause() resumes.
-        assert!(m.command(
-            10,
-            &AudioSourceCommand {
-                kind: command::PAUSE,
-                ..Default::default()
-            }
-        ));
-        let mut paused_chunk = vec![0.0; 256 * 2];
-        m.render(&mut paused_chunk, 2);
+        let mut chunk2 = vec![0.0; 256 * 2];
+        m.render(&mut chunk2, 2); // 512..768
+        assert!(chunk2[100 * 2] > 0.45);
+        let mut chunk3 = vec![0.0; 256 * 2];
+        m.render(&mut chunk3, 2); // 768..1024 (signal ends at 900 -> index 132)
+        assert!(chunk3[0] > 0.45);
+        assert!(chunk3[200 * 2].abs() < 1e-6);
+        let mut chunk4 = vec![0.0; 256 * 2];
+        m.render(&mut chunk4, 2); // 1024..1280: buffer 0 drained, one-shot still unsubmitted
         assert!(
-            paused_chunk.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6,
-            "Pause() mid-drain must silence queued plugin output"
+            chunk4.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6,
+            "unsubmitted PlayOneShot must stay silent after buffer 0 finishes draining"
+        );
+        m.update_suspension();
+        let mut chunk5 = vec![0.0; 256 * 2];
+        m.render(&mut chunk5, 2);
+        let oneshot_peak = chunk5.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            oneshot_peak > 0.1,
+            "deferred PlayOneShot must play once submitted (peak={oneshot_peak})"
+        );
+
+        // Case 5: Mid-drain Pause()/UnPause() with `!has_voices` AND an attached component filter
+        // (`chain_tail` active) on both ambisonic-only (`has_spat = false`) and spatialized
+        // (`has_spat = true`) sources must output silence while paused, preserve the queued
+        // buffer, and resume the remaining non-zero samples immediately on UnPause().
+        unsafe extern "C" fn get_spat_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+            static mut DEF: UnityAudioEffectDefinition =
+                unsafe { std::mem::zeroed::<UnityAudioEffectDefinition>() };
+            static mut PTR: *mut UnityAudioEffectDefinition = std::ptr::null_mut();
+            unsafe {
+                DEF.structsize = size_of::<UnityAudioEffectDefinition>() as u32;
+                DEF.paramstructsize = size_of::<UnityAudioParameterDefinition>() as u32;
+                DEF.flags = definition_flags::IS_SPATIALIZER;
+                DEF.create = Some(create_ok);
+                DEF.process = Some(proc_ambi_w);
+                for (j, &b) in b"OneShotSpat\0".iter().enumerate() {
+                    DEF.name[j] = b as c_char;
+                }
+                PTR = &raw mut DEF;
+                *out = &raw mut PTR;
+            }
+            1
+        }
+        let make_echo = || crate::audio::protocol::AudioFilterDescriptor {
+            id: 1,
+            kind: crate::audio::protocol::filter_kind::ECHO,
+            stage: 0,
+            cutoff: 1000.0,
+            resonance: 1.0,
+            delay: 10.0, // 480 frames delay at 48 kHz
+            decay: 0.6,
+            dry_mix: 0.0,
+            wet_mix: 1.0,
+            reverb: [0.0; 14],
+        };
+        for spatialized in [false, true] {
+            let mut m = Mixer::new(MixerConfig::default());
+            m.defer_voice_submission = true;
+            m.plugins = if spatialized {
+                PluginRegistry::new("OneShotSpat".into(), String::new())
+            } else {
+                PluginRegistry::new(String::new(), "OneShotAmbi".into())
+            };
+            let defs_fn: unsafe extern "C" fn(*mut *mut *mut UnityAudioEffectDefinition) -> i32 =
+                if spatialized { get_spat_defs } else { get_defs };
+            assert_eq!(
+                unsafe { m.register_audio_plugin(defs_fn as *const c_void) },
+                1
+            );
+            let clip = if spatialized {
+                Clip::new(1, 48000, vec![0.5; 900])
+            } else {
+                let mut samples = vec![0.0f32; 900 * 4];
+                for f in 0..900 {
+                    samples[f * 4] = 0.5;
+                }
+                let mut c = Clip::new(4, 48000, samples);
+                c.ambisonic = true;
+                c
+            };
+            m.add_clip(1, clip);
+            m.add_clip(2, Clip::new(1, 48000, vec![0.25; 1024]));
+            m.update_source(
+                10,
+                SourceParams {
+                    clip: 1,
+                    volume: 1.0,
+                    spatial_blend: if spatialized { 1.0 } else { 0.0 },
+                    flags: source_flags::SPATIAL_STEREO
+                        | source_flags::COMPONENT_FILTER_TAIL
+                        | if spatialized {
+                            source_flags::SPATIALIZE
+                        } else {
+                            0
+                        },
+                    filters: vec![make_echo()],
+                    ..Default::default()
+                },
+            );
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                }
+            ));
+            m.update_suspension();
+            let mut c0 = vec![0.0; 256 * 2];
+            m.render(&mut c0, 2); // finishes main at 900, sets chain_tail, leaves 256..1024 queued
+            // Now has_voices == false, tail == true, has_queued == true. Pause() must silence all
+            // output (neither draining filtered nor running component tail on silence).
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PAUSE,
+                    ..Default::default()
+                }
+            ));
+            for step in 0..2 {
+                let mut paused = vec![0.0; 256 * 2];
+                m.render(&mut paused, 2);
+                let peak = paused.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                assert!(
+                    peak < 1e-6,
+                    "Pause() mid-drain with component filter must silence output (spatialized={spatialized}, step={step}, peak={peak})"
+                );
+            }
+            // UnPause() must immediately resume the preserved queued samples (echo appears at
+            // frame 480 inside buffer 0, i.e. offset 224 of the first chunk after UnPause).
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::UNPAUSE,
+                    ..Default::default()
+                }
+            ));
+            let mut resumed = vec![0.0; 256 * 2];
+            m.render(&mut resumed, 2); // drains queued frames 256..512 (echo starts at 480 -> idx 224)
+            let resumed_peak = resumed.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+            assert!(
+                resumed_peak > 0.1,
+                "UnPause() must resume preserved queued buffer (spatialized={spatialized}, peak={resumed_peak})"
+            );
+        }
+
+        // Case 6: Spatialized source (`has_spat = true`, no component filter) with deferred
+        // `PlayOneShot` crossing buffer 0 boundary before `update_suspension()` must clear the
+        // finished buffer cleanly without running a silent spatializer refill (`!voices_running_now`).
+        let mut m = Mixer::new(MixerConfig::default());
+        m.defer_voice_submission = true;
+        m.plugins = PluginRegistry::new("OneShotSpat".into(), String::new());
+        assert_eq!(
+            unsafe { m.register_audio_plugin(get_spat_defs as *const c_void) },
+            1
+        );
+        m.add_clip(1, Clip::new(1, 48000, vec![0.5; 900]));
+        m.add_clip(2, Clip::new(1, 48000, vec![0.25; 1024]));
+        m.update_source(
+            10,
+            SourceParams {
+                clip: 1,
+                volume: 1.0,
+                spatial_blend: 1.0,
+                flags: source_flags::SPATIAL_STEREO | source_flags::SPATIALIZE,
+                ..Default::default()
+            },
         );
         assert!(m.command(
             10,
             &AudioSourceCommand {
-                kind: command::UNPAUSE,
+                kind: command::PLAY,
                 ..Default::default()
             }
         ));
         m.update_suspension();
-        let mut rest = vec![0.0; 2560 * 2];
-        for c in rest.chunks_mut(256 * 2) {
-            m.render(c, 2);
+        let mut b0 = vec![0.0; 256 * 2];
+        m.render(&mut b0, 2); // 0..256, finishes main at 900
+        assert!(m.command(
+            10,
+            &AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 2,
+                volume_scale: 1.0,
+                ..Default::default()
+            }
+        ));
+        for _ in 0..3 {
+            let mut drain = vec![0.0; 256 * 2];
+            m.render(&mut drain, 2); // 256..1024
         }
-        let oneshot_peak = rest[512 * 2..1536 * 2]
-            .iter()
-            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        // Buffer 0 is now exhausted while the deferred one-shot is still unsubmitted: chunk 4
+        // (1024..1280) must be silent and must not refill a silent spatializer buffer.
+        let mut boundary = vec![0.0; 256 * 2];
+        m.render(&mut boundary, 2);
         assert!(
-            oneshot_peak > 0.1,
-            "deferred PlayOneShot must play after drain and UnPause (peak={oneshot_peak})"
+            boundary.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6,
+            "unsubmitted spatialized PlayOneShot must stay silent across buffer 0 boundary"
+        );
+        m.update_suspension();
+        let mut after = vec![0.0; 256 * 2];
+        m.render(&mut after, 2);
+        assert!(
+            after.iter().fold(0.0f32, |a, &b| a.max(b.abs())) > 0.1,
+            "deferred spatialized PlayOneShot must play immediately once submitted"
         );
     }
 
