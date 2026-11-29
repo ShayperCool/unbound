@@ -288,6 +288,14 @@ namespace Unbound.Runtime
             return number;
         }
 
+        internal static uint TagManagerSortingId(string text)
+        {
+            var rest = text.AsSpan().TrimStart(" \t\r\n\v\f");
+            var number = DecimalPrefix(ref rest);
+            return long.TryParse(number, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long id)
+                ? unchecked((uint)id) : 0;
+        }
+
         /// <summary>Adds a line of a block (none for a blank one); <paramref name="quote"/> says
         /// whether it opens a quoted scalar the next lines continue.</summary>
         static void Add(List<Line> lines, string raw, ref char quote)
@@ -382,6 +390,8 @@ namespace Unbound.Runtime
 
         static bool IsItem(string text) => text == "-" || text.StartsWith("- ", StringComparison.Ordinal);
 
+        enum TagManagerArray { None, Names, SortingLayers }
+
         /// <summary>A block map at <paramref name="indent"/>; <paramref name="first"/> is its first
         /// entry's text when it starts on a sequence item's line.</summary>
         static YText ParseMap(List<Line> lines, ref int at, int indent, string first, bool tagManagerScalars = false)
@@ -408,8 +418,11 @@ namespace Unbound.Runtime
                 return;
             }
             var key = text.Substring(0, colon);
+            if (tagManagerScalars && key.Length > 0 && key[0] is '\'' or '"')
+                key = Unquote(key.TrimEnd(), tagManagerQuote: true);
             var rest = text.AsSpan(colon + 1);
             bool typedList = tagManagerScalars && key is ("tags" or "layers" or "m_SortingLayers" or "m_RenderingLayers");
+            bool sortingEntries = typedList && key == "m_SortingLayers";
             if (typedList && rest.StartsWith("\t"))
             {
                 while (at < lines.Count && (lines[at].Indent > indent ||
@@ -423,35 +436,57 @@ namespace Unbound.Runtime
             {
                 // A block sequence may begin at the indentation of its key.
                 if (at < lines.Count && lines[at].Indent >= indent && IsItem(lines[at].Text))
-                    map.Add(key, ParseSeq(lines, ref at, lines[at].Indent, tagManagerScalars, sortingEntries: typedList && key == "m_SortingLayers"));
+                {
+                    var array = !typedList ? TagManagerArray.None
+                        : sortingEntries ? TagManagerArray.SortingLayers : TagManagerArray.Names;
+                    map.Add(key, ParseSeq(lines, ref at, lines[at].Indent, tagManagerScalars, array));
+                }
                 else if (at < lines.Count && lines[at].Indent > indent) map.Add(key, ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars));
                 else map.Add(key, typedList ? YText.Seq(flow: true) : YText.Map());
                 return;
             }
             var raw = (tagManagerScalars ? rest : rest[1..]).ToString();
             var flow = typedList
-                ? ReadTagManagerFlowArray(raw, lines, ref at, indent, sortingEntries: key == "m_SortingLayers")
+                ? ReadTagManagerFlow(raw, lines, ref at, indent, sortingEntries, arrayField: true)
                 : null;
             var value = flow ?? ReadValue(raw, lines, ref at, indent, tagManagerScalars, out _);
             map.Add(key, value);
             Continuations(value, lines, ref at, indent, tagManagerScalars);
         }
 
-        static YText ReadTagManagerFlowArray(string raw, List<Line> lines, ref int at, int indent, bool sortingEntries)
+        static YText ReadTagManagerFlow(string raw, List<Line> lines, ref int at, int indent, bool sortingEntries, bool arrayField)
         {
             bool mapping = raw[0] == '{';
-            if (raw[0] != '[' && (!sortingEntries || !mapping)) return null;
+            if (raw[0] != '[' && (!mapping || (arrayField && !sortingEntries))) return null;
             int next = at;
             while (true)
             {
                 int cursor = 0;
-                var array = mapping ? ReadTagManagerFlowMap(raw, ref cursor, sortingCollection: true)
-                    : ReadTagManagerFlowList(raw, ref cursor, sortingEntries);
-                SkipFlowSpace(raw, ref cursor);
-                if (array != null && (cursor == raw.Length || raw[cursor] == '#'))
+                YText value;
+                if (arrayField)
+                    value = mapping ? ReadTagManagerFlowMap(raw, ref cursor, sortingCollection: true)
+                        : ReadTagManagerFlowList(raw, ref cursor, sortingEntries);
+                else if (SkipTagManagerFlowCollection(raw, ref cursor, out bool stopsBlock))
+                {
+                    if (mapping && sortingEntries)
+                    {
+                        cursor = 0;
+                        value = ReadTagManagerFlowMap(raw, ref cursor);
+                    }
+                    else value = YText.Scalar("");
+                }
+                else if (stopsBlock)
                 {
                     at = next;
-                    return array;
+                    while (at < lines.Count && lines[at].Indent > 0) at++;
+                    return YText.Scalar("");
+                }
+                else value = null;
+                SkipFlowSpace(raw, ref cursor);
+                if (value != null && (cursor == raw.Length || raw[cursor] == '#'))
+                {
+                    at = next;
+                    return value;
                 }
                 if (next >= lines.Count || lines[next].Indent < indent ||
                     (lines[next].Indent == indent && !lines[next].Text.AsSpan().TrimStart(" \t").StartsWith(mapping ? "}" : "]")))
@@ -500,8 +535,12 @@ namespace Unbound.Runtime
 
         // A collection in a string array occupies one empty slot. Skip its contents without
         // interpreting apostrophes inside plain scalars or delimiters inside quoted scalars.
-        static bool SkipTagManagerFlowCollection(string raw, ref int at)
+        static bool SkipTagManagerFlowCollection(string raw, ref int at) =>
+            SkipTagManagerFlowCollection(raw, ref at, out _);
+
+        static bool SkipTagManagerFlowCollection(string raw, ref int at, out bool stopsBlock)
         {
+            stopsBlock = false;
             var entries = new Stack<(char Close, bool ReadingKey)>();
             bool scalarStart = true;
             while (at < raw.Length)
@@ -539,6 +578,11 @@ namespace Unbound.Runtime
                         break;
                 }
             }
+            // The contents of a block item stop at these physical breaks. Quoted values and
+            // completed fields continue through the surrounding collection.
+            var last = raw.AsSpan().TrimEnd(" \t\r\n")[^1];
+            var frame = entries.Peek();
+            stopsBlock = last == '[' || (frame.Close == '}' && !frame.ReadingKey && last is not ('\'' or '"' or ']' or '}'));
             return false;
         }
 
@@ -654,7 +698,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static YText ParseSeq(List<Line> lines, ref int at, int indent, bool tagManagerScalars, bool sortingEntries = false)
+        static YText ParseSeq(List<Line> lines, ref int at, int indent, bool tagManagerScalars, TagManagerArray array = TagManagerArray.None)
         {
             var seq = YText.Seq();
             while (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text))
@@ -675,7 +719,17 @@ namespace Unbound.Runtime
                     seq.Items[seq.Items.Count - 1].Flow = seq.Items[seq.Items.Count - 1].Flow;
                     continue;
                 }
-                if (rest.Length > 0 && rest[0] != '{' && rest[0] != '[' && rest[0] != '"' && KeyEnd(rest, sortingEntries) >= 0)
+                bool sortingEntries = array == TagManagerArray.SortingLayers;
+                if (array != TagManagerArray.None && rest.Length > 0 && rest[0] is '[' or '{')
+                {
+                    var item = ReadTagManagerFlow(rest, lines, ref at, indent, sortingEntries, arrayField: false);
+                    if (item != null)
+                    {
+                        seq.Items.Add(item);
+                        continue;
+                    }
+                }
+                if (KeyEnd(rest, sortingEntries) >= 0)
                 {
                     seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest, tagManagerScalars));
                     continue;
@@ -739,9 +793,17 @@ namespace Unbound.Runtime
 
         /// <summary>Where a map entry's key ends (its colon, followed by a space or the line's end);
         /// -1 when the text is no entry.</summary>
-        static int KeyEnd(string text, bool allowTab = false)
+        static int KeyEnd(string text, bool tagManager = false)
         {
-            if (text.Length == 0 || text[0] == '"' || text[0] == '{' || text[0] == '[') return -1;
+            if (text.Length == 0 || text[0] is '{' or '[' || (!tagManager && text[0] == '"')) return -1;
+            if (tagManager && text[0] is '\'' or '"')
+            {
+                int closing = ClosingQuote(text, 1, text[0]);
+                if (closing < 0) return -1;
+                int colon = closing + 1;
+                while (colon < text.Length && text[colon] is ' ' or '\t') colon++;
+                return colon < text.Length && text[colon] == ':' ? colon : -1;
+            }
             if (text[0] == '\'')
             {
                 int i = 1;
@@ -752,7 +814,7 @@ namespace Unbound.Runtime
                         if (i + 1 < text.Length && text[i + 1] == '\'') { i += 2; continue; }
                         int colon = i + 1;
                         return colon < text.Length && text[colon] == ':'
-                            && (colon + 1 == text.Length || text[colon + 1] == ' ' || allowTab && text[colon + 1] == '\t')
+                            && (colon + 1 == text.Length || text[colon + 1] == ' ')
                             ? colon : -1;
                     }
                     i++;
@@ -762,7 +824,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < text.Length; i++)
             {
                 if (text[i] != ':') continue;
-                if (i + 1 == text.Length || text[i + 1] == ' ' || allowTab && text[i + 1] == '\t') return i;
+                if (i + 1 == text.Length || text[i + 1] == ' ' || tagManager && text[i + 1] == '\t') return i;
             }
             return -1;
         }
@@ -1037,6 +1099,7 @@ namespace Unbound.Runtime
         static string DecodeQuotedString(string body, bool decodeEscapes, bool physicalLines)
         {
             var sb = new StringBuilder();
+            bool extendedEscapes = decodeEscapes && Compat.EditorYamlExtendedEscapesMeasured;
             int start = 0;
             for (int i = 0; i < body.Length; i++)
             {
@@ -1065,16 +1128,16 @@ namespace Unbound.Runtime
                     case '\\': sb.Append('\\'); break;
                     case '/': sb.Append('/'); break;
                     case ' ': sb.Append(' '); break;
-                    case 'a': sb.Append('\a'); break;
-                    case 'b': sb.Append('\b'); break;
-                    case 'v': sb.Append('\v'); break;
-                    case 'f': sb.Append('\f'); break;
-                    case 'e': sb.Append('\x1b'); break;
-                    case 'N': sb.Append('\u0085'); break;
-                    case '_': sb.Append('\u00a0'); break;
-                    case 'L': sb.Append('\u2028'); break;
-                    case 'P': sb.Append('\u2029'); break;
-                    case 'U' when i + 8 < body.Length && int.TryParse(body.AsSpan(i + 1, 8), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int scalar) && Rune.IsValid(scalar):
+                    case 'a' when extendedEscapes: sb.Append('\a'); break;
+                    case 'b' when extendedEscapes: sb.Append('\b'); break;
+                    case 'v' when extendedEscapes: sb.Append('\v'); break;
+                    case 'f' when extendedEscapes: sb.Append('\f'); break;
+                    case 'e' when extendedEscapes: sb.Append('\x1b'); break;
+                    case 'N' when extendedEscapes: sb.Append('\u0085'); break;
+                    case '_' when extendedEscapes: sb.Append('\u00a0'); break;
+                    case 'L' when extendedEscapes: sb.Append('\u2028'); break;
+                    case 'P' when extendedEscapes: sb.Append('\u2029'); break;
+                    case 'U' when extendedEscapes && i + 8 < body.Length && int.TryParse(body.AsSpan(i + 1, 8), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int scalar) && Rune.IsValid(scalar):
                         sb.Append(char.ConvertFromUtf32(scalar));
                         i += 8;
                         break;

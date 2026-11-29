@@ -259,11 +259,7 @@ namespace Unbound.Runtime
             if (tagManager)
             {
                 foreach (var document in file.Documents)
-                {
-                    var sorting = document.Body.Get("m_SortingLayers");
-                    if (sorting is { Kind: YKind.Map or YKind.Seq })
-                        document.Body.Set("m_SortingLayers", ReadSortingLayers(sorting));
-                }
+                    NormalizeSortingLayers(document.Body);
             }
             file.LoadedPath = file.FilePath;
             return true;
@@ -370,6 +366,8 @@ namespace Unbound.Runtime
                 file.Dirty = true;
                 if (file.Object != null) EditorUtility.SetDirty(file.Object);
             }
+            if (file.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured)
+                NormalizeSortingLayers(file.Body);
             ApplyBody(file);
         }
 
@@ -474,6 +472,13 @@ namespace Unbound.Runtime
             return layers;
         }
 
+        static void NormalizeSortingLayers(YText body)
+        {
+            var sorting = body?.Get("m_SortingLayers");
+            if (sorting is { Kind: YKind.Map or YKind.Seq })
+                body.Set("m_SortingLayers", ReadSortingLayers(sorting));
+        }
+
         static YText ReadSortingLayers(YText value)
         {
             var list = YText.Seq();
@@ -484,8 +489,10 @@ namespace Unbound.Runtime
                 bool first = list.Items.Count == 0;
                 var layer = entry.Kind == YKind.Map ? entry : YText.Map();
                 if (layer.Get("name") == null) layer.Add("name", YText.Scalar(first ? "Default" : ""));
-                if (layer.Get("uniqueID") == null) layer.Add("uniqueID", YText.Scalar(first ? "0" : "1"));
-                hasDefault |= unchecked((uint)layer.Get("uniqueID").ToNode().AsLong()) == 0;
+                var idField = layer.Get("uniqueID");
+                uint id = idField == null ? (first ? 0u : 1u) : UnityYamlText.TagManagerSortingId(idField.Text);
+                layer.Set("uniqueID", YText.Scalar(id.ToString(CultureInfo.InvariantCulture)));
+                hasDefault |= id == 0;
                 list.Items.Add(layer);
             }
             if (!hasDefault) list.Items.Insert(0, SerializeSortingLayer("Default", 0, false));

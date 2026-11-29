@@ -718,9 +718,9 @@ namespace Unbound.Runtime
         /// <summary>Plain TagManager names use the measured multiline layout.</summary>
         internal static bool TagManagerScalarLayoutMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Supplementary characters use scalar escapes in saved Editor YAML.
-        /// Measured in tag settings and serialized scenes on Unity 6000.0.71f1.</summary>
-        internal static bool EditorYamlSupplementaryEscapesMeasured => Family == ReleaseFamily.Unity6000_0;
+        /// <summary>Editor YAML reads extended escapes and writes supplementary characters as
+        /// scalar escapes. Measured in tag settings and serialized scenes on Unity 6000.0.71f1.</summary>
+        internal static bool EditorYamlExtendedEscapesMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Generic filename icon selection measured by tests/projects/editorfileicons.</summary>
         internal const string FileIconFamily = "6000.0";
