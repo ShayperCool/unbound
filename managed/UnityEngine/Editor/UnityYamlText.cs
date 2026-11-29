@@ -347,7 +347,7 @@ namespace Unbound.Runtime
         /// (<c>''</c> inside single quotes and <c>\"</c> inside double quotes are no ends).</summary>
         static bool Closes(string text, int from, char quote) => ClosingQuote(text, from, quote) >= 0;
 
-        static int ClosingQuote(string text, int from, char quote)
+        static int ClosingQuote(ReadOnlySpan<char> text, int from, char quote)
         {
             for (int i = from; i < text.Length; i++)
             {
@@ -834,11 +834,12 @@ namespace Unbound.Runtime
             int sequenceIndent, int itemIndent, ref int? resumedIndent, List<YText> items)
         {
             StringBuilder value;
-            var tail = CompactFlowQuoteTail(text);
-            if (tail != null)
+            int flowEntries = CompactRenderingFlow(text, out var tail);
+            if (flowEntries > 0)
             {
-                items.Add(YText.Scalar(""));
-                value = new StringBuilder(tail);
+                int completedSlots = tail.IsEmpty ? flowEntries - 1 : flowEntries;
+                for (int i = 0; i < completedSlots; i++) items.Add(YText.Scalar(""));
+                value = tail.IsEmpty ? null : new StringBuilder().Append(tail);
             }
             else
             {
@@ -924,7 +925,8 @@ namespace Unbound.Runtime
         {
             int separator = PlainKeyEnd(text, true);
             if (separator < 0) return CompactField.Literal;
-            if (CompactFlowQuoteTail(text) != null) return CompactField.EndsBody;
+            CompactRenderingFlow(text, out var tail);
+            if (!tail.IsEmpty) return CompactField.EndsBody;
             if (text[0] is '\'' or '"')
             {
                 int close = ClosingQuote(text, 1, text[0]);
@@ -943,14 +945,23 @@ namespace Unbound.Runtime
             return value.IsEmpty && !hasChild ? CompactField.EndsBody : CompactField.Structured;
         }
 
-        static string CompactFlowQuoteTail(string text)
+        // The first physical line can leave one empty slot for each mapping entry and a
+        // literal suffix after a final quote. A continuation only tests for that suffix.
+        static int CompactRenderingFlow(string text, out ReadOnlySpan<char> quoteTail)
         {
-            var flow = text.StartsWith("- ", StringComparison.Ordinal) ? text.Substring(2).TrimStart(' ', '\t') : text;
-            if (!flow.StartsWith('[') && !flow.StartsWith('{')) return null;
-            int separator = PlainKeyEnd(flow, true);
-            if (separator < 0) return null;
+            quoteTail = default;
+            var flow = text.AsSpan();
+            if (flow.StartsWith("- ")) flow = flow[2..];
+            flow = flow.TrimStart(" \t");
+            if (flow.IsEmpty || flow[0] is not ('[' or '{')) return 0;
+
             int depth = 0;
             bool scalarStart = true;
+            bool mappingValue = false;
+            bool mappingEntry = false;
+            int entries = 0;
+            ReadOnlySpan<char> tail = default;
+            bool nestedQuote = false;
             for (int at = 0; at < flow.Length; at++)
             {
                 char c = flow[at];
@@ -959,37 +970,62 @@ namespace Unbound.Runtime
                     case '[' or '{':
                         depth++;
                         scalarStart = true;
+                        mappingValue = false;
                         break;
                     case ']' or '}':
-                        if (--depth == 0) return null;
+                        if (--depth == 0)
+                        {
+                            quoteTail = tail;
+                            return mappingEntry ? entries + 1 : entries;
+                        }
+                        if (depth == 1 && nestedQuote && !tail.IsEmpty)
+                        {
+                            tail = flow[(at + 1)..].TrimStart(" \t");
+                            nestedQuote = false;
+                        }
                         scalarStart = false;
+                        mappingValue = false;
                         break;
-                    case ',' or ':':
+                    case ',':
+                        if (depth == 1)
+                        {
+                            if (mappingEntry) entries++;
+                            mappingEntry = false;
+                        }
+                        scalarStart = true;
+                        mappingValue = false;
+                        break;
+                    case ':':
+                        mappingValue = at + 1 < flow.Length && flow[at + 1] is ' ' or '\t';
+                        if (mappingValue)
+                        {
+                            mappingEntry = true;
+                            tail = default;
+                        }
                         scalarStart = true;
                         break;
                     case '\'' or '"' when scalarStart:
                         int close = ClosingQuote(flow, at + 1, c);
-                        if (close < 0 || (c == '"' && !ValidHeaderEscapes(flow.AsSpan(at + 1, close - at - 1))))
-                            return null;
-                        var tail = flow.AsSpan(close + 1).TrimStart(" \t");
-                        int boundary = tail.IndexOfAny(',', ']', '}');
-                        if (at > separator && !tail.StartsWith(":") && boundary >= 0)
+                        if (close < 0 || (c == '"' && !ValidHeaderEscapes(flow[(at + 1)..close])))
+                            return 0;
+                        if (mappingValue)
                         {
-                            var rest = tail[(boundary + 1)..].TrimStart(" \t");
-                            if (tail[boundary] != ',' || (!rest.IsEmpty && rest[0] is ']' or '}'))
-                                return tail.ToString();
+                            tail = flow[(close + 1)..].TrimStart(" \t");
+                            nestedQuote = depth > 1;
                         }
                         at = close;
                         scalarStart = false;
+                        mappingValue = false;
                         break;
                     case ' ' or '\t':
                         break;
                     default:
                         scalarStart = false;
+                        mappingValue = false;
                         break;
                 }
             }
-            return null;
+            return 0;
         }
 
         // Count structural delimiters in a tabbed block header and detect an absent final value.
