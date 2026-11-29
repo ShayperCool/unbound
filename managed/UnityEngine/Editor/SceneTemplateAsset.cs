@@ -100,7 +100,7 @@ namespace UnityEditor.SceneTemplate
         {
             if (!IsValidPipeline(templatePipeline)) return null;
             var type = templatePipeline.GetClass();
-            if (type == null || type.IsAbstract) return null;
+            if (type == null) return null;
             return Activator.CreateInstance(type) as ISceneTemplatePipeline;
         }
 

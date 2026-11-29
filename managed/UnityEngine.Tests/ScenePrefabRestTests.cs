@@ -11,6 +11,13 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    public abstract class AbstractSceneTemplateTestPipeline : ISceneTemplatePipeline
+    {
+        public bool IsValidTemplateForInstantiation(SceneTemplateAsset sceneTemplateAsset) => true;
+        public void BeforeTemplateInstantiation(SceneTemplateAsset sceneTemplateAsset, bool isAdditive, string sceneName) { }
+        public void AfterTemplateInstantiation(SceneTemplateAsset sceneTemplateAsset, Scene scene, bool isAdditive, string sceneName) { }
+    }
+
     public class ScenePrefabRestTests
     {
         [Fact]
@@ -37,6 +44,12 @@ namespace UnityEngine.Tests
 
             tpl.dependencies[1].instantiationMode = TemplateInstantiationMode.Reference;
             Assert.False(tpl.hasCloneableDependencies);
+
+            // Abstract ISceneTemplatePipeline: IsValidPipeline is true, CreatePipeline throws MissingMethodException (matching Unity 6000.0).
+            var absScript = MonoScript.ForPluginClass(typeof(AbstractSceneTemplateTestPipeline), "abs-test-pipe-guid", 11500000);
+            Assert.True(SceneTemplateAsset.IsValidPipeline(absScript));
+            tpl.templatePipeline = absScript;
+            Assert.Throws<MissingMethodException>(() => tpl.CreatePipeline());
         }
 
         [Fact]
@@ -153,7 +166,22 @@ namespace UnityEngine.Tests
                 Assert.Same(snm.mainStage, snm.currentStage);
                 Assert.Same(snm.mainStage, StageUtility.GetCurrentStage());
                 Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
-                Assert.Throws<InvalidOperationException>(() => default(StageHandle).FindComponentsOfType<Transform>());
+                var invalidEx = Assert.Throws<Exception>(() => default(StageHandle).FindComponentsOfType<Transform>());
+                Assert.Equal("Stage is not valid.", invalidEx.Message);
+
+                // DontDestroyOnLoad object is included in MainStage StageHandle & Stage FindComponentsOfType.
+                var ddolGo = new GameObject("DdolStageFind");
+                ddolGo.AddComponent<BoxCollider>();
+                Object.DontDestroyOnLoad(ddolGo);
+                try
+                {
+                    Assert.Contains(ddolGo.GetComponent<BoxCollider>(), StageUtility.GetMainStageHandle().FindComponentsOfType<BoxCollider>());
+                    Assert.Contains(ddolGo.GetComponent<BoxCollider>(), snm.mainStage.FindComponentsOfType<BoxCollider>());
+                }
+                finally
+                {
+                    Object.DestroyImmediate(ddolGo);
+                }
 
                 Assert.Throws<ArgumentNullException>(() => PrefabStageUtility.OpenPrefab(null));
                 Assert.Throws<ArgumentNullException>(() => PrefabStageUtility.OpenPrefab(""));
@@ -227,6 +255,66 @@ namespace UnityEngine.Tests
                     Assert.IsType<MainStage>(snm.currentStage);
                     Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
                     Assert.Same(snm.mainStage, StageUtility.GetCurrentStage());
+
+                    // Moving prefabContentsRoot out of stage.scene invalidates stage.isValid, skips prefabStageClosing, and destroys moved root on close.
+                    var stage2 = PrefabStageUtility.OpenPrefab(pfPath);
+                    var movedRoot = stage2.prefabContentsRoot;
+                    SceneManager.MoveGameObjectToScene(movedRoot, SceneManager.GetActiveScene());
+                    Assert.False(stage2.isValid);
+                    int closingBefore = closingEvents;
+                    StageUtility.GoToMainStage();
+                    Assert.Equal(closingBefore, closingEvents);
+                    Assert.True(movedRoot == null);
+
+                    // Nested prefab instance inside outer prefab: FindMatchingInstanceRoot skips non-root source and resolves outer root.
+                    var innerFile = new LoadedFile { Path = "Assets/InnerNested.prefab", Guid = "inner-nested-guid" };
+                    GameObject innerPrefabRoot;
+                    GameObject outerAssetRoot;
+                    GameObject innerAssetChild;
+                    using (ObjectRegistry.AsAssets())
+                    {
+                        innerPrefabRoot = new GameObject("InnerPrefabRoot") { IsPersistentAsset = true };
+                        innerFile.MainObject = innerPrefabRoot;
+                        innerFile.Roots.Add(innerPrefabRoot);
+                        innerFile.Objects[100] = innerPrefabRoot;
+
+                        outerAssetRoot = new GameObject("OuterRoot") { IsPersistentAsset = true };
+                        innerAssetChild = new GameObject("InnerChild") { IsPersistentAsset = true };
+                        innerAssetChild.transform.SetParent(outerAssetRoot.transform);
+                        PrefabLinks.Set(innerAssetChild, new PrefabLink { SourceGuid = "inner-nested-guid", SourceFileId = 100, Instance = new PrefabInstanceData { SourceGuid = "inner-nested-guid", InAsset = true } });
+                    }
+                    AssetDatabaseRuntime.AddLoaded(innerFile);
+
+                    var outerFile = new LoadedFile { Path = "Assets/OuterNested.prefab", Guid = "outer-nested-guid" };
+                    outerFile.MainObject = outerAssetRoot;
+                    outerFile.Roots.Add(outerAssetRoot);
+                    outerFile.Objects[100] = outerAssetRoot;
+                    outerFile.Objects[101] = innerAssetChild;
+                    AssetDatabaseRuntime.AddLoaded(outerFile);
+
+                    var outerInst = new GameObject("OuterInst");
+                    var innerInst = new GameObject("InnerInst");
+                    innerInst.transform.SetParent(outerInst.transform);
+                    var outerInstData = new PrefabInstanceData { SourceGuid = "outer-nested-guid" };
+                    PrefabLinks.Set(outerInst, new PrefabLink { SourceGuid = "outer-nested-guid", SourceFileId = 100, Instance = outerInstData });
+                    PrefabLinks.Set(innerInst, new PrefabLink { SourceGuid = "outer-nested-guid", SourceFileId = 101, Instance = outerInstData });
+                    using var nestedListing = AssetDatabase.ListForTests(
+                        "[{\"guid\":\"inner-nested-guid\",\"path\":\"Assets/InnerNested.prefab\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}," +
+                        "{\"guid\":\"outer-nested-guid\",\"path\":\"Assets/OuterNested.prefab\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}]");
+                    try
+                    {
+                        var nestedStage = PrefabStage.CreatePrefabStage("Assets/OuterNested.prefab", innerInst, PrefabStage.Mode.InContext, snm.mainStage);
+                        Assert.Same(outerInst, nestedStage.openedFromInstanceRoot);
+                        Object.DestroyImmediate(nestedStage);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(outerInst);
+                        Object.DestroyImmediate(outerAssetRoot, true);
+                        Object.DestroyImmediate(innerPrefabRoot, true);
+                        AssetDatabaseRuntime.Invalidate("outer-nested-guid");
+                        AssetDatabaseRuntime.Invalidate("inner-nested-guid");
+                    }
                 }
                 finally
                 {
@@ -316,6 +404,26 @@ namespace UnityEngine.Tests
                     Assert.Equal(2, rolledBackToMain);
                     Assert.Equal(1, throwing.CloseCount);
                     Assert.Single(snm.stageHistory);
+
+                    // Throwing stageChanged listener also rolls back to MainStage
+                    var good2 = ScriptableObject.CreateInstance<TestPreviewStage>();
+                    Action<Stage, Stage> boomChanged = (_, next) =>
+                    {
+                        if (ReferenceEquals(next, good2)) throw new InvalidOperationException("boom-changed");
+                    };
+                    snm.stageChanged += boomChanged;
+                    try
+                    {
+                        StageUtility.GoToStage(good2, true);
+                        Assert.Same(snm.mainStage, snm.currentStage);
+                        Assert.Equal(1, good2.CloseCount);
+                        Assert.Single(snm.stageHistory);
+                    }
+                    finally
+                    {
+                        snm.stageChanged -= boomChanged;
+                        if (good2 != null) Object.DestroyImmediate(good2);
+                    }
                 }
                 finally
                 {

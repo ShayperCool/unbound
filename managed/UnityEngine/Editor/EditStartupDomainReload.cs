@@ -273,6 +273,7 @@ namespace UnityEditor
             Undo.ClearForDomainReload();
             Selection.EvictDomainObjects(oldContext);
             EditorWindow.ClearDomainState(oldContext);
+            UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
             ObjectRegistry.UnregisterDomainObjects(oldContext);
 
             AssetPostprocessing.ClearDomainCaches(oldContext);

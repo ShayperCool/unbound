@@ -900,6 +900,97 @@ public partial class ReloadedUxmlElement : VisualElement {}");
             }
         }
 
+        [Fact]
+        public void DomainReloadEvictsStageNavigationStagesAndStripsStageAndHierarchyDelegates()
+        {
+            var prevSubScenes = UnityEditor.SceneManagement.SceneHierarchyHooks.provideSubScenes;
+            var snm = UnityEditor.SceneManagement.StageNavigationManager.instance;
+            var weakAlc = RunDomainStageReloadScenario();
+            try
+            {
+                for (int i = 0; i < 20 && weakAlc.IsAlive; i++)
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                }
+                Assert.IsType<UnityEditor.SceneManagement.MainStage>(snm.currentStage);
+                Assert.Single(snm.stageHistory);
+                Assert.Null(UnityEditor.SceneManagement.SceneHierarchyHooks.provideSubScenes);
+                Assert.False(weakAlc.IsAlive);
+            }
+            finally
+            {
+                UnityEditor.SceneManagement.SceneHierarchyHooks.provideSubScenes = prevSubScenes;
+                UnityEditor.SceneManagement.StageUtility.GoToMainStage();
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static WeakReference RunDomainStageReloadScenario()
+        {
+            var alc = new System.Runtime.Loader.AssemblyLoadContext("StageReloadTestAlc", isCollectible: true);
+            var weak = new WeakReference(alc, trackResurrection: true);
+            var source = @"
+using System;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+public sealed class DomainReloadTestStage : PreviewSceneStage
+{
+    public static int DelegateHits;
+    public static void Install()
+    {
+        var st = ScriptableObject.CreateInstance<DomainReloadTestStage>();
+        StageUtility.GoToStage(st, true);
+        SceneHierarchyHooks.provideSubScenes += Provide;
+    }
+    static SceneHierarchyHooks.SubSceneInfo[] Provide() { DelegateHits++; return Array.Empty<SceneHierarchyHooks.SubSceneInfo>(); }
+}
+";
+            var bytes = CompileCollectibleAssembly("StageReloadTestAsm", source);
+            using var ms = new MemoryStream(bytes);
+            var asm = alc.LoadFromStream(ms);
+            var t = asm.GetType("DomainReloadTestStage");
+            t.GetMethod("Install", BindingFlags.Static | BindingFlags.Public).Invoke(null, null);
+            var snm = UnityEditor.SceneManagement.StageNavigationManager.instance;
+            Action<UnityEditor.SceneManagement.Stage, UnityEditor.SceneManagement.Stage> stageCb =
+                (Action<UnityEditor.SceneManagement.Stage, UnityEditor.SceneManagement.Stage>)Delegate.CreateDelegate(
+                    typeof(Action<UnityEditor.SceneManagement.Stage, UnityEditor.SceneManagement.Stage>),
+                    Activator.CreateInstance(typeof(DomainStageCallbackHolder<>).MakeGenericType(t)),
+                    typeof(DomainStageCallbackHolder<>).MakeGenericType(t).GetMethod("OnChanged"));
+            snm.stageChanged += stageCb;
+
+            UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(alc);
+            EditStartupDomainReload.StripAllDomainDelegates(alc);
+            ObjectRegistry.UnregisterDomainObjects(alc);
+            alc.Unload();
+            return weak;
+        }
+
+        sealed class DomainStageCallbackHolder<T>
+        {
+            public void OnChanged(UnityEditor.SceneManagement.Stage a, UnityEditor.SceneManagement.Stage b) { }
+        }
+
+        static byte[] CompileCollectibleAssembly(string name, string source)
+        {
+            var tree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
+            var refs = new List<Microsoft.CodeAnalysis.MetadataReference>();
+            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+                if (!a.IsDynamic && !string.IsNullOrEmpty(a.Location) && File.Exists(a.Location))
+                    refs.Add(Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(a.Location));
+            var comp = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+                name,
+                new[] { tree },
+                refs,
+                new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+            using var pe = new MemoryStream();
+            var emit = comp.Emit(pe);
+            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+            return pe.ToArray();
+        }
+
         sealed class DomainScopedProvider<T> : UnityEngine.InputForUI.IEventProviderImpl
         {
             public uint playerCount => 0;

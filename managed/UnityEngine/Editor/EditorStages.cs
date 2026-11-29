@@ -38,7 +38,7 @@ namespace UnityEditor.SceneManagement
         [Unbound.EditorFaithful("Unity's Stage base OnDisable performs no runtime work when no Editor windows are open")]
         protected virtual void OnDisable() { }
 
-        protected virtual void OnDestroy()
+        private void OnDestroy()
         {
             if (opened)
             {
@@ -50,15 +50,6 @@ namespace UnityEditor.SceneManagement
         protected internal abstract bool OnOpenStage();
 
         protected abstract void OnCloseStage();
-
-        internal void CloseStage()
-        {
-            if (opened)
-            {
-                OnCloseStage();
-                opened = false;
-            }
-        }
 
         [Unbound.EditorFaithful("Unity's Stage base OnReturnToStage is a virtual no-op hook")]
         protected internal virtual void OnReturnToStage() { }
@@ -92,25 +83,10 @@ namespace UnityEditor.SceneManagement
         public virtual ulong GetCombinedSceneCullingMaskForCamera() => GetSceneCullingMask();
 
         /// <summary>The first component of the type in the stage's scenes (inactive objects included).</summary>
-        public T FindComponentOfType<T>() where T : Component
-        {
-            var all = FindComponentsOfType<T>();
-            return all.Length > 0 ? all[0] : null;
-        }
+        public T FindComponentOfType<T>() where T : Component => stageHandle.FindComponentOfType<T>();
 
-        /// <summary>The components of the type in the stage's scenes, inactive objects included, in
-        /// hierarchy order.</summary>
-        public T[] FindComponentsOfType<T>() where T : Component
-        {
-            var found = new List<T>();
-            for (int i = 0; i < sceneCount; i++)
-            {
-                var scene = GetSceneAt(i);
-                if (!scene.IsValid() || !scene.isLoaded) continue;
-                foreach (var root in scene.GetRootGameObjects()) found.AddRange(root.GetComponentsInChildren<T>(true));
-            }
-            return found.ToArray();
-        }
+        /// <summary>The components of the type in the stage's scenes, inactive objects included.</summary>
+        public T[] FindComponentsOfType<T>() where T : Component => stageHandle.FindComponentsOfType<T>();
     }
 
     /// <summary>The scene culling mask bits of the release (its declarations).</summary>
@@ -242,7 +218,7 @@ namespace UnityEditor.SceneManagement
         [Obsolete("prefabAssetPath has been deprecated. Use assetPath instead.")]
         public string prefabAssetPath => m_AssetPath;
 
-        internal override bool isValid => m_ContentsRoot != null && scene.IsValid();
+        internal override bool isValid => m_ContentsRoot != null && scene.IsValid() && m_ContentsRoot.scene == scene;
 
         internal override bool isAssetMissing => string.IsNullOrEmpty(m_AssetPath) || AssetDatabase.LoadMainAssetAtPath(m_AssetPath) == null;
 
@@ -269,9 +245,10 @@ namespace UnityEditor.SceneManagement
                 if (string.Equals(PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(cur), prefabAssetPath, StringComparison.OrdinalIgnoreCase))
                     return cur;
                 var source = PrefabUtility.GetCorrespondingObjectFromSource(cur);
-                while (source != null)
+                for (int depth = 0; depth < 64 && source != null; depth++)
                 {
-                    if (string.Equals(AssetDatabase.GetAssetPath(source), prefabAssetPath, StringComparison.OrdinalIgnoreCase))
+                    if (source.transform.parent == null
+                        && string.Equals(AssetDatabase.GetAssetPath(source), prefabAssetPath, StringComparison.OrdinalIgnoreCase))
                         return cur;
                     source = PrefabUtility.GetCorrespondingObjectFromSource(source);
                 }
@@ -459,6 +436,26 @@ namespace UnityEditor.SceneManagement
 
         public StageNavigationManager() { }
 
+        internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            var mgr = s_CreatedInstance;
+            if (mgr == null || oldContext == null || mgr.m_NavigationHistory == null) return;
+            var history = mgr.stageHistory;
+            bool hasDomainStage = false;
+            for (int i = 0; i < history.Count; i++)
+            {
+                if (history[i] != null && GameDomain.BelongsTo(history[i].GetType(), oldContext))
+                {
+                    hasDomainStage = true;
+                    break;
+                }
+            }
+            if (!hasDomainStage) return;
+            var removed = mgr.m_NavigationHistory.ClearHistory();
+            mgr.m_NavigationHistory.TrySetToIndexOfItem(mgr.mainStage);
+            DeleteStagesInReverseOrder(removed, mgr.mainStage);
+        }
+
         internal static void RemoveDomainDelegates(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
             var mgr = s_CreatedInstance;
@@ -616,6 +613,8 @@ namespace UnityEditor.SceneManagement
                     stage.OnReturnToStage();
                     success = stage.isValid;
                 }
+                if (success)
+                    stageChanged?.Invoke(previousStage, stage);
             }
             catch (Exception ex)
             {
@@ -625,9 +624,6 @@ namespace UnityEditor.SceneManagement
 
             if (success)
             {
-                try { stageChanged?.Invoke(previousStage, stage); }
-                catch (Exception ex) { Debug.LogException(ex); }
-
                 DeleteStagesInReverseOrder(deleteStages, stage);
 
                 try { afterSuccessfullySwitchedToStage?.Invoke(stage); }
@@ -661,8 +657,11 @@ namespace UnityEditor.SceneManagement
             try { stageChanged?.Invoke(previousStage, main); }
             catch (Exception ex) { Debug.LogException(ex); }
 
-            DeleteStagesInReverseOrder(remaining, main);
-            DeleteStagesInReverseOrder(deleteStages, main);
+            var combined = new List<Stage>(remaining.Count + (deleteStages?.Count ?? 0));
+            combined.AddRange(remaining);
+            if (deleteStages != null)
+                combined.AddRange(deleteStages);
+            DeleteStagesInReverseOrder(combined, main);
             if (failedStage != null && failedStage != main)
                 DestroyImmediate(failedStage);
         }
