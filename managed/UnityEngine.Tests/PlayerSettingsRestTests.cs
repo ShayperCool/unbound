@@ -16,6 +16,7 @@ namespace UnityEngine.Tests
     public sealed class PlayerSettingsRestTests : IDisposable
     {
         readonly string m_PrevProject = ProjectInfo.ProjectPath;
+        readonly string m_PrevCloudId = ProjectInfo.CloudProjectId;
         readonly BuildTargetGroup m_PrevGroup = EditorUserBuildSettingsInfo.ActiveGroup;
         readonly BuildTarget m_PrevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
         readonly bool m_PrevPlaying = EditorSession.IsPlaying;
@@ -31,6 +32,7 @@ namespace UnityEngine.Tests
         public void Dispose()
         {
             ProjectInfo.ProjectPath = m_PrevProject;
+            ProjectInfo.CloudProjectId = m_PrevCloudId;
             EditorUserBuildSettingsInfo.ActiveGroup = m_PrevGroup;
             EditorUserBuildSettingsInfo.ActiveBuildTarget = m_PrevTarget;
             EditorSession.IsPlaying = m_PrevPlaying;
@@ -136,8 +138,14 @@ namespace UnityEngine.Tests
                 Assert.Equal(Il2CppStacktraceInformation.MethodOnly, PlayerSettings.GetIl2CppStacktraceInformation(NamedBuildTarget.WebGL));
                 Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("WebGL"));
 
-                // Mutations persist to YAML on Edit-mode SaveAssets.
+                // ManagedStrippingLevel fallback follows the target's active scripting backend.
                 PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.IL2CPP);
+                Assert.Equal(ManagedStrippingLevel.Minimal, PlayerSettings.GetManagedStrippingLevel(NamedBuildTarget.Standalone));
+                PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.Mono2x);
+                Assert.Equal(ManagedStrippingLevel.Disabled, PlayerSettings.GetManagedStrippingLevel(NamedBuildTarget.Android));
+                PlayerSettings.SetScriptingBackend(NamedBuildTarget.Android, ScriptingImplementation.IL2CPP);
+
+                // Mutations persist to YAML on Edit-mode SaveAssets.
                 PlayerSettings.SetApiCompatibilityLevel(NamedBuildTarget.Standalone, ApiCompatibilityLevel.NET_Unity_4_8);
                 PlayerSettings.SetIl2CppCompilerConfiguration(NamedBuildTarget.Standalone, Il2CppCompilerConfiguration.Master);
                 PlayerSettings.SetIl2CppCodeGeneration(NamedBuildTarget.Standalone, Il2CppCodeGeneration.OptimizeSize);
@@ -192,15 +200,24 @@ namespace UnityEngine.Tests
                 Assert.True(PlayerSettings.GetGraphicsJobsForPlatform(BuildTarget.Android));
                 Assert.False(PlayerSettings.GetGraphicsJobsForPlatform(BuildTarget.iOS));
 
-                // Graphics APIs: disabling automatic preserves default list until explicitly replaced,
-                // and manual list updates Graphics.minOpenGLESVersion after SaveAssets.
+                // Graphics APIs: disabling automatic preserves default list until explicitly replaced;
+                // Graphics.minOpenGLESVersion reflects in-memory edits BEFORE and AFTER SaveAssets.
                 Assert.True(PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.Android));
+                Assert.Equal(OpenGLESVersion.OpenGLES30, Graphics.minOpenGLESVersion);
                 Assert.Equal(new[] { GraphicsDeviceType.Vulkan, GraphicsDeviceType.OpenGLES3 }, PlayerSettings.GetGraphicsAPIs(BuildTarget.Android));
                 PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
                 Assert.False(PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.Android));
                 Assert.Equal(new[] { GraphicsDeviceType.Vulkan, GraphicsDeviceType.OpenGLES3 }, PlayerSettings.GetGraphicsAPIs(BuildTarget.Android));
                 PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.Vulkan });
                 Assert.Equal(new[] { GraphicsDeviceType.Vulkan }, PlayerSettings.GetGraphicsAPIs(BuildTarget.Android));
+                // Immediate in-memory sync before SaveAssets (also applies in Play mode).
+                Assert.Equal(OpenGLESVersion.None, Graphics.minOpenGLESVersion);
+
+                // Calling SetGraphicsAPIs while automatic is true: fresh entry clears m_Automatic,
+                // existing m_Automatic=1 entry preserves m_Automatic=1 (measured in gfxApi.setWhileAuto).
+                PlayerSettings.SetGraphicsAPIs(BuildTarget.StandaloneLinux64, new[] { GraphicsDeviceType.Vulkan });
+                Assert.False(PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.StandaloneLinux64));
+                Assert.Equal(new[] { GraphicsDeviceType.Vulkan }, PlayerSettings.GetGraphicsAPIs(BuildTarget.StandaloneLinux64));
 
                 // displayResolutionDialog is session-only read/write (not serialized to YAML).
 #pragma warning disable CS0618
@@ -209,15 +226,20 @@ namespace UnityEngine.Tests
                 Assert.Equal(ResolutionDialogSetting.Enabled, PlayerSettings.displayResolutionDialog);
 #pragma warning restore CS0618
 
-                // Android settings including uint Flags All value and null normalization.
+                // Android settings including uint Flags All value, keystore path normalization, and null normalization.
                 Assert.Equal(23, PlayerSettings.Android.GetMinTargetAPILevel());
                 PlayerSettings.Android.targetArchitectures = AndroidArchitecture.All;
                 PlayerSettings.Android.applicationEntry = AndroidApplicationEntry.Activity | AndroidApplicationEntry.GameActivity;
+                PlayerSettings.Android.keystoreName = Path.Combine(ProjectInfo.ProjectPath, "Keys", "release.keystore");
+                Assert.Equal("Keys/release.keystore", PlayerSettings.Android.keystoreName);
+                PlayerSettings.Android.keystoreName = "/tmp/unbound-external.keystore";
+                Assert.Equal("/tmp/unbound-external.keystore", PlayerSettings.Android.keystoreName);
                 PlayerSettings.Android.keystoreName = "a.keystore";
                 PlayerSettings.Android.keystorePass = "secret";
                 PlayerSettings.Android.keyaliasName = "alias";
                 PlayerSettings.Android.keyaliasPass = "asecret";
                 PlayerSettings.SetCloudProjectId("cloud-42");
+                Assert.Equal("cloud-42", Application.cloudProjectId);
                 PlayerSettings.MTRendering = false;
                 PlayerSettings.insecureHttpOption = InsecureHttpOption.AlwaysAllowed;
 
@@ -225,6 +247,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(OpenGLESVersion.None, Graphics.minOpenGLESVersion);
 
                 SettingsAssets.Reset();
+                Assert.Equal(OpenGLESVersion.None, Graphics.minOpenGLESVersion);
                 Assert.Equal(StackTraceLogType.Full, PlayerSettings.GetStackTraceLogType(LogType.Warning));
                 Assert.Equal(StackTraceLogType.None, PlayerSettings.GetStackTraceLogType(LogType.Log));
                 Assert.Equal(AndroidArchitecture.All, PlayerSettings.Android.targetArchitectures);
@@ -243,13 +266,25 @@ namespace UnityEngine.Tests
                 Assert.Equal(new[] { GraphicsDeviceType.Vulkan }, PlayerSettings.GetGraphicsAPIs(BuildTarget.Android));
                 Assert.Contains("m_BuildTargetGraphicsAPIs:", File.ReadAllText(settingsPath));
 
-                // SerializedObject.ApplyModifiedProperties syncs m_StackTraceTypes to Application.
+                // Startup sync applies saved non-default m_StackTraceTypes and cloudProjectId to Application.
+                Application.SetStackTraceLogType(LogType.Warning, StackTraceLogType.ScriptOnly);
+                Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.ScriptOnly);
+                ProjectInfo.CloudProjectId = "";
+                PlayerSettings.SyncStackTraceTypesToApplication();
+                Assert.Equal(StackTraceLogType.Full, Application.GetStackTraceLogType(LogType.Warning));
+                Assert.Equal(StackTraceLogType.None, Application.GetStackTraceLogType(LogType.Log));
+                Assert.Equal("cloud-42", Application.cloudProjectId);
+
+                // SerializedObject.ApplyModifiedProperties syncs m_StackTraceTypes to Application
+                // and signed -1 written to AndroidTargetArchitectures parses as AndroidArchitecture.All.
                 var so = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset")[0]);
                 var stProp = so.FindProperty("m_StackTraceTypes");
                 stProp.GetArrayElementAtIndex((int)LogType.Error).intValue = (int)StackTraceLogType.Full;
+                so.FindProperty("AndroidTargetArchitectures").intValue = -1;
                 Assert.True(so.ApplyModifiedProperties());
                 Assert.Equal(StackTraceLogType.Full, PlayerSettings.GetStackTraceLogType(LogType.Error));
                 Assert.Equal(StackTraceLogType.Full, Application.GetStackTraceLogType(LogType.Error));
+                Assert.Equal(AndroidArchitecture.All, PlayerSettings.Android.targetArchitectures);
             }
         }
 
@@ -284,11 +319,32 @@ namespace UnityEngine.Tests
                 Assert.Equal(23, PlayerSettings.Android.GetMinTargetAPILevel());
                 Assert.Equal(minHits + 1, StubHits("UnityEditor.PlayerSettings.Android.GetMinTargetAPILevel"));
 
+                int useDefHits = StubHits("UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs");
+                PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+                Assert.Equal(useDefHits + 1, StubHits("UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs"));
+
                 // Explicitly set value on unmeasured release reads back from YAML without warning.
                 PlayerSettings.SetScriptingBackend(NamedBuildTarget.Standalone, ScriptingImplementation.IL2CPP);
                 int backendHits = StubHits("UnityEditor.PlayerSettings.GetScriptingBackend");
                 Assert.Equal(ScriptingImplementation.IL2CPP, PlayerSettings.GetScriptingBackend(NamedBuildTarget.Standalone));
                 Assert.Equal(backendHits, StubHits("UnityEditor.PlayerSettings.GetScriptingBackend"));
+            }
+
+            // Unmeasured platforms on 6000.0 emit Stubs.Ignored on fallback default reads and unmapped graphics target keys.
+            CreateProjectCopy(out _);
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                int ps5BackendHits = StubHits("UnityEditor.PlayerSettings.GetDefaultScriptingBackend");
+                Assert.Equal(ScriptingImplementation.IL2CPP, PlayerSettings.GetDefaultScriptingBackend(NamedBuildTarget.PS5));
+                Assert.Equal(ps5BackendHits + 1, StubHits("UnityEditor.PlayerSettings.GetDefaultScriptingBackend"));
+
+                int wsaApiHits = StubHits("UnityEditor.PlayerSettings.GetGraphicsAPIs");
+                PlayerSettings.GetGraphicsAPIs(BuildTarget.WSAPlayer);
+                Assert.True(StubHits("UnityEditor.PlayerSettings.GetGraphicsAPIs") > wsaApiHits);
+
+                int tvJobsHits = StubHits("UnityEditor.PlayerSettings.GetGraphicsJobsForPlatform");
+                PlayerSettings.GetGraphicsJobsForPlatform(BuildTarget.tvOS);
+                Assert.True(StubHits("UnityEditor.PlayerSettings.GetGraphicsJobsForPlatform") > tvJobsHits);
             }
         }
     }

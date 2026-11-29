@@ -401,6 +401,7 @@ public static unsafe class Game
             c.ConfigObjects.ToDictionary(p => p.Key, p => (p.Value.Guid, p.Value.FileId)));
         UnityEditor.EditorUserBuildSettingsInfo.SetTargetGroup(c.TargetGroup);
         UnityEditor.PlayerSettings.RefreshApplicationIdentifier();
+        UnityEditor.PlayerSettings.SyncStackTraceTypesToApplication();
         GameDomain.ImageFilter = (image, symbols) =>
         {
             AccessChecks.Symbols = symbols;

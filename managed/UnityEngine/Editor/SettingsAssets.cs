@@ -84,6 +84,7 @@ namespace Unbound.Runtime
         internal string ObjectName;
         internal TypeTreeNode[] TreeNodes;
         internal List<YTextDocument> Documents;
+        internal string LoadedPath;
         internal Object Object;
         internal bool Dirty;
 
@@ -196,6 +197,11 @@ namespace Unbound.Runtime
         internal static YText ReadBody(string name) =>
             Files.TryGetValue(name, out var file) && LoadText(file) ? file.Body : null;
 
+        /// <summary>The already-loaded settings body for the current project, without reading from disk.</summary>
+        internal static YText LoadedBody(string name) =>
+            s_Files != null && s_Files.TryGetValue(name, out var file) && file.Documents != null && file.LoadedPath == file.FilePath
+                ? file.Body : null;
+
         internal static SettingsFile ByGuid(string guid)
         {
             if (string.IsNullOrEmpty(guid)) return null;
@@ -215,6 +221,7 @@ namespace Unbound.Runtime
             PlayerSettings.iOS.s_BuildNumber = "1";
             PlayerSettings.iOS.s_BuildNumberSet = false;
             PlayerSettings.ResetSessionOnlyState();
+            ProjectSettingsText.Invalidate();
         }
 
         internal static SettingsFile Of(Object o) => o is null ? null : s_ByObject.TryGetValue(o, out var f) ? f : null;
@@ -241,6 +248,7 @@ namespace Unbound.Runtime
             var text = File.ReadAllText(file.FilePath);
             if (!text.StartsWith("%YAML", StringComparison.Ordinal)) return false;
             file.Documents = UnityYamlText.Parse(text);
+            file.LoadedPath = file.FilePath;
             return true;
         }
 
@@ -465,6 +473,7 @@ namespace Unbound.Runtime
                 {
                     File.WriteAllText(f.FilePath, UnityYamlText.Write(f.Documents));
                     UnityEditor.ProjectImports.Wrote(f.FilePath);
+                    if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
                     f.Dirty = false;
                     if (f.Object != null) EditorUtility.ClearDirty(f.Object);
                 }

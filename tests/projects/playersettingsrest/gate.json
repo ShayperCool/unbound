@@ -10,6 +10,7 @@
     "managed/UnityEngine/Editor/SettingsAssets.cs",
     "managed/UnityEngine/Core/Application.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/Unbound.Host/Game.cs",
     "tests/projects/playersettingsrest/",
     "tests/projects/fileutildelete/Assets/Scenes/",
     "tests/projects/fileutildelete/Packages/",
