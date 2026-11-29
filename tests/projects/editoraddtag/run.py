@@ -28,6 +28,12 @@ COMPACT_RENDERING_ITEMS = {
     'compact-rendering-tab-header': b'  - - First:\t\n    Body\n',
     'compact-rendering-tab-field': b'  - - First\n  \ttags: [Tabbed]\n',
     'compact-rendering-unicode-key': '  - - First\n    "Key"\u00a0: Value\n'.encode('utf-8'),
+    'compact-rendering-head-child-map': b'  - - First:\n      Child: Value\n',
+    'compact-rendering-continued-child-map': b'  - - First\n    Key:\n      Child: Value\n',
+    'compact-rendering-tab-space-key': b'  - - First\n  \t tags: [Tabbed]\n',
+    'compact-rendering-terminal-tail': b'  - - First\n    Key: Value:\n      Child\n',
+    'compact-rendering-scalar-escape': b'  - - First\n    "\\uD800": Value\n',
+    'compact-rendering-flow-map': b'  - - First\n    {Key: Value}\n',
 }
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
             'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read',
