@@ -50,6 +50,33 @@ namespace UnityEditor.SceneManagement
 
         public static int loadedRootSceneCount => SceneRegistry.Loaded.Count(s => s.IsLoaded);
 
+        [Obsolete("EditorSceneManager.loadedSceneCount has been deprecated. Please use SceneManager.loadedSceneCount (UnityUpgradable) -> [UnityEngine] UnityEngine.SceneManagement.SceneManager.loadedSceneCount")]
+        public static int loadedSceneCount => SceneManager.loadedSceneCount;
+
+        /// <summary>Reorders <paramref name="src"/> before <paramref name="dst"/> in the open scene
+        /// list without changing the active scene (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/scenepropuitk).</summary>
+        public static void MoveSceneBefore(Scene src, Scene dst) => MoveScene(src, dst, before: true);
+
+        /// <summary>Reorders <paramref name="src"/> after <paramref name="dst"/> in the open scene
+        /// list without changing the active scene (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/scenepropuitk).</summary>
+        public static void MoveSceneAfter(Scene src, Scene dst) => MoveScene(src, dst, before: false);
+
+        static void MoveScene(Scene src, Scene dst, bool before)
+        {
+            var srcData = src.Data;
+            var dstData = dst.Data;
+            if (srcData == null || dstData == null || ReferenceEquals(srcData, dstData)) return;
+            var list = SceneRegistry.Loaded;
+            int srcIndex = list.IndexOf(srcData);
+            int dstIndex = list.IndexOf(dstData);
+            if (srcIndex < 0 || dstIndex < 0) return;
+            list.RemoveAt(srcIndex);
+            dstIndex = list.IndexOf(dstData);
+            list.Insert(before ? dstIndex : dstIndex + 1, srcData);
+        }
+
         /// <summary>The preview scenes open: those of prefab contents loaded by script and those
         /// NewPreviewScene made (no editor window, inspector preview or Prefab mode makes one, as
         /// in the batch-mode Editor; measured: tests/projects/scenesave scene-api-rest
@@ -176,7 +203,9 @@ namespace UnityEditor.SceneManagement
             if (mode == OpenSceneMode.Single)
                 foreach (var data in SceneRegistry.Loaded.ToArray())
                     sceneClosing?.Invoke(new Scene(data.Handle), true);
-            var scene = SceneManagerInternal.OpenPath(scenePath, mode != OpenSceneMode.Single);
+            var scene = mode == OpenSceneMode.AdditiveWithoutLoading
+                ? SceneManagerInternal.OpenPathWithoutLoading(scenePath)
+                : SceneManagerInternal.OpenPath(scenePath, mode != OpenSceneMode.Single);
             sceneOpened?.Invoke(scene, mode);
             return scene;
         }

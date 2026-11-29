@@ -903,22 +903,50 @@ namespace UnityEngine.SceneManagement
             // EditorSceneManager.OpenScene(..., OpenSceneMode.Additive) on a scene already open and
             // loaded in Edit mode returns the existing handle without opening a duplicate scene
             // (EditorSceneManager.OpenScene still fires sceneOpening and sceneOpened).
+            SceneData data = null;
             if (editor && additive && !string.IsNullOrEmpty(path))
             {
                 var normalized = Unbound.Runtime.SceneFiles.ProjectRelative(path).Replace('\\', '/');
-                var existing = SceneRegistry.Loaded.Find(s => s.IsLoaded && !string.IsNullOrEmpty(s.Path)
+                var existing = SceneRegistry.Loaded.Find(s => !string.IsNullOrEmpty(s.Path)
                     && string.Equals(Unbound.Runtime.SceneFiles.ProjectRelative(s.Path).Replace('\\', '/'),
                         normalized, StringComparison.OrdinalIgnoreCase));
                 if (existing != null)
-                    return new Scene(existing.Handle);
+                {
+                    if (existing.IsLoaded) return new Scene(existing.Handle);
+                    data = existing;
+                }
             }
-            var data = SceneRegistry.Create(Path.GetFileNameWithoutExtension(path), path, buildIndex);
+            if (data == null)
+                data = SceneRegistry.Create(Path.GetFileNameWithoutExtension(path), path, buildIndex);
             data.OpenedInEditor = opened;
             bool outer = t_EditorOpen;
             t_EditorOpen |= editor;
             try { Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single), documents: documents, prepared: hasDocuments); }
             finally { t_EditorOpen = outer; }
             if (editor && !additive && data.IsLoaded) EditorSession.NoteSingleSceneOpened();
+            return new Scene(data.Handle);
+        }
+
+        /// <summary>EditorSceneManager.OpenScene(..., OpenSceneMode.AdditiveWithoutLoading): registers
+        /// the scene in the open scene list without loading its objects or changing the active scene
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenepropuitk).</summary>
+        internal static Scene OpenPathWithoutLoading(string path)
+        {
+            var normalized = Unbound.Runtime.SceneFiles.ProjectRelative(path).Replace('\\', '/');
+            var existing = SceneRegistry.Loaded.Find(s => !string.IsNullOrEmpty(s.Path)
+                && string.Equals(Unbound.Runtime.SceneFiles.ProjectRelative(s.Path).Replace('\\', '/'),
+                    normalized, StringComparison.OrdinalIgnoreCase));
+            if (existing != null)
+                return new Scene(existing.Handle);
+            var fullPath = System.IO.Path.Combine(UnityEngine.ProjectInfo.ProjectPath, normalized);
+            if (!System.IO.File.Exists(fullPath))
+                throw new ArgumentException($"Cannot open scene with path \"{path}\".");
+            int buildIndex = SceneUtility.GetBuildIndexByScenePath(normalized);
+            var data = SceneRegistry.Create(Path.GetFileNameWithoutExtension(normalized), normalized, buildIndex);
+            data.OpenedInEditor = true;
+            data.IsLoaded = false;
+            data.LoadingState = Scene.LoadingState.NotLoaded;
+            SceneRegistry.Loaded.Add(data);
             return new Scene(data.Handle);
         }
 

@@ -478,7 +478,9 @@ namespace Unbound.Runtime
                 case Shape.Composite:
                 {
                     node.Kind = SerializedNodeKind.Composite;
-                    node.PropertyType = SerializedPropertyType.Generic;
+                    node.PropertyType = type.IsGenericType && type.GetGenericTypeDefinition() == typeof(ExposedReference<>)
+                        ? SerializedPropertyType.ExposedReference
+                        : SerializedPropertyType.Generic;
                     node.TypeName = type.Name;
                     object source = value;
                     if (source == null)
@@ -867,7 +869,9 @@ namespace Unbound.Runtime
                     return SerializedPropertyType.Integer;
                 case Shape.Float: case Shape.Double: return SerializedPropertyType.Float;
                 case Shape.Char: return SerializedPropertyType.Character;
-                case Shape.String: return SerializedPropertyType.String;
+                case Shape.String:
+                case Shape.PropertyName:
+                    return SerializedPropertyType.String;
                 case Shape.Enum: return SerializedPropertyType.Enum;
                 case Shape.UnityObject: return SerializedPropertyType.ObjectReference;
                 case Shape.Vector2: return SerializedPropertyType.Vector2;

@@ -825,6 +825,53 @@ namespace UnityEngine.UIElements
         [CreateProperty(ReadOnly = true)]
         public VisualElementStyleSheetSet styleSheets => new VisualElementStyleSheetSet(this);
 
+        Dictionary<string, StyleSheet> m_StyleSheetPaths;
+
+        internal VisualElement GetRoot()
+        {
+            var current = this;
+            while (current.m_PhysicalParent != null) current = current.m_PhysicalParent;
+            return current;
+        }
+
+        internal void SetSize(Vector2 size)
+        {
+            var rect = layout;
+            rect.width = size.x;
+            rect.height = size.y;
+            style.width = size.x;
+            style.height = size.y;
+            layout = rect;
+        }
+
+        internal void AddStyleSheetPath(string sheetPath)
+        {
+            if (string.IsNullOrEmpty(sheetPath) || HasStyleSheetPath(sheetPath)) return;
+            var sheet = Resources.Load<StyleSheet>(sheetPath);
+            if (sheet == null)
+                sheet = UnityEditor.EditorGUIUtility.Load(sheetPath) as StyleSheet;
+            if (sheet == null) return;
+            m_StyleSheetPaths ??= new Dictionary<string, StyleSheet>(StringComparer.Ordinal);
+            m_StyleSheetPaths[sheetPath] = sheet;
+            styleSheets.Add(sheet);
+        }
+
+        internal bool HasStyleSheetPath(string sheetPath) =>
+            !string.IsNullOrEmpty(sheetPath)
+            && m_StyleSheetPaths != null
+            && m_StyleSheetPaths.TryGetValue(sheetPath, out var sheet)
+            && styleSheets.Contains(sheet);
+
+        internal void RemoveStyleSheetPath(string sheetPath)
+        {
+            if (string.IsNullOrEmpty(sheetPath) || m_StyleSheetPaths == null) return;
+            if (m_StyleSheetPaths.TryGetValue(sheetPath, out var sheet))
+            {
+                m_StyleSheetPaths.Remove(sheetPath);
+                styleSheets.Remove(sheet);
+            }
+        }
+
         [CreateProperty]
         public IStyle style => m_InlineStyle ??= new InlineStyle(this);
 

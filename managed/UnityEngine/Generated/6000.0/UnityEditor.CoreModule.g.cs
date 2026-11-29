@@ -20341,7 +20341,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static string GetLayerMaskStringValue(uint layers) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializedProperty.GetLayerMaskStringValue"); return default; }
         [global::Unbound.Stub] internal bool FindPropertyRelativeInternal(string propertyPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializedProperty.FindPropertyRelativeInternal"); return default; }
         [global::Unbound.Stub] internal bool ValueEquals(string value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializedProperty.ValueEquals"); return default; }
-        public global::UnityEngine.Object exposedReferenceValue { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializedProperty.exposedReferenceValue"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializedProperty.exposedReferenceValue"); } }
         internal bool isScript { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializedProperty.isScript"); return default; } }
         internal string localizedDisplayName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializedProperty.localizedDisplayName"); return default; } }
         internal int hasMultipleDifferentValuesBitwise { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SerializedProperty.hasMultipleDifferentValuesBitwise"); return default; } }
@@ -38718,8 +38717,6 @@ namespace UnityEditor.SceneManagement
         [global::Unbound.Stub] internal static void SetTargetSceneForNewGameObjects(int sceneHandle) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.SetTargetSceneForNewGameObjects"); }
         [global::Unbound.Stub] internal static global::UnityEngine.SceneManagement.Scene GetTargetSceneForNewGameObjects() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.GetTargetSceneForNewGameObjects"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.SceneManagement.Scene GetSceneByHandle(int handle) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.GetSceneByHandle"); return default; }
-        [global::Unbound.Stub] public static void MoveSceneBefore(global::UnityEngine.SceneManagement.Scene src, global::UnityEngine.SceneManagement.Scene dst) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.MoveSceneBefore"); }
-        [global::Unbound.Stub] public static void MoveSceneAfter(global::UnityEngine.SceneManagement.Scene src, global::UnityEngine.SceneManagement.Scene dst) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.MoveSceneAfter"); }
         [global::Unbound.Stub] internal static bool SaveSceneAs(global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.SaveSceneAs"); return default; }
         [global::Unbound.Stub] internal static bool SaveCurrentModifiedScenesIfUserWantsTo(string message) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo"); return default; }
         [global::Unbound.Stub] public static bool EnsureUntitledSceneHasBeenSaved(string dialogContent) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.EnsureUntitledSceneHasBeenSaved"); return default; }
@@ -38728,7 +38725,6 @@ namespace UnityEditor.SceneManagement
         [global::Unbound.Stub] internal static bool LoadLastSceneManagerSetup() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.LoadLastSceneManagerSetup"); return default; }
         [global::Unbound.Stub] public static void SetSceneCullingMask(global::UnityEngine.SceneManagement.Scene scene, ulong sceneCullingMask) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.SetSceneCullingMask"); }
         [global::Unbound.Stub] public static ulong CalculateAvailableSceneCullingMask() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.CalculateAvailableSceneCullingMask"); return default; }
-        [global::System.Obsolete("EditorSceneManager.loadedSceneCount has been deprecated. Please use SceneManager.loadedSceneCount (UnityUpgradable) -> [UnityEngine] UnityEngine.SceneManagement.SceneManager.loadedSceneCount")] public static int loadedSceneCount { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.EditorSceneManager.loadedSceneCount"); return default; } }
     }
     unsafe partial class MainStage
     {
@@ -43084,19 +43080,6 @@ namespace UnityEditor.UIElements
     unsafe partial class CurveField
     {
         [global::Unbound.Stub] internal override void OnViewDataReady() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.CurveField.OnViewDataReady"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class DropdownOptionListItem : global::UnityEngine.UIElements.BindableElement
-    {
-        [global::Unbound.Stub] public DropdownOptionListItem(string textPath, string imagePath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.DropdownOptionListItem.ctor"); }
-        [global::Unbound.Stub] public DropdownOptionListItem() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.DropdownOptionListItem.ctor"); }
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        internal unsafe partial class UxmlSerializedData : global::UnityEngine.UIElements.BindableElement.UxmlSerializedData
-        {
-            [global::Unbound.Stub] public override object CreateInstance() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.DropdownOptionListItem.UxmlSerializedData.CreateInstance"); return default; }
-            [global::Unbound.Stub] public UxmlSerializedData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.DropdownOptionListItem.UxmlSerializedData.ctor"); }
-        }
     }
     [global::Unbound.Stub]
     internal unsafe partial class EditorElement : global::UnityEngine.UIElements.VisualElement, global::UnityEditor.IEditorElement
