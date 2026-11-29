@@ -39,7 +39,7 @@ fn parse_documents_with(text: &str, tag_manager_strings: bool) -> Result<Vec<Doc
             let Some(ids @ (78, _)) = parse::tag_manager_header(header) else {
                 continue;
             };
-            let document = if parser.at_tag_manager_body() {
+            let mut document = if parser.at_tag_manager_body() {
                 parse_document(header, &mut parser, Some(ids))
                     .with_context(|| format!("in document `{header}` (line {line})"))?
             } else {
@@ -52,6 +52,13 @@ fn parse_documents_with(text: &str, tag_manager_strings: bool) -> Result<Vec<Doc
                     body: Value::Null,
                 }
             };
+            if let Some(sorting) = document
+                .body
+                .as_map_mut()
+                .and_then(|body| body.get_mut("m_SortingLayers"))
+            {
+                normalize_tag_manager_sorting(sorting);
+            }
             documents.push(document);
         }
         return Ok(documents);
@@ -81,6 +88,42 @@ fn parse_documents_with(text: &str, tag_manager_strings: bool) -> Result<Vec<Doc
                 .with_context(|| format!("in document `{header}` (line {first_line})"))
         })
         .collect()
+}
+
+fn normalize_tag_manager_sorting(sorting: &mut Value) {
+    // A mapping in this array field supplies its values in source order, just like sequence items.
+    let entries = match sorting {
+        Value::Seq(entries) => std::mem::take(entries),
+        Value::Map(map) => std::mem::take(&mut map.0).into_iter().map(|(_, value)| value).collect(),
+        _ => return,
+    };
+    let mut layers = Vec::with_capacity(entries.len());
+    let mut has_default = false;
+    for (index, entry) in entries.into_iter().enumerate() {
+        let mut layer = match entry {
+            Value::Map(map) => map,
+            _ => Map::default(),
+        };
+        let (name, id) = if index == 0 { ("Default", "0") } else { ("", "1") };
+        if layer.get("name").is_none() {
+            layer.insert("name", Value::Scalar(name.into()));
+        }
+        if layer.get("uniqueID").is_none() {
+            layer.insert("uniqueID", Value::Scalar(id.into()));
+        }
+        has_default |= layer.get("uniqueID").and_then(Value::as_i64).unwrap_or(0) as u32 == 0;
+        layers.push(Value::Map(layer));
+    }
+    if !has_default {
+        layers.insert(
+            0,
+            Value::Map(vec![
+                ("name".into(), Value::Scalar("Default".into())),
+                ("uniqueID".into(), Value::Scalar("0".into())),
+            ].into()),
+        );
+    }
+    *sorting = Value::Seq(layers);
 }
 
 fn parse_document(

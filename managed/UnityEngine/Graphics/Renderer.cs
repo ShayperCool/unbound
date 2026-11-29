@@ -1862,6 +1862,9 @@ namespace UnityEngine
 
         internal static readonly List<(string Name, int Id)> s_Layers = new List<(string, int)> { ("Default", 0) };
 
+        internal static void AddProjectLayer(string name, int id) =>
+            s_Layers.Add((id == 0 && Compat.TagManagerScalarLayoutMeasured ? "Default" : name, id));
+
         public int id => m_Id;
         public string name => IDToName(m_Id);
         public int value => GetLayerValueFromID(m_Id);

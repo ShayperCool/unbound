@@ -485,7 +485,7 @@ public static unsafe class Game
         if (c.SortingLayers.Count > 0)
         {
             SortingLayer.s_Layers.Clear();
-            foreach (var l in c.SortingLayers) SortingLayer.s_Layers.Add((l.Name, l.Id));
+            foreach (var l in c.SortingLayers) SortingLayer.AddProjectLayer(l.Name, l.Id);
         }
         QualitySettings.s_ColorSpace = c.ColorSpace == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
         GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);

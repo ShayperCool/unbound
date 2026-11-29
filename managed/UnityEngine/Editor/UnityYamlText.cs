@@ -421,35 +421,40 @@ namespace Unbound.Runtime
             if (tagManagerScalars) rest = rest.TrimStart(" \t");
             if (rest.IsEmpty)
             {
-                // Nested: a block map further in, or a block sequence at this indentation.
-                if (at < lines.Count && lines[at].Indent > indent) map.Add(key, ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars));
-                else if (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text)) map.Add(key, ParseSeq(lines, ref at, indent, tagManagerScalars));
+                // A block sequence may begin at the indentation of its key.
+                if (at < lines.Count && lines[at].Indent >= indent && IsItem(lines[at].Text))
+                    map.Add(key, ParseSeq(lines, ref at, lines[at].Indent, tagManagerScalars, sortingEntries: typedList && key == "m_SortingLayers"));
+                else if (at < lines.Count && lines[at].Indent > indent) map.Add(key, ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars));
                 else map.Add(key, typedList ? YText.Seq(flow: true) : YText.Map());
                 return;
             }
             var raw = (tagManagerScalars ? rest : rest[1..]).ToString();
             var flow = typedList
-                ? ReadTagManagerFlowList(raw, lines, ref at, indent, maps: key == "m_SortingLayers")
+                ? ReadTagManagerFlowArray(raw, lines, ref at, indent, sortingEntries: key == "m_SortingLayers")
                 : null;
             var value = flow ?? ReadValue(raw, lines, ref at, indent, tagManagerScalars, out _);
             map.Add(key, value);
             Continuations(value, lines, ref at, indent, tagManagerScalars);
         }
 
-        static YText ReadTagManagerFlowList(string raw, List<Line> lines, ref int at, int indent, bool maps)
+        static YText ReadTagManagerFlowArray(string raw, List<Line> lines, ref int at, int indent, bool sortingEntries)
         {
-            if (!raw.AsSpan().TrimStart(" \t").StartsWith("[")) return null;
+            bool mapping = raw[0] == '{';
+            if (raw[0] != '[' && (!sortingEntries || !mapping)) return null;
             int next = at;
             while (true)
             {
-                var list = ParseTagManagerFlowList(raw, maps);
-                if (list != null)
+                int cursor = 0;
+                var array = mapping ? ReadTagManagerFlowMap(raw, ref cursor, sortingCollection: true)
+                    : ReadTagManagerFlowList(raw, ref cursor, sortingEntries);
+                SkipFlowSpace(raw, ref cursor);
+                if (array != null && (cursor == raw.Length || raw[cursor] == '#'))
                 {
                     at = next;
-                    return list;
+                    return array;
                 }
                 if (next >= lines.Count || lines[next].Indent < indent ||
-                    (lines[next].Indent == indent && !lines[next].Text.AsSpan().TrimStart(" \t").StartsWith("]")))
+                    (lines[next].Indent == indent && !lines[next].Text.AsSpan().TrimStart(" \t").StartsWith(mapping ? "}" : "]")))
                     return null;
                 var continuation = lines[next++];
                 raw += new string('\n', continuation.EmptyLinesBefore + 1)
@@ -457,25 +462,32 @@ namespace Unbound.Runtime
             }
         }
 
-        static YText ParseTagManagerFlowList(string raw, bool maps)
+        static YText ReadTagManagerFlowList(string raw, ref int at, bool sortingEntries)
         {
-            int at = 0;
             if (!TakeFlowDelimiter(raw, ref at, '[')) return null;
             var list = YText.Seq(flow: true);
             bool implicitItems = false;
             while (!TakeFlowDelimiter(raw, ref at, ']'))
             {
-                bool mapping = at < raw.Length && raw[at] == '{';
-                var item = maps || mapping ? ReadTagManagerFlowMap(raw, ref at) : ReadTagManagerFlowScalar(raw, ref at);
-                if (item == null) return null;
-                if (maps || item.TagManagerQuote) list.Items.Add(item);
-                else if (mapping) list.Items.Add(YText.Scalar(""));
+                if (at < raw.Length && (raw[at] == '[' || (!sortingEntries && raw[at] == '{')))
+                {
+                    if (!SkipTagManagerFlowCollection(raw, ref at)) return null;
+                    list.Items.Add(YText.Scalar(""));
+                }
                 else
                 {
-                    bool terminal = at < raw.Length && raw[at] == ']';
-                    int count = list.Items.Count;
-                    AddTagManagerFlowNames(list, item.Raw, !(terminal && implicitItems));
-                    implicitItems |= list.Items.Count - count > 1;
+                    var item = sortingEntries && at < raw.Length && raw[at] == '{'
+                        ? ReadTagManagerFlowMap(raw, ref at)
+                        : ReadTagManagerFlowScalar(raw, ref at);
+                    if (item == null) return null;
+                    if (sortingEntries || item.TagManagerQuote) list.Items.Add(item);
+                    else
+                    {
+                        bool terminal = at < raw.Length && raw[at] == ']';
+                        int count = list.Items.Count;
+                        AddTagManagerFlowNames(list, item.Raw, !(terminal && implicitItems));
+                        implicitItems |= list.Items.Count - count > 1;
+                    }
                 }
                 if (!TakeFlowDelimiter(raw, ref at, ','))
                 {
@@ -483,8 +495,51 @@ namespace Unbound.Runtime
                     break;
                 }
             }
-            SkipFlowSpace(raw, ref at);
-            return at == raw.Length || raw[at] == '#' ? list : null;
+            return list;
+        }
+
+        // A collection in a string array occupies one empty slot. Skip its contents without
+        // interpreting apostrophes inside plain scalars or delimiters inside quoted scalars.
+        static bool SkipTagManagerFlowCollection(string raw, ref int at)
+        {
+            var entries = new Stack<(char Close, bool ReadingKey)>();
+            bool scalarStart = true;
+            while (at < raw.Length)
+            {
+                char c = raw[at++];
+                switch (c)
+                {
+                    case '{':
+                    case '[':
+                        entries.Push(c == '{' ? ('}', true) : (']', false));
+                        scalarStart = true;
+                        break;
+                    case '}':
+                    case ']':
+                        if (entries.Pop().Close != c) return false;
+                        if (entries.Count == 0) return true;
+                        scalarStart = false;
+                        break;
+                    case ',':
+                    case ':' when entries.Peek().ReadingKey:
+                        var entry = entries.Pop();
+                        entries.Push((entry.Close, entry.Close == '}' && c == ','));
+                        scalarStart = true;
+                        break;
+                    case '\'' or '"' when scalarStart:
+                        int closing = ClosingQuote(raw, at, c);
+                        if (closing < 0) return false;
+                        at = closing + 1;
+                        scalarStart = false;
+                        break;
+                    case ' ' or '\t' or '\r' or '\n':
+                        break;
+                    default:
+                        scalarStart = false;
+                        break;
+                }
+            }
+            return false;
         }
 
         static void AddTagManagerFlowNames(YText list, string plain, bool keepInvalidSlot)
@@ -517,7 +572,7 @@ namespace Unbound.Runtime
             if (name.Length > 0) list.Items.Add(YText.Scalar(name.ToString()));
         }
 
-        static YText ReadTagManagerFlowMap(string raw, ref int at)
+        static YText ReadTagManagerFlowMap(string raw, ref int at, bool sortingCollection = false)
         {
             if (!TakeFlowDelimiter(raw, ref at, '{')) return null;
             var map = YText.Map();
@@ -525,7 +580,16 @@ namespace Unbound.Runtime
             {
                 var key = ReadTagManagerFlowScalar(raw, ref at, key: true);
                 if (key == null || !TakeFlowDelimiter(raw, ref at, ':')) return null;
-                var value = ReadTagManagerFlowScalar(raw, ref at, allowEmpty: true);
+                SkipFlowSpace(raw, ref at);
+                YText value;
+                if (sortingCollection && at < raw.Length && raw[at] == '{')
+                    value = ReadTagManagerFlowMap(raw, ref at);
+                else if (at < raw.Length && raw[at] is '{' or '[')
+                {
+                    if (!SkipTagManagerFlowCollection(raw, ref at)) return null;
+                    value = YText.Scalar("");
+                }
+                else value = ReadTagManagerFlowScalar(raw, ref at, allowEmpty: true);
                 if (value == null) return null;
                 map.Add(key.Text, value);
                 if (!TakeFlowDelimiter(raw, ref at, ','))
@@ -590,7 +654,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static YText ParseSeq(List<Line> lines, ref int at, int indent, bool tagManagerScalars)
+        static YText ParseSeq(List<Line> lines, ref int at, int indent, bool tagManagerScalars, bool sortingEntries = false)
         {
             var seq = YText.Seq();
             while (at < lines.Count && lines[at].Indent == indent && IsItem(lines[at].Text))
@@ -611,7 +675,7 @@ namespace Unbound.Runtime
                     seq.Items[seq.Items.Count - 1].Flow = seq.Items[seq.Items.Count - 1].Flow;
                     continue;
                 }
-                if (rest.Length > 0 && rest[0] != '{' && rest[0] != '[' && rest[0] != '"' && KeyEnd(rest) >= 0)
+                if (rest.Length > 0 && rest[0] != '{' && rest[0] != '[' && rest[0] != '"' && KeyEnd(rest, sortingEntries) >= 0)
                 {
                     seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest, tagManagerScalars));
                     continue;
