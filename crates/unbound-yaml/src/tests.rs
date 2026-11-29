@@ -657,14 +657,46 @@ fn tag_manager_generic_sequences_keep_their_flow_continuations() {
 
 #[test]
 fn tag_manager_compact_rendering_names_follow_the_value_column() {
-    for (tail, name, resumed_name, keeps_fields) in [
-        ("[First,\n    ]\n", Some("- [First, ]"), None, true),
-        ("[First,\n   ]\n", Some("- [First,"), None, false),
-        ("[First,\n]\n", Some("- [First,"), None, false),
-        ("First\n   Continued\n", Some("- First"), None, false),
-        ("First\n   - Next\n", Some("- First"), Some("Next"), true),
-        ("First\n    name: Next\n", None, None, true),
-    ] {
+    let cases: &[(&str, &[Option<&str>], bool)] = &[
+        (
+            "[First,\n    ]\n",
+            &[Some("- [First, ]"), Some("Tail")],
+            true,
+        ),
+        ("[First,\n   ]\n", &[Some("- [First,")], false),
+        ("[First,\n]\n", &[Some("- [First,")], false),
+        ("First\n   Continued\n", &[Some("- First")], false),
+        (
+            "First\n   - Next\n",
+            &[Some("- First"), Some("Next"), Some("Tail")],
+            true,
+        ),
+        ("First\n    name: Next\n", &[None, Some("Tail")], true),
+        ("First\n    - Nested: Value\n", &[None, Some("Tail")], true),
+        (
+            "First\n    | # Label: text\n      Body\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        (
+            "First\n    |\n      Body\n",
+            &[Some("- First | Body"), Some("Tail")],
+            true,
+        ),
+        (
+            "First  \n    Second  \n",
+            &[Some("- First   Second  "), Some("Tail")],
+            true,
+        ),
+        ("First\n  # comment\n  - After\n", &[Some("- First")], false),
+        ("First\n   \n    Second\n", &[Some("- First"), None], false),
+        (
+            "First\n    \n    Second\n",
+            &[Some("- First\nSecond"), Some("Tail")],
+            true,
+        ),
+    ];
+    for &(tail, names, keeps_fields) in cases {
         let text = format!(
             concat!(
                 "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
@@ -678,14 +710,8 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
             .get("m_RenderingLayers")
             .and_then(Value::as_seq)
             .unwrap();
-        assert_eq!(rendering[1].as_str(), name);
-        if let Some(resumed_name) = resumed_name {
-            assert_eq!(rendering[2].as_str(), Some(resumed_name));
-        }
-        assert_eq!(rendering.len(), 2 + usize::from(resumed_name.is_some()) + usize::from(keeps_fields));
-        if keeps_fields {
-            assert_eq!(rendering.last().and_then(Value::as_str), Some("Tail"));
-        }
+        let actual: Vec<_> = rendering[1..].iter().map(Value::as_str).collect();
+        assert_eq!(actual, names, "{tail:?}");
         assert_eq!(body.get("tags").is_some(), keeps_fields);
     }
 }
