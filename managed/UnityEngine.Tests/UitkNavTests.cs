@@ -307,6 +307,64 @@ namespace UnityEngine.Tests
                     GUI.color = savedColor;
                     UIElementsUtility.s_EndContainerCallback -= throwEnd;
                 }
+
+                // Exception inside FocusEvent callback during SyncPanelFocus must STILL pop container stack and restore Event.current/GUI.color
+                panel.focusController ??= new FocusController(new VisualElementFocusRing(panel.visualTree));
+                var focusThrower = new IMGUIContainer { name = "FocusThrower", focusable = true, focusOnlyIfHasFocusableControls = false };
+                panel.visualTree.Add(focusThrower);
+                Assert.NotNull(focusThrower.focusController);
+                EventCallback<FocusEvent> throwFocus = _ => throw new InvalidOperationException("boom-focus");
+                focusThrower.RegisterCallback(throwFocus);
+                try
+                {
+                    events.Clear();
+                    GUI.color = Color.red;
+                    Action takeKeyboard = () =>
+                    {
+                        int id = GUIUtility.GetControlID(FocusType.Keyboard);
+                        GUIUtility.keyboardControl = id;
+                    };
+                    var tie = Assert.Throws<TargetInvocationException>(() =>
+                        doOnGui.Invoke(focusThrower, new object[] { new Event { type = EventType.MouseDown }, Vector2.zero, new Rect(0, 0, 100, 100), false, new Rect(0, 0, 100, 100), takeKeyboard, true }));
+                    Assert.IsType<InvalidOperationException>(tie.InnerException);
+                    Assert.Equal("boom-focus", tie.InnerException.Message);
+                    Assert.Null(UIElementsUtility.GetCurrentIMGUIContainer());
+                    Assert.Contains("end:FocusThrower:cur=FocusThrower", events);
+                    Assert.Same(savedEvent, Event.current);
+                    Assert.Equal(Color.red, GUI.color);
+                }
+                finally
+                {
+                    GUI.color = savedColor;
+                    focusThrower.UnregisterCallback(throwFocus);
+                }
+
+                // LayoutFromContainer runs before s_EndContainerCallback so measured layout size is visible to end callbacks
+                var widthProp = typeof(IMGUIContainer).GetProperty("layoutMeasuredWidth", BindingFlags.Instance | BindingFlags.NonPublic);
+                var heightProp = typeof(IMGUIContainer).GetProperty("layoutMeasuredHeight", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.NotNull(widthProp);
+                Assert.NotNull(heightProp);
+                float measuredInEndW = -1f, measuredInEndH = -1f;
+                Action<IMGUIContainer> readLayout = c =>
+                {
+                    measuredInEndW = (float)widthProp.GetValue(c);
+                    measuredInEndH = (float)heightProp.GetValue(c);
+                };
+                UIElementsUtility.s_EndContainerCallback += readLayout;
+                try
+                {
+                    doOnGui.Invoke(outer, new object[]
+                    {
+                        new Event { type = EventType.Layout }, Vector2.zero, new Rect(0, 0, 200, 200), true, new Rect(0, 0, 200, 200),
+                        (Action)(() => GUILayout.Box("x", GUILayout.Width(100), GUILayout.Height(40))), false
+                    });
+                    Assert.True(measuredInEndW >= 100f, $"expected layoutMeasuredWidth >= 100 in s_EndContainerCallback, got {measuredInEndW}");
+                    Assert.True(measuredInEndH >= 40f, $"expected layoutMeasuredHeight >= 40 in s_EndContainerCallback, got {measuredInEndH}");
+                }
+                finally
+                {
+                    UIElementsUtility.s_EndContainerCallback -= readLayout;
+                }
             }
             finally
             {
