@@ -227,20 +227,18 @@ impl<'a> Parser<'a> {
             let content = line.text[1..].trim_start_matches(' ');
             let column = indent + (line.text.len() - content.len());
             if content.starts_with(['|', '>'])
-                && let Some(header) = self
+                && let Some((mut slots, terminal)) = self
                     .tag_manager_lines
                     .as_ref()
-                    .map(|physical| &physical[self.pos][column..])
-                    .filter(|header| header.contains(":\t"))
+                    .and_then(|physical| tabbed_block_header(&physical[self.pos][column..]))
             {
-                let slots = header
-                    .as_bytes()
-                    .windows(2)
-                    .filter(|pair| pair[0] == b':' && matches!(pair[1], b' ' | b'\t'))
-                    .count();
                 self.pos += 1;
-                let blank_slot = usize::from(self.discard_tabbed_block_body(indent));
-                items.extend(std::iter::repeat_n(Value::Null, slots + blank_slot));
+                if terminal {
+                    self.discard_body_lines(1);
+                } else {
+                    slots += usize::from(self.discard_tabbed_block_body(indent));
+                }
+                items.extend(std::iter::repeat_n(Value::Null, slots));
                 continue;
             }
             let item = if content.is_empty() {
@@ -288,22 +286,28 @@ impl<'a> Parser<'a> {
     // Return whether a shallow whitespace boundary contributes an additional empty slot.
     fn discard_tabbed_block_body(&mut self, indent: usize) -> bool {
         let physical = self.tag_manager_lines.as_ref().unwrap();
+        let mut body_indent = None;
         while let Some(next) = self.lines.get(self.pos) {
-            if next.indent > indent {
+            let raw = physical[self.pos];
+            if next.indent > indent && body_indent.is_none_or(|body| next.indent >= body) {
+                if !next.is_blank() {
+                    body_indent.get_or_insert(next.indent);
+                }
                 self.pos += 1;
                 continue;
             }
-            let raw = physical[self.pos];
-            if raw.is_empty() && self.pos + 1 == physical.len() {
-                break; // The final newline does not open a blank line.
+            if next.indent <= indent
+                && !next.is_blank()
+                && !next.text.trim_start_matches([' ', '\t']).starts_with('#')
+                && (next.is_document_marker()
+                    || next.is_seq_item()
+                    || starts_block_map(next.text, true))
+            {
+                return false;
             }
-            let whitespace = raw.trim_matches([' ', '\t']).is_empty();
-            if next.comment || whitespace {
-                let blank_slot = whitespace && !raw.contains('\t');
-                self.discard_body_lines(1);
-                return blank_slot;
-            }
-            break;
+            let blank_slot = self.pos + 1 < physical.len() && raw.bytes().all(|b| b == b' ');
+            self.discard_body_lines(1);
+            return blank_slot;
         }
         false
     }
@@ -530,6 +534,38 @@ fn split_key(text: &str, tab_separator: bool) -> Option<(String, &str)> {
         i += 1;
     }
     None
+}
+
+// Count structural delimiters in a tabbed block header and detect an absent final value.
+fn tabbed_block_header(header: &str) -> Option<(usize, bool)> {
+    if !header.contains(":\t") {
+        return None;
+    }
+    let bytes = header.as_bytes();
+    let mut at = 0;
+    let mut slots = 0;
+    let mut has_tab = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        at += 1;
+        if byte != b':' || bytes.get(at).is_some_and(|next| !matches!(next, b' ' | b'\t')) {
+            continue;
+        }
+        slots += 1;
+        has_tab |= bytes.get(at) == Some(&b'\t');
+        while bytes.get(at).is_some_and(|next| matches!(next, b' ' | b'\t')) {
+            at += 1;
+        }
+        match bytes.get(at).copied() {
+            None => return has_tab.then_some((slots, true)),
+            Some(quote @ (b'\'' | b'"')) => match read_quoted(header, at, quote, true) {
+                Ok((_, end)) => at = end,
+                Err(_) => break,
+            },
+            _ => {}
+        }
+    }
+    has_tab.then_some((slots, false))
 }
 
 fn starts_block_map(content: &str, tab_separator: bool) -> bool {
