@@ -1015,6 +1015,14 @@ pub fn storage(
         {
             return unsupported("automatic ETC_RGB4 textures whose sides are not powers of two");
         }
+        // Uncompressible-size fallback formats for explicit EAC_R, EAC_RG and ETC2_RGBA1 are
+        // unmeasured in Unity 6000.0.71f1; stay loudly unsupported instead of guessing RGB24/RGBA32.
+        if s.explicit_format.is_some() && (format.is_eac() || format == BlockFormat::Etc2Rgba1) {
+            return unsupported(&format!(
+                "uncompressible size {}x{} for explicit {format:?}",
+                texture.width, texture.height
+            ));
+        }
         return Storage::Uncompressed;
     }
     if wants_crunch {
@@ -1255,7 +1263,8 @@ impl ImportedTexture {
             && (self.settings.compressed_fallback_alpha == Some(false)
                 || (self.settings.format_alpha == Some(false)
                     && self.settings.explicit_format.is_some_and(|f| {
-                        BlockFormat::from_unity_format(f as i32).is_some_and(BlockFormat::is_etc)
+                        BlockFormat::from_unity_format(f as i32)
+                            .is_some_and(|b| b.is_etc() && !b.is_eac())
                             || matches!(
                                 crunch::CrunchFormat::from_unity(f as i32),
                                 Some(crunch::CrunchFormat::Dxt1 | crunch::CrunchFormat::Etc1)
@@ -1453,6 +1462,7 @@ impl TextureImporter {
             None
         };
         settings.rgbm_encoding = self.project.encoders.measured_import_encoders
+            && !self.before_compression
             && self.build_target == "Android"
             && settings.shape == TextureShape::Texture2D
             && settings.texture_type == TextureType::Default

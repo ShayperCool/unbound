@@ -1578,8 +1578,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
                 eac16: bool,
             }
             let r: Request = serde_json::from_str(request)?;
-            // ETC2 RGBA1, signed EAC and PVRTC, which only layered textures keep as blocks:
-            // RGBA8, or signed EAC's snorm channels (with `eac16`) for the renderer.
+            // Signed EAC and PVRTC, which only layered textures keep as blocks: RGBA8, or signed
+            // EAC's snorm channels (with `eac16`) for the renderer.
             if unbound_assets::texture::layered::is_layered_block_format(r.format) {
                 use unbound_assets::texture::layered;
                 let blocks = crate::fonts::decode_base64(&r.data).context("data is not base64")?;

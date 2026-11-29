@@ -2194,7 +2194,36 @@ fn android_uncompressed_automatic_hdr_uses_rgbm_and_eac_checks_default_format() 
         importer.project.encoders = Default::default();
         let unmeasured = importer.import(&source, &bytes, &meta).unwrap();
         assert_eq!(unmeasured.format, TextureFormat::Rgba32F);
+        // OnPostprocessTexture pre-compression reads preserve float radiance instead of RGBM bytes.
+        importer.project.encoders = unbound_compat::TextureCompressionRules::for_version(
+            unbound_compat::UnityVersion::new(6000, 0, 71),
+        );
+        importer.before_compression = true;
+        let before = importer.import(&source, &bytes, &meta).unwrap();
+        assert_eq!(before.format, TextureFormat::Rgba32F);
     }
+    // Explicit RGBAFloat HDR stays float even with before_compression: true on Android.
+    let explicit_hdr = probe.join("Assets/Textures/HdrRGBAFloat.exr");
+    let explicit_bytes = std::fs::read(&explicit_hdr).unwrap();
+    let explicit_meta = unbound_yaml::parse_value(
+        &std::fs::read_to_string(explicit_hdr.with_extension("exr.meta")).unwrap(),
+    )
+    .unwrap();
+    let before_explicit = TextureImporter {
+        build_target: "Android".into(),
+        gamma: true,
+        before_compression: true,
+        project: ProjectCompression {
+            encoders: unbound_compat::TextureCompressionRules::for_version(
+                unbound_compat::UnityVersion::new(6000, 0, 71),
+            ),
+            ..ProjectCompression::default()
+        },
+        ..TextureImporter::default()
+    }
+    .import(&explicit_hdr, &explicit_bytes, &explicit_meta)
+    .unwrap();
+    assert_eq!(before_explicit.format, TextureFormat::Rgba32F);
 
     // Unknown Android default compression format stays loudly unsupported for SingleChannel red.
     let img = png(8, 8, |x, y| [(x * 20) as u8, (y * 20) as u8, 0, 255]);
@@ -2214,7 +2243,8 @@ fn android_uncompressed_automatic_hdr_uses_rgbm_and_eac_checks_default_format() 
         .unwrap();
     assert!(tex.blocks.is_none() && tex.approximation.is_some());
 
-    // Mipless multiple-of-4 NPOT compresses for EAC_R, EAC_RG and ETC2_RGBA1; mipmapped stays uncompressed.
+    // Mipless multiple-of-4 NPOT compresses for explicit EAC_R, EAC_RG and ETC2_RGBA1; mipmapped
+    // stays loudly unsupported (unmeasured fallback) rather than silently reporting RGB24.
     let npot = png(20, 12, |x, y| {
         [
             (x * 11) as u8,
@@ -2243,10 +2273,28 @@ fn android_uncompressed_automatic_hdr_uses_rgbm_and_eac_checks_default_format() 
             if enable_mips == 0 {
                 assert_eq!(tex.blocks.as_ref().map(|b| b.format), Some(want));
             } else {
-                assert!(tex.blocks.is_none() && tex.uncompressed);
+                assert!(
+                    tex.blocks.is_none()
+                        && !tex.uncompressed
+                        && tex.approximation.is_some()
+                        && tex.reported_format().is_none(),
+                    "format {fmt_num} mipmapped NPOT: uncompressed={} reported={:?}",
+                    tex.uncompressed,
+                    tex.reported_format()
+                );
             }
         }
     }
+    // Automatic SingleChannel red at mipmapped NPOT falls back to R8 with GpuChannel::Red.
+    let auto_sc = TextureImporter {
+        build_target: "Android".into(),
+        ..TextureImporter::default()
+    }
+    .import(Path::new("Assets/npot_sc.png"), &npot, &meta)
+    .unwrap();
+    assert!(auto_sc.blocks.is_none() && auto_sc.uncompressed);
+    assert_eq!(auto_sc.reported_format(), Some(unity_format::R8));
+    assert_eq!(auto_sc.gpu_channel(), Some(GpuChannel::Red));
 }
 
 #[test]
