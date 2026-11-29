@@ -16,6 +16,13 @@ public class PlainHelpScript : MonoBehaviour { }
 
 public class PlainHelpSO : ScriptableObject { }
 
+public class DerivedRenderPipelineAsset : UnityEngine.Rendering.RenderPipelineAsset
+{
+    protected override UnityEngine.Rendering.RenderPipeline CreatePipeline() => null;
+}
+
+public class DerivedStyleSheet : UnityEngine.UIElements.StyleSheet { }
+
 public class DestroyCheckSO : ScriptableObject
 {
     public bool InOnDisable;
@@ -323,6 +330,17 @@ public static class EditorHelpUnsupportedProbe
             ("comp", typeof(Component)),
             ("beh", typeof(Behaviour)),
             ("so", typeof(ScriptableObject)),
+            ("guiskin", typeof(GUISkin)),
+            ("uidocument", typeof(UnityEngine.UIElements.UIDocument)),
+            ("stylesheet", typeof(UnityEngine.UIElements.StyleSheet)),
+            ("themestylesheet", typeof(UnityEngine.UIElements.ThemeStyleSheet)),
+            ("derived_stylesheet", typeof(DerivedStyleSheet)),
+            ("vta", typeof(UnityEngine.UIElements.VisualTreeAsset)),
+            ("panelsettings", typeof(UnityEngine.UIElements.PanelSettings)),
+            ("buildprofile", typeof(UnityEditor.Build.Profile.BuildProfile)),
+            ("scriptablewizard", typeof(ScriptableWizard)),
+            ("rpasset", typeof(UnityEngine.Rendering.RenderPipelineAsset)),
+            ("derived_rpasset", typeof(DerivedRenderPipelineAsset)),
             ("material", typeof(Material)),
             ("audioclip", typeof(AudioClip)),
             ("default_asset", typeof(DefaultAsset)),

@@ -36,6 +36,11 @@ namespace UnityEngine.Tests
         sealed class PlainScriptAsset : ScriptableObject { }
         sealed class DerivedImage : UnityEngine.UI.Image { }
         sealed class DerivedSignal : UnityEngine.Timeline.SignalAsset { }
+        sealed class DerivedStyleSheet : UnityEngine.UIElements.StyleSheet { }
+        sealed class DerivedRenderPipelineAsset : UnityEngine.Rendering.RenderPipelineAsset
+        {
+            protected override UnityEngine.Rendering.RenderPipeline CreatePipeline() => null;
+        }
 
         sealed class DestroyCallbackAsset : ScriptableObject
         {
@@ -246,6 +251,31 @@ namespace UnityEngine.Tests
                 Help.ShowHelpPage("file:///unity/Manual/Page.html#top");
                 Assert.Equal($"file://{localPage}#top", WaitNext(7));
                 Assert.Equal(8, File.ReadAllLines(logPath).Length);
+
+                // 6. EditorGUI.DrawHelpButton click path (MouseDown + MouseUp on the header help button:
+                //    DrawPresetButton takes [200, 216] for a Component, placing DrawHelpButton at [180, 196]).
+                var headerRect = new Rect(200, 0, 16, 16);
+                var clickPos = new Vector2(188, 8);
+                GUIUtility.hotControl = 0;
+                GUIUtility.keyboardControl = 0;
+                void SendHeaderEvent(EventType type)
+                {
+                    var prev = Event.current;
+                    Event.current = new Event { type = type, mousePosition = clickPos, button = 0, clickCount = 1 };
+                    GUIUtility.BeginGUI(0, 777, 0);
+                    try { EditorGUIUtility.DrawEditorHeaderItems(headerRect, new Object[] { custom }, 4); }
+                    finally
+                    {
+                        GUIUtility.EndGUI(0);
+                        Event.current = prev;
+                    }
+                }
+                SendHeaderEvent(EventType.MouseDown);
+                SendHeaderEvent(EventType.MouseUp);
+                GUIUtility.hotControl = 0;
+                GUIUtility.keyboardControl = 0;
+                Assert.Equal("https://example.com/unit-test-help", WaitNext(8));
+                Assert.Equal(9, File.ReadAllLines(logPath).Length);
             }
             finally
             {
@@ -407,11 +437,34 @@ namespace UnityEngine.Tests
             Assert.Same(camIcon, AssetPreview.GetMiniTypeThumbnailFromType(typeof(Camera)));
             Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(typeof(Transform)));
 
-            // Non-engine scripts (even in UnityEngine.UI / UnityEngine.Timeline namespaces) fall back to DefaultAsset Icon.
+            // Built-in concrete ScriptableObject/MonoBehaviour classes use their own icon.
+            foreach (var (engineType, expectedFragment) in new (Type, string)[]
+            {
+                (typeof(GUISkin), "GUISkin Icon"),
+                (typeof(UnityEngine.UIElements.UIDocument), "UIDocument Icon"),
+                (typeof(UnityEngine.UIElements.StyleSheet), "StyleSheet Icon"),
+                (typeof(UnityEngine.UIElements.ThemeStyleSheet), "ThemeStyleSheet Icon"),
+                (typeof(UnityEngine.UIElements.VisualTreeAsset), "VisualTreeAsset Icon"),
+                (typeof(UnityEngine.UIElements.PanelSettings), "PanelSettings Icon"),
+                (typeof(UnityEditor.Build.Profile.BuildProfile), "BuildProfile Icon"),
+            })
+            {
+                var icon = AssetPreview.GetMiniTypeThumbnail(engineType);
+                Assert.NotNull(icon);
+                Assert.Contains(expectedFragment, icon.name);
+                Assert.Same(icon, AssetPreview.GetMiniTypeThumbnailFromType(engineType));
+            }
+
+            // Abstract engine SOs, engine SOs without icons, and non-engine scripts (even
+            // subclassing StyleSheet/RenderPipelineAsset or in UnityEngine.UI/Timeline) fall back to DefaultAsset Icon.
             foreach (var scriptType in new[]
             {
                 typeof(ScriptableObject),
                 typeof(MonoBehaviour),
+                typeof(ScriptableWizard),
+                typeof(UnityEngine.Rendering.RenderPipelineAsset),
+                typeof(DerivedRenderPipelineAsset),
+                typeof(DerivedStyleSheet),
                 typeof(PlainScriptBehaviour),
                 typeof(PlainScriptAsset),
                 typeof(UnityEngine.UI.Image),
@@ -425,6 +478,9 @@ namespace UnityEngine.Tests
                 Assert.Contains("DefaultAsset Icon", icon.name);
                 Assert.Same(icon, AssetPreview.GetMiniTypeThumbnailFromType(scriptType));
             }
+
+            AssetPreview.ClearTypeThumbnailCache();
+            Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(typeof(Camera)));
         }
 
         [Fact]
