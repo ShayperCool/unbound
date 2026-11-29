@@ -199,14 +199,19 @@ namespace Unbound.Runtime
             foreach (var raw in text.Split('\n'))
             {
                 if (!tagManagerScalars && Continues(lines, raw, ref quote)) continue;
-                if (raw.StartsWith("%", StringComparison.Ordinal)) continue;
-                if (raw.StartsWith("--- ", StringComparison.Ordinal))
+                // TagManager has one settings document. Its quoted values can span
+                // physical lines starting with a directive or document prefix.
+                if (!tagManagerScalars || current == null)
                 {
-                    Flush();
-                    emptyLines = 0;
-                    current = new YTextDocument { Header = raw };
-                    ParseHeader(raw, current);
-                    continue;
+                    if (raw.StartsWith("%", StringComparison.Ordinal)) continue;
+                    if (raw.StartsWith("--- ", StringComparison.Ordinal))
+                    {
+                        Flush();
+                        emptyLines = 0;
+                        current = new YTextDocument { Header = raw };
+                        ParseHeader(raw, current);
+                        continue;
+                    }
                 }
                 if (current == null) continue;
                 if (!tagManagerScalars) Add(lines, raw, ref quote);

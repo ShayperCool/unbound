@@ -37,7 +37,8 @@ fn parse_documents_with(text: &str, tag_manager_strings: bool) -> Result<Vec<Doc
     let mut line = 0;
     let mut header: Option<(&str, usize, usize)> = None;
     for raw in text.split_inclusive('\n') {
-        if raw.starts_with("--- ") {
+        // The TagManager settings document can contain quoted text that looks like a header.
+        if raw.starts_with("--- ") && (!tag_manager_strings || header.is_none()) {
             if let Some((h, start, first_line)) = header {
                 chunks.push((h, &text[start..offset], first_line));
             }
