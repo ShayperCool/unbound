@@ -472,6 +472,10 @@ namespace UnityEngine
         public static bool supportsGeometryShaders { get { if (Device.EditorGeometryShaders) Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsGeometryShaders", "answers false, what Unbound's renderer does (the Editor answers true): games take their fallback path"); return false; } }
         public static bool supportsTessellationShaders { get { Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsTessellationShaders", "answers false, what Unbound's renderer does (the Editor answers true): games take their fallback path"); return false; } }
         public static bool supportsConservativeRaster { get { if (Device.EditorConservativeRaster) Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsConservativeRaster", "answers false, what Unbound's renderer does (the Editor answers true): games take their fallback path"); return false; } }
+        /// <summary>False on OpenGL Core and Metal (matches tests/projects/urp device-opengl.jsonl,
+        /// device-metal.jsonl, and tests/projects/graphicscore si.gpuRecorder); on Vulkan the Editor
+        /// answers true while Unbound's renderer has no GPU recorder, so it warns and answers false.</summary>
+        public static bool supportsGpuRecorder { get { if (Device.EditorGpuRecorder) Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsGpuRecorder", "answers false, what Unbound's renderer does (the Vulkan Editor answers true): games take their fallback path"); return false; } }
         [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe (the Editor's OpenGLCore device)")]
         public static bool supportsMultiview => false;
         [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe; indirect draws run (Graphics.DrawMeshInstancedIndirect, DrawProceduralIndirect)")]

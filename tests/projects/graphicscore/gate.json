@@ -1,0 +1,19 @@
+{
+  "commands": [
+    "python3 tests/projects/graphicscore/run.py gate"
+  ],
+  "summary": "graphicscore.*: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/ShaderUtil.cs",
+    "managed/UnityEngine/Editor/LightingDataAsset.cs",
+    "managed/UnityEngine/Editor/Lightmapping.cs",
+    "managed/UnityEngine/Core/SceneManagement.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Graphics/Lighting.cs",
+    "managed/UnityEngine/Platform/SystemInfo.cs",
+    "managed/UnityEngine/Runtime/GraphicsDeviceProfile.cs",
+    "managed/UnityEngine/Core/Device.cs",
+    "crates/unbound-runtime/src/config.rs",
+    "tests/projects/graphicscore/"
+  ]
+}

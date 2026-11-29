@@ -168,6 +168,7 @@ public sealed class RenderPipelineConfig
     /// render with.</summary>
     public int DefaultRenderingPath { get; set; } = 1;
     public List<QualityLevelConfig> QualityLevels { get; set; } = new();
+    public List<AllQualityLevelConfig> AllQualityLevels { get; set; } = new();
     public int CurrentQuality { get; set; }
     public Dictionary<string, AssetRefConfig?> GlobalSettings { get; set; } = new();
 }
@@ -177,6 +178,13 @@ public sealed class QualityLevelConfig
     public string Name { get; set; } = "";
     public AssetRefConfig? Pipeline { get; set; }
     public Dictionary<string, JsonElement> Settings { get; set; } = new();
+}
+
+public sealed class AllQualityLevelConfig
+{
+    public string Name { get; set; } = "";
+    public AssetRefConfig? Pipeline { get; set; }
+    public List<string> ExcludedTargetPlatforms { get; set; } = new();
 }
 
 public sealed class AssetRefConfig
@@ -507,6 +515,11 @@ public static unsafe class Game
             QualitySettings.Internal_SetNames(rp.QualityLevels.ConvertAll(l => l.Name).ToArray());
             QualitySettings.s_LevelSettings = rp.QualityLevels.ConvertAll(l => l.Settings);
             QualitySettings.SetQualityLevel(rp.CurrentQuality);
+        }
+        if (rp.AllQualityLevels.Count > 0)
+        {
+            QualitySettings.Internal_SetAllLevels(rp.AllQualityLevels.ConvertAll(l =>
+                (l.Name, Ref(l.Pipeline), l.ExcludedTargetPlatforms.ToArray())));
         }
     }
 

@@ -108,6 +108,7 @@ namespace Unbound.Runtime
         /// Editor answers true).</summary>
         internal bool EditorGeometryShaders { get; init; } = true;
         internal bool EditorConservativeRaster { get; init; } = true;
+        internal bool EditorGpuRecorder { get; init; }
         internal bool HiddenSurfaceRemovalOnGPU { get; init; }
         /// <summary>The Editor's device scales buffers dynamically (Metal and Vulkan: SystemInfo
         /// answers true, a camera keeps allowDynamicResolution, ScalableBufferManager.ResizeBuffers
@@ -334,6 +335,7 @@ namespace Unbound.Runtime
             // for compute shaders.
             Compressed3DTextures = true,
             EditorDynamicResolution = true,
+            EditorGpuRecorder = true,
             DynamicResolutionMeasured = true,
             MaxTiledPixelStorage = 32,
             TiledStorageMeasured = true,

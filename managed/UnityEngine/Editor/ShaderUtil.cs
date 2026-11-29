@@ -45,6 +45,24 @@ namespace UnityEditor
         [Unbound.EditorFaithful("true on the measured Linux GPU Editor (tests/projects/smallstubs shader.hardwareSupportsRectRenderTexture); the macOS Metal Editor's answer is unmeasured")]
         public static bool hardwareSupportsRectRenderTexture => true;
 
+        [Unbound.EditorFaithful("true on the measured Linux GPU Editor (tests/projects/graphicscore su.npot.val); follows SystemInfo.npotSupport")]
+        internal static bool hardwareSupportsFullNPOT => SystemInfo.npotSupport == NPOTSupport.Full;
+
+        static bool s_AllowAsyncCompilation;
+
+        /// <summary>Whether the Editor compiles shaders asynchronously (matches default false and
+        /// round-trip in tests/projects/graphicscore su.async.*); Unbound compiles shaders synchronously
+        /// on demand.</summary>
+        public static bool allowAsyncCompilation
+        {
+            get => s_AllowAsyncCompilation;
+            set
+            {
+                if (value) Stubs.Ignored("UnityEditor.ShaderUtil.allowAsyncCompilation", "async shader compilation is not simulated: Unbound compiles shaders synchronously on demand");
+                s_AllowAsyncCompilation = value;
+            }
+        }
+
         /// <summary>Changes nothing Unbound answers: a pass compiled through CompilePass stays
         /// compiled (IsPassCompiled true after it); no shader: ArgumentNullException (matches the
         /// Unity 6000.0.71f1 Editor, tests/projects/smallstubs shader.clearCachedData*).</summary>

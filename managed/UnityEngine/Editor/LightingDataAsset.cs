@@ -14,19 +14,26 @@ namespace UnityEditor
         const string BuiltinName = "LightingData";
         /// <summary>The GUID of the built-in extra resources, where the built-in one is.</summary>
         const string BuiltinExtraGuid = "0000000000000000f000000000000000";
+        /// <summary>The serialized reference for the built-in Lighting Data asset (matches
+        /// defaults.unity and tests/projects/graphicscore lm.init.b).</summary>
+        internal static readonly ObjectRef BuiltinDefault = new ObjectRef(20201, BuiltinExtraGuid, 0);
 
         static readonly Dictionary<(string Guid, long FileId), LightingDataAsset> s_Assets = new Dictionary<(string, long), LightingDataAsset>();
 
-        LightingDataAsset(string name, string projectGuid)
+        LightingDataAsset(string name, string projectGuid, ObjectRef reference)
         {
             IsPersistentAsset = true;
             m_Name = name;
             ProjectGuid = projectGuid;
+            Reference = reference;
         }
 
         /// <summary>The GUID of the project asset this object is the main object of (the path
         /// AssetDatabase.GetAssetPath answers); null for the built-in one.</summary>
         internal string ProjectGuid { get; }
+
+        /// <summary>The serialized reference identifying this lighting data asset.</summary>
+        internal ObjectRef Reference { get; }
 
         /// <summary>The object of a scene's m_LightingDataAsset reference; null for none.</summary>
         internal static LightingDataAsset Of(ObjectRef reference)
@@ -39,7 +46,7 @@ namespace UnityEditor
             if (path != null && path.Length == 0) return null;
             string name = path == null ? BuiltinName : System.IO.Path.GetFileNameWithoutExtension(path);
             using (ObjectRegistry.AsAssets())
-                asset = new LightingDataAsset(name, path == null ? null : reference.Guid);
+                asset = new LightingDataAsset(name, path == null ? null : reference.Guid, reference);
             s_Assets[key] = asset;
             return asset;
         }

@@ -959,7 +959,7 @@ namespace UnityEngine
 
         /// <summary>The built-in lighting data (the default sky's ambient probe and reflection)
         /// that scenes made in this release point at.</summary>
-        static readonly ObjectRef s_BuiltinLightingData = new ObjectRef(20201, BuiltinExtra, 0);
+        static readonly ObjectRef s_BuiltinLightingData = UnityEditor.LightingDataAsset.BuiltinDefault;
         const string BuiltinExtra = "0000000000000000f000000000000000";
         /// <summary>The built-in default skybox material.</summary>
         const long DefaultSkyboxFileId = 10304;
