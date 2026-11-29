@@ -31,10 +31,21 @@ namespace UnityEditor
                 if (s_Values != null) return s_Values;
                 s_Values = new Dictionary<string, string>();
                 s_Own = new Dictionary<string, string>();
+                s_PrivateKeys.Clear();
                 try
                 {
-                    foreach (var pair in ConfigValues.Read(UnityFile)) s_Values[pair.Key] = pair.Value;
-                    foreach (var pair in ConfigValues.Read(OwnFile)) s_Values[pair.Key] = s_Own[pair.Key] = pair.Value;
+                    foreach (var pair in ConfigValues.ReadWithFlags(UnityFile))
+                    {
+                        s_Values[pair.Key] = pair.Value.Value;
+                        if ((pair.Value.Flags & 1) != 0) s_PrivateKeys.Add(pair.Key);
+                        else s_PrivateKeys.Remove(pair.Key);
+                    }
+                    foreach (var pair in ConfigValues.ReadWithFlags(OwnFile))
+                    {
+                        s_Values[pair.Key] = s_Own[pair.Key] = pair.Value.Value;
+                        if ((pair.Value.Flags & 1) != 0) s_PrivateKeys.Add(pair.Key);
+                        else s_PrivateKeys.Remove(pair.Key);
+                    }
                 }
                 catch (Exception e)
                 {
@@ -117,7 +128,7 @@ namespace UnityEditor
             s_Own[name] = value;
             try
             {
-                ConfigValues.Write(OwnFile, s_Own);
+                ConfigValues.Write(OwnFile, s_Own, s_PrivateKeys);
             }
             catch (Exception e)
             {
@@ -136,7 +147,7 @@ namespace UnityEditor
             s_Own[name] = value;
             try
             {
-                ConfigValues.Write(OwnFile, s_Own);
+                ConfigValues.Write(OwnFile, s_Own, s_PrivateKeys);
             }
             catch (Exception e)
             {
@@ -144,6 +155,9 @@ namespace UnityEditor
             }
         }
 
+        /// <summary>Resets in-memory config values and user settings to Unity 6000.0.71f1's built-in
+        /// defaults without rewriting the on-disk asset (measured on Unity 6000.0.71f1,
+        /// tests/projects/editoruserbuildsettings eus.softReset.*).</summary>
         internal static void SoftReset()
         {
             if (!CheckUserSettingsMeasured("UnityEditor.EditorUserSettings.SoftReset")) return;
@@ -152,8 +166,18 @@ namespace UnityEditor
             s_PrivateKeys.Clear();
             s_ScalarsUnityFile = UnityFile;
             s_Scalars.Clear();
+            ResetImportWorkerSettingsToDefaults();
+        }
+
+        internal static void ResetCacheForTests()
+        {
+            s_Values = null;
+            s_Own = null;
+            s_PrivateKeys.Clear();
+            s_ScalarsUnityFile = null;
+            s_Scalars.Clear();
             s_WorkOffline = false;
-            ResetImportWorkerSettings();
+            ClearImportWorkerSettingsCache();
         }
 
         public static bool AutomaticAdd
@@ -293,6 +317,13 @@ namespace Unbound.Runtime
         internal static Dictionary<string, string> Read(string path)
         {
             var values = new Dictionary<string, string>();
+            foreach (var pair in ReadWithFlags(path)) values[pair.Key] = pair.Value.Value;
+            return values;
+        }
+
+        internal static Dictionary<string, (string Value, int Flags)> ReadWithFlags(string path)
+        {
+            var values = new Dictionary<string, (string, int)>();
             if (!File.Exists(path)) return values;
             foreach (var doc in UnityYamlText.Parse(File.ReadAllText(path)))
             {
@@ -302,13 +333,16 @@ namespace Unbound.Runtime
                 {
                     var value = settings.Values[i].Get("value");
                     var text = value == null ? null : Decode(value.Text);
-                    if (text != null) values[settings.Keys[i]] = text;
+                    if (text == null) continue;
+                    var flagsNode = settings.Values[i].Get("flags");
+                    int flags = flagsNode != null && int.TryParse(flagsNode.Text.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsed) ? parsed : 0;
+                    values[settings.Keys[i]] = (text, flags);
                 }
             }
             return values;
         }
 
-        internal static void Write(string path, Dictionary<string, string> values)
+        internal static void Write(string path, Dictionary<string, string> values, HashSet<string> privateKeys = null)
         {
             var settings = YText.Map();
             var names = new List<string>(values.Keys);
@@ -317,7 +351,7 @@ namespace Unbound.Runtime
             {
                 var entry = YText.Map();
                 entry.Add("value", YText.Scalar(Encode(values[name])));
-                entry.Add("flags", YText.Scalar("0"));
+                entry.Add("flags", YText.Scalar(privateKeys != null && privateKeys.Contains(name) ? "1" : "0"));
                 settings.Add(name, entry);
             }
             var body = YText.Map();

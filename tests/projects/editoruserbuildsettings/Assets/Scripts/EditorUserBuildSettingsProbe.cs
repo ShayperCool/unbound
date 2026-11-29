@@ -84,8 +84,19 @@ public static class EditorUserBuildSettingsProbe
                 Row("bp.byName." + tag, getTargetByName.Invoke(null, new object[] { name }));
         }
 
-        foreach (var s in new[] { "", "Unknown", "win64", "WIN64", "StandaloneWindows64", "Android", "android", "iOS", "iPhone", "WebGL", "Linux64", "OSXUniversal" })
+        foreach (var s in new[]
+        {
+            "", "Unknown", "win64", "WIN64", "StandaloneWindows64", "Android", "android", "iOS", "iPhone",
+            "WebGL", "Linux64", "OSXUniversal",
+            "standaloneosx", "osxintel64", "osxarm64", "osx",
+            "standalonewindows", "standalonelinux64",
+            "wsaplayer", "wsa", "metro",
+            "linuxheadlesssimulation", "gamecorexboxseries",
+            "Server"
+        })
             Row("bp.byNameStr." + (s == "" ? "empty" : s), getTargetByName.Invoke(null, new object[] { s }));
+        var expectedHostTarget = Application.platform == RuntimePlatform.OSXEditor ? BuildTarget.StandaloneOSX : BuildTarget.StandaloneLinux64;
+        Row("bp.byNameStr.Standalone_isHost", (BuildTarget)getTargetByName.Invoke(null, new object[] { "Standalone" }) == expectedHostTarget);
         Row("bp.byNameStr.null", CatchTypeOnly(() => getTargetByName.Invoke(null, new object[] { null })));
 
         var groups = new BuildTargetGroup[]
@@ -118,7 +129,14 @@ public static class EditorUserBuildSettingsProbe
             Row("bp.grpDisplay." + tag, getGroupDisplay.Invoke(null, new object[] { g }));
         }
 
-        foreach (var s in new[] { "", "Unknown", "Standalone", "standalone", "iOS", "iPhone", "Android", "WebGL", "WSA", "Metro", "Windows Store Apps", "PS4", "PS5", "XboxOne", "tvOS", "Switch", "Nintendo Switch", "LinuxHeadlessSimulation", "CloudRendering", "GameCoreXboxSeries", "GameCoreScarlett", "GameCoreXboxOne", "EmbeddedLinux", "QNX", "VisionOS", "Switch2", "Kepler" })
+        foreach (var s in new[]
+        {
+            "", "Unknown", "Standalone", "standalone", "Server", "iOS", "iPhone", "Android", "WebGL",
+            "WSA", "Metro", "Windows Store Apps", "WindowsStoreApps",
+            "PS4", "PS5", "XboxOne", "tvOS", "Switch", "Nintendo Switch",
+            "LinuxHeadlessSimulation", "CloudRendering", "GameCoreXboxSeries", "GameCoreScarlett",
+            "GameCoreXboxOne", "EmbeddedLinux", "QNX", "VisionOS", "Switch2", "Nintendo Switch 2", "Kepler"
+        })
             Row("bp.grpByName." + (s == "" ? "empty" : s.Replace(' ', '_')), getGroupByName.Invoke(null, new object[] { s }));
         Row("bp.grpByName.null", CatchTypeOnly(() => getGroupByName.Invoke(null, new object[] { null })));
 
@@ -213,6 +231,8 @@ public static class EditorUserBuildSettingsProbe
             EditorUserBuildSettings.SetPlatformSettings("Win64", "Architecture", "arm64");
             EditorUserBuildSettings.selectedStandaloneTarget = BuildTarget.StandaloneWindows64;
             Row("eubs.selStandalone.win64KeepArm64", EditorUserBuildSettings.GetPlatformSettings("Win64", "Architecture"));
+            EditorUserBuildSettings.selectedStandaloneTarget = BuildTarget.Android;
+            Row("eubs.selStandalone.android", EditorUserBuildSettings.selectedStandaloneTarget);
         }
         finally
         {
@@ -229,15 +249,48 @@ public static class EditorUserBuildSettingsProbe
         Row("eubs.subtarget.sel_win64_init", getSelSub.Invoke(null, new object[] { BuildTarget.StandaloneWindows64 }));
         Row("eubs.subtarget.act_win64_init", getActSub.Invoke(null, new object[] { BuildTarget.StandaloneWindows64 }));
         Row("eubs.subtarget.sel_android_init", getSelSub.Invoke(null, new object[] { BuildTarget.Android }));
+        Row("eubs.subtarget.act_android_init", getActSub.Invoke(null, new object[] { BuildTarget.Android }));
+        Row("eubs.subtarget.act_ps4_init", getActSub.Invoke(null, new object[] { BuildTarget.PS4 }));
         Row("eubs.subtarget.selStandaloneSub_init", selStandaloneSubProp.GetValue(null));
         setSelSub.Invoke(null, new object[] { BuildTarget.StandaloneWindows64, (int)StandaloneBuildSubtarget.Server });
         Row("eubs.subtarget.sel_win64_server", getSelSub.Invoke(null, new object[] { BuildTarget.StandaloneWindows64 }));
         Row("eubs.subtarget.selStandaloneSub_afterWin64", selStandaloneSubProp.GetValue(null));
+        setSelSub.Invoke(null, new object[] { BuildTarget.StandaloneWindows64, (int)StandaloneBuildSubtarget.Default });
+        Row("eubs.subtarget.sel_win64_default", getSelSub.Invoke(null, new object[] { BuildTarget.StandaloneWindows64 }));
+        Row("eubs.subtarget.selStandaloneSub_afterDefault", selStandaloneSubProp.GetValue(null));
         setSelSub.Invoke(null, new object[] { BuildTarget.StandaloneWindows64, (int)StandaloneBuildSubtarget.Player });
         selStandaloneSubProp.SetValue(null, StandaloneBuildSubtarget.Server);
         Row("eubs.subtarget.sel_win64_afterProp", getSelSub.Invoke(null, new object[] { BuildTarget.StandaloneWindows64 }));
         Row("eubs.subtarget.sel_osx_afterProp", getSelSub.Invoke(null, new object[] { BuildTarget.StandaloneOSX }));
         selStandaloneSubProp.SetValue(null, StandaloneBuildSubtarget.Player);
+
+        // Non-Standalone SetSelectedSubtargetFor / GetActiveSubtargetFor
+        var savedAndroidSub = EditorUserBuildSettings.androidBuildSubtarget;
+        var savedWebGLSub = EditorUserBuildSettings.webGLBuildSubtarget;
+        var savedPs4Sub = EditorUserBuildSettings.ps4BuildSubtarget;
+        try
+        {
+            setSelSub.Invoke(null, new object[] { BuildTarget.Android, 5 });
+            Row("eubs.subtarget.sel_android_after5", getSelSub.Invoke(null, new object[] { BuildTarget.Android }));
+            Row("eubs.subtarget.act_android_after5", getActSub.Invoke(null, new object[] { BuildTarget.Android }));
+            Row("eubs.subtarget.androidProp_after5", EditorUserBuildSettings.androidBuildSubtarget);
+            setSelSub.Invoke(null, new object[] { BuildTarget.WebGL, 4 });
+            Row("eubs.subtarget.sel_webgl_after4", getSelSub.Invoke(null, new object[] { BuildTarget.WebGL }));
+            Row("eubs.subtarget.act_webgl_after4", getActSub.Invoke(null, new object[] { BuildTarget.WebGL }));
+            Row("eubs.subtarget.webglProp_after4", EditorUserBuildSettings.webGLBuildSubtarget);
+            setSelSub.Invoke(null, new object[] { BuildTarget.PS4, 2 });
+            Row("eubs.subtarget.sel_ps4_after2", getSelSub.Invoke(null, new object[] { BuildTarget.PS4 }));
+            Row("eubs.subtarget.ps4Prop_after2", EditorUserBuildSettings.ps4BuildSubtarget);
+        }
+        finally
+        {
+            setSelSub.Invoke(null, new object[] { BuildTarget.Android, 0 });
+            setSelSub.Invoke(null, new object[] { BuildTarget.WebGL, 0 });
+            setSelSub.Invoke(null, new object[] { BuildTarget.PS4, 0 });
+            EditorUserBuildSettings.androidBuildSubtarget = savedAndroidSub;
+            EditorUserBuildSettings.webGLBuildSubtarget = savedWebGLSub;
+            EditorUserBuildSettings.ps4BuildSubtarget = savedPs4Sub;
+        }
 
         var savedStandaloneSub = EditorUserBuildSettings.standaloneBuildSubtarget;
         try
@@ -247,9 +300,11 @@ public static class EditorUserBuildSettingsProbe
             EditorUserBuildSettings.enableHeadlessMode = true;
             Row("eubs.headless.true", EditorUserBuildSettings.enableHeadlessMode);
             Row("eubs.headless.sub_server", EditorUserBuildSettings.standaloneBuildSubtarget);
+            Row("eubs.subtarget.act_linux64_server", getActSub.Invoke(null, new object[] { BuildTarget.StandaloneLinux64 }));
             EditorUserBuildSettings.enableHeadlessMode = false;
             Row("eubs.headless.false", EditorUserBuildSettings.enableHeadlessMode);
             Row("eubs.headless.sub_player", EditorUserBuildSettings.standaloneBuildSubtarget);
+            Row("eubs.subtarget.act_linux64_player", getActSub.Invoke(null, new object[] { BuildTarget.StandaloneLinux64 }));
 #pragma warning restore 618
         }
         finally
@@ -499,6 +554,13 @@ public static class EditorUserBuildSettingsProbe
         RecordBool("eus.compressOnImport", () => EditorUserSettings.compressAssetsOnImport, v => EditorUserSettings.compressAssetsOnImport = v);
         RecordProp("eus.semanticMerge", () => EditorUserSettings.semanticMergeMode, v => EditorUserSettings.semanticMergeMode = v, SemanticMergeMode.Off, SemanticMergeMode.Premerge, SemanticMergeMode.Ask);
 
+        // Pre-seeded UserSettings/EditorUserSettings.asset entries (flags: 1 private, flags: 0 public, worker counts)
+        Row("eus.seeded.private", EditorUserSettings.GetConfigValue("SeededPrivate"));
+        Row("eus.seeded.public", EditorUserSettings.GetConfigValue("SeededPublic"));
+        Row("eus.seeded.standby", EditorUserSettings.standbyImportWorkerCount);
+        Row("eus.seeded.desired", EditorUserSettings.desiredImportWorkerCount);
+        Row("eus.seeded.idle", EditorUserSettings.idleImportWorkerShutdownDelayMilliseconds);
+
         // SetPrivateConfigValue & SoftReset
         var setPriv = eus.GetMethod("SetPrivateConfigValue", k_AnyStatic);
         setPriv.Invoke(null, new object[] { "ProbePrivateKey", "Secret123" });
@@ -512,15 +574,31 @@ public static class EditorUserBuildSettingsProbe
         EditorUserSettings.SetConfigValue("ProbePublicKey", "Pub456");
         Row("eus.public.beforeReset", EditorUserSettings.GetConfigValue("ProbePublicKey"));
         var softReset = eus.GetMethod("SoftReset", k_AnyStatic);
-        var savedAutoAdd = EditorUserSettings.AutomaticAdd;
-        var savedStandby = EditorUserSettings.standbyImportWorkerCount;
-        EditorUserSettings.AutomaticAdd = !savedAutoAdd;
-        EditorUserSettings.standbyImportWorkerCount = 9;
+        EditorUserSettings.WorkOffline = true;
         softReset.Invoke(null, null);
         Row("eus.softReset.public", EditorUserSettings.GetConfigValue("ProbePublicKey"));
         Row("eus.softReset.private", EditorUserSettings.GetConfigValue("ProbePrivateKey"));
-        Row("eus.softReset.autoAddRestored", EditorUserSettings.AutomaticAdd == savedAutoAdd);
-        Row("eus.softReset.standbyRestored", EditorUserSettings.standbyImportWorkerCount == savedStandby);
+        Row("eus.softReset.seededPrivate", EditorUserSettings.GetConfigValue("SeededPrivate"));
+        Row("eus.softReset.seededPublic", EditorUserSettings.GetConfigValue("SeededPublic"));
+        Row("eus.softReset.AutomaticAdd", EditorUserSettings.AutomaticAdd);
+        Row("eus.softReset.WorkOffline", EditorUserSettings.WorkOffline);
+        Row("eus.softReset.showFailedCheckout", EditorUserSettings.showFailedCheckout);
+        Row("eus.softReset.overwriteFailed", EditorUserSettings.overwriteFailedCheckoutAssets);
+        Row("eus.softReset.overlayIcons", EditorUserSettings.overlayIcons);
+        Row("eus.softReset.hierarchyOverlay", EditorUserSettings.hierarchyOverlayIcons);
+        Row("eus.softReset.otherOverlay", EditorUserSettings.otherOverlayIcons);
+        Row("eus.softReset.allowAsyncStatus", EditorUserSettings.allowAsyncStatusUpdate);
+        Row("eus.softReset.scanLocalPkgs", EditorUserSettings.scanLocalPackagesOnConnect);
+        Row("eus.softReset.DebugCmd", eus.GetProperty("DebugCmd", k_AnyStatic).GetValue(null));
+        Row("eus.softReset.DebugOut", eus.GetProperty("DebugOut", k_AnyStatic).GetValue(null));
+        Row("eus.softReset.DebugCom", eus.GetProperty("DebugCom", k_AnyStatic).GetValue(null));
+        Row("eus.softReset.artifactGC", EditorUserSettings.artifactGarbageCollection);
+        Row("eus.softReset.compressOnImport", EditorUserSettings.compressAssetsOnImport);
+        Row("eus.softReset.semanticMerge", EditorUserSettings.semanticMergeMode);
+        Row("eus.softReset.standby", EditorUserSettings.standbyImportWorkerCount);
+        Row("eus.softReset.idle", EditorUserSettings.idleImportWorkerShutdownDelayMilliseconds);
+        int expectedDesired = Math.Max(1, (int)(0.25f * SystemInfo.processorCount));
+        Row("eus.softReset.desiredMatchesDefault", EditorUserSettings.desiredImportWorkerCount == expectedDesired);
     }
 
     static void RecordBool(string prefix, Func<bool> get, Action<bool> set)
