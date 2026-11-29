@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
+using System.Runtime.Loader;
+using Microsoft.CodeAnalysis;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEditorInternal;
@@ -11,23 +14,6 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
-    public sealed class TestMaterialEditorFieldsNoOpShaderGUI : ShaderGUI
-    {
-        public int Calls;
-        public bool RecurseOnce;
-        public bool RecursiveResult = true;
-
-        public override void OnGUI(MaterialEditor materialEditor, MaterialProperty[] properties)
-        {
-            Calls++;
-            if (RecurseOnce)
-            {
-                RecurseOnce = false;
-                RecursiveResult = materialEditor.PropertiesGUI();
-            }
-        }
-    }
-
     [Collection("Serial")]
     public sealed class MaterialEditorFieldsTests
     {
@@ -69,8 +55,39 @@ ENDCG } }
 {
     Properties { _Val (""Val"", Float) = 1 }
     SubShader { Pass { } }
-    CustomEditor ""UnityEngine.Tests.TestMaterialEditorFieldsNoOpShaderGUI""
+    CustomEditor ""MaterialEditorFieldsProbe.NoOpShaderGUI""
 }";
+
+        static readonly Lazy<Assembly> s_CustomGuiProbeAssembly = new Lazy<Assembly>(() =>
+        {
+            const string ProbeSource = @"
+using UnityEditor;
+
+namespace MaterialEditorFieldsProbe
+{
+    public sealed class NoOpShaderGUI : ShaderGUI
+    {
+        public int Calls;
+        public bool RecurseOnce;
+        public bool RecursiveResult = true;
+
+        public override void OnGUI(MaterialEditor materialEditor, MaterialProperty[] properties)
+        {
+            Calls++;
+            if (RecurseOnce)
+            {
+                RecurseOnce = false;
+                RecursiveResult = materialEditor.PropertiesGUI();
+            }
+        }
+    }
+}
+";
+            var (image, pdb) = WideFloatsTests.Emit(WideFloatsTests.Compilation(
+                ProbeSource, OptimizationLevel.Release, "MaterialEditorFieldsCustomGuiProbe", engine: true));
+            return new AssemblyLoadContext("material editor fields custom gui " + Guid.NewGuid())
+                .LoadFromStream(new MemoryStream(image), new MemoryStream(pdb));
+        });
 
         sealed class LogCapture : ILogHandler
         {
@@ -204,8 +221,10 @@ ENDCG } }
             Debug.unityLogger.logHandler = capture;
             var assemblies = (List<Assembly>)typeof(GameDomain)
                 .GetField("s_Assemblies", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-            bool addedAssembly = !assemblies.Contains(typeof(MaterialEditorFieldsTests).Assembly);
-            if (addedAssembly) assemblies.Add(typeof(MaterialEditorFieldsTests).Assembly);
+            var probeAsm = s_CustomGuiProbeAssembly.Value;
+            var probeGuiType = probeAsm.GetType("MaterialEditorFieldsProbe.NoOpShaderGUI")!;
+            bool addedAssembly = !assemblies.Contains(probeAsm);
+            if (addedAssembly) assemblies.Add(probeAsm);
 
             var customShader = ShaderUtil.CreateShaderAsset(CustomGuiSrc, false);
             var customMat = new Material(customShader) { name = "CustomGuiMat" };
@@ -214,7 +233,7 @@ ENDCG } }
             try
             {
                 meCustom = (MaterialEditor)Editor.CreateEditor(customMat);
-                Assert.IsType<TestMaterialEditorFieldsNoOpShaderGUI>(meCustom.customShaderGUI);
+                Assert.Equal(probeGuiType, meCustom.customShaderGUI?.GetType());
 
                 var toggledProp = MaterialEditor.GetMaterialProperty(new Object[] { mat }, "_Toggled");
                 var valProp = MaterialEditor.GetMaterialProperty(new Object[] { mat }, "_Val");
@@ -246,7 +265,10 @@ ENDCG } }
 
                 // PropertiesGUI with !firstInspectedEditor splits/restores BeginVertical, logs VersionControlBar notice, and dispatches custom ShaderGUI.
                 VersionControlSettings.mode = "Perforce";
-                var customGui = (TestMaterialEditorFieldsNoOpShaderGUI)meCustom.customShaderGUI;
+                var customGui = meCustom.customShaderGUI!;
+                var callsField = probeGuiType.GetField("Calls")!;
+                var recurseField = probeGuiType.GetField("RecurseOnce")!;
+                var recursiveResultField = probeGuiType.GetField("RecursiveResult")!;
                 var markerStyle = new GUIStyle { name = "TestVerticalStyle" };
                 foreach (var evType in new[] { EventType.Layout, EventType.Repaint })
                 {
@@ -266,18 +288,18 @@ ENDCG } }
                         GUIUtility.EndGUI(1);
                     }
                 }
-                Assert.Equal(2, customGui.Calls);
+                Assert.Equal(2, (int)callsField.GetValue(customGui)!);
 
                 // Recursive PropertiesGUI guard + AnimationMode.InAnimationMode() loud notice.
                 GUIUtility.BeginGUI(0, 916, 1);
                 try
                 {
                     meCustom.firstInspectedEditor = true;
-                    customGui.RecurseOnce = true;
+                    recurseField.SetValue(customGui, true);
                     Event.current = new Event { type = EventType.Repaint };
                     meCustom.PropertiesGUI();
-                    Assert.Equal(3, customGui.Calls);
-                    Assert.False(customGui.RecursiveResult);
+                    Assert.Equal(3, (int)callsField.GetValue(customGui)!);
+                    Assert.False((bool)recursiveResultField.GetValue(customGui)!);
 
                     AnimationMode.StartAnimationMode();
                     try
@@ -316,7 +338,7 @@ ENDCG } }
             }
             finally
             {
-                if (addedAssembly) assemblies.Remove(typeof(MaterialEditorFieldsTests).Assembly);
+                if (addedAssembly) assemblies.Remove(probeAsm);
                 vcModeField.SetValue(null, prevVc);
                 Event.current = prevEvent;
                 Debug.unityLogger.logHandler = prevLog;
@@ -463,6 +485,7 @@ ENDCG } }
             var prevEvent = Event.current;
             float savedLw = EditorGUIUtility.labelWidth;
             float savedFw = EditorGUIUtility.fieldWidth;
+            var savedIme = Input.imeCompositionMode;
             EditorGUIUtility.labelWidth = 100f;
             EditorGUIUtility.fieldWidth = 64f;
 
@@ -549,7 +572,7 @@ ENDCG } }
                 var pInt = MaterialEditor.GetMaterialProperty(new Object[] { mat1, mat2 }, "_IntVal");
                 var fieldRect = new Rect(0, 0, 200, 18);
                 var fieldClick = new Vector2(150f, 9f);
-                void ResetFocus() { GUIUtility.hotControl = 0; GUIUtility.keyboardControl = 0; EditorGUIUtility.editingTextField = false; }
+                void ResetFocus() { GUIUtility.hotControl = 0; GUIUtility.keyboardControl = 0; EditorGUIUtility.editingTextField = false; Input.imeCompositionMode = IMECompositionMode.Auto; }
                 ResetFocus();
                 void DrawFloat(Event e) => Pass(e, () => meMulti.FloatProperty(fieldRect, pVal, "Val"), instance: 915);
                 DrawFloat(new Event { type = EventType.MouseDown, button = 0, mousePosition = fieldClick });
@@ -613,6 +636,7 @@ ENDCG } }
                 GUIUtility.hotControl = 0;
                 GUIUtility.keyboardControl = 0;
                 EditorGUIUtility.editingTextField = false;
+                Input.imeCompositionMode = savedIme;
                 Event.current = prevEvent;
                 EditorGUIUtility.labelWidth = savedLw;
                 EditorGUIUtility.fieldWidth = savedFw;
