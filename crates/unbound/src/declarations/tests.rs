@@ -1511,3 +1511,92 @@ fn a_subshader_with_a_geometry_stage_runs_as_the_editors_device_runs_it() {
     assert_eq!(subs[0]["runs"], geometry, "{answer}");
     assert_eq!(subs[1]["runs"], true, "{answer}");
 }
+
+#[test]
+fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
+    let scratch = Temp::new("decl-s7");
+    let include = scratch.0.join("Assets/Includes/SharedStage.hlsl");
+    std::fs::create_dir_all(include.parent().unwrap()).unwrap();
+    std::fs::write(
+        &include,
+        "#pragma vertex vert\n#pragma fragment frag\n#pragma multi_compile_fragment _ KW_INC_FRAG\n",
+    )
+    .unwrap();
+    write(
+        &scratch.0,
+        "Assets/Edge.shader",
+        r#"Shader "Tests/S7Edge" {
+            SubShader {
+                Tags { "Custom"="D3D" }
+                Pass {
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+            SubShader {
+                Tags { "Custom"="GL" }
+                Pass {
+                    HLSLPROGRAM
+                    #include_with_pragmas "Includes/SharedStage.hlsl"
+                    #if 0
+                    #pragma geometry geom
+                    #endif
+                    #pragma multi_compile_geometry _ KW_ABSENT_G
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let data = scratch.0.join("unity");
+    std::fs::create_dir_all(&data).unwrap();
+    let provider = Provider::new(inputs(
+        &scratch,
+        scratch.0.join("CGIncludes"),
+        data,
+        MEASURED,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let names = provider.all_shaders();
+    assert!(names.iter().any(|n| n == "Tests/S7Edge"), "{names:?}");
+
+    let answer = ask(&provider, "Tests/S7Edge");
+    assert_eq!(answer["subshaders_known"], true, "{answer}");
+    assert_eq!(answer["serialized_subshader_count"], 2, "{answer}");
+    let runtime = answer["subshaders"].as_array().unwrap();
+    let serialized = answer["serialized_subshaders"].as_array().unwrap();
+    assert_eq!(runtime.len(), 1, "{answer}");
+    assert_eq!(serialized.len(), 2, "{answer}");
+    assert_eq!(runtime[0]["tags"][0], json!(["Custom", "GL"]));
+    assert_eq!(serialized[0]["tags"][0], json!(["Custom", "D3D"]));
+    assert_eq!(serialized[1]["tags"][0], json!(["Custom", "GL"]));
+
+    // Preprocessed stages from #include_with_pragmas have Vertex|Fragment (3) and exclude #if 0 geometry (4).
+    let pass = &runtime[0]["passes"][0];
+    assert_eq!(
+        pass["stages"].as_u64(),
+        Some(
+            (unbound_shaders::keywords::STAGE_VERTEX | unbound_shaders::keywords::STAGE_FRAGMENT)
+                as u64
+        ),
+        "{pass}"
+    );
+    let stage_kws = pass["stage_keywords"].as_array().unwrap();
+    assert!(
+        stage_kws.contains(&json!([
+            "KW_INC_FRAG",
+            unbound_shaders::keywords::STAGE_FRAGMENT
+        ])),
+        "{stage_kws:?}"
+    );
+    assert!(
+        stage_kws.contains(&json!([
+            "KW_ABSENT_G",
+            unbound_shaders::keywords::STAGE_GEOMETRY
+        ])),
+        "{stage_kws:?}"
+    );
+}

@@ -82,6 +82,9 @@ namespace Unbound.Runtime
         internal bool Transient;
         internal string Reason = "";
         internal readonly List<SubShader> SubShaders = new List<SubShader>();
+        /// <summary>Own serialized SubShaders in declaration order (including platform-unsupported
+        /// SubShaders excluded from runtime <see cref="SubShaders"/>).</summary>
+        internal readonly List<SubShader> SerializedSubShaders = new List<SubShader>();
         internal readonly List<DeclaredKeyword> Keywords = new List<DeclaredKeyword>();
         readonly Dictionary<string, int> m_Index = new Dictionary<string, int>(StringComparer.Ordinal);
 
@@ -245,9 +248,68 @@ namespace Unbound.Runtime
                 var json = s_CallForTests != null ? s_CallForTests("shader-list", "") : Native.Call("shader-list", "");
                 return JsonSerializer.Deserialize<string[]>(json) ?? Array.Empty<string>();
             }
-            catch (Exception)
+            catch (Exception e)
             {
+                Stubs.Ignored("ShaderDeclarations.AllShaderNames", $"failed to query shader list ({e.Message}); returns empty");
                 return Array.Empty<string>();
+            }
+        }
+
+        static void ParseSubShaderList(JsonElement array, List<SubShader> target, ShaderDeclarations d)
+        {
+            foreach (var sub in array.EnumerateArray())
+            {
+                var s = new SubShader();
+                Tags(sub.GetProperty("tags"), s.Tags);
+                // Optional (an older host sends neither): a missing LOD or `runs` is unknown.
+                if (sub.TryGetProperty("lod", out var lod) && lod.ValueKind == JsonValueKind.Number && lod.TryGetInt64(out var l) && l >= 0)
+                    s.Lod = (int)Math.Min(l, int.MaxValue);
+                s.Runs = sub.TryGetProperty("runs", out var runs) && runs.ValueKind is JsonValueKind.True or JsonValueKind.False
+                    ? runs.GetBoolean() : null;
+                foreach (var pass in sub.GetProperty("passes").EnumerateArray())
+                {
+                    var tags = new Dictionary<string, string>(StringComparer.Ordinal);
+                    Tags(pass.GetProperty("tags"), tags);
+                    s.Passes.Add(tags);
+                    s.PassNames.Add(pass.TryGetProperty("name", out var passName) && passName.ValueKind == JsonValueKind.String ? passName.GetString() : null);
+                    s.ProceduralInstancing.Add(pass.TryGetProperty("procedural_instancing", out var procedural)
+                        && procedural.ValueKind is JsonValueKind.True or JsonValueKind.False ? procedural.GetBoolean() : null);
+                    s.Instancing.Add(pass.TryGetProperty("instancing", out var instancing)
+                        && instancing.ValueKind is JsonValueKind.True or JsonValueKind.False ? instancing.GetBoolean() : null);
+                    string[][] sets = null;
+                    if (pass.TryGetProperty("keyword_sets", out var choices) && choices.ValueKind == JsonValueKind.Array)
+                    {
+                        var list = new List<string[]>();
+                        foreach (var group in choices.EnumerateArray())
+                        {
+                            var names = new List<string>();
+                            foreach (var keyword in group.EnumerateArray()) names.Add(keyword.GetString());
+                            list.Add(names.ToArray());
+                        }
+                        sets = list.ToArray();
+                    }
+                    s.KeywordSets.Add(sets);
+                    string why = sets == null ? "variant choices not supplied by this host" : "";
+                    if (pass.TryGetProperty("keyword_sets_reason", out var choiceReason)
+                        && choiceReason.ValueKind == JsonValueKind.String)
+                        why = choiceReason.GetString() ?? why;
+                    s.KeywordSetReasons.Add(why);
+                    d.Transient |= pass.TryGetProperty("keyword_sets_transient", out var retry)
+                        && retry.ValueKind == JsonValueKind.True;
+                    s.IsGrabPass.Add(pass.TryGetProperty("is_grab_pass", out var grab) && grab.ValueKind == JsonValueKind.True);
+                    s.SourceCodes.Add(pass.TryGetProperty("source_code", out var src) && src.ValueKind == JsonValueKind.String ? src.GetString() : null);
+                    s.Stages.Add(pass.TryGetProperty("stages", out var st) && st.ValueKind == JsonValueKind.Number && st.TryGetByte(out var stByte) ? stByte : (byte?)null);
+                    (string, byte)[] stageKws = null;
+                    if (pass.TryGetProperty("stage_keywords", out var sk) && sk.ValueKind == JsonValueKind.Array)
+                    {
+                        var list = new List<(string, byte)>();
+                        foreach (var entry in sk.EnumerateArray())
+                            list.Add((entry[0].GetString() ?? "", entry[1].GetByte()));
+                        stageKws = list.ToArray();
+                    }
+                    s.StageKeywords.Add(stageKws);
+                }
+                target.Add(s);
             }
         }
 
@@ -271,61 +333,15 @@ namespace Unbound.Runtime
                 Transient = Flag("transient"),
                 Reason = text,
             };
-            if (d.SubShadersKnown && root.TryGetProperty("subshaders", out var subs))
-                foreach (var sub in subs.EnumerateArray())
-                {
-                    var s = new SubShader();
-                    Tags(sub.GetProperty("tags"), s.Tags);
-                    // Optional (an older host sends neither): a missing LOD or `runs` is unknown.
-                    if (sub.TryGetProperty("lod", out var lod) && lod.ValueKind == JsonValueKind.Number && lod.TryGetInt64(out var l) && l >= 0)
-                        s.Lod = (int)Math.Min(l, int.MaxValue);
-                    s.Runs = sub.TryGetProperty("runs", out var runs) && runs.ValueKind is JsonValueKind.True or JsonValueKind.False
-                        ? runs.GetBoolean() : null;
-                    foreach (var pass in sub.GetProperty("passes").EnumerateArray())
-                    {
-                        var tags = new Dictionary<string, string>(StringComparer.Ordinal);
-                        Tags(pass.GetProperty("tags"), tags);
-                        s.Passes.Add(tags);
-                        s.PassNames.Add(pass.TryGetProperty("name", out var passName) && passName.ValueKind == JsonValueKind.String ? passName.GetString() : null);
-                        s.ProceduralInstancing.Add(pass.TryGetProperty("procedural_instancing", out var procedural)
-                            && procedural.ValueKind is JsonValueKind.True or JsonValueKind.False ? procedural.GetBoolean() : null);
-                        s.Instancing.Add(pass.TryGetProperty("instancing", out var instancing)
-                            && instancing.ValueKind is JsonValueKind.True or JsonValueKind.False ? instancing.GetBoolean() : null);
-                        string[][] sets = null;
-                        if (pass.TryGetProperty("keyword_sets", out var choices) && choices.ValueKind == JsonValueKind.Array)
-                        {
-                            var list = new List<string[]>();
-                            foreach (var group in choices.EnumerateArray())
-                            {
-                                var names = new List<string>();
-                                foreach (var keyword in group.EnumerateArray()) names.Add(keyword.GetString());
-                                list.Add(names.ToArray());
-                            }
-                            sets = list.ToArray();
-                        }
-                        s.KeywordSets.Add(sets);
-                        string why = sets == null ? "variant choices not supplied by this host" : "";
-                        if (pass.TryGetProperty("keyword_sets_reason", out var choiceReason)
-                            && choiceReason.ValueKind == JsonValueKind.String)
-                            why = choiceReason.GetString() ?? why;
-                        s.KeywordSetReasons.Add(why);
-                        d.Transient |= pass.TryGetProperty("keyword_sets_transient", out var retry)
-                            && retry.ValueKind == JsonValueKind.True;
-                        s.IsGrabPass.Add(pass.TryGetProperty("is_grab_pass", out var grab) && grab.ValueKind == JsonValueKind.True);
-                        s.SourceCodes.Add(pass.TryGetProperty("source_code", out var src) && src.ValueKind == JsonValueKind.String ? src.GetString() : null);
-                        s.Stages.Add(pass.TryGetProperty("stages", out var st) && st.ValueKind == JsonValueKind.Number && st.TryGetByte(out var stByte) ? stByte : (byte?)null);
-                        (string, byte)[] stageKws = null;
-                        if (pass.TryGetProperty("stage_keywords", out var sk) && sk.ValueKind == JsonValueKind.Array)
-                        {
-                            var list = new List<(string, byte)>();
-                            foreach (var entry in sk.EnumerateArray())
-                                list.Add((entry[0].GetString() ?? "", entry[1].GetByte()));
-                            stageKws = list.ToArray();
-                        }
-                        s.StageKeywords.Add(stageKws);
-                    }
-                    d.SubShaders.Add(s);
-                }
+            if (d.SubShadersKnown && root.TryGetProperty("subshaders", out var subs) && subs.ValueKind == JsonValueKind.Array)
+                ParseSubShaderList(subs, d.SubShaders, d);
+            if (root.TryGetProperty("serialized_subshaders", out var serSubs) && serSubs.ValueKind == JsonValueKind.Array)
+                ParseSubShaderList(serSubs, d.SerializedSubShaders, d);
+            else if (d.SubShadersKnown)
+            {
+                int own = Math.Min(d.SerializedSubShaderCount ?? d.SubShaders.Count, d.SubShaders.Count);
+                for (int i = 0; i < own; i++) d.SerializedSubShaders.Add(d.SubShaders[i]);
+            }
             if (d.KeywordsKnown && root.TryGetProperty("keywords", out var keywords))
                 foreach (var k in keywords.EnumerateArray())
                 {

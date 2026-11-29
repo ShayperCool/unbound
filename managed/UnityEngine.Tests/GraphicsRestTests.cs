@@ -30,6 +30,7 @@ namespace UnityEngine.Tests
             Xunit.Assert.True(a == b);
             Xunit.Assert.False(a != b);
             Xunit.Assert.Equal(a.GetHashCode(), b.GetHashCode());
+            Xunit.Assert.Equal(1u.GetHashCode() ^ 2u.GetHashCode(), new PassIdentifier(1, 2).GetHashCode());
             Xunit.Assert.False(a.Equals(c));
             Xunit.Assert.True(a != c);
             Xunit.Assert.False(a == d);
@@ -93,6 +94,168 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ParsedDeclarationsExerciseSerializedSubshadersGrabPassTagsAndStageKeywords()
+        {
+            var prevCall = Unbound.Runtime.ShaderDeclarations.s_CallForTests;
+            const string shaderName = "Tests/GraphicsRestParsedDecl";
+            try
+            {
+                const string declJson = """
+                {
+                  "found": true,
+                  "builtin": false,
+                  "serialized_subshader_count": 2,
+                  "subshaders_known": true,
+                  "keywords_known": true,
+                  "transient": false,
+                  "reason": "",
+                  "subshaders": [
+                    {
+                      "tags": [["Custom", "GL"]],
+                      "lod": 200,
+                      "runs": true,
+                      "passes": [
+                        {
+                          "name": "MAIN",
+                          "tags": [["LightMode", "ForwardBase"], ["PassTag", "P0"]],
+                          "keyword_sets": [["_", "KW_LIVE"]],
+                          "keyword_sets_reason": "",
+                          "keyword_sets_transient": false,
+                          "procedural_instancing": false,
+                          "instancing": false,
+                          "is_grab_pass": false,
+                          "source_code": "// gl pass",
+                          "stages": 3,
+                          "stage_keywords": [["KW_LIVE", 127], ["KW_FRAG", 2], ["KW_ABSENT_GEOM", 4]]
+                        },
+                        {
+                          "name": "",
+                          "tags": [["LightMode", "GrabPass"], ["CustomGrab", "KeepMe"]],
+                          "keyword_sets": null,
+                          "keyword_sets_reason": "grab",
+                          "keyword_sets_transient": false,
+                          "procedural_instancing": null,
+                          "instancing": null,
+                          "is_grab_pass": true,
+                          "source_code": null,
+                          "stages": 0,
+                          "stage_keywords": []
+                        }
+                      ]
+                    }
+                  ],
+                  "serialized_subshaders": [
+                    {
+                      "tags": [["Custom", "D3D"]],
+                      "lod": 300,
+                      "runs": false,
+                      "passes": [
+                        {
+                          "name": "D3D_PASS",
+                          "tags": [],
+                          "keyword_sets": [],
+                          "keyword_sets_reason": "",
+                          "keyword_sets_transient": false,
+                          "procedural_instancing": false,
+                          "instancing": false,
+                          "is_grab_pass": false,
+                          "source_code": "// d3d",
+                          "stages": 3,
+                          "stage_keywords": []
+                        }
+                      ]
+                    },
+                    {
+                      "tags": [["Custom", "GL"]],
+                      "lod": 200,
+                      "runs": true,
+                      "passes": [
+                        {
+                          "name": "MAIN",
+                          "tags": [["LightMode", "ForwardBase"], ["PassTag", "P0"]],
+                          "keyword_sets": [["_", "KW_LIVE"]],
+                          "keyword_sets_reason": "",
+                          "keyword_sets_transient": false,
+                          "procedural_instancing": false,
+                          "instancing": false,
+                          "is_grab_pass": false,
+                          "source_code": "// gl pass",
+                          "stages": 3,
+                          "stage_keywords": [["KW_LIVE", 127], ["KW_FRAG", 2], ["KW_ABSENT_GEOM", 4]]
+                        }
+                      ]
+                    }
+                  ],
+                  "keywords": [
+                    {"name": "STEREO_INSTANCING_ON", "local": false, "dynamic": false},
+                    {"name": "UNITY_SINGLE_PASS_STEREO", "local": false, "dynamic": false},
+                    {"name": "STEREO_MULTIVIEW_ON", "local": false, "dynamic": false},
+                    {"name": "STEREO_CUBEMAP_RENDER_ON", "local": false, "dynamic": false},
+                    {"name": "KW_LIVE", "local": false, "dynamic": false},
+                    {"name": "KW_FRAG", "local": false, "dynamic": false},
+                    {"name": "KW_ABSENT_GEOM", "local": false, "dynamic": false}
+                  ]
+                }
+                """;
+
+                Unbound.Runtime.ShaderDeclarations.s_CallForTests = (op, arg) =>
+                {
+                    if (op == "shader-list") return "[\"Tests/GraphicsRestParsedDecl\"]";
+                    if (op == "shader-declarations" && arg.Contains(shaderName, StringComparison.Ordinal)) return declJson;
+                    return "{\"found\":false}";
+                };
+                Unbound.Runtime.ShaderDeclarations.ResetForTests();
+
+                var shader = ShaderUtil.CreateShaderAsset($"Shader \"{shaderName}\" {{ SubShader {{ Pass {{}} }} }}");
+                var all = ShaderUtil.GetAllShaderInfo();
+                Xunit.Assert.Contains(all, s => s.name == shaderName);
+
+                var sd = ShaderUtil.GetShaderData(shader);
+                Xunit.Assert.Equal(1, sd.SubshaderCount);
+                Xunit.Assert.Equal(2, sd.SerializedSubshaderCount);
+                Xunit.Assert.Equal("GL", sd.GetSubshader(0).FindTagValue(new ShaderTagId("Custom")).name);
+                Xunit.Assert.Equal("D3D", sd.GetSerializedSubshader(0).FindTagValue(new ShaderTagId("Custom")).name);
+                Xunit.Assert.Equal("GL", sd.GetSerializedSubshader(1).FindTagValue(new ShaderTagId("Custom")).name);
+
+                var p0 = sd.GetSubshader(0).GetPass(0);
+                Xunit.Assert.Equal("MAIN", p0.Name);
+                Xunit.Assert.Equal("// gl pass", p0.SourceCode);
+                Xunit.Assert.True(p0.HasShaderStage(ShaderType.Vertex));
+                Xunit.Assert.True(p0.HasShaderStage(ShaderType.Fragment));
+                Xunit.Assert.False(p0.HasShaderStage(ShaderType.Geometry));
+
+                var grab = sd.GetSubshader(0).GetPass(1);
+                Xunit.Assert.True(grab.IsGrabPass);
+                Xunit.Assert.Equal(ShaderTagId.none, grab.FindTagValue(new ShaderTagId("LightMode")));
+                Xunit.Assert.Equal("KeepMe", grab.FindTagValue(new ShaderTagId("CustomGrab")).name);
+
+                // PassIdentifier indexes serialized subshaders: (0,0) is D3D (only stereo), (1,0) is GL (has KW_LIVE & KW_FRAG, excludes absent-stage KW_ABSENT_GEOM).
+                var kwLive = new LocalKeyword(shader, "KW_LIVE");
+                var kwFrag = new LocalKeyword(shader, "KW_FRAG");
+                var kwGeom = new LocalKeyword(shader, "KW_ABSENT_GEOM");
+                var pidD3d = new PassIdentifier(0, 0);
+                var pidGl = new PassIdentifier(1, 0);
+
+                Xunit.Assert.False(ShaderUtil.PassHasKeyword(shader, pidD3d, kwLive));
+                Xunit.Assert.True(ShaderUtil.PassHasKeyword(shader, pidGl, kwLive));
+                Xunit.Assert.False(ShaderUtil.PassHasKeyword(shader, pidGl, kwGeom));
+                Xunit.Assert.False(ShaderUtil.PassHasKeyword(shader, pidGl, kwFrag, ShaderType.Vertex));
+                Xunit.Assert.True(ShaderUtil.PassHasKeyword(shader, pidGl, kwFrag, ShaderType.Fragment));
+
+                var glKws = ShaderUtil.GetPassKeywords(shader, pidGl).Select(k => k.name).ToHashSet();
+                Xunit.Assert.Contains("KW_LIVE", glKws);
+                Xunit.Assert.Contains("KW_FRAG", glKws);
+                Xunit.Assert.DoesNotContain("KW_ABSENT_GEOM", glKws);
+                Xunit.Assert.Contains("STEREO_INSTANCING_ON", glKws);
+            }
+            finally
+            {
+                Unbound.Runtime.ShaderDeclarations.s_CallForTests = prevCall;
+                Unbound.Runtime.ShaderDeclarations.ResetForTests();
+            }
+        }
+
+        [Fact]
         public void LightmapEditorSettingsDelegatesToLightingSettingsAndPreservesEditorSemantics()
         {
 #pragma warning disable 0618
@@ -120,9 +283,29 @@ namespace UnityEngine.Tests
                 Xunit.Assert.Equal(4, LightmapEditorSettings.bounces);
                 Xunit.Assert.Equal(4, created.maxBounces);
 
-                // Unity 6000.0 reports Sampling.Fixed even after setting Sampling.Auto.
+                // Unity 6000.0 reports Sampling.Fixed even after setting Sampling.Auto; unmeasured families keep assigned value.
                 LightmapEditorSettings.sampling = LightmapEditorSettings.Sampling.Auto;
-                Xunit.Assert.Equal(LightmapEditorSettings.Sampling.Fixed, LightmapEditorSettings.sampling);
+                if (Unbound.Runtime.Compat.BakeFilesMeasured)
+                    Xunit.Assert.Equal(LightmapEditorSettings.Sampling.Fixed, LightmapEditorSettings.sampling);
+                else
+                    Xunit.Assert.Equal(LightmapEditorSettings.Sampling.Auto, LightmapEditorSettings.sampling);
+
+                // maxAtlasHeight is independent of maxAtlasSize (Unity 6000.0 LightmapEditorSettingsDeprecated.cs).
+                int origMaxSize = LightmapEditorSettings.maxAtlasSize;
+                int origMaxHeight = LightmapEditorSettings.maxAtlasHeight;
+                try
+                {
+                    LightmapEditorSettings.maxAtlasSize = 512;
+                    Xunit.Assert.Equal(origMaxHeight, LightmapEditorSettings.maxAtlasHeight);
+                    LightmapEditorSettings.maxAtlasHeight = 2048;
+                    Xunit.Assert.Equal(2048, LightmapEditorSettings.maxAtlasHeight);
+                    Xunit.Assert.Equal(512, LightmapEditorSettings.maxAtlasSize);
+                }
+                finally
+                {
+                    LightmapEditorSettings.maxAtlasSize = origMaxSize;
+                    LightmapEditorSettings.maxAtlasHeight = origMaxHeight;
+                }
 
                 // filteringAtrousPositionSigmaAO aliases filteringAtrousPositionSigmaIndirect (UnityCsReference + graphicsrest).
                 LightmapEditorSettings.filteringAtrousPositionSigmaIndirect = 1.25f;
@@ -131,8 +314,20 @@ namespace UnityEngine.Tests
                 Xunit.Assert.Equal(0.75f, LightmapEditorSettings.filteringAtrousPositionSigmaIndirect);
                 Xunit.Assert.Equal(0.75f, LightmapEditorSettings.filteringAtrousPositionSigmaAO);
 
-                // Reflection cubemap compression round-trips.
+                // Reflection cubemap compression is per-scene (does not leak across active scenes).
                 LightmapEditorSettings.reflectionCubemapCompression = ReflectionCubemapCompression.Uncompressed;
+                Xunit.Assert.Equal(ReflectionCubemapCompression.Uncompressed, LightmapEditorSettings.reflectionCubemapCompression);
+                var otherScene = UnityEngine.SceneManagement.SceneManager.CreateScene("GraphicsRestOtherScene");
+                try
+                {
+                    UnityEngine.SceneManagement.SceneManager.SetActiveScene(otherScene);
+                    Xunit.Assert.Equal(ReflectionCubemapCompression.Auto, LightmapEditorSettings.reflectionCubemapCompression);
+                }
+                finally
+                {
+                    UnityEngine.SceneManagement.SceneManager.SetActiveScene(testScene);
+                    UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(otherScene);
+                }
                 Xunit.Assert.Equal(ReflectionCubemapCompression.Uncompressed, LightmapEditorSettings.reflectionCubemapCompression);
 
                 // Internal members match Editor contracts.

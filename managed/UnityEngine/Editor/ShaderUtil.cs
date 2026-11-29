@@ -389,6 +389,7 @@ namespace UnityEditor
 
         public static ShaderInfo[] GetAllShaderInfo()
         {
+            Stubs.Ignored("ShaderUtil.GetAllShaderInfo", "m_HasErrors and m_HasWarnings are not populated by GetAllShaderInfo; reported as false");
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var list = new List<ShaderInfo>();
             foreach (var name in ShaderDeclarations.AllShaderNames())
@@ -410,9 +411,17 @@ namespace UnityEditor
             return list.ToArray();
         }
 
+        static void WarnUnknownSubShaders(ShaderDeclarations d, string api, string answer)
+        {
+            if (!d.SubShadersKnown && string.IsNullOrEmpty(d.Reason))
+                Stubs.Ignored(api, $"shader SubShader declarations are not known; {answer}");
+        }
+
         internal static int GetShaderActiveSubshaderIndex(Shader shader)
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
+            var d = ShaderDeclarations.Of(shader);
+            WarnUnknownSubShaders(d, "ShaderUtil.GetShaderActiveSubshaderIndex", "returns 0");
             int idx = shader.ActiveSubShaderIndex("ShaderUtil.GetShaderActiveSubshaderIndex", "returns 0");
             return idx >= 0 ? idx : 0;
         }
@@ -427,8 +436,8 @@ namespace UnityEditor
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            if (d.SubShadersKnown && d.SerializedSubShaderCount is int sc) return sc;
-            if (d.SubShadersKnown) return d.SubShaders.Count;
+            if (d.SerializedSubShaderCount is int sc) return sc;
+            if (d.SubShadersKnown) return d.SerializedSubShaders.Count > 0 ? d.SerializedSubShaders.Count : d.SubShaders.Count;
             Stubs.Ignored("ShaderUtil.GetShaderSerializedSubshaderCount", "returns subshaderCount for a shader whose serialized SubShaders are not known");
             return shader.subshaderCount;
         }
@@ -437,7 +446,11 @@ namespace UnityEditor
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            if (!d.SubShadersKnown) return subShaderIndex == 0 ? shader.passCount : 0;
+            if (!d.SubShadersKnown)
+            {
+                WarnUnknownSubShaders(d, "ShaderUtil.GetShaderTotalPassCount", "falls back to shader.passCount for subshader 0");
+                return subShaderIndex == 0 ? shader.passCount : 0;
+            }
             return subShaderIndex >= 0 && subShaderIndex < d.SubShaders.Count ? d.SubShaders[subShaderIndex].Passes.Count : 0;
         }
 
@@ -455,7 +468,12 @@ namespace UnityEditor
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return false;
+            if (!d.SubShadersKnown)
+            {
+                WarnUnknownSubShaders(d, "ShaderUtil.IsGrabPass", "returns false");
+                return false;
+            }
+            if (subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return false;
             var grabs = d.SubShaders[subShaderIndex].IsGrabPass;
             return passId >= 0 && passId < grabs.Count && grabs[passId];
         }
@@ -464,7 +482,12 @@ namespace UnityEditor
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return "";
+            if (!d.SubShadersKnown)
+            {
+                WarnUnknownSubShaders(d, "ShaderUtil.GetShaderPassName", "returns empty string");
+                return "";
+            }
+            if (subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return "";
             var names = d.SubShaders[subShaderIndex].PassNames;
             return passId >= 0 && passId < names.Count ? (names[passId] ?? "") : "";
         }
@@ -473,19 +496,34 @@ namespace UnityEditor
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return "";
+            if (!d.SubShadersKnown)
+            {
+                WarnUnknownSubShaders(d, "ShaderUtil.GetShaderPassSourceCode", "returns empty string");
+                return "";
+            }
+            if (subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return "";
             var sub = d.SubShaders[subShaderIndex];
             if (passId < 0 || passId >= sub.SourceCodes.Count) return "";
-            return sub.SourceCodes[passId] ?? "";
+            var src = sub.SourceCodes[passId];
+            if (src != null) return src;
+            bool isGrab = passId < sub.IsGrabPass.Count && sub.IsGrabPass[passId];
+            if (!isGrab)
+                Stubs.Ignored("ShaderUtil.GetShaderPassSourceCode", "source code is not available for this pass (built-in, fixed-function, or GLSL); returns empty string");
+            return "";
         }
 
         internal static int FindSerializedSubShaderTagValue(Shader shader, int subShaderIndex, int tagName)
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            int max = d.SerializedSubShaderCount ?? d.SubShaders.Count;
-            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= max || subShaderIndex >= d.SubShaders.Count) return 0;
-            var value = ShaderDeclarations.Tag(d.SubShaders[subShaderIndex].Tags, Shader.IDToTag(tagName));
+            var list = d.SerializedSubShaders;
+            if (list.Count == 0 && !d.SubShadersKnown)
+            {
+                WarnUnknownSubShaders(d, "ShaderUtil.FindSerializedSubShaderTagValue", "returns 0");
+                return 0;
+            }
+            if (subShaderIndex < 0 || subShaderIndex >= list.Count) return 0;
+            var value = ShaderDeclarations.Tag(list[subShaderIndex].Tags, Shader.IDToTag(tagName));
             return value != null ? Shader.TagToID(value) : 0;
         }
 
@@ -493,12 +531,20 @@ namespace UnityEditor
         {
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             var d = ShaderDeclarations.Of(shader);
-            if (!d.SubShadersKnown || subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return 0;
+            if (!d.SubShadersKnown)
+            {
+                WarnUnknownSubShaders(d, "ShaderUtil.FindPassTagValue", "returns 0");
+                return 0;
+            }
+            if (subShaderIndex < 0 || subShaderIndex >= d.SubShaders.Count) return 0;
             var sub = d.SubShaders[subShaderIndex];
             if (passIndex < 0 || passIndex >= sub.Passes.Count) return 0;
-            // In Unity 6000.0 (tests/projects/graphicsrest sdata.multi.p1), GrabPass has no LightMode tag in ShaderData.Pass.FindTagValue.
-            if (passIndex < sub.IsGrabPass.Count && sub.IsGrabPass[passIndex]) return 0;
-            var value = ShaderDeclarations.Tag(sub.Passes[passIndex], Shader.IDToTag(tagName));
+            string tagKey = Shader.IDToTag(tagName);
+            // In Unity 6000.0 (tests/projects/graphicsrest sdata.multi.p1), GrabPass does not expose the synthesized LightMode="GrabPass" tag in ShaderData.Pass.FindTagValue.
+            if (passIndex < sub.IsGrabPass.Count && sub.IsGrabPass[passIndex]
+                && string.Equals(tagKey, "LightMode", StringComparison.OrdinalIgnoreCase))
+                return 0;
+            var value = ShaderDeclarations.Tag(sub.Passes[passIndex], tagKey);
             return value != null ? Shader.TagToID(value) : 0;
         }
 
@@ -517,7 +563,12 @@ namespace UnityEditor
         {
             if (s == null) throw new ArgumentNullException(nameof(s));
             var d = ShaderDeclarations.Of(s);
-            if (!d.SubShadersKnown || subshaderIndex < 0 || subshaderIndex >= d.SubShaders.Count) return false;
+            if (!d.SubShadersKnown)
+            {
+                WarnUnknownSubShaders(d, "ShaderUtil.PassHasShaderStage", "returns false");
+                return false;
+            }
+            if (subshaderIndex < 0 || subshaderIndex >= d.SubShaders.Count) return false;
             var sub = d.SubShaders[subshaderIndex];
             if (passIndex < 0 || passIndex >= sub.Stages.Count) return false;
             if (sub.Stages[passIndex] is byte mask) return (mask & StageMaskOf(shaderType)) != 0;
@@ -531,15 +582,21 @@ namespace UnityEditor
             passStages = 0;
             if (s == null) return false;
             var d = ShaderDeclarations.Of(s);
-            if (!d.SubShadersKnown)
+            if (!d.SubShadersKnown && d.SerializedSubShaders.Count == 0)
             {
                 Stubs.Ignored(api, "shader SubShader declarations are not known; answers empty/false");
                 return false;
             }
             int subIdx = (int)passIdentifier.SubshaderIndex;
             int passIdx = (int)passIdentifier.PassIndex;
-            if (subIdx < 0 || subIdx >= d.SubShaders.Count) return false;
-            var sub = d.SubShaders[subIdx];
+            // PassIdentifier.SubshaderIndex indexes serialized own SubShaders first (tests/projects/graphicsrest edge.getKw0/edge.getKw1), falling back to runtime SubShaders (e.g. Fallback chain).
+            ShaderDeclarations.SubShader sub;
+            if (subIdx >= 0 && subIdx < d.SerializedSubShaders.Count)
+                sub = d.SerializedSubShaders[subIdx];
+            else if (subIdx >= 0 && subIdx < d.SubShaders.Count)
+                sub = d.SubShaders[subIdx];
+            else
+                return false;
             if (passIdx < 0 || passIdx >= sub.Passes.Count) return false;
             passStages = passIdx < sub.Stages.Count && sub.Stages[passIdx] is byte st ? st : (byte)0x7F;
             if (passIdx < sub.StageKeywords.Count && sub.StageKeywords[passIdx] != null)
@@ -553,7 +610,7 @@ namespace UnityEditor
 
         static bool KeywordMatchesStage(byte kwMask, byte passStages, ShaderType? filterStage)
         {
-            if (filterStage is not ShaderType st) return true;
+            if (filterStage is not ShaderType st) return (kwMask & passStages) != 0;
             byte bit = StageMaskOf(st);
             if (bit == 0 || (passStages & bit) == 0) return false;
             return (kwMask & bit) != 0;

@@ -232,10 +232,33 @@ public static class GraphicsRestRunner
         var p0Kws = ShaderUtil.GetPassKeywords(multi, pid00);
         var p0Names = new HashSet<string>(p0Kws.Select(k => k.name));
         Emit("passkw.p0.get", $"hasA={p0Names.Contains("KW_A")}|hasB={p0Names.Contains("KW_B")}|hasLocal={p0Names.Contains("KW_LOCAL")}|hasFrag={p0Names.Contains("KW_FRAG_ONLY")}|hasFall={p0Names.Contains("KW_FALLBACK")}");
+        Emit("passkw.p0.exact", string.Join(",", p0Kws.Select(k => k.name).OrderBy(n => n, StringComparer.Ordinal)));
 
         var p0VKws = new HashSet<string>(ShaderUtil.GetPassKeywords(multi, pid00, ShaderType.Vertex).Select(k => k.name));
         var p0FKws = new HashSet<string>(ShaderUtil.GetPassKeywords(multi, pid00, ShaderType.Fragment).Select(k => k.name));
         Emit("passkw.p0.getStage", $"vHasFrag={p0VKws.Contains("KW_FRAG_ONLY")}|fHasFrag={p0FKws.Contains("KW_FRAG_ONLY")}|vHasA={p0VKws.Contains("KW_A")}");
+        Emit("passkw.p0.exactStage", $"v={string.Join(",", p0VKws.OrderBy(n => n, StringComparer.Ordinal))}|f={string.Join(",", p0FKws.OrderBy(n => n, StringComparer.Ordinal))}");
+
+        // Edge-case shader: unsupported d3d11 subshader + #if 0 geometry + absent-stage kw + skip_variants stereo
+        var edge = Shader.Find("Probe/GraphicsRestEdgeCases");
+        if (edge != null)
+        {
+            var eSd = ShaderUtil.GetShaderData(edge);
+            var eSub0 = eSd.GetSubshader(0);
+            var eSer0 = eSd.GetSerializedSubshader(0);
+            var eSer1 = eSd.GetSerializedSubshader(1);
+            Emit("edge.subshaders", $"sub={eSd.SubshaderCount}|ser={eSd.SerializedSubshaderCount}|sub0={eSub0?.FindTagValue(new ShaderTagId("Custom")).name}|ser0={eSer0?.FindTagValue(new ShaderTagId("Custom")).name}|ser1={eSer1?.FindTagValue(new ShaderTagId("Custom")).name}");
+            var ep0 = eSub0?.GetPass(0);
+            var epid0 = new PassIdentifier(0, 0);
+            var epid1 = new PassIdentifier(1, 0);
+            var kwAbsentGeom = new LocalKeyword(edge, "KW_ABSENT_GEOM");
+            var kwLive = new LocalKeyword(edge, "KW_LIVE");
+            var kwStereo = new LocalKeyword(edge, "STEREO_INSTANCING_ON");
+            var kwStereoMultiview = new LocalKeyword(edge, "STEREO_MULTIVIEW_ON");
+            Emit("edge.stagesAndKw", $"hasG={ep0?.HasShaderStage(ShaderType.Geometry)}|p0.absentGeom={ShaderUtil.PassHasKeyword(edge, epid0, kwAbsentGeom)}|p0.live={ShaderUtil.PassHasKeyword(edge, epid0, kwLive)}|p0.skipStereo={ShaderUtil.PassHasKeyword(edge, epid0, kwStereo)}|p1.absentGeom={ShaderUtil.PassHasKeyword(edge, epid1, kwAbsentGeom)}|p1.live={ShaderUtil.PassHasKeyword(edge, epid1, kwLive)}|p1.skipStereo={ShaderUtil.PassHasKeyword(edge, epid1, kwStereo)}|p1.keepStereo={ShaderUtil.PassHasKeyword(edge, epid1, kwStereoMultiview)}");
+            Emit("edge.getKw0", string.Join(",", ShaderUtil.GetPassKeywords(edge, epid0).Select(k => k.name).OrderBy(n => n, StringComparer.Ordinal)));
+            Emit("edge.getKw1", string.Join(",", ShaderUtil.GetPassKeywords(edge, epid1).Select(k => k.name).OrderBy(n => n, StringComparer.Ordinal)));
+        }
 
         // Invalid inputs for PassHasKeyword / GetPassKeywords
         Emit("passkw.invalid", $"nullS={TryEval(() => ShaderUtil.PassHasKeyword(null, pid00, kwA))}|badPass={TryEval(() => ShaderUtil.PassHasKeyword(multi, new PassIdentifier(0, 99), kwA))}|badSub={TryEval(() => ShaderUtil.PassHasKeyword(multi, new PassIdentifier(99, 0), kwA))}|defKw={TryEval(() => ShaderUtil.PassHasKeyword(multi, pid00, default))}");
@@ -290,6 +313,24 @@ public static class GraphicsRestRunner
         LightmapEditorSettings.bounces = 4;
         Emit("lm.afterSet.hasSettings", Lightmapping.TryGetLightingSettings(out var created));
         Emit("lm.afterSet.syncBounces", $"{LightmapEditorSettings.bounces}|{created?.maxBounces}");
+
+        // maxAtlasHeight independent of maxAtlasSize
+        var maxAtlasHeightProp = lmType.GetProperty("maxAtlasHeight", BindingFlags.Static | BindingFlags.Public);
+        int origAtlasSize = LightmapEditorSettings.maxAtlasSize;
+        int origAtlasHeight = (int)maxAtlasHeightProp.GetValue(null);
+        try
+        {
+            LightmapEditorSettings.maxAtlasSize = 512;
+            int afterSize512 = (int)maxAtlasHeightProp.GetValue(null);
+            maxAtlasHeightProp.SetValue(null, 2048);
+            int afterSet2048 = (int)maxAtlasHeightProp.GetValue(null);
+            Emit("lm.mut.maxAtlasHeight", $"afterSize512={afterSize512}|afterSet2048={afterSet2048}|sizeNow={LightmapEditorSettings.maxAtlasSize}");
+        }
+        finally
+        {
+            LightmapEditorSettings.maxAtlasSize = origAtlasSize;
+            maxAtlasHeightProp.SetValue(null, origAtlasHeight);
+        }
 
         // Round-trip mutations
         LightmapEditorSettings.lightmapper = LightmapEditorSettings.Lightmapper.ProgressiveGPU;

@@ -53,7 +53,7 @@ namespace UnityEngine.Rendering
         public bool Equals(PassIdentifier rhs) => m_SubShaderIndex == rhs.m_SubShaderIndex && m_PassIndex == rhs.m_PassIndex;
         public static bool operator ==(PassIdentifier lhs, PassIdentifier rhs) => lhs.Equals(rhs);
         public static bool operator !=(PassIdentifier lhs, PassIdentifier rhs) => !lhs.Equals(rhs);
-        public override int GetHashCode() => (int)m_SubShaderIndex ^ ((int)m_PassIndex << 16);
+        public override int GetHashCode() => m_SubShaderIndex.GetHashCode() ^ m_PassIndex.GetHashCode();
     }
 
     public partial struct RenderQueueRange : IEquatable<RenderQueueRange>

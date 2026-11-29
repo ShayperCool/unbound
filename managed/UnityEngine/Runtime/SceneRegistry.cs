@@ -46,6 +46,8 @@ namespace Unbound.Runtime
         /// <summary>The scene's Lighting Settings (its LightmapSettings' m_LightingSettings, or
         /// what UnityEditor.Lightmapping assigned since); null: none.</summary>
         internal LightingSettings LightingSettings;
+        /// <summary>The scene's LightmapSettings m_LightmapEditorSettings.m_ReflectionCompression.</summary>
+        internal UnityEngine.Rendering.ReflectionCubemapCompression ReflectionCubemapCompression = UnityEngine.Rendering.ReflectionCubemapCompression.Auto;
         /// <summary>The Lighting Data asset its LightmapSettings name (null when none).</summary>
         internal ObjectRef LightingDataRef;
         /// <summary>The Editor bakes it when it opens it (Lightmapping.bakeOnSceneLoad): its
