@@ -1,8 +1,7 @@
 //! Block formats Unbound keeps only as a layered texture's storage (Texture2DArray,
-//! CubemapArray, Texture3D blocks): ETC2 RGBA1 (punch-through alpha), signed EAC R11 and RG11,
-//! and PVRTC at 2 and 4 bits a texel. They are decoded for reading and for the renderer, which
-//! samples none of them. ETC2 RGBA1 and PVRTC decode with `texture2ddecoder` (MIT OR
-//! Apache-2.0); signed EAC with the EAC definition below.
+//! CubemapArray, Texture3D blocks): signed EAC R11 and RG11, and PVRTC at 2 and 4 bits a texel.
+//! They are decoded for reading and for the renderer, which samples none of them. PVRTC decodes
+//! with `texture2ddecoder` (MIT OR Apache-2.0); signed EAC with the EAC definition below.
 
 use anyhow::{Context, Result, bail};
 
@@ -12,19 +11,12 @@ const PVRTC_RGB4: i32 = 32;
 const PVRTC_RGBA4: i32 = 33;
 const EAC_R_SIGNED: i32 = 42;
 const EAC_RG_SIGNED: i32 = 44;
-const ETC2_RGBA1: i32 = 46;
 
 /// Whether Unity's `TextureFormat` `format` is one of this module's.
 pub fn is_layered_block_format(format: i32) -> bool {
     matches!(
         format,
-        PVRTC_RGB2
-            | PVRTC_RGBA2
-            | PVRTC_RGB4
-            | PVRTC_RGBA4
-            | EAC_R_SIGNED
-            | EAC_RG_SIGNED
-            | ETC2_RGBA1
+        PVRTC_RGB2 | PVRTC_RGBA2 | PVRTC_RGB4 | PVRTC_RGBA4 | EAC_R_SIGNED | EAC_RG_SIGNED
     )
 }
 
@@ -33,26 +25,11 @@ fn is_pvrtc(format: i32) -> bool {
 }
 
 /// One `width` x `height` level as RGBA8 texels, rows in the blocks' order (as GetPixels32 reads
-/// it): ETC2 RGBA1 and PVRTC. Signed EAC has no such reading (the Editor refuses it).
+/// it): PVRTC. Signed EAC has no such reading (the Editor refuses it).
 pub fn decode_rgba(format: i32, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let (w, h) = (width.max(1) as usize, height.max(1) as usize);
     let mut image = vec![0u32; w * h];
-    if format == ETC2_RGBA1 {
-        let columns = w.div_ceil(4);
-        for (i, block) in data.chunks_exact(8).enumerate() {
-            let (bx, by) = (i % columns * 4, i / columns * 4);
-            if by >= h {
-                break;
-            }
-            let mut texels = [0u32; 16];
-            texture2ddecoder::decode_etc2_rgba1_block(block, &mut texels);
-            for y in 0..4.min(h - by) {
-                for x in 0..4.min(w - bx) {
-                    image[(by + y) * w + bx + x] = texels[y * 4 + x];
-                }
-            }
-        }
-    } else if is_pvrtc(format) {
+    if is_pvrtc(format) {
         // PVRTC levels hold at least 8x8 texels at 4 bits (16x8 at 2): a smaller level decodes
         // at that size and keeps its corner.
         let two = matches!(format, PVRTC_RGB2 | PVRTC_RGBA2);
@@ -74,22 +51,6 @@ pub fn decode_rgba(format: i32, data: &[u8], width: u32, height: u32) -> Result<
             [r, g, b, a]
         })
         .collect())
-}
-
-/// The bytes of a block whose texels decode one by one ([`decode_texel`]): ETC2 RGBA1's.
-pub fn texel_block_bytes(format: i32) -> Option<usize> {
-    (format == ETC2_RGBA1).then_some(8)
-}
-
-/// Texel `index` (row-major in the 4x4 block) of an ETC2 RGBA1 block as floats.
-pub fn decode_texel(format: i32, block: &[u8], index: usize) -> Option<[f32; 4]> {
-    if format != ETC2_RGBA1 || block.len() < 8 || index >= 16 {
-        return None;
-    }
-    let mut texels = [0u32; 16];
-    texture2ddecoder::decode_etc2_rgba1_block(block, &mut texels);
-    let [b, g, r, a] = texels[index].to_le_bytes();
-    Some([r, g, b, a].map(|c| f32::from(c) / 255.0))
 }
 
 /// A signed EAC R11 texel of the block at (`x`, `y`), from -1023 to 1023: the base codeword is
@@ -180,10 +141,10 @@ mod tests {
         assert!(decode_rgba(EAC_R_SIGNED, &block, 4, 4).is_err());
     }
 
-    /// PVRTC levels below their least size decode at it and keep the corner; ETC2 RGBA1 decodes
-    /// through its punch-through alpha.
+    /// PVRTC levels below their least size decode at it and keep the corner; ETC2 RGBA1 is handled
+    /// by `BlockFormat::Etc2Rgba1` rather than this layered-only module.
     #[test]
-    fn small_pvrtc_levels_and_etc2_rgba1_decode() {
+    fn small_pvrtc_levels_decode() {
         let data: Vec<u8> = (0..32).map(|i| (i * 37 + 11) as u8).collect();
         for format in [PVRTC_RGB2, PVRTC_RGBA4] {
             let full = decode_rgba(format, &data, 8, 8).unwrap();
@@ -193,11 +154,10 @@ mod tests {
                 assert_eq!(corner[y * 16..][..16], full[y * 32..][..16]);
             }
         }
-        let rgba1 = decode_rgba(ETC2_RGBA1, &data[..8], 4, 4).unwrap();
-        assert_eq!(
-            decode_texel(ETC2_RGBA1, &data[..8], 5).unwrap()[3] * 255.0,
-            f32::from(rgba1[5 * 4 + 3])
+        assert!(
+            is_layered_block_format(EAC_R_SIGNED)
+                && !is_layered_block_format(46)
+                && !is_layered_block_format(41)
         );
-        assert!(is_layered_block_format(ETC2_RGBA1) && !is_layered_block_format(41));
     }
 }
