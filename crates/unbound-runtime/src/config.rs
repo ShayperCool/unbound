@@ -543,27 +543,12 @@ fn asset_ref(v: Option<&Value>) -> Json {
     }
 }
 
-/// The scriptable render pipeline settings: GraphicsSettings' default pipeline, each quality
-/// level the Editor offers with build target group `target` active, its override, the level Play
-/// mode starts with ([`offered_quality_levels`]) and the pipelines' global settings assets.
-fn render_pipeline(project: &Project, target: &str) -> Json {
-    let graphics = read_settings(project, "GraphicsSettings.asset");
-    let quality = read_settings(project, "QualitySettings.asset");
-    let (offered, current) = quality
-        .as_ref()
-        .map_or((Vec::new(), 0), |q| offered_quality_levels(q, target));
-    let levels: Vec<Json> = offered
-        .iter()
-        .map(|l| {
-            json!({
-                "name": l.get("name").and_then(Value::as_str).unwrap_or(""),
-                "pipeline": asset_ref(l.get("customRenderPipeline")),
-                "settings": level_settings(l),
-            })
-        })
-        .collect();
-    let all_levels: Vec<Json> = quality
-        .as_ref()
+/// Every quality level in `QualitySettings.asset` in original asset order, keeping its
+/// `excludedTargetPlatforms` and `customRenderPipeline` so platform-specific queries
+/// (`QualitySettings.GetActiveQualityLevelsForPlatform` / `InternalGetRenderPipelineAssetsForPlatform`)
+/// see levels excluded from the host build target too.
+fn all_quality_levels(quality: Option<&Value>) -> Vec<Json> {
+    quality
         .and_then(|q| q.get("m_QualitySettings"))
         .and_then(Value::as_seq)
         .map_or(&[][..], |v| v)
@@ -584,7 +569,29 @@ fn render_pipeline(project: &Project, target: &str) -> Json {
                 "excludedTargetPlatforms": excluded,
             })
         })
+        .collect()
+}
+
+/// The scriptable render pipeline settings: GraphicsSettings' default pipeline, each quality
+/// level the Editor offers with build target group `target` active, its override, the level Play
+/// mode starts with ([`offered_quality_levels`]) and the pipelines' global settings assets.
+fn render_pipeline(project: &Project, target: &str) -> Json {
+    let graphics = read_settings(project, "GraphicsSettings.asset");
+    let quality = read_settings(project, "QualitySettings.asset");
+    let (offered, current) = quality
+        .as_ref()
+        .map_or((Vec::new(), 0), |q| offered_quality_levels(q, target));
+    let levels: Vec<Json> = offered
+        .iter()
+        .map(|l| {
+            json!({
+                "name": l.get("name").and_then(Value::as_str).unwrap_or(""),
+                "pipeline": asset_ref(l.get("customRenderPipeline")),
+                "settings": level_settings(l),
+            })
+        })
         .collect();
+    let all_levels = all_quality_levels(quality.as_ref());
     let global_settings: serde_json::Map<String, Json> = graphics
         .as_ref()
         .and_then(|g| g.get("m_RenderPipelineGlobalSettingsMap"))
@@ -959,6 +966,30 @@ mod quality_level_tests {
         assert_eq!(offered(&q, "Standalone").0.len(), 6);
         let q = quality(9, [none, none, none, none, none, standalone]);
         assert_eq!(offered(&q, "Standalone").1, 4);
+    }
+
+    #[test]
+    fn all_quality_levels_preserves_excluded_platforms_and_pipelines() {
+        let docs = unbound_yaml::parse_documents(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 0\n  m_QualitySettings:\n  - name: L0\n    excludedTargetPlatforms:\n    - Standalone\n    - tvOS\n    customRenderPipeline: {fileID: 11400000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 2}\n  - name: L1\n    excludedTargetPlatforms: []\n    customRenderPipeline: {fileID: 0}\n",
+        )
+        .unwrap();
+        let all = all_quality_levels(Some(&docs[0].body));
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["name"], "L0");
+        assert_eq!(
+            all[0]["excludedTargetPlatforms"],
+            json!(["Standalone", "tvOS"])
+        );
+        assert_eq!(
+            all[0]["pipeline"]["guid"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(all[0]["pipeline"]["fileId"], 11400000);
+        assert_eq!(all[1]["name"], "L1");
+        assert_eq!(all[1]["excludedTargetPlatforms"], json!([]));
+        assert!(all[1]["pipeline"].is_null());
+        assert!(all_quality_levels(None).is_empty());
     }
 }
 

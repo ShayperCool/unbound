@@ -10,21 +10,6 @@ namespace UnityEngine.Tests
 {
     public sealed class GraphicsCoreTests
     {
-        sealed class DummyRpA : RenderPipelineAsset<DummyPipeline>
-        {
-            protected override RenderPipeline CreatePipeline() => new DummyPipeline();
-        }
-
-        sealed class DummyRpB : RenderPipelineAsset<DummyPipeline>
-        {
-            protected override RenderPipeline CreatePipeline() => new DummyPipeline();
-        }
-
-        sealed class DummyPipeline : RenderPipeline
-        {
-            protected override void Render(ScriptableRenderContext context, Camera[] cameras) { }
-        }
-
         sealed class CaptureLogHandler : ILogHandler
         {
             public readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
@@ -112,6 +97,7 @@ namespace UnityEngine.Tests
 
                 Assert.Equal(3, QualitySettings.GetActiveQualityLevelsForPlatformCount("Standalone"));
                 Assert.Equal(new[] { 1, 2, 3 }, QualitySettings.GetActiveQualityLevelsForPlatform("Standalone"));
+                Assert.Equal(4, QualitySettings.GetActiveQualityLevelsForPlatformCount("standalone"));
                 Assert.Equal(2, QualitySettings.GetActiveQualityLevelsForPlatformCount("Android"));
                 Assert.Equal(new[] { 0, 1 }, QualitySettings.GetActiveQualityLevelsForPlatform("Android"));
                 Assert.Equal(3, QualitySettings.GetActiveQualityLevelsForPlatformCount("iPhone"));
@@ -121,6 +107,12 @@ namespace UnityEngine.Tests
                 Assert.Equal(4, QualitySettings.GetActiveQualityLevelsForPlatformCount("Unknown"));
                 Assert.Equal(4, QualitySettings.GetActiveQualityLevelsForPlatformCount(""));
                 Assert.Equal(4, QualitySettings.GetActiveQualityLevelsForPlatformCount(null));
+
+                Assert.Equal(3, QualitySettings.InternalGetRenderPipelineAssetsForPlatform("Standalone").Length);
+                Assert.Empty(QualitySettings.InternalGetRenderPipelineAssetsForPlatform("tvOS"));
+
+                QualitySettings.GetRenderPipelineAssetsForPlatform<RenderPipelineAsset>("tvOS", out var emptySet2);
+                Assert.Empty(emptySet2);
 
                 QualitySettings.GetRenderPipelineAssetsForPlatform<RenderPipelineAsset>("tvOS", out var emptySet, out bool emptyAll);
                 Assert.Empty(emptySet);
@@ -151,31 +143,74 @@ namespace UnityEngine.Tests
             var sB = Unbound.Runtime.SceneRegistry.Create("B", "Assets/B.unity", -1);
             sB.IsLoaded = true;
             sB.LightingDataRef = LightingDataAsset.BuiltinDefault;
+            var sUnloaded = Unbound.Runtime.SceneRegistry.Create("U", "Assets/U.unity", -1);
+            sUnloaded.IsLoaded = false;
             Scene created = default;
+            Unbound.Runtime.SceneData preparedUntitled = null;
+            var events = new List<string>();
+            Action onCleared = () => events.Add("cleared");
+            Action onAssetCleared = () => events.Add("assetCleared");
+            Lightmapping.lightingDataCleared += onCleared;
+            Lightmapping.lightingDataAssetCleared += onAssetCleared;
             try
             {
                 Unbound.Runtime.Stubs.Forget("UnityEditor.Lightmapping.SetLightingDataAssetForScene");
+                Unbound.Runtime.Stubs.Forget("UnityEditor.Lightmapping.ClearDiskCache");
                 Unbound.Runtime.SceneRegistry.Loaded.Clear();
-                Unbound.Runtime.SceneRegistry.Loaded.AddRange(new[] { sA, sB });
+                Unbound.Runtime.SceneRegistry.Loaded.AddRange(new[] { sA, sB, sUnloaded });
                 Unbound.Runtime.SceneRegistry.Active = sA;
 
                 var ldaA = Lightmapping.GetLightingDataAssetForScene(new Scene(sA.Handle));
                 Assert.NotNull(ldaA);
                 Assert.Equal("LightingData", ldaA.name);
 
-                // EditorSceneManager.NewScene initializes the built-in LightingData reference.
+                // EditorSceneManager.NewScene and PrepareUntitledPlayModeScene respect Compat.NewObjectDocumentsMeasured.
                 created = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
                 var ldaNew = Lightmapping.GetLightingDataAssetForScene(created);
-                Assert.NotNull(ldaNew);
-                Assert.Equal("LightingData", ldaNew.name);
+                if (Unbound.Runtime.Compat.NewObjectDocumentsMeasured)
+                {
+                    Assert.NotNull(ldaNew);
+                    Assert.Equal("LightingData", ldaNew.name);
+                }
+                else
+                {
+                    Assert.Null(ldaNew);
+                }
 
+                preparedUntitled = SceneManagerInternal.PrepareUntitledPlayModeScene();
+                if (Unbound.Runtime.Compat.NewObjectDocumentsMeasured)
+                    Assert.NotNull(Lightmapping.GetLightingDataAssetForScene(new Scene(preparedUntitled.Handle)));
+                else
+                    Assert.Null(Lightmapping.GetLightingDataAssetForScene(new Scene(preparedUntitled.Handle)));
+                Unbound.Runtime.SceneRegistry.Active = sA;
+
+                // Invalid and unloaded scenes throw ArgumentException.
                 Assert.Throws<ArgumentException>(() => Lightmapping.SetLightingDataAssetForScene(default, null));
+                Assert.Throws<ArgumentException>(() => Lightmapping.SetLightingDataAssetForScene(new Scene(sUnloaded.Handle), null));
 
+                // Clear() keeps LightingDataRef on loaded scenes, clears lightmaps & renderer lightmapIndex, and raises lightingDataCleared.
+                var go = new GameObject("LmRenderer");
+                var mr = go.AddComponent<MeshRenderer>();
+                mr.lightmapIndex = 3;
+                LightmapSettings.lightmaps = new[] { new LightmapData() };
+                events.Clear();
+                Lightmapping.Clear();
+                Assert.Empty(LightmapSettings.lightmaps);
+                Assert.Equal(-1, mr.lightmapIndex);
+                Assert.NotNull(Lightmapping.GetLightingDataAssetForScene(new Scene(sA.Handle)));
+                Assert.NotNull(Lightmapping.GetLightingDataAssetForScene(new Scene(sB.Handle)));
+                Assert.Equal(new[] { "cleared" }, events);
+
+                // ClearLightingDataAsset() clears ALL loaded scenes, marks LightingDataWritten for save, and raises lightingDataAssetCleared.
+                events.Clear();
                 Lightmapping.ClearLightingDataAsset();
                 Assert.Null(Lightmapping.lightingDataAsset);
-                Assert.NotNull(Lightmapping.GetLightingDataAssetForScene(new Scene(sB.Handle)));
+                Assert.Null(Lightmapping.GetLightingDataAssetForScene(new Scene(sB.Handle)));
+                Assert.True(sA.LightingDataWritten);
+                Assert.True(sB.LightingDataWritten);
+                Assert.Equal(new[] { "assetCleared" }, events);
 
-                // Setting null logs no Stubs.Ignored warning; assigning a non-null asset logs Stubs.Ignored.
+                // SetLightingDataAssetForScene(non-null) logs Stubs.Ignored; null logs nothing; lightingDataAsset = null succeeds.
                 Lightmapping.SetLightingDataAssetForScene(new Scene(sA.Handle), null);
                 Assert.Null(Lightmapping.GetLightingDataAssetForScene(new Scene(sA.Handle)));
                 Assert.Empty(capture.Entries);
@@ -184,25 +219,30 @@ namespace UnityEngine.Tests
                 Assert.Same(ldaA, Lightmapping.GetLightingDataAssetForScene(new Scene(sA.Handle)));
                 Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("UnityEditor.Lightmapping.SetLightingDataAssetForScene"));
 
-                LightmapSettings.lightmaps = new[] { new LightmapData() };
-                Lightmapping.Clear();
-                Assert.Empty(LightmapSettings.lightmaps);
-                Assert.Null(Lightmapping.GetLightingDataAssetForScene(new Scene(sB.Handle)));
-                Assert.Null(Lightmapping.GetLightingDataAssetForScene(created));
+                Lightmapping.lightingDataAsset = null;
+                Assert.Null(Lightmapping.lightingDataAsset);
 
+                capture.Entries.Clear();
                 Lightmapping.ClearDiskCache();
+                Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("UnityEditor.Lightmapping.ClearDiskCache"));
+                Object.DestroyImmediate(go);
             }
             finally
             {
+                Lightmapping.lightingDataCleared -= onCleared;
+                Lightmapping.lightingDataAssetCleared -= onAssetCleared;
                 Debug.unityLogger.logHandler = prevHandler;
                 LightmapSettings.lightmaps = prevMaps;
                 if (created.IsValid() && created.Data != null)
                     Unbound.Runtime.SceneRegistry.Forget(created.Data);
+                if (preparedUntitled != null)
+                    Unbound.Runtime.SceneRegistry.Forget(preparedUntitled);
                 Unbound.Runtime.SceneRegistry.Loaded.Clear();
                 Unbound.Runtime.SceneRegistry.Loaded.AddRange(prevLoaded);
                 Unbound.Runtime.SceneRegistry.Active = prevActive;
                 Unbound.Runtime.SceneRegistry.Forget(sA);
                 Unbound.Runtime.SceneRegistry.Forget(sB);
+                Unbound.Runtime.SceneRegistry.Forget(sUnloaded);
             }
         }
     }

@@ -45,23 +45,33 @@ namespace UnityEditor
         public static LightingDataAsset lightingDataAsset
         {
             get => LightingDataOf(SceneRegistry.Active, "Lightmapping.lightingDataAsset");
-            set => throw new NotSupportedException("Unbound: assigning Lightmapping.lightingDataAsset (replacing a scene's baked lighting) is not supported.");
+            set
+            {
+                if (value == null)
+                {
+                    var active = SceneRegistry.Active;
+                    if (active != null && active.IsLoaded)
+                        SetLightingDataAssetForScene(new Scene(active.Handle), null);
+                    return;
+                }
+                throw new NotSupportedException("Unbound: assigning Lightmapping.lightingDataAsset (replacing a scene's baked lighting) is not supported.");
+            }
         }
 
         public static LightingDataAsset GetLightingDataAssetForScene(Scene scene) =>
             LightingDataOf(scene.Data, "Lightmapping.GetLightingDataAssetForScene");
 
         /// <summary>Sets or clears <paramref name="scene"/>'s lighting data asset (matches the Unity
-        /// 6000.0.71f1 Editor, tests/projects/graphicscore lm.setNull.*).</summary>
+        /// 6000.0.71f1 Editor, tests/projects/graphicscore lm.setNull.*, lm.setRestore.*).</summary>
         public static void SetLightingDataAssetForScene(Scene scene, LightingDataAsset lda)
         {
-            if (!scene.IsValid() || scene.Data == null)
+            if (!scene.IsValid() || scene.Data == null || !scene.Data.IsLoaded)
                 throw new ArgumentException("Scene is not valid.", nameof(scene));
             if (lda == null)
             {
                 scene.Data.LightingDataRef = default;
                 scene.Data.BakedOnOpen = false;
-                scene.Data.LightingDataWritten = false;
+                scene.Data.LightingDataWritten = true;
                 return;
             }
             scene.Data.LightingDataRef = lda.Reference;
@@ -71,33 +81,50 @@ namespace UnityEditor
                 "assigning a non-null LightingDataAsset updates the scene's lightingDataAsset reference without reloading baked lightmaps");
         }
 
-        /// <summary>Clears the active scene's lighting data asset (matches the Unity 6000.0.71f1
-        /// Editor, tests/projects/graphicscore lm.clearLda*).</summary>
+        /// <summary>Clears every loaded scene's lighting data asset and raises
+        /// <see cref="lightingDataAssetCleared"/> (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/graphicscore lm.clearLda*).</summary>
         public static void ClearLightingDataAsset()
-        {
-            var active = SceneRegistry.Active;
-            if (active == null || !active.IsLoaded) return;
-            active.LightingDataRef = default;
-            active.BakedOnOpen = false;
-            active.LightingDataWritten = false;
-        }
-
-        /// <summary>Clears loaded scenes' lighting data references and active lightmaps (matches the
-        /// Unity 6000.0.71f1 Editor, tests/projects/graphicscore lm.clear*).</summary>
-        public static void Clear()
         {
             foreach (var scene in SceneRegistry.Loaded)
             {
                 if (!scene.IsLoaded) continue;
                 scene.LightingDataRef = default;
                 scene.BakedOnOpen = false;
-                scene.LightingDataWritten = false;
+                scene.LightingDataWritten = true;
             }
-            LightmapSettings.lightmaps = Array.Empty<LightmapData>();
+            lightingDataAssetCleared?.Invoke();
         }
 
-        [Unbound.EditorFaithful("Unbound keeps no Unity GI disk cache; nothing to clear (tests/projects/graphicscore lm.clearDiskCache)")]
-        public static void ClearDiskCache() { }
+        /// <summary>Clears runtime lightmaps and renderer lightmap indices without deleting scenes'
+        /// <see cref="LightingDataAsset"/> references, and raises <see cref="lightingDataCleared"/>
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/graphicscore lm.clear*).</summary>
+        public static void Clear()
+        {
+            LightmapSettings.lightmaps = Array.Empty<LightmapData>();
+            LightmapSettings.lightProbes = null;
+            foreach (var scene in SceneRegistry.Loaded)
+            {
+                if (!scene.IsLoaded) continue;
+                foreach (var root in scene.Roots)
+                    if (root != null) ResetRendererLightmapIndices(root.transform);
+            }
+            lightingDataCleared?.Invoke();
+        }
+
+        static void ResetRendererLightmapIndices(Transform t)
+        {
+            foreach (var c in t.m_GameObject.m_Components)
+                if (c is Renderer r && !r.m_Destroyed) r.lightmapIndex = -1;
+            for (int i = 0; i < t.m_Children.Count; i++)
+                ResetRendererLightmapIndices(t.m_Children[i]);
+        }
+
+        public static void ClearDiskCache()
+        {
+            Stubs.Ignored("UnityEditor.Lightmapping.ClearDiskCache",
+                "does not delete Unbound's LibraryUnbound/RealtimeGI or BakedGI disk caches");
+        }
 
         static LightingDataAsset LightingDataOf(SceneData scene, string member)
         {

@@ -1297,7 +1297,10 @@ namespace Unbound.Runtime
                     if (classId == LightmapSettingsId && m_Target.Scene.LightingDataWritten)
                     {
                         var data = m_Target.Scene.LightingDataRef;
-                        doc.Body.Set("m_LightingDataAsset", FlowValue(FormattableString.Invariant($"{{fileID: {data.FileId}, guid: {data.Guid}, type: {data.Type}}}")));
+                        var text = data.IsNull
+                            ? "{fileID: 0}"
+                            : FormattableString.Invariant($"{{fileID: {data.FileId}, guid: {data.Guid}, type: {data.Type}}}");
+                        doc.Body.Set("m_LightingDataAsset", FlowValue(text));
                     }
                     m_Out[doc.FileId] = doc;
                 }
