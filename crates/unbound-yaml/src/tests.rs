@@ -499,6 +499,62 @@ fn tag_manager_tabbed_block_can_resume_at_consecutive_outdented_items() {
 }
 
 #[test]
+fn tag_manager_resumed_block_body_starts_at_the_value_column() {
+    for (body_indent, keeps_tail) in [("     ", false), ("      ", true)] {
+        let text = format!(
+            concat!(
+                "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
+                "  - | # Mark:\tcomment\n      Body\n",
+                "    - | # Two:\tcomment\n{body_indent}Body\n",
+                "   - More\n  - Tail\n  tags: [Following]\n",
+            ),
+            body_indent = body_indent,
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let body = &documents[0].body;
+        let rendering = body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(rendering[1..3], [Value::Null, Value::Null]);
+        assert_eq!(rendering.len(), if keeps_tail { 5 } else { 3 });
+        if keeps_tail {
+            assert_eq!(rendering[3].as_str(), Some("More"));
+            assert_eq!(rendering[4].as_str(), Some("Tail"));
+        }
+        assert_eq!(body.get("tags").is_some(), keeps_tail);
+    }
+}
+
+#[test]
+fn tag_manager_wrapped_block_collection_requires_deeper_lines() {
+    for (closer_indent, keeps_tail) in [("  ", false), ("   ", false), ("    ", true)] {
+        let text = format!(
+            concat!(
+                "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
+                "  - | # Marker:\tcomment\n    Body\n",
+                "   - [First,\n{closer_indent}]\n  - Tail\n  tags: [Following]\n",
+            ),
+            closer_indent = closer_indent,
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let body = &documents[0].body;
+        let rendering = body
+            .get("m_RenderingLayers")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(rendering[1], Value::Null);
+        if keeps_tail {
+            assert_eq!(rendering[2].as_seq().unwrap()[0].as_str(), Some("First"));
+            assert_eq!(rendering[3].as_str(), Some("Tail"));
+        } else {
+            assert_eq!(rendering[2..], [Value::Null]);
+        }
+        assert_eq!(body.get("tags").is_some(), keeps_tail);
+    }
+}
+
+#[test]
 fn tag_manager_tabbed_block_blank_slot_requires_a_line_break() {
     for (end, slot_count) in [("\n  ", 2), ("\n  \n", 3), ("\n\n", 3), ("\n", 2), ("", 2)] {
         let text = format!(

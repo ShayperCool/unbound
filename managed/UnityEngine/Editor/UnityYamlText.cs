@@ -470,10 +470,11 @@ namespace Unbound.Runtime
             {
                 int cursor = 0;
                 YText value;
+                var boundary = FlowContinuation.Unquoted;
                 if (arrayField)
                     value = mapping ? ReadTagManagerFlowMap(raw, ref cursor, sortingCollection: true)
                         : ReadTagManagerFlowList(raw, ref cursor, sortingEntries);
-                else if (SkipTagManagerFlowCollection(raw, ref cursor, out bool stopsBlock))
+                else if (SkipTagManagerFlowCollection(raw, ref cursor, out boundary))
                 {
                     if (mapping && sortingEntries)
                     {
@@ -482,7 +483,7 @@ namespace Unbound.Runtime
                     }
                     else value = YText.Scalar("");
                 }
-                else if (stopsBlock)
+                else if (boundary == FlowContinuation.EndsBlock)
                 {
                     at = next;
                     while (at < lines.Count && lines[at].Indent > 0) at++;
@@ -495,10 +496,20 @@ namespace Unbound.Runtime
                     at = next;
                     return value;
                 }
-                if (next >= lines.Count || lines[next].Indent < indent ||
-                    (lines[next].Indent == indent && !lines[next].Text.AsSpan().TrimStart(" \t").StartsWith(mapping ? "}" : "]")))
+                if (next >= lines.Count) return null;
+                var continuation = lines[next];
+                if (!arrayField && boundary != FlowContinuation.Quoted && continuation.Indent <= indent)
+                {
+                    at = next;
+                    DiscardTagManagerBody(lines, ref at);
+                    return YText.Scalar("");
+                }
+                if (boundary == FlowContinuation.Quoted && continuation.Indent == 0 && TryTagManagerHeader(continuation.Text, out _, out _))
                     return null;
-                var continuation = lines[next++];
+                if (arrayField && (continuation.Indent < indent ||
+                    (continuation.Indent == indent && !continuation.Text.AsSpan().TrimStart(" \t").StartsWith(mapping ? "}" : "]"))))
+                    return null;
+                next++;
                 raw += new string('\n', continuation.EmptyLinesBefore + 1)
                     + new string(' ', continuation.Indent) + continuation.Text;
             }
@@ -545,9 +556,11 @@ namespace Unbound.Runtime
         static bool SkipTagManagerFlowCollection(string raw, ref int at) =>
             SkipTagManagerFlowCollection(raw, ref at, out _);
 
-        static bool SkipTagManagerFlowCollection(string raw, ref int at, out bool stopsBlock)
+        enum FlowContinuation { Unquoted, Quoted, EndsBlock }
+
+        static bool SkipTagManagerFlowCollection(string raw, ref int at, out FlowContinuation continuation)
         {
-            stopsBlock = false;
+            continuation = FlowContinuation.Unquoted;
             var entries = new Stack<(char Close, bool ReadingKey)>();
             bool scalarStart = true;
             while (at < raw.Length)
@@ -574,7 +587,11 @@ namespace Unbound.Runtime
                         break;
                     case '\'' or '"' when scalarStart:
                         int closing = ClosingQuote(raw, at, c);
-                        if (closing < 0) return false;
+                        if (closing < 0)
+                        {
+                            continuation = FlowContinuation.Quoted;
+                            return false;
+                        }
                         at = closing + 1;
                         scalarStart = false;
                         break;
@@ -589,7 +606,8 @@ namespace Unbound.Runtime
             // completed fields continue through the surrounding collection.
             var last = raw.AsSpan().TrimEnd(" \t\r\n")[^1];
             var frame = entries.Peek();
-            stopsBlock = last == '[' || (frame.Close == '}' && !frame.ReadingKey && last is not ('\'' or '"' or ']' or '}'));
+            if (last == '[' || (frame.Close == '}' && !frame.ReadingKey && last is not ('\'' or '"' or ']' or '}')))
+                continuation = FlowContinuation.EndsBlock;
             return false;
         }
 
@@ -731,6 +749,11 @@ namespace Unbound.Runtime
                 }
                 if (text == "-" || (tagManagerScalars && rest.Length == 0))
                 {
+                    if (array == TagManagerArray.Names && text == "-")
+                    {
+                        DiscardTagManagerBody(lines, ref at);
+                        break;
+                    }
                     seq.Items.Add(at < lines.Count && lines[at].Indent > line.Indent ? ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars) : YText.Scalar(null));
                     seq.Items[seq.Items.Count - 1].Flow = seq.Items[seq.Items.Count - 1].Flow;
                     continue;
@@ -751,7 +774,7 @@ namespace Unbound.Runtime
                         DiscardTagManagerBody(lines, ref at);
                     else
                     {
-                        var boundary = DiscardTabbedBlockBody(lines, ref at, line.Indent);
+                        var boundary = DiscardTabbedBlockBody(lines, ref at, indent, itemIndent);
                         if (boundary == TabbedBlockEnd.EmptySlot) slots++;
                         if (boundary == TabbedBlockEnd.OutdentedItem) resumedIndent = lines[at].Indent;
                     }
@@ -848,7 +871,7 @@ namespace Unbound.Runtime
 
         enum TabbedBlockEnd { NextLine, EmptySlot, OutdentedItem }
 
-        static TabbedBlockEnd DiscardTabbedBlockBody(List<Line> lines, ref int at, int indent)
+        static TabbedBlockEnd DiscardTabbedBlockBody(List<Line> lines, ref int at, int sequenceIndent, int itemIndent)
         {
             int? bodyIndent = null;
             while (at < lines.Count)
@@ -857,15 +880,15 @@ namespace Unbound.Runtime
                 var text = line.Text.AsSpan().TrimStart(" \t");
                 if (line.EmptyLinesBefore == 0)
                 {
-                    if (line.Indent > indent && line.Indent >= (bodyIndent ?? line.Indent))
+                    if (line.Indent >= (bodyIndent ?? itemIndent))
                     {
                         if (!text.IsEmpty) bodyIndent ??= line.Indent;
                         at++;
                         continue;
                     }
-                    if (line.Indent > indent && IsItem(line.Text))
+                    if (line.Indent > sequenceIndent && IsItem(line.Text))
                         return TabbedBlockEnd.OutdentedItem;
-                    if (line.Indent <= indent && !text.IsEmpty && text[0] != '#'
+                    if (line.Indent <= sequenceIndent && !text.IsEmpty && text[0] != '#'
                         && (DocumentMarker(line) || IsItem(line.Text) || KeyEnd(line.Text, tagManager: true) >= 0))
                         return TabbedBlockEnd.NextLine;
                 }
