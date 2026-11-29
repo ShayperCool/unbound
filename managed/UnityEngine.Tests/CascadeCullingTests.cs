@@ -326,17 +326,28 @@ namespace UnityEngine.Tests
         [Fact]
         public void AsymmetricObliqueAndInfiniteFarSliceSpheresRemainBoundedAndEncloseCorners()
         {
-            // Horizontal lens shift that enters Circumsphere: centroid bound prevents radius inflation
-            // and preserves Y symmetry in camera space.
+            // Horizontal and vertical lens shifts that enter Circumsphere: requiring all eight corners
+            // to be cospherical falls back to the centroid sphere smoothly, preserving mirror symmetry
+            // across the unshifted axis and preventing radius inflation or discontinuous jumps.
             m_Camera.usePhysicalProperties = true;
             m_Camera.aspect = 16f / 9f;
             m_Camera.fieldOfView = 26.99f;
             m_Camera.nearClipPlane = 0.3f;
             m_Camera.farClipPlane = 1000f;
-            m_Camera.lensShift = new Vector2(0.35f, 0f);
-            var shifted = AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
-            var shiftedView = m_Camera.worldToCameraMatrix.MultiplyPoint(new Vector3(shifted.x, shifted.y, shifted.z));
-            Assert.InRange(Math.Abs(shiftedView.y), 0f, 1e-4f);
+            foreach (float sx in new[] { 0.1f, 0.2f, 0.35f })
+            {
+                m_Camera.lensShift = new Vector2(sx, 0f);
+                var shifted = AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
+                var shiftedView = m_Camera.worldToCameraMatrix.MultiplyPoint(new Vector3(shifted.x, shifted.y, shifted.z));
+                Assert.InRange(Math.Abs(shiftedView.y), 0f, 1e-4f);
+            }
+            foreach (float sy in new[] { 0.2f, 0.35f })
+            {
+                m_Camera.lensShift = new Vector2(0f, sy);
+                var shifted = AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
+                var shiftedView = m_Camera.worldToCameraMatrix.MultiplyPoint(new Vector3(shifted.x, shifted.y, shifted.z));
+                Assert.InRange(Math.Abs(shiftedView.x), 0f, 1e-4f);
+            }
 
             // Oblique reflection camera whose 4 diagonal corners are nearly coplanar: without the
             // centroid radius guard, Circumsphere blows up by >200x (r ~ 1710 vs centroid ~ 8.44).

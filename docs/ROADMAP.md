@@ -147,7 +147,7 @@ In dependency order; each item ends with an Editor-reference probe.
       axes and sprite sort points, SubShader LOD, per-material property blocks, Graphics.DrawMesh
       lit and shadowed, per-object base lights and cookie suns, `.renderTexture` assets, baked
       reflection probes, Display 1 only (`tests/projects/builtinrp`, `baked`, `display`). Left:
-      first-frame motion of objects made and moved that frame.
+      first-frame motion of objects made and moved that frame, skinned motion vectors.
 - [x] Built-in RP features: projectors, replacement shaders, oblique mirror cameras with inverted
       culling and target buffers, cubemap renders, realtime reflection probes, camera skyboxes,
       Deferred Shading (Unity's deferred shaders) and Vertex Lit paths, material variants, raster

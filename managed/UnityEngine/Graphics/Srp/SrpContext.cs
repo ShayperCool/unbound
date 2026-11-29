@@ -687,8 +687,12 @@ namespace UnityEngine.Rendering
                 if (float.IsFinite(ox) && float.IsFinite(oy) && float.IsFinite(oz))
                 {
                     center = new Vector3(ox, oy, oz);
+                    float r4Sq = (p0 - center).sqrMagnitude;
                     float r2 = MaxSquaredDistance(points, center);
-                    if (float.IsFinite(r2) && r2 <= centroidR2)
+                    // Only accept the four-corner circumsphere when all eight corners are cospherical
+                    // within single-precision rounding (symmetric frustums) and tighter than the
+                    // centroid sphere; asymmetric/oblique slices stay on the symmetric centroid sphere.
+                    if (float.IsFinite(r2) && r2 <= r4Sq * (1f + 1e-4f) && r2 <= centroidR2)
                     {
                         radius = MathF.Sqrt(Math.Max(0f, r2));
                         return;
