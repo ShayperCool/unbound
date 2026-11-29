@@ -1473,7 +1473,8 @@ namespace Unbound.Runtime
             if (o is Material material)
             {
                 var writer = new UnityYamlWriter.Writer(new StringBuilder(), ids, null, references, locations);
-                SceneFiles.Overlay(doc.Body, MaterialTypeTree.FileBody(material, r => SceneFiles.FlowValue(writer.ReferenceText(r))), ref unlocated);
+                bool includeVariantFields = doc.Body.Get("m_Parent") != null || material.isVariant;
+                SceneFiles.Overlay(doc.Body, MaterialTypeTree.FileBody(material, r => SceneFiles.FlowValue(writer.ReferenceText(r)), includeVariantFields), ref unlocated);
                 return true;
             }
             if (o is UnityEngine.U2D.SpriteAtlas atlas && !atlas.IsFromImporter)
