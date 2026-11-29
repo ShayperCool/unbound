@@ -59,9 +59,9 @@ namespace UnityEditor
         /// <summary>Whether the postprocessors change prefab imports.</summary>
         internal static bool Prefabs => PrefabHooks.Count > 0;
 
-        /// <summary>Whether a prefab's import calls a postprocessor (OnPreprocessAsset, which every
-        /// asset's import starts with, or OnPostprocessPrefab).</summary>
-        static bool PrefabImportsCalled => Prefabs || AssetPostprocessing.Hooks("OnPreprocessAsset").Count > 0;
+        /// <summary>Whether a prefab's import calls a user postprocessor (OnPreprocessAsset, which
+        /// every asset's import starts with, or OnPostprocessPrefab).</summary>
+        internal static bool PrefabImportsCalled => Prefabs || AssetPostprocessing.HasUserOnPreprocessAsset();
 
         /// <summary>Tells the native expansion which imports the postprocessors are called on.</summary>
         internal static void Announce()

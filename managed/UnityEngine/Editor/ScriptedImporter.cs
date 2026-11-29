@@ -65,6 +65,7 @@ namespace UnityEditor
                 var name = BundleName(NormalizeString(value));
                 if (name == m_AssetBundleName) return;
                 m_AssetBundleName = name;
+                m_BundleFieldsChanged = false;
                 BundleChanged(write: true);
             }
         }
@@ -137,6 +138,7 @@ namespace UnityEditor
                 var variant = BundleName(NormalizeString(value));
                 if (variant == m_AssetBundleVariant) return;
                 m_AssetBundleVariant = variant;
+                m_BundleFieldsChanged = false;
                 // Saved at once too, the name with this variant a name of the database
                 // (tests/projects/assetqueries set_variant.*).
                 BundleChanged(write: true);
