@@ -2111,13 +2111,45 @@ CharacterController:
   m_Radius: 0.5
 ";
 
+        const string DefaultRenderSettingsYaml = @"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!104 &2
+RenderSettings:
+  m_Fog: 0
+  m_FogColor: {r: 0.5, g: 0.5, b: 0.5, a: 1}
+  m_FogMode: 3
+  m_FogDensity: 0.01
+  m_LinearFogStart: 0
+  m_LinearFogEnd: 300
+  m_AmbientSkyColor: {r: 0.212, g: 0.227, b: 0.259, a: 1}
+  m_AmbientEquatorColor: {r: 0.114, g: 0.125, b: 0.133, a: 1}
+  m_AmbientGroundColor: {r: 0.047, g: 0.043, b: 0.035, a: 1}
+  m_AmbientIntensity: 1
+  m_AmbientMode: 0
+  m_SubtractiveShadowColor: {r: 0.42, g: 0.478, b: 0.627, a: 1}
+  m_HaloStrength: 0.5
+  m_FlareStrength: 1
+  m_FlareFadeSpeed: 3
+  m_DefaultReflectionMode: 0
+  m_DefaultReflectionResolution: 128
+  m_ReflectionBounces: 1
+  m_ReflectionIntensity: 1
+";
+
+        static void ResetRenderSettingsToDefaults()
+        {
+            RenderSettings.Read(UnityYaml.Parse(DefaultRenderSettingsYaml)[0].Body, null);
+            RenderSettings.s_EnvironmentProbe = null;
+            RenderSettings.s_BakedProbe = null;
+            RenderSettings.s_BakedReflection = null;
+        }
+
         /// <summary>Edit mode, a scene's Play-mode entry and the RenderSettings in effect, restored
         /// after a test.</summary>
         sealed class PlayEntry : IDisposable
         {
             readonly bool m_Playing = EditorSession.IsPlaying, m_StartedInEdit = EditorSession.StartedInEditMode,
-                m_Options = EditorSettings.enterPlayModeOptionsEnabled, m_Fog = RenderSettings.fog;
-            readonly Light m_Sun = RenderSettings.sun;
+                m_Options = EditorSettings.enterPlayModeOptionsEnabled;
             readonly Func<SceneData, List<YDocument>> m_Reload = SceneLoader.ReloadDocuments;
             readonly string m_Project = ProjectInfo.ProjectPath;
             internal readonly string Project = Path.Combine(Path.GetTempPath(), "unbound-q844-" + Guid.NewGuid().ToString("N"));
@@ -2130,6 +2162,7 @@ CharacterController:
                 EditorSettings.enterPlayModeOptionsEnabled = false;
                 EditorSession.StartedInEditMode = true;
                 EditorSession.IsPlaying = false;
+                ResetRenderSettingsToDefaults();
             }
 
             internal string File(string relative) => Path.Combine(Project, relative);
@@ -2149,8 +2182,7 @@ CharacterController:
                 SceneLoader.ReloadDocuments = m_Reload;
                 if (EditorSession.IsPlaying) EditorSession.DestroyPlayModeObjects();
                 AnimationSystem.EndPlayModeEntry();
-                RenderSettings.fog = m_Fog;
-                RenderSettings.sun = m_Sun;
+                ResetRenderSettingsToDefaults();
                 EditorSession.IsPlaying = m_Playing;
                 EditorSession.StartedInEditMode = m_StartedInEdit;
                 EditorSettings.enterPlayModeOptionsEnabled = m_Options;
@@ -2961,15 +2993,23 @@ CanvasRenderer:
             var scene = scenes.Loaded("UnfiledKept", Relative);
             SceneRegistry.Active = scene;
             var go = new GameObject("UnfiledRoot");
-            go.AddComponent<CanvasRenderer>();
-            var snapA = EditorSession.CaptureEditModeSnapshot(scene);
-            var snapB = EditorSession.CaptureEditModeSnapshot(scene);
-            Assert.True(snapA.HasUnfiledKept);
-            Assert.True(snapB.HasUnfiledKept);
-            Assert.False(snapA.Matches(snapB));
+            try
+            {
+                go.AddComponent<CanvasRenderer>();
+                var snapA = EditorSession.CaptureEditModeSnapshot(scene);
+                var snapB = EditorSession.CaptureEditModeSnapshot(scene);
+                Assert.True(snapA.HasUnfiledKept);
+                Assert.True(snapB.HasUnfiledKept);
+                Assert.False(snapA.Matches(snapB));
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
         }
 
         [Theory]
+        [InlineData("none")]
         [InlineData("environmentProbe")]
         [InlineData("ambientSkybox")]
         public void OwnedSceneRenderSettingsIsModifiedTracksEnvironmentProbeAndAmbientSkybox(string kind)
@@ -3010,28 +3050,25 @@ Transform:
                     sh[0, 0] = 0.75f;
                     RenderSettings.SetEnvironmentProbe(sh);
                 }
-                else
+                else if (kind == "ambientSkybox")
                 {
                     tempMat = new Material();
                     RenderSettings.skybox = tempMat;
                     RenderSettings.ambientIntensity = 1f;
                     RenderSettings.skybox = null;
                 }
-                Assert.True(RenderSettings.IsModified(scene));
+                Assert.Equal(kind != "none", RenderSettings.IsModified(scene));
                 play.Enter(() => SceneYaml);
-                Assert.False(oldGo == null);
+                Assert.Equal(kind == "none", oldGo == null);
             }
             finally
             {
                 if (tempMat != null) Object.DestroyImmediate(tempMat);
-                var reset = scenes.Loaded("ResetRs", "Assets/Scenes/ResetRs.unity");
-                SceneRegistry.Active = reset;
-                RenderSettings.SceneLoaded(reset, UnityYaml.Parse("--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n")[0].Body, null);
-                SceneRegistry.Forget(reset);
             }
         }
 
         [Theory]
+        [InlineData("none")]
         [InlineData("indirectSpecular")]
         [InlineData("environmentProbe")]
         [InlineData("bakedProbe")]
@@ -3076,11 +3113,8 @@ Transform:
                     SceneRegistry.Active = preV10;
                     SceneLoader.LoadPrepared(preV10, UnityYaml.Parse(PreV10Yaml));
                 }
-                else
+                else if (kind != "none")
                 {
-                    var reset = scenes.Loaded("CleanRs", "Assets/Scenes/CleanRs.unity");
-                    SceneRegistry.Active = reset;
-                    RenderSettings.SceneLoaded(reset, UnityYaml.Parse("--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n")[0].Body, null);
                     var sh = new UnityEngine.Rendering.SphericalHarmonicsL2();
                     sh[0, 0] = 0.5f;
                     switch (kind)
@@ -3117,8 +3151,8 @@ Transform:
                 Assert.True(UnityEditor.SceneManagement.EditorSceneManager.SaveScene(created, PathNew));
                 var oldGo = created.Data.Roots[0];
                 play.Enter(() => File.ReadAllText(play.File(PathNew)));
-                // Reloading would wipe the inherited RenderSettings state; scene is kept instead.
-                Assert.False(oldGo == null);
+                // Clean default RenderSettings reloads; inherited non-default state keeps the scene.
+                Assert.Equal(kind == "none", oldGo == null);
             }
             finally
             {
@@ -3130,14 +3164,6 @@ Transform:
                 }
                 if (tempMat != null) Object.DestroyImmediate(tempMat);
                 if (tempCube != null) Object.DestroyImmediate(tempCube);
-                RenderSettings.s_BakedProbe = null;
-                RenderSettings.s_BakedReflection = null;
-                RenderSettings.s_SerializedProbe = null;
-                RenderSettings.s_SerializedReflection = null;
-                var reset = scenes.Loaded("ResetRsAfter", "Assets/Scenes/ResetRsAfter.unity");
-                SceneRegistry.Active = reset;
-                RenderSettings.SceneLoaded(reset, UnityYaml.Parse("--- !u!104 &2\nRenderSettings:\n  m_Fog: 0\n")[0].Body, null);
-                SceneRegistry.Forget(reset);
             }
         }
     }
