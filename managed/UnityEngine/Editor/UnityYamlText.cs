@@ -170,6 +170,7 @@ namespace Unbound.Runtime
         {
             internal int Indent;
             internal int EmptyLinesBefore;
+            internal bool TrailingBlankLine;
             internal string Text;
         }
 
@@ -221,6 +222,8 @@ namespace Unbound.Runtime
                     emptyLines = 0;
                 }
             }
+            if (emptyLines > 1 && lines.Count > 0)
+                lines[^1].TrailingBlankLine = true;
             int at = 0;
             while (at < lines.Count)
             {
@@ -736,6 +739,17 @@ namespace Unbound.Runtime
                         continue;
                     }
                 }
+                if (tagManagerScalars && (rest[0] is '|' or '>') && rest.Contains(":\t", StringComparison.Ordinal))
+                {
+                    for (int i = 0; i + 1 < rest.Length; i++)
+                    {
+                        if (rest[i] == ':' && rest[i + 1] is ' ' or '\t')
+                            seq.Items.Add(YText.Scalar(""));
+                    }
+                    if (DiscardTabbedBlockBody(lines, ref at, indent))
+                        seq.Items.Add(YText.Scalar(""));
+                    continue;
+                }
                 if (KeyEnd(rest, sortingEntries) >= 0)
                 {
                     seq.Items.Add(ParseMap(lines, ref at, itemIndent, rest, tagManagerScalars));
@@ -743,11 +757,6 @@ namespace Unbound.Runtime
                 }
                 if (tagManagerScalars && rest.Length > 0 && rest[0] is not '\'' and not '"' && rest.Contains(":\t", StringComparison.Ordinal))
                 {
-                    if (rest[0] is '|' or '>')
-                    {
-                        while (at < lines.Count && (lines[at].Text.Length == 0 || lines[at].Indent > indent))
-                            at++;
-                    }
                     seq.Items.Add(YText.Scalar(""));
                     continue;
                 }
@@ -764,6 +773,29 @@ namespace Unbound.Runtime
                 Continuations(value, lines, ref at, indent, tagManagerScalars);
             }
             return seq;
+        }
+
+        // Return whether a shallow whitespace boundary contributes an additional empty slot.
+        static bool DiscardTabbedBlockBody(List<Line> lines, ref int at, int indent)
+        {
+            while (at < lines.Count)
+            {
+                var line = lines[at];
+                if (line.EmptyLinesBefore == 0 && line.Indent > indent)
+                {
+                    at++;
+                    continue;
+                }
+                bool whitespace = line.Text.AsSpan().Trim(" \t").IsEmpty;
+                if (line.EmptyLinesBefore == 0 && !whitespace && !line.Text.StartsWith('#'))
+                    return false;
+
+                bool blankSlot = line.EmptyLinesBefore > 0 || (whitespace && !line.Text.Contains('\t'));
+                while (at < lines.Count && !DocumentMarker(lines[at]))
+                    at++;
+                return blankSlot;
+            }
+            return lines[^1].TrailingBlankLine;
         }
 
         static YText ReadValue(string raw, List<Line> lines, ref int at, int indent, bool tagManagerScalars, out string tail)

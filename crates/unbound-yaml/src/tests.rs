@@ -421,6 +421,39 @@ fn tag_manager_tabbed_block_scalar_discards_its_body() {
 }
 
 #[test]
+fn tag_manager_tabbed_block_preserves_slots_and_stops_at_shallow_boundaries() {
+    for (boundary, extra_slot, keeps_tail) in [
+        ("", false, true),
+        ("    \t\n", false, true),
+        ("    # body\n", false, true),
+        ("\n\n", true, false),
+        ("  \n", true, false),
+        ("\t\n", false, false),
+        ("  # boundary\n", false, false),
+    ] {
+        let text = format!(
+            concat!(
+                "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
+                "  - | # Mark: er:\tcomment: More\n    Body\n",
+                "{boundary}",
+                "  - Tail\n  tags: [Ordinary]\n",
+            ),
+            boundary = boundary,
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let body = &documents[0].body;
+        let rendering = body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+        let empty_slots = 3 + usize::from(extra_slot);
+        assert_eq!(rendering.len(), 1 + empty_slots + usize::from(keeps_tail));
+        assert!(rendering[1..=empty_slots].iter().all(|value| *value == Value::Null));
+        if keeps_tail {
+            assert_eq!(rendering.last().and_then(Value::as_str), Some("Tail"));
+        }
+        assert_eq!(body.get("tags").is_some(), keeps_tail);
+    }
+}
+
+#[test]
 fn tag_manager_sorting_collections_read_values_in_source_order() {
     for (items, expected) in [
         ("{name: Custom, uniqueID: 42, locked: 0}", vec![("Default", 0), ("", 1), ("", 1)]),

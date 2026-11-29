@@ -226,6 +226,23 @@ impl<'a> Parser<'a> {
             }
             let content = line.text[1..].trim_start_matches(' ');
             let column = indent + (line.text.len() - content.len());
+            if content.starts_with(['|', '>'])
+                && let Some(header) = self
+                    .tag_manager_lines
+                    .as_ref()
+                    .map(|physical| &physical[self.pos][column..])
+                    .filter(|header| header.contains(":\t"))
+            {
+                let slots = header
+                    .as_bytes()
+                    .windows(2)
+                    .filter(|pair| pair[0] == b':' && matches!(pair[1], b' ' | b'\t'))
+                    .count();
+                self.pos += 1;
+                let blank_slot = usize::from(self.discard_tabbed_block_body(indent));
+                items.extend(std::iter::repeat_n(Value::Null, slots + blank_slot));
+                continue;
+            }
             let item = if content.is_empty() {
                 self.pos += 1;
                 match self.peek_content() {
@@ -266,6 +283,29 @@ impl<'a> Parser<'a> {
             items.push(item);
         }
         Ok(Value::Seq(items))
+    }
+
+    // Return whether a shallow whitespace boundary contributes an additional empty slot.
+    fn discard_tabbed_block_body(&mut self, indent: usize) -> bool {
+        let physical = self.tag_manager_lines.as_ref().unwrap();
+        while let Some(next) = self.lines.get(self.pos) {
+            if next.indent > indent {
+                self.pos += 1;
+                continue;
+            }
+            let raw = physical[self.pos];
+            if raw.is_empty() && self.pos + 1 == physical.len() {
+                break; // The final newline does not open a blank line.
+            }
+            let whitespace = raw.trim_matches([' ', '\t']).is_empty();
+            if next.comment || whitespace {
+                let blank_slot = whitespace && !raw.contains('\t');
+                self.discard_body_lines(1);
+                return blank_slot;
+            }
+            break;
+        }
+        false
     }
 
     fn physical_suffix(&self, rest: &'a str) -> &'a str {
@@ -361,9 +401,6 @@ impl<'a> Parser<'a> {
                 && sequence_indent.is_some()
                 && rest.contains(":\t") =>
             {
-                if rest.starts_with(['|', '>']) {
-                    self.discard_body_lines(parent_indent + 1);
-                }
                 Ok(Value::Null)
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
