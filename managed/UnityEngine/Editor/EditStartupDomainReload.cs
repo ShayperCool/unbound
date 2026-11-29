@@ -319,7 +319,7 @@ namespace UnityEditor
             UnityEditor.MPE.ChannelService.RemoveDomainHandlers(oldContext);
             EditorApplication.RemoveDomainDelayedCallbacks(oldContext);
             Toolbar.RemoveDomainSubToolbars(oldContext);
-            DragAndDrop.RemoveDomainDropHandlers(oldContext);
+            DragAndDrop.ClearDropHandlers();
         }
 
         static void StripStaticDelegates(Type owner, AssemblyLoadContext oldContext)

@@ -94,8 +94,12 @@ namespace UnityEngine.Tests
                 int hostUpdateRuns = 0;
                 EditorApplication.CallbackFunction hostHandler = () => hostUpdateRuns++;
                 EditorApplication.update = hostHandler;
+                int hostSrpRuns = 0;
+                Action<UnityEditor.Rendering.RenderingLayersLimitSettings, string> hostSrpHandler = (_, _) => hostSrpRuns++;
+                Action<ProbeSrpSettings, string> hostProbeSrpHandler = (_, _) => hostSrpRuns++;
+                SessionState.SetInt("q861.domain1.runs", 0);
 
-                RunEditStartupInDomain1(asmName, createdGuid, createdPath, cleanCreatedGuid, cleanCreatedPath);
+                RunEditStartupInDomain1(asmName, createdGuid, createdPath, cleanCreatedGuid, cleanCreatedPath, hostSrpHandler, hostProbeSrpHandler);
 
                 bool collected = EditStartupDomainReload.Reload();
                 Assert.True(collected);
@@ -127,13 +131,17 @@ namespace UnityEngine.Tests
                 EditorApplication.update?.Invoke();
                 BeforeRenderHelper.Invoke();
                 EditorApplication.RunEditorCallbacksNow();
+                UnityEngine.Rendering.GraphicsSettings.CallOnIRenderPipelineGraphicsSettingsChange(
+                    new ProbeSrpSettings(), "maxLightRenderingLayers");
                 Assert.Equal(2, hostUpdateRuns);
-                Assert.Equal(0, (int)holder.GetField("UpdateRuns").GetValue(null));
-                Assert.Equal(0, (int)holder.GetField("DelayedRuns").GetValue(null));
-                Assert.Equal(0, (int)holder.GetField("BeforeRenderRuns").GetValue(null));
+                Assert.Equal(1, hostSrpRuns);
+                UnityEngine.Rendering.GraphicsSettings.Unsubscribe(hostSrpHandler);
+                UnityEngine.Rendering.GraphicsSettings.Unsubscribe(hostProbeSrpHandler);
+                Assert.Equal(0, SessionState.GetInt("q861.domain1.runs", 0));
                 Assert.DoesNotContain(UnityEditor.MPE.ChannelService.s_Handlers.Values, list => list.Count > 0);
                 Assert.Null(PlayerLoopDriver.CurrentLoop.subSystemList?.FirstOrDefault().updateDelegate);
                 Assert.False(DragAndDrop.HasHandler(DragAndDropWindowTarget.sceneView));
+                Assert.True(DragAndDrop.HasHandler(DragAndDropWindowTarget.projectBrowser));
                 Assert.NotNull(Lightmapping.GetAdditionalBakeDelegate());
                 Assert.True(Lightmapping.IsDefaultAdditionalBakeDelegate);
                 float bakeProgress = 0f;
@@ -142,7 +150,7 @@ namespace UnityEngine.Tests
                 Assert.True(bakeDone);
                 Assert.False(UnityEngine.Experimental.GlobalIllumination.Lightmapping.HasCustomDelegate);
                 MainThreadContext.Instance.RunPending();
-                Assert.Equal(0, (int)holder.GetField("PostedRuns").GetValue(null));
+                Assert.Equal(0, SessionState.GetInt("q861.domain1.runs", 0));
 
                 // SessionState survived the domain reload.
                 Assert.Equal("kept-value", SessionState.GetString("q861.reload.test", ""));
@@ -402,7 +410,9 @@ public class ExitPostprocessor : AssetPostprocessor
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        static void RunEditStartupInDomain1(string asmName, string createdGuid, string createdPath, string cleanCreatedGuid, string cleanCreatedPath)
+        static void RunEditStartupInDomain1(string asmName, string createdGuid, string createdPath, string cleanCreatedGuid, string cleanCreatedPath,
+            Action<UnityEditor.Rendering.RenderingLayersLimitSettings, string> hostSrpHandler,
+            Action<ProbeSrpSettings, string> hostProbeSrpHandler)
         {
             var domain1Asm = GameDomain.Find(asmName);
             Assert.NotNull(domain1Asm);
@@ -412,7 +422,10 @@ public class ExitPostprocessor : AssetPostprocessor
             Assert.Null(Type.GetType($"StartupHolder, {asmName}", throwOnError: false));
 
             var holder = domain1Asm.GetType("StartupHolder");
-            holder.GetMethod("RunStartup").Invoke(null, null);
+            holder.GetMethod("RunStartup").Invoke(null, new object[] { hostSrpHandler });
+            var domainProbeSrp = (Action<ProbeSrpSettings, string>)Delegate.CreateDelegate(
+                typeof(Action<ProbeSrpSettings, string>), holder.GetMethod("OnSrpChanged", BindingFlags.Static | BindingFlags.NonPublic));
+            UnityEngine.Rendering.GraphicsSettings.Subscribe(domainProbeSrp + hostProbeSrpHandler);
             Assert.True((bool)holder.GetField("StaticFlag").GetValue(null));
             Assert.True((bool)holder.GetField("UpdateQueued").GetValue(null));
 
@@ -444,10 +457,27 @@ public class ExitPostprocessor : AssetPostprocessor
             Assert.Same(typeof(EditStartupDomainReloadTests),
                 UnityEngine.UIElements.UxmlUtility.ParseType(typeof(EditStartupDomainReloadTests).AssemblyQualifiedName));
 
-            // Post a Domain-1 continuation to MainThreadContext to verify ResetForDomainReload strips it.
+            // Post Domain-1 continuations via direct Post, MainThreadAwaitable.OnCompleted, and PlayerLoopDriver.RunOnMainThread.
             var postMethod = (System.Threading.SendOrPostCallback)Delegate.CreateDelegate(
                 typeof(System.Threading.SendOrPostCallback), holder.GetMethod("OnPosted", BindingFlags.Static | BindingFlags.NonPublic));
             MainThreadContext.Instance.Post(postMethod, null);
+            var mainAction = (Action)Delegate.CreateDelegate(
+                typeof(Action), holder.GetMethod("OnMainThreadAction", BindingFlags.Static | BindingFlags.NonPublic));
+            new MainThreadAwaitable(MainThreadContext.Instance, -1).OnCompleted(mainAction);
+            var mainThreadField = typeof(PlayerLoopDriver).GetField("s_MainThreadId", BindingFlags.Static | BindingFlags.NonPublic);
+            int prevMainThreadId = (int)mainThreadField.GetValue(null);
+            try
+            {
+                mainThreadField.SetValue(null, Environment.CurrentManagedThreadId);
+                var bg = new System.Threading.Thread(() => PlayerLoopDriver.RunOnMainThread(mainAction));
+                bg.Start();
+                bg.Join();
+            }
+            finally
+            {
+                mainThreadField.SetValue(null, prevMainThreadId);
+            }
+            Assert.Equal(0, SessionState.GetInt("q861.domain1.runs", 0));
 
             Assert.NotEmpty(Unity.Properties.TypeUtility.GetTypeDisplayName(holder));
             var uxmlData = Activator.CreateInstance(domain1Asm.GetType("StartupUxmlData"));
@@ -498,7 +528,7 @@ public static class StartupHolder
     public static int BeforeRenderRuns;
     public static int PostedRuns;
 
-    public static void RunStartup()
+    public static void RunStartup(Action<RenderingLayersLimitSettings, string> hostSrpHandler)
     {
         StaticFlag = true;
         UpdateQueued = true;
@@ -506,30 +536,37 @@ public static class StartupHolder
         EditorApplication.update += OnUpdate;
         Application.onBeforeRender += OnBeforeRender;
         GraphicsSettings.Subscribe<RenderingLayersLimitSettings>(OnSrpChanged);
-        GraphicsSettings.Subscribe<RenderingLayersLimitSettings>(OnSrpChanged);
+        GraphicsSettings.Subscribe<RenderingLayersLimitSettings>((Action<RenderingLayersLimitSettings, string>)OnSrpChanged + hostSrpHandler);
         AudioSettings.Mobile.OnMuteStateChanged += OnMuteChanged;
         RemoteSettings.Completed += OnRemoteCompleted;
         CustomRenderTextureManager.textureLoaded += OnCustomTexLoaded;
         UnityEditor.Lightmapping.SetAdditionalBakeDelegate(OnAdditionalBake);
-        UnityEngine.Experimental.GlobalIllumination.Lightmapping.SetDelegate(OnRequestLights);
+        UnityEngine.Experimental.GlobalIllumination.Lightmapping.SetDelegate(
+            (UnityEngine.Experimental.GlobalIllumination.Lightmapping.RequestLightsDelegate)OnRequestLights
+            + UnityEngine.Experimental.GlobalIllumination.Lightmapping.GetDelegate());
         DragAndDrop.AddDropHandler(OnProjectDrop);
         DragAndDrop.AddDropHandler(OnSceneDrop);
+        DragAndDrop.AddDropHandler((DragAndDrop.SceneDropHandler)null);
         var loop = PlayerLoop.GetDefaultPlayerLoop();
         loop.subSystemList[0].updateDelegate += OnLoopTick;
         PlayerLoop.SetPlayerLoop(loop);
     }
 
+    static void BumpDomain1Run() => SessionState.SetInt(""q861.domain1.runs"", SessionState.GetInt(""q861.domain1.runs"", 0) + 1);
+
     static void OnUpdate()
     {
         UpdateQueued = false;
         UpdateRuns++;
+        BumpDomain1Run();
     }
 
-    static void OnDelayed() => DelayedRuns++;
-    static void OnBeforeRender() => BeforeRenderRuns++;
-    static void OnPosted(object state) => PostedRuns++;
-    static void OnChannel(int id, byte[] data) { }
-    static void OnSrpChanged(RenderingLayersLimitSettings s, string p) { }
+    static void OnDelayed() { DelayedRuns++; BumpDomain1Run(); }
+    static void OnBeforeRender() { BeforeRenderRuns++; BumpDomain1Run(); }
+    static void OnPosted(object state) { PostedRuns++; BumpDomain1Run(); }
+    static void OnMainThreadAction() { PostedRuns++; BumpDomain1Run(); }
+    static void OnChannel(int id, byte[] data) => BumpDomain1Run();
+    static void OnSrpChanged(RenderingLayersLimitSettings s, string p) => BumpDomain1Run();
     static void OnMuteChanged(bool muted) { }
     static void OnRemoteCompleted(bool wasUpdated, bool settingsChanged, int response) { }
     static void OnCustomTexLoaded(CustomRenderTexture tex) { }
@@ -630,17 +667,25 @@ public class SeparatePostprocessor : AssetPostprocessor
 
                 UnityEngine.InputForUI.EventProvider.Subscribe(engineConsumer);
                 var domainImpl = (UnityEngine.InputForUI.IEventProviderImpl)Activator.CreateInstance(typeof(DomainScopedProvider<>).MakeGenericType(markerType));
-                var domainBackup = (UnityEngine.InputForUI.IEventProviderImpl)Activator.CreateInstance(typeof(DomainScopedProvider<>).MakeGenericType(markerType));
-                UnityEngine.InputForUI.EventProvider.SetInputSystemProvider(domainBackup);
+                // Case 1: SetMockProvider(domainImpl) over default engine InputManagerProvider clears stale engine s_implMockBackup too.
                 UnityEngine.InputForUI.EventProvider.SetMockProvider(domainImpl);
-
                 UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
 
                 var implField = typeof(UnityEngine.InputForUI.EventProvider).GetField("s_impl", BindingFlags.Static | BindingFlags.NonPublic);
                 var backupField = typeof(UnityEngine.InputForUI.EventProvider).GetField("s_implMockBackup", BindingFlags.Static | BindingFlags.NonPublic);
                 var initField = typeof(UnityEngine.InputForUI.EventProvider).GetField("m_IsInitialized", BindingFlags.Static | BindingFlags.NonPublic);
+                var enabledField = typeof(UnityEngine.InputForUI.EventProvider).GetField("m_IsEnabled", BindingFlags.Static | BindingFlags.NonPublic);
                 Assert.Null(backupField.GetValue(null));
                 Assert.IsType<UnityEngine.InputForUI.InputManagerProvider>(implField.GetValue(null));
+                Assert.True((bool)initField.GetValue(null));
+                Assert.True((bool)enabledField.GetValue(null));
+
+                // Case 2: Domain-1 SetEnabled(false) while an engine consumer remains registered is restored to enabled + initialized on reload.
+                UnityEngine.InputForUI.EventProvider.SetEnabled(false);
+                Assert.False((bool)enabledField.GetValue(null));
+                Assert.False((bool)initField.GetValue(null));
+                UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
+                Assert.True((bool)enabledField.GetValue(null));
                 Assert.True((bool)initField.GetValue(null));
             }
             finally
@@ -652,6 +697,46 @@ public class SeparatePostprocessor : AssetPostprocessor
         }
 
         [Fact]
+        public void GraphicsSettingsSubscribeUnsubscribeAndDispatchHonorMulticastAndDuplicateSemantics()
+        {
+            var settings = new ProbeSrpSettings();
+            int aCalls = 0, bCalls = 0;
+            Action<ProbeSrpSettings, string> a = (_, p) => { if (p == "prop") aCalls++; };
+            Action<ProbeSrpSettings, string> b = (_, p) => { if (p == "prop") bCalls++; };
+            try
+            {
+                // Duplicate + multicast subscribe and partial unsubscribe match Unity's event -= semantics.
+                UnityEngine.Rendering.GraphicsSettings.Subscribe(a);
+                UnityEngine.Rendering.GraphicsSettings.Subscribe(a + b);
+                UnityEngine.Rendering.GraphicsSettings.CallOnIRenderPipelineGraphicsSettingsChange(settings, "prop");
+                Assert.Equal(2, aCalls);
+                Assert.Equal(1, bCalls);
+
+                UnityEngine.Rendering.GraphicsSettings.Unsubscribe(a);
+                UnityEngine.Rendering.GraphicsSettings.CallOnIRenderPipelineGraphicsSettingsChange(settings, "prop");
+                Assert.Equal(3, aCalls);
+                Assert.Equal(2, bCalls);
+
+                UnityEngine.Rendering.GraphicsSettings.Unsubscribe(a);
+                UnityEngine.Rendering.GraphicsSettings.Unsubscribe(b);
+                UnityEngine.Rendering.GraphicsSettings.CallOnIRenderPipelineGraphicsSettingsChange(settings, "prop");
+                Assert.Equal(3, aCalls);
+                Assert.Equal(2, bCalls);
+            }
+            finally
+            {
+                UnityEngine.Rendering.GraphicsSettings.Unsubscribe(a);
+                UnityEngine.Rendering.GraphicsSettings.Unsubscribe(a);
+                UnityEngine.Rendering.GraphicsSettings.Unsubscribe(b);
+            }
+        }
+
+        sealed class ProbeSrpSettings : UnityEditor.Rendering.RenderingLayersLimitSettings
+        {
+            protected override int maxRenderingLayersForPipeline => 32;
+        }
+
+        [Fact]
         public void UxmlParseTypePrefersActiveDomainOverPinnedStaleCollectibleAndHonorsAssemblyQualifier()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
@@ -660,6 +745,7 @@ public class SeparatePostprocessor : AssetPostprocessor
             var prevProject = ProjectInfo.ProjectPath;
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
             var prevFilter = GameDomain.ImageFilter;
+            var prevLogger = Debug.unityLogger.logHandler;
             Assembly pinnedDomain1 = null;
             try
             {
@@ -670,11 +756,14 @@ public class SeparatePostprocessor : AssetPostprocessor
 
                 var asmName = "UxmlShadowProbe_" + Guid.NewGuid().ToString("N").Substring(0, 8);
                 var dllPath = EmitAssembly(tempDir, asmName, @"
+using UnityEngine.UIElements;
 namespace UnityEngine.Tests
 {
     public sealed class ShadowProbeType {}
 }
-public sealed class ReloadedUxmlOnlyType {}");
+public sealed class ReloadedUxmlOnlyType {}
+[UxmlElement(""Q861PinnedCustomTag"")]
+public partial class ReloadedUxmlElement : VisualElement {}");
                 var gameAsm = new GameAssembly { Name = asmName, Dll = dllPath, SourcePath = "Assets/UxmlShadow.cs", Editor = false, Sources = new[] { "Assets/UxmlShadow.cs" } };
                 GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
                 pinnedDomain1 = GameDomain.Find(asmName);
@@ -695,10 +784,30 @@ public sealed class ReloadedUxmlOnlyType {}");
                 // Explicit game assembly qualifier resolves to Domain 2's colliding type.
                 Assert.Same(domain2Asm.GetType("UnityEngine.Tests.ShadowProbeType"),
                     UnityEngine.UIElements.UxmlUtility.ParseType($"UnityEngine.Tests.ShadowProbeType, {asmName}"));
+
+                // Sibling UXML lookup paths (UxmlTypeIndex.FindCustomName and UxmlBuilder.FindType via VisualTreeAsset)
+                // also skip the pinned stale collectible Domain 1 and instantiate Domain 2's type without duplicate-name errors.
+                var vta = ScriptableObject.CreateInstance<UnityEngine.UIElements.VisualTreeAsset>();
+                vta.name = "Q861PinnedProbe";
+                Unbound.UIElements.UxmlImporter.Import("Assets/Q861PinnedProbe.uxml",
+                    "<ui:UXML xmlns:ui=\"UnityEngine.UIElements\"><Q861PinnedCustomTag /><ReloadedUxmlElement /></ui:UXML>", vta);
+                var root = new UnityEngine.UIElements.VisualElement();
+                vta.CloneTree(root);
+                Assert.Equal(2, root.childCount);
+                Assert.Same(domain2Asm.GetType("ReloadedUxmlElement"), root[0].GetType());
+                Assert.Same(domain2Asm.GetType("ReloadedUxmlElement"), root[1].GetType());
+                Object.DestroyImmediate(vta);
+
+                // Missing type hits UxmlUtility.ParseType's TypeLoadException log path and returns defaultType.
+                var logCapture = new CapturingLogHandler();
+                Debug.unityLogger.logHandler = logCapture;
+                Assert.Same(typeof(Object), UnityEngine.UIElements.UxmlUtility.ParseType("Missing.Q861.Type, MissingAsm", typeof(Object)));
+                Assert.Contains(logCapture.Exceptions, e => e is TypeLoadException && e.Message.Contains("Missing.Q861.Type"));
                 GC.KeepAlive(pinnedDomain1);
             }
             finally
             {
+                Debug.unityLogger.logHandler = prevLogger;
                 GameDomain.ImageFilter = prevFilter;
                 ProjectInfo.ProjectPath = prevProject;
                 ProjectInfo.UnboundDirectoryPath = prevUnbound;
@@ -719,11 +828,12 @@ public sealed class ReloadedUxmlOnlyType {}");
         sealed class CapturingLogHandler : ILogHandler
         {
             internal readonly List<string> Warnings = new List<string>();
+            internal readonly List<Exception> Exceptions = new List<Exception>();
             public void LogFormat(LogType logType, Object context, string format, params object[] args)
             {
                 if (logType == LogType.Warning) Warnings.Add(args.Length == 0 ? format : string.Format(format, args));
             }
-            public void LogException(Exception exception, Object context) { }
+            public void LogException(Exception exception, Object context) => Exceptions.Add(exception);
         }
 
         sealed class FourArgPostprocessor : AssetPostprocessor

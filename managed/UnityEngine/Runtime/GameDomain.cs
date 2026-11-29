@@ -212,22 +212,32 @@ namespace Unbound.Runtime
             return false;
         }
 
-        /// <summary>Whether <paramref name="d"/> references a method, generic argument or target
-        /// from <paramref name="context"/>.</summary>
+        /// <summary>Whether <paramref name="assembly"/> lives in a collectible load context that is
+        /// no longer the active game domain.</summary>
+        internal static bool IsStaleCollectible(Assembly assembly) =>
+            assembly != null && CurrentContext != null
+            && AssemblyLoadContext.GetLoadContext(assembly) is { IsCollectible: true } alc
+            && alc != CurrentContext;
+
+        /// <summary>Whether <paramref name="d"/> (or any entry in its invocation list) references a
+        /// method, generic argument or target from <paramref name="context"/>.</summary>
         internal static bool BelongsTo(Delegate d, AssemblyLoadContext context)
         {
             if (d == null || context == null) return false;
-            var method = d.Method;
-            if (method != null)
+            foreach (var single in d.GetInvocationList())
             {
-                if (BelongsTo(method.DeclaringType, context)) return true;
-                if (method.IsGenericMethod)
+                var method = single.Method;
+                if (method != null)
                 {
-                    foreach (var arg in method.GetGenericArguments())
-                        if (BelongsTo(arg, context)) return true;
+                    if (BelongsTo(method.DeclaringType, context)) return true;
+                    if (method.IsGenericMethod)
+                    {
+                        foreach (var arg in method.GetGenericArguments())
+                            if (BelongsTo(arg, context)) return true;
+                    }
                 }
+                if (single.Target != null && BelongsTo(single.Target.GetType(), context)) return true;
             }
-            if (d.Target != null && BelongsTo(d.Target.GetType(), context)) return true;
             return false;
         }
 

@@ -95,7 +95,7 @@ namespace Unbound.Runtime
         internal static void RunOnMainThread(Action action)
         {
             if (IsMainThread) action();
-            else MainThreadContext.Instance.Post(_ => action(), null);
+            else MainThreadContext.Instance.Post(static s => ((Action)s)(), action);
         }
         internal static bool QuitRequested => s_QuitRequested;
         internal static int ExitCode => s_ExitCode;

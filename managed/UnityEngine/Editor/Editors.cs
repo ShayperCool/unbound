@@ -460,25 +460,6 @@ namespace UnityEditor
             m_DropHandlers = null;
         }
 
-        internal static void RemoveDomainDropHandlers(System.Runtime.Loader.AssemblyLoadContext oldContext)
-        {
-            if (m_DropHandlers == null || oldContext == null) return;
-            List<int> removeKeys = null;
-            foreach (var pair in m_DropHandlers)
-            {
-                pair.Value.RemoveAll(d => GameDomain.BelongsTo(d, oldContext));
-                if (pair.Value.Count == 0
-                    && pair.Key != DragAndDropWindowTarget.projectBrowser
-                    && pair.Key != DragAndDropWindowTarget.inspector
-                    && pair.Key != DragAndDropWindowTarget.hierarchy)
-                {
-                    (removeKeys ??= new List<int>()).Add(pair.Key);
-                }
-            }
-            if (removeKeys != null)
-                foreach (var key in removeKeys) m_DropHandlers.Remove(key);
-        }
-
         /// <summary>Adds a handler for a view; one already added throws (null is a handler too)
         /// (measured: tests/projects/editorload drop.*).</summary>
         internal static void AddDropHandler(int dropDstId, Delegate handler)

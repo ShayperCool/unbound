@@ -237,7 +237,7 @@ namespace Unbound.UIElements
         {
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
             {
-                if (!IsGameAssembly(assembly)) continue;
+                if (!IsGameAssembly(assembly) || GameDomain.IsStaleCollectible(assembly)) continue;
                 Type[] types;
                 try
                 {
@@ -827,10 +827,6 @@ namespace Unbound.UIElements
             error = null;
             var name = text.Trim();
             if (name.Length == 0) return true;
-            static bool IsStaleCollectible(Assembly asm) =>
-                asm != null && GameDomain.CurrentContext != null
-                && System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(asm) is { IsCollectible: true } alc
-                && alc != GameDomain.CurrentContext;
             // Honor explicit assembly qualifiers and generic arguments via GameDomain.ResolveType
             // first (searches active GameDomain, facades, and default ALC), then fall back to
             // scanning active GameDomain and non-stale loaded assemblies for unqualified or
@@ -838,7 +834,7 @@ namespace Unbound.UIElements
             Type found = null;
             try { found = GameDomain.ResolveType(name); }
             catch (Exception) { found = null; }
-            if (found != null && IsStaleCollectible(found.Assembly)) found = null;
+            if (found != null && GameDomain.IsStaleCollectible(found.Assembly)) found = null;
             if (found == null)
             {
                 int comma = name.IndexOf(',');
@@ -853,7 +849,7 @@ namespace Unbound.UIElements
                 {
                     foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                     {
-                        if (IsStaleCollectible(assembly)) continue;
+                        if (GameDomain.IsStaleCollectible(assembly)) continue;
                         try
                         {
                             found = assembly.GetType(typeName, false);
