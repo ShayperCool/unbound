@@ -455,12 +455,24 @@ namespace Unbound.Runtime
         /// <summary>The loaded project importers by the type hash an importer override names
         /// (<see cref="OverrideHash"/>).</summary>
         static Dictionary<string, Type> s_ByOverrideHash = new Dictionary<string, Type>(StringComparer.Ordinal);
+        /// <summary>Extensions rejected because two or more ScriptedImporters declare them.</summary>
+        static HashSet<string> s_Rejected = new HashSet<string>(StringComparer.Ordinal);
+
+        /// <summary>Built-in UI Toolkit ScriptedImporters by extension (measured on Unity
+        /// 6000.0.71f1: tests/projects/importerpick, tests/projects/uitkimporters).</summary>
+        static readonly Dictionary<string, Type> s_BuiltinUiToolkitByExtension = new Dictionary<string, Type>(StringComparer.Ordinal)
+        {
+            ["uss"] = typeof(UnityEditor.UIElements.StyleSheets.StyleSheetImporter),
+            ["tss"] = typeof(UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter),
+            ["uxml"] = typeof(UnityEditor.UIElements.UIElementsViewImporter),
+        };
 
         internal static void ClearDomainCache()
         {
             s_ByExtension.Clear();
             s_OverridesByExtension.Clear();
             s_ByOverrideHash.Clear();
+            s_Rejected.Clear();
         }
 
         /// <summary>The hash an importer override (<c>importerOverride:</c> <c>scriptedImporterType</c>)
@@ -487,11 +499,17 @@ namespace Unbound.Runtime
 
         static string ExtensionOf(string path) => System.IO.Path.GetExtension(path ?? "").TrimStart('.').ToLowerInvariant();
 
-        /// <summary>The ScriptedImporter class the project declares for a path's extension, or null.</summary>
+        /// <summary>The ScriptedImporter class declared for a path's extension (a project importer,
+        /// or on measured releases a built-in UI Toolkit importer unless rejected), or null.</summary>
         internal static Type ForExtension(string path)
         {
             var ext = ExtensionOf(path);
-            return ext.Length > 0 && s_ByExtension.TryGetValue(ext, out var type) ? type : null;
+            if (ext.Length == 0) return null;
+            if (s_ByExtension.TryGetValue(ext, out var type)) return type;
+            if (Compat.UiToolkitScriptedImportersMeasured && !s_Rejected.Contains(ext)
+                && s_BuiltinUiToolkitByExtension.TryGetValue(ext, out var builtin))
+                return builtin;
+            return null;
         }
 
         /// <summary>The ScriptedImporter classes that name a path's extension among the ones they can
@@ -572,6 +590,7 @@ namespace Unbound.Runtime
                 s_ByExtension = byExtension;
                 s_OverridesByExtension = overrides;
                 s_ByOverrideHash = byHash;
+                s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
                 SetNativeDeclared(Array.Empty<string>());
                 return;
             }
@@ -587,6 +606,7 @@ namespace Unbound.Runtime
             s_ByExtension = byExtension;
             s_OverridesByExtension = overrides;
             s_ByOverrideHash = byHash;
+            s_Rejected = new HashSet<string>(selection.Rejected, StringComparer.Ordinal);
             SetNativeDeclared(nativeDeclared);
             // The files the project's opening left without a .meta, whose importer the scripts
             // decide, imported by the engine now (importerpick open/New.*).
@@ -694,18 +714,52 @@ namespace Unbound.Runtime
             UnityEditor.AssetImporter.Evict(path);
         }
 
+        static bool IsBuiltinUiToolkitImporter(Type type)
+        {
+            foreach (var builtin in s_BuiltinUiToolkitByExtension.Values)
+                if (builtin == type) return true;
+            return false;
+        }
+
+        /// <summary>The script reference (<c>guid</c>, <c>fileID</c>, YAML <c>type</c>: 3 for a
+        /// project script, 0 for a built-in default-resources script) of a ScriptedImporter class,
+        /// or null.</summary>
+        internal static (string Guid, long FileId, int ScriptType)? ScriptOf(Type type)
+        {
+            if (type == null) return null;
+            if (GameDomain.ScriptOf(type) is { } project) return (project.Guid, project.FileId, 3);
+            if (Compat.UiToolkitScriptedImportersMeasured && IsBuiltinUiToolkitImporter(type) && EngineScripts.ScriptOf(type) is { } builtin)
+                return (builtin.Guid, builtin.FileId, 0);
+            return null;
+        }
+
         /// <summary>A ScriptedImporter's section of a `.meta` as the Editor writes it for an importer
         /// whose file's `.meta` names another one: the ScriptedImporter keys, its script, its fields
-        /// (importerpick open.Other.foo, labels.Default.foo).</summary>
+        /// (importerpick open.Other.foo, labels.Default.foo; uitkimporters).</summary>
         internal static string FreshSection(ScriptedImporter importer)
         {
-            var script = GameDomain.ScriptOf(importer.GetType());
+            if (importer == null) return null;
+            var script = ScriptOf(importer.GetType());
             if (script == null) return null;
             var section = UnityYamlText.ParseTopLevel("ScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n"
-                + "  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: " + script.Value.FileId + ", guid: " + script.Value.Guid + ", type: 3}\n");
+                + "  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: " + script.Value.FileId
+                + ", guid: " + script.Value.Guid + ", type: " + script.Value.ScriptType + "}\n");
             var body = section.Get("ScriptedImporter");
             importer.WriteCustomMeta(body);
             return UnityYamlText.WriteTopLevel(section);
+        }
+
+        /// <summary>A fresh `.meta` section for <paramref name="importerType"/> at its default field
+        /// values, or null if its script cannot be resolved.</summary>
+        internal static string FreshSection(Type importerType)
+        {
+            if (importerType == null || importerType.IsAbstract || !typeof(ScriptedImporter).IsAssignableFrom(importerType)) return null;
+            if (ScriptOf(importerType) == null) return null;
+            ScriptedImporter instance;
+            using (ObjectRegistry.AsAssets())
+                instance = (ScriptedImporter)ObjectConstruction.CreateWithBacking(importerType);
+            try { return FreshSection(instance); }
+            finally { Object.DestroyImmediate(instance); }
         }
 
         /// <summary>True while a project's importer runs: the engine's own import, not the game,

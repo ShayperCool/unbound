@@ -43048,15 +43048,6 @@ namespace UnityEditor.UIElements.StyleSheets
         [global::Unbound.Stub] public StyleSheetImportGlossary() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.StyleSheetImportGlossary.ctor"); }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class StyleSheetImporter : global::UnityEditor.AssetImporters.ScriptedImporter
-    {
-        [global::Unbound.Stub] public bool disableValidation;
-        [global::Unbound.Stub] internal bool isWhitelisted;
-        [global::Unbound.Stub] public override void OnImportAsset(global::UnityEditor.AssetImporters.AssetImportContext ctx) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.StyleSheetImporter.OnImportAsset"); }
-        [global::Unbound.Stub] internal bool IsWhiteListed(global::UnityEditor.AssetImporters.AssetImportContext ctx) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.StyleSheetImporter.IsWhiteListed"); return default; }
-        [global::Unbound.Stub] public StyleSheetImporter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.StyleSheetImporter.ctor"); }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class StyleSheetImporterEditor : global::UnityEditor.AssetImporters.ScriptedImporterEditor
     {
         [global::Unbound.Stub] public override void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.StyleSheetImporterEditor.OnEnable"); }
@@ -43119,12 +43110,6 @@ namespace UnityEditor.UIElements.StyleSheets
         [global::Unbound.Stub] public static void UnregisterTheme(string themeName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.ThemeRegistry.UnregisterTheme"); }
         internal static string k_DefaultStyleSheetPath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.ThemeRegistry.k_DefaultStyleSheetPath"); return default; } }
         public static global::System.Collections.Generic.Dictionary<string, string> themes { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.ThemeRegistry.themes"); return new global::System.Collections.Generic.Dictionary<string, string>(); } }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class ThemeStyleSheetImporter : global::UnityEditor.UIElements.StyleSheets.StyleSheetImporter
-    {
-        [global::Unbound.Stub] public override void OnImportAsset(global::UnityEditor.AssetImporters.AssetImportContext ctx) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter.OnImportAsset"); }
-        [global::Unbound.Stub] public ThemeStyleSheetImporter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter.ctor"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial class ThemeStyleSheetImporterEditor : global::UnityEditor.AssetImporters.ScriptedImporterEditor

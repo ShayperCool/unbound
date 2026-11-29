@@ -226,7 +226,9 @@ namespace UnityEngine.Tests
             Assert.Equal("notes", copy.text);
             Assert.True(AssetDatabaseRuntime.TakesContentInPlace(kept));
             var game = ScriptableObject.CreateInstance<GameData>();
-            var engine = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var engine = ScriptableObject.CreateInstance<UnityEngine.UIElements.PanelSettings>();
+            var sheet = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var theme = ScriptableObject.CreateInstance<UnityEngine.UIElements.ThemeStyleSheet>();
             var document = ScriptableObject.CreateInstance<UnityEngine.UIElements.VisualTreeAsset>();
             var texture = new Texture2D(4, 4);
             var material = new Material(Shader.Find("Hidden/InternalErrorShader"));
@@ -235,6 +237,8 @@ namespace UnityEngine.Tests
             {
                 Assert.True(AssetDatabaseRuntime.TakesContentInPlace(game));
                 Assert.False(AssetDatabaseRuntime.TakesContentInPlace(engine));
+                Assert.True(AssetDatabaseRuntime.TakesContentInPlace(sheet));
+                Assert.True(AssetDatabaseRuntime.TakesContentInPlace(theme));
                 Assert.True(AssetDatabaseRuntime.TakesContentInPlace(document));
                 Assert.False(AssetDatabaseRuntime.TakesContentInPlace(texture));
                 Assert.True(AssetDatabaseRuntime.TakesContentInPlace(material));
@@ -242,7 +246,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                foreach (var o in new Object[] { game, engine, document, texture, material, mesh }) Object.DestroyImmediate(o);
+                foreach (var o in new Object[] { game, engine, sheet, theme, document, texture, material, mesh }) Object.DestroyImmediate(o);
             }
         }
 

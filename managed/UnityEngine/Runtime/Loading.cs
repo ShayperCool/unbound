@@ -2146,6 +2146,8 @@ namespace Unbound.Runtime
                 // loaded document takes the new import's (clones made after show the new content).
                 if (pair.Value.GetType() == typeof(UnityEngine.UIElements.VisualTreeAsset))
                     Unbound.UIElements.UxmlImporter.Adopt((UnityEngine.UIElements.VisualTreeAsset)pair.Value, (UnityEngine.UIElements.VisualTreeAsset)pair.Key, path, changed);
+                else if (pair.Value.GetType() == typeof(UnityEngine.UIElements.StyleSheet) || pair.Value.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet))
+                    Unbound.UIElements.UssImporter.Adopt((UnityEngine.UIElements.StyleSheet)pair.Value, (UnityEngine.UIElements.StyleSheet)pair.Key, path, changed);
                 else if (pair.Value is ScriptableObject) copier.CopyScriptObject(pair.Key, pair.Value);
                 // As a material unloaded reads its file again (it draws the new values).
                 else if (pair.Value is Material material) material.RevertTo((Material)pair.Key);
@@ -2199,7 +2201,7 @@ namespace Unbound.Runtime
         {
             if (copy == null || copy.GetType() != old.GetType()) return $"its {old.GetType().Name} '{old.name}' is not in its new import";
             if (!TakesContentInPlace(old))
-                return $"Unbound takes a new import into loaded objects only for text assets, materials, imported 2D textures, their sprites, UI Toolkit documents and game scripts' objects, not a {old.GetType().Name}";
+                return $"Unbound takes a new import into loaded objects only for text assets, materials, imported 2D textures, their sprites, UI Toolkit documents and style sheets, and game scripts' objects, not a {old.GetType().Name}";
             if (old is Material a && copy is Material b && (a.isVariant || b.isVariant || a.HasLockedProperties || b.HasLockedProperties))
                 return $"its material '{old.name}' is a material variant or has locked properties";
             // Bound to a packed atlas's page in Play mode: not measured.
@@ -2210,13 +2212,15 @@ namespace Unbound.Runtime
 
         /// <summary>Whether a loaded object takes a new import's content in place (measured kinds:
         /// a game script's object as a YAML asset holds it, a text asset, a material, an imported or
-        /// generated 2D texture and its sprites, a UI Toolkit document, a DefaultAsset, which holds
-        /// nothing).
-        /// The engine's other script objects (UI Toolkit's style sheets, ...) build state the
-        /// serialized values do not hold: not kept (unmeasured).</summary>
+        /// generated 2D texture and its sprites, a UI Toolkit document or style sheet, a
+        /// DefaultAsset, which holds nothing).
+        /// The engine's other script objects (panel settings, ...) build state the serialized
+        /// values do not hold: not kept (unmeasured).</summary>
         internal static bool TakesContentInPlace(Object o) =>
             (o is ScriptableObject && o.GetType().Assembly != typeof(Object).Assembly)
             || o.GetType() == typeof(UnityEngine.UIElements.VisualTreeAsset)
+            || o.GetType() == typeof(UnityEngine.UIElements.StyleSheet)
+            || o.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet)
             || (o is TextAsset && o is not UnityEditor.MonoScript)
             || o.GetType() == typeof(Material)
             || (o.GetType() == typeof(Texture2D) && ((Texture2D)o).IsImported)

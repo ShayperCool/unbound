@@ -469,12 +469,6 @@ namespace UnityEditor.UIElements
         [global::Unbound.Stub] public static string CreateUXMLTemplate(string folder, string uxmlContent = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.UIElementsTemplate.CreateUXMLTemplate"); return default; }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class UIElementsViewImporter : global::UnityEditor.AssetImporters.ScriptedImporter
-    {
-        [global::Unbound.Stub] public override void OnImportAsset(global::UnityEditor.AssetImporters.AssetImportContext args) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.UIElementsViewImporter.OnImportAsset"); }
-        [global::Unbound.Stub] public UIElementsViewImporter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.UIElementsViewImporter.ctor"); }
-    }
-    [global::Unbound.Stub]
     internal unsafe static partial class UITKTextSettingsCreationMenu
     {
         [global::Unbound.Stub] public static void CreateUITKTextSettingsAsset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.UITKTextSettingsCreationMenu.CreateUITKTextSettingsAsset"); }

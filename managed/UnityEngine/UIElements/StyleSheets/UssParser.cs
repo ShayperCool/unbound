@@ -62,9 +62,46 @@ namespace Unbound.UIElements
 
         internal UssImporter(string assetPath) { m_AssetPath = assetPath; }
 
-        /// <summary>Whether declarations are checked against their property's syntax (not for UXML
-        /// inline styles: unmeasured).</summary>
+        /// <summary>Whether declarations are checked against their property's syntax (false when
+        /// the asset's StyleSheetImporter .meta sets <c>disableValidation: 1</c> or for UXML
+        /// inline styles).</summary>
         internal bool validate = true;
+
+        /// <summary>Takes a new import's content into the loaded style sheet <paramref name="kept"/>
+        /// in place (<see cref="Unbound.Runtime.AssetDatabaseRuntime.ReimportInPlace"/>): the kept
+        /// sheet holds the new rules, value tables and selector lookup tables, preserving its
+        /// default-stylesheet flag; <paramref name="copy"/> (destroyed next) takes the old
+        /// content.</summary>
+        internal static void Adopt(StyleSheet kept, StyleSheet copy, string path, bool changed = true)
+        {
+            bool wasDefault = kept.isDefaultStyleSheet;
+            Unbound.Runtime.AssetDatabaseRuntime.SwapContent(copy, kept);
+            if (wasDefault) kept.isDefaultStyleSheet = true;
+            kept.EnsureReferences();
+            if (!changed) return;
+            foreach (var document in Object.FindObjectsByType<UIDocument>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+                if (document.isActiveAndEnabled && UsesSheet(document, kept))
+                    Debug.LogWarning($"Unbound: {path} changed on disk; the UIDocument of '{document.gameObject.name}' keeps styles resolved from it (the Editor's live reload of its panel is not measured)");
+        }
+
+        static bool UsesSheet(UIDocument document, StyleSheet sheet)
+        {
+            if (document.panelSettings != null && ReferenceEquals(document.panelSettings.themeStyleSheet, sheet))
+                return true;
+            var root = document.rootVisualElement;
+            if (root == null) return false;
+            var stack = new Stack<VisualElement>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                var element = stack.Pop();
+                var sheets = element.styleSheets;
+                for (int i = 0; i < sheets.count; i++)
+                    if (ReferenceEquals(sheets[i], sheet)) return true;
+                foreach (var child in element.hierarchy.Children()) stack.Push(child);
+            }
+            return false;
+        }
 
         internal IReadOnlyList<string> errors => m_Errors;
         internal IReadOnlyList<string> warnings => m_Warnings;

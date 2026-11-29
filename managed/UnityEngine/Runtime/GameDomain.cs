@@ -1062,8 +1062,11 @@ namespace Unbound.Runtime
             [19104] = "UnityEngine.UIElements.UIRenderer",
             [19105] = "UnityEngine.UIElements.InputSystem.InputSystemEventSystem",
             [19202] = "UnityEngine.UIElements.ThemeStyleSheet",
-            // The Editor's own scripted importers Unbound runs (crates/unbound-assets meta.rs).
+            // The Editor's own scripted importers (crates/unbound-assets meta.rs / new_meta.rs).
+            [12385] = "UnityEditor.UIElements.StyleSheets.StyleSheetImporter",
+            [12388] = "UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter",
             [12405] = "UnityEditor.SpeedTree.Importer.SpeedTree9Importer",
+            [13804] = "UnityEditor.UIElements.UIElementsViewImporter",
         };
 
         /// <summary>MonoScripts of `unity default resources` that name Editor classes Unbound does
@@ -1086,6 +1089,16 @@ namespace Unbound.Runtime
             if (!string.Equals(guid, DefaultResourcesGuid, StringComparison.OrdinalIgnoreCase)) return null;
             if (!s_DefaultResources.TryGetValue(fileId, out var name)) return null;
             return typeof(EngineScripts).Assembly.GetType(name);
+        }
+
+        /// <summary>The built-in default-resources script reference for an engine class, or null.</summary>
+        internal static (string Guid, long FileId)? ScriptOf(Type type)
+        {
+            if (type == null || type.Assembly != typeof(EngineScripts).Assembly) return null;
+            var fullName = type.FullName;
+            foreach (var pair in s_DefaultResources)
+                if (pair.Value == fullName) return (DefaultResourcesGuid, pair.Key);
+            return null;
         }
     }
 
