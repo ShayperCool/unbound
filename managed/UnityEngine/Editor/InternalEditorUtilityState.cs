@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using Unbound.Runtime;
+using UnityEditor;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -137,6 +139,81 @@ namespace UnityEditorInternal
                 if (index >= 0 && (value & (1 << layer)) != 0) concatenated |= 1 << index;
             }
             return concatenated;
+        }
+
+        /// <summary>Whether the texture assigned to <paramref name="propName"/> on <paramref name="material"/>
+        /// is used as a normal map (<paramref name="flaggedAsNormal"/> or <c>"_BumpMap"</c>) and has a
+        /// persistent <see cref="TextureImporter"/> whose type is not <see cref="TextureImporterType.NormalMap"/>
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/materialeditorfields bump.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        public static bool BumpMapTextureNeedsFixingInternal(Material material, string propName, bool flaggedAsNormal)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.BumpMapTextureNeedsFixingInternal");
+                return default;
+            }
+            if (material == null) throw new ArgumentNullException(nameof(material));
+            if (!flaggedAsNormal && propName != "_BumpMap") return false;
+            if (string.IsNullOrEmpty(propName)) return false;
+            var tex = material.GetTexture(propName);
+            if (tex == null) return false;
+            var path = AssetDatabase.GetAssetPath(tex);
+            if (string.IsNullOrEmpty(path)) return false;
+            var importer = AssetImporter.GetAtPath(path) as TextureImporter;
+            if (importer == null) return false;
+            return importer.textureType != TextureImporterType.NormalMap;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal static bool BumpMapTextureNeedsFixing(MaterialProperty prop)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.BumpMapTextureNeedsFixing");
+                return default;
+            }
+            if (prop.type != MaterialProperty.PropType.Texture) return false;
+            bool hintIfNormal = (prop.flags & MaterialProperty.PropFlags.Normal) != 0;
+            foreach (Material material in prop.targets)
+                if (BumpMapTextureNeedsFixingInternal(material, prop.name, hintIfNormal))
+                    return true;
+            return false;
+        }
+
+        /// <summary>Marks the texture asset assigned to <paramref name="propName"/> on <paramref name="material"/>
+        /// as a <see cref="TextureImporterType.NormalMap"/> and reimports it (matches the Unity 6000.0.71f1
+        /// Editor, tests/projects/materialeditorfields bump.fixTarget.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        public static void FixNormalmapTextureInternal(Material material, string propName)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.FixNormalmapTextureInternal");
+                return;
+            }
+            if (material == null) throw new ArgumentNullException(nameof(material));
+            if (string.IsNullOrEmpty(propName)) return;
+            var tex = material.GetTexture(propName);
+            if (tex == null) return;
+            var path = AssetDatabase.GetAssetPath(tex);
+            if (string.IsNullOrEmpty(path)) return;
+            var importer = AssetImporter.GetAtPath(path) as TextureImporter;
+            if (importer == null || importer.textureType == TextureImporterType.NormalMap) return;
+            importer.textureType = TextureImporterType.NormalMap;
+            importer.SaveAndReimport();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal static void FixNormalmapTexture(MaterialProperty prop)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.FixNormalmapTexture");
+                return;
+            }
+            foreach (Material material in prop.targets)
+                FixNormalmapTextureInternal(material, prop.name);
         }
     }
 }
