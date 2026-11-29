@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Unbound.Runtime;
 
@@ -293,11 +294,43 @@ namespace UnityEditor.Compilation
             return null;
         }
 
+        static string AssemblyNameWithoutExtension(string assemblyName)
+        {
+            int slash = assemblyName.LastIndexOfAny(new[] { '/', '\\' });
+            if (slash >= 0) assemblyName = assemblyName.Substring(slash + 1);
+            if (assemblyName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                assemblyName = assemblyName.Substring(0, assemblyName.Length - 4);
+            return assemblyName;
+        }
+
         static GameAssembly Named(string assemblyName)
         {
             if (string.IsNullOrEmpty(assemblyName)) return null;
-            if (assemblyName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) assemblyName = assemblyName.Substring(0, assemblyName.Length - 4);
+            assemblyName = AssemblyNameWithoutExtension(assemblyName);
             return ScriptAssemblies().FirstOrDefault(d => d.Name == assemblyName);
+        }
+
+        static string FindAsmdefPathByName(string assemblyName)
+        {
+            if (string.IsNullOrEmpty(assemblyName) || !Native.IsReady) return null;
+            string wanted = AssemblyNameWithoutExtension(assemblyName);
+            if (string.IsNullOrEmpty(wanted)) return null;
+            foreach (var path in AssetDatabase.GetAllAssetPaths())
+            {
+                if (!path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    string full = FileUtil.PathToAbsolutePath(path);
+                    if (!File.Exists(full)) continue;
+                    using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(full));
+                    if (doc.RootElement.TryGetProperty("name", out var nameProp)
+                        && nameProp.ValueKind == System.Text.Json.JsonValueKind.String
+                        && string.Equals(nameProp.GetString(), wanted, StringComparison.Ordinal))
+                        return path;
+                }
+                catch { }
+            }
+            return null;
         }
 
         /// <summary>The file name of the assembly a script compiles into ("Assembly-CSharp.dll").</summary>
@@ -315,8 +348,11 @@ namespace UnityEditor.Compilation
 
         public static string GetAssemblyDefinitionFilePathFromAssemblyName(string assemblyName)
         {
+            if (assemblyName == null)
+                throw new NullReferenceException();
             var d = Named(assemblyName);
-            return d != null && d.Asmdef.Length > 0 ? d.Asmdef : null;
+            if (d != null && d.Asmdef.Length > 0) return d.Asmdef;
+            return FindAsmdefPathByName(assemblyName);
         }
 
         const string GuidReferencePrefix = "GUID:";
@@ -351,6 +387,14 @@ namespace UnityEditor.Compilation
                     string asmGuid = AssetDatabase.AssetPathToGUID(d.Asmdef);
                     if (!string.IsNullOrEmpty(asmGuid) && string.Equals(asmGuid, guid, StringComparison.OrdinalIgnoreCase))
                         return d.Asmdef;
+                }
+                if (Native.IsReady)
+                {
+                    string assetPath = AssetDatabase.GUIDToAssetPath(guid.ToLowerInvariant());
+                    if (!string.IsNullOrEmpty(assetPath)
+                        && assetPath.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase)
+                        && File.Exists(FileUtil.PathToAbsolutePath(assetPath)))
+                        return assetPath;
                 }
                 return null;
             }

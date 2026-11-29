@@ -95,8 +95,11 @@ public static class EditorToolsApiProbe
     {
         var asmPath = "Assets/SubAsm/EditorToolsApiSubAsm.asmdef";
         var asmGuid = AssetDatabase.AssetPathToGUID(asmPath);
+        var emptyAsmPath = "Assets/EmptyAsm/EditorToolsApiEmptyAsm.asmdef";
+        var emptyAsmGuid = AssetDatabase.AssetPathToGUID(emptyAsmPath);
         var txtGuid = AssetDatabase.AssetPathToGUID("Assets/SampleText.txt");
         Row("cp.has_asm_guid", !string.IsNullOrEmpty(asmGuid) && asmGuid.Length == 32);
+        Row("cp.has_empty_asm_guid", !string.IsNullOrEmpty(emptyAsmGuid) && emptyAsmGuid.Length == 32);
 
         var cases = new (string tag, string value)[]
         {
@@ -104,10 +107,13 @@ public static class EditorToolsApiProbe
             ("empty", ""),
             ("name", "EditorToolsApiSubAsm"),
             ("name_dll", "EditorToolsApiSubAsm.dll"),
+            ("name_dir_dll", "Library/ScriptAssemblies/EditorToolsApiSubAsm.dll"),
+            ("name_empty_asmdef", "EditorToolsApiEmptyAsm"),
             ("guid_upper", "GUID:" + asmGuid),
             ("guid_lower", "guid:" + asmGuid),
             ("guid_mixed", "Guid:" + asmGuid),
             ("guid_hex_upper", "GUID:" + asmGuid.ToUpperInvariant()),
+            ("guid_empty_asmdef", "GUID:" + emptyAsmGuid),
             ("guid_empty", "GUID:"),
             ("guid_zero", "GUID:00000000000000000000000000000000"),
             ("guid_txt", "GUID:" + txtGuid),
@@ -119,14 +125,17 @@ public static class EditorToolsApiProbe
             Row("cp.ref2guid." + tag, Catch(() =>
             {
                 var res = CompilationPipeline.AssemblyDefinitionReferenceGUIDToGUID(val);
-                return NormalizeGuids(res, asmGuid, txtGuid);
+                return NormalizeGuids(res, asmGuid, txtGuid, emptyAsmGuid);
             }));
             Row("cp.ref2path." + tag, Catch(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyReference(val)));
         }
+        Row("cp.name2path.null", Catch(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName(null)));
+        Row("cp.name2path.dir_dll", Catch(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("Library/ScriptAssemblies/EditorToolsApiSubAsm.dll")));
+        Row("cp.name2path.empty_asmdef", Catch(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("EditorToolsApiEmptyAsm")));
         Row("cp.guid2ref.null", CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID(null));
         Row("cp.guid2ref.empty", CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID(""));
         Row("cp.guid2ref.abc", CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID("abc"));
-        Row("cp.guid2ref.asm", NormalizeGuids(CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID(asmGuid), asmGuid, txtGuid));
+        Row("cp.guid2ref.asm", NormalizeGuids(CompilationPipeline.GUIDToAssemblyDefinitionReferenceGUID(asmGuid), asmGuid, txtGuid, emptyAsmGuid));
     }
 
     static void RecordFileUtil()
@@ -177,18 +186,46 @@ public static class EditorToolsApiProbe
             var okBad = write3.Invoke(null, argsBad);
             Row("fu.write3.baddir", okBad + "|has_msg=" + !string.IsNullOrEmpty(argsBad[2] as string));
 
-            // Denied by AssetModificationProcessor.IsOpenForEdit: check IsReadOnly & WriteTextFileToDisk.
+            var builtinMat = Resources.GetBuiltinResource<Material>("Default-Material.mat");
+            Row("fu.isro.builtin", Catch(() => isRO.Invoke(null, new object[] { builtinMat })));
+            Row("fu.write3.empty_path", CatchTypeOnly(() => write3.Invoke(null, new object[] { "", "x", null })));
+
+            // Divergent control: re-mark file read-only on disk before denying IsOpenForEdit so
+            // IsReadOnly(txtAsset) returns False ONLY because of the IsOpenForEdit check.
+            var origContent = File.ReadAllText(fullTxt);
+            File.SetAttributes(fullTxt, File.GetAttributes(fullTxt) | FileAttributes.ReadOnly);
             EditabilityHook.DenyPath = "Assets/SampleText.txt";
             try
             {
+                EditabilityHook.DenyMessage = "denied-by-hook";
+                EditabilityHook.DenyMakeEditable = true;
                 Row("fu.isro.hook_denied", Catch(() => isRO.Invoke(null, new object[] { txtAsset })));
-                var argsDenied = new object[] { "Assets/SampleText.txt", "should-not-write", null };
-                var okDenied = write3.Invoke(null, argsDenied);
-                Row("fu.write3.hook_denied", okDenied + "|" + (argsDenied[2] ?? "<null>"));
+
+                var argsDenyMsg = new object[] { "Assets/SampleText.txt", "blocked-msg", null };
+                var okDenyMsg = write3.Invoke(null, argsDenyMsg);
+                Row("fu.write3.hook_deny_msg", okDenyMsg + "|" + (argsDenyMsg[2] ?? "<null>") + "|unchanged=" + (File.ReadAllText(fullTxt) == origContent));
+
+                EditabilityHook.DenyMessage = "";
+                var argsDenyEmpty = new object[] { "Assets/SampleText.txt", "blocked-empty", null };
+                var okDenyEmpty = write3.Invoke(null, argsDenyEmpty);
+                Row("fu.write3.hook_deny_empty", okDenyEmpty + "|" + (argsDenyEmpty[2] ?? "<null>") + "|unchanged=" + (File.ReadAllText(fullTxt) == origContent));
+
+                EditabilityHook.DenyMessage = "denied-by-hook";
+                EditabilityHook.DenyMakeEditable = false;
+                var argsAllowMake = new object[] { "Assets/SampleText.txt", "allowed-via-make", null };
+                var okAllowMake = write3.Invoke(null, argsAllowMake);
+                Row("fu.write3.hook_allow_make", okAllowMake + "|" + (argsAllowMake[2] ?? "<null>") + "|text=" + File.ReadAllText(fullTxt));
             }
             finally
             {
                 EditabilityHook.DenyPath = null;
+                EditabilityHook.DenyMakeEditable = false;
+                EditabilityHook.DenyMessage = "denied-by-hook";
+                if (File.Exists(fullTxt))
+                {
+                    new FileInfo(fullTxt).IsReadOnly = false;
+                    File.WriteAllText(fullTxt, origContent);
+                }
             }
         }
         finally
@@ -361,16 +398,34 @@ public static class EditorToolsApiProbe
         }
     }
 
-    static string NormalizeGuids(string s, string asmGuid, string txtGuid)
+    static string NormalizeGuids(string s, string asmGuid, string txtGuid, string emptyAsmGuid)
     {
         if (s == null) return "<null>";
         if (!string.IsNullOrEmpty(asmGuid))
-        {
             s = s.Replace(asmGuid, "ASMGUID").Replace(asmGuid.ToUpperInvariant(), "ASMGUID_UPPER");
-        }
+        if (!string.IsNullOrEmpty(emptyAsmGuid))
+            s = s.Replace(emptyAsmGuid, "EMPTYASMGUID").Replace(emptyAsmGuid.ToUpperInvariant(), "EMPTYASMGUID_UPPER");
         if (!string.IsNullOrEmpty(txtGuid))
             s = s.Replace(txtGuid, "TXTGUID");
         return s;
+    }
+
+    static string CatchTypeOnly(Func<object> fn)
+    {
+        try
+        {
+            var v = fn();
+            return "ok:" + (v == null ? "<null>" : v.ToString());
+        }
+        catch (TargetInvocationException tie)
+        {
+            var e = tie.InnerException ?? tie;
+            return "ex:" + e.GetType().Name;
+        }
+        catch (Exception e)
+        {
+            return "ex:" + e.GetType().Name;
+        }
     }
 
     static string Catch(Func<object> fn)
@@ -393,7 +448,7 @@ public static class EditorToolsApiProbe
 
     static string FormatException(Exception e)
     {
-        if (e is NullReferenceException || e is InvalidCastException)
+        if (e is NullReferenceException || e is InvalidCastException || e is DirectoryNotFoundException)
             return "ex:" + e.GetType().Name;
         return "ex:" + e.GetType().Name + ":" + e.Message.Replace("\r\n", "\n");
     }
@@ -429,15 +484,33 @@ public static class EditorToolsApiProbe
 public class EditabilityHook : AssetModificationProcessor
 {
     public static string DenyPath;
+    public static string DenyMessage = "denied-by-hook";
+    public static bool DenyMakeEditable;
 
     static bool IsOpenForEdit(string assetPath, out string message)
     {
         if (DenyPath != null && string.Equals(assetPath, DenyPath, StringComparison.Ordinal))
         {
-            message = "denied-by-hook";
+            message = DenyMessage;
             return false;
         }
         message = "";
+        return true;
+    }
+
+    static bool MakeEditable(string[] paths, string prompt, List<string> outNotEditablePaths)
+    {
+        if (DenyMakeEditable && DenyPath != null && paths != null)
+        {
+            foreach (var p in paths)
+            {
+                if (string.Equals(p, DenyPath, StringComparison.Ordinal))
+                {
+                    outNotEditablePaths?.Add(p);
+                    return false;
+                }
+            }
+        }
         return true;
     }
 }

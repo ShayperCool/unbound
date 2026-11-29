@@ -30,6 +30,7 @@
 {"k":"guid.generate","v":"True|True|True"}
 {"k":"guid.json","v":"{}"}
 {"k":"cp.has_asm_guid","v":"True"}
+{"k":"cp.has_empty_asm_guid","v":"True"}
 {"k":"cp.reftype.null","v":"ok:Name"}
 {"k":"cp.ref2guid.null","v":"ex:ArgumentException: is not a GUID reference\nParameter name: reference"}
 {"k":"cp.ref2path.null","v":"ex:NullReferenceException"}
@@ -42,6 +43,12 @@
 {"k":"cp.reftype.name_dll","v":"ok:Name"}
 {"k":"cp.ref2guid.name_dll","v":"ex:ArgumentException:EditorToolsApiSubAsm.dll is not a GUID reference\nParameter name: reference"}
 {"k":"cp.ref2path.name_dll","v":"ok:Assets/SubAsm/EditorToolsApiSubAsm.asmdef"}
+{"k":"cp.reftype.name_dir_dll","v":"ok:Name"}
+{"k":"cp.ref2guid.name_dir_dll","v":"ex:ArgumentException:Library/ScriptAssemblies/EditorToolsApiSubAsm.dll is not a GUID reference\nParameter name: reference"}
+{"k":"cp.ref2path.name_dir_dll","v":"ok:Assets/SubAsm/EditorToolsApiSubAsm.asmdef"}
+{"k":"cp.reftype.name_empty_asmdef","v":"ok:Name"}
+{"k":"cp.ref2guid.name_empty_asmdef","v":"ex:ArgumentException:EditorToolsApiEmptyAsm is not a GUID reference\nParameter name: reference"}
+{"k":"cp.ref2path.name_empty_asmdef","v":"ok:Assets/EmptyAsm/EditorToolsApiEmptyAsm.asmdef"}
 {"k":"cp.reftype.guid_upper","v":"ok:Guid"}
 {"k":"cp.ref2guid.guid_upper","v":"ok:ASMGUID"}
 {"k":"cp.ref2path.guid_upper","v":"ok:Assets/SubAsm/EditorToolsApiSubAsm.asmdef"}
@@ -54,6 +61,9 @@
 {"k":"cp.reftype.guid_hex_upper","v":"ok:Guid"}
 {"k":"cp.ref2guid.guid_hex_upper","v":"ok:ASMGUID_UPPER"}
 {"k":"cp.ref2path.guid_hex_upper","v":"ok:Assets/SubAsm/EditorToolsApiSubAsm.asmdef"}
+{"k":"cp.reftype.guid_empty_asmdef","v":"ok:Guid"}
+{"k":"cp.ref2guid.guid_empty_asmdef","v":"ok:EMPTYASMGUID"}
+{"k":"cp.ref2path.guid_empty_asmdef","v":"ok:Assets/EmptyAsm/EditorToolsApiEmptyAsm.asmdef"}
 {"k":"cp.reftype.guid_empty","v":"ok:Guid"}
 {"k":"cp.ref2guid.guid_empty","v":"ok:"}
 {"k":"cp.ref2path.guid_empty","v":"ok:<null>"}
@@ -66,6 +76,9 @@
 {"k":"cp.reftype.unknown","v":"ok:Name"}
 {"k":"cp.ref2guid.unknown","v":"ex:ArgumentException:NoSuchAsmDefName is not a GUID reference\nParameter name: reference"}
 {"k":"cp.ref2path.unknown","v":"ok:<null>"}
+{"k":"cp.name2path.null","v":"ex:NullReferenceException"}
+{"k":"cp.name2path.dir_dll","v":"ok:Assets/SubAsm/EditorToolsApiSubAsm.asmdef"}
+{"k":"cp.name2path.empty_asmdef","v":"ok:Assets/EmptyAsm/EditorToolsApiEmptyAsm.asmdef"}
 {"k":"cp.guid2ref.null","v":"GUID:"}
 {"k":"cp.guid2ref.empty","v":"GUID:"}
 {"k":"cp.guid2ref.abc","v":"GUID:abc"}
@@ -86,8 +99,12 @@
 {"k":"fu.write2.ok","v":"True|abc"}
 {"k":"fu.write3.ro","v":"True||def"}
 {"k":"fu.write3.baddir","v":"False|has_msg=True"}
+{"k":"fu.isro.builtin","v":"ok:False"}
+{"k":"fu.write3.empty_path","v":"ex:ArgumentException"}
 {"k":"fu.isro.hook_denied","v":"ok:False"}
-{"k":"fu.write3.hook_denied","v":"True|denied-by-hook"}
+{"k":"fu.write3.hook_deny_msg","v":"False|denied-by-hook|unchanged=True"}
+{"k":"fu.write3.hook_deny_empty","v":"False|Failed to write file Assets/SampleText.txt to disk.\nVerify that the file is not read-only or locked.|unchanged=True"}
+{"k":"fu.write3.hook_allow_make","v":"True|denied-by-hook|text=allowed-via-make"}
 {"k":"tools.hidden.init","v":"False"}
 {"k":"tools.hidden.true","v":"True"}
 {"k":"tools.viewTool.init","v":"Pan|False"}

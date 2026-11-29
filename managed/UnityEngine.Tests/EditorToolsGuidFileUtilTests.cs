@@ -56,6 +56,14 @@ namespace UnityEngine.Tests
             Assert.Equal("fedcba98765432100800000000000000", GUID.CreateGUIDFromSInt64(0x0123456789ABCDEF).ToString());
             Assert.Equal("00000000000000080800000000000000", GUID.CreateGUIDFromSInt64(long.MinValue).ToString());
             Assert.Equal("fffffffffffffff70800000000000000", GUID.CreateGUIDFromSInt64(long.MaxValue).ToString());
+
+            // Deduplicated GUID helpers in SpriteImports and SpriteAtlasPacking agree with GUID.
+            Assert.Equal(GUID.CreateGUIDFromSInt64(-2708432719997058213L).ToString(), SpriteImports.SpriteId(-2708432719997058213L));
+            Assert.Equal(1, UnityEngine.U2D.SpriteAtlasPacking.CompareUnityGuid(
+                "01000000000000000000000000000000", "10000000000000000000000000000000"));
+            Assert.Equal(-1, UnityEngine.U2D.SpriteAtlasPacking.CompareUnityGuid(
+                "00000000000000000000000000000000", "10000000000000000000000000000000"));
+            Assert.True(UnityEngine.U2D.SpriteAtlasPacking.CompareUnityGuid("not-a-guid", "zzz") < 0);
         }
 
         [Fact]
@@ -77,6 +85,7 @@ namespace UnityEngine.Tests
             Assert.StartsWith("MyAsm is not a GUID reference", ex.Message);
 
             Assert.Throws<NullReferenceException>(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyReference(null));
+            Assert.Throws<NullReferenceException>(() => CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName(null));
             Assert.Null(CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyReference(""));
             Assert.Null(CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyReference("GUID:"));
         }
@@ -110,6 +119,7 @@ namespace UnityEngine.Tests
 
                 Assert.False(FileUtil.WriteTextFileToDisk(Path.Combine(tempDir, "MissingDir", "out.txt"), "x", out string err));
                 Assert.False(string.IsNullOrEmpty(err));
+                Assert.Throws<ArgumentException>(() => FileUtil.WriteTextFileToDisk("", "x", out _));
 
                 Assert.False(FileUtil.IsReadOnly(null));
                 Assert.False(FileUtil.HasReadOnly(Array.Empty<Object>()));
@@ -127,9 +137,21 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class CaptureLogHandler : ILogHandler
+        {
+            public readonly System.Collections.Generic.List<(LogType type, string msg)> Entries = new();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Entries.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
+            public void LogException(Exception exception, Object context) =>
+                Entries.Add((LogType.Exception, exception.ToString()));
+        }
+
         [Fact]
         public void ToolsPropertiesHandleRotationPositionAndSelectionResetWork()
         {
+            string prevXdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+            string tempCache = Path.Combine(Path.GetTempPath(), "unbound-tools-prefs-" + Guid.NewGuid().ToString("N"));
+            Environment.SetEnvironmentVariable("XDG_CACHE_HOME", tempCache);
             var savedHidden = Tools.hidden;
             var savedView = Tools.viewTool;
             var savedBp = Tools.rectBlueprintMode;
@@ -201,6 +223,57 @@ namespace UnityEngine.Tests
                 Tools.UnlockHandlePosition();
                 Assert.Equal(new Vector3(1f, 2f, 3f), Tools.handlePosition);
 
+                // PivotMode.Center logs Stubs.Ignored loudly and pivotMode setter invalidates cached handlePosition.
+                var prevHandler = Debug.unityLogger.logHandler;
+                var capture = new CaptureLogHandler();
+                Stubs.Forget("UnityEditor.Tools.handlePosition(PivotMode.Center)");
+                Debug.unityLogger.logHandler = capture;
+                try
+                {
+                    Tools.pivotMode = PivotMode.Pivot;
+                    go.transform.position = new Vector3(1f, 2f, 3f);
+                    Tools.InvalidateHandlePosition();
+                    Assert.Equal(new Vector3(1f, 2f, 3f), Tools.handlePosition);
+
+                    // Move transform without invalidating -> stays cached; changing pivotMode must invalidate.
+                    go.transform.position = new Vector3(7f, 8f, 9f);
+                    Assert.Equal(new Vector3(1f, 2f, 3f), Tools.handlePosition);
+                    Tools.pivotMode = PivotMode.Center;
+                    Assert.Equal(new Vector3(7f, 8f, 9f), Tools.handlePosition);
+                    Assert.Contains(capture.Entries, e => e.msg.Contains("UnityEditor.Tools.handlePosition(PivotMode.Center)"));
+                }
+                finally
+                {
+                    Debug.unityLogger.logHandler = prevHandler;
+                    go.transform.position = new Vector3(1f, 2f, 3f);
+                }
+
+                // Static ctor event subscriptions: Selection.selectionChanged and Undo.undoRedoEvent reset
+                // global handle rotation, zero localHandleOffset, and invalidate cached handlePosition.
+                Tools.pivotMode = PivotMode.Pivot;
+                Tools.pivotRotation = PivotRotation.Global;
+                Tools.handleRotation = Quaternion.Euler(0f, 35f, 0f);
+                Tools.localHandleOffset = new Vector3(2f, 0f, 0f);
+                Tools.InvalidateHandlePosition();
+                _ = Tools.handlePosition;
+                go.transform.position = new Vector3(4f, 5f, 6f);
+                Selection.selectionChanged?.Invoke();
+                Assert.Equal(Quaternion.identity, Tools.handleRotation);
+                Assert.Equal(Vector3.zero, Tools.localHandleOffset);
+                Assert.Equal(new Vector3(4f, 5f, 6f), Tools.handlePosition);
+
+                Tools.handleRotation = Quaternion.Euler(0f, 55f, 0f);
+                Tools.localHandleOffset = new Vector3(0f, 3f, 0f);
+                Tools.InvalidateHandlePosition();
+                _ = Tools.handlePosition;
+                go.transform.position = new Vector3(11f, 12f, 13f);
+                var undoInfo = new UndoRedoInfo();
+                Undo.undoRedoEvent?.Invoke(in undoInfo);
+                Assert.Equal(Quaternion.identity, Tools.handleRotation);
+                Assert.Equal(Vector3.zero, Tools.localHandleOffset);
+                Assert.Equal(new Vector3(11f, 12f, 13f), Tools.handlePosition);
+                go.transform.position = new Vector3(1f, 2f, 3f);
+
                 // RectTransform under a plain 3D Transform does NOT use rectBlueprintMode parent layout.
                 var uiUnderPlain = new GameObject("UiUnderPlain", typeof(RectTransform));
                 try
@@ -238,6 +311,8 @@ namespace UnityEngine.Tests
                 Tools.current = savedTool;
                 Selection.activeObject = savedSel;
                 Object.DestroyImmediate(go);
+                Environment.SetEnvironmentVariable("XDG_CACHE_HOME", prevXdg);
+                if (Directory.Exists(tempCache)) Directory.Delete(tempCache, true);
             }
         }
     }

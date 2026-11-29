@@ -286,8 +286,9 @@ namespace UnityEditor
         {
             if (AssetDatabase.IsOpenForEdit(path, out message) || AssetDatabase.MakeEditable(path))
             {
-                string absolutePath = PathToAbsolutePath(path);
-                if (File.Exists(absolutePath) && (File.GetAttributes(absolutePath) & FileAttributes.ReadOnly) != 0)
+                string absolutePath = string.IsNullOrEmpty(path) ? path : PathToAbsolutePath(path);
+                var fileInfo = new FileInfo(absolutePath);
+                if (fileInfo.IsReadOnly)
                     MakeWritable(path);
                 try
                 {
