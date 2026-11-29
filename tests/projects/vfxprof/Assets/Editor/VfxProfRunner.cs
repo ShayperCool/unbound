@@ -141,7 +141,9 @@ public static class VfxProfRunner
             bool afterReg = (bool)isReg.Invoke(vfx, null);
             unreg.Invoke(vfx, null);
             bool afterUnreg = (bool)isReg.Invoke(vfx, null);
-            Emit("vfx.comp.prof", $"before={beforeReg}|afterReg={afterReg}|afterUnreg={afterUnreg}");
+            reg.Invoke(vfx, null);
+            bool afterReReg = (bool)isReg.Invoke(vfx, null);
+            Emit("vfx.comp.prof", $"before={beforeReg}|afterReg={afterReg}|afterUnreg={afterUnreg}|afterReReg={afterReReg}");
             Emit("vfx.comp.recreate", TryEval(() => { recreate.Invoke(vfx, null); return "ok"; }));
             Emit("vfx.comp.markers", $"eff0={TryEval(() => cpuEffInt.Invoke(vfx, new object[] { 0 }))}|eff1={TryEval(() => cpuEffInt.Invoke(vfx, new object[] { 1 }))}|eff2={TryEval(() => cpuEffInt.Invoke(vfx, new object[] { 2 }))}|sys={TryEval(() => cpuSys.Invoke(vfx, new object[] { "SysA" }))}|gpu={TryEval(() => gpuTask.Invoke(vfx, new object[] { "SysA", 0 }))}");
         }
