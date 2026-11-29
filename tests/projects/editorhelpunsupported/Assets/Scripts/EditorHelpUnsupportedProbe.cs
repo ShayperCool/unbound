@@ -16,6 +16,34 @@ public class PlainHelpScript : MonoBehaviour { }
 
 public class PlainHelpSO : ScriptableObject { }
 
+public class DestroyCheckSO : ScriptableObject
+{
+    public bool InOnDisable;
+    public bool InOnDestroy;
+    void OnDisable() => InOnDisable = Unsupported.IsDestroyScriptableObject(this);
+    void OnDestroy() => InOnDestroy = Unsupported.IsDestroyScriptableObject(this);
+}
+
+public class OuterHelpClass
+{
+    public class InnerHelpClass
+    {
+        public class DeepHelpClass { }
+    }
+}
+
+namespace UnityEngine.UI
+{
+    public class Image : MonoBehaviour { }
+    public class DerivedImage : Image { }
+}
+
+namespace UnityEngine.Timeline
+{
+    public class SignalAsset : ScriptableObject { }
+    public class DerivedSignal : SignalAsset { }
+}
+
 /// <summary>
 /// Records UnityEditor.Help, UnityEditor.Unsupported non-GUI helpers, and
 /// UnityEditor.AssetPreview.GetMiniTypeThumbnail against the Unity 6000.0.71f1 Editor.
@@ -138,11 +166,19 @@ public static class EditorHelpUnsupportedProbe
         Row("unsup.regVal.after_set_true", Unsupported.IsRegistryValidationDisabled);
         Unsupported.IsRegistryValidationDisabled = savedReg;
 
-        var so = ScriptableObject.CreateInstance<PlainHelpSO>();
+        var so = ScriptableObject.CreateInstance<DestroyCheckSO>();
         Row("unsup.isDestroySO.live", Unsupported.IsDestroyScriptableObject(so));
         UnityEngine.Object.DestroyImmediate(so);
-        // Note: null/destroyed ScriptableObject dereferences native ptr in Unity 6000.0 (SIGSEGV).
-        Row("unsup.renderSettings.same", Unsupported.GetRenderSettings() != null && Unsupported.GetRenderSettings().GetType().Name == "RenderSettings");
+        Row("unsup.isDestroySO.onDisable", so.InOnDisable);
+        Row("unsup.isDestroySO.onDestroy", so.InOnDestroy);
+
+        var rs1 = Unsupported.GetRenderSettings();
+        var rs2 = Unsupported.GetRenderSettings();
+        Row("unsup.renderSettings.type", rs1 == null ? "<null>" : rs1.GetType().Name);
+        Row("unsup.renderSettings.name", rs1 == null ? "<null>" : rs1.name);
+        Row("unsup.renderSettings.hideFlags", rs1 == null ? "<null>" : rs1.hideFlags.ToString());
+        Row("unsup.renderSettings.isPersistent", rs1 != null && EditorUtility.IsPersistent(rs1));
+        Row("unsup.renderSettings.refEq", ReferenceEquals(rs1, rs2));
 
         foreach (var (tag, name) in new (string, string)[]
         {
@@ -152,6 +188,10 @@ public static class EditorHelpUnsupportedProbe
             ("editor", "UnityEditor.Editor"),
             ("script", "PlainHelpScript"),
             ("system", "System.Int32"),
+            ("nested_slash", "OuterHelpClass/InnerHelpClass"),
+            ("nested_plus", "OuterHelpClass+InnerHelpClass"),
+            ("nested_deep", "OuterHelpClass/InnerHelpClass/DeepHelpClass"),
+            ("asm_qual", "UnityEngine.Transform, UnityEngine.CoreModule"),
             ("unknown", "No.Such.Type.Anywhere"),
         })
         {
@@ -198,6 +238,25 @@ public static class EditorHelpUnsupportedProbe
             Row("unsup.hidden.missing_dot", Unsupported.IsHiddenFile("Assets/.nosuchdot"));
             Row("unsup.hidden.empty", Unsupported.IsHiddenFile(""));
             Row("unsup.hidden.null", CatchTypeOnly(() => Unsupported.IsHiddenFile(null)));
+
+            bool osFlagMatches = true;
+            if (Application.platform == RuntimePlatform.OSXEditor)
+            {
+                var flagHiddenFile = Path.Combine(dirTmp, "flag_hidden.txt");
+                File.WriteAllText(flagHiddenFile, "h");
+                var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/chflags")
+                {
+                    UseShellExecute = false,
+                };
+                psi.ArgumentList.Add("hidden");
+                psi.ArgumentList.Add(flagHiddenFile);
+                using (var proc = System.Diagnostics.Process.Start(psi))
+                    proc.WaitForExit();
+                osFlagMatches = Unsupported.IsHiddenFile(flagHiddenFile)
+                    && Unsupported.IsHiddenFile(Path.GetFullPath(flagHiddenFile))
+                    && !Unsupported.IsHiddenFile(normalFile);
+            }
+            Row("unsup.hidden.os_flag_matches", osFlagMatches);
         }
         finally
         {
@@ -264,16 +323,36 @@ public static class EditorHelpUnsupportedProbe
             ("comp", typeof(Component)),
             ("beh", typeof(Behaviour)),
             ("so", typeof(ScriptableObject)),
+            ("material", typeof(Material)),
+            ("audioclip", typeof(AudioClip)),
             ("default_asset", typeof(DefaultAsset)),
             ("monoscript", typeof(MonoScript)),
             ("mb", typeof(MonoBehaviour)),
             ("script_mb", typeof(PlainHelpScript)),
             ("script_so", typeof(PlainHelpSO)),
+            ("ns_image", typeof(UnityEngine.UI.Image)),
+            ("ns_derived_image", typeof(UnityEngine.UI.DerivedImage)),
+            ("ns_signal", typeof(UnityEngine.Timeline.SignalAsset)),
+            ("ns_derived_signal", typeof(UnityEngine.Timeline.DerivedSignal)),
             ("int", typeof(int)),
         })
         {
             var tex = AssetPreview.GetMiniTypeThumbnail(t);
             Row("ap.miniType." + tag, tex == null ? "<null>" : tex.name);
+        }
+
+        var fromType = typeof(AssetPreview).GetMethod("GetMiniTypeThumbnailFromType", BindingFlags.Static | BindingFlags.NonPublic);
+        foreach (var (tag, t) in new (string, Type)[]
+        {
+            ("null", null),
+            ("camera", typeof(Camera)),
+            ("ns_image", typeof(UnityEngine.UI.Image)),
+            ("ns_signal", typeof(UnityEngine.Timeline.SignalAsset)),
+            ("int", typeof(int)),
+        })
+        {
+            var tex = (Texture2D)fromType.Invoke(null, new object[] { t });
+            Row("ap.miniFromType." + tag, tex == null ? "<null>" : tex.name);
         }
     }
 

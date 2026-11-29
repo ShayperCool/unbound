@@ -9,6 +9,7 @@ namespace UnityEngine
     public partial class ScriptableObject : Object
     {
         bool m_Enabled;
+        internal bool m_IsDestroying;
 
         public ScriptableObject()
         {

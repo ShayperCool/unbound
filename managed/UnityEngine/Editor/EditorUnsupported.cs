@@ -1,5 +1,6 @@
 using System;
-using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using Unbound.Runtime;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -9,6 +10,8 @@ namespace UnityEditor
     /// <summary>
     /// Non-GUI helpers on <see cref="Unsupported"/> measured against the Unity 6000.0.71f1 Editor
     /// (<c>tests/projects/editorhelpunsupported</c> and <c>tests/projects/editorapi</c>).
+    /// Newly measured members gate on <see cref="Compat.EditorUnsupportedMeasured"/> so unmeasured
+    /// release families keep reporting <see cref="Stubs.NotImplemented"/>.
     /// </summary>
     public static partial class Unsupported
     {
@@ -18,49 +21,119 @@ namespace UnityEditor
         public static bool IsDeveloperMode() => false;
 
         [Unbound.EditorFaithful("retail Editor profile, tests/projects/editorapi")]
-        public static bool IsDeveloperBuild() => IsSourceBuild();
+        public static bool IsDeveloperBuild() => false;
 
         [Unbound.EditorFaithful("retail Editor profile, tests/projects/editorhelpunsupported")]
-        public static bool IsSourceBuild() => IsSourceBuild(true);
+        public static bool IsSourceBuild()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.IsSourceBuild");
+                return false;
+            }
+            return IsSourceBuild(true);
+        }
 
         [Unbound.EditorFaithful("retail Editor profile, tests/projects/editorhelpunsupported")]
-        public static bool IsSourceBuild(bool checkHumanControllingUs) => false;
+        public static bool IsSourceBuild(bool checkHumanControllingUs)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.IsSourceBuild");
+                return false;
+            }
+            return false;
+        }
 
         [Unbound.EditorFaithful("retail Editor profile, tests/projects/editorhelpunsupported")]
-        public static bool IsBleedingEdgeBuild() => false;
+        public static bool IsBleedingEdgeBuild()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.IsBleedingEdgeBuild");
+                return false;
+            }
+            return false;
+        }
 
         [Unbound.EditorFaithful("retail Editor profile, tests/projects/editorhelpunsupported")]
-        public static bool IsNativeCodeBuiltInReleaseMode() => true;
+        public static bool IsNativeCodeBuiltInReleaseMode()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.IsNativeCodeBuiltInReleaseMode");
+                return false;
+            }
+            return true;
+        }
 
         public static bool IsRegistryValidationDisabled
         {
-            get => IsSourceBuild() && s_RegistryValidationDisabled;
-            set => s_RegistryValidationDisabled = value;
+            get
+            {
+                if (!Compat.EditorUnsupportedMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Unsupported.IsRegistryValidationDisabled");
+                    return false;
+                }
+                return IsSourceBuild() && s_RegistryValidationDisabled;
+            }
+            set
+            {
+                if (!Compat.EditorUnsupportedMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Unsupported.IsRegistryValidationDisabled");
+                    return;
+                }
+                s_RegistryValidationDisabled = value;
+            }
         }
 
-        /// <summary>Whether <paramref name="target"/> has been destroyed (measured on Unity
-        /// 6000.0.71f1, tests/projects/editorhelpunsupported unsup.isDestroySO.live: false for a
-        /// live ScriptableObject; passing null or a destroyed native handle crashes Unity's native
-        /// binding with SIGSEGV).</summary>
-        public static bool IsDestroyScriptableObject(ScriptableObject target) =>
-            !ReferenceEquals(target, null) && target.m_Destroyed;
+        /// <summary>Whether <paramref name="target"/> is currently being destroyed (true during
+        /// <c>OnDisable</c> and <c>OnDestroy</c>, false on a live instance; measured on Unity
+        /// 6000.0.71f1, tests/projects/editorhelpunsupported unsup.isDestroySO.*).</summary>
+        public static bool IsDestroyScriptableObject(ScriptableObject target)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.IsDestroyScriptableObject");
+                return false;
+            }
+            return !ReferenceEquals(target, null) && target.m_IsDestroying;
+        }
 
+        /// <summary>Looks up a type by its Unity full name (using <c>/</c> for nested types, not
+        /// CLR <c>+</c>; measured on Unity 6000.0.71f1, tests/projects/editorhelpunsupported
+        /// unsup.type.*).</summary>
         public static Type GetTypeFromFullName(string fullName)
         {
-            if (string.IsNullOrEmpty(fullName))
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetTypeFromFullName");
+                return null;
+            }
+            if (string.IsNullOrEmpty(fullName) || fullName.IndexOf('+') >= 0)
                 return null;
 
+            string clrName = fullName.IndexOf('/') >= 0 ? fullName.Replace('/', '+') : fullName;
             foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
             {
-                var t = asm.GetType(fullName, throwOnError: false);
+                var t = asm.GetType(clrName, throwOnError: false);
                 if (t != null)
                     return t;
             }
             return null;
         }
 
-        internal static Vector3 MakeNiceVector3(Vector3 vector) =>
-            new Vector3(MakeNiceFloat(vector.x), MakeNiceFloat(vector.y), MakeNiceFloat(vector.z));
+        internal static Vector3 MakeNiceVector3(Vector3 vector)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.MakeNiceVector3");
+                return default;
+            }
+            return new Vector3(MakeNiceFloat(vector.x), MakeNiceFloat(vector.y), MakeNiceFloat(vector.z));
+        }
 
         static float MakeNiceFloat(float value)
         {
@@ -71,21 +144,95 @@ namespace UnityEditor
             return value;
         }
 
-        public static string ResolveSymlinks(string path) => FileUtil.ResolveSymlinks(path);
+        public static string ResolveSymlinks(string path)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.ResolveSymlinks");
+                return null;
+            }
+            return FileUtil.ResolveSymlinks(path);
+        }
 
-        /// <summary>Whether the OS marks <paramref name="path"/> as hidden (measured on Unity
-        /// 6000.0.71f1, tests/projects/editorhelpunsupported unsup.hidden.*: ordinary files,
-        /// dotfiles, tilde backups, .meta files, missing paths and null all answer false;
-        /// unmeasured: OS hidden attributes such as chflags hidden / FILE_ATTRIBUTE_HIDDEN).</summary>
-        [Unbound.EditorFaithful("POSIX/macOS hidden flag check; dotfiles and tilde files are false (tests/projects/editorhelpunsupported)")]
-        public static bool IsHiddenFile(string path) => false;
+        const ushort k_AttrBitMapCount = 5;        // macOS <sys/attr.h> ATTR_BIT_MAP_COUNT
+        const uint k_AttrCmnFlags = 0x00040000u;   // macOS <sys/attr.h> ATTR_CMN_FLAGS
+        const uint k_UfHidden = 0x00008000u;       // macOS <sys/stat.h> UF_HIDDEN
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MacAttrList
+        {
+            public ushort BitmapCount;
+            public ushort Reserved;
+            public uint CommonAttr;
+            public uint VolAttr;
+            public uint DirAttr;
+            public uint FileAttr;
+            public uint ForkAttr;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct MacFlagsAttrBuf
+        {
+            public uint Length;
+            public uint Flags;
+        }
+
+        [DllImport("/usr/lib/libSystem.B.dylib")]
+        static extern unsafe int getattrlist(byte* path, MacAttrList* attrList, MacFlagsAttrBuf* attrBuf, nuint attrBufSize, uint options);
+
+        /// <summary>Whether the OS marks <paramref name="path"/> as hidden (measured on macOS
+        /// Unity 6000.0.71f1, tests/projects/editorhelpunsupported unsup.hidden.*: true for
+        /// <c>chflags hidden</c> (<c>UF_HIDDEN</c>), false for dotfiles, tilde backups, .meta
+        /// files, missing paths, empty and null; unmeasured on Linux, which logs
+        /// <see cref="Stubs.Ignored"/>).</summary>
+        public static bool IsHiddenFile(string path)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.IsHiddenFile");
+                return false;
+            }
+            if (string.IsNullOrEmpty(path)) return false;
+            if (!OperatingSystem.IsMacOS())
+            {
+                Stubs.Ignored("UnityEditor.Unsupported.IsHiddenFile", "OS hidden-file attribute check is only measured on macOS");
+                return false;
+            }
+            int maxBytes = Encoding.UTF8.GetMaxByteCount(path.Length) + 1;
+            byte[] heap = maxBytes <= 512 ? null : new byte[maxBytes];
+            Span<byte> pathUtf8 = heap != null ? heap : stackalloc byte[maxBytes];
+            int len = Encoding.UTF8.GetBytes(path, pathUtf8);
+            pathUtf8[len] = 0;
+            var attrs = new MacAttrList { BitmapCount = k_AttrBitMapCount, CommonAttr = k_AttrCmnFlags };
+            MacFlagsAttrBuf result;
+            unsafe
+            {
+                fixed (byte* pPath = pathUtf8)
+                {
+                    return getattrlist(pPath, &attrs, &result, (nuint)sizeof(MacFlagsAttrBuf), 0) == 0
+                        && (result.Flags & k_UfHidden) != 0;
+                }
+            }
+        }
 
         [Obsolete("GetLocalIdentifierInFile() is deprecated. Use GetLocalIdentifierInFileForPersistentObject() instead.", false)]
-        public static int GetLocalIdentifierInFile(int instanceID) =>
-            AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instanceID, out _, out long id) ? (int)id : 0;
+        public static int GetLocalIdentifierInFile(int instanceID)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetLocalIdentifierInFile");
+                return 0;
+            }
+            return AssetDatabase.TryGetGUIDAndLocalFileIdentifier(instanceID, out _, out long id) ? (int)id : 0;
+        }
 
         public static ulong GetLocalIdentifierInFileForPersistentObject(Object obj)
         {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetLocalIdentifierInFileForPersistentObject");
+                return 0UL;
+            }
             if (obj == null)
                 throw new ArgumentNullException(nameof(obj));
             if (!EditorUtility.IsPersistent(obj))
@@ -93,11 +240,37 @@ namespace UnityEditor
             return AssetDatabase.TryGetGUIDAndLocalFileIdentifier(obj, out _, out long id) ? (ulong)id : 0UL;
         }
 
-        public static void SetRenderSettingsUseFogNoDirty(bool fog) => RenderSettings.fog = fog;
+        /// <summary>Toggles <see cref="RenderSettings.fog"/> without marking the scene dirty.
+        /// Note: an un-restored Edit-mode change still alters the live <c>s_Fog</c> value that
+        /// <see cref="RenderSettings.IsModified"/> hashes for clean Play-mode reload.</summary>
+        public static void SetRenderSettingsUseFogNoDirty(bool fog)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.SetRenderSettingsUseFogNoDirty");
+                return;
+            }
+            RenderSettings.fog = fog;
+        }
 
-        public static void SetQualitySettingsShadowDistanceTemporarily(float distance) =>
+        public static void SetQualitySettingsShadowDistanceTemporarily(float distance)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.SetQualitySettingsShadowDistanceTemporarily");
+                return;
+            }
             QualitySettings.shadowDistance = distance;
+        }
 
-        public static Object GetRenderSettings() => RenderSettings.GetRenderSettings();
+        public static Object GetRenderSettings()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetRenderSettings");
+                return null;
+            }
+            return RenderSettings.GetRenderSettings();
+        }
     }
 }
