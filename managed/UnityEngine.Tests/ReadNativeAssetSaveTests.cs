@@ -223,6 +223,14 @@ namespace UnityEngine.Tests
                 Assert.Contains("    genericBindings: []\n", editorSetCurveSaved);
                 Assert.Contains("    m_StopTime: 2\n", editorSetCurveSaved);
                 Assert.Contains("  m_HasGenericRootTransform: 1\n", editorSetCurveSaved);
+
+                // Reloading an existing clip instance as legacy clears m_SerializedGenericRoot and hasGenericRootTransform.
+                ClipReader.Read(clip, TestYaml.DocumentBody(moveText), new NullResolver());
+                Assert.True(clip.hasGenericRootTransform);
+                Assert.True(clip.m_SerializedGenericRoot);
+                ClipReader.Read(clip, TestYaml.DocumentBody(moveText.Replace("  m_Legacy: 0\n", "  m_Legacy: 1\n")), new NullResolver());
+                Assert.False(clip.hasGenericRootTransform);
+                Assert.False(clip.m_SerializedGenericRoot);
             }
             finally { Object.DestroyImmediate(clip); }
         }

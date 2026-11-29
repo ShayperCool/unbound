@@ -1464,6 +1464,8 @@ namespace Unbound.Runtime
             clip.m_EditorCurves = null;
             clip.m_EditorCurvesSynced = false;
             clip.m_BindingsBuilt = (body.Get("m_ClipBindingConstant")?.Get("genericBindings")?.Count ?? 0) > 0;
+            clip.m_GenericRoot = null;
+            clip.m_SerializedGenericRoot = false;
             clip.m_ObjectCurves.Clear();
             foreach (var item in Items(body, "m_PositionCurves"))
                 AddVectorCurves(clip, item, "m_LocalPosition", s_Xyz, quaternion: false);
