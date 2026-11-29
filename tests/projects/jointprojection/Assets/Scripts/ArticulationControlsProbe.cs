@@ -265,6 +265,33 @@ public sealed class ArticulationControlsProbe : MonoBehaviour
         Row(file, "lifecycle/reenable-parent-before", F(parChild.parentAnchorPosition.x));
         Step();
         Row(file, "lifecycle/reenable-parent-after", $"[{F(parChild.parentAnchorPosition.x)},{F(parChild.transform.localPosition.x)}]");
+
+        var midTop = Body("LifeMidTop", new Vector3(180, 0, 0));
+        midTop.immovable = true;
+        var midLink = Body("LifeMidLink", Vector3.right * 3, midTop.transform);
+        var midLeaf = Body("LifeMidLeaf", Vector3.right * 3, midLink.transform);
+        Step();
+        midLink.enabled = false;
+        Row(file, "lifecycle/disable-middle-before", F(midLeaf.parentAnchorPosition.x));
+        Step();
+        Row(file, "lifecycle/disable-middle-after", $"[{F(midLeaf.parentAnchorPosition.x)},{F(midLeaf.transform.position.x - midTop.transform.position.x)}]");
+
+        var sameRoot = Body("LifeSameRoot", new Vector3(190, 0, 0));
+        sameRoot.immovable = true;
+        var holder = new GameObject("LifeSameHolder").transform;
+        holder.SetParent(sameRoot.transform, false);
+        var slider = Body("LifeSameSlider", Vector3.up * 3, sameRoot.transform);
+        slider.anchorRotation = Quaternion.identity;
+        slider.jointType = ArticulationJointType.PrismaticJoint;
+        slider.jointFriction = 0;
+        slider.linearDamping = 0;
+        Physics.gravity = Vector3.right * 8;
+        Step(16);
+        Physics.gravity = Vector3.zero;
+        slider.transform.SetParent(holder, true);
+        Row(file, "lifecycle/reparent-same-parent-before", F(slider.parentAnchorPosition.x));
+        Step();
+        Row(file, "lifecycle/reparent-same-parent-after", $"[{F(slider.parentAnchorPosition.x)},{F(slider.transform.position.x - sameRoot.transform.position.x)}]");
     }
 
     void Start()

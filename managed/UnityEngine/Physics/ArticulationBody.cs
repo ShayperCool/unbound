@@ -308,7 +308,7 @@ namespace UnityEngine
             if (m_Space != null)
             {
                 MatchAnchorsTo(Parent);
-                PhysicsWorld.MatchArticulationChildren(this);
+                PhysicsWorld.MatchArticulationChildren(transform, this);
             }
         }
 

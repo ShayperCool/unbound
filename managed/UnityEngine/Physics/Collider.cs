@@ -175,8 +175,13 @@ namespace UnityEngine
                 MainThreadCheck.Check("get_attachedArticulationBody");
                 if (!Compat.ArticulationPhysicsMeasured)
                 {
-                    if (this is CharacterController || W.FindRigidbody(this, registeredOnly: false) != null)
-                        return null;
+                    if (this is CharacterController) return null;
+                    if (m_Registered)
+                    {
+                        W.Flush();
+                        if (m_AttachedBody != null) return null;
+                    }
+                    else if (W.FindRigidbody(this, registeredOnly: false) != null) return null;
                     return W.FindArticulation(transform);
                 }
                 if (m_Registered)
