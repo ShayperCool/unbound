@@ -237,6 +237,20 @@ namespace UnityEngine.Tests
                 {
                     var file = SettingsAssets.AtPath("ProjectSettings/UnityConnectSettings.asset");
                     Assert.NotNull(file);
+                    // Fresh session (before any AnalyticsSettings read/Ensure): SerializedObject edit must load
+                    // disk defaults first and update only Configured, leaving CoreStatsRequested false.
+                    var soCold = new SerializedObject(file.Object);
+                    soCold.FindProperty("UnityAnalyticsSettings.m_Enabled").boolValue = true;
+                    Assert.True(soCold.ApplyModifiedProperties());
+                    Assert.True(AnalyticsSettings.enabled);
+                    Assert.False(AnalyticsSettings.hasCoreStatsInBuild);
+                    Assert.False(AnalyticsSettings.deviceStatsEnabledInBuild);
+
+                    // Reset cleanly for subsequent Edit/Play checks.
+                    SettingsAssets.Reset();
+                    file = SettingsAssets.AtPath("ProjectSettings/UnityConnectSettings.asset");
+                    Assert.NotNull(file);
+
                     // No-op write in Edit mode does not dirty UnityConnectSettings.asset.
                     AnalyticsSettings.enabled = false;
                     Assert.False(file.Dirty);

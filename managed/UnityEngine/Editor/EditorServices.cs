@@ -294,7 +294,9 @@ namespace UnityEditor.Analytics
                 if (EditorServiceSettings.Configured == value && assetMatches)
                     return;
                 if (EditorSession.IsPlaying)
-                    Stubs.Ignored("UnityEditor.Analytics.AnalyticsSettings.enabled", "Play-mode persistence of UnityConnectSettings is unmeasured; edit reverts on Play-mode exit");
+                    Stubs.Ignored("UnityEditor.Analytics.AnalyticsSettings.enabled", existingBody != null
+                        ? "Play-mode persistence of UnityConnectSettings is unmeasured; edit reverts on Play-mode exit"
+                        : "Play-mode persistence of UnityConnectSettings is unmeasured; no UnityConnectSettings.asset exists to revert");
                 EditorServiceSettings.Configured = value;
                 if (existingBody != null)
                 {
