@@ -65,6 +65,7 @@ enum TabbedBlockEnd {
 enum SequenceKind {
     Generic,
     Names,
+    RenderingLayers,
     SortingLayers,
 }
 
@@ -197,12 +198,11 @@ impl<'a> Parser<'a> {
             } else if rest.is_empty() {
                 match self.peek_content() {
                     Some(next) if next.indent >= indent && next.is_seq_item() => {
-                        let kind = if !tag_list {
-                            SequenceKind::Generic
-                        } else if key == "m_SortingLayers" {
-                            SequenceKind::SortingLayers
-                        } else {
-                            SequenceKind::Names
+                        let kind = match key.as_str() {
+                            _ if !tag_list => SequenceKind::Generic,
+                            "m_RenderingLayers" => SequenceKind::RenderingLayers,
+                            "m_SortingLayers" => SequenceKind::SortingLayers,
+                            _ => SequenceKind::Names,
                         };
                         self.parse_seq(next.indent, kind)?
                     }
@@ -263,7 +263,7 @@ impl<'a> Parser<'a> {
             }
             let content = line.text[1..].trim_start_matches(' ');
             let column = line.indent + (line.text.len() - content.len());
-            if matches!(kind, SequenceKind::Names)
+            if matches!(kind, SequenceKind::Names | SequenceKind::RenderingLayers)
                 && content.is_empty()
                 && self.tag_manager_lines.as_ref()
                     .is_some_and(|lines| &lines[self.pos][line.indent..] == "-")
@@ -298,7 +298,8 @@ impl<'a> Parser<'a> {
                     Some(next) if next.indent > line.indent => self.parse_block(next.indent)?,
                     _ => Value::Null,
                 }
-            } else if content == "-" || content.starts_with("- ")
+            } else if (!matches!(kind, SequenceKind::RenderingLayers)
+                && (content == "-" || content.starts_with("- ")))
                 || starts_block_map(content, matches!(kind, SequenceKind::SortingLayers))
             {
                 // `- key: value` and `- - item`: the rest of the line opens a block at its column.
@@ -424,7 +425,7 @@ impl<'a> Parser<'a> {
                 let physical = self.tag_manager_lines.as_deref();
                 let typed_item = matches!(
                     sequence,
-                    Some((_, SequenceKind::Names | SequenceKind::SortingLayers))
+                    Some((_, SequenceKind::Names | SequenceKind::RenderingLayers | SequenceKind::SortingLayers))
                 );
                 let mut text = self.physical_suffix(rest).to_owned();
                 loop {

@@ -399,7 +399,7 @@ namespace Unbound.Runtime
 
         static bool IsItem(string text) => text == "-" || text.StartsWith("- ", StringComparison.Ordinal);
 
-        enum TagManagerArray { None, Names, SortingLayers }
+        enum TagManagerArray { None, Names, RenderingLayers, SortingLayers }
 
         /// <summary>A block map at <paramref name="indent"/>; <paramref name="first"/> is its first
         /// entry's text when it starts on a sequence item's line.</summary>
@@ -446,8 +446,12 @@ namespace Unbound.Runtime
                 // A block sequence may begin at the indentation of its key.
                 if (at < lines.Count && lines[at].Indent >= indent && IsItem(lines[at].Text))
                 {
-                    var array = !typedList ? TagManagerArray.None
-                        : sortingEntries ? TagManagerArray.SortingLayers : TagManagerArray.Names;
+                    var array = !typedList ? TagManagerArray.None : key switch
+                    {
+                        "m_RenderingLayers" => TagManagerArray.RenderingLayers,
+                        "m_SortingLayers" => TagManagerArray.SortingLayers,
+                        _ => TagManagerArray.Names
+                    };
                     map.Add(key, ParseSeq(lines, ref at, lines[at].Indent, tagManagerScalars, array));
                 }
                 else if (at < lines.Count && lines[at].Indent > indent) map.Add(key, ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars));
@@ -752,7 +756,7 @@ namespace Unbound.Runtime
                     itemIndent += rest.Length - trimmed.Length;
                     rest = trimmed;
                 }
-                if (IsItem(rest))
+                if (IsItem(rest) && array != TagManagerArray.RenderingLayers)
                 {
                     // Compact nested sequences, e.g. a Sprite's `- - {x: ..., y: ...}`.
                     lines.Insert(at, new Line { Indent = itemIndent, Text = rest });
@@ -761,7 +765,7 @@ namespace Unbound.Runtime
                 }
                 if (text == "-" || (tagManagerScalars && rest.Length == 0))
                 {
-                    if (array == TagManagerArray.Names && text == "-")
+                    if (text == "-" && array is (TagManagerArray.Names or TagManagerArray.RenderingLayers))
                     {
                         DiscardTagManagerBody(lines, ref at);
                         break;
