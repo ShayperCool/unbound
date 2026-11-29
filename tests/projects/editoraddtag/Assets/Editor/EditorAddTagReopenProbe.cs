@@ -62,6 +62,7 @@ public static class EditorAddTagReopenProbe
             case "empty-layer-entries":
             case "first-tag":
             case "missing-tag-field":
+            case "compact-rendering-name":
             case "tabbed-tag-body":
             case "empty-sorting-map":
             case "tag-body-boundary":
