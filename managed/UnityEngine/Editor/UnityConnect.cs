@@ -1,5 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
+using Unbound.Runtime;
 using UnityEngine.UIElements;
 
 namespace UnityEditor.Connect
@@ -48,7 +50,7 @@ namespace UnityEditor.Connect
         public bool workOffline => m_WorkOffline;
         public bool showLoginWindow => m_ShowLoginWindow;
         public bool error => m_Error;
-        public string lastErrorMsg => m_LastErrorMsg ?? "";
+        public string lastErrorMsg => m_LastErrorMsg;
         public bool maintenance => m_Maintenance;
     }
 
@@ -70,12 +72,12 @@ namespace UnityEditor.Connect
         public bool valid => m_Valid;
         public bool buildAllowed => m_BuildAllowed;
         public bool projectBound => m_ProjectBound;
-        public string projectId => m_ProjectId ?? "";
-        public string projectGUID => m_ProjectGUID ?? "";
-        public string projectName => m_ProjectName ?? "";
-        public string organizationId => m_OrganizationId ?? "";
-        public string organizationName => m_OrganizationName ?? "";
-        public string organizationForeignKey => m_OrganizationForeignKey ?? "";
+        public string projectId => m_ProjectId;
+        public string projectGUID => m_ProjectGUID;
+        public string projectName => m_ProjectName;
+        public string organizationId => m_OrganizationId;
+        public string organizationName => m_OrganizationName;
+        public string organizationForeignKey => m_OrganizationForeignKey;
         public CoppaCompliance COPPA => m_COPPA;
         public bool coppaLock => m_CoppaLock;
         public bool moveLock => m_MoveLock;
@@ -86,26 +88,26 @@ namespace UnityEditor.Connect
     internal partial class UserInfo
     {
         internal bool m_Valid;
-        internal string m_UserId = "anonymous";
-        internal string m_UserName = "anonymous";
-        internal string m_DisplayName = "anonymous";
-        internal string m_PrimaryOrg = "";
-        internal bool m_Whitelisted;
-        internal string m_OrganizationForeignKeys = "";
-        internal string m_AccessToken = "";
-        internal string[] m_OrganizationNames = Array.Empty<string>();
+        internal string m_UserId;
+        internal string m_UserName;
+        internal string m_DisplayName;
+        internal string m_PrimaryOrg;
+        internal bool m_Whitelisted = true;
+        internal string m_OrganizationForeignKeys;
+        internal string m_AccessToken;
+        internal string[] m_OrganizationNames;
 
         public UserInfo() { }
 
         public bool valid => m_Valid;
-        public string userId => m_UserId ?? "";
-        public string userName => m_UserName ?? "";
-        public string displayName => m_DisplayName ?? "";
-        public string primaryOrg => m_PrimaryOrg ?? "";
+        public string userId => m_UserId;
+        public string userName => m_UserName;
+        public string displayName => m_DisplayName;
+        public string primaryOrg => m_PrimaryOrg;
         public bool whitelisted => m_Whitelisted;
-        public string organizationForeignKeys => m_OrganizationForeignKeys ?? "";
-        public string accessToken => m_AccessToken ?? "";
-        public string[] organizationNames => m_OrganizationNames ?? Array.Empty<string>();
+        public string organizationForeignKeys => m_OrganizationForeignKeys;
+        public string accessToken => m_AccessToken;
+        public string[] organizationNames => m_OrganizationNames;
     }
 
     internal delegate void StateChangedDelegate(ConnectInfo state);
@@ -118,13 +120,37 @@ namespace UnityEditor.Connect
     /// Unity 6000.0.71f1 Editor (measured: tests/projects/xrservices, uc.*).
     /// </summary>
     [InitializeOnLoad]
-    [Unbound.EditorFaithful("measured: tests/projects/xrservices (uc.*: unauthenticated Editor state)")]
     internal partial class UnityConnect
     {
         static readonly UnityConnect s_Instance = new UnityConnect();
-        readonly UserInfo m_UserInfo = new UserInfo();
-        ProjectInfo m_ProjectInfo;
-        ConnectInfo m_ConnectInfo = new ConnectInfo
+        internal readonly UserInfo m_UserInfo = new UserInfo
+        {
+            m_Valid = false,
+            m_UserId = "anonymous",
+            m_UserName = "anonymous",
+            m_DisplayName = "anonymous",
+            m_PrimaryOrg = "",
+            m_Whitelisted = false,
+            m_OrganizationForeignKeys = "",
+            m_AccessToken = "",
+            m_OrganizationNames = Array.Empty<string>(),
+        };
+        internal readonly ProjectInfo m_ProjectInfo = new ProjectInfo
+        {
+            m_Valid = false,
+            m_BuildAllowed = false,
+            m_ProjectBound = false,
+            m_ProjectId = "",
+            m_ProjectGUID = "",
+            m_ProjectName = "",
+            m_OrganizationId = "",
+            m_OrganizationName = "",
+            m_OrganizationForeignKey = "",
+            m_COPPA = CoppaCompliance.CoppaUndefined,
+            m_CoppaLock = false,
+            m_MoveLock = false,
+        };
+        readonly ConnectInfo m_ConnectInfo = new ConnectInfo
         {
             m_Initialized = true,
             m_Ready = true,
@@ -139,39 +165,45 @@ namespace UnityEditor.Connect
 
         UnityConnect() { }
 
+        static bool Measured(string member)
+        {
+            if (Compat.EditorUnityConnectMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.Connect.UnityConnect." + member);
+            return false;
+        }
+
         public static UnityConnect instance => s_Instance;
-        public static bool preferencesEnabled => false;
-        public static bool skipMissingUPID => false;
+        public static bool preferencesEnabled => Measured(nameof(preferencesEnabled)) && false;
+        public static bool skipMissingUPID => Measured(nameof(skipMissingUPID)) && false;
 
-        public bool online => m_ConnectInfo.online;
-        public bool loggedIn => m_ConnectInfo.loggedIn;
-        public bool projectValid => m_ProjectInfo.valid;
-        public bool workingOffline => m_ConnectInfo.workOffline;
-        public string configuration => "production";
-        public bool isDisableServicesWindow => false;
-        public bool isDisableUserLogin => false;
-        public string lastErrorMessage => "Unknown Unity Connect error (0). Please contact support at support@unity.com";
-        public int lastErrorCode => 0;
-        public UserInfo userInfo => m_UserInfo;
-        public bool isUserInfoReady => false;
-        public ProjectInfo projectInfo => m_ProjectInfo;
-        public ConnectInfo connectInfo => m_ConnectInfo;
-        public bool canBuildWithUPID => true;
+        public bool loggedIn => Measured(nameof(loggedIn)) && m_ConnectInfo.loggedIn;
+        public bool projectValid => Measured(nameof(projectValid)) && m_ProjectInfo.valid;
+        public bool workingOffline => Measured(nameof(workingOffline)) && m_ConnectInfo.workOffline;
+        public string configuration => Measured(nameof(configuration)) ? "production" : default;
+        public bool isDisableServicesWindow => Measured(nameof(isDisableServicesWindow)) && false;
+        public bool isDisableUserLogin => Measured(nameof(isDisableUserLogin)) && false;
+        public string lastErrorMessage => Measured(nameof(lastErrorMessage)) ? "Unknown Unity Connect error (0). Please contact support at support@unity.com" : default;
+        public int lastErrorCode => Measured(nameof(lastErrorCode)) ? 0 : default;
+        public UserInfo userInfo => Measured(nameof(userInfo)) ? m_UserInfo : default;
+        public bool isUserInfoReady => Measured(nameof(isUserInfoReady)) && false;
+        public ProjectInfo projectInfo => Measured(nameof(projectInfo)) ? m_ProjectInfo : default;
+        public ConnectInfo connectInfo => Measured(nameof(connectInfo)) ? m_ConnectInfo : default;
+        public bool canBuildWithUPID => Measured(nameof(canBuildWithUPID));
 
-        public ProjectInfo GetProjectInfo() => m_ProjectInfo;
-        public UserInfo GetUserInfo() => m_UserInfo;
-        public ConnectInfo GetConnectInfo() => m_ConnectInfo;
-        public string GetEnvironment() => "production";
-        public string GetAPIVersion() => "0.2";
-        public string GetUserId() => m_UserInfo.userId;
-        public string GetUserName() => m_UserInfo.userName;
-        public string GetUserDisplayName() => m_UserInfo.displayName;
-        public string GetAccessToken() => m_UserInfo.accessToken;
-        public string GetProjectGUID() => m_ProjectInfo.projectGUID;
-        public string GetProjectName() => m_ProjectInfo.projectName;
-        public string GetOrganizationId() => m_ProjectInfo.organizationId;
-        public string GetOrganizationName() => m_ProjectInfo.organizationName;
-        public string GetOrganizationForeignKey() => m_ProjectInfo.organizationForeignKey;
+        public ProjectInfo GetProjectInfo() => Measured(nameof(GetProjectInfo)) ? m_ProjectInfo : default;
+        public UserInfo GetUserInfo() => Measured(nameof(GetUserInfo)) ? m_UserInfo : default;
+        public ConnectInfo GetConnectInfo() => Measured(nameof(GetConnectInfo)) ? m_ConnectInfo : default;
+        public string GetEnvironment() => Measured(nameof(GetEnvironment)) ? "production" : default;
+        public string GetAPIVersion() => Measured(nameof(GetAPIVersion)) ? "0.2" : default;
+        public string GetUserId() => Measured(nameof(GetUserId)) ? m_UserInfo.userId : default;
+        public string GetUserName() => Measured(nameof(GetUserName)) ? m_UserInfo.userName : default;
+        public string GetUserDisplayName() => Measured(nameof(GetUserDisplayName)) ? m_UserInfo.displayName : default;
+        public string GetAccessToken() => Measured(nameof(GetAccessToken)) ? m_UserInfo.accessToken : default;
+        public string GetProjectGUID() => Measured(nameof(GetProjectGUID)) ? m_ProjectInfo.projectGUID : default;
+        public string GetProjectName() => Measured(nameof(GetProjectName)) ? m_ProjectInfo.projectName : default;
+        public string GetOrganizationId() => Measured(nameof(GetOrganizationId)) ? m_ProjectInfo.organizationId : default;
+        public string GetOrganizationName() => Measured(nameof(GetOrganizationName)) ? m_ProjectInfo.organizationName : default;
+        public string GetOrganizationForeignKey() => Measured(nameof(GetOrganizationForeignKey)) ? m_ProjectInfo.organizationForeignKey : default;
 
 #pragma warning disable CS0067
         public event StateChangedDelegate StateChanged;
@@ -179,6 +211,25 @@ namespace UnityEditor.Connect
         public event ProjectStateChangedDelegate ProjectStateChanged;
         public event UserStateChangedDelegate UserStateChanged;
 #pragma warning restore CS0067
+
+        internal static void RemoveDomainDelegates(AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null) return;
+            s_Instance.StateChanged = StripDelegate(s_Instance.StateChanged, oldContext);
+            s_Instance.ProjectRefreshed = StripDelegate(s_Instance.ProjectRefreshed, oldContext);
+            s_Instance.ProjectStateChanged = StripDelegate(s_Instance.ProjectStateChanged, oldContext);
+            s_Instance.UserStateChanged = StripDelegate(s_Instance.UserStateChanged, oldContext);
+        }
+
+        static T StripDelegate<T>(T current, AssemblyLoadContext oldContext) where T : Delegate
+        {
+            if (current == null) return null;
+            Delegate kept = null;
+            foreach (var item in current.GetInvocationList())
+                if (!GameDomain.BelongsTo(item, oldContext))
+                    kept = Delegate.Combine(kept, item);
+            return (T)kept;
+        }
     }
 
     public partial interface IProjectEditorDrawer
@@ -190,14 +241,14 @@ namespace UnityEditor.Connect
     /// <summary>
     /// Project settings COPPA compliance drawer UI wrapper (measured: tests/projects/xrservices, drawer.coppa).
     /// </summary>
-    [Unbound.EditorFaithful("measured: tests/projects/xrservices (drawer.coppa)")]
     public partial class CoppaDrawer : IProjectEditorDrawer, IDisposable
     {
-        readonly VisualElement m_Root;
+        VisualElement m_Root;
         bool m_Disposed;
 
         public CoppaDrawer()
         {
+            Stubs.Ignored("UnityEditor.Connect.CoppaDrawer", "creates a minimal VisualElement/TemplateContainer placeholder without UXML controls or button callbacks");
             m_Root = new VisualElement();
             m_Root.Add(new TemplateContainer());
         }
@@ -208,6 +259,7 @@ namespace UnityEditor.Connect
         {
             if (m_Disposed) return;
             m_Disposed = true;
+            m_Root = null;
             stateChangeButtonFired = null;
             exceptionCallback = null;
         }
@@ -221,14 +273,14 @@ namespace UnityEditor.Connect
     /// <summary>
     /// Project settings cloud project bind drawer UI wrapper (measured: tests/projects/xrservices, drawer.bind).
     /// </summary>
-    [Unbound.EditorFaithful("measured: tests/projects/xrservices (drawer.bind)")]
     public partial class ProjectBindDrawer : IProjectEditorDrawer, IDisposable
     {
-        readonly VisualElement m_Root;
+        VisualElement m_Root;
         bool m_Disposed;
 
         public ProjectBindDrawer()
         {
+            Stubs.Ignored("UnityEditor.Connect.ProjectBindDrawer", "creates a minimal VisualElement/TemplateContainer placeholder without UXML controls or button callbacks");
             m_Root = new VisualElement();
             m_Root.Add(new TemplateContainer());
         }
@@ -239,6 +291,7 @@ namespace UnityEditor.Connect
         {
             if (m_Disposed) return;
             m_Disposed = true;
+            m_Root = null;
             stateChangeButtonFired = null;
             exceptionCallback = null;
         }

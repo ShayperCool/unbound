@@ -777,6 +777,10 @@ namespace Unbound.Runtime
         /// 6000.0.71f1. The build-facing answers are measured for Linux, Android and iOS.</summary>
         internal static bool EditorAnalyticsSettingsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Unauthenticated UnityConnect state measured by tests/projects/xrservices
+        /// (uc.*) on Unity 6000.0.71f1. Other families are unmeasured.</summary>
+        internal static bool EditorUnityConnectMeasured => Family == ReleaseFamily.Unity6000_0;
+
         internal static bool EditorAnalyticsBuildTargetMeasured(UnityEditor.BuildTarget target) =>
             target is UnityEditor.BuildTarget.StandaloneLinux64 or UnityEditor.BuildTarget.Android or UnityEditor.BuildTarget.iOS;
 

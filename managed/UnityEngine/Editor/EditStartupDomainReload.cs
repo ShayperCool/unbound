@@ -327,6 +327,7 @@ namespace UnityEditor
             BeforeRenderHelper.RemoveDomainCallbacks(oldContext);
             UnityEditor.MPE.ChannelService.RemoveDomainHandlers(oldContext);
             EditorApplication.RemoveDomainDelayedCallbacks(oldContext);
+            UnityEditor.Connect.UnityConnect.RemoveDomainDelegates(oldContext);
             Toolbar.RemoveDomainSubToolbars(oldContext);
             DragAndDrop.ClearDropHandlers();
         }

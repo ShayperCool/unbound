@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text;
@@ -180,24 +181,35 @@ public static class XrServicesRunner
         string udisp = Call("GetUserDisplayName") as string;
         Emit("uc.emptyIds", $"tokenEmpty={string.IsNullOrEmpty(Call("GetAccessToken") as string)}|uid={(uid == "anonymous" ? "anonymous" : (string.IsNullOrEmpty(uid) ? "empty" : "other"))}|uname={(uname == "anonymous" ? "anonymous" : (string.IsNullOrEmpty(uname) ? "empty" : "other"))}|udisp={(udisp == "anonymous" ? "anonymous" : (string.IsNullOrEmpty(udisp) ? "empty" : "other"))}|projGuidEmpty={string.IsNullOrEmpty(Call("GetProjectGUID") as string)}|orgIdEmpty={string.IsNullOrEmpty(Call("GetOrganizationId") as string)}|orgFkEmpty={string.IsNullOrEmpty(Call("GetOrganizationForeignKey") as string)}");
         Emit("uc.projName", TryEval(() => Call("GetProjectName")));
+        Emit("uc.orgName", TryEval(() => Call("GetOrganizationName")));
 
         var pInfo = Call("GetProjectInfo");
         if (pInfo != null)
         {
             var pt = pInfo.GetType();
             Emit("uc.projectInfo", $"valid={pt.GetProperty("valid")?.GetValue(pInfo)}|bound={pt.GetProperty("projectBound")?.GetValue(pInfo)}|buildAllowed={pt.GetProperty("buildAllowed")?.GetValue(pInfo)}|coppa={pt.GetProperty("COPPA")?.GetValue(pInfo)}|coppaLock={pt.GetProperty("coppaLock")?.GetValue(pInfo)}|moveLock={pt.GetProperty("moveLock")?.GetValue(pInfo)}");
+            Emit("uc.projectInfoStrs", $"pid={pt.GetProperty("projectId")?.GetValue(pInfo) ?? "<null>"}|guid={pt.GetProperty("projectGUID")?.GetValue(pInfo) ?? "<null>"}|pname={pt.GetProperty("projectName")?.GetValue(pInfo) ?? "<null>"}|oid={pt.GetProperty("organizationId")?.GetValue(pInfo) ?? "<null>"}|oname={pt.GetProperty("organizationName")?.GetValue(pInfo) ?? "<null>"}|ofk={pt.GetProperty("organizationForeignKey")?.GetValue(pInfo) ?? "<null>"}");
+            var defP = Activator.CreateInstance(pt);
+            Emit("uc.projectInfoDef", $"pidNull={pt.GetProperty("projectId")?.GetValue(defP) == null}");
         }
         var uInfo = Call("GetUserInfo");
         if (uInfo != null)
         {
             var ut = uInfo.GetType();
+            var orgNames = ut.GetProperty("organizationNames")?.GetValue(uInfo) as string[];
             Emit("uc.userInfo", $"valid={ut.GetProperty("valid")?.GetValue(uInfo)}|whitelisted={ut.GetProperty("whitelisted")?.GetValue(uInfo)}|primaryOrgEmpty={string.IsNullOrEmpty(ut.GetProperty("primaryOrg")?.GetValue(uInfo) as string)}");
+            Emit("uc.userInfoExtra", $"uid={ut.GetProperty("userId")?.GetValue(uInfo) ?? "<null>"}|uname={ut.GetProperty("userName")?.GetValue(uInfo) ?? "<null>"}|disp={ut.GetProperty("displayName")?.GetValue(uInfo) ?? "<null>"}|ofk={ut.GetProperty("organizationForeignKeys")?.GetValue(uInfo) ?? "<null>"}|tok={ut.GetProperty("accessToken")?.GetValue(uInfo) ?? "<null>"}|orgNames={(orgNames == null ? "<null>" : orgNames.Length.ToString(CultureInfo.InvariantCulture))}");
+            var defU = Activator.CreateInstance(ut);
+            Emit("uc.userInfoDef", $"whitelisted={ut.GetProperty("whitelisted")?.GetValue(defU)}|uidNull={ut.GetProperty("userId")?.GetValue(defU) == null}|orgNamesNull={ut.GetProperty("organizationNames")?.GetValue(defU) == null}");
         }
         var cInfo = Call("GetConnectInfo");
         if (cInfo != null)
         {
             var ct = cInfo.GetType();
             Emit("uc.connectInfo", $"init={ct.GetProperty("initialized")?.GetValue(cInfo)}|ready={ct.GetProperty("ready")?.GetValue(cInfo)}|loggedIn={ct.GetProperty("loggedIn")?.GetValue(cInfo)}|error={ct.GetProperty("error")?.GetValue(cInfo)}|maint={ct.GetProperty("maintenance")?.GetValue(cInfo)}");
+            Emit("uc.connectInfoExtra", $"workOffline={ct.GetProperty("workOffline")?.GetValue(cInfo)}|showLogin={ct.GetProperty("showLoginWindow")?.GetValue(cInfo)}|errMsg={ct.GetProperty("lastErrorMsg")?.GetValue(cInfo) ?? "<null>"}");
+            var defC = Activator.CreateInstance(ct);
+            Emit("uc.connectInfoDef", $"errMsgNull={ct.GetProperty("lastErrorMsg")?.GetValue(defC) == null}");
         }
     }
 
@@ -216,8 +228,9 @@ public static class XrServicesRunner
             d.stateChangeButtonFired -= onState;
             d.exceptionCallback -= onEx;
             d.Dispose();
+            bool nullAfterDispose = d.GetVisualElement() == null;
             d.Dispose();
-            return res;
+            return res + $"|nullAfterDispose={nullAfterDispose}";
         }));
 
         Emit("drawer.bind", TryEval(() =>
@@ -233,21 +246,39 @@ public static class XrServicesRunner
             d.stateChangeButtonFired -= onState;
             d.exceptionCallback -= onEx;
             d.Dispose();
+            bool nullAfterDispose = d.GetVisualElement() == null;
             d.Dispose();
-            return res;
+            return res + $"|nullAfterDispose={nullAfterDispose}";
         }));
     }
 
     static void RecordAnalyticsSettings()
     {
+        string Snapshot()
+        {
+            var objs = AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/UnityConnectSettings.asset");
+            string soVal = "none";
+            if (objs != null && objs.Length > 0 && objs[0] != null)
+            {
+                var so = new SerializedObject(objs[0]);
+                var prop = so.FindProperty("UnityAnalyticsSettings.m_Enabled");
+                soVal = prop != null ? prop.boolValue.ToString() : "missing";
+            }
+            var hasCoreProp = typeof(AnalyticsSettings).GetProperty("hasCoreStatsInBuild", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            var enabledPlatProp = typeof(AnalyticsSettings).GetProperty("enabledForPlatform", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+            return $"en={AnalyticsSettings.enabled}|plat={enabledPlatProp?.GetValue(null)}|core={hasCoreProp?.GetValue(null)}|dev={AnalyticsSettings.deviceStatsEnabledInBuild}|rt={UnityEngine.Analytics.Analytics.enabled}|so={soVal}";
+        }
         bool orig = AnalyticsSettings.enabled;
         try
         {
             Emit("analytics.orig", orig);
+            Emit("analytics.snap.orig", Snapshot());
             AnalyticsSettings.enabled = false;
             Emit("analytics.afterFalse", AnalyticsSettings.enabled);
+            Emit("analytics.snap.false", Snapshot());
             AnalyticsSettings.enabled = true;
             Emit("analytics.afterTrue", AnalyticsSettings.enabled);
+            Emit("analytics.snap.true", Snapshot());
         }
         finally
         {

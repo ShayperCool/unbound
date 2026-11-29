@@ -470,7 +470,11 @@ namespace UnityEngine.XR
 
         internal static partial class BindingsMarshaller
         {
-            public static IntPtr ConvertToNative(XRInputSubsystem xrInputSubsystem) => IntPtr.Zero;
+            public static IntPtr ConvertToNative(XRInputSubsystem xrInputSubsystem)
+            {
+                if (xrInputSubsystem == null) throw new NullReferenceException();
+                return IntPtr.Zero;
+            }
         }
     }
     public partial class XRInputSubsystemDescriptor : IntegratedSubsystemDescriptor<XRInputSubsystem> { }

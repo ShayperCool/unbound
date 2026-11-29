@@ -54,21 +54,21 @@ namespace UnityEditor
     /// <summary>
     /// The cloud identity: nobody is signed in (Unbound does not log in to Unity's services).
     /// </summary>
-    [Unbound.EditorFaithful("as the Editor with nobody signed in (measured: tests/projects/editor cloud.*)")]
+    [Unbound.EditorFaithful("as the Editor with nobody signed in (measured: tests/projects/editor cloud.*, tests/projects/xrservices uc.*)")]
     public partial class CloudProjectSettings
     {
-        public static string userId => "";
-        public static string userName => "anonymous";
-        public static string accessToken => "";
+        public static string userId => UnityEditor.Connect.UnityConnect.instance.m_UserInfo.userId;
+        public static string userName => UnityEditor.Connect.UnityConnect.instance.m_UserInfo.userName;
+        public static string accessToken => UnityEditor.Connect.UnityConnect.instance.m_UserInfo.accessToken;
         // Without a signed-in user the Editor reports no project identity, whatever
         // ProjectSettings.asset says (measured).
-        public static string projectId => "";
-        public static string projectName => "";
-        public static string organizationId => "";
-        public static string organizationName => "";
-        public static string organizationKey => "";
-        public static CoppaCompliance coppaCompliance => CoppaCompliance.CoppaUndefined;
-        public static bool projectBound => false;
+        public static string projectId => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.projectId;
+        public static string projectName => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.projectName;
+        public static string organizationId => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.organizationId;
+        public static string organizationName => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.organizationName;
+        public static string organizationKey => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.organizationForeignKey;
+        public static CoppaCompliance coppaCompliance => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.COPPA;
+        public static bool projectBound => UnityEditor.Connect.UnityConnect.instance.m_ProjectInfo.projectBound;
 
         public static void RefreshAccessToken(Action<bool> refresh) => refresh?.Invoke(false);
 
@@ -289,6 +289,19 @@ namespace UnityEditor.Analytics
             {
                 if (!ReadSettings(nameof(enabled))) return;
                 EditorServiceSettings.Configured = value;
+                if (SettingsAssets.ReadBody("UnityConnectSettings") != null)
+                {
+                    SettingsAssets.Edit("UnityConnectSettings", body =>
+                    {
+                        var analytics = body.Get("UnityAnalyticsSettings");
+                        if (analytics == null)
+                        {
+                            analytics = YText.Map();
+                            body.Set("UnityAnalyticsSettings", analytics);
+                        }
+                        analytics.Set("m_Enabled", YText.Scalar(value ? "1" : "0"));
+                    });
+                }
             }
         }
 
