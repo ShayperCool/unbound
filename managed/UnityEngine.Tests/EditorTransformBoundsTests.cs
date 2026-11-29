@@ -84,6 +84,29 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SkinnedCullingRefreshTransformsAuthoredExtentsDirectly()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var root = new GameObject();
+            var child = new GameObject();
+            child.transform.SetParent(root.transform, false);
+            try
+            {
+                var skin = child.AddComponent<SkinnedMeshRenderer>();
+                skin.localBounds = new Bounds(new Vector3(2, -3, 5), new Vector3(4, 6, 10));
+                Assert.Equal(new Vector3(2, 3, 5), skin.bounds.extents);
+
+                root.transform.localScale = new Vector3(float.MaxValue, 1, 1);
+                child.transform.localScale = new Vector3(2, 1, 1);
+                Assert.Equal(new Vector3(2, 3, 5), skin.bounds.extents);
+
+                skin.PrepareCullingBounds();
+                Assert.Equal(new Vector3(float.PositiveInfinity, 3, 5), skin.bounds.extents);
+            }
+            finally { Object.DestroyImmediate(root); }
+        }
+
+        [Fact]
         public void InvalidTransformsFailInManagedCode()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
