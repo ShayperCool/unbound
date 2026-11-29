@@ -61,6 +61,12 @@ enum TabbedBlockEnd {
     OutdentedItem,
 }
 
+enum SequenceKind {
+    Generic,
+    Names,
+    SortingLayers,
+}
+
 pub(crate) struct Parser<'a> {
     lines: Vec<Line<'a>>,
     pos: usize,
@@ -138,7 +144,7 @@ impl<'a> Parser<'a> {
             return self.parse_inline(line.text, line.indent.saturating_sub(1), line.number, None);
         }
         if line.is_seq_item() {
-            self.parse_seq(line.indent, false)
+            self.parse_seq(line.indent, SequenceKind::Generic)
         } else {
             self.parse_map(line.indent)
         }
@@ -190,7 +196,14 @@ impl<'a> Parser<'a> {
             } else if rest.is_empty() {
                 match self.peek_content() {
                     Some(next) if next.indent >= indent && next.is_seq_item() => {
-                        self.parse_seq(next.indent, tag_list && key == "m_SortingLayers")?
+                        let kind = if !tag_list {
+                            SequenceKind::Generic
+                        } else if key == "m_SortingLayers" {
+                            SequenceKind::SortingLayers
+                        } else {
+                            SequenceKind::Names
+                        };
+                        self.parse_seq(next.indent, kind)?
                     }
                     Some(next) if next.indent > indent => self.parse_block(next.indent)?,
                     _ => Value::Null,
@@ -224,7 +237,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_seq(&mut self, indent: usize, sorting_entries: bool) -> Result<Value> {
+    fn parse_seq(&mut self, indent: usize, kind: SequenceKind) -> Result<Value> {
         let mut items = Vec::new();
         let mut resumed_indent = None;
         while let Some(line) = self.peek_content() {
@@ -238,6 +251,14 @@ impl<'a> Parser<'a> {
             }
             let content = line.text[1..].trim_start_matches(' ');
             let column = line.indent + (line.text.len() - content.len());
+            if matches!(kind, SequenceKind::Names)
+                && content.is_empty()
+                && self.tag_manager_lines.as_ref()
+                    .is_some_and(|lines| &lines[self.pos][line.indent..] == "-")
+            {
+                self.discard_body_lines(1);
+                break;
+            }
             if content.starts_with(['|', '>'])
                 && let Some((mut slots, terminal)) = self
                     .tag_manager_lines
@@ -248,7 +269,7 @@ impl<'a> Parser<'a> {
                 if terminal {
                     self.discard_body_lines(1);
                 } else {
-                    match self.discard_tabbed_block_body(line.indent) {
+                    match self.discard_tabbed_block_body(indent, column) {
                         TabbedBlockEnd::NextLine => {}
                         TabbedBlockEnd::EmptySlot => slots += 1,
                         TabbedBlockEnd::OutdentedItem => {
@@ -265,7 +286,9 @@ impl<'a> Parser<'a> {
                     Some(next) if next.indent > line.indent => self.parse_block(next.indent)?,
                     _ => Value::Null,
                 }
-            } else if content == "-" || content.starts_with("- ") || starts_block_map(content, sorting_entries) {
+            } else if content == "-" || content.starts_with("- ")
+                || starts_block_map(content, matches!(kind, SequenceKind::SortingLayers))
+            {
                 // `- key: value` and `- - item`: the rest of the line opens a block at its column.
                 self.lines[self.pos] = Line {
                     indent: column,
@@ -301,22 +324,23 @@ impl<'a> Parser<'a> {
         Ok(Value::Seq(items))
     }
 
-    fn discard_tabbed_block_body(&mut self, indent: usize) -> TabbedBlockEnd {
+    fn discard_tabbed_block_body(&mut self, sequence_indent: usize, column: usize) -> TabbedBlockEnd {
         let physical = self.tag_manager_lines.as_ref().unwrap();
         let mut body_indent = None;
         while let Some(next) = self.lines.get(self.pos) {
             let raw = physical[self.pos];
-            if next.indent > indent && body_indent.is_none_or(|body| next.indent >= body) {
+            // The value starts at its own column, even after the sequence resumes deeper.
+            if next.indent >= body_indent.unwrap_or(column) {
                 if !next.is_blank() {
                     body_indent.get_or_insert(next.indent);
                 }
                 self.pos += 1;
                 continue;
             }
-            if next.indent > indent && next.is_seq_item() {
+            if next.indent > sequence_indent && next.is_seq_item() {
                 return TabbedBlockEnd::OutdentedItem;
             }
-            if next.indent <= indent
+            if next.indent <= sequence_indent
                 && !next.is_blank()
                 && !next.text.trim_start_matches([' ', '\t']).starts_with('#')
                 && (next.is_document_marker()
@@ -388,7 +412,8 @@ impl<'a> Parser<'a> {
                 let physical = self.tag_manager_lines.as_deref();
                 let mut text = self.physical_suffix(rest).to_owned();
                 loop {
-                    match flow_boundary(&text, physical.is_some()) {
+                    let boundary = flow_boundary(&text, physical.is_some());
+                    match boundary {
                         FlowBoundary::Complete => break,
                         FlowBoundary::StopsBlock if sequence_indent.is_some() => {
                             self.discard_body_lines(1);
@@ -399,6 +424,14 @@ impl<'a> Parser<'a> {
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
+                    if physical.is_some()
+                        && sequence_indent.is_some()
+                        && !matches!(boundary, FlowBoundary::ContinuesQuote)
+                        && next.indent <= parent_indent
+                    {
+                        self.discard_body_lines(1);
+                        return Ok(Value::Null);
+                    }
                     let line = self.pos;
                     self.pos += 1;
                     if let Some(lines) = physical {
@@ -637,6 +670,7 @@ fn starts_block_map(content: &str, tab_separator: bool) -> bool {
 enum FlowBoundary {
     Complete,
     Continues,
+    ContinuesQuote,
     StopsBlock,
 }
 
@@ -709,11 +743,15 @@ fn flow_boundary(text: &str, tag_manager: bool) -> FlowBoundary {
         .last();
     let unfinished_map_value = matches!(collections.last(), Some(Some(false)))
         && !matches!(last, Some(b'\'' | b'"' | b']' | b'}'));
-    if tag_manager && quote.is_none() && (last == Some(&b'[') || unfinished_map_value) {
-        FlowBoundary::StopsBlock
-    } else {
-        FlowBoundary::Continues
+    if tag_manager {
+        if quote.is_some() {
+            return FlowBoundary::ContinuesQuote;
+        }
+        if last == Some(&b'[') || unfinished_map_value {
+            return FlowBoundary::StopsBlock;
+        }
     }
+    FlowBoundary::Continues
 }
 
 fn quoted_closed(text: &str, quote: u8, tag_manager: bool) -> bool {
