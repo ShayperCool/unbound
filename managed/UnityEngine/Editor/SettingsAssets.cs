@@ -301,6 +301,7 @@ namespace Unbound.Runtime
                     case "DynamicsManager": Physics.EnsureSettings(); Physics.ReadSettings(body); break;
                     case "Physics2DSettings": Physics2D.EnsureSettings(); Physics2D.ReadSettings(body); break;
                     case "TimeManager": ApplyTime(body); break;
+                    case "PresetManager": UnityEditor.Presets.Preset.ResetDefaultsCache(); break;
                 }
             }
             catch (Exception e)
@@ -389,6 +390,8 @@ namespace Unbound.Runtime
             if (file?.Body == null) return;
             change(file.Body);
             if (name == "ProjectSettings") ProjectSettingsText.Invalidate();
+            if (string.Equals(name, "PresetManager", StringComparison.OrdinalIgnoreCase))
+                UnityEditor.Presets.Preset.ResetDefaultsCache();
             if (!EditorApplication.isPlaying || keptFromPlayMode)
             {
                 file.Dirty = true;

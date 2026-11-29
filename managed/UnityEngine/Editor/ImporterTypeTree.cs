@@ -100,12 +100,20 @@ namespace Unbound.Runtime
             {
                 var value = body.Get(s.Name);
                 if (value == null || !m_FromSection.Contains(s.Name)) continue;
+                if (s.Name == "m_AssetBundleName" || s.Name == "m_AssetBundleVariant")
+                    value = Scalar(UnityEditor.AssetImporter.BundleName(value.ToNode().AsString()));
                 var key = MetaKey(s.Name);
                 var container = m_Groups.TryGetValue(s.Name, out var group) ? section.Get(group) : section;
                 if (container == null || container.Kind != YKind.Map) continue;
                 Set(container, key, FromTree(s, value, container.Get(key)));
             }
             m_Importer.m_Settings = section;
+            if (m_FromSection.Contains("m_UserData") && body.Get("m_UserData") is { } u)
+                m_Importer.userData = u.ToNode().AsString();
+            if (m_FromSection.Contains("m_AssetBundleName") || m_FromSection.Contains("m_AssetBundleVariant"))
+                m_Importer.SetBundleFields(
+                    body.Get("m_AssetBundleName")?.ToNode().AsString() ?? m_Importer.assetBundleName,
+                    body.Get("m_AssetBundleVariant")?.ToNode().AsString() ?? m_Importer.assetBundleVariant);
             m_Importer.Changed();
         }
 
@@ -148,6 +156,10 @@ namespace Unbound.Runtime
                     m_FromSection.Add(s.Name);
                 }
             }
+            // Keep live AssetImporter common properties in sync with the TypeTree representation.
+            if (m_FromSection.Contains("m_UserData")) body.Set("m_UserData", Scalar(m_Importer.userData ?? ""));
+            if (m_FromSection.Contains("m_AssetBundleName")) body.Set("m_AssetBundleName", Scalar(m_Importer.assetBundleName ?? ""));
+            if (m_FromSection.Contains("m_AssetBundleVariant")) body.Set("m_AssetBundleVariant", Scalar(m_Importer.assetBundleVariant ?? ""));
             // The import's output: what the source image is, the size it imported at and the
             // compressed format it chose (the uncompressed format and usage mode are not given:
             // they read their defaults).
