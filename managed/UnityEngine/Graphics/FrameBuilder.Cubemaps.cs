@@ -57,8 +57,10 @@ namespace Unbound.Runtime
                 camera.targetTexture = face;
                 camera.rect = new Rect(0f, 0f, 1f, 1f);
                 camera.ApplyCubeFaceProjection(Matrix4x4.PerspectiveDoublePrecision(90f, 1f, camera.nearClipPlane, camera.farClipPlane));
-                // The faces are stored the other way up: their culling turns around.
-                GL.invertCulling = !inverted;
+                // Cube-face winding inversion is applied per cube-face camera command (via
+                // Camera.m_CubeFaceCamera) rather than flipping global GL.invertCulling, so
+                // shadow-map passes and nested RenderCubeFaces calls keep their own handedness.
+                GL.invertCulling = false;
                 for (int i = 0; i < 6; i++)
                 {
                     if ((faceMask & (1 << i)) == 0) continue;
@@ -95,6 +97,15 @@ namespace UnityEngine
 
     public sealed partial class Camera
     {
+        /// <summary>True while this camera is rendering cubemap faces with <see cref="FrameBuilder.CubeFaceView"/>
+        /// (whose mirrored handedness requires inverted face culling on the cube-face camera commands only).</summary>
+        internal bool m_CubeFaceCamera;
+
+        internal static uint CubeFaceInvertFlag(Camera camera, in Matrix4x4 view) =>
+            camera != null && camera.m_CubeFaceCamera && view == camera.worldToCameraMatrix
+                ? GfxStream.CameraInvertCulling
+                : 0u;
+
         internal readonly struct SavedRenderState
         {
             internal readonly RenderTexture Target;
@@ -108,10 +119,11 @@ namespace UnityEngine
             internal readonly Matrix4x4? CullingMatrix;
             internal readonly bool Orthographic;
             internal readonly float FieldOfView;
+            internal readonly bool CubeFaceCamera;
 
             internal SavedRenderState(RenderTexture target, RenderBuffer[] buffers, RenderBuffer depth, Rect rect,
                 bool view, Matrix4x4 viewMatrix, bool projection, Matrix4x4 projectionMatrix,
-                Matrix4x4? cullingMatrix, bool orthographic, float fieldOfView)
+                Matrix4x4? cullingMatrix, bool orthographic, float fieldOfView, bool cubeFaceCamera)
             {
                 Target = target;
                 Buffers = buffers;
@@ -124,13 +136,14 @@ namespace UnityEngine
                 CullingMatrix = cullingMatrix;
                 Orthographic = orthographic;
                 FieldOfView = fieldOfView;
+                CubeFaceCamera = cubeFaceCamera;
             }
         }
 
         internal SavedRenderState SaveRenderState() =>
             new SavedRenderState(m_TargetTexture, m_TargetColorBuffers, m_TargetDepthBuffer, m_NormalizedViewPortRect,
                 m_HasCustomWorldToCamera, m_CustomWorldToCamera, m_HasCustomProjection, m_CustomProjection,
-                m_CullingMatrix, m_Orthographic, m_FieldOfView);
+                m_CullingMatrix, m_Orthographic, m_FieldOfView, m_CubeFaceCamera);
 
         internal void ApplyCubeFaceProjection(Matrix4x4 projection)
         {
@@ -139,6 +152,7 @@ namespace UnityEngine
             m_CullingMatrix = null;
             m_Orthographic = false;
             m_FieldOfView = 90f;
+            m_CubeFaceCamera = true;
         }
 
         internal void RestoreRenderState(in SavedRenderState s)
@@ -148,6 +162,7 @@ namespace UnityEngine
             m_CullingMatrix = s.CullingMatrix;
             m_Orthographic = s.Orthographic;
             m_FieldOfView = s.FieldOfView;
+            m_CubeFaceCamera = s.CubeFaceCamera;
         }
 
         public bool RenderToCubemap(Cubemap cubemap) => RenderToCubemap(cubemap, 63);

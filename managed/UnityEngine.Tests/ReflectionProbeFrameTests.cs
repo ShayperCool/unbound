@@ -71,15 +71,27 @@ namespace UnityEngine.Tests
         sealed class CallbackPipeline : RenderPipeline
         {
             readonly System.Action<ScriptableRenderContext, List<Camera>> m_OnRender;
-            internal CallbackPipeline(System.Action<ScriptableRenderContext, List<Camera>> onRender) => m_OnRender = onRender;
-            protected override void Render(ScriptableRenderContext context, Camera[] cameras) => m_OnRender(context, new List<Camera>(cameras));
-            protected override void Render(ScriptableRenderContext context, List<Camera> cameras) => m_OnRender(context, cameras);
+            readonly System.Action<ScriptableRenderContext, Camera, object> m_OnRequest;
+            internal CallbackPipeline(System.Action<ScriptableRenderContext, List<Camera>> onRender,
+                System.Action<ScriptableRenderContext, Camera, object> onRequest)
+            {
+                m_OnRender = onRender;
+                m_OnRequest = onRequest;
+            }
+            protected override void Render(ScriptableRenderContext context, Camera[] cameras) => m_OnRender?.Invoke(context, new List<Camera>(cameras));
+            protected override void Render(ScriptableRenderContext context, List<Camera> cameras) => m_OnRender?.Invoke(context, cameras);
+            protected internal override bool IsRenderRequestSupported<RequestData>(Camera camera, RequestData data) => m_OnRequest != null;
+            protected override void ProcessRenderRequests<RequestData>(ScriptableRenderContext context, Camera camera, RequestData data) =>
+                m_OnRequest?.Invoke(context, camera, data);
         }
 
         sealed class CallbackPipelineAsset : RenderPipelineAsset<CallbackPipeline>
         {
             internal System.Action<ScriptableRenderContext, List<Camera>> OnRender;
-            protected override RenderPipeline CreatePipeline() => new CallbackPipeline((ctx, cams) => OnRender?.Invoke(ctx, cams));
+            internal System.Action<ScriptableRenderContext, Camera, object> OnRequest;
+            protected override RenderPipeline CreatePipeline() => new CallbackPipeline(
+                (ctx, cams) => OnRender?.Invoke(ctx, cams),
+                (ctx, cam, data) => OnRequest?.Invoke(ctx, cam, data));
         }
 
         [Fact]
@@ -365,6 +377,149 @@ namespace UnityEngine.Tests
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
                 RenderPipelineManager.CleanupRenderPipeline();
                 if (cubeRt != null) Object.DestroyImmediate(cubeRt);
+                Object.DestroyImmediate(asset);
+                foreach (var go in made) Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void RenderCubeFacesScopesInvertCullingToCubeFaceCameraAndHandlesNesting()
+        {
+            var made = new List<GameObject>();
+            var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevCurrent = Camera.current;
+            bool prevInvert = GL.invertCulling;
+            var asset = ScriptableObject.CreateInstance<CallbackPipelineAsset>();
+            RenderTexture rt1 = null, rt2 = null;
+            try
+            {
+                var outerGo = new GameObject("OuterCubeCam");
+                made.Add(outerGo);
+                var outerCam = outerGo.AddComponent<Camera>();
+                var innerGo = new GameObject("InnerCubeCam");
+                made.Add(innerGo);
+                var innerCam = innerGo.AddComponent<Camera>();
+                rt1 = new RenderTexture(16, 16, 0, RenderTextureFormat.ARGB32) { dimension = TextureDimension.Cube };
+                rt2 = new RenderTexture(16, 16, 0, RenderTextureFormat.ARGB32) { dimension = TextureDimension.Cube };
+
+                bool ranOuter = false, ranInner = false;
+                var lightView = Matrix4x4.TRS(new Vector3(0f, 5f, 0f), Quaternion.Euler(45f, 0f, 0f), new Vector3(1f, 1f, -1f)).inverse;
+                var lightProj = Matrix4x4.Ortho(-5f, 5f, -5f, 5f, 0.1f, 20f);
+                asset.OnRender = (ctx, cams) =>
+                {
+                    var cam = cams[0];
+                    // Global GL.invertCulling is cleared during cube-face renders even when caller had it true.
+                    Assert.False(GL.invertCulling);
+                    // URP RenderGraph pattern: SetupCameraProperties and SetViewProjectionMatrices in
+                    // the same CommandBuffer while ScriptableRenderContext.CurrentCamera starts null.
+                    var rgCmd = new CommandBuffer();
+                    rgCmd.SetupCameraProperties(cam);
+                    rgCmd.SetViewProjectionMatrices(cam.worldToCameraMatrix, cam.projectionMatrix);
+                    ctx.ExecuteCommandBuffer(rgCmd);
+                    rgCmd.Release();
+                    Assert.NotEqual(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+
+                    // A shadow pass setting its own light matrices must not inherit cube-face culling inversion.
+                    var cmd = new CommandBuffer();
+                    cmd.SetViewProjectionMatrices(lightView, lightProj);
+                    ctx.ExecuteCommandBuffer(cmd);
+                    Assert.Equal(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+
+                    // Restoring the cube camera's view matrix re-enables cube-face culling inversion.
+                    cmd.Clear();
+                    cmd.SetViewProjectionMatrices(cam.worldToCameraMatrix, cam.projectionMatrix);
+                    ctx.ExecuteCommandBuffer(cmd);
+                    Assert.NotEqual(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+                    cmd.Release();
+
+                    if (cam == outerCam)
+                    {
+                        ranOuter = true;
+                        Assert.True(innerCam.RenderToCubemap(rt2, 1));
+                        Assert.True(outerCam.m_CubeFaceCamera);
+                        Assert.False(innerCam.m_CubeFaceCamera);
+                    }
+                    else
+                    {
+                        ranInner = true;
+                    }
+                };
+                GraphicsSettings.defaultRenderPipeline = asset;
+
+                GL.invertCulling = true;
+                Assert.True(outerCam.RenderToCubemap(rt1, 1));
+                Assert.True(ranOuter);
+                Assert.True(ranInner);
+                Assert.True(GL.invertCulling);
+                Assert.False(outerCam.m_CubeFaceCamera);
+            }
+            finally
+            {
+                GL.invertCulling = prevInvert;
+                Camera.Internal_SetCurrent(prevCurrent);
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                RenderPipelineManager.CleanupRenderPipeline();
+                if (rt1 != null) Object.DestroyImmediate(rt1);
+                if (rt2 != null) Object.DestroyImmediate(rt2);
+                Object.DestroyImmediate(asset);
+                foreach (var go in made) Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void NestedSubmitRenderRequestPreservesOuterContextAndEmittedUI()
+        {
+            var made = new List<GameObject>();
+            var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevCurrent = Camera.current;
+            var asset = ScriptableObject.CreateInstance<CallbackPipelineAsset>();
+            try
+            {
+                var outerGo = new GameObject("OuterReqCam");
+                made.Add(outerGo);
+                var outerCam = outerGo.AddComponent<Camera>();
+                var reqGo = new GameObject("InnerReqCam");
+                made.Add(reqGo);
+                var reqCam = reqGo.AddComponent<Camera>();
+
+                bool ranOuter = false, ranRequest = false;
+                asset.OnRequest = (ctx, cam, _) =>
+                {
+                    ranRequest = true;
+                    ctx.SetupCameraProperties(cam);
+                    ScriptableRenderContext.EmitGeometryForCamera(cam);
+                    Assert.Same(reqCam, ScriptableRenderContext.CurrentCamera);
+                    Assert.Equal(0, outerCam.m_EmittedUI);
+                };
+                asset.OnRender = (ctx, cams) =>
+                {
+                    ranOuter = true;
+                    ctx.SetupCameraProperties(outerCam);
+                    ScriptableRenderContext.EmitGeometryForCamera(outerCam);
+                    Assert.Equal(1, outerCam.m_EmittedUI);
+
+                    reqCam.SubmitRenderRequest(new RenderPipeline.StandardRequest());
+
+                    Assert.Same(outerCam, ScriptableRenderContext.CurrentCamera);
+                    var afterList = new List<Camera>();
+                    ctx.GetCameras(afterList);
+                    Assert.Single(afterList);
+                    Assert.Same(outerCam, afterList[0]);
+                    Assert.Equal(1, outerCam.m_EmittedUI);
+                };
+                GraphicsSettings.defaultRenderPipeline = asset;
+
+                Assert.True(RenderPipelineManager.Render(new List<Camera> { outerCam }));
+                Assert.True(ranOuter);
+                Assert.True(ranRequest);
+                Assert.Equal(0, outerCam.m_EmittedUI);
+                Assert.Equal(0, reqCam.m_EmittedUI);
+            }
+            finally
+            {
+                Camera.Internal_SetCurrent(prevCurrent);
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                RenderPipelineManager.CleanupRenderPipeline();
                 Object.DestroyImmediate(asset);
                 foreach (var go in made) Object.DestroyImmediate(go);
             }

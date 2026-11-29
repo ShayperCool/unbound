@@ -119,29 +119,56 @@ namespace UnityEngine
             (Vector3.forward, Vector3.up), (Vector3.back, Vector3.up),
         };
 
+        static readonly List<ReflectionProbe> s_Due = new List<ReflectionProbe>();
+
         /// <summary>Before the frame's cameras: renders the realtime probes that are due.</summary>
         internal static void UpdateRealtime()
         {
             if (s_Enabled.Count == 0 || !QualitySettings.realtimeReflectionProbes) return;
-            foreach (var probe in s_Enabled.ToArray())
+            List<ReflectionProbe> due = null;
+            bool borrowed = false;
+            for (int i = 0; i < s_Enabled.Count; i++)
             {
+                var probe = s_Enabled[i];
                 if (!probe || !probe.isActiveAndEnabled || probe.m_Mode != ReflectionProbeMode.Realtime) continue;
-                bool due = probe.m_Pending || probe.m_RefreshMode == ReflectionProbeRefreshMode.EveryFrame;
-                if (!due) continue;
-                probe.m_Pending = false;
-                try { probe.Render(); }
-                catch (Exception e) { Debug.LogException(e, probe); }
-                if (probe.m_PendingId != 0)
+                if (!probe.m_Pending && probe.m_RefreshMode != ReflectionProbeRefreshMode.EveryFrame) continue;
+                if (due == null)
                 {
-                    int frames = probe.m_TimeSlicingMode switch
+                    if (s_Due.Count == 0)
                     {
-                        ReflectionProbeTimeSlicingMode.AllFacesAtOnce => 3,
-                        ReflectionProbeTimeSlicingMode.IndividualFaces => 8,
-                        _ => 1,
-                    };
-                    probe.m_Finished[probe.m_PendingId] = Time.frameCount + frames;
-                    probe.m_PendingId = 0;
+                        due = s_Due;
+                        borrowed = true;
+                    }
+                    else due = new List<ReflectionProbe>();
                 }
+                due.Add(probe);
+            }
+            if (due == null) return;
+            try
+            {
+                for (int i = 0; i < due.Count; i++)
+                {
+                    var probe = due[i];
+                    if (!probe || !probe.isActiveAndEnabled || probe.m_Mode != ReflectionProbeMode.Realtime) continue;
+                    probe.m_Pending = false;
+                    try { probe.Render(); }
+                    catch (Exception e) { Debug.LogException(e, probe); }
+                    if (probe.m_PendingId != 0)
+                    {
+                        int frames = probe.m_TimeSlicingMode switch
+                        {
+                            ReflectionProbeTimeSlicingMode.AllFacesAtOnce => 3,
+                            ReflectionProbeTimeSlicingMode.IndividualFaces => 8,
+                            _ => 1,
+                        };
+                        probe.m_Finished[probe.m_PendingId] = Time.frameCount + frames;
+                        probe.m_PendingId = 0;
+                    }
+                }
+            }
+            finally
+            {
+                if (borrowed) s_Due.Clear();
             }
         }
 

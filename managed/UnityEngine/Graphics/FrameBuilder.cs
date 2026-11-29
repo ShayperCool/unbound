@@ -1888,7 +1888,7 @@ namespace Unbound.Runtime
                 camera.m_RenderingInto = sceneTarget;
                 Immediate.Projection = context.Projection;
                 Immediate.ModelView = context.View;
-                SetupCamera(target, viewport, deferred ? CameraClearFlags.Nothing : camera.clearFlags, camera.backgroundColor, context.View, context.Projection, 0);
+                SetupCamera(target, viewport, deferred ? CameraClearFlags.Nothing : camera.clearFlags, camera.backgroundColor, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
                 if (buffers is { } b && sceneTarget == cameraTarget && (b.Colors.Length > 1 || b.Depth != 0))
                 {
                     GfxStream.SetTargets(b.Colors, b.Depth);
@@ -2051,7 +2051,7 @@ namespace Unbound.Runtime
                 {
                     var savedGizmoState = GfxStream.Current;
                     GfxStream.SetTarget(lateTarget != null ? TextureHandles.Of(lateTarget) : 0);
-                    GfxStream.Camera(context.View, context.Projection);
+                    GfxStream.Camera(context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
                     GfxStream.Viewport(viewport);
                     Gizmos.Render(camera);
                     GfxStream.Restore(savedGizmoState);
