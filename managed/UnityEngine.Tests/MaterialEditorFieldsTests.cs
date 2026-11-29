@@ -28,7 +28,7 @@ namespace UnityEngine.Tests
         }
     }
 
-    [Collection("UnityRuntime")]
+    [Collection("Serial")]
     public sealed class MaterialEditorFieldsTests
     {
         const string PlainSrc = @"Shader ""Tests/MEFieldsPlain""
@@ -198,7 +198,9 @@ ENDCG } }
 
             var capture = new LogCapture();
             var prevLog = Debug.unityLogger.logHandler;
-            string prevVc = VersionControlSettings.mode;
+            var prevEvent = Event.current;
+            var vcModeField = typeof(VersionControlSettings).GetField("s_SetMode", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var prevVc = vcModeField.GetValue(null);
             Debug.unityLogger.logHandler = capture;
             var assemblies = (List<Assembly>)typeof(GameDomain)
                 .GetField("s_Assemblies", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
@@ -315,7 +317,8 @@ ENDCG } }
             finally
             {
                 if (addedAssembly) assemblies.Remove(typeof(MaterialEditorFieldsTests).Assembly);
-                VersionControlSettings.mode = prevVc;
+                vcModeField.SetValue(null, prevVc);
+                Event.current = prevEvent;
                 Debug.unityLogger.logHandler = prevLog;
                 Object.DestroyImmediate(me);
                 Object.DestroyImmediate(meInst);
@@ -605,6 +608,11 @@ ENDCG } }
             }
             finally
             {
+                EditorGUI.PopupCallbackInfo.instance = null;
+                GUI.ResetState();
+                GUIUtility.hotControl = 0;
+                GUIUtility.keyboardControl = 0;
+                EditorGUIUtility.editingTextField = false;
                 Event.current = prevEvent;
                 EditorGUIUtility.labelWidth = savedLw;
                 EditorGUIUtility.fieldWidth = savedFw;
