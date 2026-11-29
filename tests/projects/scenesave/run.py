@@ -60,6 +60,8 @@ CASES = {
     'scene-api-rest': ('EditMode', 'SceneApiRestTests.SceneApiRest'),
     'build-scenes': ('EditMode', 'BuildSceneTests.BuildScenes'),
     'generic-refs': ('EditMode', 'GenericRefTests.GenericRefs'),
+    'generic-refs-ext': ('EditMode', 'GenericRefExtTests.GenericRefsExt'),
+    'material-variants': ('EditMode', 'MaterialVariantTests.MaterialVariants'),
     'session-imports': ('EditMode', 'SessionImportTests.SessionImports'),
     'build-index-edit': ('EditMode', 'BuildIndexTests.EditMode'),
     'build-index-play': ('PlayMode', 'BuildIndexPlayTests.PlayMode'),
