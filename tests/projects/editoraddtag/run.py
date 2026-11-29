@@ -45,6 +45,7 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'empty-layer-entries': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'first-tag': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'missing-tag-field': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'compact-rendering-name': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-tag-body': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'empty-sorting-map': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tag-body-boundary': 'EditorAddTagReopenProbe.RecordSettingsEdits',
@@ -96,7 +97,7 @@ TABBED_BLOCK_BODIES = ('tabbed-block-scalar-body', 'tabbed-block-boundary', 'tab
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
               'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
-              'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag', 'missing-tag-field',
+              'flow-recovery', 'flow-tab-value', 'empty-layer-entries', 'first-tag', 'missing-tag-field', 'compact-rendering-name',
               'tabbed-tag-body', 'empty-sorting-map', 'tag-body-boundary', 'sorting-tab-field', 'tabbed-tag-hash',
               'nested-rendering-item', 'sorting-map', 'sorting-map-values', 'sorting-default-removal',
               'block-sorting-maps', 'block-structured-names', 'quoted-sorting-fields', 'numeric-sorting-fields',
@@ -195,6 +196,13 @@ def assemble_editor_session(root, profile):
             fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'  tags:  \n', 1)
         if profile == 'missing-tag-field':
             fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'', 1)
+        if profile == 'compact-rendering-name':
+            fixture = fixture[:fixture.index(b'  tags:\n')] + (
+                b'  m_RenderingLayers:\n  - Default\n  - - [First,\n    ]\n  - Tail\n'
+                b'  tags: [Following]\n  m_SortingLayers:\n'
+                b'  - {name: Default, uniqueID: 0, locked: 0}\n'
+                b'  - {name: Later, uniqueID: 42, locked: 0}\n'
+            )
         if profile == 'tabbed-tag-body':
             fixture = fixture.replace(b'  tags:\n', b'  tags:\t\n', 1)
             fixture = fixture.replace(b'  m_RenderingLayers:\n  - Default\n  - ~\n',
