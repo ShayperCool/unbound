@@ -73,6 +73,19 @@ namespace UnityEngine.VFX
         static string s_RenderPipeSettingsPath = "";
         static ObjectRef s_RuntimeResources;
 
+        internal static void ResetForTests()
+        {
+            s_Loaded = false;
+            s_FixedTimeStep = DefaultFixedTimeStep;
+            s_MaxDeltaTime = DefaultMaxDeltaTime;
+            s_MaxScrubTime = DefaultMaxScrubTime;
+            s_MaxCapacity = DefaultMaxCapacity;
+            s_BatchEmptyLifetime = DefaultBatchEmptyLifetime;
+            s_RenderInSceneView = true;
+            s_RenderPipeSettingsPath = "";
+            s_RuntimeResources = default;
+        }
+
         static void Load()
         {
             if (s_Loaded) return;
@@ -144,6 +157,7 @@ namespace UnityEngine.VFX
             get { Load(); return s_RenderPipeSettingsPath; }
         }
 
+        [Unbound.EditorFaithful("Unbound releases effect buffers immediately on destroy and retains no empty batches")]
         internal static void CleanupEmptyBatches(bool force = false) { }
 
         public static void FlushEmptyBatches() => CleanupEmptyBatches(true);

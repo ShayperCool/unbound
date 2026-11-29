@@ -1,7 +1,6 @@
 using System;
 using Unbound.Runtime;
 using UnityEngine;
-using UnityEngine.Experimental.Rendering;
 
 namespace UnityEditor.VFX
 {
@@ -76,10 +75,8 @@ namespace UnityEditor.VFX
             if (texture is Texture2D t2d) return (uint)t2d.format;
             if (texture is Texture3D t3d) return (uint)t3d.format;
             if (texture is Cubemap cm) return (uint)cm.format;
-            if (texture is Texture2DArray t2da) return (uint)t2da.format;
-            if (texture is CubemapArray cma) return (uint)cma.format;
-            // RenderTexture (UNorm/SNorm/Depth) and other non-TextureFormat textures return uint.MaxValue
-            // in Unity 6000.0 (measured: tests/projects/vfxprof vfx.expr.tex.extra).
+            // Texture2DArray, CubemapArray, RenderTexture (UNorm/SNorm/Depth), and destroyed textures
+            // return uint.MaxValue in Unity 6000.0 (measured: tests/projects/vfxprof vfx.expr.tex.extra).
             return uint.MaxValue;
         }
     }

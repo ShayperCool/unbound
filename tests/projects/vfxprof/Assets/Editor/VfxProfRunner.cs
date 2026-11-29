@@ -226,10 +226,13 @@ public static class VfxProfRunner
             uint missingInfos = (uint)M(emType, "GetChannelInfos").Invoke(null, new object[] { mesh, 7u });
             Emit("vfx.expr.mesh.channels", $"stride={posStride}|pos={posOff}:{posInfos}|nrm={nrmOff}:{nrmInfos}|col={colOff}:{colInfos}|uv={uvOff}:{uvInfos}|miss={missingInfos}");
 
+            var f1 = (float)M(emType, "GetFloat").Invoke(null, new object[] { mesh, posStride * 1u + posOff, posInfos });
             var p1 = (Vector3)M(emType, "GetFloat3").Invoke(null, new object[] { mesh, posStride * 1u + posOff, posInfos });
+            var f4 = (Vector4)M(emType, "GetFloat4").Invoke(null, new object[] { mesh, posStride * 0u + colOff, colInfos });
             var uv0 = (Vector2)M(emType, "GetFloat2").Invoke(null, new object[] { mesh, posStride * 0u + uvOff, uvInfos });
             var c0 = (Vector4)M(emType, "GetColor").Invoke(null, new object[] { mesh, posStride * 0u + colOff, colInfos });
             Emit("vfx.expr.mesh.read", $"p1={p1.x},{p1.y},{p1.z}|uv0={uv0.x},{uv0.y}|c0={Mathf.Round(c0.x * 100f)},{Mathf.Round(c0.y * 100f)},{Mathf.Round(c0.z * 100f)},{Mathf.Round(c0.w * 100f)}");
+            Emit("vfx.expr.mesh.readExtra", $"f1={f1}|f4={Mathf.Round(f4.x * 100f)},{Mathf.Round(f4.y * 100f)},{Mathf.Round(f4.z * 100f)},{Mathf.Round(f4.w * 100f)}");
 
             // Null mesh
             Emit("vfx.expr.mesh.null", $"vCount={TryEval(() => M(emType, "GetVertexCount").Invoke(null, new object[] { null }))}|iCount={TryEval(() => M(emType, "GetIndexCount").Invoke(null, new object[] { null }))}");
@@ -244,6 +247,8 @@ public static class VfxProfRunner
         var texFloat = new Texture2D(2, 2, TextureFormat.RGBAFloat, false);
         var tex3d = new Texture3D(2, 2, 2, TextureFormat.RGBA32, false);
         var texCube = new Cubemap(2, TextureFormat.RGBA32, false);
+        var tex2dArr = new Texture2DArray(2, 2, 2, TextureFormat.RGBA32, false);
+        var texCubeArr = new CubemapArray(2, 2, TextureFormat.RGBA32, false);
         var texDestroyed = new Texture2D(2, 2, TextureFormat.RGBA32, false);
         UnityEngine.Object.DestroyImmediate(texDestroyed);
         var rtUnorm = new RenderTexture(4, 4, 0, GraphicsFormat.R8G8B8A8_UNorm);
@@ -254,7 +259,7 @@ public static class VfxProfRunner
             uint fmtRgba = (uint)M(etType, "GetTextureFormat").Invoke(null, new object[] { texRgba });
             uint fmtFloat = (uint)M(etType, "GetTextureFormat").Invoke(null, new object[] { texFloat });
             Emit("vfx.expr.tex.fmt", $"rgba32={fmtRgba}|rgbaFloat={fmtFloat}|null={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { null }))}");
-            Emit("vfx.expr.tex.extra", $"t3d={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { tex3d }))}|cube={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { texCube }))}|destroyed={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { texDestroyed }))}|rtUnorm={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtUnorm }))}|rtSnorm={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtSnorm }))}|rtDepth={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtDepth }))}");
+            Emit("vfx.expr.tex.extra", $"t3d={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { tex3d }))}|cube={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { texCube }))}|t2da={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { tex2dArr }))}|cubea={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { texCubeArr }))}|destroyed={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { texDestroyed }))}|rtUnorm={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtUnorm }))}|rtSnorm={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtSnorm }))}|rtDepth={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtDepth }))}");
         }
         finally
         {
@@ -262,6 +267,8 @@ public static class VfxProfRunner
             UnityEngine.Object.DestroyImmediate(texFloat);
             UnityEngine.Object.DestroyImmediate(tex3d);
             UnityEngine.Object.DestroyImmediate(texCube);
+            UnityEngine.Object.DestroyImmediate(tex2dArr);
+            UnityEngine.Object.DestroyImmediate(texCubeArr);
             UnityEngine.Object.DestroyImmediate(rtUnorm);
             UnityEngine.Object.DestroyImmediate(rtSnorm);
             UnityEngine.Object.DestroyImmediate(rtDepth);
