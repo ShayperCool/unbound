@@ -534,7 +534,7 @@ namespace UnityEditor
             if (!hasPresets && !hasUserHooks) return;
             if (!s_Preprocessed.Add(path)) return;
             Preprocess(path, kind, guid, importSettingsMissing: true);
-            if (own == null) EndSession(path);
+            if (own == null && (kind != "prefab" || !HierarchyPostprocessing.Prefabs)) EndSession(path);
         }
 
         /// <summary>Runs an asset's preprocessors once per session, before its import.</summary>
@@ -550,9 +550,9 @@ namespace UnityEditor
             // measured (the listed importer, which follows the extension; a .meta's ScriptedImporter
             // override is not told apart here).
             if (kind == "text" && Unbound.Runtime.Native.IsReady && AssetDatabase.ImporterOf(path) != "TextScriptImporter") return;
+            if (!s_Preprocessed.Add(path)) return;
             if (!HasUserOnPreprocessAsset() && (own == null || Hooks(own).Count == 0) && (kind != "model" || Hooks("OnPreprocessAnimation").Count == 0))
                 return;
-            if (!s_Preprocessed.Add(path)) return;
             Preprocess(path, kind, guid);
             // A text asset's import has no other callback: it ends here, so the next import makes
             // new postprocessors (as every import does: ImportSession).
@@ -608,12 +608,14 @@ namespace UnityEditor
             if (!importer.m_SettingsChanged || importer.m_Settings == null) return;
             // Settings set to the values they had are the .meta's: the import stays the file's.
             var settings = MetaSettings.ToJson(importer.m_Settings);
-            if (settings == importer.m_ImportedSettings) return;
+            bool settingsChanged = settings != importer.m_ImportedSettings;
+            if (!settingsChanged && !importer.m_BundleFieldsChanged) return;
             // The Editor saves the settings the preprocessors changed into the .meta
             // (tests/projects/assetpostprocessors meta.*, tests/projects/projectwrites 10.preprocessor).
             // A save in the release's layout gives the importer the settings as written.
             if (ImporterMeta.Write(importer)) settings = MetaSettings.ToJson(importer.m_Settings);
             importer.m_ImportedSettings = settings;
+            if (!settingsChanged) return;
             guid ??= AssetDatabase.AssetPathToGUID(path);
             if (AssetDatabaseRuntime.IsMainLoaded(guid))
                 Debug.LogWarning($"Unbound: {path} loaded before its preprocessors ran; it keeps the import of its .meta's settings for this session");

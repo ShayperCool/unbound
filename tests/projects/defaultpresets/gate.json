@@ -11,11 +11,15 @@
     "managed/UnityEngine/Runtime/Components.cs",
     "managed/UnityEngine/Editor/ScriptedImporter.cs",
     "managed/UnityEngine/Editor/AssetPostprocessing.cs",
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
+    "managed/UnityEngine/Editor/AssetImporterLookup.cs",
+    "managed/UnityEngine/Editor/HierarchyPostprocessing.cs",
     "managed/UnityEngine/Editor/ImportTimeApis.cs",
     "managed/UnityEngine/Editor/ImporterTypeTree.cs",
     "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
     "managed/UnityEngine/Editor/SettingsAssets.cs",
-    "managed/UnityEngine/Editor/SpeedTree8/SpeedTree8Import.cs"
+    "managed/UnityEngine/Editor/SpeedTree8/SpeedTree8Import.cs",
+    "managed/UnityEngine/Runtime/Loading.cs"
   ]
 }
