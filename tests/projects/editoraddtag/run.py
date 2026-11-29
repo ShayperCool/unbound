@@ -64,7 +64,11 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'tabbed-block-scalar': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-block-scalar-body': 'EditorAddTagReopenProbe.RecordSettingsEdits',
             'tabbed-block-boundary': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'tabbed-block-compact-map': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'tabbed-block-compact-map': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-eof-spaces': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-quoted-separator': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-terminal': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'tabbed-block-tab-marker': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -74,6 +78,10 @@ WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'typed-save': 'EditorAddTagReopenProbe.WriteTypedLayout',
            'flow-save': 'EditorAddTagReopenProbe.WriteFlowSettings'}
 
+TABBED_BLOCK_BODIES = ('tabbed-block-scalar-body', 'tabbed-block-boundary', 'tabbed-block-compact-map',
+                       'tabbed-block-eof-spaces', 'tabbed-block-quoted-separator', 'tabbed-block-terminal',
+                       'tabbed-block-tab-marker')
+
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
               'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
@@ -82,7 +90,7 @@ COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator',
               'nested-rendering-item', 'sorting-map', 'sorting-map-values', 'sorting-default-removal',
               'block-sorting-maps', 'block-structured-names', 'quoted-sorting-fields', 'numeric-sorting-fields',
               'block-collection-break', 'sorting-tab-name', 'sorting-item-padding', 'quoted-tab-key',
-              'tabbed-block-scalar', 'tabbed-block-scalar-body', 'tabbed-block-boundary', 'tabbed-block-compact-map')
+              'tabbed-block-scalar') + TABBED_BLOCK_BODIES
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -147,8 +155,7 @@ def assemble_editor_session(root, profile):
                 fixture += b'  m_RenderingLayers: [Custom0, "~", "Draw, Last"]  \n'
             else:
                 fixture += b'  m_RenderingLayers: [Custom0,\n    "~", "Draw, Last"]  \n'
-        if profile in ('padded-fields', 'tabbed-block-scalar', 'tabbed-block-scalar-body',
-                       'tabbed-block-boundary', 'tabbed-block-compact-map'):
+        if profile in ('padded-fields', 'tabbed-block-scalar') or profile in TABBED_BLOCK_BODIES:
             fixture = fixture.replace(b'  tags:\n', b'  tags:  \n', 1)
             fixture = fixture.replace(b'  layers:\n  - Default\n  - TransparentFX\n  - Ignore Raycast\n',
                                       b'  layers:\n  - First\n  - Second\n  - Third\n', 1)
@@ -227,21 +234,29 @@ def assemble_editor_session(root, profile):
             fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'  "tags":\t[Ordinary]\n', 1)
         if profile == 'tabbed-block-scalar':
             fixture = fixture.replace(b'  - ~\n', b'  - | # Marker:\tcomment\n', 1)
-        if profile in ('tabbed-block-scalar-body', 'tabbed-block-boundary', 'tabbed-block-compact-map'):
-            names = (
-                b'  - | # Marker:\tcomment\n    Body\n'
-                b'  - > # Folded:\tcomment\n    Folded body\n'
-                b'  - Tail\n'
-            )
+        if profile in TABBED_BLOCK_BODIES:
+            first = b'  - | # Marker:\tcomment\n    Body\n'
+            remaining = b'  - > # Folded:\tcomment\n    Folded body\n  - Tail\n'
             if profile == 'tabbed-block-boundary':
-                names = names.replace(b'    Body\n', b'    Body\n\n', 1)
+                first += b'\n'
+            elif profile == 'tabbed-block-compact-map':
+                first = first.replace(b'| # Marker:\tcomment', b'| # Mark: er:\tcomment: More', 1)
+            elif profile == 'tabbed-block-eof-spaces':
+                remaining = b'  '
+            elif profile == 'tabbed-block-quoted-separator':
+                first = first.replace(b'| # Marker:', b'| # Mark: "Quoted: Text":', 1)
+            elif profile == 'tabbed-block-terminal':
+                first = first.replace(b':\tcomment\n', b':\t\n', 1)
+            elif profile == 'tabbed-block-tab-marker':
+                first += b'  \t# boundary\n'
+
+            names = first + remaining
+            if profile in ('tabbed-block-boundary', 'tabbed-block-terminal', 'tabbed-block-tab-marker'):
                 sorting = fixture.index(b'  m_SortingLayers:')
                 rendering = fixture.index(b'  m_RenderingLayers:')
                 rendering_field = b'  m_RenderingLayers:\n  - Default\n' + names
                 fixture = fixture[:sorting] + rendering_field + fixture[sorting:rendering]
             else:
-                if profile == 'tabbed-block-compact-map':
-                    names = names.replace(b'| # Marker:\tcomment', b'| # Mark: er:\tcomment: More', 1)
                 fixture = fixture.replace(b'  - ~\n', names, 1)
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
