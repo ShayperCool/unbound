@@ -109,7 +109,18 @@ namespace UnityEngine
         /// reference curve, clip settings, events), an Animator taking it, its file read. A clip
         /// that is legacy then is not compiled (one made legacy afterwards keeps what it had;
         /// unmeasured: an edit of a compiled clip made legacy since).</summary>
-        internal void Compile() => m_Compiled = !m_Legacy;
+        internal void Compile()
+        {
+            m_Compiled = !m_Legacy;
+            if (m_Compiled) m_SerializedGenericRoot = HasRootTransformCurves();
+        }
+        /// <summary>The serialized <c>m_HasGenericRootTransform</c> updated when the clip compiles
+        /// (load from disk or AnimationUtility edit) and kept across SetCurve edits (matches the
+        /// Unity 6000.0.71f1 Editor, tests/projects/scenesave native-saves, clip-assets).</summary>
+        internal bool m_SerializedGenericRoot;
+        /// <summary>Why a clip read from its file cannot be written back in place yet (compressed
+        /// curves, Euler editor curves, motion float curves), or null.</summary>
+        internal string m_UnwritableLoadedReason;
         internal float m_SampleRate = 60f;
         /// <summary>A Humanoid model clip under a reducing animation compression: the error (a
         /// fraction) its converted curves are reduced with (<see cref="Unbound.Runtime.Humanoid.HumanClipReduction"/>);
@@ -293,19 +304,19 @@ namespace UnityEngine
         public float frameRate
         {
             get => m_SampleRate;
-            set => m_SampleRate = value;
+            set { m_SampleRate = value; MarkAssetEdited(); }
         }
 
         public WrapMode wrapMode
         {
             get => m_WrapMode;
-            set => m_WrapMode = value;
+            set { m_WrapMode = value; MarkAssetEdited(); }
         }
 
         public Bounds localBounds
         {
             get => m_Bounds;
-            set => m_Bounds = value;
+            set { m_Bounds = value; MarkAssetEdited(); }
         }
 
         public new bool legacy
@@ -317,23 +328,31 @@ namespace UnityEngine
         public bool empty => m_Curves.Count == 0 && m_ObjectCurves.Count == 0;
 
         /// <summary>Whether the clip animates the root's position or rotation (a generic root
-        /// transform: Timeline then adds its offset and root motion playables).</summary>
+        /// transform: Timeline then adds its offset and root motion playables). On 6000.0 a clip
+        /// made by SetCurve alone answers false until loaded or compiled by AnimationUtility
+        /// (tests/projects/scenesave clip-assets constants.genericRoot, merged.genericRoot).</summary>
         public bool hasGenericRootTransform
         {
             get
             {
                 if (m_GenericRoot.HasValue) return m_GenericRoot.Value;
-                foreach (var c in m_Curves)
-                {
-                    var b = c.Binding;
-                    if (b.Path.Length != 0 || b.ResolveType() != typeof(Transform)) continue;
-                    var a = b.Attribute;
-                    if (a.StartsWith("m_LocalPosition", StringComparison.Ordinal) || a.StartsWith("m_LocalRotation", StringComparison.Ordinal) ||
-                        a.StartsWith("localEulerAngles", StringComparison.Ordinal) || a.StartsWith("m_LocalEulerAngles", StringComparison.Ordinal))
-                        return true;
-                }
-                return false;
+                if (Compat.ClipBindingsAndGenericRootMeasured && !m_Compiled) return false;
+                return HasRootTransformCurves();
             }
+        }
+
+        internal bool HasRootTransformCurves()
+        {
+            foreach (var c in m_Curves)
+            {
+                var b = c.Binding;
+                if (b.Path.Length != 0 || b.ResolveType() != typeof(Transform)) continue;
+                var a = b.Attribute;
+                if (a.StartsWith("m_LocalPosition", StringComparison.Ordinal) || a.StartsWith("m_LocalRotation", StringComparison.Ordinal) ||
+                    a.StartsWith("localEulerAngles", StringComparison.Ordinal) || a.StartsWith("m_LocalEulerAngles", StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
         }
 
         /// <summary>Whether the clip has a root node's MotionT/MotionQ curves (the model importer
@@ -523,9 +542,13 @@ namespace UnityEngine
                 if (axes != null) KeyVectorTogether(relativePath, head, attribute, axes, type);
             }
             m_EditorCurves = null;
+            m_EditorCurvesSynced = false;
+            m_BindingsBuilt = false;
             m_Compiled = false;
+            m_HasRange = false;
             m_Version++;
             if (eulerRemoval) m_KeptSettingsRange = (m_Version, keptStart, keptStop);
+            MarkAssetEdited();
         }
 
         /// <summary>A range the clip settings keep after a change that does not update them (the
@@ -815,6 +838,7 @@ namespace UnityEngine
                 if (reason != null) (kept ??= new List<string>()).Add($"{m_Curves[group[0]].Binding} ({reason})");
             }
             if (changed) m_Version++;
+            MarkAssetEdited();
             if (kept != null)
                 Debug.LogWarning($"Unbound: AnimationClip.EnsureQuaternionContinuity on '{name}': these rotations keep their keys as they are: {string.Join("; ", kept)}.", this);
         }
@@ -941,9 +965,13 @@ namespace UnityEngine
         {
             m_Curves.Clear();
             m_EditorCurves = null;
+            m_EditorCurvesSynced = false;
+            m_BindingsBuilt = false;
             m_ObjectCurves.Clear();
             m_Compiled = false;
+            m_HasRange = false;
             m_Version++;
+            MarkAssetEdited();
         }
 
         internal override float GetAverageDuration() => length;
@@ -1003,6 +1031,8 @@ namespace UnityEngine
                 m_KeepOriginalPositionXZ = m_KeepOriginalPositionXZ,
                 m_HeightFromFeet = m_HeightFromFeet,
                 m_GenericRoot = m_GenericRoot,
+                m_SerializedGenericRoot = m_SerializedGenericRoot,
+                m_UnwritableLoadedReason = m_UnwritableLoadedReason,
             };
             foreach (var e in m_Events) clip.m_Events.Add(e.Copy());
             clip.m_Name = m_Name;
@@ -1421,12 +1451,19 @@ namespace Unbound.Runtime
                 clip.m_HumanTransformPaths = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var path in humanTransforms.Seq() ?? Array.Empty<YNode>()) clip.m_HumanTransformPaths.Add(path.Scalar ?? "");
             }
+            clip.m_UnwritableLoadedReason = body.Bool("m_Compressed") ? "it is a compressed clip"
+                : (body.Get("m_CompressedRotationCurves")?.Count ?? 0) > 0 ? "it holds compressed rotation curves"
+                : (body.Get("m_EulerEditorCurves")?.Count ?? 0) > 0 ? "it holds Euler editor curves"
+                : body.Bool("m_HasMotionFloatCurves") ? "it holds motion float curves"
+                : null;
             clip.m_WrapMode = (WrapMode)body.Int("m_WrapMode");
             var bounds = body.Get("m_Bounds");
             if (bounds != null) clip.m_Bounds = new Bounds(bounds.Vector3("m_Center"), bounds.Vector3("m_Extent") * 2f);
 
             clip.m_Curves.Clear();
             clip.m_EditorCurves = null;
+            clip.m_EditorCurvesSynced = false;
+            clip.m_BindingsBuilt = (body.Get("m_ClipBindingConstant")?.Get("genericBindings")?.Count ?? 0) > 0;
             clip.m_ObjectCurves.Clear();
             foreach (var item in Items(body, "m_PositionCurves"))
                 AddVectorCurves(clip, item, "m_LocalPosition", s_Xyz, quaternion: false);
@@ -1460,7 +1497,11 @@ namespace Unbound.Runtime
                     Flags = item.Int("flags"),
                 });
             }
-            if (editorCurves != null && editorCurves.Count > 0) clip.m_EditorCurves = editorCurves;
+            if (editorCurves != null && editorCurves.Count > 0)
+            {
+                clip.m_EditorCurves = editorCurves;
+                clip.m_EditorCurvesSynced = true;
+            }
             foreach (var item in Items(body, "m_PPtrCurves"))
             {
                 var keys = item.Get("curve")?.Seq() ?? Array.Empty<YNode>();

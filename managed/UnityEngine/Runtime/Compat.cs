@@ -56,6 +56,13 @@ namespace Unbound.Runtime
         // native-saves). Elsewhere only assets made this session are dirtied and written.
         internal static bool ReadAssetSavesMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        // AnimationUtility.GetCurveBindings order for clips without m_EditorCurves (non-Transform
+        // float curves in insertion/file order, then Transform rotation, Euler, position, scale
+        // vector curves by kind and path order) and AnimationClip.hasGenericRootTransform requiring
+        // a compiled clip (false after SetCurve alone until loaded or compiled by AnimationUtility),
+        // measured on 6000.0.71f1 (tests/projects/scenesave clip-assets, native-saves).
+        internal static bool ClipBindingsAndGenericRootMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>A Single sprite's first import: the Editor gives a sprite without an ID its ID
         /// and writes its .meta without NPOT scaling, and a sprite's NPOT scaling reads as none
         /// (tests/projects/spritemeta on Unity 6000.0.71f1). Other releases keep the .meta as it
