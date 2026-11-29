@@ -39,7 +39,10 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'flow-edit-wrapped': 'EditorAddTagReopenProbe.RecordWrappedFlowEdit',
             'flow-save': 'EditorAddTagReopenProbe.ReadFlowSettings',
             'padded-fields': 'EditorAddTagReopenProbe.RecordSettingsEdits',
-            'flow-boundaries': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
+            'flow-boundaries': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'flow-recovery': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'empty-layer-entries': 'EditorAddTagReopenProbe.RecordSettingsEdits',
+            'first-tag': 'EditorAddTagReopenProbe.RecordSettingsEdits'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
@@ -51,7 +54,8 @@ WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
 
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
               'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
-              'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries')
+              'flow-edit', 'flow-edit-wrapped', 'padded-fields', 'flow-boundaries',
+              'flow-recovery', 'empty-layer-entries', 'first-tag')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -126,6 +130,20 @@ def assemble_editor_session(root, profile):
                 b'  m_SortingLayers: [{name: Default, uniqueID: 0, locked: 0}, {name: , uniqueID: 42, locked: 0}]\n'
                 b'  m_RenderingLayers: [Default, Designer\'s Layer, "Before  \n    After"] # note\n'
             )
+        if profile == 'flow-recovery':
+            fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'  tags:\t[Ordinary]\n', 1)
+            fixture = fixture[:fixture.index(b'  m_SortingLayers:\n')] + (
+                b'  m_SortingLayers: [{name: Default, uniqueID: 0, locked: 0}, {name:"Tight", uniqueID: 42, locked: 0}]\n'
+                b'  m_RenderingLayers: [Default,\n    # note\n    Custom, A:\tB]\n'
+            )
+        if profile == 'empty-layer-entries':
+            fixture = fixture.replace(b'  - Ordinary\n', b'  - Ordinary\n  - A:\tB\n', 1)
+            fixture = fixture[:fixture.index(b'  m_SortingLayers:\n')] + (
+                b'  m_SortingLayers: []\n'
+                b'  m_RenderingLayers: [Default, Plain\n\n    Wrapped]\n'
+            )
+        if profile == 'first-tag':
+            fixture = fixture.replace(b'  tags:\n  - Ordinary\n', b'  tags:  \n', 1)
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
