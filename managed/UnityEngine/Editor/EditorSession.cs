@@ -1032,8 +1032,8 @@ namespace Unbound.Runtime
                     FeedString(yamlBuffer.ToString());
                     return;
                 }
-                // Components whose only serialized field is m_Enabled (AudioListener, FlareLayer)
-                // are written completely by SceneFiles.WriteComponent, including newly added ones.
+                // Components marked EnabledOnlySerializedState have no serialized fields beyond m_Enabled,
+                // so any saved instance is written completely by SceneFiles.WriteComponent.
                 if (type.IsDefined(typeof(EnabledOnlySerializedStateAttribute), inherit: false))
                 {
                     FeedByte(4);

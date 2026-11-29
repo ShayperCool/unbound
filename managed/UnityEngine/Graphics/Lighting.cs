@@ -444,6 +444,8 @@ namespace UnityEngine
         static readonly int s_IdxAmbientIntensity = StateIndex(nameof(s_AmbientIntensity));
         static readonly int s_IdxAmbientMode = StateIndex(nameof(s_AmbientMode));
         static readonly int s_IdxCustomProbe = StateIndex(nameof(s_CustomProbe));
+        static readonly int s_IdxAmbientSkybox = StateIndex(nameof(s_AmbientSkybox));
+        static readonly int s_IdxEnvironmentProbe = StateIndex(nameof(s_EnvironmentProbe));
         static readonly int s_IdxSubtractiveShadowColor = StateIndex(nameof(s_SubtractiveShadowColor));
         static readonly int s_IdxReflectionIntensity = StateIndex(nameof(s_ReflectionIntensity));
         static readonly int s_IdxReflectionBounces = StateIndex(nameof(s_ReflectionBounces));
@@ -533,6 +535,8 @@ namespace UnityEngine
             FeedObj(ser, customRefl);
 
             var customProbe = saved != null ? (SphericalHarmonicsL2?)saved[s_IdxCustomProbe] : s_CustomProbe;
+            var envProbe = saved != null ? (SphericalHarmonicsL2?)saved[s_IdxEnvironmentProbe] : s_EnvironmentProbe;
+            bool ambientSkybox = saved != null ? (bool)saved[s_IdxAmbientSkybox] : s_AmbientSkybox;
             var sun = PeekNamedSun(
                 saved != null ? (Light)saved[s_IdxSun] : s_Sun,
                 saved != null ? ((ObjectRef, IReferenceResolver)?)saved[s_IdxPendingSun] : s_PendingSun);
@@ -541,6 +545,10 @@ namespace UnityEngine
             FeedInt(extra, customProbe.HasValue ? 1 : 0);
             if (customProbe is { } sh)
                 for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++) FeedFloat(extra, sh[k / 9, k % 9]);
+            FeedInt(extra, envProbe.HasValue ? 1 : 0);
+            if (envProbe is { } esh)
+                for (int k = 0; k < SphericalHarmonicsL2.CoefficientCount; k++) FeedFloat(extra, esh[k / 9, k % 9]);
+            FeedInt(extra, ambientSkybox != (skybox != null) ? 1 : 0);
             FeedObj(extra, sun);
 
             return (ser.GetHashAndReset(), extra.GetHashAndReset());
