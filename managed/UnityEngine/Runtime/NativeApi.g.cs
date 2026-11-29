@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 100;
+        internal const uint CurrentVersion = 101;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -246,5 +246,10 @@ namespace Unbound.Runtime
         internal delegate* unmanaged<ulong, int, float, int> AudioSetAmbisonicFloat;
         /// <summary>`AudioSource.GetAmbisonicDecoderFloat`: writes `*out` and returns 1 on success, else 0.</summary>
         internal delegate* unmanaged<ulong, int, float*, int> AudioGetAmbisonicFloat;
+        /// <summary>
+        /// (Unity family UTF-8 bytes, length, SDL instance id, low-frequency speed, high-frequency
+        /// speed): applies left/right haptic rumble to a mapped gamepad; returns 1 on success, else 0.
+        /// </summary>
+        internal delegate* unmanaged<byte*, int, int, float, float, int> GamepadsRumble;
     }
 }

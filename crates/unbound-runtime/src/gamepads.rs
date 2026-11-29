@@ -110,7 +110,6 @@ sdl_api! {
         SDL_HapticNewEffect: fn(*mut c_void, *mut SdlHapticEffect) -> c_int;
         SDL_HapticUpdateEffect: fn(*mut c_void, c_int, *mut SdlHapticEffect) -> c_int;
         SDL_HapticRunEffect: fn(*mut c_void, c_int, u32) -> c_int;
-        SDL_JoystickGetSerial: fn(*mut c_void) -> *const c_char;
         SDL_JoystickPath: fn(*mut c_void) -> *const c_char;
         SDL_JoystickGetDeviceGUID: fn(c_int) -> SdlGuid;
         SDL_GameControllerMappingForGUID: fn(SdlGuid) -> *mut c_char;
@@ -141,11 +140,12 @@ struct Device {
     joystick: *mut c_void,
     /// SDL haptic handle for mapped gamepads that support force feedback, else null.
     haptic: *mut c_void,
-    /// Uploaded SDL left/right rumble effect id, or -1 before the first rumble request.
+    /// Uploaded SDL left/right rumble effect id, or -1 before the first upload.
     rumble_effect: c_int,
+    /// Whether `rumble_effect` has been started with `SDL_HapticRunEffect`.
+    rumble_running: bool,
     name: String,
     manufacturer: String,
-    serial: String,
     vendor: u16,
     product: u16,
     version: u16,
@@ -498,10 +498,6 @@ impl Sdl {
                 } else {
                     std::ptr::null_mut()
                 };
-                let serial = api
-                    .SDL_JoystickGetSerial
-                    .map(|get_serial| text(get_serial(joystick)))
-                    .unwrap_or_default();
                 let (axis_usages, button_usages) = if controller.is_null() {
                     let path = api
                         .SDL_JoystickPath
@@ -509,7 +505,7 @@ impl Sdl {
                         .unwrap_or_default();
                     let num_axes = (api.SDL_JoystickNumAxes)(joystick).max(0) as usize;
                     let num_buttons = (api.SDL_JoystickNumButtons)(joystick).max(0) as usize;
-                    linux_evdev_usages(&path, num_axes, num_buttons)
+                    linux_evdev_usages(&name, &path, num_axes, num_buttons)
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -519,9 +515,9 @@ impl Sdl {
                     joystick,
                     haptic,
                     rumble_effect: -1,
+                    rumble_running: false,
                     name,
                     manufacturer: manufacturer(vendor),
-                    serial,
                     vendor,
                     product: (api.SDL_JoystickGetProduct)(joystick),
                     version: (api.SDL_JoystickGetProductVersion)(joystick),
@@ -570,7 +566,6 @@ impl Sdl {
                         "id": id,
                         "name": d.name,
                         "manufacturer": d.manufacturer,
-                        "serial": d.serial,
                         "vendor": d.vendor,
                         "product": d.product,
                         "version": d.version,
@@ -674,18 +669,44 @@ impl Sdl {
             large_magnitude: rumble_magnitude(low),
             small_magnitude: rumble_magnitude(high),
         };
-        unsafe {
-            if device.rumble_effect < 0 {
-                let effect_id = new_effect(device.haptic, &mut effect);
-                if effect_id < 0 {
-                    return false;
-                }
-                device.rumble_effect = effect_id;
-                run_effect(device.haptic, effect_id, 1) == 0
-            } else {
-                update_effect(device.haptic, device.rumble_effect, &mut effect) == 0
-            }
+        let haptic = device.haptic;
+        let effect_ptr: *mut SdlHapticEffect = &mut effect;
+        apply_rumble_effect(
+            &mut device.rumble_effect,
+            &mut device.rumble_running,
+            || unsafe { new_effect(haptic, effect_ptr) },
+            |effect_id| unsafe { update_effect(haptic, effect_id, effect_ptr) == 0 },
+            |effect_id| unsafe { run_effect(haptic, effect_id, 1) == 0 },
+        )
+    }
+}
+
+/// Uploads or updates an SDL left/right haptic effect and ensures it is running. If `run` fails
+/// after upload, `rumble_running` stays false so a subsequent call retries `run` after updating.
+fn apply_rumble_effect(
+    effect_id: &mut c_int,
+    running: &mut bool,
+    mut upload: impl FnMut() -> c_int,
+    mut update: impl FnMut(c_int) -> bool,
+    mut run: impl FnMut(c_int) -> bool,
+) -> bool {
+    if *effect_id < 0 {
+        let id = upload();
+        if id < 0 {
+            return false;
         }
+        *effect_id = id;
+        *running = run(id);
+        *running
+    } else {
+        if !update(*effect_id) {
+            return false;
+        }
+        if !*running {
+            *running = run(*effect_id);
+            return *running;
+        }
+        true
     }
 }
 
@@ -730,6 +751,7 @@ fn key_bits_to_button_usages(bits: &[u8], expected: usize) -> Vec<i32> {
 /// Maps Linux evdev `EV_ABS` capability bits to Unity's Linux joystick usage hints in SDL's
 /// axis enumeration order (`0..ABS_MAX`, skipping hats `0x10..=0x17` and multitouch `0x2f..=0x3f`).
 fn abs_bits_to_axis_usages(bits: &[u8], expected: usize) -> Vec<i32> {
+    const ABS_BRAKE: usize = 0x0a;
     const ABS_HAT0X: usize = 0x10;
     const ABS_HAT3Y: usize = 0x17;
     const ABS_MT_SLOT: usize = 0x2f;
@@ -742,7 +764,7 @@ fn abs_bits_to_axis_usages(bits: &[u8], expected: usize) -> Vec<i32> {
         if !test_bit(bits, code) {
             continue;
         }
-        let hint = if usages.len() < 32 && code <= ABS_HAT3Y {
+        let hint = if usages.len() < 32 && code <= ABS_BRAKE {
             (code + 1) as i32
         } else {
             0
@@ -757,7 +779,12 @@ fn abs_bits_to_axis_usages(bits: &[u8], expected: usize) -> Vec<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_evdev_usages(path: &str, num_axes: usize, num_buttons: usize) -> (Vec<i32>, Vec<i32>) {
+fn linux_evdev_usages(
+    name: &str,
+    path: &str,
+    num_axes: usize,
+    num_buttons: usize,
+) -> (Vec<i32>, Vec<i32>) {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn ioctl(fd: c_int, request: std::ffi::c_ulong, ...) -> c_int;
@@ -766,10 +793,19 @@ fn linux_evdev_usages(path: &str, num_axes: usize, num_buttons: usize) -> (Vec<i
     const EVIOCGBIT_KEY: std::ffi::c_ulong = 0x8060_4521;
     const EVIOCGBIT_ABS: std::ffi::c_ulong = 0x8008_4523;
     if path.is_empty() {
+        tracing::warn!(
+            "unmapped Linux joystick '{name}' has no evdev path (SDL_JoystickPath unavailable): control usage hints default to Unknown"
+        );
         return (vec![0; num_axes], vec![0; num_buttons]);
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return (vec![0; num_axes], vec![0; num_buttons]);
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => {
+            tracing::warn!(
+                "could not open evdev path '{path}' for unmapped Linux joystick '{name}' ({e}): control usage hints default to Unknown"
+            );
+            return (vec![0; num_axes], vec![0; num_buttons]);
+        }
     };
     let fd = file.as_raw_fd();
     let mut key_bits = [0u8; 96];
@@ -777,18 +813,29 @@ fn linux_evdev_usages(path: &str, num_axes: usize, num_buttons: usize) -> (Vec<i
     let button_usages = if unsafe { ioctl(fd, EVIOCGBIT_KEY, key_bits.as_mut_ptr()) } >= 0 {
         key_bits_to_button_usages(&key_bits, num_buttons)
     } else {
+        tracing::warn!(
+            "EVIOCGBIT(EV_KEY) failed on '{path}' for unmapped Linux joystick '{name}': button usage hints default to Unknown"
+        );
         vec![0; num_buttons]
     };
     let axis_usages = if unsafe { ioctl(fd, EVIOCGBIT_ABS, abs_bits.as_mut_ptr()) } >= 0 {
         abs_bits_to_axis_usages(&abs_bits, num_axes)
     } else {
+        tracing::warn!(
+            "EVIOCGBIT(EV_ABS) failed on '{path}' for unmapped Linux joystick '{name}': axis usage hints default to Unknown"
+        );
         vec![0; num_axes]
     };
     (axis_usages, button_usages)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn linux_evdev_usages(_path: &str, num_axes: usize, num_buttons: usize) -> (Vec<i32>, Vec<i32>) {
+fn linux_evdev_usages(
+    _name: &str,
+    _path: &str,
+    num_axes: usize,
+    num_buttons: usize,
+) -> (Vec<i32>, Vec<i32>) {
     (vec![0; num_axes], vec![0; num_buttons])
 }
 
@@ -873,13 +920,84 @@ mod tests {
     fn abs_bits_skip_hats_and_multitouch_and_map_hints() {
         let mut bits = [0u8; 8];
         for code in [
-            0, 1, 2, 3, 4, 5, 6, 0x10, 0x11, 0x12, 0x13, 0x28, 0x2f, 0x35,
+            0, 1, 2, 3, 4, 5, 6, 0x0a, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x28, 0x2f, 0x35,
         ] {
             set_bit(&mut bits, code);
         }
         assert_eq!(
-            abs_bits_to_axis_usages(&bits, 8),
-            vec![1, 2, 3, 4, 5, 6, 7, 0]
+            abs_bits_to_axis_usages(&bits, 10),
+            vec![1, 2, 3, 4, 5, 6, 7, 11, 0, 0]
+        );
+    }
+
+    #[test]
+    fn apply_rumble_effect_retries_run_after_transient_start_failure() {
+        let mut effect_id = -1;
+        let mut running = false;
+        let mut uploads = 0;
+        let mut updates = 0;
+        let mut runs = 0;
+
+        // Upload succeeds (id 7), initial run fails -> returns false and leaves running = false.
+        assert!(!apply_rumble_effect(
+            &mut effect_id,
+            &mut running,
+            || {
+                uploads += 1;
+                7
+            },
+            |_| {
+                updates += 1;
+                true
+            },
+            |_| {
+                runs += 1;
+                false
+            },
+        ));
+        assert_eq!(
+            (effect_id, running, uploads, updates, runs),
+            (7, false, 1, 0, 1)
+        );
+
+        // Next call updates effect 7 and retries run -> succeeds and marks running = true.
+        assert!(apply_rumble_effect(
+            &mut effect_id,
+            &mut running,
+            || {
+                uploads += 1;
+                99
+            },
+            |id| {
+                assert_eq!(id, 7);
+                updates += 1;
+                true
+            },
+            |id| {
+                assert_eq!(id, 7);
+                runs += 1;
+                true
+            },
+        ));
+        assert_eq!(
+            (effect_id, running, uploads, updates, runs),
+            (7, true, 1, 1, 2)
+        );
+
+        // Once running, subsequent calls only update without calling run again.
+        assert!(apply_rumble_effect(
+            &mut effect_id,
+            &mut running,
+            || panic!("unexpected upload"),
+            |_| {
+                updates += 1;
+                true
+            },
+            |_| panic!("unexpected run"),
+        ));
+        assert_eq!(
+            (effect_id, running, uploads, updates, runs),
+            (7, true, 1, 2, 2)
         );
     }
 

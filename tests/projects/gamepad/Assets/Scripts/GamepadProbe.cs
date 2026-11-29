@@ -66,12 +66,13 @@ public class GamepadProbe : MonoBehaviour
         BTN_SELECT = 0x13a, BTN_START = 0x13b, BTN_MODE = 0x13c, BTN_THUMBL = 0x13d, BTN_THUMBR = 0x13e;
     const int ABS_X = 0, ABS_Y = 1, ABS_Z = 2, ABS_RX = 3, ABS_RY = 4, ABS_RZ = 5,
         ABS_HAT0X = 0x10, ABS_HAT0Y = 0x11, ABS_HAT1X = 0x12, ABS_HAT1Y = 0x13;
-    const int ABS_THROTTLE = 6;
+    const int ABS_THROTTLE = 6, ABS_BRAKE = 0x0a, ABS_MISC = 0x28;
 
     static readonly int[] s_Buttons = { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR };
     static readonly int[] s_StickButtons = { 0x120, 0x121, 0x122 };
-    // 10 buttons across two bytes, covering both joystick (0x120..) and gamepad (0x130..) button codes.
-    static readonly int[] s_RichStickButtons = { 0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127, 0x130, 0x132 };
+    // 15 buttons across two bytes, covering joystick (0x120..), gamepad (0x130..0x13e), and
+    // out-of-range (0x100, 0x13f) button codes.
+    static readonly int[] s_RichStickButtons = { 0x100, 0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127, 0x130, 0x132, 0x13b, 0x13c, 0x13e, 0x13f };
 
     bool CreateRumblePad(bool haptic)
     {
@@ -208,7 +209,7 @@ public class GamepadProbe : MonoBehaviour
             BitConverter.GetBytes(max).CopyTo(setup, 12);
             ioctl(m_Fd, UI_ABS_SETUP, setup);
         }
-        foreach (var a in new[] { ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_THROTTLE }) Abs(a, -32768, 32767);
+        foreach (var a in new[] { ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_THROTTLE, ABS_BRAKE, ABS_MISC }) Abs(a, -32768, 32767);
         foreach (var h in new[] { ABS_HAT0X, ABS_HAT0Y, ABS_HAT1X, ABS_HAT1Y }) Abs(h, -1, 1);
         var dev = new byte[92];
         BitConverter.GetBytes((ushort)0x03).CopyTo(dev, 0);
@@ -543,6 +544,19 @@ public class GamepadProbe : MonoBehaviour
                 Record("cmd-basic", $"\"rc\":{rc},\"ff\":{TakeFfEvents()}");
                 break;
             }
+            case 70:
+            {
+                var pad = Gamepad.current;
+                long rc = -999;
+                if (pad != null)
+                {
+                    var cmd = ProbeRumbleCommand.Create(0.25f, 0.75f);
+                    rc = pad.ExecuteCommand(ref cmd);
+                }
+                System.Threading.Thread.Sleep(20);
+                Record("cmd-quarter", $"\"rc\":{rc},\"ff\":{TakeFfEvents()}");
+                break;
+            }
             case 72:
             {
                 var pad = Gamepad.current;
@@ -603,14 +617,14 @@ public class GamepadProbe : MonoBehaviour
     struct RawLjoyState : IInputStateTypeInfo
     {
         public UnityEngine.InputSystem.Utilities.FourCC format => new UnityEngine.InputSystem.Utilities.FourCC('L', 'J', 'O', 'Y');
-        public int w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11;
+        public int w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13;
     }
 
     static string JoystickRaw(Joystick stick)
     {
         if (stick == null) return "null";
         stick.CopyState(out RawLjoyState s);
-        return $"[{s.w0},{s.w1},{s.w2},{s.w3},{s.w4},{s.w5},{s.w6},{s.w7},{s.w8},{s.w9},{s.w10},{s.w11}]";
+        return $"[{s.w0},{s.w1},{s.w2},{s.w3},{s.w4},{s.w5},{s.w6},{s.w7},{s.w8},{s.w9},{s.w10},{s.w11},{s.w12},{s.w13}]";
     }
 
     static string JoystickSnapshot(Joystick stick)

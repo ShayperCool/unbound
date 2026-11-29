@@ -68,7 +68,8 @@ virtual `/dev/uinput` devices:
   against the kernel force-feedback upload/play events.
 - `rumble-nohaptic`: the same mapped pad without `EV_FF`, verifying `RMBL`
   returns `GenericFailure` (`-1`) and emits no force-feedback events.
-- `joystick`: an unmapped 10-button, 7-axis, 2-hat stick, verifying the
+- `joystick`: an unmapped 15-button, 9-axis, 2-hat stick (covering joystick,
+  gamepad, and out-of-range button/axis evdev codes), verifying the
   `"Linux"`/`"Joystick"` descriptor, evdev usage-hint `capabilities` JSON,
   generated Input System controls, live button/axis/hat reads, raw `LJOY`
   state memory, and unplug removal.

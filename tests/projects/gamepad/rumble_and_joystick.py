@@ -28,6 +28,10 @@ def load(path):
 
 
 def compare_values(path, expected, actual):
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        if type(expected) is not type(actual) or expected != actual:
+            return [f"{path}: expected {expected!r}, got {actual!r}"]
+        return []
     if type(expected) is float or type(actual) is float:
         if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
             if abs(float(expected) - float(actual)) <= 1e-4:

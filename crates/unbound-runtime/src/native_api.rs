@@ -116,7 +116,8 @@ use std::ffi::c_void;
 /// 99: direct `audio_mic_is_recording`, `audio_mic_is_any_recording` and `audio_mic_position`.
 /// 100: native audio spatializer and ambisonic decoder plugins (`source_matrix` / `listener_matrix`
 /// on audio packets, `SPATIALIZE_POST_EFFECTS` flag, and direct plugin registration & parameter calls).
-pub const NATIVE_API_VERSION: u32 = 100;
+/// 101: allocation-free SDL gamepad dual-motor rumble (`gamepads_rumble`).
+pub const NATIVE_API_VERSION: u32 = 101;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -422,6 +423,10 @@ pub struct NativeApi {
     pub audio_set_ambisonic_float: extern "C" fn(u64, i32, f32) -> i32,
     /// `AudioSource.GetAmbisonicDecoderFloat`: writes `*out` and returns 1 on success, else 0.
     pub audio_get_ambisonic_float: extern "C" fn(u64, i32, *mut f32) -> i32,
+    // Version 101: allocation-free SDL gamepad dual-motor rumble.
+    /// (Unity family UTF-8 bytes, length, SDL instance id, low-frequency speed, high-frequency
+    /// speed): applies left/right haptic rumble to a mapped gamepad; returns 1 on success, else 0.
+    pub gamepads_rumble: extern "C" fn(*const u8, i32, i32, f32, f32) -> i32,
 }
 
 pub fn api() -> NativeApi {
@@ -497,6 +502,7 @@ pub fn api() -> NativeApi {
         audio_get_spatializer_float,
         audio_set_ambisonic_float,
         audio_get_ambisonic_float,
+        gamepads_rumble,
     }
 }
 
@@ -778,6 +784,19 @@ extern "C" fn gamepads_state(family: *const u8, length: i32, out: *mut u8, capac
         let family = unsafe { std::slice::from_raw_parts(family, length.max(0) as usize) };
         let out = unsafe { std::slice::from_raw_parts_mut(out, capacity.max(0) as usize) };
         crate::gamepads::state(std::str::from_utf8(family).unwrap_or(""), out) as i32
+    })
+    .unwrap_or(0)
+}
+
+extern "C" fn gamepads_rumble(family: *const u8, length: i32, id: i32, low: f32, high: f32) -> i32 {
+    std::panic::catch_unwind(|| {
+        let family = if family.is_null() || length <= 0 {
+            ""
+        } else {
+            let bytes = unsafe { std::slice::from_raw_parts(family, length as usize) };
+            std::str::from_utf8(bytes).unwrap_or("")
+        };
+        i32::from(crate::gamepads::rumble(family, id, low, high))
     })
     .unwrap_or(0)
 }

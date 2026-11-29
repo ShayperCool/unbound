@@ -247,6 +247,15 @@ namespace Unbound.Runtime
                 return s_Api.GamepadsState(f, family.Length, o, output.Length);
         }
 
+        /// <summary>Applies dual-motor haptic rumble to an attached mapped SDL gamepad; returns
+        /// true on success.</summary>
+        internal static bool GamepadsRumble(ReadOnlySpan<byte> family, int sdlInstanceId, float low, float high)
+        {
+            if (!s_Ready) return false;
+            fixed (byte* f = family)
+                return s_Api.GamepadsRumble(f, family.Length, sdlInstanceId, low, high) != 0;
+        }
+
         /// <summary>Decodes a video frame into its plane textures; false when it is not decoded (yet).
         /// Throws with the decoder's error.</summary>
         internal static bool VideoFrame(ulong decoder, long frame, ulong y, ulong u, ulong v)
