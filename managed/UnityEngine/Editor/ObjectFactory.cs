@@ -74,9 +74,19 @@ namespace UnityEditor
         static Object CreateDefaultInstance(Type type)
         {
             if (type == null) throw new ArgumentNullException(nameof(type));
+            if (typeof(ScriptableObject).IsAssignableFrom(type))
+            {
+                // Apply default presets before Awake/OnEnable (matches Unity 6000.0.71f1,
+                // tests/projects/defaultpresets {edit,play}.factory.scriptable.lifecycle).
+                var so = ScriptableObject.CreateInstanceWithoutCallbacks(type);
+                if (so == null) return null;
+                so.name = "";
+                UnityEditor.Presets.Preset.ApplyDefaultPresets(so);
+                so.RunCreationCallbacks();
+                return so;
+            }
             Object made;
-            if (typeof(ScriptableObject).IsAssignableFrom(type)) made = ScriptableObject.CreateInstance(type);
-            else if (type == typeof(Material)) made = new Material(Shader.Find("Hidden/InternalErrorShader"));
+            if (type == typeof(Material)) made = new Material(Shader.Find("Hidden/InternalErrorShader"));
             // A plain Object is the engine's own object here, as before; what the Editor makes for
             // one is unmeasured.
             else if (type == typeof(Object)) made = ObjectConstruction.CreateWithBacking(type);

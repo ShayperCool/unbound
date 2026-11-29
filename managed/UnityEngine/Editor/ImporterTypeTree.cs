@@ -101,7 +101,7 @@ namespace Unbound.Runtime
                 var value = body.Get(s.Name);
                 bool common = s.Name == "m_UserData" || s.Name == "m_AssetBundleName" || s.Name == "m_AssetBundleVariant";
                 if (value == null || (!common && !m_FromSection.Contains(s.Name))) continue;
-                var raw = value.ToNode().AsString();
+                string raw = common ? value.ToNode().AsString() : null;
                 if (s.Name == "m_AssetBundleName" || s.Name == "m_AssetBundleVariant")
                 {
                     raw = UnityEditor.AssetImporter.BundleName(raw);

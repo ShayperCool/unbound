@@ -174,6 +174,7 @@ public static class DefaultPresetsProbe
             var so = ObjectFactory.CreateInstance<PresetScriptable>();
             cleanup.Add(so);
             Row(mode + ".factory.scriptable", so.Summary());
+            Row(mode + ".factory.scriptable.lifecycle", so.LifecycleSummary());
 
             // 5. ObjectFactory.CreatePrimitive(PrimitiveType.Cube)
             var prim = ObjectFactory.CreatePrimitive(PrimitiveType.Cube);
@@ -191,6 +192,7 @@ public static class DefaultPresetsProbe
             Row(mode + ".runtime.box", BoxSummary(rtBox));
             Row(mode + ".runtime.beh", rtBeh.Summary());
             Row(mode + ".runtime.scriptable", rtSo.Summary());
+            Row(mode + ".runtime.scriptable.lifecycle", rtSo.LifecycleSummary());
         }
         finally
         {
@@ -205,7 +207,7 @@ public static class DefaultPresetsProbe
         try
         {
             // Component filter matrix on SphereCollider
-            var cases = new[] { "HeroUnit", "heroLower", "Item1", "Item12", "My Hero Sub Item", "Hero/Slash", "Plain" };
+            var cases = new[] { "HeroUnit", "heroLower", "Item1", "Item12", "My Hero Sub Item", "Hero/Slash", "Sub/HeroUnit", "Plain" };
             foreach (var name in cases)
             {
                 var go = new GameObject(name);

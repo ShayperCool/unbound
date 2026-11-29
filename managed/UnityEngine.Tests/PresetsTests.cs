@@ -445,32 +445,42 @@ Preset:
                 Assert.True(Preset.FilterTakes("glob:\"Hero**\"", slash.transform));
                 Assert.True(Preset.FilterTakes("Hero", lower.transform));
                 Assert.True(Preset.FilterTakes("Hero Sub", multi.transform));
+                Assert.True(Preset.FilterTakes("Sub Hero", multi.transform));
                 Assert.False(Preset.FilterTakes("Hero Sub", hero.transform));
 
-                // AssetImporter filters (**/ zero-or-more dirs, filename glob without /, plain name without dir)
+                // AssetImporter filters (relative folder globs, **/ -> (.+/)?, filename glob, plain name)
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texRoot));
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texSub));
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texDeep));
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/*.png\"", texRoot));
                 Assert.False(Preset.FilterTakes("glob:\"Assets/Textures/*.png\"", texSub));
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/Sub/**\"", texSub));
+                Assert.True(Preset.FilterTakes("glob:\"Sub/*.png\"", texSub));
+                Assert.True(Preset.FilterTakes("glob:\"Textures/**.png\"", texSub));
+                Assert.True(Preset.FilterTakes("glob:\"Tex**/Sub/*.png\"", texSub));
+                Assert.False(Preset.FilterTakes("glob:\"Assets/Textures/Sub/Icon.png/\"", texSub));
                 Assert.True(Preset.FilterTakes("glob:\"*.fp\"", fpSub));
                 Assert.False(Preset.FilterTakes("glob:\"assets/filters/**/*.fp\"", fpSub));
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Filters/**\" Hero", fpSub));
                 Assert.False(Preset.FilterTakes("Assets/Filters/Sub", fpSub));
 
-                // Mid-segment **/ requires a '/' (a**/b does not match "ab", matches "a/b" and "ax/b").
+                // Unity GlobSearchUtilities maps every **/ to (.+/)? and wraps with ^(.+/)?{regex}/?$
+                // (so a**/b matches both "ab" and "ax/b", and "Sub/HeroUnit" matches both "Hero*" and "Sub/Hero*").
                 var fpAb = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
                 var fpAxB = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
+                var slashSub = new GameObject("Sub/HeroUnit");
                 fpAb.m_AssetPath = "ab";
                 fpAxB.m_AssetPath = "ax/b";
                 try
                 {
-                    Assert.False(Preset.FilterTakes("glob:\"a**/b\"", fpAb));
+                    Assert.True(Preset.FilterTakes("glob:\"a**/b\"", fpAb));
                     Assert.True(Preset.FilterTakes("glob:\"a**/b\"", fpAxB));
+                    Assert.True(Preset.FilterTakes("glob:\"Hero*\"", slashSub.transform));
+                    Assert.True(Preset.FilterTakes("glob:\"Sub/Hero*\"", slashSub.transform));
                 }
                 finally
                 {
+                    Object.DestroyImmediate(slashSub);
                     Object.DestroyImmediate(fpAxB);
                     Object.DestroyImmediate(fpAb);
                 }
@@ -504,20 +514,9 @@ Preset:
                     AssertUnsupported("-Hero", hero.transform);
                     AssertUnsupported("Hero|Sub", hero.transform);
                     AssertUnsupported("a=b", hero.transform);
-                    AssertUnsupported("glob:\"Parent/Child\"", hero.transform);
-                    AssertUnsupported("Sub Hero", multi.transform);
                     AssertUnsupported(".fp", fpSub);
                     AssertUnsupported("Hero.fp", fpSub);
                     AssertUnsupported("MyData.asset", assetSo);
-                    AssertUnsupported("glob:\"*.asset\"", assetSo);
-
-                    // Non-matching multi-word filter stays quiet when a token is absent.
-                    Stubs.Forget(notice);
-                    using (var logs = new LogCapture())
-                    {
-                        Assert.False(Preset.FilterTakes("Sub Hero", hero.transform));
-                        Assert.DoesNotContain(logs.Lines, line => line.Contains(notice));
-                    }
                 }
                 finally
                 {
@@ -538,6 +537,50 @@ Preset:
                 Object.DestroyImmediate(item1);
                 Object.DestroyImmediate(lower);
                 Object.DestroyImmediate(hero);
+            }
+        }
+
+        sealed class LifecyclePresetData : ScriptableObject
+        {
+            public int count = 4;
+            [NonSerialized] public int awakeCount = -1;
+            [NonSerialized] public int enableCount = -1;
+            void Awake() => awakeCount = count;
+            void OnEnable() => enableCount = count;
+        }
+
+        [Fact]
+        public void ObjectFactoryCreateInstanceScriptableAppliesDefaultPresetsBeforeAwakeAndOnEnable()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var proto = ScriptableObject.CreateInstance<LifecyclePresetData>();
+            proto.count = 11;
+            var preset = new Preset(proto);
+            var defaults = new List<(PresetType, List<DefaultPreset>)>
+            {
+                (new PresetType(proto), new List<DefaultPreset> { new DefaultPreset("", preset, true) }),
+            };
+            LifecyclePresetData made = null;
+            LifecyclePresetData runtime = null;
+            try
+            {
+                using var scope = Preset.DefaultsForTests(defaults);
+                made = ObjectFactory.CreateInstance<LifecyclePresetData>();
+                Assert.Equal(11, made.count);
+                Assert.Equal(11, made.awakeCount);
+                Assert.Equal(11, made.enableCount);
+
+                runtime = ScriptableObject.CreateInstance<LifecyclePresetData>();
+                Assert.Equal(4, runtime.count);
+                Assert.Equal(4, runtime.awakeCount);
+                Assert.Equal(4, runtime.enableCount);
+            }
+            finally
+            {
+                if (runtime != null) Object.DestroyImmediate(runtime);
+                if (made != null) Object.DestroyImmediate(made);
+                Object.DestroyImmediate(preset);
+                Object.DestroyImmediate(proto);
             }
         }
 

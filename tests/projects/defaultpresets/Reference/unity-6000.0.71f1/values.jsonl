@@ -10,17 +10,20 @@
 {"k": "edit.factory.activeAdd.beh", "v": "10|7.5|overlay|20|awake=not-awoken"}
 {"k": "edit.factory.activeAdd.events", "v": "PresetBehaviour:10|7.5|overlay|20|awake=not-awoken"}
 {"k": "edit.factory.scriptable", "v": "11|soverlay"}
+{"k": "edit.factory.scriptable.lifecycle", "v": "11|11|11"}
 {"k": "edit.factory.primitive.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
 {"k": "edit.runtime.transform", "v": "pos=(0,0,0) scale=(1,1,1)"}
 {"k": "edit.runtime.box", "v": "size=(1,1,1) center=(0,0,0) trigger=False"}
 {"k": "edit.runtime.beh", "v": "3|1.5|initial|7|awake=not-awoken"}
 {"k": "edit.runtime.scriptable", "v": "4|initial"}
+{"k": "edit.runtime.scriptable.lifecycle", "v": "4|4|4"}
 {"k": "edit.filter.comp.HeroUnit", "v": "[SphereEmpty,SphereGlobHero,SphereGlobStar2,SphereNameHero]"}
 {"k": "edit.filter.comp.heroLower", "v": "[SphereEmpty,SphereGlobLower,SphereNameHero]"}
 {"k": "edit.filter.comp.Item1", "v": "[SphereEmpty,SphereGlobQ]"}
 {"k": "edit.filter.comp.Item12", "v": "[SphereEmpty]"}
 {"k": "edit.filter.comp.My Hero Sub Item", "v": "[SphereEmpty,SphereNameHero,SphereNameMulti]"}
 {"k": "edit.filter.comp.Hero/Slash", "v": "[SphereEmpty,SphereGlobStar2,SphereNameHero]"}
+{"k": "edit.filter.comp.Sub/HeroUnit", "v": "[SphereEmpty,SphereGlobHero,SphereGlobStar2,SphereNameHero,SphereNameMulti,SphereGlobSubHero]"}
 {"k": "edit.filter.comp.Plain", "v": "[SphereEmpty]"}
 {"k": "edit.filter.asset.Assets/Textures/Hero.png", "v": "[TexBase,TexOverlay]"}
 {"k": "edit.filter.asset.Assets/Textures/Sub/Icon.png", "v": "[TexBase,TexSub]"}
@@ -28,14 +31,14 @@
 {"k": "edit.filter.asset.Assets/Other/Hero.png", "v": "[]"}
 {"k": "edit.filter.asset.Assets/Tunes/One.dp", "v": "[TuneBase,TuneOverlay]"}
 {"k": "edit.filter.asset.Assets/Tunes/Sub/Two.dp", "v": "[TuneBase,TuneSub]"}
-{"k": "edit.filter.asset.Assets/Filters/Hero.fp", "v": "[FpExt,FpQ,FpNameHero,FpCompound]"}
-{"k": "edit.filter.asset.Assets/Filters/Sub/HeroChild.fp", "v": "[FpExt,FpNameHero,FpCompound,FpSubStar]"}
-{"k": "edit.filter.asset.Assets/Filters/Sub/Icon.fp", "v": "[FpExt,FpSubStar]"}
-{"k": "edit.filter.asset.Assets/Filters/Other/Hero.fp", "v": "[FpExt,FpNameHero,FpCompound]"}
+{"k": "edit.filter.asset.Assets/Filters/Hero.fp", "v": "[FpExt,FpQ,FpNameHero,FpCompound,FpRelFilters]"}
+{"k": "edit.filter.asset.Assets/Filters/Sub/HeroChild.fp", "v": "[FpExt,FpNameHero,FpCompound,FpSubStar,FpRelSub,FpRelFilters,FpMidDstar]"}
+{"k": "edit.filter.asset.Assets/Filters/Sub/Icon.fp", "v": "[FpExt,FpSubStar,FpRelSub,FpRelFilters,FpMidDstar]"}
+{"k": "edit.filter.asset.Assets/Filters/Other/Hero.fp", "v": "[FpExt,FpNameHero,FpCompound,FpRelFilters]"}
 {"k": "edit.filter.so.memUnnamed", "v": "[ScriptableBase,ScriptableOverlay]"}
 {"k": "edit.filter.so.memNamed", "v": "[ScriptableBase,ScriptableOverlay,ScriptableGlobMy,ScriptableNameMy]"}
-{"k": "edit.filter.so.myAsset", "v": "[ScriptableBase,ScriptableOverlay,ScriptableGlobMy,ScriptableGlobPath,ScriptableNameMy]"}
-{"k": "edit.filter.so.otherAsset", "v": "[ScriptableBase,ScriptableOverlay,ScriptableGlobPath]"}
+{"k": "edit.filter.so.myAsset", "v": "[ScriptableBase,ScriptableOverlay,ScriptableGlobMy,ScriptableGlobPath,ScriptableNameMy,ScriptableGlobRelData,ScriptableGlobFileExt]"}
+{"k": "edit.filter.so.otherAsset", "v": "[ScriptableBase,ScriptableOverlay,ScriptableGlobPath,ScriptableGlobRelData]"}
 {"k": "edit.import.existing.tex", "v": "imp(r=False,m=True,f=Bilinear,ppu=100) meta(r=0,m=1,f=1,ppu=100)"}
 {"k": "edit.import.existing.tune", "v": "imp(scale=2,tag=initial) asset=dp:2:initial meta(scale=2,tag=initial)"}
 {"k": "edit.import.startup.tex", "v": "imp(r=True,m=True,f=Trilinear,ppu=32) meta(r=1,m=1,f=2,ppu=32)"}
@@ -67,9 +70,11 @@
 {"k": "play.factory.activeAdd.beh", "v": "10|7.5|overlay|20|awake=10|7.5|overlay|20"}
 {"k": "play.factory.activeAdd.events", "v": "PresetBehaviour:10|7.5|overlay|20|awake=10|7.5|overlay|20"}
 {"k": "play.factory.scriptable", "v": "11|soverlay"}
+{"k": "play.factory.scriptable.lifecycle", "v": "11|11|11"}
 {"k": "play.factory.primitive.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
 {"k": "play.runtime.transform", "v": "pos=(0,0,0) scale=(1,1,1)"}
 {"k": "play.runtime.box", "v": "size=(1,1,1) center=(0,0,0) trigger=False"}
 {"k": "play.runtime.beh", "v": "3|1.5|initial|7|awake=3|1.5|initial|7"}
 {"k": "play.runtime.scriptable", "v": "4|initial"}
+{"k": "play.runtime.scriptable.lifecycle", "v": "4|4|4"}
 {"k": "complete", "v": true}
