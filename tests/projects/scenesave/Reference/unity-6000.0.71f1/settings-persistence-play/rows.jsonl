@@ -1,0 +1,26 @@
+{"key": "play.init.vcs", "value": "Visible Meta Files"}
+{"key": "play.init.epmEnabled", "value": false}
+{"key": "play.init.epmOptions", "value": 0}
+{"key": "play.init.forceUnload", "value": true}
+{"key": "play.init.runInBg", "value": true}
+{"key": "play.init.appRunInBg", "value": true}
+{"key": "play.init.w", "value": 1920}
+{"key": "play.init.h", "value": 1080}
+{"key": "play.init.unsafe", "value": false}
+{"key": "play.init.strip", "value": true}
+{"key": "play.init.vcsHash", "value": "e199cdfa6a8f2bf33cfd47e549198f13e3eb2a5099e908fdb4e0f14d939ccc6b"}
+{"key": "play.init.editorHash", "value": "06753c21648950aee0013b70f79a9035ac52aec6204d44cc2ac55a84034ad9ca"}
+{"key": "play.init.playerHash", "value": "fc658c9643c1ee2d028312acc71dee3ad2e067aa0b47aa80358bb1b718d59b82"}
+{"key": "play.after.vcs", "value": "Hidden Meta Files"}
+{"key": "play.after.epmEnabled", "value": true}
+{"key": "play.after.epmOptions", "value": 1}
+{"key": "play.after.forceUnload", "value": false}
+{"key": "play.after.runInBg", "value": false}
+{"key": "play.after.appRunInBg", "value": false}
+{"key": "play.after.w", "value": 1280}
+{"key": "play.after.h", "value": 720}
+{"key": "play.after.unsafe", "value": true}
+{"key": "play.after.strip", "value": false}
+{"key": "play.after.vcsHash", "value": "e199cdfa6a8f2bf33cfd47e549198f13e3eb2a5099e908fdb4e0f14d939ccc6b"}
+{"key": "play.after.editorHash", "value": "06753c21648950aee0013b70f79a9035ac52aec6204d44cc2ac55a84034ad9ca"}
+{"key": "play.after.playerHash", "value": "fc658c9643c1ee2d028312acc71dee3ad2e067aa0b47aa80358bb1b718d59b82"}

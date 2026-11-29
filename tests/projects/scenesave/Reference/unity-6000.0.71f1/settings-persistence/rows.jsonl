@@ -1,0 +1,104 @@
+{"key": "vcs.init.mode", "value": "Visible Meta Files"}
+{"key": "vcs.init.ext", "value": "Visible Meta Files"}
+{"key": "vcs.init.file", "value": "e199cdfa6a8f2bf33cfd47e549198f13e3eb2a5099e908fdb4e0f14d939ccc6b"}
+{"key": "vcs.hidden.mode", "value": "Hidden Meta Files"}
+{"key": "vcs.hidden.ext", "value": "Hidden Meta Files"}
+{"key": "vcs.hidden.beforeSave", "value": "e199cdfa6a8f2bf33cfd47e549198f13e3eb2a5099e908fdb4e0f14d939ccc6b"}
+{"key": "vcs.hidden.file", "value": "4439f1197ea2e3eae9eb4c8e2d553660e32a25c96019031c57dc8b7fd15dc70b"}
+{"key": "vcs.ext.mode", "value": "Visible Meta Files"}
+{"key": "vcs.ext.ext", "value": "Visible Meta Files"}
+{"key": "vcs.ext.beforeSave", "value": "4439f1197ea2e3eae9eb4c8e2d553660e32a25c96019031c57dc8b7fd15dc70b"}
+{"key": "vcs.ext.file", "value": "e199cdfa6a8f2bf33cfd47e549198f13e3eb2a5099e908fdb4e0f14d939ccc6b"}
+{"key": "vcs.edge.generic.set", "value": "ok"}
+{"key": "vcs.edge.generic.mode", "value": "Visible Meta Files"}
+{"key": "vcs.edge.generic.ext", "value": "Visible Meta Files"}
+{"key": "vcs.edge.generic.logs", "value": ""}
+{"key": "vcs.edge.empty.set", "value": "ok"}
+{"key": "vcs.edge.empty.mode", "value": "Visible Meta Files"}
+{"key": "vcs.edge.empty.ext", "value": "Visible Meta Files"}
+{"key": "vcs.edge.empty.logs", "value": ""}
+{"key": "vcs.edge.null.set", "value": "ok"}
+{"key": "vcs.edge.null.mode", "value": "Visible Meta Files"}
+{"key": "vcs.edge.null.ext", "value": "Visible Meta Files"}
+{"key": "vcs.edge.null.logs", "value": ""}
+{"key": "vcs.edge.unknown.set", "value": "ok"}
+{"key": "vcs.edge.unknown.mode", "value": "Visible Meta Files"}
+{"key": "vcs.edge.unknown.ext", "value": "Visible Meta Files"}
+{"key": "vcs.edge.unknown.logs", "value": ""}
+{"key": "vcs.edge.lowerHidden.set", "value": "ok"}
+{"key": "vcs.edge.lowerHidden.mode", "value": "Visible Meta Files"}
+{"key": "vcs.edge.lowerHidden.ext", "value": "Visible Meta Files"}
+{"key": "vcs.edge.lowerHidden.logs", "value": ""}
+{"key": "vcs.edge.autoDetect.set", "value": "ok"}
+{"key": "vcs.edge.autoDetect.mode", "value": "Visible Meta Files"}
+{"key": "vcs.edge.autoDetect.ext", "value": "Visible Meta Files"}
+{"key": "vcs.edge.autoDetect.logs", "value": ""}
+{"key": "vcs.edge.plastic.set", "value": "ok"}
+{"key": "vcs.edge.plastic.mode", "value": "Visible Meta Files"}
+{"key": "vcs.edge.plastic.ext", "value": "Visible Meta Files"}
+{"key": "vcs.edge.plastic.logs", "value": ""}
+{"key": "vcs.edge.uvc.set", "value": "ok"}
+{"key": "vcs.edge.uvc.mode", "value": "Visible Meta Files"}
+{"key": "vcs.edge.uvc.ext", "value": "Visible Meta Files"}
+{"key": "vcs.edge.uvc.logs", "value": ""}
+{"key": "vcs.edge.perforce.set", "value": "ok"}
+{"key": "vcs.edge.perforce.mode", "value": "Perforce"}
+{"key": "vcs.edge.perforce.ext", "value": "Perforce"}
+{"key": "vcs.edge.perforce.logs", "value": ""}
+{"key": "vcs.so.applied", "value": true}
+{"key": "vcs.so.mode", "value": "Visible Meta Files"}
+{"key": "es.init.epmEnabled", "value": false}
+{"key": "es.init.epmOptions", "value": 0}
+{"key": "es.init.forceUnload", "value": true}
+{"key": "es.init.file", "value": "06753c21648950aee0013b70f79a9035ac52aec6204d44cc2ac55a84034ad9ca"}
+{"key": "es.set.epmEnabled", "value": true}
+{"key": "es.set.epmOptions", "value": 3}
+{"key": "es.set.forceUnload", "value": false}
+{"key": "es.set.beforeSave", "value": "06753c21648950aee0013b70f79a9035ac52aec6204d44cc2ac55a84034ad9ca"}
+{"key": "es.saved.file", "value": "f5c006f9572c6731897d269dc42fca151c882ec5ae53fa857c739f3a0a53c734"}
+{"key": "es.epmOff.enabled", "value": false}
+{"key": "es.epmOff.options", "value": 0}
+{"key": "es.epmOff.file", "value": "d0efa33560498010a52a5135f97fad7bb5820b31c195150a875a228a2f4c0de8"}
+{"key": "es.epmOn.enabled", "value": true}
+{"key": "es.epmOn.options", "value": 3}
+{"key": "es.epmOn.file", "value": "f5c006f9572c6731897d269dc42fca151c882ec5ae53fa857c739f3a0a53c734"}
+{"key": "es.epmNone.enabled", "value": false}
+{"key": "es.epmNone.options", "value": 0}
+{"key": "es.epmNone.file", "value": "d0efa33560498010a52a5135f97fad7bb5820b31c195150a875a228a2f4c0de8"}
+{"key": "es.soOff.applied", "value": true}
+{"key": "es.soOff.enabled", "value": true}
+{"key": "es.soOff.options", "value": 2}
+{"key": "es.so.applied", "value": true}
+{"key": "es.so.epmEnabled", "value": true}
+{"key": "es.so.epmOptions", "value": 1}
+{"key": "es.so.forceUnload", "value": true}
+{"key": "es.epmOnFrom1.enabled", "value": true}
+{"key": "es.epmOnFrom1.options", "value": 1}
+{"key": "ps.init.runInBg", "value": false}
+{"key": "ps.init.appRunInBg", "value": false}
+{"key": "ps.init.w", "value": 1920}
+{"key": "ps.init.h", "value": 1080}
+{"key": "ps.init.unsafe", "value": false}
+{"key": "ps.init.strip", "value": true}
+{"key": "ps.init.file", "value": "fc658c9643c1ee2d028312acc71dee3ad2e067aa0b47aa80358bb1b718d59b82"}
+{"key": "ps.set.runInBg", "value": true}
+{"key": "ps.set.appRunInBg", "value": true}
+{"key": "ps.set.w", "value": 1280}
+{"key": "ps.set.h", "value": 720}
+{"key": "ps.set.unsafe", "value": true}
+{"key": "ps.set.strip", "value": false}
+{"key": "ps.set.beforeSave", "value": "fc658c9643c1ee2d028312acc71dee3ad2e067aa0b47aa80358bb1b718d59b82"}
+{"key": "ps.saved.file", "value": "5d3855ec53cc79f245b2e855e3b3b220c0cc2343540a4fb490cdcc2c78ec5af6"}
+{"key": "ps.edge.w0", "value": 0}
+{"key": "ps.edge.wNeg", "value": -10}
+{"key": "ps.edge.h0", "value": 0}
+{"key": "ps.edge.hNeg", "value": -10}
+{"key": "ps.so.applied", "value": true}
+{"key": "ps.so.runInBg", "value": false}
+{"key": "ps.so.w", "value": 800}
+{"key": "ps.so.h", "value": 600}
+{"key": "ps.so.unsafe", "value": false}
+{"key": "ps.so.strip", "value": true}
+{"key": "ps.appSet.runInBg", "value": true}
+{"key": "ps.appSet.appRunInBg", "value": true}
+{"key": "ps.appSet.file", "value": "d11442f8a9c6cad1e29018ba4b52c8f3fa90b695b70e41f15d3ae4f64e7fc0a6"}

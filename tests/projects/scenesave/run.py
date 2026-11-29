@@ -11,7 +11,8 @@ Cases: `edit` (Edit Mode SaveEditTests), `play-nosave` and `play-save` (Play Mod
 NoSave and Save, each alone), `prefab-api` (Edit Mode PrefabApiTests), `prefab-writes` (Edit Mode
 PrefabWriteTests), `create-assets` (Edit Mode CreateAssetTests), `engine-assets` (Edit Mode
 EngineAssetTests), `prefab-nested` (Edit Mode NestedPrefabTests), `settings-writes` (Edit Mode
-SettingsWriteTests), `build-identity` and `build-identity-defaults` (Edit Mode BuildIdentityTests), `mesh-bounds` (Edit Mode
+SettingsWriteTests), `settings-persistence` (Edit Mode SettingsPersistenceTests),
+`settings-persistence-play` (Play Mode SettingsPersistencePlayTests), `build-identity` and `build-identity-defaults` (Edit Mode BuildIdentityTests), `mesh-bounds` (Edit Mode
 MeshBoundsTests), `native-saves` (Edit Mode NativeSaveTests), `clip-assets` (Edit Mode ClipAssetTests), `controller-assets` (Edit Mode
 ControllerAssetTests), `controller-additions` (Edit Mode ControllerAdditionTests), `modification-timing` (Edit Mode ModificationTimingTests), `scene-api-rest`
 (Edit Mode SceneApiRestTests), `build-scenes` (Edit Mode BuildSceneTests), `generic-refs` (Edit Mode GenericRefTests),
@@ -46,6 +47,8 @@ CASES = {
     'engine-assets': ('EditMode', 'EngineAssetTests.EngineAssets'),
     'prefab-nested': ('EditMode', 'NestedPrefabTests.NestedPrefabs'),
     'settings-writes': ('EditMode', 'SettingsWriteTests.SettingsWrites'),
+    'settings-persistence': ('EditMode', 'SettingsPersistenceTests.SettingsPersistence'),
+    'settings-persistence-play': ('PlayMode', 'SettingsPersistencePlayTests.SettingsPersistencePlay'),
     'build-identity': ('EditMode', 'BuildIdentityTests.Persist'),
     'build-identity-defaults': ('EditMode', 'BuildIdentityTests.DefaultsAndPunctuation'),
     'mesh-bounds': ('EditMode', 'MeshBoundsTests.MeshBounds'),

@@ -1,0 +1,10 @@
+{
+  "case": "settings-persistence",
+  "exit": 0,
+  "changed": [
+    "ProjectSettings/EditorSettings.asset",
+    "ProjectSettings/ProjectSettings.asset",
+    "ProjectSettings/VersionControlSettings.asset"
+  ],
+  "removed": []
+}
