@@ -678,6 +678,8 @@ namespace UnityEngine
             get { MainThreadCheck.Check("get_renderQueue"); return Inherited().m_CustomRenderQueue >= 0 ? m_CustomRenderQueue : m_Shader != null ? m_Shader.renderQueue : 2000; }
             set
             { MainThreadCheck.Check("set_renderQueue");
+                Inherit();
+                if (m_CustomRenderQueue == value) return;
                 m_CustomRenderQueue = value;
                 if (m_Parent != null)
                 {
@@ -2051,26 +2053,45 @@ namespace UnityEngine
                     || OwnSerialized != other.OwnSerialized || LockedSerialized != other.LockedSerialized
                     || InheritQueue != other.InheritQueue || InheritFlags != other.InheritFlags || InheritKeywords != other.InheritKeywords)
                     return false;
-                if ((DisabledPasses == null) != (other.DisabledPasses == null)
-                    || (DisabledPasses != null && !DisabledPasses.SequenceEquals(other.DisabledPasses)))
+                if (!DisabledPassesEqual(DisabledPasses, other.DisabledPasses))
                     return false;
                 if ((Sheet == null) != (other.Sheet == null) || (Sheet != null && !Sheet.SameAs(other.Sheet)))
                     return false;
                 return DictEqual(Floats, other.Floats) && DictEqual(Ints, other.Ints) && DictEqual(Vectors, other.Vectors)
                     && DictEqual(Matrices, other.Matrices) && DictEqual(Textures, other.Textures) && DictEqual(Tags, other.Tags)
                     && DictEqual(Buffers, other.Buffers) && ArraysEqual(Arrays, other.Arrays)
-                    && NullableDictEqual(ValidatedFloats, other.ValidatedFloats)
+                    && EmptyOrDictEqual(ValidatedFloats, other.ValidatedFloats)
                     && SetEqual(Keywords, other.Keywords) && ListEqual(KeywordExtras, other.KeywordExtras)
-                    && SetEqual(Own, other.Own) && SetEqual(Locked, other.Locked)
+                    && SetEqual(Own, other.Own) && EmptyOrSetEqual(Locked, other.Locked)
                     && SetEqual(ScriptSet, other.ScriptSet) && SetEqual(RawBindings, other.RawBindings)
                     && SetEqual(VectorsAfterTexture, other.VectorsAfterTexture) && SetEqual(TextureNames, other.TextureNames);
             }
 
-            static bool NullableDictEqual<TK, TV>(Dictionary<TK, TV> a, Dictionary<TK, TV> b)
+            static bool DisabledPassesEqual(DisabledPassList a, DisabledPassList b)
             {
-                if (a == null && b == null) return true;
-                if (a == null || b == null) return false;
+                bool aEmpty = a == null || a.Count == 0;
+                bool bEmpty = b == null || b.Count == 0;
+                if (aEmpty && bEmpty) return true;
+                if (aEmpty || bEmpty) return false;
+                return a.SequenceEquals(b);
+            }
+
+            static bool EmptyOrDictEqual<TK, TV>(Dictionary<TK, TV> a, Dictionary<TK, TV> b)
+            {
+                bool aEmpty = a == null || a.Count == 0;
+                bool bEmpty = b == null || b.Count == 0;
+                if (aEmpty && bEmpty) return true;
+                if (aEmpty || bEmpty) return false;
                 return DictEqual(a, b);
+            }
+
+            static bool EmptyOrSetEqual<T>(HashSet<T> a, HashSet<T> b)
+            {
+                bool aEmpty = a == null || a.Count == 0;
+                bool bEmpty = b == null || b.Count == 0;
+                if (aEmpty && bEmpty) return true;
+                if (aEmpty || bEmpty || a.Count != b.Count) return false;
+                return a.SetEquals(b);
             }
 
             static bool DictEqual<TK, TV>(Dictionary<TK, TV> a, Dictionary<TK, TV> b)
