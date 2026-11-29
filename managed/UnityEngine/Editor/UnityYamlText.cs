@@ -228,7 +228,7 @@ namespace Unbound.Runtime
                 if (line.Indent != 0 || !TryTagManagerHeader(line.Text, out int classId, out long fileId) || classId != 78)
                     continue;
                 while (at < lines.Count && (lines[at].Text.Length == 0 || lines[at].Text.StartsWith('#'))) at++;
-                if (at < lines.Count && lines[at].Indent == 0 && lines[at].Text == "TagManager:")
+                if (at < lines.Count && lines[at].Indent == 0 && lines[at].Text.AsSpan().TrimEnd(" \t").SequenceEqual("TagManager:"))
                     docs.Add(ReadDocument(line.Text, lines, ref at, true));
                 else
                     docs.Add(new YTextDocument { Header = line.Text, ClassId = classId, FileId = fileId, ClassName = "TagManager", Body = YText.Map() });
@@ -244,7 +244,8 @@ namespace Unbound.Runtime
             if (at < lines.Count && (!tagManagerScalars || !DocumentMarker(lines[at])))
             {
                 var first = lines[at++];
-                doc.ClassName = first.Text.EndsWith(":", StringComparison.Ordinal) ? first.Text.Substring(0, first.Text.Length - 1) : first.Text;
+                var classLine = tagManagerScalars ? first.Text.TrimEnd(' ', '\t') : first.Text;
+                doc.ClassName = classLine.EndsWith(':') ? classLine[..^1] : classLine;
                 if (at < lines.Count && (!tagManagerScalars || lines[at].Indent > first.Indent))
                     doc.Body = ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars);
             }
@@ -416,44 +417,112 @@ namespace Unbound.Runtime
                 return;
             }
             var raw = text.Substring(colon + 2);
-            var names = tagManagerScalars && key is ("tags" or "layers" or "m_RenderingLayers") ? TagManagerFlowNames(raw) : null;
-            var value = names ?? ReadValue(raw, lines, ref at, indent, tagManagerScalars, out _);
+            var flow = tagManagerScalars && key is ("tags" or "layers" or "m_SortingLayers" or "m_RenderingLayers")
+                ? ReadTagManagerFlowList(raw, lines, ref at, indent, maps: key == "m_SortingLayers")
+                : null;
+            var value = flow ?? ReadValue(raw, lines, ref at, indent, tagManagerScalars, out _);
             map.Add(key, value);
             Continuations(value, lines, ref at, indent, tagManagerScalars);
         }
 
-        static YText TagManagerFlowNames(string raw)
+        static YText ReadTagManagerFlowList(string raw, List<Line> lines, ref int at, int indent, bool maps)
         {
-            if (raw.Length < 2 || raw[0] != '[' || raw[^1] != ']') return null;
-            var list = YText.Seq(flow: true);
-            int end = raw.Length - 1;
-            int at = 1;
-            while (at < end)
+            if (!raw.AsSpan().TrimStart(" \t").StartsWith("[")) return null;
+            int next = at;
+            while (true)
             {
-                while (at < end && raw[at] is ' ' or '\t') at++;
-                if (at == end) break;
-                bool quoted = raw[at] is '\'' or '"';
-                int comma;
-                if (quoted)
+                var list = ParseTagManagerFlowList(raw, maps);
+                if (list != null)
                 {
-                    int closing = ClosingQuote(raw, at + 1, raw[at]);
-                    if (closing < 0) return null;
-                    comma = closing + 1;
-                    while (comma < end && raw[comma] is ' ' or '\t') comma++;
-                    if (comma < end && raw[comma] != ',') return null;
+                    at = next;
+                    return list;
                 }
-                else
-                {
-                    comma = raw.IndexOf(',', at, end - at);
-                    if (comma < 0) comma = end;
-                    if (raw.AsSpan(at, comma - at).IndexOfAny("[]{}") >= 0) return null;
-                }
-                var item = YText.Scalar(raw.AsSpan(at, comma - at).TrimEnd(" \t").ToString());
-                item.TagManagerQuote = quoted;
-                list.Items.Add(item);
-                at = comma + 1;
+                if (next >= lines.Count || lines[next].Indent < indent ||
+                    (lines[next].Indent == indent && !lines[next].Text.AsSpan().TrimStart(" \t").StartsWith("]")))
+                    return null;
+                var continuation = lines[next++];
+                raw += new string('\n', continuation.EmptyLinesBefore + 1)
+                    + new string(' ', continuation.Indent) + continuation.Text;
             }
-            return list;
+        }
+
+        static YText ParseTagManagerFlowList(string raw, bool maps)
+        {
+            int at = 0;
+            if (!TakeFlowDelimiter(raw, ref at, '[')) return null;
+            var list = YText.Seq(flow: true);
+            while (!TakeFlowDelimiter(raw, ref at, ']'))
+            {
+                var item = maps ? ReadTagManagerFlowMap(raw, ref at) : ReadTagManagerFlowScalar(raw, ref at);
+                if (item == null) return null;
+                list.Items.Add(item);
+                if (!TakeFlowDelimiter(raw, ref at, ','))
+                {
+                    if (!TakeFlowDelimiter(raw, ref at, ']')) return null;
+                    break;
+                }
+            }
+            SkipFlowSpace(raw, ref at);
+            return at == raw.Length ? list : null;
+        }
+
+        static YText ReadTagManagerFlowMap(string raw, ref int at)
+        {
+            if (!TakeFlowDelimiter(raw, ref at, '{')) return null;
+            var map = YText.Map();
+            while (!TakeFlowDelimiter(raw, ref at, '}'))
+            {
+                var key = ReadTagManagerFlowScalar(raw, ref at, key: true);
+                if (key == null || !TakeFlowDelimiter(raw, ref at, ':')) return null;
+                var value = ReadTagManagerFlowScalar(raw, ref at);
+                if (value == null) return null;
+                map.Add(key.Text, value);
+                if (!TakeFlowDelimiter(raw, ref at, ','))
+                {
+                    if (!TakeFlowDelimiter(raw, ref at, '}')) return null;
+                    break;
+                }
+            }
+            return map;
+        }
+
+        static YText ReadTagManagerFlowScalar(string raw, ref int at, bool key = false)
+        {
+            SkipFlowSpace(raw, ref at);
+            int start = at;
+            if (at == raw.Length) return null;
+            bool quoted = raw[at] is '\'' or '"';
+            if (quoted)
+            {
+                int closing = ClosingQuote(raw, at + 1, raw[at]);
+                if (closing < 0) return null;
+                at = closing + 1;
+            }
+            else
+            {
+                while (at < raw.Length && raw[at] is not (',' or ']' or '}') && (!key || raw[at] != ':'))
+                {
+                    if (raw[at] is '[' or '{') return null;
+                    at++;
+                }
+                if (at == start) return null;
+            }
+            var scalar = YText.Scalar(raw.AsSpan(start, at - start).TrimEnd(" \t\r\n").ToString());
+            scalar.TagManagerQuote = quoted;
+            return scalar;
+        }
+
+        static bool TakeFlowDelimiter(string raw, ref int at, char delimiter)
+        {
+            SkipFlowSpace(raw, ref at);
+            if (at == raw.Length || raw[at] != delimiter) return false;
+            at++;
+            return true;
+        }
+
+        static void SkipFlowSpace(string raw, ref int at)
+        {
+            while (at < raw.Length && raw[at] is ' ' or '\t' or '\r' or '\n') at++;
         }
 
         /// <summary>Lines further in than <paramref name="indent"/> that are no entry: a multi-line
@@ -500,7 +569,12 @@ namespace Unbound.Runtime
                 seq.Items.Add(value);
                 while (tail != null && tail[0] is '\'' or '"')
                     seq.Items.Add(ReadValue(tail, lines, ref at, indent, tagManagerScalars, out tail));
-                if (tail != null) seq.Items.Add(YText.Scalar(tail.TrimEnd(' ', '\t')));
+                if (tail != null)
+                {
+                    var continued = YText.Scalar(tail.TrimEnd(' ', '\t'));
+                    Continuations(continued, lines, ref at, indent, tagManagerScalars);
+                    seq.Items.Add(continued);
+                }
                 Continuations(value, lines, ref at, indent, tagManagerScalars);
             }
             return seq;

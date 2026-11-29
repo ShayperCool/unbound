@@ -260,6 +260,20 @@ fn tag_manager_quoted_items_preserve_padding_and_read_the_remaining_text() {
 }
 
 #[test]
+fn tag_manager_continues_the_plain_item_after_a_quote() {
+    let text =
+        "--- !u!78 &1\nTagManager:  \n  tags:\n  - \"Ordinary\" Second\n    Tail\n  - Following\n";
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let tags = documents[0].body.get("tags").unwrap().as_seq().unwrap();
+    assert_eq!(
+        tags.iter()
+            .map(|tag| tag.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Ordinary", "Second Tail", "Following"]
+    );
+}
+
+#[test]
 fn reads_multiline_double_quoted_and_blank_lines() {
     let text = "a: \"first\n  second\n\n  third\"\nb: 'x\n\n  y'\nc: |\n  line1\n  line2\nd: 1\n";
     let value = parse_value(text).unwrap();
