@@ -142,6 +142,7 @@ namespace UnityEngine.UIElements
             var type = evt.type;
             if (type != EventType.Layout) ApplyFocusEvents();
             bool exited = false;
+            UIElementsUtility.PushContainer(this);
             try
             {
                 handler();
@@ -155,6 +156,7 @@ namespace UnityEngine.UIElements
             }
             finally
             {
+                UIElementsUtility.PopContainer(this);
                 if (evt.type != EventType.Layout && canAffectFocus)
                 {
                     SyncPanelFocus(type);

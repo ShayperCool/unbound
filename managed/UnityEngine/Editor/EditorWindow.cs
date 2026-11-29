@@ -33,6 +33,8 @@ namespace UnityEditor
         bool m_ShownAsFocusedInspector;
         VisualElement m_UIRootElement;
         Panel m_Panel;
+        [HideInInspector] internal int m_AntiAliasing = 1;
+        [HideInInspector] internal bool m_ResetPanelRenderingOnAssetChange = true;
 
         // Creation-time values recorded by defaultstate on 6000.0.71f1.
         const float DefaultWindowWidth = 320f, DefaultWindowHeight = 550f, DefaultMinimumSize = 50f;
