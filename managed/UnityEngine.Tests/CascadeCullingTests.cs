@@ -260,5 +260,47 @@ namespace UnityEngine.Tests
             var corner = Matrix4x4.Inverse(m_Camera.projectionMatrix) * new Vector4(1f, 1f, 1f, 1f);
             Assert.Equal(-1000.07f, corner.z / corner.w, 1);
         }
+
+        /// <summary>Matches the Unity 6000.0.71f1 Editor's directional cascade spheres recorded in
+        /// tests/projects/lighting (`shadow_globals_hard1.txt` and `shadow_globals.txt`), where
+        /// single-precision inverse-projection frustum corners cancel the share's inverse-projection
+        /// scale error down to 1e-6 (previously ~7e-5 with analytical far-plane spheres).</summary>
+        [Fact]
+        public void NonConservativeSliceSphereMatchesLightingGlobalsToSinglePrecision()
+        {
+            m_Object.transform.position = new Vector3(0f, 2.2f, -4.5f);
+            m_Object.transform.LookAt(new Vector3(0f, 0.3f, 0.3f));
+            m_Camera.fieldOfView = 45f;
+            m_Camera.aspect = 200f / 150f;
+            m_Camera.nearClipPlane = 0.3f;
+            m_Camera.farClipPlane = 1000f;
+            var lightToWorld = Matrix4x4.Rotate(Quaternion.Euler(50f, -30f, 0f));
+
+            // Single cascade (shadow_globals_hard1.txt line 18: (0, -28.9543915, 74.2058258), r^2 = 7114.548).
+            Assert.True(CullingResults.DirectionalShadowSlice(m_Camera, lightToWorld, 0, 1, new Vector3(1f, 0f, 0f),
+                512, 150f, out _, out _, out var single, out _));
+            Assert.InRange(Math.Abs(single.x), 0f, 1e-4f);
+            Assert.InRange(Math.Abs(single.y - (-28.9543915f)), 0f, 1e-4f);
+            Assert.InRange(Math.Abs(single.z - 74.2058258f), 0f, 1e-4f);
+            Assert.InRange(Math.Abs(single.w * single.w - 7114.548f) / 7114.548f, 0f, 5e-6f);
+
+            // Four cascades (shadow_globals.txt lines 18-21: r^2 = 33.18149, 254.590927, 1365.37585, 6232.15527).
+            var ratios = new Vector3(1f / 15f, 0.2f, 7f / 15f);
+            float[] expectedR2 = { 33.18149f, 254.590927f, 1365.37585f, 6232.15527f };
+            for (int c = 0; c < 4; c++)
+            {
+                Assert.True(CullingResults.DirectionalShadowSlice(m_Camera, lightToWorld, c, 4, ratios,
+                    256, 150f, out _, out _, out var sphere, out _));
+                Assert.InRange(Math.Abs(sphere.w * sphere.w - expectedR2[c]) / expectedR2[c], 0f, 5e-6f);
+            }
+        }
+
+        [Fact]
+        public void DegenerateZeroDepthSliceFallsBackToFiniteBoundingSphere()
+        {
+            var sphere = CullingResults.SliceSphere(m_Camera, 0.5f, 0.5f, 0.1f);
+            Assert.True(float.IsFinite(sphere.x) && float.IsFinite(sphere.y) && float.IsFinite(sphere.z) && float.IsFinite(sphere.w));
+            Assert.True(sphere.w > 0f);
+        }
     }
 }
