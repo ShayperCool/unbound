@@ -447,7 +447,7 @@ Preset:
                 Assert.True(Preset.FilterTakes("Hero Sub", multi.transform));
                 Assert.False(Preset.FilterTakes("Hero Sub", hero.transform));
 
-                // AssetImporter filters (**/ zero-or-more dirs, filename glob without /, literal {}, plain name without dir)
+                // AssetImporter filters (**/ zero-or-more dirs, filename glob without /, plain name without dir)
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texRoot));
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texSub));
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texDeep));
@@ -456,7 +456,6 @@ Preset:
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/Sub/**\"", texSub));
                 Assert.True(Preset.FilterTakes("glob:\"*.fp\"", fpSub));
                 Assert.False(Preset.FilterTakes("glob:\"assets/filters/**/*.fp\"", fpSub));
-                Assert.False(Preset.FilterTakes("glob:\"Assets/Filters/**/*.{fp|FP}\"", fpSub));
                 Assert.True(Preset.FilterTakes("glob:\"Assets/Filters/**\" Hero", fpSub));
                 Assert.False(Preset.FilterTakes("Assets/Filters/Sub", fpSub));
 
@@ -498,6 +497,10 @@ Preset:
 
                     AssertUnsupported("glob:\"Assets/Textures/file-[0-9]1.png\"", texRoot);
                     AssertUnsupported("glob:\"(Assets/Textures/Hero.png|Assets/Textures/Sub/Icon.png)\"", texRoot);
+                    AssertUnsupported("glob:\"Assets/Filters/**/*.{fp|FP}\"", fpSub);
+                    AssertUnsupported("glob:\"Assets/**/*.{png,jpg}\"", texRoot);
+                    AssertUnsupported("Hero*", hero.transform);
+                    AssertUnsupported("Item?", item1.transform);
                     AssertUnsupported("-Hero", hero.transform);
                     AssertUnsupported("Hero|Sub", hero.transform);
                     AssertUnsupported("a=b", hero.transform);
@@ -793,6 +796,28 @@ Preset:
                 Assert.True(texPreset.DataEquals(texDst));
 
                 // Real Unity 6000.0.71f1 Editor-authored TexBase.preset YAML applies cleanly and satisfies DataEquals.
+                // Also verify live TextureImporter userData and mixed-case AssetBundle fields stay in sync with
+                // SerializedObject / CaptureProperties / ApplyTo / DataEquals.
+                texSrc.userData = "tex-user-data";
+                texSrc.SetBundleFields("MyTexBundle", "HD");
+                var texCommonPreset = new Preset(texSrc);
+                try
+                {
+                    Assert.Contains(texCommonPreset.PropertyModifications, m => m.propertyPath == "m_UserData" && m.value == "tex-user-data");
+                    Assert.Contains(texCommonPreset.PropertyModifications, m => m.propertyPath == "m_AssetBundleName" && m.value == "mytexbundle");
+                    Assert.Contains(texCommonPreset.PropertyModifications, m => m.propertyPath == "m_AssetBundleVariant" && m.value == "hd");
+                    Assert.True(texCommonPreset.ApplyTo(texDst));
+                    Assert.Equal("tex-user-data", texDst.userData);
+                    Assert.Equal("mytexbundle", texDst.assetBundleName);
+                    Assert.Equal("hd", texDst.assetBundleVariant);
+                    Assert.True(texCommonPreset.DataEquals(texDst));
+                    texDst.userData = "other";
+                    Assert.False(texCommonPreset.DataEquals(texDst));
+                    texDst.userData = "tex-user-data";
+                    Assert.True(texCommonPreset.DataEquals(texDst));
+                }
+                finally { Object.DestroyImmediate(texCommonPreset); }
+
                 string repoDir = AppContext.BaseDirectory;
                 while (repoDir != null && !System.IO.File.Exists(System.IO.Path.Combine(repoDir, "tests/projects/defaultpresets/Assets/Presets/TexBase.preset")))
                     repoDir = System.IO.Path.GetDirectoryName(repoDir);
@@ -935,6 +960,75 @@ Preset:
                 Object.DestroyImmediate(scriptedSrc);
                 Object.DestroyImmediate(texDst);
                 Object.DestroyImmediate(texSrc);
+            }
+        }
+
+        [Fact]
+        public void PresetManagerCacheInvalidatesWhenEditedThroughSerializedObjectOrSettingsEdit()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            string tmpRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-preset-cache-" + Guid.NewGuid().ToString("N"));
+            string settingsDir = System.IO.Path.Combine(tmpRoot, "ProjectSettings");
+            System.IO.Directory.CreateDirectory(settingsDir);
+            System.IO.File.WriteAllText(System.IO.Path.Combine(settingsDir, "PresetManager.asset"),
+                "%YAML 1.1\n" +
+                "%TAG !u! tag:unity3d.com,2011:\n" +
+                "--- !u!1386491679 &1\n" +
+                "PresetManager:\n" +
+                "  m_ObjectHideFlags: 0\n" +
+                "  serializedVersion: 2\n" +
+                "  m_DefaultPresets:\n" +
+                "  - first:\n" +
+                "      m_NativeTypeID: 4\n" +
+                "      m_ManagedTypePPtr: {fileID: 0}\n" +
+                "      m_ManagedTypeFallback: \n" +
+                "    second:\n" +
+                "    - m_Preset: {fileID: 0}\n" +
+                "      m_Filter: HeroInitial\n" +
+                "      m_Disabled: 0\n");
+            string prevProject = ProjectInfo.ProjectPath;
+            var go = new GameObject("CacheHost");
+            try
+            {
+                ProjectInfo.ProjectPath = tmpRoot;
+                SettingsAssets.Reset();
+                var transformType = new PresetType(go.transform);
+
+                // Populate cache via GetDefaultPresetsForType.
+                var initial = Preset.GetDefaultPresetsForType(transformType);
+                Assert.Single(initial);
+                Assert.Equal("HeroInitial", initial[0].filter);
+
+                // Mutate PresetManager.asset in place via SerializedObject -> SettingsAssets.Applied must invalidate cache.
+                var file = SettingsAssets.AtPath("ProjectSettings/PresetManager.asset");
+                Assert.NotNull(file?.Object);
+                using (var so = new SerializedObject(file.Object))
+                {
+                    var filterProp = so.FindProperty("m_DefaultPresets.Array.data[0].second.Array.data[0].m_Filter");
+                    Assert.NotNull(filterProp);
+                    filterProp.stringValue = "HeroEditedSO";
+                    Assert.True(so.ApplyModifiedPropertiesWithoutUndo());
+                }
+                var afterSo = Preset.GetDefaultPresetsForType(transformType);
+                Assert.Single(afterSo);
+                Assert.Equal("HeroEditedSO", afterSo[0].filter);
+
+                // Mutate PresetManager.asset in place via SettingsAssets.Edit -> must also invalidate cache.
+                SettingsAssets.Edit("PresetManager", body =>
+                {
+                    var entries = body.Get("m_DefaultPresets");
+                    entries.Items[0].Get("second").Items[0].Set("m_Filter", YText.Scalar("HeroEditedApi"));
+                });
+                var afterEdit = Preset.GetDefaultPresetsForType(transformType);
+                Assert.Single(afterEdit);
+                Assert.Equal("HeroEditedApi", afterEdit[0].filter);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                ProjectInfo.ProjectPath = prevProject;
+                SettingsAssets.Reset();
+                try { System.IO.Directory.Delete(tmpRoot, true); } catch { }
             }
         }
 
