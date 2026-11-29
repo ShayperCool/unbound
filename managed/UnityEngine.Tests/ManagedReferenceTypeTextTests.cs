@@ -133,7 +133,7 @@ namespace UnityEngine.Tests
             Assert.Equal(typeof(TypeTextBox<TypeTextOuter.InnerGeneric<int>>), TypeResolver.Find(nestedGenArg, "UnityEngine.Tests", Assembly));
 
             Assert.Equal(Assembly + " UnityEngine.Tests." + outerGenInner,
-                SerializedPropertyTree.ManagedTypeName(typeof(TypeTextOuterGeneric<int>.InnerGeneric<string>)));
+                SerializedTree.ManagedTypeName(typeof(TypeTextOuterGeneric<int>.InnerGeneric<string>)));
         }
 
         [Fact]

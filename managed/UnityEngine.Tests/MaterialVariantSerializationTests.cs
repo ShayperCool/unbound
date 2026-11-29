@@ -234,7 +234,7 @@ namespace UnityEngine.Tests
             v.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
             v.RevertAllPropertyOverrides();
             var afterRevert = v.CaptureUndoSnapshot();
-            Assert.False(before.ValueEquals(afterRevert));
+            Assert.False(before.SameAs(afterRevert));
             Assert.Equal(2350, v.SerializedRenderQueue);
             Assert.True(v.SerializedEnableInstancing);
             Assert.True(v.SerializedDoubleSidedGI);
