@@ -205,8 +205,6 @@ namespace UnityEditor.AssetImporters
 
         const string k_SizeMismatch = "Image data byte count does not match requested texture import format";
 
-        static readonly HashSet<string> s_WarnedSecondary = new HashSet<string>(StringComparer.Ordinal);
-
         public static TextureGenerationOutput GenerateTexture(TextureGenerationSettings settings, NativeArray<Color32> colorBuffer)
         {
             var source = Validate(settings, colorBuffer.IsCreated ? colorBuffer.Length : -1);
@@ -241,8 +239,6 @@ namespace UnityEditor.AssetImporters
         static TextureGenerationOutput Generate(TextureGenerationSettings settings, SourceTextureInformation source, ReadOnlySpan<byte> texels, bool linearColor = false)
         {
             var s = settings.textureImporterSettings;
-            if (settings.secondarySpriteTextures is { Length: > 0 } && s_WarnedSecondary.Add(settings.assetPath ?? ""))
-                Debug.LogWarning($"Unbound: TextureGenerator.GenerateTexture does not give generated sprites secondary textures yet ({settings.assetPath})");
             var key = KeyPrefix + Guid.NewGuid().ToString("N");
             // The texture takes the asset path's file name (none without a path).
             var name = System.IO.Path.GetFileNameWithoutExtension(settings.assetPath ?? "");
@@ -256,6 +252,11 @@ namespace UnityEditor.AssetImporters
             var sprites = info.SpriteCount > 0
                 ? Unbound.Runtime.AssetImporters.ImportedSprites(texture, key, name).ConvertAll(p => p.Sprite).ToArray()
                 : Array.Empty<Sprite>();
+            if (sprites.Length > 0 && settings.secondarySpriteTextures is { Length: > 0 } secondary)
+            {
+                foreach (var sprite in sprites)
+                    sprite.SetSecondaryTextures(secondary);
+            }
             var output = new TextureGenerationOutput(texture, Thumbnail(source, texels, linearColor), sprites);
             if (settings.enablePostProcessor)
             {
