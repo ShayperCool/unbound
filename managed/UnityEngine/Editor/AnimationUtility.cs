@@ -96,18 +96,20 @@ namespace UnityEditor
                     .Select(p => p.c).ToList();
             var result = new List<ClipCurve>(imported.Count);
             var groups = new List<(int Kind, string Path, List<(int Axis, ClipCurve Curve)> Curves)>();
+            var groupIndex = new Dictionary<(int Kind, string Path), int>();
             foreach (var c in imported)
             {
                 if (AnimationClipFiles.IsVectorComponent(c, out int kind, out int axis))
                 {
                     var path = c.Binding.Path ?? "";
-                    var group = groups.Find(g => g.Kind == kind && g.Path == path);
-                    if (group.Curves == null)
+                    var key = (kind, path);
+                    if (!groupIndex.TryGetValue(key, out int idx))
                     {
-                        group = (kind, path, new List<(int, ClipCurve)>());
-                        groups.Add(group);
+                        idx = groups.Count;
+                        groupIndex[key] = idx;
+                        groups.Add((kind, path, new List<(int, ClipCurve)>()));
                     }
-                    group.Curves.Add((axis, c));
+                    groups[idx].Curves.Add((axis, c));
                 }
                 else
                     result.Add(c);
