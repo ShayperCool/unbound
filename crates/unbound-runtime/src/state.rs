@@ -1114,18 +1114,6 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
             let r: Request = serde_json::from_str(request)?;
             Ok(crate::gamepads::poll(&r.family).to_string())
         }
-        "gamepads-rumble" => {
-            #[derive(serde::Deserialize)]
-            struct Request {
-                family: String,
-                id: i32,
-                low: f32,
-                high: f32,
-            }
-            let r: Request = serde_json::from_str(request)?;
-            let ok = crate::gamepads::rumble(&r.family, r.id, r.low, r.high);
-            Ok(serde_json::json!({ "ok": ok }).to_string())
-        }
         "ime-state" => crate::ime::state(request),
         "ime-request" => crate::ime::request(request),
         "bundle-open" => open_bundle(request),

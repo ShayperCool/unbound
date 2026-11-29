@@ -251,6 +251,11 @@ namespace Unbound.Runtime
         static long GamepadCommand(int deviceId, int code, byte* data, int sizeInBytes)
         {
             if (code != DualMotorRumbleCommand || sizeInBytes < 8) return GenericFailure;
+            if (!Compat.LinuxSdlGamepadRumbleMeasured)
+            {
+                Stubs.Ignored("NativeInput.DualMotorRumble", "SDL gamepad dual-motor rumble is only measured on Linux 6000.0");
+                return GenericFailure;
+            }
             foreach (var pad in s_Pads.Values)
             {
                 if (pad.DeviceId != deviceId || !pad.IsGamepad || !pad.Reported) continue;
@@ -367,7 +372,7 @@ namespace Unbound.Runtime
         /// serial nor capabilities.</summary>
         static string PadDescription(Gamepads.Device d) =>
             "{\"interface\":\"SDL\",\"type\":\"Gamepad\",\"product\":" + Json(d.Name) + ",\"manufacturer\":" + Json(d.Manufacturer) +
-            ",\"serial\":" + Json(d.Serial) + ",\"version\":\"" + d.Version.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\"}";
+            ",\"serial\":\"\",\"version\":\"" + d.Version.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\"}";
 
         /// <summary>Unmapped SDL joysticks on Linux 6000.0, as the Editor reports them: the "Linux"
         /// interface, Joystick device class, and capabilities JSON listing buttons, axes, and hats
@@ -417,7 +422,7 @@ namespace Unbound.Runtime
             caps.Append("]}");
             return "{\"interface\":\"Linux\",\"type\":\"Joystick\",\"product\":" + Json(d.Name) +
                 ",\"manufacturer\":" + Json(d.Manufacturer) +
-                ",\"serial\":" + Json(d.Serial) +
+                ",\"serial\":\"\"" +
                 ",\"version\":\"" + d.Version.ToString(System.Globalization.CultureInfo.InvariantCulture) +
                 "\",\"capabilities\":" + Json(caps.ToString()) + "}";
         }

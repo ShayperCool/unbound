@@ -17,7 +17,7 @@ namespace Unbound.Runtime
         internal sealed class Device
         {
             internal int Id;
-            internal string Name, Manufacturer, Serial = "";
+            internal string Name, Manufacturer;
             internal int Vendor, Product, Version;
             internal short[] Axes = Array.Empty<short>();
             internal bool[] Buttons = Array.Empty<bool>();
@@ -65,18 +65,7 @@ namespace Unbound.Runtime
             if (s_Unavailable || !Native.IsReady) return false;
             float clampedLow = low > 0f ? MathF.Min(low, 1f) : 0f;
             float clampedHigh = high > 0f ? MathF.Min(high, 1f) : 0f;
-            try
-            {
-                var family = System.Text.Encoding.UTF8.GetString(EnsureFamily());
-                var payload = JsonSerializer.Serialize(new { family, id = sdlInstanceId, low = clampedLow, high = clampedHigh });
-                using var doc = JsonDocument.Parse(Native.Call("gamepads-rumble", payload));
-                return doc.RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean();
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"Unbound: gamepad rumble failed: {e.Message}");
-                return false;
-            }
+            return Native.GamepadsRumble(EnsureFamily(), sdlInstanceId, clampedLow, clampedHigh);
         }
 
         internal static void Poll()
@@ -144,7 +133,6 @@ namespace Unbound.Runtime
                         Id = id,
                         Name = e.GetProperty("name").GetString(),
                         Manufacturer = e.GetProperty("manufacturer").GetString(),
-                        Serial = e.TryGetProperty("serial", out var serial) ? serial.GetString() ?? "" : "",
                         Vendor = e.GetProperty("vendor").GetInt32(),
                         Product = e.GetProperty("product").GetInt32(),
                         Version = e.GetProperty("version").GetInt32(),

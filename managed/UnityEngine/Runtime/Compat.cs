@@ -20,6 +20,11 @@ namespace Unbound.Runtime
         /// tests/projects/gamepad). Other platforms and families are unmeasured.</summary>
         internal static bool LinuxSdlJoystickMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Mapped SDL gamepads answer DualMotorRumbleCommand (RMBL) via SDL haptic
+        /// left/right effects (Linux 6000.0.71f1, tests/projects/gamepad). Other platforms and
+        /// families are unmeasured.</summary>
+        internal static bool LinuxSdlGamepadRumbleMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
+
         // Property-editor window default measured by the defaultstate 6000.0.71f1 controls.
         internal const float PropertyEditorMinimumWidth = 275f;
 

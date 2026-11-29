@@ -1,6 +1,7 @@
 {"frame":5,"case":"create","ok":true}
 {"frame":64,"case":"discovered","hasPad":true,"product":"X360 Controller"}
 {"frame":68,"case":"cmd-basic","rc":-1,"ff":[]}
+{"frame":70,"case":"cmd-quarter","rc":-1,"ff":[]}
 {"frame":72,"case":"cmd-clamped","rc":-1,"ff":[]}
 {"frame":76,"case":"set-motors","ff":[]}
 {"frame":80,"case":"pause","ff":[]}

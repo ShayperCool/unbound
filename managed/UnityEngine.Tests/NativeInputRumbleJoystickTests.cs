@@ -92,8 +92,11 @@ namespace UnityEngine.Tests
         [Fact]
         public void DualMotorRumbleForwardsToMappedGamepadAndRejectsInvalidCalls()
         {
+            if (!OperatingSystem.IsLinux()) return;
+
             WithCleanPads(() =>
             {
+                using var measured = TestRelease.Pin("6000.0.71f1");
                 var calls = new List<(int SdlId, float Low, float High)>();
                 bool accept = true;
                 int padDeviceId = -1;
@@ -135,12 +138,19 @@ namespace UnityEngine.Tests
                 Assert.Equal(-1, SendRumble(padDeviceId, 0.5f, 0.5f));
                 Assert.Equal(2, calls.Count);
 
+                // On an unmeasured release family, RMBL stays gated and fails without calling native rumble.
+                accept = true;
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.Equal(-1, SendRumble(padDeviceId, 0.5f, 0.5f));
+                    Assert.Equal(2, calls.Count);
+                }
+
                 // After unplug, commands against the old device id fail without calling native rumble.
                 Gamepads.Attached.Clear();
                 Gamepads.Removed.Add(42);
                 NativeInput.GamepadEvents(0.2);
                 Gamepads.Removed.Clear();
-                accept = true;
                 Assert.Equal(-1, SendRumble(padDeviceId, 0.5f, 0.5f));
                 Assert.Equal(2, calls.Count);
             });
@@ -301,31 +311,58 @@ namespace UnityEngine.Tests
             {
                 using var measured = TestRelease.Pin("6000.0.71f1");
                 var discovered = new List<(int DeviceId, string Json)>();
+                int eventCount = 0;
                 NativeInput.Enabled = true;
                 NativeInputSystem.onDeviceDiscovered = (id, json) => discovered.Add((id, json));
-                NativeInputSystem.onUpdate = (_, bufferPtr) => *(NativeInputEventBuffer*)bufferPtr = default;
+                NativeInputSystem.onUpdate = (_, bufferPtr) =>
+                {
+                    eventCount += ((NativeInputEventBuffer*)bufferPtr)->eventCount;
+                    *(NativeInputEventBuffer*)bufferPtr = default;
+                };
 
                 var pad = MakePad(55);
+                var stick = MakeStick(56);
                 Gamepads.Attached.Add(pad);
                 Gamepads.Added.Add(pad);
+                if (OperatingSystem.IsLinux())
+                {
+                    Gamepads.Attached.Add(stick);
+                    Gamepads.Added.Add(stick);
+                }
                 NativeInput.GamepadEvents(0.1);
                 Gamepads.Added.Clear();
                 NativeInput.Update(NativeInputUpdateType.Dynamic);
                 Assert.Contains(discovered, d => d.DeviceId == NativeInput.MouseId);
                 Assert.Contains(discovered, d => d.DeviceId == NativeInput.KeyboardId);
                 Assert.Contains(discovered, d => d.Json.Contains("\"Gamepad\""));
+                if (OperatingSystem.IsLinux())
+                    Assert.Contains(discovered, d => d.Json.Contains("\"Joystick\""));
 
-                // Simulate a domain reload stripping NativeInputSystem callbacks.
-                NativeInputSystem.onDeviceDiscovered = null;
+                // Queue an event in the old domain that must not leak across domain reload.
+                pad.PadButtons = 1u;
+                NativeInput.GamepadEvents(0.2);
+
+                // Simulate EditStartupDomainReload.StripAllDomainDelegates clearing the private
+                // backing field directly (leaving NativeInput.HasDiscoveryCallback stale).
+                var field = typeof(NativeInputSystem).GetField("s_OnDeviceDiscoveredCallback",
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                Assert.NotNull(field);
+                field.SetValue(null, null);
+                Assert.True(NativeInput.HasDiscoveryCallback);
+
                 NativeInput.ResetForDomainReload();
                 Assert.False(NativeInput.HasDiscoveryCallback);
 
                 discovered.Clear();
+                eventCount = 0;
                 NativeInputSystem.onDeviceDiscovered = (id, json) => discovered.Add((id, json));
                 NativeInput.Update(NativeInputUpdateType.Dynamic);
+                Assert.Equal(0, eventCount);
                 Assert.Contains(discovered, d => d.DeviceId == NativeInput.MouseId);
                 Assert.Contains(discovered, d => d.DeviceId == NativeInput.KeyboardId);
                 Assert.Contains(discovered, d => d.Json.Contains("\"Gamepad\""));
+                if (OperatingSystem.IsLinux())
+                    Assert.Contains(discovered, d => d.Json.Contains("\"Joystick\""));
             });
         }
     }
