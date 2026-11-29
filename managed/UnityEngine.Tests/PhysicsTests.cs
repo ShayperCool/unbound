@@ -203,6 +203,36 @@ namespace UnityEngine.Tests
             var leafBody = leaf.AddComponent<ArticulationBody>();
             midBody.enabled = false;
             Assert.Equal(6f, leafBody.parentAnchorPosition.x, 4);
+
+            // Cross-scene migration of a multi-link subtree under a registered articulation root in a local
+            // physics scene must not rematch the lower link to the grandparent while its parent migrates.
+            var localScene = UnityEngine.SceneManagement.SceneManager.CreateScene(
+                "art-migrate-local", new UnityEngine.SceneManagement.CreateSceneParameters(UnityEngine.SceneManagement.LocalPhysicsMode.Physics3D));
+            try
+            {
+                var localRoot = new GameObject("local-root");
+                UnityEngine.SceneManagement.SceneManager.MoveGameObjectToScene(localRoot, localScene);
+                localRoot.transform.position = Vector3.right * 10f;
+                localRoot.AddComponent<ArticulationBody>().immovable = true;
+
+                var migParent = Make("mig-parent", Vector3.right * 2f);
+                migParent.AddComponent<ArticulationBody>();
+                var migLeaf = Make("mig-leaf", Vector3.right * 5f);
+                migLeaf.transform.SetParent(migParent.transform, true);
+                var migLeafBody = migLeaf.AddComponent<ArticulationBody>();
+                var expectedLeafAnchor = migLeafBody.parentAnchorPosition;
+
+                migParent.transform.SetParent(localRoot.transform, true);
+                Physics.SyncTransforms();
+
+                Assert.Equal(expectedLeafAnchor.x, migLeafBody.parentAnchorPosition.x, 4);
+                Assert.Equal(expectedLeafAnchor.y, migLeafBody.parentAnchorPosition.y, 4);
+                Assert.Equal(expectedLeafAnchor.z, migLeafBody.parentAnchorPosition.z, 4);
+            }
+            finally
+            {
+                UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(localScene);
+            }
         }
 
         GameObject Ground(string name = "ground", float y = 0f)

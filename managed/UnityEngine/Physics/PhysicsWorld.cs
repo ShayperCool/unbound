@@ -262,7 +262,7 @@ namespace Unbound.Runtime
             if (colliders != null) foreach (var c in colliders) Remove(c);
             if (articulations != null)
             {
-                foreach (var body in articulations) Remove(body);
+                foreach (var body in articulations) Remove(body, matchChildren: false);
                 foreach (var body in articulations) Add(body);
             }
             if (bodies != null) foreach (var rb in bodies) Add(rb);
