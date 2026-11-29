@@ -176,7 +176,8 @@ namespace UnityEngine.InputForUI
                 s_impl = new InputManagerProvider();
             }
             m_IsEnabled = true;
-            if (!m_IsInitialized && _registrations.Count > 0) Initialize();
+            if (_registrations.Count == 0) Shutdown();
+            else if (!m_IsInitialized) Initialize();
         }
     }
 

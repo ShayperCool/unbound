@@ -798,6 +798,22 @@ public partial class ReloadedUxmlElement : VisualElement {}");
                 Assert.Same(domain2Asm.GetType("ReloadedUxmlElement"), root[1].GetType());
                 Object.DestroyImmediate(vta);
 
+                // Sibling engine GetAssemblies() scanners (TypeResolver.Find, PresetType.ResolveManagedType, and
+                // AssetDatabaseRuntime.Reachability.Walk) also skip pinned stale collectible Domain 1.
+                Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
+                    TypeResolver.Find("ReloadedUxmlOnlyType", "", "NonMatchingAssemblyName"));
+                var resolveManaged = typeof(UnityEditor.Presets.PresetType)
+                    .GetMethod("ResolveManagedType", BindingFlags.Static | BindingFlags.NonPublic);
+                Assert.Same(domain2Asm.GetType("ReloadedUxmlOnlyType"),
+                    resolveManaged.Invoke(null, new object[] { "ReloadedUxmlOnlyType" }));
+                var reachabilityType = typeof(AssetDatabaseRuntime).GetNestedType("Reachability", BindingFlags.NonPublic);
+                var staticsField = reachabilityType.GetField("s_Statics", BindingFlags.Static | BindingFlags.NonPublic);
+                var staticsCache = (System.Collections.IDictionary)staticsField.GetValue(null);
+                staticsCache.Clear();
+                var walkMethod = reachabilityType.GetMethod("Walk", BindingFlags.Static | BindingFlags.NonPublic);
+                _ = walkMethod.Invoke(null, null);
+                Assert.False(staticsCache.Contains(pinnedDomain1));
+
                 // Missing type hits UxmlUtility.ParseType's TypeLoadException log path and returns defaultType.
                 var logCapture = new CapturingLogHandler();
                 Debug.unityLogger.logHandler = logCapture;

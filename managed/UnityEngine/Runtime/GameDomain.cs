@@ -212,18 +212,19 @@ namespace Unbound.Runtime
             return false;
         }
 
-        /// <summary>Whether <paramref name="assembly"/> lives in a collectible load context that is
-        /// no longer the active game domain.</summary>
+        /// <summary>Whether <paramref name="assembly"/> lives in a collectible game load context
+        /// that is no longer the active game domain.</summary>
         internal static bool IsStaleCollectible(Assembly assembly) =>
-            assembly != null && CurrentContext != null
-            && AssemblyLoadContext.GetLoadContext(assembly) is { IsCollectible: true } alc
-            && alc != CurrentContext;
+            assembly != null
+            && AssemblyLoadContext.GetLoadContext(assembly) is GameLoadContext { IsCollectible: true } alc
+            && alc != s_Context;
 
         /// <summary>Whether <paramref name="d"/> (or any entry in its invocation list) references a
         /// method, generic argument or target from <paramref name="context"/>.</summary>
         internal static bool BelongsTo(Delegate d, AssemblyLoadContext context)
         {
             if (d == null || context == null) return false;
+            if (BelongsTo(d.GetType(), context)) return true;
             foreach (var single in d.GetInvocationList())
             {
                 var method = single.Method;
