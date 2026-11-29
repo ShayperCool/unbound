@@ -1,0 +1,23 @@
+{"k":"before.tags","v":"|False|False"}
+{"k":"before.layers.live","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||"}
+{"k":"before.layers.serialized","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||"}
+{"k":"before.rendering.live","v":"Default|- First"}
+{"k":"before.rendering.serialized","v":"Default|- First|"}
+{"k":"before.sorting.live","v":"Default:0"}
+{"k":"before.sorting.serialized","v":"Default:0"}
+{"k":"applied.tags","v":"|False|False"}
+{"k":"applied.layers.live","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||Changed user layer"}
+{"k":"applied.layers.serialized","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||Changed user layer"}
+{"k":"applied.rendering.live","v":"Default|- First"}
+{"k":"applied.rendering.serialized","v":"Default|- First|"}
+{"k":"applied.sorting.live","v":"Default:0"}
+{"k":"applied.sorting.serialized","v":"Default:0"}
+{"k":"saved.tags","v":"Added after unrelated edit|False|True"}
+{"k":"saved.layers.live","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||Changed user layer"}
+{"k":"saved.layers.serialized","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||Changed user layer"}
+{"k":"saved.rendering.live","v":"Default|- First"}
+{"k":"saved.rendering.serialized","v":"Default|- First|"}
+{"k":"saved.sorting.live","v":"Default:0"}
+{"k":"saved.sorting.serialized","v":"Default:0"}
+{"k":"settingsBytes","v":"JVlBTUwgMS4xCiVUQUcgIXUhIHRhZzp1bml0eTNkLmNvbSwyMDExOgotLS0gIXUhNzggJjEKVGFnTWFuYWdlcjoKICBzZXJpYWxpemVkVmVyc2lvbjogMwogIHRhZ3M6CiAgLSBBZGRlZCBhZnRlciB1bnJlbGF0ZWQgZWRpdAogIGxheWVyczoKICAtIERlZmF1bHQKICAtIFRyYW5zcGFyZW50RlgKICAtIElnbm9yZSBSYXljYXN0CiAgLSAKICAtIFdhdGVyCiAgLSBVSQogIC0gCiAgLSAKICAtIENoYW5nZWQgdXNlciBsYXllcgogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICBtX1NvcnRpbmdMYXllcnM6CiAgLSBuYW1lOiBEZWZhdWx0CiAgICB1bmlxdWVJRDogMAogICAgbG9ja2VkOiAwCiAgbV9SZW5kZXJpbmdMYXllcnM6CiAgLSBEZWZhdWx0CiAgLSAnLSBGaXJzdCcKICAtIAo="}
+{"k":"complete","v":true}
