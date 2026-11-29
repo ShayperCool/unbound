@@ -143,7 +143,12 @@ namespace UnityEditor
                     if (!ProjectInfo.ReadOnly) SpriteImports.Imported(start.Imported);
                     ProjectOpened(start, deferred);
                 });
-                return PlayerLoopDriver.QuitRequested;
+                if (PlayerLoopDriver.QuitRequested)
+                {
+                    EditorSession.IsPlaying = false;
+                    return true;
+                }
+                return false;
             }
             finally
             {

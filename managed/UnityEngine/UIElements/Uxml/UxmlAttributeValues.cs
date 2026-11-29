@@ -828,20 +828,49 @@ namespace Unbound.UIElements
             var name = text.Trim();
             if (name.Length == 0) return true;
             Type found = null;
-            try
+            int comma = name.IndexOf(',');
+            var typeName = (comma >= 0 ? name.Substring(0, comma) : name).Trim();
+            var asmName = comma >= 0 ? name.Substring(comma + 1).Trim() : null;
+            int asmComma = asmName != null ? asmName.IndexOf(',') : -1;
+            if (asmComma >= 0) asmName = asmName.Substring(0, asmComma).Trim();
+            // Prefer the active game domain before falling back to Type.GetType/AppDomain so a
+            // reloaded game domain resolves fresh types rather than an unloading collectible context.
+            if (!string.IsNullOrEmpty(asmName))
             {
-                found = Type.GetType(name, false);
-            }
-            catch (Exception)
-            {
-                found = null;
+                foreach (var assembly in GameDomain.Assemblies())
+                {
+                    if (!string.Equals(assembly.GetName().Name, asmName, StringComparison.OrdinalIgnoreCase)) continue;
+                    try { found = assembly.GetType(typeName, false); }
+                    catch (Exception) { found = null; }
+                    if (found != null) break;
+                }
             }
             if (found == null)
             {
-                int comma = name.IndexOf(',');
-                var typeName = (comma >= 0 ? name.Substring(0, comma) : name).Trim();
+                foreach (var assembly in GameDomain.Assemblies())
+                {
+                    try { found = assembly.GetType(typeName, false); }
+                    catch (Exception) { found = null; }
+                    if (found != null) break;
+                }
+            }
+            if (found == null)
+            {
+                try { found = Type.GetType(name, false); }
+                catch (Exception) { found = null; }
+                if (found != null && GameDomain.CurrentContext != null
+                    && System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(found.Assembly) is { IsCollectible: true } alc
+                    && alc != GameDomain.CurrentContext)
+                    found = null;
+            }
+            if (found == null)
+            {
                 foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 {
+                    if (GameDomain.CurrentContext != null
+                        && System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(assembly) is { IsCollectible: true } alc
+                        && alc != GameDomain.CurrentContext)
+                        continue;
                     try
                     {
                         found = assembly.GetType(typeName, false);
