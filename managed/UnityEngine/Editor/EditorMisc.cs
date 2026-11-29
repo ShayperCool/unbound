@@ -100,14 +100,24 @@ namespace UnityEditor
             if (s_Values == null)
             {
                 var values = new Dictionary<string, string>(StringComparer.Ordinal);
-                try
+                var loaded = SettingsAssets.LoadedBody("ProjectSettings");
+                if (loaded != null)
                 {
-                    var file = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "ProjectSettings.asset");
-                    if (File.Exists(file))
-                        foreach (Match m in Regex.Matches(File.ReadAllText(file), @"^  (\w+): ?(.*?)\s*$", RegexOptions.Multiline))
-                            values.TryAdd(m.Groups[1].Value, m.Groups[2].Value);
+                    for (int i = 0; i < loaded.Keys.Count; i++)
+                        if (loaded.Values[i].Kind == YKind.Scalar)
+                            values.TryAdd(loaded.Keys[i], loaded.Values[i].Text);
                 }
-                catch (IOException) { }
+                else
+                {
+                    try
+                    {
+                        var file = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "ProjectSettings.asset");
+                        if (File.Exists(file))
+                            foreach (Match m in Regex.Matches(File.ReadAllText(file), @"^  (\w+): ?(.*?)\s*$", RegexOptions.Multiline))
+                                values.TryAdd(m.Groups[1].Value, m.Groups[2].Value);
+                    }
+                    catch (IOException) { }
+                }
                 s_Values = values;
             }
             return s_Values.TryGetValue(key, out var value) ? value : fallback;
@@ -122,31 +132,33 @@ namespace UnityEditor
         /// as an empty one.</summary>
         internal static int[] GraphicsApis(string buildTarget)
         {
-            var loaded = SettingsAssets.LoadedBody("ProjectSettings");
-            if (loaded != null)
-            {
-                var seq = loaded.Get("m_BuildTargetGraphicsAPIs");
-                if (seq != null && seq.Kind == YKind.Seq)
-                {
-                    foreach (var entry in seq.Items)
-                    {
-                        if (entry.Kind != YKind.Map || entry.Get("m_BuildTarget")?.Text != buildTarget) continue;
-                        if (entry.Get("m_Automatic")?.Text != "0") return null;
-                        string hex = entry.Get("m_APIs")?.Text ?? "";
-                        return ParseGraphicsApiHex(hex);
-                    }
-                }
-                return null;
-            }
             if (s_GraphicsApis == null)
             {
                 var lists = new Dictionary<string, int[]>(StringComparer.Ordinal);
-                try
+                var loaded = SettingsAssets.LoadedBody("ProjectSettings");
+                if (loaded != null)
                 {
-                    var file = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "ProjectSettings.asset");
-                    if (File.Exists(file)) ReadGraphicsApis(File.ReadAllText(file), lists);
+                    var seq = loaded.Get("m_BuildTargetGraphicsAPIs");
+                    if (seq != null && seq.Kind == YKind.Seq)
+                    {
+                        foreach (var entry in seq.Items)
+                        {
+                            if (entry.Kind != YKind.Map) continue;
+                            var target = entry.Get("m_BuildTarget")?.Text;
+                            if (string.IsNullOrEmpty(target) || entry.Get("m_Automatic")?.Text != "0") continue;
+                            lists.TryAdd(target, ParseGraphicsApiHex(entry.Get("m_APIs")?.Text ?? ""));
+                        }
+                    }
                 }
-                catch (IOException) { }
+                else
+                {
+                    try
+                    {
+                        var file = Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "ProjectSettings.asset");
+                        if (File.Exists(file)) ReadGraphicsApis(File.ReadAllText(file), lists);
+                    }
+                    catch (IOException) { }
+                }
                 s_GraphicsApis = lists;
             }
             return s_GraphicsApis.TryGetValue(buildTarget, out var apis) ? apis : null;

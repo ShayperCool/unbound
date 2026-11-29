@@ -767,7 +767,7 @@ namespace UnityEditor
         public static void SetUseDefaultGraphicsAPIs(BuildTarget platform, bool automatic)
         {
             var key = GraphicsTargetKey(platform, "UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs");
-            if (!EditProjectSettings("UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs", body =>
+            EditProjectSettings("UnityEditor.PlayerSettings.SetUseDefaultGraphicsAPIs", body =>
             {
                 var seq = EnsureSeq(body, "m_BuildTargetGraphicsAPIs");
                 var entry = FindTargetEntry(seq, key);
@@ -793,9 +793,7 @@ namespace UnityEditor
                     }
                     entry.Set("m_Automatic", YText.Scalar(automatic ? "1" : "0"));
                 }
-            }))
-                return;
-            ProjectSettingsText.Invalidate();
+            });
         }
 
         public static GraphicsDeviceType[] GetGraphicsAPIs(BuildTarget platform)
@@ -827,7 +825,7 @@ namespace UnityEditor
         {
             var key = GraphicsTargetKey(platform, "UnityEditor.PlayerSettings.SetGraphicsAPIs");
             var hex = EncodeGraphicsAPIs(apis);
-            if (!EditProjectSettings("UnityEditor.PlayerSettings.SetGraphicsAPIs", body =>
+            EditProjectSettings("UnityEditor.PlayerSettings.SetGraphicsAPIs", body =>
             {
                 var seq = EnsureSeq(body, "m_BuildTargetGraphicsAPIs");
                 var entry = FindTargetEntry(seq, key);
@@ -845,9 +843,7 @@ namespace UnityEditor
                     entry.Raw = null;
                     entry.Set("m_APIs", YText.Scalar(hex));
                 }
-            }))
-                return;
-            ProjectSettingsText.Invalidate();
+            });
         }
 
         // ---- PlayerSettings.Android ----
@@ -913,19 +909,28 @@ namespace UnityEditor
                 return full;
             }
 
+            static bool TryMakeRelativeTo(string root, string fullValue, StringComparison cmp, out string relative)
+            {
+                relative = null;
+                if (string.IsNullOrEmpty(root)) return false;
+                var fullRoot = CanonicalDir(root);
+                if (!fullValue.StartsWith(fullRoot + Path.DirectorySeparatorChar, cmp)) return false;
+                relative = fullValue.Substring(fullRoot.Length + 1).Replace('\\', '/');
+                return true;
+            }
+
             static string NormalizeKeystorePath(string value)
             {
                 if (string.IsNullOrEmpty(value)) return "";
-                var project = ProjectInfo.ProjectPath;
-                if (!string.IsNullOrEmpty(project) && Path.IsPathRooted(value))
+                if (Path.IsPathRooted(value))
                 {
                     try
                     {
-                        var fullProject = CanonicalDir(project);
                         var fullValue = CanonicalDir(value);
                         var cmp = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-                        if (fullValue.StartsWith(fullProject + Path.DirectorySeparatorChar, cmp))
-                            return fullValue.Substring(fullProject.Length + 1).Replace('\\', '/');
+                        if (TryMakeRelativeTo(ProjectInfo.ProjectPath, fullValue, cmp, out var rel)
+                            || TryMakeRelativeTo(ProjectInfo.ProjectRootPath, fullValue, cmp, out rel))
+                            return rel;
                     }
                     catch (Exception e) when (e is ArgumentException || e is PathTooLongException || e is NotSupportedException) { }
                 }

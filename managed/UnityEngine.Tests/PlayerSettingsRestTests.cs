@@ -16,6 +16,7 @@ namespace UnityEngine.Tests
     public sealed class PlayerSettingsRestTests : IDisposable
     {
         readonly string m_PrevProject = ProjectInfo.ProjectPath;
+        readonly string m_PrevProjectRoot = ProjectInfo.ProjectRootPath;
         readonly string m_PrevCloudId = ProjectInfo.CloudProjectId;
         readonly BuildTargetGroup m_PrevGroup = EditorUserBuildSettingsInfo.ActiveGroup;
         readonly BuildTarget m_PrevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
@@ -32,6 +33,7 @@ namespace UnityEngine.Tests
         public void Dispose()
         {
             ProjectInfo.ProjectPath = m_PrevProject;
+            ProjectInfo.ProjectRootPath = m_PrevProjectRoot;
             ProjectInfo.CloudProjectId = m_PrevCloudId;
             EditorUserBuildSettingsInfo.ActiveGroup = m_PrevGroup;
             EditorUserBuildSettingsInfo.ActiveBuildTarget = m_PrevTarget;
@@ -218,6 +220,13 @@ namespace UnityEngine.Tests
                 PlayerSettings.SetGraphicsAPIs(BuildTarget.StandaloneLinux64, new[] { GraphicsDeviceType.Vulkan });
                 Assert.False(PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.StandaloneLinux64));
                 Assert.Equal(new[] { GraphicsDeviceType.Vulkan }, PlayerSettings.GetGraphicsAPIs(BuildTarget.StandaloneLinux64));
+                PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, true);
+                PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.OpenGLES3 });
+                Assert.True(PlayerSettings.GetUseDefaultGraphicsAPIs(BuildTarget.Android));
+                Assert.Equal(new[] { GraphicsDeviceType.Vulkan, GraphicsDeviceType.OpenGLES3 }, PlayerSettings.GetGraphicsAPIs(BuildTarget.Android));
+                // Restore manual Vulkan list for the persistence & Graphics.minOpenGLESVersion checks below.
+                PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+                PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new[] { GraphicsDeviceType.Vulkan });
 
                 // displayResolutionDialog is session-only read/write (not serialized to YAML).
 #pragma warning disable CS0618
@@ -226,12 +235,17 @@ namespace UnityEngine.Tests
                 Assert.Equal(ResolutionDialogSetting.Enabled, PlayerSettings.displayResolutionDialog);
 #pragma warning restore CS0618
 
-                // Android settings including uint Flags All value, keystore path normalization, and null normalization.
+                // Android settings including uint Flags All value, keystore path normalization (both ProjectPath and ProjectRootPath), and null normalization.
                 Assert.Equal(23, PlayerSettings.Android.GetMinTargetAPILevel());
                 PlayerSettings.Android.targetArchitectures = AndroidArchitecture.All;
                 PlayerSettings.Android.applicationEntry = AndroidApplicationEntry.Activity | AndroidApplicationEntry.GameActivity;
                 PlayerSettings.Android.keystoreName = Path.Combine(ProjectInfo.ProjectPath, "Keys", "release.keystore");
                 Assert.Equal("Keys/release.keystore", PlayerSettings.Android.keystoreName);
+                var fakeRoot = Path.Combine(Path.GetTempPath(), "unbound-ps-root-" + Guid.NewGuid().ToString("N"));
+                ProjectInfo.ProjectRootPath = fakeRoot;
+                PlayerSettings.Android.keystoreName = Path.Combine(fakeRoot, "Keys", "root.keystore");
+                Assert.Equal("Keys/root.keystore", PlayerSettings.Android.keystoreName);
+                ProjectInfo.ProjectRootPath = m_PrevProjectRoot;
                 PlayerSettings.Android.keystoreName = "/tmp/unbound-external.keystore";
                 Assert.Equal("/tmp/unbound-external.keystore", PlayerSettings.Android.keystoreName);
                 PlayerSettings.Android.keystoreName = "a.keystore";
@@ -275,16 +289,23 @@ namespace UnityEngine.Tests
                 Assert.Equal(StackTraceLogType.None, Application.GetStackTraceLogType(LogType.Log));
                 Assert.Equal("cloud-42", Application.cloudProjectId);
 
-                // SerializedObject.ApplyModifiedProperties syncs m_StackTraceTypes to Application
+                // SerializedObject.ApplyModifiedProperties syncs m_StackTraceTypes to Application,
+                // updates ProjectSettingsText.Int (openGLRequireES32) immediately before SaveAssets(),
                 // and signed -1 written to AndroidTargetArchitectures parses as AndroidArchitecture.All.
+                PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+                PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, true);
+                Assert.Equal(OpenGLESVersion.OpenGLES30, Graphics.minOpenGLESVersion);
                 var so = new SerializedObject(AssetDatabase.LoadAllAssetsAtPath("ProjectSettings/ProjectSettings.asset")[0]);
                 var stProp = so.FindProperty("m_StackTraceTypes");
                 stProp.GetArrayElementAtIndex((int)LogType.Error).intValue = (int)StackTraceLogType.Full;
                 so.FindProperty("AndroidTargetArchitectures").intValue = -1;
+                so.FindProperty("openGLRequireES32").boolValue = true;
                 Assert.True(so.ApplyModifiedProperties());
+                Assert.Equal("-1", SettingsAssets.Value("ProjectSettings", "AndroidTargetArchitectures"));
                 Assert.Equal(StackTraceLogType.Full, PlayerSettings.GetStackTraceLogType(LogType.Error));
                 Assert.Equal(StackTraceLogType.Full, Application.GetStackTraceLogType(LogType.Error));
                 Assert.Equal(AndroidArchitecture.All, PlayerSettings.Android.targetArchitectures);
+                Assert.Equal(OpenGLESVersion.OpenGLES32, Graphics.minOpenGLESVersion);
             }
         }
 
