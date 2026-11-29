@@ -779,12 +779,13 @@ impl ProjectCompression {
 /// Android's automatic format follows the project's default compression format at every
 /// compression level: ETC gives ETC_RGB4, or ETC2_RGBA8 when a texel is not opaque; ETC2 gives
 /// ETC2_RGB or ETC2_RGBA8; normal maps (stored XYZ) are opaque; a Single Channel texture's
-/// alpha stays Alpha8. ETC_RGB4, automatic or explicit, is ETC2_RGB in a linear project when
+/// alpha stays Alpha8 and its red is EAC_R under ETC/ETC2 defaults (or automatic ASTC under ASTC).
+/// Explicit EAC_R, EAC_RG and ETC2_RGBA1 overrides compress to those formats with Unbound's own
+/// encoders. ETC_RGB4, automatic or explicit, is ETC2_RGB in a linear project when
 /// the `.meta`'s sRGB flag is on (normal maps too, whose flag stays on); an explicit one stays
 /// uncompressed unless both sides are powers of two (20x12 without mips: RGB24 in Gamma,
 /// ETC2_RGB in Linear). Other targets and default formats, automatic ETC_RGB4 at sizes that are
-/// not powers of two, automatic 2D HDR without Crunch on Android, EAC
-/// imports, arrays, volumes, Crunch-compressed cubemaps and the other texture types are
+/// not powers of two, arrays, volumes, Crunch-compressed cubemaps and the other texture types are
 /// unmeasured. A cubemap's faces are stored as 2D textures of the face size (a float cubemap on
 /// Android as a float lightmap). The 6000.0.71f1 profile
 /// supports all six square LDR/HDR ASTC footprints and importer quality settings. Android
@@ -830,7 +831,10 @@ pub fn storage(
         Some(24) => BlockFormat::Bc6h,
         Some(25) => BlockFormat::Bc7,
         Some(34) => BlockFormat::Etc1,
+        Some(41) => BlockFormat::EacR,
+        Some(43) => BlockFormat::EacRg,
         Some(45) => BlockFormat::Etc2Rgb,
+        Some(46) => BlockFormat::Etc2Rgba1,
         Some(47) => BlockFormat::Etc2Rgba8,
         Some(48) => BlockFormat::Astc4x4,
         Some(49) => BlockFormat::Astc5x5,
@@ -870,9 +874,14 @@ pub fn storage(
             TextureType::SingleChannel if s.single_channel_component == 0 => {
                 return Storage::Uncompressed;
             }
-            TextureType::SingleChannel if android => {
-                return unsupported("EAC textures of the Android target");
-            }
+            TextureType::SingleChannel if android => match project.default_format(build_target) {
+                Some(COMPRESSION_ETC | COMPRESSION_ETC2) => BlockFormat::EacR,
+                f => {
+                    return unsupported(&format!(
+                        "the Android target's default compression format {f:?}"
+                    ));
+                }
+            },
             TextureType::SingleChannel => BlockFormat::Bc4,
             // Lightmaps compress as colour (measured for their double LDR and RGBM bytes,
             // tests/projects/lightmapencoding).
@@ -1208,7 +1217,11 @@ impl ImportedTexture {
     /// unmeasured and keep their alpha in every channel); explicit Alpha8, R8, RG16 and RGB24
     /// imports their channels (RGB24 opaque). None for other textures and explicit formats.
     pub fn gpu_channel(&self) -> Option<GpuChannel> {
-        if self.blocks.as_ref().is_some_and(|b| b.format.is_astc()) {
+        if self
+            .blocks
+            .as_ref()
+            .is_some_and(|b| b.format.is_astc() || b.format.is_eac())
+        {
             return None;
         }
         match self.explicit_byte_format() {
@@ -1443,8 +1456,7 @@ impl TextureImporter {
             && self.build_target == "Android"
             && settings.shape == TextureShape::Texture2D
             && settings.texture_type == TextureType::Default
-            && (settings.explicit_format == Some(65)
-                || (settings.explicit_format.is_none() && !settings.uncompressed));
+            && (settings.explicit_format == Some(65) || settings.explicit_format.is_none());
         settings.normal_maps_xyz = self.normal_maps_xyz;
         // A lightmap follows the target's lightmap encoding, any other HDR cubemap but a normal
         // map its HDR cubemap encoding (applied to float sources alone, import_texture). An
@@ -1526,9 +1538,14 @@ impl TextureImporter {
             }
             Storage::Blocks(format) => {
                 compress_blocks(texture, format, &self.project);
-                // ETC uses the existing BC7 fallback. ASTC retains blocks for capable devices;
-                // the renderer decodes unsupported footprints without another lossy encoding.
-                if format.is_etc() && self.compress {
+                // ETC1/ETC2_RGB/ETC2_RGBA8 use the existing BC7 fallback. EAC uploads normalized
+                // 16-bit channels; ETC2_RGBA1 uploads decoded RGBA8; ASTC retains blocks for
+                // capable devices and decodes unsupported footprints without another lossy encoding.
+                if format.is_etc()
+                    && !format.is_eac()
+                    && format != BlockFormat::Etc2Rgba1
+                    && self.compress
+                {
                     texture.bc7 = compress_bc7(texture);
                 }
             }
@@ -1597,7 +1614,9 @@ impl Importer for TextureImporter {
     //     wrap no settings hold reads Repeat in the oldest layout too (a sprite's was Clamp); an
     //     oldest section without a default entry is uncompressed.
     // 58: a DDS, KTX or ASTC source file keeps its own data (the IHVImageFormatImporter's).
-    const VERSION: u32 = 58;
+    // 59: Android imports produce EAC_R, EAC_RG, ETC2_RGBA1 blocks and uncompressed Automatic 2D
+    //     Default HDR RGBM bytes.
+    const VERSION: u32 = 59;
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTexture> {
         // A DDS, KTX or ASTC file keeps its own data (the IHVImageFormatImporter's).

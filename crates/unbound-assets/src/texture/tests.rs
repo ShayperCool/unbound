@@ -1563,14 +1563,34 @@ fn android_imports_are_etc_compressed() {
             }
         }
     }
-    // Single Channel red (EAC) and HDR stay unproduced; a sprite with a non-multiple-of-4 mipped
-    // size stays uncompressed.
+    // Single Channel red compresses to EAC_R on Android; explicit EAC_R/EAC_RG/ETC2_RGBA1
+    // produce their target block formats with the approximate-encoder notice; a sprite with a
+    // non-multiple-of-4 mipped size stays uncompressed.
     let red = import(
         &opaque,
         &format!("{plain}  textureType: 10\n  singleChannelComponent: 1\n"),
         ProjectCompression::default(),
     );
-    assert!(red.blocks.is_none() && red.approximation.is_some());
+    assert_eq!(
+        red.blocks.as_ref().map(|b| b.format),
+        Some(BlockFormat::EacR)
+    );
+    assert_eq!(red.reported_format(), Some(41));
+    assert_eq!(red.gpu_channel(), None);
+    assert!(red.approximation.is_some());
+    for (fmt_num, want) in [
+        (41, BlockFormat::EacR),
+        (43, BlockFormat::EacRg),
+        (46, BlockFormat::Etc2Rgba1),
+    ] {
+        let meta = format!(
+            "{plain}  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    textureFormat: {fmt_num}\n"
+        );
+        let tex = import(&transparent, &meta, ProjectCompression::default());
+        assert_eq!(tex.blocks.as_ref().map(|b| b.format), Some(want));
+        assert_eq!(tex.reported_format(), Some(fmt_num));
+        assert!(tex.approximation.is_some());
+    }
     let odd = png(6, 6, |_, _| [1, 2, 3, 255]);
     let odd = import(&odd, plain, ProjectCompression::default());
     assert!(odd.blocks.is_none() && odd.uncompressed);
@@ -2053,7 +2073,7 @@ fn automatic_crunch_selection_is_scoped_even_when_high_quality_ignores_the_flag(
 fn individual_block_reads_match_bulk_decoding_without_a_pixel_buffer() {
     let payload = [0xcdu8; 16];
     for number in [
-        10, 12, 24, 25, 26, 27, 34, 41, 43, 45, 47, 48, 49, 50, 51, 52, 53,
+        10, 12, 24, 25, 26, 27, 34, 41, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53,
     ] {
         let format = BlockFormat::from_unity_format(number).unwrap();
         let side = format.footprint();
@@ -2140,6 +2160,91 @@ fn hdr_crunch_uses_rgbm_in_both_project_colour_spaces() {
             assert!(other.crunched.is_none());
             assert_eq!(other.format, TextureFormat::Rgba32F);
             assert!(other.approximation.is_some());
+        }
+    }
+}
+
+#[test]
+fn android_uncompressed_automatic_hdr_uses_rgbm_and_eac_checks_default_format() {
+    let probe =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/projects/texturecompression");
+    for case in ["HdrBC6HQ100", "HdrBC6HQ49"] {
+        let source = probe.join(format!("Assets/Textures/{case}.exr"));
+        let bytes = std::fs::read(&source).unwrap();
+        let meta = unbound_yaml::parse_value(
+            &std::fs::read_to_string(source.with_extension("exr.meta")).unwrap(),
+        )
+        .unwrap();
+        let mut importer = TextureImporter {
+            build_target: "Android".into(),
+            gamma: true,
+            project: ProjectCompression {
+                encoders: unbound_compat::TextureCompressionRules::for_version(
+                    unbound_compat::UnityVersion::new(6000, 0, 71),
+                ),
+                ..ProjectCompression::default()
+            },
+            ..TextureImporter::default()
+        };
+        let texture = importer.import(&source, &bytes, &meta).unwrap();
+        assert_eq!(texture.format, TextureFormat::Rgba8);
+        assert_eq!(texture.reported_format(), Some(unity_format::RGBA32));
+        assert!(texture.blocks.is_none());
+        // Unmeasured release keeps float radiance without RGBM conversion.
+        importer.project.encoders = Default::default();
+        let unmeasured = importer.import(&source, &bytes, &meta).unwrap();
+        assert_eq!(unmeasured.format, TextureFormat::Rgba32F);
+    }
+
+    // Unknown Android default compression format stays loudly unsupported for SingleChannel red.
+    let img = png(8, 8, |x, y| [(x * 20) as u8, (y * 20) as u8, 0, 255]);
+    let meta = unbound_yaml::parse_value(
+        "TextureImporter:\n  textureType: 10\n  singleChannelComponent: 1\n  nPOTScale: 0\n",
+    )
+    .unwrap();
+    let mut project = ProjectCompression::default();
+    project.default_formats = vec![("Android".into(), 99)];
+    let importer = TextureImporter {
+        build_target: "Android".into(),
+        project,
+        ..TextureImporter::default()
+    };
+    let tex = importer
+        .import(Path::new("Assets/h.png"), &img, &meta)
+        .unwrap();
+    assert!(tex.blocks.is_none() && tex.approximation.is_some());
+
+    // Mipless multiple-of-4 NPOT compresses for EAC_R, EAC_RG and ETC2_RGBA1; mipmapped stays uncompressed.
+    let npot = png(20, 12, |x, y| {
+        [
+            (x * 11) as u8,
+            (y * 17) as u8,
+            40,
+            if x < 10 { 0 } else { 255 },
+        ]
+    });
+    for (fmt_num, want) in [
+        (41, BlockFormat::EacR),
+        (43, BlockFormat::EacRg),
+        (46, BlockFormat::Etc2Rgba1),
+    ] {
+        for enable_mips in [0, 1] {
+            let meta = unbound_yaml::parse_value(&format!(
+                "TextureImporter:\n  nPOTScale: 0\n  mipmaps:\n    enableMipMap: {enable_mips}\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    textureFormat: {fmt_num}\n"
+            ))
+            .unwrap();
+            let importer = TextureImporter {
+                build_target: "Android".into(),
+                ..TextureImporter::default()
+            };
+            let tex = importer
+                .import(Path::new("Assets/npot.png"), &npot, &meta)
+                .unwrap();
+            if enable_mips == 0 {
+                assert_eq!(tex.blocks.as_ref().map(|b| b.format), Some(want));
+            } else {
+                assert!(tex.blocks.is_none() && tex.uncompressed);
+            }
         }
     }
 }
