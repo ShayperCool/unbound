@@ -147,7 +147,7 @@ In dependency order; each item ends with an Editor-reference probe.
       axes and sprite sort points, SubShader LOD, per-material property blocks, Graphics.DrawMesh
       lit and shadowed, per-object base lights and cookie suns, `.renderTexture` assets, baked
       reflection probes, Display 1 only (`tests/projects/builtinrp`, `baked`, `display`). Left:
-      first-frame motion of objects made and moved that frame, skinned motion vectors.
+      first-frame motion of objects made and moved that frame.
 - [x] Built-in RP features: projectors, replacement shaders, oblique mirror cameras with inverted
       culling and target buffers, cubemap renders, realtime reflection probes, camera skyboxes,
       Deferred Shading (Unity's deferred shaders) and Vertex Lit paths, material variants, raster
@@ -174,12 +174,13 @@ In dependency order; each item ends with an Editor-reference probe.
 - [x] URP 2D renderer: sprites lit by 2D lights (global, point, spot, freeform, sprite), 2D
       shadows (ShadowCaster2D, on Clipper2D), the light textures and blend styles;
       `tests/projects/urp2d` matches the Editor within 0.01/255.
-- [x] Directional shadow cascades with conservative enclosing spheres (URP's asset asks for them):
+- [x] Directional shadow cascades with conservative and non-conservative enclosing spheres:
       each cascade's own slice out to the shadow distance, culled from the previous split;
-      `shadows` and `lights_shadows` now match the Editor (1 pixel over 8/255). Left: the legacy
-      spheres' slice depth is a fit (the built-in pipeline's, within 1%); the conservative
-      iterative sphere is the Editor's (Q393). (Multiple render targets are
-      in; URP's deferred path stays off as on the Editor's OpenGL device.)
+      `shadows` and `lights_shadows` now match the Editor (1 pixel over 8/255), and both the
+      conservative iterative sphere (Q393) and the non-conservative frustum-corner sphere
+      (built-in pipeline, `tests/projects/lighting` `shadow_globals*.txt`) match the Editor.
+      (Multiple render targets are in; URP's deferred path stays off as on the Editor's OpenGL
+      device.)
 - [x] Shader Graph assets: their ScriptedImporter runs unmodified and the ShaderLab it generates
       (`LibraryUnbound/GeneratedShaders`) is compiled like any shader; `tests/projects/shadergraph`
       matches the Editor's image (mean difference 0.02/255).

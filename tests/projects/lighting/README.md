@@ -45,9 +45,10 @@ the gate below lists every remaining difference.
 Suite gate (6000.0.71f1, Linux GPU, two identical runs of 2026-11-16): both devices' images are gated by `compare_images.py --gate`, OpenGL Core with
 `image-residuals.json` (28 of 31 images listed) and Vulkan with `image-residuals-vulkan.json` (24 of
 27), each entry with its pixel count, largest difference and reason: directional shadow edges
-(pixels along shadow boundaries, 41 to 582 pixels); 1–2/255 sRGB rounding pixels on point/spot
-lighting (mean 0.00); and VertexLit's silhouette pixels (13 to 20, up to 44/255; not traced). The
-directional shadow edges and VertexLit silhouettes are open in docs/COMPATIBILITY_GAPS.md
+(pixels along shadow boundaries, 35 to 564 pixels on OpenGL Core and 38 to 419 on Vulkan, mean
+difference at most 0.02, after frustum-corner cascade spheres); 1–2/255 sRGB rounding pixels on
+point/spot lighting (mean 0.00); and VertexLit's silhouette pixels (13 to 20, up to 44/255; not
+traced). The directional shadow edges and VertexLit silhouettes are open in docs/COMPATIBILITY_GAPS.md
 (built-in lighting images). Any other difference fails.
 
 VertexLit controls (`vertexlit_ambient`, `vertexlit_point`, `vertexlit_directional`,

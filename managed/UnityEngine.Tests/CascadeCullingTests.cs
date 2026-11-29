@@ -315,6 +315,21 @@ namespace UnityEngine.Tests
             m_Camera.projectionMatrix = oblique;
             AssertEnclosesSlice(m_Camera, 0f, 0.5f, 0.2f);
             AssertEnclosesSlice(m_Camera, 0.5f, 1f, 0.2f);
+
+            // Narrow deep slice at large near/far distances exercises the circumsphere branch far from the origin.
+            m_Camera.ResetProjectionMatrix();
+            m_Camera.usePhysicalProperties = false;
+            m_Camera.fieldOfView = 15f;
+            m_Camera.nearClipPlane = 10000f;
+            m_Camera.farClipPlane = 20000f;
+            AssertEnclosesSlice(m_Camera, 0f, 1f, 1f);
+
+            // Orthographic camera slice (near and far faces equal size: circumsphere branch).
+            m_Camera.orthographic = true;
+            m_Camera.orthographicSize = 5f;
+            m_Camera.nearClipPlane = 0.3f;
+            m_Camera.farClipPlane = 100f;
+            AssertEnclosesSlice(m_Camera, 0f, 0.5f, 1f);
         }
 
         static void AssertEnclosesSlice(Camera camera, float from, float to, float share)

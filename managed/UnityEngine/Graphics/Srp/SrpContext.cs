@@ -653,21 +653,26 @@ namespace UnityEngine.Rendering
 
         static void Circumsphere(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, ReadOnlySpan<Vector3> points, out Vector3 center, out float radius)
         {
-            double a = Det4(p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0, p2.x, p2.y, p2.z, 1.0, p3.x, p3.y, p3.z, 1.0);
-            if (Math.Abs(a) > 1e-12)
+            double ax = p1.x - (double)p0.x, ay = p1.y - (double)p0.y, az = p1.z - (double)p0.z;
+            double bx = p2.x - (double)p0.x, by = p2.y - (double)p0.y, bz = p2.z - (double)p0.z;
+            double cx = p3.x - (double)p0.x, cy = p3.y - (double)p0.y, cz = p3.z - (double)p0.z;
+            double a2 = ax * ax + ay * ay + az * az;
+            double b2 = bx * bx + by * by + bz * bz;
+            double c2 = cx * cx + cy * cy + cz * cz;
+            double bcx = by * cz - bz * cy, bcy = bz * cx - bx * cz, bcz = bx * cy - by * cx;
+            double denom = 2.0 * (ax * bcx + ay * bcy + az * bcz);
+            double scale = Math.Sqrt(a2 * b2 * c2);
+            if (scale > 0.0 && Math.Abs(denom) > 1e-12 * scale)
             {
-                double s0 = (double)p0.x * p0.x + (double)p0.y * p0.y + (double)p0.z * p0.z;
-                double s1 = (double)p1.x * p1.x + (double)p1.y * p1.y + (double)p1.z * p1.z;
-                double s2 = (double)p2.x * p2.x + (double)p2.y * p2.y + (double)p2.z * p2.z;
-                double s3 = (double)p3.x * p3.x + (double)p3.y * p3.y + (double)p3.z * p3.z;
-                double dx = Det4(s0, p0.y, p0.z, 1.0, s1, p1.y, p1.z, 1.0, s2, p2.y, p2.z, 1.0, s3, p3.y, p3.z, 1.0);
-                double dy = Det4(p0.x, s0, p0.z, 1.0, p1.x, s1, p1.z, 1.0, p2.x, s2, p2.z, 1.0, p3.x, s3, p3.z, 1.0);
-                double dz = Det4(p0.x, p0.y, s0, 1.0, p1.x, p1.y, s1, 1.0, p2.x, p2.y, s2, 1.0, p3.x, p3.y, s3, 1.0);
-                double inv2a = 0.5 / a;
-                float cx = (float)(dx * inv2a), cy = (float)(dy * inv2a), cz = (float)(dz * inv2a);
-                if (float.IsFinite(cx) && float.IsFinite(cy) && float.IsFinite(cz))
+                double cax = cy * az - cz * ay, cay = cz * ax - cx * az, caz = cx * ay - cy * ax;
+                double abx = ay * bz - az * by, aby = az * bx - ax * bz, abz = ax * by - ay * bx;
+                double inv = 1.0 / denom;
+                float ox = (float)(p0.x + (a2 * bcx + b2 * cax + c2 * abx) * inv);
+                float oy = (float)(p0.y + (a2 * bcy + b2 * cay + c2 * aby) * inv);
+                float oz = (float)(p0.z + (a2 * bcz + b2 * caz + c2 * abz) * inv);
+                if (float.IsFinite(ox) && float.IsFinite(oy) && float.IsFinite(oz))
                 {
-                    center = new Vector3(cx, cy, cz);
+                    center = new Vector3(ox, oy, oz);
                     float r2 = MaxSquaredDistance(points, center);
                     if (float.IsFinite(r2))
                     {
@@ -679,27 +684,6 @@ namespace UnityEngine.Rendering
             // Degenerate slice (e.g. collapsed near/far or zero-size frustum): bound the eight points.
             center = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
             radius = MathF.Sqrt(Math.Max(0f, MaxSquaredDistance(points, center)));
-        }
-
-        static double Det4(
-            double m00, double m01, double m02, double m03,
-            double m10, double m11, double m12, double m13,
-            double m20, double m21, double m22, double m23,
-            double m30, double m31, double m32, double m33)
-        {
-            double s0 = m00 * m11 - m10 * m01;
-            double s1 = m00 * m12 - m10 * m02;
-            double s2 = m00 * m13 - m10 * m03;
-            double s3 = m01 * m12 - m11 * m02;
-            double s4 = m01 * m13 - m11 * m03;
-            double s5 = m02 * m13 - m12 * m03;
-            double c5 = m22 * m33 - m32 * m23;
-            double c4 = m21 * m33 - m31 * m23;
-            double c3 = m21 * m32 - m31 * m22;
-            double c2 = m20 * m33 - m30 * m23;
-            double c1 = m20 * m32 - m30 * m22;
-            double c0 = m20 * m31 - m30 * m21;
-            return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
         }
 
         [global::System.Diagnostics.Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
