@@ -16,6 +16,10 @@ impl Line<'_> {
         self.text.is_empty()
     }
 
+    fn is_comment(&self) -> bool {
+        self.text.starts_with('#')
+    }
+
     fn is_seq_item(&self) -> bool {
         self.text == "-" || self.text.starts_with("- ")
     }
@@ -24,33 +28,35 @@ impl Line<'_> {
 pub(crate) struct Parser<'a> {
     lines: Vec<Line<'a>>,
     pos: usize,
+    null_scalars_are_strings: bool,
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(text: &'a str, first_line: usize) -> Self {
+    pub(crate) fn new(text: &'a str, first_line: usize, null_scalars_are_strings: bool) -> Self {
         let lines = text
             .split('\n')
             .enumerate()
-            .filter_map(|(i, raw)| {
+            .map(|(i, raw)| {
                 let raw = raw.strip_suffix('\r').unwrap_or(raw);
                 let trimmed = raw.trim_start_matches(' ');
-                if trimmed.starts_with('#') {
-                    return None;
-                }
                 let text = trimmed.trim_end();
-                Some(Line {
+                Line {
                     indent: raw.len() - trimmed.len(),
                     text,
                     number: first_line + i,
-                })
+                }
             })
             .collect();
-        Self { lines, pos: 0 }
+        Self {
+            lines,
+            pos: 0,
+            null_scalars_are_strings,
+        }
     }
 
     fn peek_content(&mut self) -> Option<Line<'a>> {
         while let Some(line) = self.lines.get(self.pos) {
-            if !line.is_blank() {
+            if !line.is_blank() && !line.is_comment() {
                 return Some(*line);
             }
             self.pos += 1;
@@ -153,18 +159,21 @@ impl<'a> Parser<'a> {
         match rest.as_bytes()[0] {
             b'{' | b'[' => {
                 let mut text = rest.to_string();
-                while !flow_balanced(&text) {
+                while let Some(quoted) = flow_continuation(&text) {
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
-                    text.push(' ');
-                    text.push_str(next.text);
+                    if quoted || !next.is_comment() {
+                        text.push(' ');
+                        text.push_str(next.text);
+                    }
                     self.pos += 1;
                 }
                 let mut flow = Flow {
                     chars: text.as_bytes(),
                     pos: 0,
                     text: &text,
+                    null_scalars_are_strings: self.null_scalars_are_strings,
                 };
                 let value = flow.value()?;
                 Ok(value)
@@ -189,6 +198,10 @@ impl<'a> Parser<'a> {
                 let mut pending_breaks = 0;
                 let mut lookahead = self.pos;
                 while let Some(next) = self.lines.get(lookahead) {
+                    if next.is_comment() {
+                        lookahead += 1;
+                        continue;
+                    }
                     if next.is_blank() {
                         pending_breaks += 1;
                         lookahead += 1;
@@ -207,7 +220,7 @@ impl<'a> Parser<'a> {
                     lookahead += 1;
                     self.pos = lookahead;
                 }
-                Ok(scalar_or_null(value))
+                Ok(scalar_or_null(value, self.null_scalars_are_strings))
             }
         }
     }
@@ -260,9 +273,9 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn scalar_or_null(text: String) -> Value {
+fn scalar_or_null(text: String, null_scalars_are_strings: bool) -> Value {
     match text.as_str() {
-        "~" | "null" => Value::Null,
+        "~" | "null" if !null_scalars_are_strings => Value::Null,
         _ => Value::Scalar(text),
     }
 }
@@ -301,7 +314,8 @@ fn starts_block_map(content: &str) -> bool {
     }
 }
 
-fn flow_balanced(text: &str) -> bool {
+// Whether an unfinished flow collection needs more lines and is inside a quoted scalar.
+fn flow_continuation(text: &str) -> Option<bool> {
     let mut depth = 0i32;
     let mut quote: Option<u8> = None;
     let bytes = text.as_bytes();
@@ -327,7 +341,7 @@ fn flow_balanced(text: &str) -> bool {
         }
         i += 1;
     }
-    depth <= 0 && quote.is_none()
+    (depth > 0 || quote.is_some()).then_some(quote.is_some())
 }
 
 fn quoted_closed(text: &str, quote: u8) -> bool {
@@ -437,6 +451,7 @@ struct Flow<'t> {
     chars: &'t [u8],
     pos: usize,
     text: &'t str,
+    null_scalars_are_strings: bool,
 }
 
 impl Flow<'_> {
@@ -526,7 +541,7 @@ impl Flow<'_> {
                 Ok(if text.is_empty() {
                     Value::Null
                 } else {
-                    scalar_or_null(text.to_string())
+                    scalar_or_null(text.to_string(), self.null_scalars_are_strings)
                 })
             }
         }

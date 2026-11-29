@@ -22,12 +22,16 @@ pub struct Document {
 
 /// Parses a plain YAML block (a `.meta` file, `manifest`-like text without document headers).
 pub fn parse_value(text: &str) -> Result<Value> {
-    let mut parser = parse::Parser::new(text, 0);
+    let mut parser = parse::Parser::new(text, 0, false);
     parser.parse_block(0)
 }
 
 /// Parses a tagged multi-document file. Documents are parsed in parallel.
 pub fn parse_documents(text: &str) -> Result<Vec<Document>> {
+    parse_documents_with(text, false)
+}
+
+fn parse_documents_with(text: &str, null_scalars_are_strings: bool) -> Result<Vec<Document>> {
     let mut chunks = Vec::new();
     let mut offset = 0;
     let mut line = 0;
@@ -48,13 +52,18 @@ pub fn parse_documents(text: &str) -> Result<Vec<Document>> {
     chunks
         .into_par_iter()
         .map(|(header, body, first_line)| {
-            parse_document(header, body, first_line)
+            parse_document(header, body, first_line, null_scalars_are_strings)
                 .with_context(|| format!("in document `{header}` (line {first_line})"))
         })
         .collect()
 }
 
-fn parse_document(header: &str, body: &str, first_line: usize) -> Result<Document> {
+fn parse_document(
+    header: &str,
+    body: &str,
+    first_line: usize,
+    null_scalars_are_strings: bool,
+) -> Result<Document> {
     // `--- !u!1 &123 stripped`
     let mut class_id = 0;
     let mut file_id = 0;
@@ -68,7 +77,7 @@ fn parse_document(header: &str, body: &str, first_line: usize) -> Result<Documen
             stripped = true;
         }
     }
-    let mut parser = parse::Parser::new(body, first_line);
+    let mut parser = parse::Parser::new(body, first_line, null_scalars_are_strings);
     let value = parser.parse_block(0)?;
     let (type_name, body) = match value {
         Value::Map(mut map) if !map.is_empty() => map.0.swap_remove(0),
