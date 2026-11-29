@@ -128,13 +128,67 @@ fn procedural_instancing(code: &str) -> Option<bool> {
     Some(found)
 }
 
+/// Blanks `//` line comments and `/* ... */` block comments with spaces while preserving newlines
+/// and string literals (single pass, matching `ShaderLab.BlankComments`).
+fn blank_comments(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    i += code[i..].chars().next().unwrap().len_utf8();
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += code[i..].chars().next().unwrap().len_utf8();
+                }
+            }
+            out.push_str(&code[start..i]);
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                out.push(' ');
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push_str("  ");
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    out.push_str("  ");
+                    i += 2;
+                    break;
+                }
+                let ch = code[i..].chars().next().unwrap();
+                if ch == '\n' || ch == '\r' {
+                    out.push(ch);
+                } else {
+                    out.push(' ');
+                }
+                i += ch.len_utf8();
+            }
+        } else {
+            let ch = code[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// Whether a program declares GPU instancing (`#pragma multi_compile_instancing`, or a surface
 /// shader without `noinstancing`, matching the Unity 6000.0.71f1 Editor,
 /// tests/projects/materialeditorfields instancing.*). An `#include_with_pragmas` without a direct
 /// instancing pragma leaves it unknown.
 fn instancing(code: &str, surface: bool) -> Option<bool> {
+    let stripped = blank_comments(code);
     let mut saw_include_with_pragmas = false;
-    for line in code.lines() {
+    for line in stripped.lines() {
         let Some(rest) = line.trim_start().strip_prefix('#') else {
             continue;
         };
@@ -148,7 +202,10 @@ fn instancing(code: &str, surface: bool) -> Option<bool> {
         }
     }
     if surface {
-        if !surface_options(code).iter().any(|o| o == "noinstancing") {
+        if !surface_options_stripped(&stripped)
+            .iter()
+            .any(|o| o == "noinstancing")
+        {
             return Some(true);
         }
         return if saw_include_with_pragmas {
@@ -1062,12 +1119,16 @@ impl State {
 }
 
 /// A surface program's `#pragma surface` options: the words after its function and lighting
-/// model (stripping any trailing `//` comment).
+/// model (ignoring `//` and `/* ... */` comments).
 fn surface_options(code: &str) -> Vec<String> {
-    code.lines()
+    surface_options_stripped(&blank_comments(code))
+}
+
+fn surface_options_stripped(stripped: &str) -> Vec<String> {
+    stripped
+        .lines()
         .find_map(|line| {
-            let l = line.split("//").next().unwrap_or(line).trim();
-            let rest = l.strip_prefix('#')?.trim_start();
+            let rest = line.trim().strip_prefix('#')?.trim_start();
             let mut words = rest.split_whitespace();
             if words.next()? != "pragma" || words.next()? != "surface" {
                 return None;

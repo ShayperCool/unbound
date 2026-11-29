@@ -92,12 +92,15 @@ ENDCG } }
             var procOnly = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEProc\" { SubShader { Pass { CGPROGRAM\n#pragma instancing_options procedural:Setup\nENDCG } } }", false);
             var surfDef = ShaderUtil.CreateShaderAsset("Shader \"Tests/MESurf\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert\nENDCG } }", false);
             var surfNoInst = ShaderUtil.CreateShaderAsset("Shader \"Tests/MESurfNo\" { SubShader { CGPROGRAM\n#pragma surface surf Lambert noinstancing // off\nENDCG } }", false);
-            var commentSlashStar = ShaderUtil.CreateShaderAsset("Shader \"http://Tests/MEComment1\" { SubShader { Pass { CGPROGRAM\n// /* note\n#pragma multi_compile_instancing\n// */\nENDCG } } }", false);
+            var commentSlashStar = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEComment1\" { SubShader { Pass { CGPROGRAM\n// /* note\n#pragma multi_compile_instancing\n// */\nENDCG } } }", false);
             var multilineBlockEnd = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEComment2\" { SubShader { Pass { CGPROGRAM\nfloat x; /*\n*/ #pragma multi_compile_instancing\nENDCG } } }", false);
             var inc = ShaderUtil.CreateShaderAsset(IncludePragmaSrc, false);
-            var usePass = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEUsePass\" { SubShader { UsePass \"Standard/FORWARD\" } }", false);
+            var usePass = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEUsePass\" { SubShader { usepass \"Standard/FORWARD\" } }", false);
             var fallback = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEFallback\" { SubShader { Pass { } } FallBack \"Standard\" }", false);
-            var multiSub = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEMultiSub\" { Subshader { Tags { \"RenderPipeline\"=\"UniversalPipeline\" } Pass { CGPROGRAM\n#pragma multi_compile_instancing\nENDCG } } Subshader { Pass { } } }", false);
+            var multiSub = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEMultiSub\" { Subshader { Pass { CGPROGRAM\n#pragma multi_compile_instancing\nENDCG } } Subshader { Pass { } } }", false);
+            var rpTag = ShaderUtil.CreateShaderAsset("Shader \"Tests/MERpTag\" { SubShader { Tags { \"renderpipeline\"=\"UniversalPipeline\" } Pass { CGPROGRAM\n#pragma multi_compile_instancing\nENDCG } } }", false);
+            var lodLower = ShaderUtil.CreateShaderAsset("Shader \"Tests/MELod\" { SubShader { lod 200 Pass { CGPROGRAM\n#pragma multi_compile_instancing\nENDCG } } }", false);
+            var strUrlBeforeFallback = ShaderUtil.CreateShaderAsset("Shader \"http://Tests/MEUrl\" { SubShader { Pass { } } FallBack \"Standard\" }", false);
             var excl = ShaderUtil.CreateShaderAsset("Shader \"Tests/MEExcl\" { SubShader { Pass { CGPROGRAM\n#pragma exclude_renderers d3d11\n#pragma multi_compile_instancing\nENDCG } } }", false);
             var diskStyle = Shader.Create("Tests/MEDiskUnreadable", 2000);
 
@@ -115,7 +118,7 @@ ENDCG } }
             Debug.unityLogger.logHandler = capture;
             try
             {
-                foreach (var unknownShader in new[] { inc, usePass, fallback, multiSub, excl, diskStyle })
+                foreach (var unknownShader in new[] { inc, usePass, fallback, multiSub, rpTag, lodLower, strUrlBeforeFallback, excl, diskStyle })
                 {
                     capture.Entries.Clear();
                     Stubs.Forget(unknownKey);
