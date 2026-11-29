@@ -204,13 +204,20 @@ namespace UnityEngine
 
         /// <summary>Ends an IMGUIContainer's handler call; after a Layout event its layout is
         /// computed over <paramref name="layoutSize"/>.</summary>
-        internal static void EndContainerGUI(OuterGUI outer, Rect layoutSize, bool reportClips)
+        internal static void EndContainerGUI(OuterGUI outer, Rect layoutSize, bool reportClips, bool runLayout = true, Action beforeEnd = null)
         {
             try
             {
-                if (Event.current != null && Event.current.type == EventType.Layout)
-                    GUILayoutUtility.LayoutFromContainer(layoutSize.width, layoutSize.height);
-                if (reportClips) ReportUnpoppedClips();
+                try
+                {
+                    if (runLayout && Event.current != null && Event.current.type == EventType.Layout)
+                        GUILayoutUtility.LayoutFromContainer(layoutSize.width, layoutSize.height);
+                    if (reportClips) ReportUnpoppedClips();
+                }
+                finally
+                {
+                    beforeEnd?.Invoke();
+                }
             }
             finally
             {
