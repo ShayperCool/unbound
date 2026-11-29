@@ -262,6 +262,14 @@ namespace UnityEngine.Tests
             + Fixture.Clip(Fixture.ClipA, "Human", Moving(Fixture.s_A, "z"))
             + Fixture.Clip(Fixture.ClipB, "Generic", Array.Empty<(string, float)>());
 
+        RuntimeAnimatorController WithGenericClip(RuntimeAnimatorController controller, string clipName, AnimationClip replacement)
+        {
+            var overrides = new AnimatorOverrideController(controller);
+            m_Created.Add(overrides);
+            overrides[clipName] = replacement;
+            return overrides;
+        }
+
         /// <summary>A cross-fade between a humanoid state and a generic state blends both motions
         /// during the transition and hands over cleanly to generic motion on the completion step
         /// (6000.0.71f1, tests/projects/humanoid genericCut.fadeToGenericOn / fadeToHumanOn).</summary>
@@ -273,8 +281,7 @@ namespace UnityEngine.Tests
             var generic = GenericMovingClip("GenericMove", 2f, 30f);
             m_Created.Add(generic);
             var animator = Fixture.Rig(HumanAndGenericYaml(startWithHuman: toGeneric), m_Created);
-            var controller = animator.runtimeAnimatorController;
-            controller.Graph.Layers[0].States.First(s => s.Name == "Generic").Motion = generic;
+            var controller = WithGenericClip(animator.runtimeAnimatorController, "Generic", generic);
             animator.runtimeAnimatorController = null;
 
             var graph = PlayableGraph.Create("human-generic-crossfade");
@@ -333,8 +340,7 @@ namespace UnityEngine.Tests
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
                     var animator = Fixture.Rig(HumanAndGenericYaml(startWithHuman: true), m_Created);
-                    var controller = animator.runtimeAnimatorController;
-                    controller.Graph.Layers[0].States.First(s => s.Name == "Generic").Motion = generic;
+                    var controller = WithGenericClip(animator.runtimeAnimatorController, "Generic", generic);
                     animator.runtimeAnimatorController = null;
 
                     var graph = PlayableGraph.Create("unmeasured-crossfade");
@@ -345,6 +351,7 @@ namespace UnityEngine.Tests
                     graph.Evaluate(0f);
                     playable.CrossFade("Generic", 0.25f, 0, 0f);
                     graph.Evaluate(0.1f);
+                    graph.Evaluate(0.1f);
 
                     Assert.Contains(logs, l => l.Contains(key, StringComparison.Ordinal));
                     Assert.True(MathF.Abs(animator.deltaPosition.x) < 1e-4f,
@@ -354,8 +361,7 @@ namespace UnityEngine.Tests
                 logs.Clear();
                 Stubs.Forget(key);
                 var measuredAnimator = Fixture.Rig(HumanAndGenericYaml(startWithHuman: true), m_Created);
-                var measuredController = measuredAnimator.runtimeAnimatorController;
-                measuredController.Graph.Layers[0].States.First(s => s.Name == "Generic").Motion = generic;
+                var measuredController = WithGenericClip(measuredAnimator.runtimeAnimatorController, "Generic", generic);
                 measuredAnimator.runtimeAnimatorController = null;
                 var measuredGraph = PlayableGraph.Create("measured-crossfade");
                 m_Graphs.Add(measuredGraph);
@@ -365,7 +371,10 @@ namespace UnityEngine.Tests
                 measuredGraph.Evaluate(0f);
                 measuredPlayable.CrossFade("Generic", 0.25f, 0, 0f);
                 measuredGraph.Evaluate(0.1f);
+                measuredGraph.Evaluate(0.1f);
                 Assert.DoesNotContain(logs, l => l.Contains(key, StringComparison.Ordinal));
+                Assert.True(measuredAnimator.deltaPosition.x > 0.02f,
+                    $"measured family should blend generic X step, got {measuredAnimator.deltaPosition}");
             }
             finally
             {
@@ -374,32 +383,141 @@ namespace UnityEngine.Tests
             }
         }
 
-        /// <summary>A zero-weight or root-masked upper override humanoid layer over a generic base
-        /// must not pull the base layer into humanoid-generic blending.</summary>
-        [Theory]
-        [InlineData(true)]
-        [InlineData(false)]
-        public void InactiveOrRootMaskedUpperHumanLayerKeepsGenericBaseMotion(bool zeroWeight)
+        /// <summary>An upper override layer playing a generic clip (with WriteDefaults enabled) over
+        /// a moving humanoid base layer must not freeze the base layer's humanoid root motion or
+        /// detach the body from the root.</summary>
+        [Fact]
+        public void UpperOverrideGenericLayerPreservesHumanoidBaseRootMotionAndBody()
         {
-            var generic = GenericMovingClip("GenericBase", 2f, 0f);
+            var generic = new AnimationClip { name = "PropAnim" };
+            generic.SetCurve("Prop", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 1f));
             m_Created.Add(generic);
-            var animator = Fixture.Rig(Fixture.LayerController(0, zeroWeight ? 0f : 1f), m_Created);
-            var controller = animator.runtimeAnimatorController;
-            controller.Graph.Layers[0].States[0].Motion = generic;
-            if (!zeroWeight)
-            {
-                var mask = new AvatarMask();
-                m_Created.Add(mask);
-                mask.SetHumanoidBodyPartActive(AvatarMaskBodyPart.Root, false);
-                controller.Graph.Layers[1].Mask = mask;
-            }
+
+            var animator = Fixture.Rig(Fixture.LayerController(0, 1f, a: Moving(Fixture.s_A, "z")), m_Created);
+            animator.runtimeAnimatorController.Graph.Layers[1].States[0].WriteDefaults = true;
+            animator.runtimeAnimatorController = WithGenericClip(animator.runtimeAnimatorController, "B", generic);
             animator.Update(0f);
             animator.Update(0.1f);
-            // Pure generic X motion scaled by humanScale, no humanoid Z step, pivot rests at root.
-            Assert.True(animator.deltaPosition.x > 0.1f, $"expected generic X motion, got {animator.deltaPosition}");
-            Assert.True(MathF.Abs(animator.deltaPosition.z) < 1e-5f, $"expected no humanoid Z motion, got {animator.deltaPosition}");
-            Near.Equal(0.5f, animator.pivotWeight, 1e-6f);
-            Assert.True((animator.pivotPosition - animator.rootPosition).magnitude < 1e-5f);
+            animator.Update(0.1f);
+
+            // Humanoid base layer still advances along Z and body stays near the root (no unsubtracted drift).
+            Assert.True(animator.deltaPosition.z > 0.05f, $"expected humanoid Z step, got {animator.deltaPosition}");
+            Assert.True(MathF.Abs(animator.bodyPosition.z - animator.rootPosition.z) < 0.25f,
+                $"expected body aligned with root, got body={animator.bodyPosition}, root={animator.rootPosition}");
+        }
+
+        /// <summary>Unmeasured humanoid/generic cross-fade shapes (WriteDefaults = false on the generic
+        /// state, GameTime update mode, applyRootMotion = false, or an attached controller) do not
+        /// silently enable generic blending, and unmeasured playable shapes still emit the warning.</summary>
+        [Theory]
+        [InlineData("writeDefaultsOff")]
+        [InlineData("gameTime")]
+        [InlineData("rootMotionOff")]
+        [InlineData("attached")]
+        public void UnmeasuredCrossFadeShapesKeepFallbackAndWarn(string mode)
+        {
+            const string key = "AnimatorControllerPlayable root motion of a transition between humanoid and generic states";
+            var generic = GenericMovingClip("GenericMove", 2f, 30f);
+            m_Created.Add(generic);
+            var logs = new List<string>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Stubs.Forget(key);
+            Debug.unityLogger.logHandler = new Fixture.CaptureHandler(prevHandler, logs);
+            try
+            {
+                var animator = Fixture.Rig(HumanAndGenericYaml(startWithHuman: true), m_Created);
+                var baseController = animator.runtimeAnimatorController;
+                var genericState = baseController.Graph.Layers[0].States.First(s => s.Name == "Generic");
+                if (mode == "writeDefaultsOff") genericState.WriteDefaults = false;
+                var controller = WithGenericClip(baseController, "Generic", generic);
+                if (mode == "rootMotionOff") animator.applyRootMotion = false;
+
+                if (mode == "attached")
+                {
+                    animator.runtimeAnimatorController = controller;
+                    animator.Update(0f);
+                    animator.CrossFade("Generic", 0.25f, 0, 0f);
+                    animator.Update(0.1f);
+                    animator.Update(0.1f);
+                    Assert.True(MathF.Abs(animator.deltaPosition.x) < 1e-4f,
+                        $"attached controller should not blend generic X step, got {animator.deltaPosition}");
+                    return;
+                }
+
+                animator.runtimeAnimatorController = null;
+                var graph = PlayableGraph.Create("unmeasured-shape-" + mode);
+                m_Graphs.Add(graph);
+                graph.SetTimeUpdateMode(mode == "gameTime" ? DirectorUpdateMode.GameTime : DirectorUpdateMode.Manual);
+                var playable = AnimatorControllerPlayable.Create(graph, controller);
+                AnimationPlayableOutput.Create(graph, "animation", animator).SetSourcePlayable(playable);
+                graph.Evaluate(0f);
+                playable.CrossFade("Generic", 0.25f, 0, 0f);
+                graph.Evaluate(0.1f);
+                graph.Evaluate(0.1f);
+
+                Assert.True(MathF.Abs(animator.deltaPosition.x) < 1e-4f,
+                    $"{mode} should not blend generic X step, got {animator.deltaPosition}");
+                if (mode != "rootMotionOff")
+                    Assert.Contains(logs, l => l.Contains(key, StringComparison.Ordinal));
+                else
+                    Assert.DoesNotContain(logs, l => l.Contains(key, StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Stubs.Forget(key);
+            }
+        }
+
+        /// <summary>Non-yaw generic root rotation or vertical generic translation in a measured
+        /// cross-fade emits an unmeasured diagnostic so it is never silently approximated.</summary>
+        [Fact]
+        public void CrossFadeWarnsOnUnmeasuredPitchAndVerticalGenericMotion()
+        {
+            const string rotKey = "AnimatorControllerPlayable cross-fade with non-yaw generic root rotation";
+            const string yKey = "AnimatorControllerPlayable cross-fade with vertical generic root translation";
+            var generic = new AnimationClip { name = "GenericPitchAndY" };
+            generic.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Constant(0f, 1f, 0f));
+            generic.SetCurve("", typeof(Transform), "localPosition.y", AnimationCurve.Linear(0f, 0f, 1f, 2f));
+            generic.SetCurve("", typeof(Transform), "localPosition.z", AnimationCurve.Constant(0f, 1f, 0f));
+            var q0 = Quaternion.identity;
+            var q1 = Quaternion.Euler(20f, 30f, 0f);
+            generic.SetCurve("", typeof(Transform), "localRotation.x", AnimationCurve.Linear(0f, q0.x, 1f, q1.x));
+            generic.SetCurve("", typeof(Transform), "localRotation.y", AnimationCurve.Linear(0f, q0.y, 1f, q1.y));
+            generic.SetCurve("", typeof(Transform), "localRotation.z", AnimationCurve.Linear(0f, q0.z, 1f, q1.z));
+            generic.SetCurve("", typeof(Transform), "localRotation.w", AnimationCurve.Linear(0f, q0.w, 1f, q1.w));
+            m_Created.Add(generic);
+
+            var logs = new List<string>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Stubs.Forget(rotKey);
+            Stubs.Forget(yKey);
+            Debug.unityLogger.logHandler = new Fixture.CaptureHandler(prevHandler, logs);
+            try
+            {
+                var animator = Fixture.Rig(HumanAndGenericYaml(startWithHuman: true), m_Created);
+                var controller = WithGenericClip(animator.runtimeAnimatorController, "Generic", generic);
+                animator.runtimeAnimatorController = null;
+
+                var graph = PlayableGraph.Create("pitch-y-crossfade");
+                m_Graphs.Add(graph);
+                graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+                var playable = AnimatorControllerPlayable.Create(graph, controller);
+                AnimationPlayableOutput.Create(graph, "animation", animator).SetSourcePlayable(playable);
+                graph.Evaluate(0f);
+                playable.CrossFade("Generic", 0.25f, 0, 0f);
+                graph.Evaluate(0.1f);
+                graph.Evaluate(0.1f);
+
+                Assert.Contains(logs, l => l.Contains(rotKey, StringComparison.Ordinal));
+                Assert.Contains(logs, l => l.Contains(yKey, StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Stubs.Forget(rotKey);
+                Stubs.Forget(yKey);
+            }
         }
     }
 }

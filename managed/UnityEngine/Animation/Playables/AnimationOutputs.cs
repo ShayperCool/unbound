@@ -355,6 +355,8 @@ namespace Unbound.Runtime.Playables
         internal ControllerKind AdditiveBodyController;
         /// <summary>The sole explicit controller output whose generic base supplies this evaluation's movement.</summary>
         internal ControllerKind GenericMotionController;
+        /// <summary>The sole explicit controller output running a measured humanoid/generic base-layer cross-fade.</summary>
+        internal ControllerKind GenericCrossfadeController;
         bool m_ExplicitEvaluation, m_CanMoveDuringJob, m_JobInterrupted;
         internal bool UsesDefaultHumanJobPose;
         AnimatorRootMotion? m_JobHumanStep;
@@ -411,6 +413,7 @@ namespace Unbound.Runtime.Playables
             e.ScriptedJobOutput = null;
             e.AdditiveBodyController = null;
             e.GenericMotionController = null;
+            e.GenericCrossfadeController = null;
             e.m_CanMoveDuringJob = e.m_JobInterrupted = false;
             e.m_JobHumanStep = null;
             e.OutputWeight = 1f;
@@ -1078,6 +1081,7 @@ namespace Unbound.Runtime.Playables
         RootMotionMode MotionModeOf(Animator animator, List<(PlayableOutputData Output, double Dt, bool Seek)> outputs)
         {
             GenericMotionController = null;
+            GenericCrossfadeController = null;
             bool requested = animator.m_ApplyRootMotion || MoveCallbacks.Any(animator);
             if (!animator.isHuman) return requested ? RootMotionMode.Compute : RootMotionMode.Zero;
             if (animator.m_Player == null && outputs.Count == 1 && AnimationOutputs.ActiveCount(animator) == 1)
@@ -1101,6 +1105,8 @@ namespace Unbound.Runtime.Playables
                             GenericMotionController = controller;
                             return requested ? RootMotionMode.Compute : RootMotionMode.GenericControllerWithoutRootMotion;
                         }
+                        if (CanBlendGenericCrossfade(animator, o, controller, m_ExplicitEvaluation))
+                            GenericCrossfadeController = controller;
                         if (controller.HasHumanClips) return RootMotionMode.Human;
                     }
                     // Generic root curves alone move a humanoid as a generic Animator's, by its
@@ -1164,7 +1170,15 @@ namespace Unbound.Runtime.Playables
         static bool CanMoveGenericController(Animator animator, PlayableOutputData output, ControllerKind controller,
             bool explicitEvaluation) =>
             Compat.HumanPlayableGenericControllerMotion && explicitEvaluation && output.Graph.UpdateMode == DirectorUpdateMode.Manual
-            && controller.Player?.HasGenericBaseMotion == true && animator.updateMode == AnimatorUpdateMode.Normal
+            && controller.Player?.HasGenericBaseMotion(allowCompleted: Compat.HumanGenericCrossfadeMotion && animator.m_ApplyRootMotion) == true
+            && animator.updateMode == AnimatorUpdateMode.Normal
+            && !MoveCallbacks.Any(animator) && animator.GetComponent<Rigidbody>() == null && animator.GetComponent<CharacterController>() == null;
+
+        static bool CanBlendGenericCrossfade(Animator animator, PlayableOutputData output, ControllerKind controller,
+            bool explicitEvaluation) =>
+            Compat.HumanGenericCrossfadeMotion && explicitEvaluation && output.Graph.UpdateMode == DirectorUpdateMode.Manual
+            && animator.m_ApplyRootMotion && controller.Player?.HasMeasuredHumanGenericCrossfade == true
+            && animator.updateMode == AnimatorUpdateMode.Normal
             && !MoveCallbacks.Any(animator) && animator.GetComponent<Rigidbody>() == null && animator.GetComponent<CharacterController>() == null;
 
         internal static bool HumanMotionClip(PlayableNode node, bool allowMirrored = false) => node != null && !node.Destroyed

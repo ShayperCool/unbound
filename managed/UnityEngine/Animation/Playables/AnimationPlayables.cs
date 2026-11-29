@@ -857,11 +857,12 @@ namespace Unbound.Runtime.Playables
         /// goes on correcting the rest; another delta time while paused is unmeasured).</summary>
         void Humanoid(AnimationEvaluation e, AnimatorPlayer player, Unbound.Runtime.Humanoid.AnimatorHuman human, float weight, AnimStream into)
         {
+            bool allowGenericCrossfade = ReferenceEquals(e.GenericCrossfadeController, this);
             if (e.Replay) into.BodyMotion = m_LastBody;
             else
             {
                 player.BlendHumanMotion(human, out into.BodyMotion, ReferenceEquals(e.AdditiveBodyController, this),
-                    ReferenceEquals(e.GenericMotionController, this));
+                    ReferenceEquals(e.GenericMotionController, this), allowGenericCrossfade);
                 m_LastBody = into.BodyMotion;
             }
             if (into.BodyMotion.HasMotion) into.GoalsInMotion = true;
@@ -870,7 +871,7 @@ namespace Unbound.Runtime.Playables
                 Stubs.Ignored("AnimatorControllerPlayable root motion of states without humanoid clips on a humanoid",
                     "a controller with humanoid clips played through an AnimatorControllerPlayable does not move the root while only its states "
                     + "without a humanoid clip play (the root stays where it is; not measured)");
-            if (!Compat.HumanGenericCrossfadeMotion && player.TransitionMixesHumanAndGeneric && (e.Animator.m_ApplyRootMotion || MoveCallbacks.Any(e.Animator)))
+            if (!allowGenericCrossfade && player.TransitionMixesHumanAndGeneric && (e.Animator.m_ApplyRootMotion || MoveCallbacks.Any(e.Animator)))
                 Stubs.Ignored("AnimatorControllerPlayable root motion of a transition between humanoid and generic states",
                     "moves the root by the humanoid motion alone while a transition runs between a humanoid and a generic state "
                     + "(the Editor blends both motions; not modelled, tests/projects/humanoid genericCut.fade*)");
