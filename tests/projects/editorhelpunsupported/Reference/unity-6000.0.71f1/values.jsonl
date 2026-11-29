@@ -94,13 +94,23 @@
 {"k":"unsup.isRelease","v":"True"}
 {"k":"unsup.regVal.after_set_true","v":"False"}
 {"k":"unsup.isDestroySO.live","v":"False"}
-{"k":"unsup.renderSettings.same","v":"True"}
+{"k":"unsup.isDestroySO.onDisable","v":"True"}
+{"k":"unsup.isDestroySO.onDestroy","v":"True"}
+{"k":"unsup.renderSettings.type","v":"RenderSettings"}
+{"k":"unsup.renderSettings.name","v":"RenderSettings"}
+{"k":"unsup.renderSettings.hideFlags","v":"None"}
+{"k":"unsup.renderSettings.isPersistent","v":"False"}
+{"k":"unsup.renderSettings.refEq","v":"True"}
 {"k":"unsup.type.null","v":"<null>"}
 {"k":"unsup.type.empty","v":"<null>"}
 {"k":"unsup.type.transform","v":"UnityEngine.Transform"}
 {"k":"unsup.type.editor","v":"UnityEditor.Editor"}
 {"k":"unsup.type.script","v":"PlainHelpScript"}
 {"k":"unsup.type.system","v":"System.Int32"}
+{"k":"unsup.type.nested_slash","v":"OuterHelpClass+InnerHelpClass"}
+{"k":"unsup.type.nested_plus","v":"<null>"}
+{"k":"unsup.type.nested_deep","v":"OuterHelpClass+InnerHelpClass+DeepHelpClass"}
+{"k":"unsup.type.asm_qual","v":"<null>"}
 {"k":"unsup.type.unknown","v":"<null>"}
 {"k":"unsup.nice3.zero","v":"(0,0,0)"}
 {"k":"unsup.nice3.neg_zero","v":"(0,0,0)"}
@@ -121,6 +131,7 @@
 {"k":"unsup.hidden.missing_dot","v":"False"}
 {"k":"unsup.hidden.empty","v":"False"}
 {"k":"unsup.hidden.null","v":"ok:False"}
+{"k":"unsup.hidden.os_flag_matches","v":"True"}
 {"k":"unsup.localid.null","v":"ex:ArgumentNullException"}
 {"k":"unsup.localid.rt","v":"ex:ArgumentException:Input object must be persistent"}
 {"k":"unsup.localid.txt_matches","v":"True"}
@@ -142,10 +153,21 @@
 {"k":"ap.miniType.comp","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.beh","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.so","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.material","v":"d_Material Icon"}
+{"k":"ap.miniType.audioclip","v":"d_AudioClip Icon"}
 {"k":"ap.miniType.default_asset","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.monoscript","v":"d_TextAsset Icon"}
 {"k":"ap.miniType.mb","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.script_mb","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.script_so","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.ns_image","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.ns_derived_image","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.ns_signal","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.ns_derived_signal","v":"d_DefaultAsset Icon"}
 {"k":"ap.miniType.int","v":"<null>"}
+{"k":"ap.miniFromType.null","v":"<null>"}
+{"k":"ap.miniFromType.camera","v":"d_Camera Icon"}
+{"k":"ap.miniFromType.ns_image","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniFromType.ns_signal","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniFromType.int","v":"<null>"}
 {"k":"complete","v":true}

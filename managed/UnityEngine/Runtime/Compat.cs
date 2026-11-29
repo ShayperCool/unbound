@@ -689,10 +689,16 @@ namespace Unbound.Runtime
         internal static bool AnimatableBindingsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>EditorGUI's inspector titlebar, the enabled state of objects, presets, help and
-        /// mini thumbnails, measured by tests/projects/editortitlebar on Unity 6000.0.71f1. Other
-        /// families keep their unmeasured answers (not implemented, said once).</summary>
+        /// mini thumbnails, measured by tests/projects/editortitlebar and
+        /// tests/projects/editorhelpunsupported on Unity 6000.0.71f1. Other families keep their
+        /// unmeasured answers (not implemented, said once).</summary>
         internal static bool EditorTitlebarMeasured => Family == ReleaseFamily.Unity6000_0;
         internal static bool EditorTitlebarMeasuredFor(string release) => FamilyOf(release) == ReleaseFamily.Unity6000_0;
+
+        /// <summary>UnityEditor.Unsupported non-GUI helpers and RenderSettings.GetRenderSettings,
+        /// measured by tests/projects/editorhelpunsupported on Unity 6000.0.71f1. Other families
+        /// keep their unmeasured answers (not implemented, said once).</summary>
+        internal static bool EditorUnsupportedMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>EditorGUI's texture previews (DrawPreviewTexture, DrawTextureAlpha,
         /// DrawTextureTransparent), measured by tests/projects/editorpreviewtexture on Unity

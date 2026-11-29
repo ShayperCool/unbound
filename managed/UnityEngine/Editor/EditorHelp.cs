@@ -14,9 +14,10 @@ using Object = UnityEngine.Object;
 namespace UnityEditor
 {
     /// <summary>
-    /// Documentation URL lookup and redirection helpers for <see cref="Help"/>, matching
+    /// Documentation URL lookup and redirection helpers for <see cref="Help"/>, measured against
     /// Unity 6000.0.71f1 (<c>tests/projects/editorhelpunsupported</c> and
-    /// <c>tests/projects/editortitlebar</c>).
+    /// <c>tests/projects/editortitlebar</c>). Unmeasured release families report
+    /// <see cref="Stubs.NotImplemented"/>.
     /// </summary>
     public partial class Help
     {
@@ -24,7 +25,6 @@ namespace UnityEditor
         const string k_AbsoluteURI = "file:///unity/";
         const string k_AbsoluteFileRef = "file:///";
         const string k_RedirectManifest = "redirect.json";
-        const string k_ThirdPartyBookMark = "#third-party-notices";
 
         static readonly Dictionary<string, string> s_UrlCache = new Dictionary<string, string>(StringComparer.Ordinal);
         static string s_BaseDocumentationUrl;
@@ -42,6 +42,7 @@ namespace UnityEditor
         internal static string k_AlphaReleaseNotesUrlBase = "https://unity3d.com/unity/alpha/";
         internal static string k_BetaReleaseNotesUrlBase = "https://unity3d.com/unity/beta/";
         internal static string k_ReleaseNotesUrlBase = "https://unity3d.com/unity/whats-new/";
+        internal static string k_ThirdPartyBookMark = "#third-party-notices";
 
         internal enum DocRedirectionServer
         {
@@ -54,12 +55,25 @@ namespace UnityEditor
 
         internal static DocRedirectionServer docRedirectionServer
         {
-            get => (DocRedirectionServer)EditorPrefs.GetInt("Help.docRedirectionServer", (int)DocRedirectionServer.PublicRedirect);
+            get
+            {
+                if (!Compat.EditorTitlebarMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Help.docRedirectionServer");
+                    return default;
+                }
+                return (DocRedirectionServer)EditorPrefs.GetInt("Help.docRedirectionServer", (int)DocRedirectionServer.PublicRedirect);
+            }
             set
             {
+                if (!Compat.EditorTitlebarMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Help.docRedirectionServer");
+                    return;
+                }
                 EditorPrefs.SetInt("Help.docRedirectionServer", (int)value);
                 s_BaseDocumentationUrl = null;
-                ClearCache();
+                s_UrlCache.Clear();
             }
         }
 
@@ -67,12 +81,22 @@ namespace UnityEditor
         {
             get
             {
+                if (!Compat.EditorTitlebarMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Help.baseDocumentationUrl");
+                    return null;
+                }
                 if (s_BaseDocumentationUrl == null)
                     baseDocumentationUrl = GetDefaultDocumentationBaseUrl();
                 return s_BaseDocumentationUrl;
             }
             set
             {
+                if (!Compat.EditorTitlebarMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Help.baseDocumentationUrl");
+                    return;
+                }
                 s_BaseDocumentationUrl = value;
                 InitDocumentation();
             }
@@ -88,10 +112,23 @@ namespace UnityEditor
             return HasHelpForObject(obj, true);
         }
 
-        public static string GetHelpURLForObject(Object obj) => GetHelpURLForObject(obj, true);
+        public static string GetHelpURLForObject(Object obj)
+        {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.GetHelpURLForObject");
+                return null;
+            }
+            return GetHelpURLForObject(obj, true);
+        }
 
         public static void ShowHelpForObject(Object obj)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.ShowHelpForObject");
+                return;
+            }
             var url = GetHelpURLForObject(obj, true);
             if (string.IsNullOrEmpty(url)) return;
             BrowseURL(url);
@@ -99,6 +136,11 @@ namespace UnityEditor
 
         public static void ShowHelpPage(string page)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.ShowHelpPage");
+                return;
+            }
             var topicUri = new Uri(page);
             var topic = topicUri.GetLeftPart(UriPartial.Path);
             var anchor = topicUri.Fragment;
@@ -115,10 +157,23 @@ namespace UnityEditor
             BrowseURL(path);
         }
 
-        internal static void ShowNamedHelp(string topic) => ShowHelpPage(topic);
+        internal static void ShowNamedHelp(string topic)
+        {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.ShowNamedHelp");
+                return;
+            }
+            ShowHelpPage(topic);
+        }
 
         public static void BrowseURL(string url)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.BrowseURL");
+                return;
+            }
             if (string.IsNullOrEmpty(url)) return;
             if (Uri.IsWellFormedUriString(url, UriKind.Absolute))
                 Application.OpenURL(url);
@@ -126,14 +181,33 @@ namespace UnityEditor
                 Application.OpenURL($"file://{url}");
         }
 
-        internal static bool HasHelpForObject(Object obj, bool defaultToMonoBehaviour) =>
-            !string.IsNullOrEmpty(GetHelpURLForObject(obj, defaultToMonoBehaviour));
+        internal static bool HasHelpForObject(Object obj, bool defaultToMonoBehaviour)
+        {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.HasHelpForObject");
+                return false;
+            }
+            return !string.IsNullOrEmpty(GetHelpURLForObject(obj, defaultToMonoBehaviour));
+        }
 
-        internal static string GetNiceHelpNameForObject(Object obj) =>
-            GetNiceHelpNameForObject(obj, true);
+        internal static string GetNiceHelpNameForObject(Object obj)
+        {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.GetNiceHelpNameForObject");
+                return null;
+            }
+            return GetNiceHelpNameForObject(obj, true);
+        }
 
         internal static string GetNiceHelpNameForObject(Object obj, bool defaultToMonoBehaviour)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.GetNiceHelpNameForObject");
+                return null;
+            }
             var helpTopic = HelpFileNameForObject(obj);
             if (!defaultToMonoBehaviour || HasNamedHelp(helpTopic))
             {
@@ -159,6 +233,11 @@ namespace UnityEditor
 
         internal static string GetHelpURLForObject(Object obj, bool defaultToMonoBehaviour)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.GetHelpURLForObject");
+                return null;
+            }
             if (obj == null || !obj)
                 return "";
 
@@ -207,10 +286,23 @@ namespace UnityEditor
             return "";
         }
 
-        internal static void ClearCache() => s_UrlCache.Clear();
+        internal static void ClearCache()
+        {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.ClearCache");
+                return;
+            }
+            s_UrlCache.Clear();
+        }
 
         internal static string TranslateURIForRedirection(string uri)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.TranslateURIForRedirection");
+                return null;
+            }
             if (uri != null && docRedirectionServer != DocRedirectionServer.None && !IsLocalPath(uri))
             {
                 var version = InternalEditorUtility.GetUnityVersion();
@@ -224,6 +316,11 @@ namespace UnityEditor
 
         internal static string FindHelpNamed(string topic)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.FindHelpNamed");
+                return null;
+            }
             if (s_UrlCache.TryGetValue(topic, out var cached))
                 return cached;
 
@@ -276,6 +373,11 @@ namespace UnityEditor
 
         internal static bool TryRedirect(ref string topicName)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.TryRedirect");
+                return false;
+            }
             if (topicName != null && s_LocalRedirectionMapping.TryGetValue(topicName, out var target))
             {
                 topicName = target;
@@ -286,6 +388,11 @@ namespace UnityEditor
 
         internal static string HelpFileNameForObject(Object obj)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.HelpFileNameForObject");
+                return null;
+            }
             var type = obj.GetType();
             if (type.IsSubclassOf(typeof(MonoBehaviour)))
                 return $"script-{type.Name}";
@@ -319,18 +426,33 @@ namespace UnityEditor
 
         internal static void OpenReleaseNotes()
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.OpenReleaseNotes");
+                return;
+            }
             var url = GetReleaseNotesUrl(InternalEditorUtility.GetUnityVersionDigits(), InternalEditorUtility.GetUnityDisplayVersion());
             Application.OpenURL(url);
         }
 
         internal static void OpenThirdPartyNotices()
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.OpenThirdPartyNotices");
+                return;
+            }
             var url = GetReleaseNotesUrl(InternalEditorUtility.GetUnityVersionDigits(), InternalEditorUtility.GetUnityDisplayVersion()) + k_ThirdPartyBookMark;
             Application.OpenURL(url);
         }
 
         internal static string GetReleaseNotesUrl(string digitsOnlyVersion, string displayVersion)
         {
+            if (!Compat.EditorTitlebarMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Help.GetReleaseNotesUrl");
+                return null;
+            }
             if (displayVersion != null && (displayVersion.Contains('a') || displayVersion.Contains('b')))
             {
                 var m = Regex.Match(displayVersion, @"(\d+\.\d+\.[a-z0-9]+)\.\d+");
@@ -353,7 +475,7 @@ namespace UnityEditor
 
         static void InitDocumentation()
         {
-            ClearCache();
+            s_UrlCache.Clear();
             if (!string.IsNullOrEmpty(s_BaseDocumentationUrl) && !IsLocalPath(s_BaseDocumentationUrl) && docRedirectionServer != DocRedirectionServer.None)
             {
                 int idx = (int)docRedirectionServer;

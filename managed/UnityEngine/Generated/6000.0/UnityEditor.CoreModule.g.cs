@@ -2667,7 +2667,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void DeletePreviewTextureManagerByID(int clientID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetPreview.DeletePreviewTextureManagerByID"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Texture2D GetMiniTypeThumbnail(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnail"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Texture2D GetMiniTypeThumbnailFromClassID(int classID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnailFromClassID"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Texture2D GetMiniTypeThumbnailFromType(global::System.Type managedType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnailFromType"); return default; }
     }
     [global::Unbound.Stub]
     internal unsafe static partial class AssetPreviewUpdater

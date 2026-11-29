@@ -5,6 +5,7 @@
   "summary": "editorhelpunsupported: [0-9]+/[0-9]+ values match.*",
   "engine_paths": [
     "managed/UnityEngine/Core/Attributes.cs",
+    "managed/UnityEngine/Core/ScriptableObject.cs",
     "managed/UnityEngine/Editor/EditorHelp.cs",
     "managed/UnityEngine/Editor/EditorUnsupported.cs",
     "managed/UnityEngine/Editor/EditorGUI.InspectorTitlebar.cs",

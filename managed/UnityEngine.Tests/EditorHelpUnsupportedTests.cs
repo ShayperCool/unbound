@@ -1,5 +1,8 @@
 using System;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Threading;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEditorInternal;
@@ -31,6 +34,27 @@ namespace UnityEngine.Tests
 
         sealed class PlainScriptBehaviour : MonoBehaviour { }
         sealed class PlainScriptAsset : ScriptableObject { }
+        sealed class DerivedImage : UnityEngine.UI.Image { }
+        sealed class DerivedSignal : UnityEngine.Timeline.SignalAsset { }
+
+        sealed class DestroyCallbackAsset : ScriptableObject
+        {
+            public bool InOnDisable;
+            public bool InOnDestroy;
+            void OnDisable() => InOnDisable = Unsupported.IsDestroyScriptableObject(this);
+            void OnDestroy() => InOnDestroy = Unsupported.IsDestroyScriptableObject(this);
+        }
+
+        public class NestedOuter
+        {
+            public class NestedInner
+            {
+                public class NestedDeep { }
+            }
+        }
+
+        static int StubHits(string member) =>
+            Stubs.HitReport().FirstOrDefault(h => h.Key == member).Value;
 
         [Fact]
         public void HelpURLAttributeStoresFieldsAndDispatchingCtor()
@@ -65,6 +89,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void HelpUrlLookupRedirectionAndReleaseNotesWork()
         {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
             var savedXdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
             var tmpCache = Path.Combine(Path.GetTempPath(), "unbound-help-test-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tmpCache);
@@ -87,6 +112,7 @@ namespace UnityEngine.Tests
                 var majMin = $"{v.Major}.{v.Minor}";
 
                 Assert.Equal("https://docs-redirects.unity.com", Help.baseDocumentationUrl);
+                Assert.Equal("#third-party-notices", Help.k_ThirdPartyBookMark);
                 Assert.Equal("", Help.GetHelpURLForObject(null));
                 Assert.Equal("https://example.com/unit-test-help", Help.GetHelpURLForObject(customUrl));
                 Assert.Equal($"https://docs-redirects.unity.com/ManualTopicUnitTest?version={majMin}", Help.GetHelpURLForObject(customTopic));
@@ -146,8 +172,97 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void HelpBrowserOpeningMethodsRouteThroughDesktopOpener()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var savedXdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+            var savedOpener = Environment.GetEnvironmentVariable("UNBOUND_OPEN_URL");
+            var tmpDir = Path.Combine(Path.GetTempPath(), "unbound-help-open-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            var savedServer = Help.docRedirectionServer;
+            var savedBase = Help.baseDocumentationUrl;
+            var go = new GameObject("HelpBrowse");
+            try
+            {
+                Environment.SetEnvironmentVariable("XDG_CACHE_HOME", tmpDir);
+                var logPath = Path.Combine(tmpDir, "opened.log");
+                var scriptPath = Path.Combine(tmpDir, "record-url.sh");
+                File.WriteAllText(scriptPath, $"#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{logPath}\"\n");
+                var chmodPsi = new ProcessStartInfo("/bin/chmod") { UseShellExecute = false };
+                chmodPsi.ArgumentList.Add("+x");
+                chmodPsi.ArgumentList.Add(scriptPath);
+                using (var chmod = Process.Start(chmodPsi))
+                    chmod?.WaitForExit();
+                Environment.SetEnvironmentVariable("UNBOUND_OPEN_URL", scriptPath);
+                Help.docRedirectionServer = Help.DocRedirectionServer.PublicRedirect;
+
+                string WaitNext(int index)
+                {
+                    for (int i = 0; i < 200; i++)
+                    {
+                        if (File.Exists(logPath))
+                        {
+                            var lines = File.ReadAllLines(logPath);
+                            if (lines.Length > index) return lines[index];
+                        }
+                        Thread.Sleep(15);
+                    }
+                    var finalLines = File.Exists(logPath) ? File.ReadAllLines(logPath) : Array.Empty<string>();
+                    throw new Xunit.Sdk.XunitException($"Expected at least {index + 1} opened URLs, got {finalLines.Length}");
+                }
+
+                // 1. BrowseURL: empty/null are no-ops, absolute URL passed verbatim, non-URI prefixed with file://
+                Help.BrowseURL("");
+                Help.BrowseURL(null);
+                Help.BrowseURL("https://example.com/direct");
+                Assert.Equal("https://example.com/direct", WaitNext(0));
+                Help.BrowseURL("/tmp/local-help.html");
+                Assert.Equal("file:///tmp/local-help.html", WaitNext(1));
+
+                // 2. ShowHelpForObject
+                var custom = go.AddComponent<CustomUrlBehaviour>();
+                Help.ShowHelpForObject(null);
+                Help.ShowHelpForObject(custom);
+                Assert.Equal("https://example.com/unit-test-help", WaitNext(2));
+
+                // 3. ShowHelpPage & ShowNamedHelp (with anchor on online URI)
+                Help.ShowHelpPage("file:///unity/Manual/index.html#sec");
+                Assert.Equal("https://docs-redirects.unity.com/?section=manual&version=6000.0#sec", WaitNext(3));
+                Help.ShowNamedHelp("file:///unity/ScriptReference/index.html");
+                Assert.Equal("https://docs-redirects.unity.com/?section=api&version=6000.0", WaitNext(4));
+
+                // 4. OpenReleaseNotes & OpenThirdPartyNotices
+                Help.OpenReleaseNotes();
+                Assert.Equal("https://unity3d.com/unity/whats-new/6000.0.71", WaitNext(5));
+                Help.OpenThirdPartyNotices();
+                Assert.Equal("https://unity3d.com/unity/whats-new/6000.0.71#third-party-notices", WaitNext(6));
+
+                // 5. ShowHelpPage with local file + anchor (prepends file://)
+                var docsDir = Path.Combine(tmpDir, "docs");
+                Directory.CreateDirectory(Path.Combine(docsDir, "Manual"));
+                var localPage = Path.Combine(docsDir, "Manual", "Page.html");
+                File.WriteAllText(localPage, "<html></html>");
+                Help.baseDocumentationUrl = docsDir;
+                Help.ShowHelpPage("file:///unity/Manual/Page.html#top");
+                Assert.Equal($"file://{localPage}#top", WaitNext(7));
+                Assert.Equal(8, File.ReadAllLines(logPath).Length);
+            }
+            finally
+            {
+                Help.docRedirectionServer = savedServer;
+                Help.baseDocumentationUrl = savedBase;
+                Help.ClearCache();
+                Environment.SetEnvironmentVariable("UNBOUND_OPEN_URL", savedOpener);
+                Environment.SetEnvironmentVariable("XDG_CACHE_HOME", savedXdg);
+                Object.DestroyImmediate(go);
+                try { Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
+
+        [Fact]
         public void UnsupportedHelpersMatchRetailProfileAndEdgeCases()
         {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
             Assert.False(Unsupported.IsDeveloperMode());
             Assert.False(Unsupported.IsDeveloperBuild());
             Assert.False(Unsupported.IsSourceBuild());
@@ -170,6 +285,12 @@ namespace UnityEngine.Tests
             Assert.Equal(typeof(Transform), Unsupported.GetTypeFromFullName("UnityEngine.Transform"));
             Assert.Equal(typeof(Editor), Unsupported.GetTypeFromFullName("UnityEditor.Editor"));
             Assert.Equal(typeof(int), Unsupported.GetTypeFromFullName("System.Int32"));
+            Assert.Equal(typeof(NestedOuter.NestedInner),
+                Unsupported.GetTypeFromFullName(typeof(NestedOuter).FullName.Replace('+', '/') + "/NestedInner"));
+            Assert.Equal(typeof(NestedOuter.NestedInner.NestedDeep),
+                Unsupported.GetTypeFromFullName(typeof(NestedOuter).FullName.Replace('+', '/') + "/NestedInner/NestedDeep"));
+            Assert.Null(Unsupported.GetTypeFromFullName(typeof(NestedOuter.NestedInner).FullName));
+            Assert.Null(Unsupported.GetTypeFromFullName("UnityEngine.Transform, UnityEngine.CoreModule"));
             Assert.Null(Unsupported.GetTypeFromFullName(null));
             Assert.Null(Unsupported.GetTypeFromFullName(""));
             Assert.Null(Unsupported.GetTypeFromFullName("No.Such.Type.Anywhere"));
@@ -187,14 +308,16 @@ namespace UnityEngine.Tests
             Assert.False(Unsupported.IsHiddenFile(".dotfile"));
             Assert.False(Unsupported.IsHiddenFile("backup.txt~"));
 
-            // Real symlink divergent control for Unsupported.ResolveSymlinks
+            // Real symlink divergent control & macOS chflags hidden control
             var symDir = Path.Combine(Path.GetTempPath(), "unbound-unsup-sym-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(symDir);
             try
             {
                 var targetFile = Path.Combine(symDir, "target.txt");
                 var linkFile = Path.Combine(symDir, "link.txt");
+                var dotFile = Path.Combine(symDir, ".dotfile");
                 File.WriteAllText(targetFile, "hi");
+                File.WriteAllText(dotFile, "dot");
                 File.CreateSymbolicLink(linkFile, targetFile);
                 var resolved = Unsupported.ResolveSymlinks(linkFile);
                 Assert.NotEqual(linkFile, resolved);
@@ -202,6 +325,20 @@ namespace UnityEngine.Tests
                 Assert.Equal("hi", File.ReadAllText(resolved));
                 Assert.Equal(targetFile, Unsupported.ResolveSymlinks(targetFile));
                 Assert.Equal("", Unsupported.ResolveSymlinks(""));
+
+                Assert.False(Unsupported.IsHiddenFile(targetFile));
+                Assert.False(Unsupported.IsHiddenFile(dotFile));
+                if (OperatingSystem.IsMacOS())
+                {
+                    var hiddenFile = Path.Combine(symDir, "flag_hidden.txt");
+                    File.WriteAllText(hiddenFile, "hidden");
+                    var psi = new ProcessStartInfo("/usr/bin/chflags") { UseShellExecute = false };
+                    psi.ArgumentList.Add("hidden");
+                    psi.ArgumentList.Add(hiddenFile);
+                    using (var proc = Process.Start(psi))
+                        proc?.WaitForExit();
+                    Assert.True(Unsupported.IsHiddenFile(hiddenFile));
+                }
             }
             finally
             {
@@ -209,10 +346,14 @@ namespace UnityEngine.Tests
             }
 
             var go = new GameObject("NonPersistent");
-            var so = ScriptableObject.CreateInstance<PlainScriptAsset>();
+            var so = ScriptableObject.CreateInstance<DestroyCallbackAsset>();
             try
             {
                 Assert.False(Unsupported.IsDestroyScriptableObject(so));
+                Object.DestroyImmediate(so);
+                Assert.True(so.InOnDisable);
+                Assert.True(so.InOnDestroy);
+
                 Assert.Throws<ArgumentNullException>(() => Unsupported.GetLocalIdentifierInFileForPersistentObject(null));
                 var ex = Assert.Throws<ArgumentException>(() => Unsupported.GetLocalIdentifierInFileForPersistentObject(go));
                 Assert.Equal("Input object must be persistent", ex.Message);
@@ -220,13 +361,18 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, Unsupported.GetLocalIdentifierInFile(go.GetInstanceID()));
                 Assert.Equal(0, Unsupported.GetLocalIdentifierInFile(0));
 #pragma warning restore 618
-                var rs = Unsupported.GetRenderSettings();
-                Assert.NotNull(rs);
-                Assert.IsType<RenderSettings>(rs);
+                var rs1 = Unsupported.GetRenderSettings();
+                var rs2 = Unsupported.GetRenderSettings();
+                Assert.NotNull(rs1);
+                Assert.IsType<RenderSettings>(rs1);
+                Assert.Same(rs1, rs2);
+                Assert.Equal("RenderSettings", rs1.name);
+                Assert.Equal(HideFlags.None, rs1.hideFlags);
+                Assert.False(EditorUtility.IsPersistent(rs1));
             }
             finally
             {
-                Object.DestroyImmediate(so);
+                if (so != null) Object.DestroyImmediate(so);
                 Object.DestroyImmediate(go);
             }
 
@@ -247,24 +393,114 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void AssetPreviewGetMiniTypeThumbnailMatchesMeasuredAndUnmeasuredContracts()
+        public void AssetPreviewGetMiniTypeThumbnailMatchesNativeEngineOnlyRule()
         {
-            if (Compat.EditorTitlebarMeasured)
-            {
-                Assert.Null(AssetPreview.GetMiniTypeThumbnail((Type)null));
-                Assert.Null(AssetPreview.GetMiniTypeThumbnail(typeof(int)));
-                Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(typeof(Camera)));
-                Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(typeof(Transform)));
-                var scriptIcon = AssetPreview.GetMiniTypeThumbnail(typeof(PlainScriptBehaviour));
-                var soIcon = AssetPreview.GetMiniTypeThumbnail(typeof(ScriptableObject));
-                Assert.NotNull(scriptIcon);
-                Assert.NotNull(soIcon);
-                Assert.Contains("DefaultAsset Icon", scriptIcon.name);
-                Assert.Contains("DefaultAsset Icon", soIcon.name);
-            }
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            Assert.Null(AssetPreview.GetMiniTypeThumbnail((Type)null));
+            Assert.Null(AssetPreview.GetMiniTypeThumbnail(typeof(int)));
+            Assert.Null(AssetPreview.GetMiniTypeThumbnailFromType(null));
+            Assert.Null(AssetPreview.GetMiniTypeThumbnailFromType(typeof(int)));
 
-            using var unmeasured = TestRelease.Pin(TestRelease.Unmeasured);
-            Assert.Null(AssetPreview.GetMiniTypeThumbnail(typeof(Camera)));
+            var camIcon = AssetPreview.GetMiniTypeThumbnail(typeof(Camera));
+            Assert.NotNull(camIcon);
+            Assert.Same(camIcon, AssetPreview.GetMiniTypeThumbnail(typeof(Camera)));
+            Assert.Same(camIcon, AssetPreview.GetMiniTypeThumbnailFromType(typeof(Camera)));
+            Assert.NotNull(AssetPreview.GetMiniTypeThumbnail(typeof(Transform)));
+
+            // Non-engine scripts (even in UnityEngine.UI / UnityEngine.Timeline namespaces) fall back to DefaultAsset Icon.
+            foreach (var scriptType in new[]
+            {
+                typeof(ScriptableObject),
+                typeof(MonoBehaviour),
+                typeof(PlainScriptBehaviour),
+                typeof(PlainScriptAsset),
+                typeof(UnityEngine.UI.Image),
+                typeof(DerivedImage),
+                typeof(UnityEngine.Timeline.SignalAsset),
+                typeof(DerivedSignal),
+            })
+            {
+                var icon = AssetPreview.GetMiniTypeThumbnail(scriptType);
+                Assert.NotNull(icon);
+                Assert.Contains("DefaultAsset Icon", icon.name);
+                Assert.Same(icon, AssetPreview.GetMiniTypeThumbnailFromType(scriptType));
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseReportsNotImplementedAcrossHelpUnsupportedAndAssetPreview()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            var go = new GameObject("UnmeasuredCheck");
+            var so = ScriptableObject.CreateInstance<PlainScriptAsset>();
+            try
+            {
+                var cam = go.AddComponent<Camera>();
+
+                // Help: all overloads agree and report Stubs.NotImplemented
+                int hasHelp = StubHits("UnityEditor.Help.HasHelpForObject");
+                int getUrl = StubHits("UnityEditor.Help.GetHelpURLForObject");
+                int getNice = StubHits("UnityEditor.Help.GetNiceHelpNameForObject");
+                int findNamed = StubHits("UnityEditor.Help.FindHelpNamed");
+                int fileName = StubHits("UnityEditor.Help.HelpFileNameForObject");
+                int relNotes = StubHits("UnityEditor.Help.GetReleaseNotesUrl");
+                int browse = StubHits("UnityEditor.Help.BrowseURL");
+                int showObj = StubHits("UnityEditor.Help.ShowHelpForObject");
+                Assert.False(Help.HasHelpForObject(cam));
+                Assert.False(Help.HasHelpForObject(cam, true));
+                Assert.Equal(hasHelp + 2, StubHits("UnityEditor.Help.HasHelpForObject"));
+                Assert.Null(Help.GetHelpURLForObject(cam));
+                Assert.Null(Help.GetHelpURLForObject(cam, true));
+                Assert.Equal(getUrl + 2, StubHits("UnityEditor.Help.GetHelpURLForObject"));
+                Assert.Null(Help.GetNiceHelpNameForObject(cam));
+                Assert.Equal(getNice + 1, StubHits("UnityEditor.Help.GetNiceHelpNameForObject"));
+                Assert.Null(Help.FindHelpNamed("class-Camera"));
+                Assert.Equal(findNamed + 1, StubHits("UnityEditor.Help.FindHelpNamed"));
+                Assert.Null(Help.HelpFileNameForObject(cam));
+                Assert.Equal(fileName + 1, StubHits("UnityEditor.Help.HelpFileNameForObject"));
+                Assert.Null(Help.GetReleaseNotesUrl("6000.3.0", "6000.3.0f1"));
+                Assert.Equal(relNotes + 1, StubHits("UnityEditor.Help.GetReleaseNotesUrl"));
+                Help.BrowseURL("https://example.com");
+                Assert.Equal(browse + 1, StubHits("UnityEditor.Help.BrowseURL"));
+                Help.ShowHelpForObject(cam);
+                Assert.Equal(showObj + 1, StubHits("UnityEditor.Help.ShowHelpForObject"));
+
+                // AssetPreview
+                int miniType = StubHits("UnityEditor.AssetPreview.GetMiniTypeThumbnail");
+                int miniFrom = StubHits("UnityEditor.AssetPreview.GetMiniTypeThumbnailFromType");
+                Assert.Null(AssetPreview.GetMiniTypeThumbnail(typeof(Camera)));
+                Assert.Equal(miniType + 1, StubHits("UnityEditor.AssetPreview.GetMiniTypeThumbnail"));
+                Assert.Null(AssetPreview.GetMiniTypeThumbnailFromType(typeof(Camera)));
+                Assert.Equal(miniFrom + 1, StubHits("UnityEditor.AssetPreview.GetMiniTypeThumbnailFromType"));
+
+                // Unsupported & RenderSettings.GetRenderSettings
+                int isSource = StubHits("UnityEditor.Unsupported.IsSourceBuild");
+                int isDestroy = StubHits("UnityEditor.Unsupported.IsDestroyScriptableObject");
+                int getType = StubHits("UnityEditor.Unsupported.GetTypeFromFullName");
+                int makeNice = StubHits("UnityEditor.Unsupported.MakeNiceVector3");
+                int isHidden = StubHits("UnityEditor.Unsupported.IsHiddenFile");
+                int getRs = StubHits("UnityEditor.Unsupported.GetRenderSettings");
+                int coreRs = StubHits("UnityEngine.RenderSettings.GetRenderSettings");
+                Assert.False(Unsupported.IsSourceBuild());
+                Assert.Equal(isSource + 1, StubHits("UnityEditor.Unsupported.IsSourceBuild"));
+                Assert.False(Unsupported.IsDestroyScriptableObject(so));
+                Assert.Equal(isDestroy + 1, StubHits("UnityEditor.Unsupported.IsDestroyScriptableObject"));
+                Assert.Null(Unsupported.GetTypeFromFullName("UnityEngine.Transform"));
+                Assert.Equal(getType + 1, StubHits("UnityEditor.Unsupported.GetTypeFromFullName"));
+                Assert.Equal(default(Vector3), Unsupported.MakeNiceVector3(new Vector3(1f, 2f, 3f)));
+                Assert.Equal(makeNice + 1, StubHits("UnityEditor.Unsupported.MakeNiceVector3"));
+                Assert.False(Unsupported.IsHiddenFile("Assets/a.txt"));
+                Assert.Equal(isHidden + 1, StubHits("UnityEditor.Unsupported.IsHiddenFile"));
+                Assert.Null(Unsupported.GetRenderSettings());
+                Assert.Equal(getRs + 1, StubHits("UnityEditor.Unsupported.GetRenderSettings"));
+                Assert.Null(RenderSettings.GetRenderSettings());
+                Assert.Equal(coreRs + 1, StubHits("UnityEngine.RenderSettings.GetRenderSettings"));
+            }
+            finally
+            {
+                Object.DestroyImmediate(so);
+                Object.DestroyImmediate(go);
+            }
         }
     }
 }

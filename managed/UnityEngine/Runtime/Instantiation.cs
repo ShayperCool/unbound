@@ -515,6 +515,7 @@ namespace Unbound.Runtime
                     DestroyComponent(c);
                     break;
                 case ScriptableObject so:
+                    so.m_IsDestroying = true;
                     so.RunDestroyCallbacks();
                     so.MarkDestroyed();
                     break;

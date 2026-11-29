@@ -339,14 +339,20 @@ namespace UnityEngine
 
         static RenderSettings s_SettingsObject;
 
-        /// <summary>The active scene's RenderSettings object singleton (used by
-        /// <see cref="UnityEditor.Unsupported.GetRenderSettings"/>).</summary>
+        /// <summary>The active scene's RenderSettings object singleton (measured on Unity
+        /// 6000.0.71f1, tests/projects/editorhelpunsupported unsup.renderSettings.*:
+        /// name = "RenderSettings", hideFlags = HideFlags.None, not persistent).</summary>
         internal static Object GetRenderSettings()
         {
+            if (!Unbound.Runtime.Compat.EditorUnsupportedMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderSettings.GetRenderSettings");
+                return null;
+            }
             if (s_SettingsObject == null)
             {
                 s_SettingsObject = new RenderSettings();
-                s_SettingsObject.hideFlags = HideFlags.HideAndDontSave;
+                s_SettingsObject.m_Name = "RenderSettings";
             }
             return s_SettingsObject;
         }

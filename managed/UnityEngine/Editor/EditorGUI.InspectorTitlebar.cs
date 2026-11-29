@@ -414,7 +414,7 @@ namespace UnityEditor
             bool wasEditorDisabled = GUI.enabled;
             GUI.enabled = true;
             if (GUI.Button(position, GUIContent.Temp(HelpIcon.image), EditorStyles.iconButton))
-                Stubs.Ignored("UnityEditor.Help.ShowHelpForObject", "the reference page is not opened: Unbound opens no browser");
+                Help.ShowHelpForObject(obj);
             GUI.enabled = wasEditorDisabled;
             return true;
         }
@@ -473,20 +473,40 @@ namespace UnityEditor
             return MiniThumbnail(obj);
         }
 
+        static readonly Dictionary<Type, Texture2D>[] s_TypeThumbnails = { new Dictionary<Type, Texture2D>(), new Dictionary<Type, Texture2D>() };
+
         /// <summary>A class's small icon (measured on Unity 6000.0.71f1,
         /// tests/projects/editorhelpunsupported ap.miniType.*: null for null or non-UnityEngine.Object
-        /// types; walks base classes up to Object/ScriptableObject/MonoBehaviour for a class icon and
-        /// falls back to "DefaultAsset Icon").</summary>
+        /// types; walks native engine classes up to Object/ScriptableObject/MonoBehaviour and falls
+        /// back to "DefaultAsset Icon").</summary>
         public static Texture2D GetMiniTypeThumbnail(Type type)
         {
             if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnail"); return null; }
+            return ResolveTypeThumbnail(type);
+        }
+
+        internal static Texture2D GetMiniTypeThumbnailFromType(Type managedType)
+        {
+            if (!Compat.EditorTitlebarMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnailFromType"); return null; }
+            return ResolveTypeThumbnail(managedType);
+        }
+
+        static Texture2D ResolveTypeThumbnail(Type type)
+        {
             if (type == null || !typeof(Object).IsAssignableFrom(type)) return null;
+            var cache = s_TypeThumbnails[EditorGUIUtility.isProSkin ? 1 : 0];
+            if (cache.TryGetValue(type, out var cached)) return cached;
+            Texture2D icon = null;
+            var engineAssembly = typeof(Object).Assembly;
             for (var t = type; t != null && t != typeof(Object) && t != typeof(ScriptableObject) && t != typeof(MonoBehaviour); t = t.BaseType)
             {
-                var icon = EditorIcons.OwnClassIcon(t);
-                if (icon != null) return icon;
+                if (t.Assembly != engineAssembly) continue;
+                icon = EditorIcons.OwnClassIcon(t);
+                if (icon != null) break;
             }
-            return EditorIcons.OwnClassIcon(typeof(DefaultAsset));
+            icon ??= EditorIcons.OwnClassIcon(typeof(DefaultAsset));
+            cache[type] = icon;
+            return icon;
         }
 
         internal static Texture2D MiniThumbnail(Object obj)
