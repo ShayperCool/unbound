@@ -343,25 +343,48 @@ namespace UnityEngine.Tests
                 Debug.unityLogger.logHandler = capture;
                 AnimationSystem.BeginPlayMode();
 
-                EditorInitialization.BeforePlayMode(scene);
+                int exitingCount = 0;
+                bool willChangeDuringAfterReload = false;
+                Action<PlayModeStateChange> onPlayChange = state => { if (state == PlayModeStateChange.ExitingEditMode) exitingCount++; };
+                AssemblyReloadEvents.AssemblyReloadCallback onAfterReload = () =>
+                {
+                    if (EditorApplication.isPlayingOrWillChangePlaymode) willChangeDuringAfterReload = true;
+                };
+                EditorApplication.playModeStateChanged += onPlayChange;
+                AssemblyReloadEvents.afterAssemblyReload += onAfterReload;
+                try
+                {
+                    EditorInitialization.BeforePlayMode(scene);
 
-                Assert.False(EditorSession.IsPlaying);
-                Assert.False(EditorInitialization.PlayModeDomainLoading);
-                Assert.False((bool)playModeEntryField.GetValue(null));
-                Assert.Contains(capture.Warnings, w => w.Contains("Save the open Edit-mode scenes"));
-                Assert.True(unsaved != null);
+                    Assert.Equal(0, exitingCount);
+                    Assert.False(EditorSession.IsPlaying);
+                    Assert.False(EditorSession.IsEnteringPlayMode);
+                    Assert.False(EditorInitialization.PlayModeDomainLoading);
+                    Assert.False((bool)playModeEntryField.GetValue(null));
+                    Assert.Contains(capture.Warnings, w => w.Contains("Save the open Edit-mode scenes"));
+                    Assert.True(unsaved != null);
 
-                // Also verify the default reload path (EnterPlayModeOptions.None) clears PlayModeDomainLoading and s_PlayModeEntry on refusal.
-                capture.Warnings.Clear();
-                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.None;
-                AnimationSystem.BeginPlayMode();
-                EditorInitialization.BeforePlayMode(scene);
+                    // Also verify the default reload path (EnterPlayModeOptions.None) refuses before ExitingEditMode
+                    // and clears IsEnteringPlayMode / PlayModeDomainLoading / s_PlayModeEntry before afterAssemblyReload.
+                    capture.Warnings.Clear();
+                    EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.None;
+                    AnimationSystem.BeginPlayMode();
+                    EditorInitialization.BeforePlayMode(scene);
 
-                Assert.False(EditorSession.IsPlaying);
-                Assert.False(EditorInitialization.PlayModeDomainLoading);
-                Assert.False((bool)playModeEntryField.GetValue(null));
-                Assert.Contains(capture.Warnings, w => w.Contains("Save the open Edit-mode scenes"));
-                Assert.True(unsaved != null);
+                    Assert.Equal(0, exitingCount);
+                    Assert.False(willChangeDuringAfterReload);
+                    Assert.False(EditorSession.IsPlaying);
+                    Assert.False(EditorSession.IsEnteringPlayMode);
+                    Assert.False(EditorInitialization.PlayModeDomainLoading);
+                    Assert.False((bool)playModeEntryField.GetValue(null));
+                    Assert.Contains(capture.Warnings, w => w.Contains("Save the open Edit-mode scenes"));
+                    Assert.True(unsaved != null);
+                }
+                finally
+                {
+                    EditorApplication.playModeStateChanged -= onPlayChange;
+                    AssemblyReloadEvents.afterAssemblyReload -= onAfterReload;
+                }
             }
             finally
             {
@@ -538,8 +561,11 @@ namespace UnityEngine.Tests
             int readCalls = 0;
             bool deletedDuringCallback = false;
             var loadedModes = new List<string>();
+            var unloadedNames = new List<string>();
             UnityEngine.Events.UnityAction<UnityEngine.SceneManagement.Scene, UnityEngine.SceneManagement.LoadSceneMode> onLoaded =
                 (scene, mode) => loadedModes.Add(scene.name + ":" + (int)mode);
+            UnityEngine.Events.UnityAction<UnityEngine.SceneManagement.Scene> onUnloaded =
+                scene => unloadedNames.Add(scene.name);
             Action<PlayModeStateChange> onChange = state =>
             {
                 if (state != PlayModeStateChange.ExitingEditMode) return;
@@ -571,6 +597,7 @@ namespace UnityEngine.Tests
                 scenes.Loaded("Staged", rel);
                 scenes.Loaded("StagedTwo", rel2);
                 UnityEngine.SceneManagement.SceneManager.sceneLoaded += onLoaded;
+                UnityEngine.SceneManagement.SceneManager.sceneUnloaded += onUnloaded;
                 EditorApplication.playModeStateChanged += onChange;
 
                 EditorSession.Request(true);
@@ -580,15 +607,140 @@ namespace UnityEngine.Tests
                 Assert.Equal(2, readCalls);
                 Assert.True(EditorSession.IsPlaying);
                 Assert.Equal(new[] { "Staged:4", "StagedTwo:1" }, loadedModes);
+                Assert.Empty(unloadedNames);
             }
             finally
             {
                 EditorApplication.playModeStateChanged -= onChange;
                 UnityEngine.SceneManagement.SceneManager.sceneLoaded -= onLoaded;
+                UnityEngine.SceneManagement.SceneManager.sceneUnloaded -= onUnloaded;
                 SceneLoader.DocumentReader = originalReader;
                 EditorSession.ClearVirtualPlayerEditScenes();
                 VirtualPlayerActivation.Configure(null);
                 AssetDatabase.Invalidate();
+                ProjectInfo.ProjectPath = prevProjectPath;
+                EditorSettings.enterPlayModeOptionsEnabled = wasEnabled;
+                EditorSettings.enterPlayModeOptions = wasOptions;
+                EditorSession.StartedInEditMode = wasStartedInEdit;
+                EditorSession.IsPlaying = wasPlaying;
+                try { System.IO.Directory.Delete(tempProject, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void VirtualPlayerReloadPreservesPreSceneLoadObjectsAndHandlesUntitledAndDirectAdditive()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            bool wasPlaying = EditorSession.IsPlaying;
+            bool wasStartedInEdit = EditorSession.StartedInEditMode;
+            bool wasEnabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var wasOptions = EditorSettings.enterPlayModeOptions;
+            var originalReader = SceneLoader.DocumentReader;
+            using var scenes = new Unbound.Tests.LightProbesTests.Scenes();
+            var tempProject = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-q790d-r5-" + Guid.NewGuid().ToString("N"));
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            var loadedModes = new List<string>();
+            var unloadedNames = new List<string>();
+            int activeChanges = 0;
+            UnityEngine.Events.UnityAction<UnityEngine.SceneManagement.Scene, UnityEngine.SceneManagement.LoadSceneMode> onLoaded =
+                (scene, mode) => loadedModes.Add(scene.name + ":" + (int)mode);
+            UnityEngine.Events.UnityAction<UnityEngine.SceneManagement.Scene> onUnloaded =
+                scene => unloadedNames.Add(scene.name);
+            UnityEngine.Events.UnityAction<UnityEngine.SceneManagement.Scene, UnityEngine.SceneManagement.Scene> onActive =
+                (_, _) => activeChanges++;
+            GameObject runtimeBoot = null;
+            try
+            {
+                System.IO.Directory.CreateDirectory(System.IO.Path.Combine(tempProject, "Assets", "Scenes"));
+                string relA = "Assets/Scenes/MainA.unity";
+                string relB = "Assets/Scenes/AddB.unity";
+                System.IO.File.WriteAllText(System.IO.Path.Combine(tempProject, relA), "%YAML 1.1\n");
+                System.IO.File.WriteAllText(System.IO.Path.Combine(tempProject, relB), "%YAML 1.1\n");
+                ProjectInfo.ProjectPath = tempProject;
+                AssetDatabase.List("[]");
+                SceneLoader.DocumentReader = _ => new List<YDocument>();
+
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded += onLoaded;
+                UnityEngine.SceneManagement.SceneManager.sceneUnloaded += onUnloaded;
+                UnityEngine.SceneManagement.SceneManager.activeSceneChanged += onActive;
+
+                // 1. Clean empty untitled scene in VP EnterPlayMode fires activeSceneChanged + sceneLoaded("", 4) with zero sceneUnloaded.
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = false;
+                EditorSettings.enterPlayModeOptionsEnabled = true;
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
+                VirtualPlayerActivation.Configure(new[] { "2" });
+                scenes.Loaded("", "");
+
+                EditorSession.Request(true);
+                EditorSession.ApplyRequest();
+
+                Assert.True(EditorSession.IsPlaying);
+                Assert.Equal(new[] { ":4" }, loadedModes);
+                Assert.Equal(1, activeChanges);
+                Assert.Empty(unloadedNames);
+
+                // 2. Direct Play EndEditModeStart with an additive scene opened during ExitingEditMode prepares both scenes,
+                // preserves early runtime objects created before OpenPreparedSceneSetup, and fires zero sceneUnloaded.
+                loadedModes.Clear();
+                unloadedNames.Clear();
+                activeChanges = 0;
+                EditorSession.IsPlaying = false;
+                SceneRegistry.ClearPlayModeScenes();
+                var startScene = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relA);
+                var additiveScene = scenes.Loaded("AddB", relB);
+                var editRoot = new GameObject("AdditiveEditRoot");
+                SceneRegistry.MoveToScene(editRoot, additiveScene);
+                EditorSession.RememberInitialVirtualPlayerEditScenes();
+                EditorSession.EndEditModeStart(startScene);
+
+                Assert.True(editRoot == null);
+                Assert.True(EditorSession.TakeDirectPlayReload(out var directReload, out var directFirst));
+                Assert.Same(startScene, directFirst);
+                EditorSession.IsPlaying = true;
+                runtimeBoot = new GameObject("RuntimeBoot");
+                Assert.Equal(startScene.Handle, runtimeBoot.m_Scene);
+
+                UnityEditor.SceneManagement.EditorSceneManager.OpenPreparedSceneSetup(directReload, playModeEntry: true, firstPrepared: directFirst);
+
+                Assert.True(runtimeBoot != null);
+                Assert.Equal(new[] { "MainA:4", "AddB:1" }, loadedModes);
+                Assert.Empty(unloadedNames);
+
+                // 3. Edit-mode OpenScene(Additive) on an already-loaded scene returns the same handle without duplicating it
+                // and still fires sceneOpening/sceneOpened (measured in Unity 6000.0.71f1 Editor).
+                EditorSession.IsPlaying = false;
+                var openedEvents = new List<string>();
+                UnityEditor.SceneManagement.EditorSceneManager.SceneOpenedCallback onOpened = (s, m) => openedEvents.Add(s.name + ":" + s.handle + ":" + m);
+                UnityEditor.SceneManagement.EditorSceneManager.sceneOpened += onOpened;
+                try
+                {
+                    var s1 = UnityEditor.SceneManagement.EditorSceneManager.OpenScene(relA, UnityEditor.SceneManagement.OpenSceneMode.Single);
+                    var s2 = UnityEditor.SceneManagement.EditorSceneManager.OpenScene(relB, UnityEditor.SceneManagement.OpenSceneMode.Additive);
+                    Assert.Equal(2, UnityEngine.SceneManagement.SceneManager.sceneCount);
+
+                    var s3 = UnityEditor.SceneManagement.EditorSceneManager.OpenScene(relB, UnityEditor.SceneManagement.OpenSceneMode.Additive);
+                    Assert.Equal(2, UnityEngine.SceneManagement.SceneManager.sceneCount);
+                    Assert.Equal(s2.handle, s3.handle);
+                    Assert.True(s3.isLoaded);
+                    Assert.Equal(3, openedEvents.Count);
+                    Assert.Equal($"AddB:{s2.handle}:Additive", openedEvents[2]);
+                }
+                finally
+                {
+                    UnityEditor.SceneManagement.EditorSceneManager.sceneOpened -= onOpened;
+                }
+            }
+            finally
+            {
+                UnityEngine.SceneManagement.SceneManager.sceneLoaded -= onLoaded;
+                UnityEngine.SceneManagement.SceneManager.sceneUnloaded -= onUnloaded;
+                UnityEngine.SceneManagement.SceneManager.activeSceneChanged -= onActive;
+                SceneLoader.DocumentReader = originalReader;
+                EditorSession.ClearVirtualPlayerEditScenes();
+                VirtualPlayerActivation.Configure(null);
+                AssetDatabase.Invalidate();
+                if (runtimeBoot != null) Object.DestroyImmediate(runtimeBoot);
                 ProjectInfo.ProjectPath = prevProjectPath;
                 EditorSettings.enterPlayModeOptionsEnabled = wasEnabled;
                 EditorSettings.enterPlayModeOptions = wasOptions;

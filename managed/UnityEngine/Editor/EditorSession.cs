@@ -57,6 +57,7 @@ namespace Unbound.Runtime
         /// `isPlayingOrWillChangePlaymode` already true, until the runtime initialization starts
         /// (measured: tests/projects/editorcallbacks).</summary>
         static bool s_EnteringPlayMode;
+        internal static bool IsEnteringPlayMode => s_EnteringPlayMode;
 
         internal static void BeginEnteringPlayMode()
         {
@@ -144,6 +145,9 @@ namespace Unbound.Runtime
         static SceneSetup[] s_VirtualPlayerEditScenes;
         // Kept scenes can play with unsaved edits. A Stop that reloads from disk cannot restore them.
         static string s_VirtualPlayerRestoreProblem;
+        static EditorSceneManager.PreparedSceneSetup[] s_DirectPlayPreparedReload;
+        static SceneData s_DirectPlayPreparedFirstScene;
+        static bool s_ForceKeepStartSceneForPlay;
 
         internal static void RememberInitialVirtualPlayerEditScenes()
         {
@@ -155,6 +159,27 @@ namespace Unbound.Runtime
         {
             s_VirtualPlayerEditScenes = null;
             s_VirtualPlayerRestoreProblem = null;
+            s_DirectPlayPreparedReload = null;
+            s_DirectPlayPreparedFirstScene = null;
+            s_ForceKeepStartSceneForPlay = false;
+        }
+
+        internal static bool CanStartDirectPlayFromEditMode(out string problem, out EditorSceneManager.PreparedSceneSetup[] prepared)
+        {
+            prepared = null;
+            problem = null;
+            if (!VirtualPlayerActivation.SynchronizesPlayMode || KeepsScenesForPlay) return true;
+            Undo.FlushDirtiness();
+            var initialSetup = EditorSceneManager.GetSceneManagerSetup();
+            if ((VirtualPlayerUnsavedSetupProblem(initialSetup) is { } editProblem)
+                || !EditorSceneManager.TryPrepareSceneSetup(initialSetup, out prepared, out editProblem))
+            {
+                problem = editProblem;
+                s_EditModeStartRoots = null;
+                ClearVirtualPlayerEditScenes();
+                return false;
+            }
+            return true;
         }
 
         internal static bool CanFinishDirectPlayStartup(out string problem)
@@ -168,6 +193,15 @@ namespace Unbound.Runtime
             }
             problem = null;
             return true;
+        }
+
+        internal static bool TakeDirectPlayReload(out EditorSceneManager.PreparedSceneSetup[] prepared, out SceneData firstScene)
+        {
+            prepared = s_DirectPlayPreparedReload;
+            firstScene = s_DirectPlayPreparedFirstScene;
+            s_DirectPlayPreparedReload = null;
+            s_DirectPlayPreparedFirstScene = null;
+            return prepared != null;
         }
 
         static void RememberVirtualPlayerEditScenes()
@@ -225,6 +259,7 @@ namespace Unbound.Runtime
             bool keep;
             List<(SceneData Scene, List<YDocument> Documents)> reloads = null;
             EditorSceneManager.PreparedSceneSetup[] preparedReload = null;
+            SceneData preparedFirstScene = null;
             try
             {
                 UnityEngine.U2D.SpriteAtlasPacking.PackV1ForPlayMode();
@@ -235,21 +270,14 @@ namespace Unbound.Runtime
                 if (keep) StopOpenScenesForPlay();
                 else if (synchronize)
                 {
-                    var currentSetup = s_VirtualPlayerEditScenes;
-                    Dictionary<string, EditorSceneManager.PreparedSceneSetup> reuse = null;
-                    if (preparedInitial is { Length: > 0 })
-                    {
-                        reuse = new Dictionary<string, EditorSceneManager.PreparedSceneSetup>(StringComparer.Ordinal);
-                        foreach (var item in preparedInitial)
-                            if (item.HasDocuments && !string.IsNullOrEmpty(item.Setup.path))
-                                reuse[item.Setup.path] = item;
-                    }
-                    var fallbackProblem = VirtualPlayerUnsavedSetupProblem(currentSetup);
-                    if (fallbackProblem == null
-                        && EditorSceneManager.TryPrepareSceneSetup(currentSetup, out preparedReload, out fallbackProblem, reuse))
+                    if (TryPrepareReloadFromEditScenes(s_VirtualPlayerEditScenes, preparedInitial, out preparedReload, out var fallbackProblem))
                     {
                         if (preparedReload.Length > 0)
+                        {
                             foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
+                            SceneRegistry.ClearPlayModeScenes();
+                            preparedFirstScene = PrepareFirstPlayScene(preparedReload[0].Setup.path);
+                        }
                     }
                     else
                     {
@@ -272,7 +300,7 @@ namespace Unbound.Runtime
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterAssembliesLoaded);
                 RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSplashScreen);
                 if (preparedReload is { Length: > 0 })
-                    EditorSceneManager.OpenPreparedSceneSetup(preparedReload, playModeEntry: true);
+                    EditorSceneManager.OpenPreparedSceneSetup(preparedReload, playModeEntry: true, firstPrepared: preparedFirstScene);
                 else
                 {
                     if (reloads != null)
@@ -335,6 +363,31 @@ namespace Unbound.Runtime
             PlayerLoopDriver.RestartPlayMode(s_SingleSceneOpenedThisEditorUpdate);
         }
 
+        static bool TryPrepareReloadFromEditScenes(SceneSetup[] currentSetup, EditorSceneManager.PreparedSceneSetup[] preparedInitial,
+            out EditorSceneManager.PreparedSceneSetup[] preparedReload, out string problem)
+        {
+            Dictionary<string, EditorSceneManager.PreparedSceneSetup> reuse = null;
+            if (preparedInitial is { Length: > 0 })
+            {
+                reuse = new Dictionary<string, EditorSceneManager.PreparedSceneSetup>(StringComparer.Ordinal);
+                foreach (var item in preparedInitial)
+                    if (item.HasDocuments && !string.IsNullOrEmpty(item.Setup.path))
+                        reuse[item.Setup.path] = item;
+            }
+            problem = VirtualPlayerUnsavedSetupProblem(currentSetup);
+            if (problem != null)
+            {
+                preparedReload = null;
+                return false;
+            }
+            return EditorSceneManager.TryPrepareSceneSetup(currentSetup, out preparedReload, out problem, reuse);
+        }
+
+        static SceneData PrepareFirstPlayScene(string path) =>
+            !string.IsNullOrEmpty(path)
+                ? SceneManagerInternal.PreparePlayModeScene(path)
+                : SceneManagerInternal.PrepareUntitledPlayModeScene();
+
         /// <summary>Enter Play Mode Options keep the open scenes for Play mode (Reload Scene
         /// disabled).</summary>
         internal static bool KeepsScenesForPlay => Compat.EnterPlayModeEditStartMeasured
@@ -363,22 +416,77 @@ namespace Unbound.Runtime
 
         /// <summary>Whether Direct Play's start scene plays as Edit mode left it: opened in Edit
         /// mode and kept (<see cref="KeepsScenesForPlay"/>); then it is not loaded again.</summary>
-        internal static bool PlaysStartSceneAsOpened => s_EditModeStartRoots != null && KeepsScenesForPlay;
+        internal static bool PlaysStartSceneAsOpened => s_ForceKeepStartSceneForPlay || (s_EditModeStartRoots != null && KeepsScenesForPlay);
 
         /// <summary>The Edit-mode start's end, after ExitingEditMode and the domain's
         /// [InitializeOnEnterPlayMode] methods (when the domain is kept; matches the Unity
         /// 6000.0.71f1 Editor, tests/projects/scenereloadoff), still in Edit mode: with the scene
         /// kept its objects stop (<see cref="StopOpenScenesForPlay"/>); with the scene reloaded the
         /// objects the open made are destroyed, before the reload loads the file in Play mode.</summary>
-        internal static void EndEditModeStart()
+        internal static void EndEditModeStart(SceneData startScene = null, EditorSceneManager.PreparedSceneSetup[] preparedInitial = null)
         {
-            var roots = s_EditModeStartRoots;
-            if (roots == null) return;
+            s_ForceKeepStartSceneForPlay = false;
+            s_DirectPlayPreparedReload = null;
+            s_DirectPlayPreparedFirstScene = null;
             if (KeepsScenesForPlay)
             {
-                StopOpenScenesForPlay();
+                if (s_EditModeStartRoots != null) StopOpenScenesForPlay();
                 return;
             }
+            var currentSetup = EditorSceneManager.GetSceneManagerSetup();
+            bool hasExtraOrChangedScenes = currentSetup.Length > 1
+                || (currentSetup.Length == 1 && startScene != null
+                    && !string.Equals(currentSetup[0].path, startScene.Path, StringComparison.Ordinal));
+            if (VirtualPlayerActivation.SynchronizesPlayMode && s_VirtualPlayerEditScenes != null)
+            {
+                if (!TryPrepareReloadFromEditScenes(s_VirtualPlayerEditScenes, preparedInitial, out var preparedReload, out var fallbackProblem))
+                {
+                    if (!string.IsNullOrEmpty(fallbackProblem)) Debug.LogWarning(fallbackProblem);
+                    s_ForceKeepStartSceneForPlay = true;
+                    StopOpenScenesForPlay();
+                    return;
+                }
+                if (hasExtraOrChangedScenes && preparedReload is { Length: > 0 })
+                {
+                    s_EditModeStartRoots = null;
+                    foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
+                    if (startScene != null && string.Equals(preparedReload[0].Setup.path, startScene.Path, StringComparison.Ordinal))
+                    {
+                        foreach (var scene in SceneRegistry.Loaded.ToArray())
+                            if (scene != startScene) SceneRegistry.Forget(scene);
+                        SceneRegistry.Active = startScene;
+                        s_DirectPlayPreparedFirstScene = startScene;
+                    }
+                    else
+                    {
+                        SceneRegistry.ClearPlayModeScenes();
+                        s_DirectPlayPreparedFirstScene = PrepareFirstPlayScene(preparedReload[0].Setup.path);
+                    }
+                    s_DirectPlayPreparedReload = preparedReload;
+                    return;
+                }
+            }
+            else if (hasExtraOrChangedScenes && EditorSceneManager.TryPrepareSceneSetup(currentSetup, out var plainReload, out _))
+            {
+                s_EditModeStartRoots = null;
+                foreach (var scene in SceneRegistry.Loaded.ToArray()) DestroyRootsForReload(scene.Roots);
+                if (startScene != null && string.Equals(plainReload[0].Setup.path, startScene.Path, StringComparison.Ordinal))
+                {
+                    foreach (var scene in SceneRegistry.Loaded.ToArray())
+                        if (scene != startScene) SceneRegistry.Forget(scene);
+                    SceneRegistry.Active = startScene;
+                    s_DirectPlayPreparedFirstScene = startScene;
+                }
+                else
+                {
+                    SceneRegistry.ClearPlayModeScenes();
+                    s_DirectPlayPreparedFirstScene = PrepareFirstPlayScene(plainReload[0].Setup.path);
+                }
+                s_DirectPlayPreparedReload = plainReload;
+                return;
+            }
+            var roots = s_EditModeStartRoots;
+            if (roots == null) return;
             s_EditModeStartRoots = null;
             DestroyRootsForReload(roots);
         }
@@ -387,7 +495,11 @@ namespace Unbound.Runtime
         {
             // Single load moves the held DontSaveInEditor roots out of the previous scene.
             foreach (var root in roots.ToArray())
-                if (root != null && !SceneManagerInternal.KeptBySingleLoad(root)) Object.DestroyImmediate(root);
+                if (root != null)
+                {
+                    if (SceneManagerInternal.KeptBySingleLoad(root)) SceneRegistry.MoveToScene(root, SceneRegistry.Detached);
+                    else Object.DestroyImmediate(root);
+                }
         }
 
         /// <summary>The components of the open scenes' active objects, in hierarchy order.</summary>
@@ -1345,6 +1457,7 @@ namespace Unbound.Runtime
         internal static void PlayOpenScenes(bool reloaded, Dictionary<SceneData, IReadOnlyList<GameObject>> reloadedRoots = null)
         {
             s_EditModeStartRoots = null;
+            s_ForceKeepStartSceneForPlay = false;
             var scenes = SceneRegistry.Loaded.ToArray();
             try
             {

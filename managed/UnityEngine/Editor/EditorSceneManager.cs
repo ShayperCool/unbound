@@ -486,7 +486,7 @@ namespace UnityEditor.SceneManagement
             return true;
         }
 
-        internal static void OpenPreparedSceneSetup(PreparedSceneSetup[] value, bool playModeEntry = false)
+        internal static void OpenPreparedSceneSetup(PreparedSceneSetup[] value, bool playModeEntry = false, SceneData firstPrepared = null)
         {
             if (value == null || value.Length == 0) throw new ArgumentException("Scene Manager Setup cannot be empty.", nameof(value));
             Scene active = default;
@@ -502,7 +502,8 @@ namespace UnityEditor.SceneManagement
                     // first Play-entry scene runs startup initializers and reports PlayModeEntry (4);
                     // additional startup scenes report LoadSceneMode.Additive (1) without re-running them.
                     scene = playModeEntry
-                        ? SceneManagerInternal.LoadPath(setup.path, playModeEntry: true, additive: !first,
+                        ? SceneManagerInternal.LoadPath(setup.path, playModeEntry: true,
+                            prepared: first ? firstPrepared : null, additive: !first,
                             documents: entry.Documents, hasDocuments: entry.HasDocuments,
                             reportedMode: first ? SceneManagerInternal.PlayModeEntry : LoadSceneMode.Additive,
                             playModeInitializers: first)
@@ -511,9 +512,29 @@ namespace UnityEditor.SceneManagement
                 }
                 else
                 {
-                    scene = SceneManagerInternal.NewEmpty(!first);
-                    if (playModeEntry && first)
-                        Unbound.Runtime.RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
+                    if (playModeEntry)
+                    {
+                        SceneData untitled;
+                        if (first && firstPrepared != null && SceneRegistry.Get(firstPrepared.Handle) == firstPrepared)
+                        {
+                            untitled = firstPrepared;
+                            if (!SceneRegistry.Loaded.Contains(untitled)) SceneRegistry.Loaded.Add(untitled);
+                            untitled.IsLoaded = true;
+                            untitled.LoadingState = Scene.LoadingState.Loaded;
+                            SceneRegistry.Active = untitled;
+                            scene = new Scene(untitled.Handle);
+                        }
+                        else scene = SceneManagerInternal.NewEmpty(!first);
+                        if (first) Unbound.Runtime.RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
+                        EditorInitialization.ProcessScene(scene);
+                        if (first)
+                        {
+                            Time.LevelLoaded();
+                            SceneManager.Internal_ActiveSceneChanged(default, scene);
+                        }
+                        SceneManager.Internal_SceneLoaded(scene, first ? SceneManagerInternal.PlayModeEntry : LoadSceneMode.Additive);
+                    }
+                    else scene = SceneManagerInternal.NewEmpty(!first);
                 }
                 first = false;
                 if (setup.isActive) active = scene;
