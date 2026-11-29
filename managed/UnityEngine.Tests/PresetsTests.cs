@@ -508,6 +508,7 @@ Preset:
                     AssertUnsupported("Sub Hero", multi.transform);
                     AssertUnsupported(".fp", fpSub);
                     AssertUnsupported("Hero.fp", fpSub);
+                    AssertUnsupported("MyData.asset", assetSo);
                     AssertUnsupported("glob:\"*.asset\"", assetSo);
 
                     // Non-matching multi-word filter stays quiet when a token is absent.
@@ -1022,6 +1023,18 @@ Preset:
                 var afterEdit = Preset.GetDefaultPresetsForType(transformType);
                 Assert.Single(afterEdit);
                 Assert.Equal("HeroEditedApi", afterEdit[0].filter);
+
+                // AssetDatabaseRuntime.Invalidate / AssetDatabase.Invalidate must also invalidate the cached defaults
+                // (e.g. when a referenced .preset asset is deleted, created, or reimported).
+                var cachedField = typeof(Preset).GetField("s_CachedDefaults", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                Assert.NotNull(cachedField);
+                Assert.NotNull(cachedField.GetValue(null));
+                AssetDatabaseRuntime.Invalidate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                Assert.Null(cachedField.GetValue(null));
+                _ = Preset.GetDefaultPresetsForType(transformType);
+                Assert.NotNull(cachedField.GetValue(null));
+                AssetDatabase.Invalidate();
+                Assert.Null(cachedField.GetValue(null));
             }
             finally
             {
@@ -1029,6 +1042,78 @@ Preset:
                 ProjectInfo.ProjectPath = prevProject;
                 SettingsAssets.Reset();
                 try { System.IO.Directory.Delete(tmpRoot, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void MinimalMetaTextureImporterSyncsCommonFieldsInMemoryAndPersistentScriptableObjectDotFilterReportsLoudly()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            // Minimal TextureImporter .meta section omitting userData, assetBundleName, and assetBundleVariant.
+            var tex = (TextureImporter)ObjectConstruction.CreateWithBacking(typeof(TextureImporter));
+            tex.m_AssetPath = "Assets/MinimalTex.png";
+            tex.m_SettingsType = "TextureImporter";
+            tex.m_Settings = TestYaml.DocumentBody("TextureImporter:\n  maxTextureSize: 512\n");
+            var saved = tex.CopySettings();
+            Preset captured = null;
+            var soAsset = ScriptableObject.CreateInstance<PresetData>();
+            soAsset.name = "MyData";
+            soAsset.IsPersistentAsset = true;
+            try
+            {
+                using var listing = AssetDatabase.ListForTests(
+                    "[{\"guid\":\"99999999999999999999999999999999\",\"path\":\"Assets/MinimalTex.png\",\"kind\":\"texture\",\"importer\":\"TextureImporter\"," +
+                    "\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}]");
+
+                // Live SetBundleFields / userData must be reflected in SerializedObject & Preset even when absent from .meta.
+                tex.userData = "min-meta-data";
+                tex.SetBundleFields("MyMinimalBundle", "HD");
+                Assert.Equal("myminimalbundle", tex.assetBundleName);
+                Assert.Equal("hd", tex.assetBundleVariant);
+                Assert.True(tex.m_BundleFieldsChanged);
+                Assert.DoesNotContain("myminimalbundle.hd", AssetDatabase.GetAllAssetBundleNames());
+
+                using (var so = new SerializedObject(tex))
+                {
+                    Assert.Equal("min-meta-data", so.FindProperty("m_UserData").stringValue);
+                    Assert.Equal("myminimalbundle", so.FindProperty("m_AssetBundleName").stringValue);
+                    Assert.Equal("hd", so.FindProperty("m_AssetBundleVariant").stringValue);
+
+                    so.FindProperty("m_UserData").stringValue = "edited-data";
+                    so.FindProperty("m_AssetBundleName").stringValue = "DraftBundle";
+                    so.FindProperty("m_AssetBundleVariant").stringValue = "SD";
+                    Assert.True(so.ApplyModifiedPropertiesWithoutUndo());
+                }
+                Assert.Equal("edited-data", tex.userData);
+                Assert.Equal("draftbundle", tex.assetBundleName);
+                Assert.Equal("sd", tex.assetBundleVariant);
+                // Applying SerializedObject (e.g. during AssetImporterEditor.HasModified) must NOT leak into AssetDatabase.
+                Assert.Equal("", AssetDatabase.GetImplicitAssetBundleName("Assets/MinimalTex.png"));
+                Assert.DoesNotContain("draftbundle.sd", AssetDatabase.GetAllAssetBundleNames());
+
+                captured = new Preset(tex);
+                Assert.True(captured.DataEquals(tex));
+
+                // Discard / RestoreSettings clears in-memory fields and dirty flag without touching AssetDatabase.
+                tex.RestoreSettings(saved);
+                Assert.Equal("", tex.userData);
+                Assert.Equal("", tex.assetBundleName);
+                Assert.Equal("", tex.assetBundleVariant);
+                Assert.False(tex.m_BundleFieldsChanged);
+                Assert.DoesNotContain("draftbundle.sd", AssetDatabase.GetAllAssetBundleNames());
+
+                // Plain '.' token on a persistent ScriptableObject must report loudly via Stubs.NotImplemented.
+                Stubs.Forget(Preset.UnsupportedFilterNotice);
+                using var logs = new LogCapture();
+                Assert.False(Preset.FilterTakes("MyData.asset", soAsset));
+                Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(Preset.UnsupportedFilterNotice));
+            }
+            finally
+            {
+                Stubs.Forget(Preset.UnsupportedFilterNotice);
+                if (captured != null) Object.DestroyImmediate(captured);
+                Object.DestroyImmediate(soAsset);
+                Object.DestroyImmediate(tex);
             }
         }
 
