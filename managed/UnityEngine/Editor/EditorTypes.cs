@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using UnityEditor.Rendering;
 
 // Value types and interfaces the hand-written Editor API names in its signatures (the engine must
@@ -24,6 +25,15 @@ namespace UnityEngine.Analytics
 
         public partial interface IData
         {
+        }
+
+        public partial struct DataList<T> : IEnumerable, IData where T : struct
+        {
+            readonly T[] m_Data;
+
+            public DataList(T[] datas) => m_Data = datas;
+
+            public IEnumerator GetEnumerator() => m_Data.GetEnumerator();
         }
     }
 }

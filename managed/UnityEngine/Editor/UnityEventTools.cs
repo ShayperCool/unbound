@@ -35,19 +35,19 @@ namespace UnityEditor.Events
             RegisterPersistentListener(unityEvent, Append(unityEvent), call);
 
         public static void RegisterPersistentListener(UnityEvent unityEvent, int index, UnityAction call) =>
-            unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
+            unityEvent.RegisterPersistentListener(index, call);
 
         public static void RegisterPersistentListener<T0>(UnityEvent<T0> unityEvent, int index, UnityAction<T0> call) =>
-            unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
+            unityEvent.RegisterPersistentListener(index, call);
 
         public static void RegisterPersistentListener<T0, T1>(UnityEvent<T0, T1> unityEvent, int index, UnityAction<T0, T1> call) =>
-            unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
+            unityEvent.RegisterPersistentListener(index, call);
 
         public static void RegisterPersistentListener<T0, T1, T2>(UnityEvent<T0, T1, T2> unityEvent, int index, UnityAction<T0, T1, T2> call) =>
-            unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
+            unityEvent.RegisterPersistentListener(index, call);
 
         public static void RegisterPersistentListener<T0, T1, T2, T3>(UnityEvent<T0, T1, T2, T3> unityEvent, int index, UnityAction<T0, T1, T2, T3> call) =>
-            unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
+            unityEvent.RegisterPersistentListener(index, call);
 
         /// <summary>Takes out every persistent call of the delegate's target and method, whatever its mode.</summary>
         public static void RemovePersistentListener(UnityEventBase unityEvent, UnityAction call) =>
@@ -68,60 +68,43 @@ namespace UnityEditor.Events
         public static void UnregisterPersistentListener(UnityEventBase unityEvent, int index) => unityEvent.UnregisterPersistentListener(index);
 
         public static void AddVoidPersistentListener(UnityEventBase unityEvent, UnityAction call) =>
-            RegisterVoidPersistentListener(unityEvent, Append(unityEvent), call);
+            unityEvent.AddVoidPersistentListener(call);
 
         public static void RegisterVoidPersistentListener(UnityEventBase unityEvent, int index, UnityAction call) =>
-            unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.Void);
+            unityEvent.RegisterVoidPersistentListener(index, call);
 
         public static void AddIntPersistentListener(UnityEventBase unityEvent, UnityAction<int> call, int argument) =>
-            RegisterIntPersistentListener(unityEvent, Append(unityEvent), call, argument);
+            unityEvent.AddIntPersistentListener(call, argument);
 
-        public static void RegisterIntPersistentListener(UnityEventBase unityEvent, int index, UnityAction<int> call, int argument)
-        {
-            if (unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.Int))
-                unityEvent.PersistentArguments(index).intArgument = argument;
-        }
+        public static void RegisterIntPersistentListener(UnityEventBase unityEvent, int index, UnityAction<int> call, int argument) =>
+            unityEvent.RegisterIntPersistentListener(index, call, argument);
 
         public static void AddFloatPersistentListener(UnityEventBase unityEvent, UnityAction<float> call, float argument) =>
-            RegisterFloatPersistentListener(unityEvent, Append(unityEvent), call, argument);
+            unityEvent.AddFloatPersistentListener(call, argument);
 
-        public static void RegisterFloatPersistentListener(UnityEventBase unityEvent, int index, UnityAction<float> call, float argument)
-        {
-            if (unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.Float))
-                unityEvent.PersistentArguments(index).floatArgument = argument;
-        }
+        public static void RegisterFloatPersistentListener(UnityEventBase unityEvent, int index, UnityAction<float> call, float argument) =>
+            unityEvent.RegisterFloatPersistentListener(index, call, argument);
 
         public static void AddBoolPersistentListener(UnityEventBase unityEvent, UnityAction<bool> call, bool argument) =>
-            RegisterBoolPersistentListener(unityEvent, Append(unityEvent), call, argument);
+            unityEvent.AddBoolPersistentListener(call, argument);
 
-        public static void RegisterBoolPersistentListener(UnityEventBase unityEvent, int index, UnityAction<bool> call, bool argument)
-        {
-            if (unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.Bool))
-                unityEvent.PersistentArguments(index).boolArgument = argument;
-        }
+        public static void RegisterBoolPersistentListener(UnityEventBase unityEvent, int index, UnityAction<bool> call, bool argument) =>
+            unityEvent.RegisterBoolPersistentListener(index, call, argument);
 
         public static void AddStringPersistentListener(UnityEventBase unityEvent, UnityAction<string> call, string argument) =>
-            RegisterStringPersistentListener(unityEvent, Append(unityEvent), call, argument);
+            unityEvent.AddStringPersistentListener(call, argument);
 
-        public static void RegisterStringPersistentListener(UnityEventBase unityEvent, int index, UnityAction<string> call, string argument)
-        {
-            if (unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.String))
-                unityEvent.PersistentArguments(index).stringArgument = argument;
-        }
+        public static void RegisterStringPersistentListener(UnityEventBase unityEvent, int index, UnityAction<string> call, string argument) =>
+            unityEvent.RegisterStringPersistentListener(index, call, argument);
 
         public static void AddObjectPersistentListener<T>(UnityEventBase unityEvent, UnityAction<T> call, T argument) where T : Object =>
-            RegisterObjectPersistentListener(unityEvent, Append(unityEvent), call, argument);
+            unityEvent.AddObjectPersistentListener(call, argument);
 
         /// <summary>The method must take the argument's own type, UnityEngine.Object for a null
         /// argument; a null delegate throws (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/unityeventtools add.objectTypedNull and add.objectNullCall).</summary>
-        public static void RegisterObjectPersistentListener<T>(UnityEventBase unityEvent, int index, UnityAction<T> call, T argument) where T : Object
-        {
-            if (call == null) throw new ArgumentNullException(nameof(call), "Registering a Listener requires a non null call");
-            var argumentType = argument == null ? typeof(Object) : argument.GetType();
-            if (unityEvent.RegisterPersistentListener(index, call, PersistentListenerMode.Object, argumentType))
-                unityEvent.PersistentArguments(index).unityObjectArgument = argument;
-        }
+        public static void RegisterObjectPersistentListener<T>(UnityEventBase unityEvent, int index, UnityAction<T> call, T argument) where T : Object =>
+            unityEvent.RegisterObjectPersistentListener(index, call, argument);
 
         /// <summary>Appends an empty persistent call; its index.</summary>
         static int Append(UnityEventBase unityEvent)

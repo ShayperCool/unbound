@@ -1217,17 +1217,6 @@ namespace UnityEngine
         [global::Unbound.Stub] public static string FormatVariableName(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NameFormatter.FormatVariableName"); return default; }
         [global::Unbound.Stub] public NameFormatter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NameFormatter.ctor"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class NoAllocHelpers
-    {
-        [global::Unbound.Stub] public static void EnsureListElemCount<T>(global::System.Collections.Generic.List<T> list, int count) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NoAllocHelpers.EnsureListElemCount"); }
-        [global::Unbound.Stub] public static int SafeLength(global::System.Array values) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NoAllocHelpers.SafeLength"); return default; }
-        [global::Unbound.Stub] public static int SafeLength<T>(global::System.Collections.Generic.List<T> values) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NoAllocHelpers.SafeLength"); return default; }
-        [global::System.Obsolete("Use ExtractArrayFromList")] [global::Unbound.Stub] public static T[] ExtractArrayFromListT<T>(global::System.Collections.Generic.List<T> list) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NoAllocHelpers.ExtractArrayFromListT"); return global::System.Array.Empty<T>(); }
-        [global::Unbound.Stub] public static T[] ExtractArrayFromList<T>(global::System.Collections.Generic.List<T> list) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NoAllocHelpers.ExtractArrayFromList"); return global::System.Array.Empty<T>(); }
-        [global::Unbound.Stub] public static void ResetListContents<T>(global::System.Collections.Generic.List<T> list, global::System.ReadOnlySpan<T> span) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NoAllocHelpers.ResetListContents"); }
-        [global::Unbound.Stub] public static void ResetListSize<T>(global::System.Collections.Generic.List<T> list, int size) where T : unmanaged { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.NoAllocHelpers.ResetListSize"); }
-    }
     unsafe partial class Object
     {
         [global::System.Obsolete("Object.FindSceneObjectsOfType has been deprecated, Use Object.FindObjectsByType instead which lets you decide whether you need the results sorted or not.  FindSceneObjectsOfType sorts the results by InstanceID but if you do not need this using FindObjectSortMode.None is considerably faster.")] [global::Unbound.Stub] public static global::UnityEngine.Object[] FindSceneObjectsOfType(global::System.Type type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Object.FindSceneObjectsOfType"); return global::System.Array.Empty<global::UnityEngine.Object>(); }
@@ -1625,15 +1614,6 @@ namespace UnityEngine
     {
         internal global::UnityEngine.Transform actualRootBone { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.SkinnedMeshRenderer.actualRootBone"); return default; } }
     }
-    [global::System.Flags]
-    public enum SnapAxis : byte
-    {
-        None = 0,
-        X = 1,
-        Y = 2,
-        Z = 4,
-        All = 7,
-    }
     [global::Unbound.Stub]
     internal unsafe partial struct SnapAxisFilter : global::System.IEquatable<global::UnityEngine.SnapAxisFilter>
     {
@@ -1661,14 +1641,6 @@ namespace UnityEngine
         public float z { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.SnapAxisFilter.z"); return default; } }
         public int active { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.SnapAxisFilter.active"); return default; } }
         public float this[int p0] { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.SnapAxisFilter.this[]"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.SnapAxisFilter.this[]"); } }
-    }
-    [global::Unbound.Stub]
-    public unsafe static partial class Snapping
-    {
-        [global::Unbound.Stub] internal static bool IsCardinalDirection(global::UnityEngine.Vector3 direction) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Snapping.IsCardinalDirection"); return default; }
-        [global::Unbound.Stub] public static float Snap(float val, float snap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Snapping.Snap"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Vector2 Snap(global::UnityEngine.Vector2 val, global::UnityEngine.Vector2 snap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Snapping.Snap"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Vector3 Snap(global::UnityEngine.Vector3 val, global::UnityEngine.Vector3 snap, global::UnityEngine.SnapAxis axis = (global::UnityEngine.SnapAxis)7) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Snapping.Snap"); return default; }
     }
     unsafe partial class Sprite
     {
@@ -2601,23 +2573,6 @@ namespace UnityEngine.Diagnostics
 }
 namespace UnityEngine.Events
 {
-    unsafe partial class PersistentCall
-    {
-        [global::Unbound.Stub] public void RegisterPersistentListener(global::UnityEngine.Object ttarget, global::System.Type targetType, string mmethodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCall.RegisterPersistentListener"); }
-        [global::Unbound.Stub] public void UnregisterPersistentListener() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCall.UnregisterPersistentListener"); }
-    }
-    unsafe partial class PersistentCallGroup
-    {
-        [global::Unbound.Stub] public void RegisterEventPersistentListener(int index, global::UnityEngine.Object targetObj, global::System.Type targetObjType, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.RegisterEventPersistentListener"); }
-        [global::Unbound.Stub] public void RegisterVoidPersistentListener(int index, global::UnityEngine.Object targetObj, global::System.Type targetObjType, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.RegisterVoidPersistentListener"); }
-        [global::Unbound.Stub] public void RegisterObjectPersistentListener(int index, global::UnityEngine.Object targetObj, global::System.Type targetObjType, global::UnityEngine.Object argument, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.RegisterObjectPersistentListener"); }
-        [global::Unbound.Stub] public void RegisterIntPersistentListener(int index, global::UnityEngine.Object targetObj, global::System.Type targetObjType, int argument, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.RegisterIntPersistentListener"); }
-        [global::Unbound.Stub] public void RegisterFloatPersistentListener(int index, global::UnityEngine.Object targetObj, global::System.Type targetObjType, float argument, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.RegisterFloatPersistentListener"); }
-        [global::Unbound.Stub] public void RegisterStringPersistentListener(int index, global::UnityEngine.Object targetObj, global::System.Type targetObjType, string argument, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.RegisterStringPersistentListener"); }
-        [global::Unbound.Stub] public void RegisterBoolPersistentListener(int index, global::UnityEngine.Object targetObj, global::System.Type targetObjType, bool argument, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.RegisterBoolPersistentListener"); }
-        [global::Unbound.Stub] public void UnregisterPersistentListener(int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.UnregisterPersistentListener"); }
-        [global::Unbound.Stub] public void RemoveListeners(global::UnityEngine.Object target, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PersistentCallGroup.RemoveListeners"); }
-    }
     [global::Unbound.Stub]
     internal unsafe partial class PropertyHelper<TBase>
     {
@@ -2633,50 +2588,6 @@ namespace UnityEngine.Events
             [global::Unbound.Stub] public void Unsubscribe<TChild>(global::System.Action<TChild, string> callback) where TChild : class, TBase { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PropertyHelper<TBase>.PropertyChangedEvent.Unsubscribe"); }
             [global::Unbound.Stub] public void Notify(TBase instance, string propertyName = "") { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.PropertyHelper<TBase>.PropertyChangedEvent.Notify"); }
         }
-    }
-    unsafe partial class UnityEvent
-    {
-        [global::Unbound.Stub] internal void RegisterPersistentListener(int index, global::UnityEngine.Events.UnityAction call) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEvent.RegisterPersistentListener"); }
-    }
-    unsafe partial class UnityEventBase
-    {
-        [global::Unbound.Stub] protected global::System.Reflection.MethodInfo FindMethod_Impl(string name, object targetObj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.FindMethod_Impl"); return default; }
-        [global::Unbound.Stub] internal global::System.Reflection.MethodInfo FindMethod(global::UnityEngine.Events.PersistentCall call) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.FindMethod"); return default; }
-        [global::Unbound.Stub] internal global::System.Reflection.MethodInfo FindMethod(string name, global::System.Type listenerType, global::UnityEngine.Events.PersistentListenerMode mode, global::System.Type argumentType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.FindMethod"); return default; }
-        [global::Unbound.Stub] protected bool ValidateRegistration(global::System.Reflection.MethodInfo method, object targetObj, global::UnityEngine.Events.PersistentListenerMode mode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.ValidateRegistration"); return default; }
-        [global::Unbound.Stub] protected bool ValidateRegistration(global::System.Reflection.MethodInfo method, object targetObj, global::UnityEngine.Events.PersistentListenerMode mode, global::System.Type argumentType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.ValidateRegistration"); return default; }
-        [global::Unbound.Stub] protected void RegisterPersistentListener(int index, object targetObj, global::System.Reflection.MethodInfo method) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterPersistentListener"); }
-        [global::Unbound.Stub] protected void RegisterPersistentListener(int index, object targetObj, global::System.Type targetObjType, global::System.Reflection.MethodInfo method) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterPersistentListener"); }
-        [global::Unbound.Stub] internal void AddVoidPersistentListener(global::UnityEngine.Events.UnityAction call) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.AddVoidPersistentListener"); }
-        [global::Unbound.Stub] internal void RegisterVoidPersistentListener(int index, global::UnityEngine.Events.UnityAction call) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterVoidPersistentListener"); }
-        [global::Unbound.Stub] internal void RegisterVoidPersistentListenerWithoutValidation(int index, global::UnityEngine.Object target, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterVoidPersistentListenerWithoutValidation"); }
-        [global::Unbound.Stub] internal void RegisterVoidPersistentListenerWithoutValidation(int index, global::UnityEngine.Object target, global::System.Type targetType, string methodName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterVoidPersistentListenerWithoutValidation"); }
-        [global::Unbound.Stub] internal void AddIntPersistentListener(global::UnityEngine.Events.UnityAction<int> call, int argument) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.AddIntPersistentListener"); }
-        [global::Unbound.Stub] internal void RegisterIntPersistentListener(int index, global::UnityEngine.Events.UnityAction<int> call, int argument) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterIntPersistentListener"); }
-        [global::Unbound.Stub] internal void AddFloatPersistentListener(global::UnityEngine.Events.UnityAction<float> call, float argument) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.AddFloatPersistentListener"); }
-        [global::Unbound.Stub] internal void RegisterFloatPersistentListener(int index, global::UnityEngine.Events.UnityAction<float> call, float argument) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterFloatPersistentListener"); }
-        [global::Unbound.Stub] internal void AddBoolPersistentListener(global::UnityEngine.Events.UnityAction<bool> call, bool argument) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.AddBoolPersistentListener"); }
-        [global::Unbound.Stub] internal void RegisterBoolPersistentListener(int index, global::UnityEngine.Events.UnityAction<bool> call, bool argument) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterBoolPersistentListener"); }
-        [global::Unbound.Stub] internal void AddStringPersistentListener(global::UnityEngine.Events.UnityAction<string> call, string argument) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.AddStringPersistentListener"); }
-        [global::Unbound.Stub] internal void RegisterStringPersistentListener(int index, global::UnityEngine.Events.UnityAction<string> call, string argument) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterStringPersistentListener"); }
-        [global::Unbound.Stub] internal void AddObjectPersistentListener<T>(global::UnityEngine.Events.UnityAction<T> call, T argument) where T : global::UnityEngine.Object { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.AddObjectPersistentListener"); }
-        [global::Unbound.Stub] internal void RegisterObjectPersistentListener<T>(int index, global::UnityEngine.Events.UnityAction<T> call, T argument) where T : global::UnityEngine.Object { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEventBase.RegisterObjectPersistentListener"); }
-    }
-    unsafe partial class UnityEvent<T0>
-    {
-        [global::Unbound.Stub] internal void RegisterPersistentListener(int index, global::UnityEngine.Events.UnityAction<T0> call) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEvent<T0>.RegisterPersistentListener"); }
-    }
-    unsafe partial class UnityEvent<T0, T1>
-    {
-        [global::Unbound.Stub] internal void RegisterPersistentListener(int index, global::UnityEngine.Events.UnityAction<T0, T1> call) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEvent<T0, T1>.RegisterPersistentListener"); }
-    }
-    unsafe partial class UnityEvent<T0, T1, T2>
-    {
-        [global::Unbound.Stub] internal void RegisterPersistentListener(int index, global::UnityEngine.Events.UnityAction<T0, T1, T2> call) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEvent<T0, T1, T2>.RegisterPersistentListener"); }
-    }
-    unsafe partial class UnityEvent<T0, T1, T2, T3>
-    {
-        [global::Unbound.Stub] internal void RegisterPersistentListener(int index, global::UnityEngine.Events.UnityAction<T0, T1, T2, T3> call) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Events.UnityEvent<T0, T1, T2, T3>.RegisterPersistentListener"); }
     }
 }
 namespace UnityEngine.Experimental.GlobalIllumination
@@ -4149,12 +4060,6 @@ namespace UnityEngine.TestTools
         [global::Unbound.Stub] public string filename;
         [global::Unbound.Stub] public uint line;
         [global::Unbound.Stub] public uint column;
-    }
-    [global::System.@AttributeUsageAttribute((global::System.AttributeTargets)109)]
-    [global::Unbound.Stub]
-    public unsafe partial class ExcludeFromCoverageAttribute : global::System.Attribute
-    {
-        [global::Unbound.Stub] public ExcludeFromCoverageAttribute() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TestTools.ExcludeFromCoverageAttribute.ctor"); }
     }
 }
 namespace UnityEngine.U2D

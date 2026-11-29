@@ -97,6 +97,13 @@ namespace UnityEngine.Events
         public void OnBeforeSerialize() => m_TargetAssemblyTypeName = UnityEventTools.TidyAssemblyTypeName(m_TargetAssemblyTypeName);
         public void OnAfterDeserialize() => m_TargetAssemblyTypeName = UnityEventTools.TidyAssemblyTypeName(m_TargetAssemblyTypeName);
 
+        public void RegisterPersistentListener(Object ttarget, Type targetType, string mmethodName)
+        {
+            m_Target = ttarget;
+            m_TargetAssemblyTypeName = UnityEventTools.TidyAssemblyTypeName(targetType?.AssemblyQualifiedName);
+            m_MethodName = mmethodName;
+        }
+
         internal void Register(Object target, string method, PersistentListenerMode mode)
         {
             Register(target, target?.GetType(), method, mode);
@@ -104,20 +111,20 @@ namespace UnityEngine.Events
 
         internal void Register(Object target, Type targetType, string method, PersistentListenerMode mode)
         {
-            m_Target = target;
-            m_TargetAssemblyTypeName = UnityEventTools.TidyAssemblyTypeName(targetType?.AssemblyQualifiedName);
-            m_MethodName = method;
+            RegisterPersistentListener(target, targetType, method);
             m_Mode = mode;
         }
 
         /// <summary>Forgets the target and method; the mode, argument and state stay (matches the Unity
         /// 6000.0.71f1 Editor, tests/projects/unityeventtools unregister).</summary>
-        internal void Unregister()
+        public void UnregisterPersistentListener()
         {
             m_Target = null;
             m_TargetAssemblyTypeName = string.Empty;
             m_MethodName = string.Empty;
         }
+
+        internal void Unregister() => UnregisterPersistentListener();
 
         /// <summary>The invokable call of this entry, or null when it is off, or its target or method
         /// is missing: the event's own call for its own arguments, a call with no argument, or one that
@@ -173,6 +180,58 @@ namespace UnityEngine.Events
         public void AddListener(PersistentCall call) => m_Calls.Add(call);
         public void RemoveListener(int index) => m_Calls.RemoveAt(index);
         public void Clear() => m_Calls.Clear();
+
+        public void RegisterEventPersistentListener(int index, Object targetObj, Type targetObjType, string methodName) =>
+            GetListener(index).Register(targetObj, targetObjType, methodName, PersistentListenerMode.EventDefined);
+
+        public void RegisterVoidPersistentListener(int index, Object targetObj, Type targetObjType, string methodName) =>
+            GetListener(index).Register(targetObj, targetObjType, methodName, PersistentListenerMode.Void);
+
+        public void RegisterObjectPersistentListener(int index, Object targetObj, Type targetObjType, Object argument, string methodName)
+        {
+            var listener = GetListener(index);
+            listener.Register(targetObj, targetObjType, methodName, PersistentListenerMode.Object);
+            listener.arguments.unityObjectArgument = argument;
+        }
+
+        public void RegisterIntPersistentListener(int index, Object targetObj, Type targetObjType, int argument, string methodName)
+        {
+            var listener = GetListener(index);
+            listener.Register(targetObj, targetObjType, methodName, PersistentListenerMode.Int);
+            listener.arguments.intArgument = argument;
+        }
+
+        public void RegisterFloatPersistentListener(int index, Object targetObj, Type targetObjType, float argument, string methodName)
+        {
+            var listener = GetListener(index);
+            listener.Register(targetObj, targetObjType, methodName, PersistentListenerMode.Float);
+            listener.arguments.floatArgument = argument;
+        }
+
+        public void RegisterStringPersistentListener(int index, Object targetObj, Type targetObjType, string argument, string methodName)
+        {
+            var listener = GetListener(index);
+            listener.Register(targetObj, targetObjType, methodName, PersistentListenerMode.String);
+            listener.arguments.stringArgument = argument;
+        }
+
+        public void RegisterBoolPersistentListener(int index, Object targetObj, Type targetObjType, bool argument, string methodName)
+        {
+            var listener = GetListener(index);
+            listener.Register(targetObj, targetObjType, methodName, PersistentListenerMode.Bool);
+            listener.arguments.boolArgument = argument;
+        }
+
+        public void UnregisterPersistentListener(int index) => GetListener(index).UnregisterPersistentListener();
+
+        public void RemoveListeners(Object target, string methodName)
+        {
+            for (int i = m_Calls.Count - 1; i >= 0; i--)
+            {
+                var call = m_Calls[i];
+                if (call.target == target && call.methodName == methodName) m_Calls.RemoveAt(i);
+            }
+        }
 
         /// <summary>Puts the invokable calls of the valid entries into the event's list, in order.</summary>
         public void Initialize(InvokableCallList invokableList, UnityEventBase unityEventBase)
@@ -233,6 +292,65 @@ namespace UnityEngine.Events
 
         protected abstract MethodInfo FindMethod_Impl(string name, Type targetObjType);
 
+        protected MethodInfo FindMethod_Impl(string name, object targetObj) => FindMethod_Impl(name, targetObj.GetType());
+
+        internal MethodInfo FindMethod(PersistentCall call)
+        {
+            Type argumentType = typeof(Object);
+            if (!string.IsNullOrEmpty(call.arguments.unityObjectArgumentAssemblyTypeName))
+                argumentType = Unbound.Runtime.TypeResolver.FindByAssemblyQualifiedName(call.arguments.unityObjectArgumentAssemblyTypeName) ?? typeof(Object);
+            Type listenerType = call.target != null ? call.target.GetType()
+                : Unbound.Runtime.TypeResolver.FindByAssemblyQualifiedName(call.targetAssemblyTypeName);
+            return FindMethod(call.methodName, listenerType, call.mode, argumentType);
+        }
+
+        internal MethodInfo FindMethod(string name, Type listenerType, PersistentListenerMode mode, Type argumentType)
+        {
+            if (listenerType == null) return null;
+            switch (mode)
+            {
+                case PersistentListenerMode.EventDefined: return FindMethod_Impl(name, listenerType);
+                case PersistentListenerMode.Void: return GetValidMethodInfo(listenerType, name, Type.EmptyTypes);
+                case PersistentListenerMode.Float: return GetValidMethodInfo(listenerType, name, new[] { typeof(float) });
+                case PersistentListenerMode.Int: return GetValidMethodInfo(listenerType, name, new[] { typeof(int) });
+                case PersistentListenerMode.Bool: return GetValidMethodInfo(listenerType, name, new[] { typeof(bool) });
+                case PersistentListenerMode.String: return GetValidMethodInfo(listenerType, name, new[] { typeof(string) });
+                case PersistentListenerMode.Object: return GetValidMethodInfo(listenerType, name, new[] { argumentType ?? typeof(Object) });
+                default: return null;
+            }
+        }
+
+        protected bool ValidateRegistration(MethodInfo method, object targetObj, PersistentListenerMode mode) =>
+            ValidateRegistration(method, targetObj, mode, typeof(Object));
+
+        protected bool ValidateRegistration(MethodInfo method, object targetObj, PersistentListenerMode mode, Type argumentType)
+        {
+            if (method == null)
+                throw new ArgumentNullException(nameof(method), $"Can not register null method on {targetObj} for callback!");
+            if (method.DeclaringType == null)
+                throw new NullReferenceException($"Method '{method.Name}' declaring type is null, global methods are not supported");
+            var target = targetObj as Object;
+            object named = mode == PersistentListenerMode.EventDefined ? target : targetObj;
+            if (!method.IsStatic && (target == null || target.GetInstanceID() == 0))
+                throw new ArgumentException($"Could not register callback {method.Name} on {named}. The class {(named == null ? "null" : named.GetType().ToString())} does not derive from UnityEngine.Object");
+            if (FindMethod(method.Name, method.IsStatic ? method.DeclaringType : target.GetType(), mode, argumentType) == null)
+            {
+                Debug.LogWarning($"Could not register listener {target}.{method} on {GetType()} the method could not be found.");
+                return false;
+            }
+            return true;
+        }
+
+        protected void RegisterPersistentListener(int index, object targetObj, MethodInfo method) =>
+            RegisterPersistentListener(index, targetObj, targetObj?.GetType(), method);
+
+        protected void RegisterPersistentListener(int index, object targetObj, Type targetObjType, MethodInfo method)
+        {
+            if (!ValidateRegistration(method, targetObj, PersistentListenerMode.EventDefined)) return;
+            m_PersistentCalls.RegisterEventPersistentListener(index, targetObj as Object, targetObjType ?? method.DeclaringType, method.Name);
+            DirtyPersistentCalls();
+        }
+
         public int GetPersistentEventCount() => m_PersistentCalls.Count;
 
         public Object GetPersistentTarget(int index) => index >= 0 && index < m_PersistentCalls.Count ? m_PersistentCalls.GetListener(index).target : null;
@@ -279,23 +397,97 @@ namespace UnityEngine.Events
                 Debug.LogWarning("Registering a Listener requires an action");
                 return false;
             }
-            var method = callback.Method;
-            var target = callback.Target as Object;
-            // The event's own mode names the target as a UnityEngine.Object, the argument modes the
-            // delegate's target itself (a lambda's closure, for one).
-            object named = mode == PersistentListenerMode.EventDefined ? target : callback.Target;
-            if (method.DeclaringType == null)
-                throw new NullReferenceException($"Method '{method.Name}' declaring type is null, global methods are not supported");
-            if (!method.IsStatic && (target == null || target.GetInstanceID() == 0))
-                throw new ArgumentException($"Could not register callback {method.Name} on {named}. The class {(named == null ? "null" : named.GetType().ToString())} does not derive from UnityEngine.Object");
-            if (GetValidMethodInfo(method.IsStatic ? method.DeclaringType : target.GetType(), method.Name, ParametersOf(mode, this, objectArgumentType)) == null)
-            {
-                Debug.LogWarning($"Could not register listener {target}.{method} on {GetType()} the method could not be found.");
+            if (!ValidateRegistration(callback.Method, callback.Target, mode, objectArgumentType))
                 return false;
-            }
-            m_PersistentCalls.GetListener(index).Register(target, method.DeclaringType, method.Name, mode);
+            m_PersistentCalls.GetListener(index).Register(callback.Target as Object, callback.Method.DeclaringType, callback.Method.Name, mode);
             DirtyPersistentCalls();
             return true;
+        }
+
+        internal void AddVoidPersistentListener(UnityAction call)
+        {
+            int index = m_PersistentCalls.Count;
+            AddPersistentListener();
+            RegisterVoidPersistentListener(index, call);
+        }
+
+        internal void RegisterVoidPersistentListener(int index, UnityAction call) =>
+            RegisterPersistentListener(index, call, PersistentListenerMode.Void);
+
+        internal void RegisterVoidPersistentListenerWithoutValidation(int index, Object target, string methodName) =>
+            RegisterVoidPersistentListenerWithoutValidation(index, target, target.GetType(), methodName);
+
+        internal void RegisterVoidPersistentListenerWithoutValidation(int index, Object target, Type targetType, string methodName)
+        {
+            m_PersistentCalls.RegisterVoidPersistentListener(index, target, targetType, methodName);
+            DirtyPersistentCalls();
+        }
+
+        internal void AddIntPersistentListener(UnityAction<int> call, int argument)
+        {
+            int index = m_PersistentCalls.Count;
+            AddPersistentListener();
+            RegisterIntPersistentListener(index, call, argument);
+        }
+
+        internal void RegisterIntPersistentListener(int index, UnityAction<int> call, int argument)
+        {
+            if (RegisterPersistentListener(index, call, PersistentListenerMode.Int))
+                m_PersistentCalls.GetListener(index).arguments.intArgument = argument;
+        }
+
+        internal void AddFloatPersistentListener(UnityAction<float> call, float argument)
+        {
+            int index = m_PersistentCalls.Count;
+            AddPersistentListener();
+            RegisterFloatPersistentListener(index, call, argument);
+        }
+
+        internal void RegisterFloatPersistentListener(int index, UnityAction<float> call, float argument)
+        {
+            if (RegisterPersistentListener(index, call, PersistentListenerMode.Float))
+                m_PersistentCalls.GetListener(index).arguments.floatArgument = argument;
+        }
+
+        internal void AddBoolPersistentListener(UnityAction<bool> call, bool argument)
+        {
+            int index = m_PersistentCalls.Count;
+            AddPersistentListener();
+            RegisterBoolPersistentListener(index, call, argument);
+        }
+
+        internal void RegisterBoolPersistentListener(int index, UnityAction<bool> call, bool argument)
+        {
+            if (RegisterPersistentListener(index, call, PersistentListenerMode.Bool))
+                m_PersistentCalls.GetListener(index).arguments.boolArgument = argument;
+        }
+
+        internal void AddStringPersistentListener(UnityAction<string> call, string argument)
+        {
+            int index = m_PersistentCalls.Count;
+            AddPersistentListener();
+            RegisterStringPersistentListener(index, call, argument);
+        }
+
+        internal void RegisterStringPersistentListener(int index, UnityAction<string> call, string argument)
+        {
+            if (RegisterPersistentListener(index, call, PersistentListenerMode.String))
+                m_PersistentCalls.GetListener(index).arguments.stringArgument = argument;
+        }
+
+        internal void AddObjectPersistentListener<T>(UnityAction<T> call, T argument) where T : Object
+        {
+            int index = m_PersistentCalls.Count;
+            AddPersistentListener();
+            RegisterObjectPersistentListener(index, call, argument);
+        }
+
+        internal void RegisterObjectPersistentListener<T>(int index, UnityAction<T> call, T argument) where T : Object
+        {
+            if (call == null) throw new ArgumentNullException(nameof(call), "Registering a Listener requires a non null call");
+            var argumentType = argument == null ? typeof(Object) : argument.GetType();
+            if (RegisterPersistentListener(index, call, PersistentListenerMode.Object, argumentType))
+                m_PersistentCalls.GetListener(index).arguments.unityObjectArgument = argument;
         }
 
         /// <summary>The persistent call's argument, which the registering mode sets.</summary>
@@ -303,7 +495,7 @@ namespace UnityEngine.Events
 
         internal void UnregisterPersistentListener(int index)
         {
-            m_PersistentCalls.GetListener(index).Unregister();
+            m_PersistentCalls.UnregisterPersistentListener(index);
             DirtyPersistentCalls();
         }
 
@@ -333,11 +525,7 @@ namespace UnityEngine.Events
         internal void RemovePersistentListener(Object target, MethodInfo method)
         {
             if (method == null) return;
-            for (int i = m_PersistentCalls.Count - 1; i >= 0; i--)
-            {
-                var call = m_PersistentCalls.GetListener(i);
-                if (call.target == target && call.methodName == method.Name) m_PersistentCalls.RemoveListener(i);
-            }
+            m_PersistentCalls.RemoveListeners(target, method.Name);
             DirtyPersistentCalls();
         }
 
@@ -422,6 +610,7 @@ namespace UnityEngine.Events
 
         internal void AddPersistentListener(UnityAction call) => AddPersistentListener(call, UnityEventCallState.RuntimeOnly);
         internal void AddPersistentListener(UnityAction call, UnityEventCallState callState) => UaAddPersistentCall(call, callState);
+        internal void RegisterPersistentListener(int index, UnityAction call) => RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
     }
 
     [Serializable]
@@ -439,6 +628,7 @@ namespace UnityEngine.Events
 
         internal void AddPersistentListener(UnityAction<T0> call) => AddPersistentListener(call, UnityEventCallState.RuntimeOnly);
         internal void AddPersistentListener(UnityAction<T0> call, UnityEventCallState callState) => UaAddPersistentCall(call, callState);
+        internal void RegisterPersistentListener(int index, UnityAction<T0> call) => RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
         public void RemoveListener(UnityAction<T0> call) => RemoveCall(call);
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0) });
@@ -478,6 +668,7 @@ namespace UnityEngine.Events
 
         internal void AddPersistentListener(UnityAction<T0, T1> call) => AddPersistentListener(call, UnityEventCallState.RuntimeOnly);
         internal void AddPersistentListener(UnityAction<T0, T1> call, UnityEventCallState callState) => UaAddPersistentCall(call, callState);
+        internal void RegisterPersistentListener(int index, UnityAction<T0, T1> call) => RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
         public void RemoveListener(UnityAction<T0, T1> call) => RemoveCall(call);
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1) });
@@ -518,6 +709,7 @@ namespace UnityEngine.Events
 
         internal void AddPersistentListener(UnityAction<T0, T1, T2> call) => AddPersistentListener(call, UnityEventCallState.RuntimeOnly);
         internal void AddPersistentListener(UnityAction<T0, T1, T2> call, UnityEventCallState callState) => UaAddPersistentCall(call, callState);
+        internal void RegisterPersistentListener(int index, UnityAction<T0, T1, T2> call) => RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
         public void RemoveListener(UnityAction<T0, T1, T2> call) => RemoveCall(call);
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1), typeof(T2) });
@@ -559,6 +751,7 @@ namespace UnityEngine.Events
 
         internal void AddPersistentListener(UnityAction<T0, T1, T2, T3> call) => AddPersistentListener(call, UnityEventCallState.RuntimeOnly);
         internal void AddPersistentListener(UnityAction<T0, T1, T2, T3> call, UnityEventCallState callState) => UaAddPersistentCall(call, callState);
+        internal void RegisterPersistentListener(int index, UnityAction<T0, T1, T2, T3> call) => RegisterPersistentListener(index, call, PersistentListenerMode.EventDefined);
         public void RemoveListener(UnityAction<T0, T1, T2, T3> call) => RemoveCall(call);
 
         protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1), typeof(T2), typeof(T3) });

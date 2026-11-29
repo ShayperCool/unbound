@@ -273,15 +273,6 @@ namespace UnityEngine.Analytics
     {
         public static bool ugsAnalyticsEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.AnalyticsCommon.ugsAnalyticsEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.AnalyticsCommon.ugsAnalyticsEnabled"); } }
     }
-    unsafe partial interface IAnalytic
-    {
-        [global::Unbound.Stub]
-        public unsafe partial struct DataList<T> : global::System.Collections.IEnumerable, global::UnityEngine.Analytics.IAnalytic.IData where T : struct
-        {
-            [global::Unbound.Stub] public DataList(T[] datas) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.IAnalytic.DataList<T>.ctor"); }
-            [global::Unbound.Stub] public global::System.Collections.IEnumerator GetEnumerator() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Analytics.IAnalytic.DataList<T>.GetEnumerator"); return default; }
-        }
-    }
     [global::System.Serializable]
     [global::Unbound.Stub]
     public unsafe partial class SubsystemsAnalyticBase : global::UnityEngine.Analytics.AnalyticsEventBase
