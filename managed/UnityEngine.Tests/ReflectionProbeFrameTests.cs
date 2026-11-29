@@ -446,45 +446,74 @@ namespace UnityEngine.Tests
                 };
                 GraphicsSettings.defaultRenderPipeline = asset;
 
-                // Baseline stream state with normal (non-cube-face) flags.
+                // Baseline stream state with non-default target/depth/mip/slice/viewport and normal flags.
+                var prevStream = Unbound.Runtime.GfxStream.Current;
+                var prevActive = RenderTexture.ActiveTarget;
+                var activeRt = new RenderTexture(16, 16, 0);
+                var baseViewport = new Rect(3f, 4f, 50f, 60f);
                 var baseView = Matrix4x4.Translate(new Vector3(1f, 2f, 3f));
                 var baseProj = Matrix4x4.Ortho(-1f, 1f, -1f, 1f, 0.1f, 10f);
-                Unbound.Runtime.GfxStream.Camera(baseView, baseProj, 0u);
+                try
+                {
+                    RenderTexture.SetActiveQuietly(activeRt);
+                    Unbound.Runtime.GfxStream.SetTarget(101ul, 202ul, mip: 1, slice: 2, layers: 1);
+                    Unbound.Runtime.GfxStream.Viewport(baseViewport);
+                    Unbound.Runtime.GfxStream.Camera(baseView, baseProj, 0u);
 
-                // Caller GL.invertCulling == false: RenderToCubemap must not leak CameraInvertCulling.
-                GL.invertCulling = false;
-                Assert.True(outerCam.RenderToCubemap(rt1, 1));
-                Assert.True(ranOuter);
-                Assert.True(ranInner);
-                Assert.False(GL.invertCulling);
-                Assert.False(outerCam.m_CubeFaceCamera);
-                Assert.Equal(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
-                Assert.Equal(baseView, Unbound.Runtime.GfxStream.Current.View);
-                Assert.Equal(baseProj, Unbound.Runtime.GfxStream.Current.Projection);
+                    // Caller GL.invertCulling == false: RenderToCubemap must restore full GfxStream state and active target.
+                    GL.invertCulling = false;
+                    Assert.True(outerCam.RenderToCubemap(rt1, 1));
+                    Assert.True(ranOuter);
+                    Assert.True(ranInner);
+                    Assert.False(GL.invertCulling);
+                    Assert.False(outerCam.m_CubeFaceCamera);
+                    Assert.Same(activeRt, RenderTexture.ActiveTarget);
+                    Assert.Same(activeRt, RenderTexture.active);
+                    Assert.Equal(101ul, Unbound.Runtime.GfxStream.Current.Color);
+                    Assert.Equal(202ul, Unbound.Runtime.GfxStream.Current.Depth);
+                    Assert.Equal(1, Unbound.Runtime.GfxStream.Current.Mip);
+                    Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
+                    Assert.Equal(1, Unbound.Runtime.GfxStream.Current.Layers);
+                    Assert.Equal(baseViewport, Unbound.Runtime.GfxStream.Current.Viewport);
+                    Assert.Equal(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+                    Assert.Equal(baseView, Unbound.Runtime.GfxStream.Current.View);
+                    Assert.Equal(baseProj, Unbound.Runtime.GfxStream.Current.Projection);
 
-                // Caller GL.invertCulling == true: stream flags and GL.invertCulling both restored cleanly.
-                ranOuter = false;
-                ranInner = false;
-                GL.invertCulling = true;
-                Assert.True(outerCam.RenderToCubemap(rt1, 1));
-                Assert.True(ranOuter);
-                Assert.True(ranInner);
-                Assert.True(GL.invertCulling);
-                Assert.False(outerCam.m_CubeFaceCamera);
-                Assert.Equal(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
-                Assert.Equal(baseView, Unbound.Runtime.GfxStream.Current.View);
-                Assert.Equal(baseProj, Unbound.Runtime.GfxStream.Current.Projection);
+                    // Caller GL.invertCulling == true: stream state, flags, and GL.invertCulling all restored cleanly.
+                    ranOuter = false;
+                    ranInner = false;
+                    GL.invertCulling = true;
+                    Assert.True(outerCam.RenderToCubemap(rt1, 1));
+                    Assert.True(ranOuter);
+                    Assert.True(ranInner);
+                    Assert.True(GL.invertCulling);
+                    Assert.False(outerCam.m_CubeFaceCamera);
+                    Assert.Same(activeRt, RenderTexture.ActiveTarget);
+                    Assert.Equal(101ul, Unbound.Runtime.GfxStream.Current.Color);
+                    Assert.Equal(202ul, Unbound.Runtime.GfxStream.Current.Depth);
+                    Assert.Equal(1, Unbound.Runtime.GfxStream.Current.Mip);
+                    Assert.Equal(2, Unbound.Runtime.GfxStream.Current.Slice);
+                    Assert.Equal(baseViewport, Unbound.Runtime.GfxStream.Current.Viewport);
+                    Assert.Equal(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+                    Assert.Equal(baseView, Unbound.Runtime.GfxStream.Current.View);
+                    Assert.Equal(baseProj, Unbound.Runtime.GfxStream.Current.Projection);
 
-                // Non-cube-face CommandBuffer matrix updates (e.g. built-in point-light shadow cube
-                // LightEvent.BeforeShadowMapPass) must preserve existing CameraInvertCulling on GfxStream.
-                GL.invertCulling = false;
-                Unbound.Runtime.GfxStream.Camera(baseView, baseProj, Unbound.Runtime.GfxStream.CameraInvertCulling);
-                var shadowCmd = new CommandBuffer();
-                shadowCmd.SetViewProjectionMatrices(lightView, lightProj);
-                shadowCmd.Execute(new CommandBuffer.Context { Camera = outerCam });
-                shadowCmd.Release();
-                Assert.NotEqual(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
-                Unbound.Runtime.GfxStream.Camera(baseView, baseProj, 0u);
+                    // Non-cube-face CommandBuffer matrix updates (e.g. built-in point-light shadow cube
+                    // LightEvent.BeforeShadowMapPass) must preserve existing CameraInvertCulling on GfxStream.
+                    GL.invertCulling = false;
+                    Unbound.Runtime.GfxStream.Camera(baseView, baseProj, Unbound.Runtime.GfxStream.CameraInvertCulling);
+                    var shadowCmd = new CommandBuffer();
+                    shadowCmd.SetViewProjectionMatrices(lightView, lightProj);
+                    shadowCmd.Execute(new CommandBuffer.Context { Camera = outerCam });
+                    shadowCmd.Release();
+                    Assert.NotEqual(0u, Unbound.Runtime.GfxStream.Current.Flags & Unbound.Runtime.GfxStream.CameraInvertCulling);
+                }
+                finally
+                {
+                    Unbound.Runtime.GfxStream.Restore(prevStream);
+                    RenderTexture.SetActiveQuietly(prevActive);
+                    Object.DestroyImmediate(activeRt);
+                }
             }
             finally
             {

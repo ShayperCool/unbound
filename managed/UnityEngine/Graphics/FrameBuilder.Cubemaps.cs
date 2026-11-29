@@ -37,7 +37,7 @@ namespace Unbound.Runtime
             var state = camera.SaveRenderState();
             var stream = GfxStream.Current;
             var previousCamera = Camera.current;
-            var active = RenderTexture.active;
+            var active = RenderTexture.ActiveTarget;
             bool inverted = GL.invertCulling;
             bool srp = GraphicsSettings.currentRenderPipeline != null;
             List<Camera> single = null;
@@ -84,7 +84,7 @@ namespace Unbound.Runtime
                 Halos.CubeFaces--;
                 GL.invertCulling = inverted;
                 GfxStream.Restore(stream);
-                RenderTexture.active = active;
+                RenderTexture.SetActiveQuietly(active);
                 camera.RestoreRenderState(state);
                 Camera.Internal_SetCurrent(previousCamera);
                 RenderTexture.ReleaseTemporary(face);
@@ -183,7 +183,8 @@ namespace UnityEngine
             });
             var face = RenderTexture.GetTemporary(cube.descriptor.width, cube.descriptor.height, 0, RenderTextureFormat.ARGB32,
                 cube.sRGB ? RenderTextureReadWrite.sRGB : RenderTextureReadWrite.Linear);
-            var active = RenderTexture.active;
+            var stream = GfxStream.Current;
+            var active = RenderTexture.ActiveTarget;
             try
             {
                 if (GraphicsSettings.currentRenderPipeline == null) FrameBuilder.EmitLightingGlobals();
@@ -202,7 +203,8 @@ namespace UnityEngine
             }
             finally
             {
-                RenderTexture.active = active;
+                GfxStream.Restore(stream);
+                RenderTexture.SetActiveQuietly(active);
                 RenderTexture.ReleaseTemporary(face);
                 RenderTexture.ReleaseTemporary(cube);
             }
@@ -218,9 +220,7 @@ namespace UnityEngine
             if (cubemap == null || cubemap.dimension != TextureDimension.Cube) return false;
             cubemap.Create();
             if (GraphicsSettings.currentRenderPipeline == null) FrameBuilder.EmitLightingGlobals();
-            var active = RenderTexture.active;
             FrameBuilder.RenderCubeFaces(this, transform.position, cubemap, faceMask);
-            RenderTexture.active = active;
             return true;
         }
 
