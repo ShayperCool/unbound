@@ -131,6 +131,46 @@ namespace UnityEngine.VFX
         /// compile, its overrides kept, as when the asset is set.</summary>
         internal void AssetRebuilt() => visualEffectAsset = m_Asset;
 
+        bool m_RegisteredForProfiling = true;
+
+        internal enum VFXCPUEffectMarkers
+        {
+            FullUpdate = 0,
+            ProcessUpdate = 1,
+            EvaluateExpressions = 2,
+        }
+
+        internal void RecreateData() => AssetRebuilt();
+
+        internal void RegisterForProfiling() => m_RegisteredForProfiling = true;
+
+        internal void UnregisterForProfiling() => m_RegisteredForProfiling = false;
+
+        internal bool IsRegisteredForProfiling() => m_RegisteredForProfiling;
+
+        internal string GetCPUEffectMarkerName(int markerIndex)
+        {
+            if (m_Asset == null || markerIndex < 0 || markerIndex > (int)VFXCPUEffectMarkers.EvaluateExpressions)
+                throw new ArgumentException($"Invalid CPU effect marker index {markerIndex}.", nameof(markerIndex));
+            return $"{m_Asset.name}.{(VFXCPUEffectMarkers)markerIndex}";
+        }
+
+        internal string GetCPUEffectMarkerName(VFXCPUEffectMarkers markerId) => GetCPUEffectMarkerName((int)markerId);
+
+        internal string GetCPUSystemMarkerName(string systemName)
+        {
+            if (m_Asset == null || string.IsNullOrEmpty(systemName))
+                throw new ArgumentException($"CPU system marker '{systemName}' is not available on VisualEffect '{name}'.", nameof(systemName));
+            return $"{m_Asset.name}.{systemName}";
+        }
+
+        internal string GetGPUTaskMarkerName(string systemName, int taskIndex)
+        {
+            if (m_Asset == null || string.IsNullOrEmpty(systemName) || taskIndex < 0)
+                throw new ArgumentException($"GPU task marker '{systemName}' #{taskIndex} is not available on VisualEffect '{name}'.", nameof(systemName));
+            return $"{m_Asset.name}.{systemName}.{taskIndex}";
+        }
+
         public bool pause
         {
             get => m_Pause;

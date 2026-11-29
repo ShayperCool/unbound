@@ -19,35 +19,12 @@ namespace UnityEditor.VFX
         }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class VFXExpressionMesh
-    {
-        [global::Unbound.Stub] internal static uint GetVertexCount(global::UnityEngine.Mesh mesh) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetVertexCount"); return default; }
-        [global::Unbound.Stub] internal static uint GetVertexStride(global::UnityEngine.Mesh mesh, uint channelIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetVertexStride"); return default; }
-        [global::Unbound.Stub] internal static uint GetChannelOffset(global::UnityEngine.Mesh mesh, uint channelIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetChannelOffset"); return default; }
-        [global::Unbound.Stub] internal static uint GetChannelInfos(global::UnityEngine.Mesh mesh, uint channelIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetChannelInfos"); return default; }
-        [global::Unbound.Stub] internal static float GetFloat(global::UnityEngine.Mesh mesh, uint vertexOffset, uint channelInfos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetFloat"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Vector2 GetFloat2(global::UnityEngine.Mesh mesh, uint vertexOffset, uint channelInfos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetFloat2"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Vector3 GetFloat3(global::UnityEngine.Mesh mesh, uint vertexOffset, uint channelInfos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetFloat3"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Vector4 GetFloat4(global::UnityEngine.Mesh mesh, uint vertexOffset, uint channelInfos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetFloat4"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Vector4 GetColor(global::UnityEngine.Mesh mesh, uint vertexOffset, uint channelInfos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetColor"); return default; }
-        [global::Unbound.Stub] internal static uint GetIndexFormat(global::UnityEngine.Mesh mesh) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetIndexFormat"); return default; }
-        [global::Unbound.Stub] internal static uint GetIndexCount(global::UnityEngine.Mesh mesh) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetIndexCount"); return default; }
-        [global::Unbound.Stub] internal static uint GetIndex(global::UnityEngine.Mesh mesh, uint index, uint indexFormat) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.GetIndex"); return default; }
-        [global::Unbound.Stub] public VFXExpressionMesh() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionMesh.ctor"); }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial struct VFXExpressionSheetInternal
     {
         [global::Unbound.Stub] public global::UnityEditor.VFX.VFXExpressionDesc[] expressions;
         [global::Unbound.Stub] public global::UnityEditor.VFX.VFXExpressionDesc[] expressionsPerSpawnEventAttribute;
         [global::Unbound.Stub] public global::UnityEditor.VFX.VFXExpressionValuesSheetInternal values;
         [global::Unbound.Stub] public global::UnityEditor.VFX.VFXExposedMapping[] exposed;
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class VFXExpressionTexture
-    {
-        [global::Unbound.Stub] internal static uint GetTextureFormat(global::UnityEngine.Texture texture) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionTexture.GetTextureFormat"); return default; }
-        [global::Unbound.Stub] public VFXExpressionTexture() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VFXExpressionTexture.ctor"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial struct VFXExpressionValuesSheetInternal
@@ -99,8 +76,7 @@ namespace UnityEditor.VFX
     {
         [global::Unbound.Stub] public static bool DebugCopyBufferComputeTest() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VisualEffectTest.DebugCopyBufferComputeTest"); return default; }
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class VisualEffectUtility
+    unsafe static partial class VisualEffectUtility
     {
         [global::Unbound.Stub] public static bool GetExpressionBool(global::UnityEngine.VFX.VisualEffect effect, uint expressionIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.GetExpressionBool"); return default; }
         [global::Unbound.Stub] public static int GetExpressionInt(global::UnityEngine.VFX.VisualEffect effect, uint expressionIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.GetExpressionInt"); return default; }
@@ -114,6 +90,5 @@ namespace UnityEditor.VFX
         [global::Unbound.Stub] public static global::UnityEngine.Mesh GetExpressionMesh(global::UnityEngine.VFX.VisualEffect effect, uint expressionIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.GetExpressionMesh"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.AnimationCurve GetExpressionAnimationCurve(global::UnityEngine.VFX.VisualEffect effect, uint expressionIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.GetExpressionAnimationCurve"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.Gradient GetExpressionGradient(global::UnityEngine.VFX.VisualEffect effect, uint expressionIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.GetExpressionGradient"); return default; }
-        public static bool renderBounds { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.renderBounds"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.renderBounds"); } }
     }
 }

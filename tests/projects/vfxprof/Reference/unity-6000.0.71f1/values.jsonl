@@ -1,0 +1,23 @@
+{"k":"vfx.mgr.defaults","v":"maxCap=100000000|batchLife=300|renderInSceneView=True|pipePath="}
+{"k":"vfx.mgr.mut","v":"maxCap=50000|batchLife=120|renderInSceneView=False"}
+{"k":"vfx.mgr.batchedNull","v":"ERR:ArgumentNullException"}
+{"k":"vfx.mgr.batchedList","v":"0"}
+{"k":"vfx.mgr.batchedListNull","v":"ERR:ArgumentNullException"}
+{"k":"vfx.mgr.flush","v":"ok"}
+{"k":"vfx.comp.prof","v":"before=True|afterReg=True|afterUnreg=False"}
+{"k":"vfx.comp.recreate","v":"ok"}
+{"k":"vfx.comp.markers","v":"eff0=ERR:ArgumentException|eff1=ERR:ArgumentException|eff2=ERR:ArgumentException|sys=ERR:ArgumentException|gpu=ERR:ArgumentException"}
+{"k":"vfx.util.renderBounds","v":"orig=False|flipped=True"}
+{"k":"vfx.expr.typesFound","v":"True|True"}
+{"k":"vfx.expr.mesh.basic","v":"vCount=3|iFmt=0|iCount=3|idx=0,2,1"}
+{"k":"vfx.expr.mesh.channels","v":"stride=12|pos=0:768|nrm=3:768|col=6:1024|uv=10:512|miss=4294967295"}
+{"k":"vfx.expr.mesh.read","v":"p1=4,5,6|uv0=0.25,0.75|c0=3,13,32,80"}
+{"k":"vfx.expr.mesh.null","v":"vCount=0|iCount=0"}
+{"k":"vfx.expr.tex.fmt","v":"rgba32=4|rgbaFloat=20|null=4294967295"}
+{"k":"prof.counter","v":"c1=MyCounter:Scripts:MyCounter (Scripts)|c2=DrawCalls:Render"}
+{"k":"prof.attr","v":"name=Custom Module|icon=Icons/Test.png"}
+{"k":"prof.sel1","v":"frame=5|grp=Main Group|thr=Main Thread|tid=1234|idx=7|cnt=1|name=MySample|depth=0"}
+{"k":"prof.sel2","v":"frame=9|idx=3|cnt=3|indices=3,5,8|name=BatchSample"}
+{"k":"prof.selCopy","v":"frame=9|idx=3|cnt=3|name=BatchSample"}
+{"k":"prof.selInvalid","v":"nullList=ERR:ArgumentNullException|emptyList=ERR:ArgumentException|nullCopy=ERR:ArgumentNullException"}
+{"k":"complete","v":true}

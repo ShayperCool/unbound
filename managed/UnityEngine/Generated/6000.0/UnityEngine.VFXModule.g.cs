@@ -14,25 +14,6 @@ namespace UnityEngine.Experimental.VFX
 }
 namespace UnityEngine.VFX
 {
-    [global::Unbound.Stub]
-    internal unsafe partial struct VFXBatchInfo
-    {
-        [global::Unbound.Stub] public uint capacity;
-        [global::Unbound.Stub] public uint activeInstanceCount;
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct VFXBatchedEffectInfo
-    {
-        [global::Unbound.Stub] public global::UnityEngine.VFX.VisualEffectAsset vfxAsset;
-        [global::Unbound.Stub] public uint activeBatchCount;
-        [global::Unbound.Stub] public uint inactiveBatchCount;
-        [global::Unbound.Stub] public uint activeInstanceCount;
-        [global::Unbound.Stub] public uint unbatchedInstanceCount;
-        [global::Unbound.Stub] public uint totalInstanceCapacity;
-        [global::Unbound.Stub] public uint maxInstancePerBatchCapacity;
-        [global::Unbound.Stub] public ulong totalGPUSizeInBytes;
-        [global::Unbound.Stub] public ulong totalCPUSizeInBytes;
-    }
     unsafe partial class VFXEventAttribute
     {
         [global::Unbound.Stub] internal static global::UnityEngine.VFX.VFXEventAttribute CreateEventAttributeWrapper() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXEventAttribute.CreateEventAttributeWrapper"); return default; }
@@ -58,18 +39,8 @@ namespace UnityEngine.VFX
     }
     unsafe static partial class VFXManager
     {
-        [global::Unbound.Stub] internal static void ResyncMaterials(global::UnityEngine.VFX.VisualEffectAsset asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.ResyncMaterials"); }
-        [global::Unbound.Stub] internal static void CleanupEmptyBatches(bool force = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.CleanupEmptyBatches"); }
-        [global::Unbound.Stub] public static void FlushEmptyBatches() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.FlushEmptyBatches"); }
-        [global::Unbound.Stub] public static global::UnityEngine.VFX.VFXBatchedEffectInfo GetBatchedEffectInfo(global::UnityEngine.VFX.VisualEffectAsset vfx) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.GetBatchedEffectInfo"); return default; }
-        [global::Unbound.Stub] public static void GetBatchedEffectInfos(global::System.Collections.Generic.List<global::UnityEngine.VFX.VFXBatchedEffectInfo> infos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.GetBatchedEffectInfos"); }
-        [global::Unbound.Stub] internal static global::UnityEngine.VFX.VFXBatchInfo GetBatchInfo(global::UnityEngine.VFX.VisualEffectAsset vfx, uint batchIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.GetBatchInfo"); return default; }
         [global::Unbound.Stub] public static void SetRayTracingEnabled(bool enabled) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.SetRayTracingEnabled"); }
         [global::Unbound.Stub] public static void RequestRtasAabbConstruction() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.RequestRtasAabbConstruction"); }
-        internal static uint maxCapacity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.maxCapacity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.maxCapacity"); } }
-        internal static string renderPipeSettingsPath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.renderPipeSettingsPath"); return default; } }
-        internal static uint batchEmptyLifetime { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.batchEmptyLifetime"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.batchEmptyLifetime"); } }
-        internal static bool renderInSceneView { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.renderInSceneView"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXManager.renderInSceneView"); } }
     }
     unsafe partial class VFXSpawnerState
     {
@@ -83,23 +54,6 @@ namespace UnityEngine.VFX
         internal unsafe static partial class BindingsMarshaller
         {
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.VFX.VFXSpawnerState vfxSpawnerState) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VFXSpawnerState.BindingsMarshaller.ConvertToNative"); return default; }
-        }
-    }
-    unsafe partial class VisualEffect
-    {
-        [global::Unbound.Stub] internal void RecreateData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.RecreateData"); }
-        [global::Unbound.Stub] internal string GetCPUEffectMarkerName(int markerIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.GetCPUEffectMarkerName"); return default; }
-        [global::Unbound.Stub] internal void RegisterForProfiling() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.RegisterForProfiling"); }
-        [global::Unbound.Stub] internal void UnregisterForProfiling() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.UnregisterForProfiling"); }
-        [global::Unbound.Stub] internal bool IsRegisteredForProfiling() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.IsRegisteredForProfiling"); return default; }
-        [global::Unbound.Stub] internal string GetGPUTaskMarkerName(string systemName, int taskIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.GetGPUTaskMarkerName"); return default; }
-        [global::Unbound.Stub] internal string GetCPUSystemMarkerName(string systemName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.GetCPUSystemMarkerName"); return default; }
-        [global::Unbound.Stub] internal string GetCPUEffectMarkerName(global::UnityEngine.VFX.VisualEffect.VFXCPUEffectMarkers markerId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.GetCPUEffectMarkerName"); return default; }
-        internal enum VFXCPUEffectMarkers
-        {
-            FullUpdate = 0,
-            ProcessUpdate = 1,
-            EvaluateExpressions = 2,
         }
     }
 }

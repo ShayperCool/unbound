@@ -655,16 +655,6 @@ namespace Unity.Profiling.Editor
     }
     [global::System.Serializable]
     [global::Unbound.Stub]
-    public unsafe readonly partial struct ProfilerCounterDescriptor
-    {
-        [global::Unbound.Stub] public ProfilerCounterDescriptor(string name, global::Unity.Profiling.ProfilerCategory category) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerCounterDescriptor.ctor"); }
-        [global::Unbound.Stub] public ProfilerCounterDescriptor(string name, string categoryName) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerCounterDescriptor.ctor"); }
-        [global::Unbound.Stub] public override string ToString() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerCounterDescriptor.ToString"); return default; }
-        public string Name { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerCounterDescriptor.Name"); return default; } }
-        public string CategoryName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerCounterDescriptor.CategoryName"); return default; } }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
     public unsafe abstract partial class ProfilerModule
     {
         internal const int k_UndefinedOrderIndex = 2147483647;
@@ -733,30 +723,6 @@ namespace Unity.Profiling.Editor
         {
             [global::Unbound.Stub] string global::Unity.Profiling.Editor.ProfilerModuleMetadataAttribute.IResource.GetLocalizedString(string key) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.LocalizationResource.GetLocalizedString"); return default; }
             [global::Unbound.Stub] public LocalizationResource() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModule.LocalizationResource.ctor"); }
-        }
-    }
-    public enum ProfilerModuleChartType
-    {
-        Line = 0,
-        StackedTimeArea = 1,
-        StackedArea = 2,
-    }
-    [global::Unbound.Stub]
-    internal unsafe static partial class ProfilerModuleChartTypeExtensions
-    {
-        [global::Unbound.Stub] public static bool IsStackedChartType(this global::Unity.Profiling.Editor.ProfilerModuleChartType chartType) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModuleChartTypeExtensions.IsStackedChartType"); return default; }
-    }
-    [global::System.@AttributeUsageAttribute((global::System.AttributeTargets)4, AllowMultiple = false, Inherited = false)]
-    [global::Unbound.Stub]
-    public unsafe partial class ProfilerModuleMetadataAttribute : global::System.Attribute
-    {
-        [global::Unbound.Stub] public ProfilerModuleMetadataAttribute(string displayName) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModuleMetadataAttribute.ctor"); }
-        [global::Unbound.Stub] internal ProfilerModuleMetadataAttribute(string displayNameKey, global::System.Type localizationResourceType) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModuleMetadataAttribute.ctor"); }
-        public string DisplayName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModuleMetadataAttribute.DisplayName"); return default; } }
-        public string IconPath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModuleMetadataAttribute.IconPath"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Editor.ProfilerModuleMetadataAttribute.IconPath"); } }
-        internal unsafe partial interface IResource
-        {
-            string GetLocalizedString(string key);
         }
     }
     [global::Unbound.Stub]
@@ -37291,31 +37257,13 @@ namespace UnityEditor.Profiling
         [global::Unbound.Stub] internal override void FocusLost() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerSettingsProvider.FocusLost"); }
         [global::Unbound.Stub] public static global::UnityEditor.SettingsProvider CreateProvider() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerSettingsProvider.CreateProvider"); return default; }
     }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe sealed partial class ProfilerTimeSampleSelection
+    unsafe partial class ProfilerTimeSampleSelection
     {
-        [global::Unbound.Stub] internal bool frameIndexIsSafe;
-        [global::Unbound.Stub] public ProfilerTimeSampleSelection(long frameIndex, string threadGroupName, string threadName, ulong threadId, int rawSampleIndex, string sampleName = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.ctor"); }
-        [global::Unbound.Stub] public ProfilerTimeSampleSelection(long frameIndex, string threadGroupName, string threadName, ulong threadId, global::System.Collections.Generic.IList<int> rawSampleIndices, string sampleName = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.ctor"); }
-        [global::Unbound.Stub] public ProfilerTimeSampleSelection(global::UnityEditor.Profiling.ProfilerTimeSampleSelection selection) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.ctor"); }
         [global::Unbound.Stub] internal void GenerateMarkerNamePath(global::UnityEditor.Profiling.FrameDataView frameDataView, string sampleName, global::System.Collections.Generic.List<int> markerIdPath, string legacyMarkerNamePath = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.GenerateMarkerNamePath"); }
         [global::Unbound.Stub] internal void GenerateMarkerNamePath(global::UnityEditor.Profiling.FrameDataView frameDataView, global::System.Collections.Generic.List<int> markerIdPath, string legacyMarkerNamePath = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.GenerateMarkerNamePath"); }
         [global::Unbound.Stub] internal static void GetCleanMarkerIdsFromSampleIds(global::UnityEditor.Profiling.HierarchyFrameDataView frameData, global::System.Collections.Generic.List<int> sampleIdPath, global::System.Collections.Generic.List<int> markerIdPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetCleanMarkerIdsFromSampleIds"); }
         [global::Unbound.Stub] internal int GetThreadIndex(int frameIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetThreadIndex"); return default; }
         [global::Unbound.Stub] internal static int GetThreadIndex(int frameIndex, string threadGroupName, string threadName, ulong threadId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.GetThreadIndex"); return default; }
-        public long frameIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.frameIndex"); return default; } }
-        internal long safeFrameIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.safeFrameIndex"); return default; } }
-        public string threadGroupName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.threadGroupName"); return default; } }
-        public string threadName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.threadName"); return default; } }
-        public ulong threadId { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.threadId"); return default; } }
-        public string sampleDisplayName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.sampleDisplayName"); return default; } }
-        internal string legacyMarkerPath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.legacyMarkerPath"); return default; } }
-        public global::System.Collections.ObjectModel.ReadOnlyCollection<string> markerNamePath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.markerNamePath"); return default; } }
-        internal global::System.Collections.ObjectModel.ReadOnlyCollection<int> markerIdPath { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.markerIdPath"); return default; } }
-        public int markerPathDepth { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.markerPathDepth"); return default; } }
-        public global::System.Collections.ObjectModel.ReadOnlyCollection<int> rawSampleIndices { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.rawSampleIndices"); return default; } }
-        public int rawSampleIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Profiling.ProfilerTimeSampleSelection.rawSampleIndex"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class ProfilerUserSettings
