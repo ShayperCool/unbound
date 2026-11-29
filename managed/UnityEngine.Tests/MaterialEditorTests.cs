@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Unbound.Runtime;
+using Unbound.Tests;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -61,6 +62,8 @@ namespace UnityEngine.Tests
             base.OnShaderChanged();
             Changes.Add((target as Material)?.shader?.name ?? "null");
         }
+
+        public void InvokeOnShaderChanged() => OnShaderChanged();
     }
 
     sealed class TestCustomMenuHost : IHasCustomMenu
@@ -480,7 +483,7 @@ namespace UnityEngine.Tests
             var prop = MaterialEditor.GetMaterialProperty(new Object[] { mat }, "_Val");
             var so = new SerializedObject(mat);
             var sp = so.FindProperty("m_EnableInstancingVariants");
-            var me = (MaterialEditor)Editor.CreateEditor(mat);
+            var me = (TestMaterialEditorSub)Editor.CreateEditor(mat, typeof(TestMaterialEditorSub));
 
             string[] expectedNotices =
             {
@@ -488,6 +491,7 @@ namespace UnityEngine.Tests
                 "UnityEngine.Shader.Internal_GetCustomEditorForRenderPipeline",
                 "UnityEditor.ShaderUtil.GetCustomEditorForRenderPipeline",
                 "UnityEditor.ShaderUtil.GetCurrentCustomEditor",
+                "UnityEditor.ShaderUtil.GetMaterialPropertyNames",
                 "UnityEditor.EditorMaterialUtility.disableApplyMaterialPropertyDrawers",
                 "UnityEditor.EditorMaterialUtility.GetShaderDefaultTexture",
                 "UnityEditor.EditorMaterialUtility.ResetDefaultTextures",
@@ -500,8 +504,10 @@ namespace UnityEngine.Tests
                 "UnityEditor.MaterialProperty.EndProperty",
                 "UnityEditor.MaterialEditor.customShaderGUI",
                 "UnityEditor.MaterialEditor.targetTitle",
+                "UnityEditor.MaterialEditor.UndoRedoPerformed",
                 "UnityEditor.MaterialEditor.SetShader",
                 "UnityEditor.MaterialEditor.PropertiesChanged",
+                "UnityEditor.MaterialEditor.OnShaderChanged",
                 "UnityEditor.MaterialEditor.GetVariantCount",
                 "UnityEditor.MaterialEditor.BeginProperty",
                 "UnityEditor.MaterialEditor.EndProperty",
@@ -539,6 +545,7 @@ namespace UnityEngine.Tests
             Assert.Null(ShaderUtil.GetCustomEditorForRenderPipeline(plain, "UnityEngine.Material"));
             Assert.Null(ShaderUtil.GetCustomEditorForRenderPipeline(plain, typeof(Material)));
             Assert.Null(ShaderUtil.GetCurrentCustomEditor(plain));
+            Assert.Empty(ShaderUtil.GetMaterialPropertyNames(new Object[] { mat }));
 
             Assert.False(EditorMaterialUtility.disableApplyMaterialPropertyDrawers);
             EditorMaterialUtility.disableApplyMaterialPropertyDrawers = true;
@@ -566,9 +573,15 @@ namespace UnityEngine.Tests
 
             Assert.Null(me.customShaderGUI);
             Assert.Null(me.targetTitle);
+#pragma warning disable CS0618
+            me.UndoRedoPerformed();
+#pragma warning restore CS0618
+            var undoInfo = new UndoRedoInfo();
+            me.UndoRedoPerformed(in undoInfo);
             me.SetShader(plain);
             me.SetShader(plain, false);
             me.PropertiesChanged();
+            me.InvokeOnShaderChanged();
             Assert.Equal(0, MaterialEditor.GetVariantCount(new Object[] { mat }));
             MaterialEditor.BeginProperty(MaterialSerializedProperty.CustomRenderQueue, new Object[] { mat });
             MaterialEditor.BeginProperty(Rect.zero, MaterialSerializedProperty.CustomRenderQueue, new Object[] { mat });
@@ -607,6 +620,231 @@ namespace UnityEngine.Tests
                 Debug.unityLogger.logHandler = prevHandler;
                 Object.DestroyImmediate(me);
             }
+        }
+
+        [Fact]
+        public void MaterialUndoSnapshotVariantSerializationAndTargetTitle()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var plain = ShaderUtil.CreateShaderAsset(PlainShaderSrc, false);
+            var shaderA = ShaderUtil.CreateShaderAsset(ShaderASrc, false);
+            var shaderB = ShaderUtil.CreateShaderAsset(ShaderBSrc, false);
+
+            // 1. Undo preserves TextureSlot.Unresolved, Element/ElementBinding, m_DisabledPasses, m_AllowLocking, m_Arrays, and m_Sheet.
+            var mat = new Material(plain) { name = "UndoFullMat" };
+            var rt = new RenderTexture(4, 4, 24);
+            mat.SetTexture("_MainTex", rt, RenderTextureSubElement.Depth);
+            mat.SetFloatArray("_Arr", new[] { 1f, 2f });
+            var missingRef = new ObjectRef(2800000, "a5a000000000000000000000000000ff", 3);
+            var doc = UnityYaml.Parse(@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  m_Name: UndoFullMat
+  m_Shader: {fileID: 0}
+  m_SavedProperties:
+    m_TexEnvs:
+    - _MissingTex:
+        m_Texture: {fileID: 2800000, guid: a5a000000000000000000000000000ff, type: 3}
+        m_Scale: {x: 1, y: 1}
+        m_Offset: {x: 0, y: 0}
+  m_AllowLocking: 0
+");
+            var matUnres = new Material(plain) { name = "UnresMat" };
+            matUnres.ReadSerialized(doc[0].Body, new NullResolver());
+            Assert.False(matUnres.allowLocking);
+            Assert.Equal(missingRef, matUnres.UnresolvedTexture(Shader.PropertyToID("_MissingTex")));
+
+            Undo.IncrementCurrentGroup();
+            Undo.RecordObject(matUnres, "Edit Unres");
+            matUnres.SetFloat("_Val", 55f);
+            matUnres.SetShaderPassEnabled("ShadowCaster", false);
+            matUnres.allowLocking = true;
+            Undo.FlushUndoRecordObjects();
+            Assert.False(matUnres.GetShaderPassEnabled("ShadowCaster"));
+            Assert.True(matUnres.allowLocking);
+            Undo.PerformUndo();
+            Assert.Equal(missingRef, matUnres.UnresolvedTexture(Shader.PropertyToID("_MissingTex")));
+            Assert.True(matUnres.GetShaderPassEnabled("ShadowCaster"));
+            Assert.False(matUnres.allowLocking);
+
+            // Disabled pass edit alone is detected by SameAs and undone.
+            Undo.IncrementCurrentGroup();
+            Undo.RecordObject(mat, "Disable Pass");
+            mat.SetShaderPassEnabled("ShadowCaster", false);
+            Undo.FlushUndoRecordObjects();
+            Assert.False(mat.GetShaderPassEnabled("ShadowCaster"));
+            Undo.PerformUndo();
+            Assert.True(mat.GetShaderPassEnabled("ShadowCaster"));
+
+            // ElementBinding & FloatArray preserved across Undo.
+            Undo.IncrementCurrentGroup();
+            Undo.RecordObject(mat, "Edit Array");
+            mat.SetFloatArray("_Arr", new[] { 9f, 10f });
+            Undo.FlushUndoRecordObjects();
+            Undo.PerformUndo();
+            Assert.Equal(new[] { 1f, 2f }, mat.GetFloatArray("_Arr"));
+
+            // 2. Loaded variant with m_ModifiedSerializedProperties: 16 marks CustomRenderQueue overridden.
+            var parentMat = new Material(plain) { name = "ParentMat" };
+            var varDoc = UnityYaml.Parse(@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  m_Name: LoadedVar
+  m_Shader: {fileID: 0}
+  m_Parent: {fileID: 2100000, guid: 11111111111111111111111111111111, type: 2}
+  m_ModifiedSerializedProperties: 16
+  m_CustomRenderQueue: 2100
+  m_SavedProperties:
+    m_TexEnvs: []
+    m_Ints: []
+    m_Floats: []
+    m_Colors: []
+");
+            var loadedVar = new Material(plain) { name = "LoadedVar" };
+            loadedVar.ReadSerialized(varDoc[0].Body, new SingleMatResolver("11111111111111111111111111111111", parentMat));
+            loadedVar.GetPropertyState(MaterialSerializedProperty.CustomRenderQueue, out bool qOver, out _, out _);
+            loadedVar.GetPropertyState(MaterialSerializedProperty.EnableInstancingVariants, out bool iOver, out _, out _);
+            Assert.True(qOver);
+            Assert.False(iOver);
+
+            // 3. SetShader + Undo triggers MaterialEditor.UndoRedoPerformed and refreshes customShaderGUI.
+            var assemblies = (List<Assembly>)typeof(GameDomain)
+                .GetField("s_Assemblies", BindingFlags.NonPublic | BindingFlags.Static).GetValue(null);
+            assemblies.Add(typeof(MaterialEditorTests).Assembly);
+            var customMat = new Material(shaderA) { name = "UndoGuiMat" };
+            var subEd = (TestMaterialEditorSub)Editor.CreateEditor(customMat, typeof(TestMaterialEditorSub));
+            try
+            {
+                Assert.IsType<TestMaterialEditorShaderGUIA>(subEd.customShaderGUI);
+                Undo.IncrementCurrentGroup();
+                subEd.SetShader(shaderB);
+                Undo.FlushUndoRecordObjects();
+                Assert.IsType<TestMaterialEditorShaderGUIB>(subEd.customShaderGUI);
+                subEd.Changes.Clear();
+                Undo.PerformUndo();
+                Assert.Equal("Tests/MECustomA", customMat.shader.name);
+                Assert.IsType<TestMaterialEditorShaderGUIA>(subEd.customShaderGUI);
+                Assert.Equal(new[] { "Tests/MECustomA" }, subEd.Changes);
+            }
+            finally
+            {
+                Object.DestroyImmediate(subEd);
+                assemblies.Remove(typeof(MaterialEditorTests).Assembly);
+            }
+
+            // 4. targetTitle with m_AllowMultiObjectAccess == false logs no error.
+            var mat2 = new Material(plain) { name = "SecondMat" };
+            var multiEd = (MaterialEditor)Editor.CreateEditor(new Object[] { mat, mat2 });
+            var capture = new LogCapture();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = capture;
+            bool prevMulti = Editor.m_AllowMultiObjectAccess;
+            try
+            {
+                Editor.m_AllowMultiObjectAccess = false;
+                Assert.Equal("UndoFullMat (Material)", multiEd.targetTitle);
+                Assert.DoesNotContain(capture.Entries, e => e.Type == LogType.Error);
+            }
+            finally
+            {
+                Editor.m_AllowMultiObjectAccess = prevMulti;
+                Debug.unityLogger.logHandler = prevHandler;
+                Object.DestroyImmediate(multiEd);
+            }
+        }
+
+        [Fact]
+        public void IgnoredNoticePathsLogWhenUnimplementedFeaturesAreUsed()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            const string drawerShaderSrc = @"Shader ""Tests/DrawerShader""
+{
+    Properties
+    {
+        [Toggle] _UseThing (""Use Thing"", Float) = 0
+    }
+    SubShader { Pass { } }
+}";
+            var drawerShader = ShaderUtil.CreateShaderAsset(drawerShaderSrc, false);
+            var mat = new Material(drawerShader) { name = "DrawerMat" };
+            var prop = MaterialEditor.GetMaterialProperty(new Object[] { mat }, "_UseThing");
+            var me = (MaterialEditor)Editor.CreateEditor(mat);
+
+            string[] expectedIgnored =
+            {
+                "EditorGUIUtility.SetBoldDefaultFont",
+                "MaterialEditor.GetPropertyHeight",
+                "MaterialEditor.ApplyMaterialPropertyDrawers",
+                "MaterialEditor.BeginAnimatedCheck",
+                "MaterialProperty.EndProperty context menu",
+                "MaterialProperty.EndProperty lock action",
+            };
+            foreach (var key in expectedIgnored) Stubs.Forget(key);
+
+            var capture = new LogCapture();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                // 1. SetBoldDefaultFont(true) logs ignored font-switch notice.
+                EditorGUIUtility.SetBoldDefaultFont(false);
+                EditorGUIUtility.SetBoldDefaultFont(true);
+                EditorGUIUtility.SetBoldDefaultFont(false);
+
+                // 2. GetPropertyHeight & ApplyMaterialPropertyDrawers with [Toggle] drawer attribute.
+                _ = me.GetPropertyHeight(prop);
+                MaterialEditor.ApplyMaterialPropertyDrawers(mat);
+
+                // 3. BeginAnimatedCheck with non-null m_RenderersForAnimationMode.
+                var go = new GameObject("AnimGo");
+                var rend = go.AddComponent<MeshRenderer>();
+                typeof(MaterialEditor).GetField("m_RenderersForAnimationMode", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .SetValue(me, new Renderer[] { rend });
+                me.BeginAnimatedCheck(new Rect(0, 0, 100, 18), prop);
+                me.EndAnimatedCheck();
+
+                // 4. MaterialProperty.EndProperty context click and lock click.
+                GUIUtility.BeginGUI(1, 777, 0);
+                try
+                {
+                    MaterialProperty.ClearStack();
+                    var rect = new Rect(0f, 0f, 200f, 20f);
+                    Event.current = new Event { type = EventType.ContextClick, mousePosition = new Vector2(50f, 10f) };
+                    MaterialEditor.BeginProperty(rect, prop);
+                    MaterialEditor.EndProperty();
+
+                    Event.current = new Event { type = EventType.MouseUp, button = 0, mousePosition = new Vector2(15f, 10f) };
+                    MaterialEditor.BeginProperty(rect, prop);
+                    MaterialEditor.EndProperty();
+                }
+                finally
+                {
+                    GUIUtility.EndGUI(1);
+                }
+
+                foreach (var key in expectedIgnored)
+                    Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains(key, StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Object.DestroyImmediate(me);
+            }
+        }
+
+        sealed class NullResolver : IReferenceResolver
+        {
+            public Object Resolve(ObjectRef reference, Type expected) => null;
+        }
+
+        sealed class SingleMatResolver : IReferenceResolver
+        {
+            readonly string m_Guid;
+            readonly Material m_Mat;
+            public SingleMatResolver(string guid, Material mat) { m_Guid = guid; m_Mat = mat; }
+            public Object Resolve(ObjectRef reference, Type expected) => reference.Guid == m_Guid ? m_Mat : null;
         }
     }
 }
