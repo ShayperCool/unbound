@@ -210,7 +210,11 @@ impl<'a> Parser<'a> {
                         tail = next;
                     }
                     if let Some(tail) = tail {
-                        items.push(Value::Scalar(tail.trim_end_matches([' ', '\t']).to_owned()));
+                        items.push(self.parse_plain_value(
+                            tail.trim_end_matches([' ', '\t']).to_owned(),
+                            indent,
+                            Some(column),
+                        ));
                     }
                     continue;
                 }
@@ -295,42 +299,48 @@ impl<'a> Parser<'a> {
                 Ok(Value::Scalar(value))
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
-            _ => {
-                let mut value = rest.to_string();
-                let mut pending_breaks = 0;
-                let mut lookahead = self.pos;
-                let continuation_indent = sequence_indent.unwrap_or(parent_indent + 1);
-                while let Some(next) = self.lines.get(lookahead) {
-                    // In TagManager, an indented continuation can start with a literal hash.
-                    if next.comment
-                        && (self.tag_manager_lines.is_none()
-                            || next.indent < continuation_indent
-                            || pending_breaks != 0)
-                    {
-                        lookahead += 1;
-                        continue;
-                    }
-                    if next.is_blank() {
-                        pending_breaks += 1;
-                        lookahead += 1;
-                        continue;
-                    }
-                    if next.indent <= parent_indent {
-                        break;
-                    }
-                    if pending_breaks > 0 {
-                        value.extend(std::iter::repeat_n('\n', pending_breaks));
-                    } else {
-                        value.push(' ');
-                    }
-                    value.push_str(next.text);
-                    pending_breaks = 0;
-                    lookahead += 1;
-                    self.pos = lookahead;
-                }
-                Ok(scalar_or_null(value, self.tag_manager_lines.is_some()))
-            }
+            _ => Ok(self.parse_plain_value(rest.to_owned(), parent_indent, sequence_indent)),
         }
+    }
+
+    fn parse_plain_value(
+        &mut self,
+        mut value: String,
+        parent_indent: usize,
+        sequence_indent: Option<usize>,
+    ) -> Value {
+        let mut pending_breaks = 0;
+        let mut lookahead = self.pos;
+        let continuation_indent = sequence_indent.unwrap_or(parent_indent + 1);
+        while let Some(next) = self.lines.get(lookahead) {
+            // In TagManager, an indented continuation can start with a literal hash.
+            if next.comment
+                && (self.tag_manager_lines.is_none()
+                    || next.indent < continuation_indent
+                    || pending_breaks != 0)
+            {
+                lookahead += 1;
+                continue;
+            }
+            if next.is_blank() {
+                pending_breaks += 1;
+                lookahead += 1;
+                continue;
+            }
+            if next.indent <= parent_indent {
+                break;
+            }
+            if pending_breaks > 0 {
+                value.extend(std::iter::repeat_n('\n', pending_breaks));
+            } else {
+                value.push(' ');
+            }
+            value.push_str(next.text);
+            pending_breaks = 0;
+            lookahead += 1;
+            self.pos = lookahead;
+        }
+        scalar_or_null(value, self.tag_manager_lines.is_some())
     }
 
     fn block_scalar(&mut self, header: &str, parent_indent: usize) -> String {
