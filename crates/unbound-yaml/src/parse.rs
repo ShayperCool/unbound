@@ -20,6 +20,38 @@ impl Line<'_> {
     fn is_seq_item(&self) -> bool {
         self.text == "-" || self.text.starts_with("- ")
     }
+
+    fn is_document_marker(&self) -> bool {
+        self.indent == 0
+            && (self.text == "---"
+                || self.text.starts_with("--- ")
+                || self.text.starts_with("---\t")
+                || tag_manager_header(self.text).is_some())
+    }
+}
+
+/// Unity recognizes a serialized class and object ID at the start of a tagged header.
+pub(crate) fn tag_manager_header(text: &str) -> Option<(i32, i64)> {
+    fn decimal(text: &str) -> Option<(&str, &str)> {
+        let sign = usize::from(text.starts_with(['+', '-']));
+        let digits = text.as_bytes()[sign..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        (digits != 0).then(|| text.split_at(sign + digits))
+    }
+    let space = |c: char| c.is_ascii_whitespace();
+    let class = text
+        .strip_prefix("---")?
+        .trim_start_matches(space)
+        .strip_prefix("!u!")?;
+    let (class, rest) = decimal(class.trim_start_matches(space))?;
+    let file = rest.trim_start_matches(space).strip_prefix('&')?;
+    let (file, _) = decimal(file.trim_start_matches(space))?;
+    Some((
+        class.parse().unwrap_or_default(),
+        file.parse().unwrap_or_default(),
+    ))
 }
 
 pub(crate) struct Parser<'a> {
@@ -66,6 +98,16 @@ impl<'a> Parser<'a> {
         None
     }
 
+    pub(crate) fn next_document_header(&mut self) -> Option<(&'a str, usize)> {
+        while let Some(line) = self.lines.get(self.pos) {
+            self.pos += 1;
+            if line.is_document_marker() {
+                return Some((line.text, line.number + 1));
+            }
+        }
+        None
+    }
+
     /// The block at `min_indent` or deeper; `Null` when there is none.
     pub(crate) fn parse_block(&mut self, min_indent: usize) -> Result<Value> {
         let Some(line) = self.peek_content() else {
@@ -89,6 +131,9 @@ impl<'a> Parser<'a> {
     fn parse_map(&mut self, indent: usize) -> Result<Value> {
         let mut map = Map::default();
         while let Some(line) = self.peek_content() {
+            if self.tag_manager_strings && line.is_document_marker() {
+                break;
+            }
             if line.indent != indent || line.is_seq_item() {
                 if line.indent > indent {
                     bail!("line {}: unexpected indentation", line.number + 1);
@@ -188,6 +233,15 @@ impl<'a> Parser<'a> {
                     let Some(next) = self.lines.get(self.pos) else {
                         bail!("line {}: unterminated quoted scalar", number + 1);
                     };
+                    if self.tag_manager_strings
+                        && next.indent == 0
+                        && tag_manager_header(next.text).is_some()
+                    {
+                        // A Unity object header ends this document, even across a quoted line.
+                        text.push('\n');
+                        text.push(quote as char);
+                        break;
+                    }
                     text.push('\n');
                     text.push_str(next.text);
                     self.pos += 1;
