@@ -89,6 +89,8 @@ public static class EditorAddTagReopenProbe
             case "tabbed-block-consecutive":
             case "tabbed-block-resumed-block":
             case "tabbed-block-resumed-flow":
+            case "tabbed-block-resumed-quote":
+            case "tabbed-block-resumed-bare":
             case "flow-boundaries": RecordSettingsEdits(); break;
             case "sorting-default-removal": RecordSortingDefaultRemoval(); break;
         }
