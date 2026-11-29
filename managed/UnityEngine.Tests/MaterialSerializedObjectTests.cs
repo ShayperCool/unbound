@@ -187,6 +187,15 @@ namespace UnityEngine.Tests
             Assert.Equal(Color.green, variant.GetColor("_Tint"));
             Assert.True(variant.IsPropertyOverriden("_Zeta"));
             Assert.False(variant.IsPropertyOverriden("_glossy"));
+            // Without overriding m_CustomRenderQueue, SerializedObject updates the variant's stored
+            // queue while runtime renderQueue keeps inheriting the parent's (tests/projects/gameinterop
+            // mat.variant.applied / mat.variant.so_after).
+            Assert.Equal(2000, variant.renderQueue);
+            Assert.Equal(2450, new SerializedObject(variant).FindProperty("m_CustomRenderQueue").intValue);
+            variant.renderQueue = 2400;
+            var soOverridden = new SerializedObject(variant);
+            soOverridden.FindProperty("m_CustomRenderQueue").intValue = 2450;
+            Assert.True(soOverridden.ApplyModifiedProperties());
             Assert.Equal(2450, variant.renderQueue);
         }
 

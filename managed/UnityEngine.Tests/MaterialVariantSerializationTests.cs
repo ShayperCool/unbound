@@ -257,9 +257,208 @@ namespace UnityEngine.Tests
             Assert.False(EditorUtility.IsDirty(v));
         }
 
+        [Fact]
+        public void ReloadedRevertedVariantStillInheritsParentQueueWhileKeepingBackupSerializedQueue()
+        {
+            var shader = MakeShader("ReloadReverted");
+            var parent = Made(new Material(shader) { name = "ParentA" });
+            parent.renderQueue = 2200;
+
+            var variant = Made(new Material(parent) { name = "RichVar", parent = parent });
+            variant.renderQueue = 2350;
+            variant.enableInstancing = true;
+            variant.RevertAllPropertyOverrides();
+            Assert.Equal(2200, variant.renderQueue);
+            Assert.Equal(2200, variant.rawRenderQueue);
+
+            var savedText = UnityYamlText.Write(new List<YTextDocument>
+            {
+                new YTextDocument
+                {
+                    Header = "--- !u!21 &2100000",
+                    ClassName = "Material",
+                    Body = MaterialTypeTree.NewFileBody(variant, o => YText.Scalar(
+                        o == parent ? "{fileID: 2100000, guid: 11111111111111111111111111111111, type: 2}"
+                        : o == shader ? "{fileID: 4800000, guid: 22222222222222222222222222222222, type: 3}"
+                        : "{fileID: 0}")),
+                },
+            });
+            Assert.Contains("m_ModifiedSerializedProperties: 0", savedText);
+            Assert.Contains("m_CustomRenderQueue: 2350", savedText);
+
+            var reloaded = Made(new Material(shader) { name = "RichVarReloaded" });
+            reloaded.ReadSerialized(UnityYaml.Parse(savedText)[0].Body, new MapResolver(shader, parent));
+            Assert.Same(parent, reloaded.parent);
+            Assert.Equal(2200, reloaded.renderQueue);
+            Assert.Equal(2200, reloaded.rawRenderQueue);
+            Assert.Equal(2350, reloaded.SerializedRenderQueue);
+            Assert.False(reloaded.enableInstancing);
+            Assert.True(reloaded.SerializedEnableInstancing);
+        }
+
+        [Fact]
+        public void NonOverridingScriptVariantInheritsQueueAndFlagsAcrossSerializedApplyAndReparent()
+        {
+            var shader = MakeShader("ScriptInherit");
+            var parentA = Made(new Material(shader) { name = "ParentA" });
+            parentA.renderQueue = 2200;
+            parentA.enableInstancing = true;
+            parentA.doubleSidedGI = true;
+            parentA.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
+
+            var parentB = Made(new Material(shader) { name = "ParentB" });
+            // parentB leaves renderQueue=-1, enableInstancing=false, doubleSidedGI=false, EmissiveIsBlack.
+
+            var plainVar = Made(new Material(parentA) { name = "PlainVar", parent = parentA });
+            Assert.Equal(MaterialSerializedProperty.None, plainVar.ModifiedSerializedProperties);
+            Assert.Equal(2200, plainVar.renderQueue);
+            Assert.Equal(2200, plainVar.rawRenderQueue);
+            Assert.True(plainVar.enableInstancing);
+
+            // SerializedObject edit of m_AllowLocking keeps inheriting parentA's queue and flags.
+            var so = new SerializedObject(plainVar);
+            so.FindProperty("m_AllowLocking").boolValue = false;
+            Assert.True(so.ApplyModifiedProperties());
+            Assert.Equal(2200, plainVar.renderQueue);
+            Assert.Equal(2200, plainVar.rawRenderQueue);
+            Assert.True(plainVar.enableInstancing);
+            Assert.True(plainVar.doubleSidedGI);
+            Assert.Equal(MaterialGlobalIlluminationFlags.RealtimeEmissive, plainVar.globalIlluminationFlags);
+
+            // Reparent to parentB and flatten: takes parentB's -1/false/EmissiveIsBlack instead of stale parentA values.
+            plainVar.parent = parentB;
+            Assert.Equal(-1, plainVar.rawRenderQueue);
+            Assert.Equal(2000, plainVar.renderQueue);
+            Assert.False(plainVar.enableInstancing);
+            Assert.False(plainVar.doubleSidedGI);
+            Assert.Equal(MaterialGlobalIlluminationFlags.EmissiveIsBlack, plainVar.globalIlluminationFlags);
+
+            plainVar.parent = null;
+            var flatYaml = SavedYaml(plainVar);
+            Assert.Contains("m_CustomRenderQueue: -1", flatYaml);
+            Assert.Contains("m_EnableInstancingVariants: 0", flatYaml);
+            Assert.Contains("m_DoubleSidedGI: 0", flatYaml);
+            Assert.Contains("m_LightmapFlags: 4", flatYaml);
+        }
+
+        [Fact]
+        public void NativeDocumentsWriteUpdatesExistingOnDiskVariantsAndLegacyFiles()
+        {
+            var shader = MakeShader("NativeWrite");
+            var parentA = Made(new Material(shader) { name = "ParentA" });
+            var parentB = Made(new Material(shader) { name = "ParentB" });
+
+            // Existing on-disk Material Variant document: edit override, reparent, then flatten.
+            var existingText = UnityYamlText.Preamble
+                + "--- !u!21 &2100000\nMaterial:\n  serializedVersion: 8\n  m_ObjectHideFlags: 0\n"
+                + "  m_Name: OnDiskVar\n  m_Shader: {fileID: 4800000, guid: 22222222222222222222222222222222, type: 3}\n"
+                + "  m_Parent: {fileID: 2100000, guid: 11111111111111111111111111111111, type: 2}\n"
+                + "  m_ModifiedSerializedProperties: 0\n  m_ValidKeywords: []\n  m_InvalidKeywords: []\n"
+                + "  m_LightmapFlags: 4\n  m_EnableInstancingVariants: 0\n  m_DoubleSidedGI: 0\n  m_CustomRenderQueue: -1\n"
+                + "  stringTagMap: {}\n  disabledShaderPasses: []\n  m_LockedProperties: \n"
+                + "  m_SavedProperties:\n    serializedVersion: 3\n    m_TexEnvs: []\n    m_Ints: []\n    m_Floats:\n    - _Glossiness: 0.9\n    m_Colors: []\n"
+                + "  m_BuildTextureStacks: []\n  m_AllowLocking: 1\n";
+            var variant = Made(new Material(shader) { name = "OnDiskVar" });
+            variant.ReadSerialized(UnityYaml.Parse(existingText)[0].Body, new MapResolver(shader, parentA));
+            variant.renderQueue = 2300;
+            variant.parent = parentB;
+
+            var doc = UnityYamlText.Parse(existingText)[0];
+            var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [variant] = 2100000, [parentB] = 2100001 };
+            int unlocated = 0;
+            Assert.True(NativeDocuments.Write(doc, variant, ids, new AssetDatabaseRuntime.Locations(), ref unlocated));
+            var written = UnityYamlText.Write(new List<YTextDocument> { doc });
+            Assert.Contains("  m_Parent: {fileID: 2100001}\n  m_ModifiedSerializedProperties: 16\n", written);
+            Assert.Contains("  m_CustomRenderQueue: 2300\n", written);
+            Assert.Contains("    - _Glossiness: 0.9\n", written);
+
+            // Flattening clears m_Parent and m_ModifiedSerializedProperties in-place.
+            variant.parent = null;
+            Assert.True(NativeDocuments.Write(doc, variant, ids, new AssetDatabaseRuntime.Locations(), ref unlocated));
+            var flattened = UnityYamlText.Write(new List<YTextDocument> { doc });
+            Assert.Contains("  m_Parent: {fileID: 0}\n  m_ModifiedSerializedProperties: 0\n", flattened);
+
+            // Legacy .mat lacking m_Parent omits variant fields when plain, and inserts them after m_Shader when made a variant.
+            var legacyText = UnityYamlText.Preamble
+                + "--- !u!21 &2100000\nMaterial:\n  serializedVersion: 6\n  m_ObjectHideFlags: 0\n"
+                + "  m_Name: Legacy\n  m_Shader: {fileID: 0}\n  m_ValidKeywords: []\n  m_InvalidKeywords: []\n"
+                + "  m_LightmapFlags: 4\n  m_EnableInstancingVariants: 0\n  m_DoubleSidedGI: 0\n  m_CustomRenderQueue: -1\n"
+                + "  stringTagMap: {}\n  disabledShaderPasses: []\n  m_LockedProperties: \n"
+                + "  m_SavedProperties:\n    serializedVersion: 3\n    m_TexEnvs: []\n    m_Ints: []\n    m_Floats: []\n    m_Colors: []\n"
+                + "  m_AllowLocking: 1\n";
+            var legacyMat = Made(new Material(shader) { name = "Legacy" });
+            var legacyDoc = UnityYamlText.Parse(legacyText)[0];
+            Assert.True(NativeDocuments.Write(legacyDoc, legacyMat, ids, new AssetDatabaseRuntime.Locations(), ref unlocated));
+            Assert.DoesNotContain("m_Parent:", UnityYamlText.Write(new List<YTextDocument> { legacyDoc }));
+
+            legacyMat.parent = parentB;
+            Assert.True(NativeDocuments.Write(legacyDoc, legacyMat, ids, new AssetDatabaseRuntime.Locations(), ref unlocated));
+            var upgraded = UnityYamlText.Write(new List<YTextDocument> { legacyDoc });
+            Assert.Contains("  m_Shader: {fileID: 0}\n  m_Parent: {fileID: 2100001}\n  m_ModifiedSerializedProperties: 0\n", upgraded);
+        }
+
+        [Fact]
+        public void SnapshotTracksParentAndModifiedSerializedPropertiesChanges()
+        {
+            var shader = MakeShader("Snapshot");
+            var parentA = Made(new Material(shader) { name = "ParentA" });
+            parentA.renderQueue = 2200;
+            var parentB = Made(new Material(shader) { name = "ParentB" });
+            parentB.renderQueue = 2200;
+
+            var variant = Made(new Material(parentA) { name = "V", parent = parentA });
+            var before = MaterialTypeTree.Snapshot(variant);
+            // Setting renderQueue to -1 keeps SerializedRenderQueue == -1 while flipping m_ModifiedSerializedProperties 0 -> 16.
+            variant.renderQueue = -1;
+            var afterFlag = MaterialTypeTree.Snapshot(variant);
+            Assert.NotEqual(before, afterFlag);
+
+            variant.parent = parentB;
+            var afterReparent = MaterialTypeTree.Snapshot(variant);
+            Assert.NotEqual(afterFlag, afterReparent);
+        }
+
+        [Fact]
+        public void LoadedVariantKeepsNonShaderSheetOverrideAcrossReparentAndFlatten()
+        {
+            var shader = MakeShader("OldPropSheet");
+            var parentA = Made(new Material(shader) { name = "ParentA" });
+            var parentB = Made(new Material(shader) { name = "ParentB" });
+
+            var yaml = UnityYamlText.Preamble
+                + "--- !u!21 &2100000\nMaterial:\n  serializedVersion: 8\n  m_Name: LoadedVar\n"
+                + "  m_Shader: {fileID: 4800000, guid: 22222222222222222222222222222222, type: 3}\n"
+                + "  m_Parent: {fileID: 2100000, guid: 11111111111111111111111111111111, type: 2}\n"
+                + "  m_ModifiedSerializedProperties: 0\n  m_ValidKeywords: []\n  m_InvalidKeywords: []\n"
+                + "  m_SavedProperties:\n    serializedVersion: 3\n    m_TexEnvs: []\n    m_Ints: []\n"
+                + "    m_Floats:\n    - _OldProp: 1.5\n    m_Colors: []\n";
+            var variant = Made(new Material(shader) { name = "LoadedVar" });
+            variant.ReadSerialized(UnityYaml.Parse(yaml)[0].Body, new MapResolver(shader, parentA));
+            Assert.Contains("_OldProp: 1.5", SavedYaml(variant));
+
+            // Reparent preserves _OldProp in m_Sheet and m_Own.
+            variant.parent = parentB;
+            Assert.Contains("_OldProp: 1.5", SavedYaml(variant));
+
+            // Flatten keeps _OldProp and also includes shader properties (_Metallic, _Glossiness, _BumpScale).
+            variant.parent = null;
+            var flat = SavedYaml(variant);
+            Assert.Contains("_OldProp: 1.5", flat);
+            Assert.Contains("_Glossiness: 0.5", flat);
+        }
+
         sealed class NullResolver : IReferenceResolver
         {
             public Object Resolve(ObjectRef reference, Type expected) => null;
+        }
+
+        sealed class MapResolver : IReferenceResolver
+        {
+            readonly Shader m_Shader;
+            readonly Material m_Parent;
+            internal MapResolver(Shader shader, Material parent) { m_Shader = shader; m_Parent = parent; }
+            public Object Resolve(ObjectRef reference, Type expected) =>
+                expected == typeof(Shader) ? m_Shader : expected == typeof(Material) ? m_Parent : null;
         }
     }
 }

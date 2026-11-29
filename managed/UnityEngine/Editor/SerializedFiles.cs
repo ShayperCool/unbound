@@ -1333,7 +1333,7 @@ namespace Unbound.Runtime
         /// (unit tests without an Editor installation).</summary>
         internal static readonly HashSet<string> s_MonoCoreLibrary = new HashSet<string>(StringComparer.Ordinal)
         {
-            "System.Boolean", "System.Byte", "System.SByte", "System.Int16", "System.UInt16", "System.Int32", "System.UInt32",
+            "System.Object", "System.Boolean", "System.Byte", "System.SByte", "System.Int16", "System.UInt16", "System.Int32", "System.UInt32",
             "System.Int64", "System.UInt64", "System.Single", "System.Double", "System.Char", "System.String",
             "System.Collections.Generic.List`1",
         };
