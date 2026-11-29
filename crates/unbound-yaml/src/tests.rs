@@ -774,6 +774,26 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
             &[Some("- First \"Key\":\u{a0}Value"), Some("Tail")],
             true,
         ),
+        (
+            "First\n    {Key: {Inner: \"Value\"}, Other: Plain}\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        (
+            "First\n    [\"Key: Value\", \"Other\"]\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        (
+            "{Key: \"Value\", Other: Plain}\n",
+            &[None, None, Some("Tail")],
+            true,
+        ),
+        (
+            "{Key: {Inner: Plain, Other: \"Value\"}}\n",
+            &[None, Some("}"), Some("Tail")],
+            true,
+        ),
     ];
     for &(tail, names, keeps_fields) in cases {
         let text = format!(

@@ -370,9 +370,10 @@ impl<'a> Parser<'a> {
     ) {
         let physical = self.tag_manager_lines.as_ref().unwrap();
         let first = &physical[self.pos - 1][column..];
-        let mut value = if let Some(tail) = compact_flow_quote_tail(first) {
-            items.push(Value::Null);
-            Some(tail.to_owned())
+        let mut value = if let Some(flow) = compact_rendering_flow(first) {
+            let completed_slots = flow.entries - usize::from(flow.quote_tail.is_none());
+            items.extend(std::iter::repeat_n(Value::Null, completed_slots));
+            flow.quote_tail.map(str::to_owned)
         } else {
             let initial =
                 compact_rendering_field(first, self.is_compact_rendering_child(self.pos, column));
@@ -760,7 +761,7 @@ fn compact_rendering_field(text: &str, has_child: bool) -> CompactField {
     let Some(mut separator) = plain_key_end(text, true) else {
         return CompactField::Literal;
     };
-    if compact_flow_quote_tail(text).is_some() {
+    if compact_rendering_flow(text).is_some_and(|flow| flow.quote_tail.is_some()) {
         return CompactField::EndsBody;
     }
     let bytes = text.as_bytes();
@@ -787,9 +788,14 @@ fn compact_rendering_field(text: &str, has_child: bool) -> CompactField {
     CompactField::Structured
 }
 
-// After a mapping delimiter, the last quoted value can leave its closing flow text as a
-// separate token. A later flow entry keeps the quote inside the collection.
-fn compact_flow_quote_tail(text: &str) -> Option<&str> {
+struct CompactRenderingFlow<'a> {
+    entries: usize,
+    quote_tail: Option<&'a str>,
+}
+
+// The first physical line can leave one empty slot for each mapping entry and a
+// literal suffix after a final quote. A continuation only tests for that suffix.
+fn compact_rendering_flow(text: &str) -> Option<CompactRenderingFlow<'_>> {
     let flow = text
         .strip_prefix("- ")
         .unwrap_or(text)
@@ -797,46 +803,73 @@ fn compact_flow_quote_tail(text: &str) -> Option<&str> {
     if !flow.starts_with(['[', '{']) {
         return None;
     }
-    let separator = plain_key_end(flow, true)?;
+
     let bytes = flow.as_bytes();
     let mut depth = 0;
     let mut scalar_start = true;
+    let mut mapping_value = false;
+    let mut mapping_entry = false;
+    let mut entries = 0;
+    let mut quote_tail = None;
+    let mut nested_quote = false;
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
+        at += 1;
         match byte {
             b'[' | b'{' => {
                 depth += 1;
                 scalar_start = true;
+                mapping_value = false;
             }
             b']' | b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return None;
+                    entries += usize::from(mapping_entry);
+                    return (entries != 0).then_some(CompactRenderingFlow {
+                        entries,
+                        quote_tail,
+                    });
+                }
+                if depth == 1 && nested_quote && quote_tail.is_some() {
+                    quote_tail = Some(flow[at..].trim_start_matches([' ', '\t']));
+                    nested_quote = false;
                 }
                 scalar_start = false;
+                mapping_value = false;
             }
-            b',' | b':' => scalar_start = true,
-            b'\'' | b'"' if scalar_start => {
-                let end = quoted_token_end(bytes, at + 1, byte, false)?;
-                let tail = flow[end..].trim_start_matches([' ', '\t']);
-                if at > separator
-                    && !tail.starts_with(':')
-                    && let Some(boundary) = tail.find([',', ']', '}'])
-                    && (tail.as_bytes()[boundary] != b','
-                        || tail[boundary + 1..]
-                            .trim_start_matches([' ', '\t'])
-                            .starts_with([']', '}']))
-                {
-                    return Some(tail);
+            b',' => {
+                if depth == 1 {
+                    entries += usize::from(mapping_entry);
+                    mapping_entry = false;
                 }
-                at = end;
+                scalar_start = true;
+                mapping_value = false;
+            }
+            b':' => {
+                mapping_value = bytes
+                    .get(at)
+                    .is_some_and(|next| matches!(next, b' ' | b'\t'));
+                if mapping_value {
+                    mapping_entry = true;
+                    quote_tail = None;
+                }
+                scalar_start = true;
+            }
+            b'\'' | b'"' if scalar_start => {
+                at = quoted_token_end(bytes, at, byte, false)?;
+                if mapping_value {
+                    quote_tail = Some(flow[at..].trim_start_matches([' ', '\t']));
+                    nested_quote = depth > 1;
+                }
                 scalar_start = false;
-                continue;
+                mapping_value = false;
             }
             b' ' | b'\t' => {}
-            _ => scalar_start = false,
+            _ => {
+                scalar_start = false;
+                mapping_value = false;
+            }
         }
-        at += 1;
     }
     None
 }
