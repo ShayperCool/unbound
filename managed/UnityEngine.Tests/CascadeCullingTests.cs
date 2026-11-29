@@ -296,29 +296,62 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void DegenerateZeroDepthSliceFallsBackToFiniteBoundingSphere()
+        public void DegenerateAndReversedSlicesHitEverySliceSphereBranch()
         {
-            var sphere = CullingResults.SliceSphere(m_Camera, 0.5f, 0.5f, 0.1f);
-            Assert.True(float.IsFinite(sphere.x) && float.IsFinite(sphere.y) && float.IsFinite(sphere.z) && float.IsFinite(sphere.w));
-            Assert.True(sphere.w > 0f);
+            // Zero-depth slice (far-face branch).
+            var zeroDepth = CullingResults.SliceSphere(m_Camera, 0.5f, 0.5f, 0.1f);
+            Assert.True(float.IsFinite(zeroDepth.x) && float.IsFinite(zeroDepth.y) && float.IsFinite(zeroDepth.z) && float.IsFinite(zeroDepth.w));
+            Assert.True(zeroDepth.w > 0f);
+
+            // Reversed slice (from > to): near face is larger than far face, hitting the near-face branch
+            // and producing the same enclosing sphere as the forward slice.
+            var forward = CullingResults.SliceSphere(m_Camera, 0f, 1f, 0.15f);
+            var reversed = CullingResults.SliceSphere(m_Camera, 1f, 0f, 0.15f);
+            Assert.InRange(Math.Abs(reversed.x - forward.x), 0f, 1e-4f);
+            Assert.InRange(Math.Abs(reversed.y - forward.y), 0f, 1e-4f);
+            Assert.InRange(Math.Abs(reversed.z - forward.z), 0f, 1e-4f);
+            Assert.InRange(Math.Abs(reversed.w - forward.w), 0f, 1e-4f);
+
+            // Collapsed-Y orthographic slice where near/far faces are 100 units apart (so neither face
+            // sphere encloses the opposite face) and the 4 circumsphere corners are coplanar (|denom| <= 1e-12*scale),
+            // exercising the Circumsphere degenerate centroid fallback.
+            m_Camera.projectionMatrix = Matrix4x4.Ortho(-1f, 1f, -1e-14f, 1e-14f, 0.3f, 100.3f);
+            var degenerate = AssertEnclosesSlice(m_Camera, 0f, 1f, 1f);
+            float expectedHalfDiagonal = MathF.Sqrt(1f + 50f * 50f);
+            Assert.InRange(Math.Abs(degenerate.w - expectedHalfDiagonal), 0f, 1e-2f);
+            var degenerateView = m_Camera.worldToCameraMatrix.MultiplyPoint(new Vector3(degenerate.x, degenerate.y, degenerate.z));
+            Assert.InRange(Math.Abs(degenerateView.z - (-50.3f)), 0f, 1e-2f);
         }
 
         [Fact]
-        public void AsymmetricAndObliqueSliceSphereEnclosesAllEightCorners()
+        public void AsymmetricObliqueAndInfiniteFarSliceSpheresRemainBoundedAndEncloseCorners()
         {
-            // Asymmetric off-center perspective (lens shift) and oblique near-plane clip.
+            // Horizontal lens shift that enters Circumsphere: centroid bound prevents radius inflation
+            // and preserves Y symmetry in camera space.
             m_Camera.usePhysicalProperties = true;
-            m_Camera.lensShift = new Vector2(0.35f, -0.25f);
-            AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
+            m_Camera.aspect = 16f / 9f;
+            m_Camera.fieldOfView = 26.99f;
+            m_Camera.nearClipPlane = 0.3f;
+            m_Camera.farClipPlane = 1000f;
+            m_Camera.lensShift = new Vector2(0.35f, 0f);
+            var shifted = AssertEnclosesSlice(m_Camera, 0f, 1f, 0.15f);
+            var shiftedView = m_Camera.worldToCameraMatrix.MultiplyPoint(new Vector3(shifted.x, shifted.y, shifted.z));
+            Assert.InRange(Math.Abs(shiftedView.y), 0f, 1e-4f);
 
-            var oblique = m_Camera.CalculateObliqueMatrix(new Vector4(0.3f, 0.5f, -0.8f, -1.5f).normalized);
-            m_Camera.projectionMatrix = oblique;
-            AssertEnclosesSlice(m_Camera, 0f, 0.5f, 0.2f);
-            AssertEnclosesSlice(m_Camera, 0.5f, 1f, 0.2f);
+            // Oblique reflection camera whose 4 diagonal corners are nearly coplanar: without the
+            // centroid radius guard, Circumsphere blows up by >200x (r ~ 1710 vs centroid ~ 8.44).
+            m_Camera.usePhysicalProperties = false;
+            m_Camera.fieldOfView = 20f;
+            m_Camera.aspect = 16f / 9f;
+            m_Camera.nearClipPlane = 0.3f;
+            m_Camera.farClipPlane = 1000f;
+            m_Camera.ResetProjectionMatrix();
+            m_Camera.projectionMatrix = m_Camera.CalculateObliqueMatrix(new Vector4(0.339f, 0.933f, -0.122f, -0.5f));
+            var oblique = AssertEnclosesSlice(m_Camera, 0f, 0.2f, 0.05f);
+            Assert.InRange(oblique.w, 1f, 10f);
 
             // Narrow deep slice at large near/far distances exercises the circumsphere branch far from the origin.
             m_Camera.ResetProjectionMatrix();
-            m_Camera.usePhysicalProperties = false;
             m_Camera.fieldOfView = 15f;
             m_Camera.nearClipPlane = 10000f;
             m_Camera.farClipPlane = 20000f;
@@ -330,9 +363,38 @@ namespace UnityEngine.Tests
             m_Camera.nearClipPlane = 0.3f;
             m_Camera.farClipPlane = 100f;
             AssertEnclosesSlice(m_Camera, 0f, 0.5f, 1f);
+
+            // Custom infinite far-plane projection matrix (v.w == 0 at z = +1): reconstructs far
+            // corners at farClipPlane instead of collapsing the cascade to the near plane.
+            m_Camera.orthographic = false;
+            m_Camera.ResetProjectionMatrix();
+            m_Camera.fieldOfView = 60f;
+            m_Camera.aspect = 16f / 9f;
+            m_Camera.nearClipPlane = 0.3f;
+            m_Camera.farClipPlane = 1000f;
+            var finiteProj = m_Camera.projectionMatrix;
+            var finiteLight = Matrix4x4.Rotate(Quaternion.Euler(50f, -30f, 0f));
+            Assert.True(CullingResults.DirectionalShadowSlice(m_Camera, finiteLight, 0, 1, new Vector3(1f, 0f, 0f),
+                512, 100f, out _, out _, out var finiteCons, out _, conservative: true, iterations: 4));
+            var infProj = finiteProj;
+            infProj.m22 = -1f;
+            infProj.m23 = -2f * m_Camera.nearClipPlane;
+            infProj.m32 = -1f;
+            infProj.m33 = 0f;
+            m_Camera.projectionMatrix = infProj;
+            Assert.True(CullingResults.DirectionalShadowSlice(m_Camera, finiteLight, 0, 1, new Vector3(1f, 0f, 0f),
+                512, 100f, out _, out _, out var infNonCons, out _));
+            var infNonConsView = m_Camera.worldToCameraMatrix.MultiplyPoint(new Vector3(infNonCons.x, infNonCons.y, infNonCons.z));
+            Assert.InRange(Math.Abs(infNonConsView.z - (-100f)), 0f, 1e-2f);
+            Assert.InRange(Math.Abs(infNonCons.w - 117.76f), 0f, 0.1f);
+            Assert.True(CullingResults.DirectionalShadowSlice(m_Camera, finiteLight, 0, 1, new Vector3(1f, 0f, 0f),
+                512, 100f, out _, out _, out var infCons, out _, conservative: true, iterations: 4));
+            Assert.InRange(Math.Abs(infCons.w - finiteCons.w), 0f, 0.05f);
+            var infConsView = m_Camera.worldToCameraMatrix.MultiplyPoint(new Vector3(infCons.x, infCons.y, infCons.z));
+            Assert.True(infConsView.z < -50f);
         }
 
-        static void AssertEnclosesSlice(Camera camera, float from, float to, float share)
+        static Vector4 AssertEnclosesSlice(Camera camera, float from, float to, float share)
         {
             var sphere = CullingResults.SliceSphere(camera, from, to, share);
             Assert.True(float.IsFinite(sphere.x) && float.IsFinite(sphere.y) && float.IsFinite(sphere.z) && float.IsFinite(sphere.w));
@@ -346,13 +408,23 @@ namespace UnityEngine.Tests
                 frustum[i] = new Vector3(v.x, v.y, v.z) / v.w;
             }
             float t0 = from * share, t1 = to * share;
+            var worldCorners = new Vector3[8];
+            var centroid = Vector3.zero;
             for (int i = 0; i < 4; i++)
             {
-                var pNear = camera.cameraToWorldMatrix.MultiplyPoint(frustum[i] * (1f - t0) + frustum[i + 4] * t0);
-                var pFar = camera.cameraToWorldMatrix.MultiplyPoint(frustum[i] * (1f - t1) + frustum[i + 4] * t1);
-                Assert.True((pNear - center).magnitude <= sphere.w + 1e-3f, $"near corner {i} outside sphere");
-                Assert.True((pFar - center).magnitude <= sphere.w + 1e-3f, $"far corner {i} outside sphere");
+                worldCorners[i] = camera.cameraToWorldMatrix.MultiplyPoint(frustum[i] * (1f - t0) + frustum[i + 4] * t0);
+                worldCorners[i + 4] = camera.cameraToWorldMatrix.MultiplyPoint(frustum[i] * (1f - t1) + frustum[i + 4] * t1);
+                centroid += worldCorners[i] + worldCorners[i + 4];
             }
+            centroid *= 0.125f;
+            float centroidRadius = 0f;
+            for (int i = 0; i < 8; i++)
+            {
+                Assert.True((worldCorners[i] - center).magnitude <= sphere.w + 1e-3f, $"corner {i} outside sphere");
+                centroidRadius = Math.Max(centroidRadius, (worldCorners[i] - centroid).magnitude);
+            }
+            Assert.True(sphere.w <= centroidRadius + 1e-3f, $"sphere radius {sphere.w} exceeded centroid radius {centroidRadius}");
+            return sphere;
         }
     }
 }
