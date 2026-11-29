@@ -61,4 +61,5 @@ if __name__ == '__main__':
     if sys.argv[1:2] == ['create']:
         release = sys.argv[sys.argv.index('--release') + 1] if '--release' in sys.argv else '6000.0.71f1'
         sys.exit(create(release))
-    sys.exit(main(PROBE, 'IMPORTER_SERIALIZED_OUT', compare_rows=compare_with_gaps))
+    # The probe records from an Editor delayCall and does not enter Play mode.
+    sys.exit(main(PROBE, 'IMPORTER_SERIALIZED_OUT', compare_rows=compare_with_gaps, edit_mode=True))

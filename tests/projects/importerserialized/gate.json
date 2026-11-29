@@ -8,6 +8,7 @@
     "managed/UnityEngine/Editor/SerializedObject.cs",
     "managed/UnityEngine/Editor/SettingsAssets.cs",
     "managed/UnityEngine/Editor/Data/importer-types-6000.0.json",
+    "tests/playmode_api_probe.py",
     "tests/projects/importerserialized/"
   ]
 }
