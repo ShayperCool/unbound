@@ -150,6 +150,7 @@ namespace UnityEngine
                 {
                     var probe = due[i];
                     if (!probe || !probe.isActiveAndEnabled || probe.m_Mode != ReflectionProbeMode.Realtime) continue;
+                    if (!probe.m_Pending && probe.m_RefreshMode != ReflectionProbeRefreshMode.EveryFrame) continue;
                     probe.m_Pending = false;
                     try { probe.Render(); }
                     catch (Exception e) { Debug.LogException(e, probe); }
