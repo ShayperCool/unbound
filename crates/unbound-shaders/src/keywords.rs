@@ -769,4 +769,21 @@ mod tests {
         );
         assert!(plain.keywords.iter().any(|k| k.name == "LIGHTMAP_ON"));
     }
+
+    #[test]
+    fn pass_stage_keywords_tracks_stage_masks_merges_and_skips() {
+        let p = pragmas(
+            "#pragma multi_compile _ KW_ALL\n\
+             #pragma multi_compile_vertex _ KW_VERT KW_SHARED\n\
+             #pragma multi_compile_fragment _ KW_FRAG KW_SHARED\n\
+             #pragma multi_compile_geometry _ KW_GEOM\n\
+             #pragma skip_variants KW_VERT",
+        );
+        let kws = pass_stage_keywords(&p).unwrap();
+        assert!(kws.contains(&("KW_ALL".to_string(), STAGE_ALL)));
+        assert!(!kws.iter().any(|(n, _)| n == "KW_VERT"));
+        assert!(kws.contains(&("KW_FRAG".to_string(), STAGE_FRAGMENT)));
+        assert!(kws.contains(&("KW_GEOM".to_string(), STAGE_GEOMETRY)));
+        assert!(kws.contains(&("KW_SHARED".to_string(), STAGE_VERTEX | STAGE_FRAGMENT)));
+    }
 }

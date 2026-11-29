@@ -1240,6 +1240,10 @@ namespace Unbound.Runtime
                     scene.BakedOnOpen = bake;
                     var settings = references.Settings;
                     scene.LightingSettings = settings.IsNull || resolver == null ? null : resolver.Resolve(settings, typeof(LightingSettings)) as LightingSettings;
+                    var lmEditor = doc.Body.Get("m_LightmapEditorSettings");
+                    scene.ReflectionCubemapCompression = lmEditor != null
+                        ? (UnityEngine.Rendering.ReflectionCubemapCompression)lmEditor.Int("m_ReflectionCompression", (int)UnityEngine.Rendering.ReflectionCubemapCompression.Auto)
+                        : UnityEngine.Rendering.ReflectionCubemapCompression.Auto;
                     if (first) DynamicGI.SceneLoaded(scene.LightingSettings);
                 }
                 RealtimeGI.SceneLoaded(scene?.Handle.Value ?? 0, references.Data, resolver as LoadedFile, scene?.LightingSettings, first, bake);

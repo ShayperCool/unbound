@@ -110,8 +110,28 @@ fn pass_json(
         "stages": stages, "stage_keywords": stage_kw_json})
 }
 
-/// Bitmask of declared `#pragma <stage>` entry points in a ShaderLab program
+/// Bitmask of declared `#pragma <stage>` entry points from preprocessed pragmas
 /// (using `unbound_shaders::keywords::STAGE_*` bits).
+fn stages_from_pragmas(pragmas: &[unbound_shaders::preprocess::Pragma]) -> u8 {
+    use unbound_shaders::keywords::{
+        STAGE_DOMAIN, STAGE_FRAGMENT, STAGE_GEOMETRY, STAGE_HULL, STAGE_VERTEX,
+    };
+    let mut mask = 0u8;
+    for p in pragmas {
+        match p.words.first().map(String::as_str) {
+            Some("vertex") => mask |= STAGE_VERTEX,
+            Some("fragment") => mask |= STAGE_FRAGMENT,
+            Some("geometry") => mask |= STAGE_GEOMETRY,
+            Some("hull") => mask |= STAGE_HULL,
+            Some("domain") => mask |= STAGE_DOMAIN,
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Bitmask of declared `#pragma <stage>` entry points in a surface ShaderLab program
+/// where preprocessed pragmas are not computed.
 fn program_stages(code: &str) -> u8 {
     use unbound_shaders::keywords::{
         STAGE_DOMAIN, STAGE_FRAGMENT, STAGE_GEOMETRY, STAGE_HULL, STAGE_VERTEX,
@@ -422,6 +442,7 @@ struct Description {
     found: bool,
     builtin: bool,
     serialized_subshader_count: Option<usize>,
+    serialized_subshaders: Option<Vec<Value>>,
     subshaders: Result<Vec<Value>, Unknown>,
     keywords: Result<Vec<Declared>, Unknown>,
 }
@@ -433,6 +454,7 @@ impl Description {
             found: false,
             builtin: false,
             serialized_subshader_count: None,
+            serialized_subshaders: None,
             subshaders: Err(why.clone()),
             keywords: Err(why),
         }
@@ -459,6 +481,7 @@ impl Description {
             "found": self.found,
             "builtin": self.builtin,
             "serialized_subshader_count": self.serialized_subshader_count,
+            "serialized_subshaders": self.serialized_subshaders,
             "subshaders_known": self.subshaders.is_ok(),
             "keywords_known": self.keywords.is_ok(),
             "transient": transient,
@@ -613,6 +636,7 @@ impl State {
                 found: true,
                 builtin: true,
                 serialized_subshader_count: None,
+                serialized_subshaders: None,
                 subshaders: Err(why.clone()),
                 keywords: Err(why),
             };
@@ -637,6 +661,7 @@ impl State {
             found: true,
             builtin: true,
             serialized_subshader_count: serialized_count,
+            serialized_subshaders: None,
             subshaders,
             keywords: Ok(keywords),
         }
@@ -652,9 +677,17 @@ impl State {
                 found: true,
                 builtin: false,
                 serialized_subshader_count: None,
+                serialized_subshaders: None,
                 subshaders: Err(why.clone()),
                 keywords: Err(why),
             };
+        };
+        let has_unsupported = lab.subshaders.iter().any(|sub| sub.unsupported);
+        let serialized_count = Some(lab.subshaders.len());
+        let serialized_subshaders = if has_unsupported {
+            self.subshader_list(inputs, lab, true).ok()
+        } else {
+            None
         };
         // A shader the device runs none of the SubShaders of: what the Editor's queries answer
         // then (its Fallback's, the error shader's, none) is not measured.
@@ -665,7 +698,6 @@ impl State {
         } else {
             self.subshaders(inputs, lab)
         };
-        let serialized_count = subshaders.as_ref().ok().map(Vec::len);
         if let (Ok(list), Some(fallback)) = (&mut subshaders, &lab.fallback)
             && let Err(u) = self.fallbacks(inputs, fallback, list, 0)
         {
@@ -681,6 +713,7 @@ impl State {
             found: true,
             builtin: false,
             serialized_subshader_count: serialized_count,
+            serialized_subshaders,
             subshaders,
             keywords,
         }
@@ -970,6 +1003,15 @@ impl State {
     /// known (unmeasured stages, [`State::pass_runs_unknown`], a SubShader left without passes by
     /// a dropped `UsePass`, which the renderer keeps).
     fn subshaders(&mut self, inputs: &Inputs, lab: &ShaderLab) -> Result<Vec<Value>, Unknown> {
+        self.subshader_list(inputs, lab, false)
+    }
+
+    fn subshader_list(
+        &mut self,
+        inputs: &Inputs,
+        lab: &ShaderLab,
+        include_unsupported: bool,
+    ) -> Result<Vec<Value>, Unknown> {
         // A Fallback the device runs none of the SubShaders of keeps them, not known to run (a
         // query reaching them is unknown, the shader's own answers are not); the asked shader
         // itself is not described then ([`State::describe_project`]).
@@ -978,8 +1020,8 @@ impl State {
         for sub in &lab.subshaders {
             // The device's shader has no SubShader it runs none of the passes of
             // (tests/projects/graphicsgaps select.restricted.SelX/SelO.subshaderCount on OpenGL
-            // Core); the renderer passes it over.
-            if sub.unsupported && !none_run {
+            // Core); the renderer passes it over unless serialized own SubShaders are requested.
+            if !include_unsupported && sub.unsupported && !none_run {
                 continue;
             }
             let mut passes = Vec::new();
@@ -1122,13 +1164,12 @@ impl State {
                 None,
             );
         };
-        let stages = Some(program_stages(&program.code));
         let source_code = Some(program.code.clone());
         if program.surface {
             return (
                 Err(Unknown::fixed("surface variant choices are not read")),
                 None,
-                stages,
+                Some(program_stages(&program.code)),
                 source_code,
             );
         }
@@ -1140,7 +1181,7 @@ impl State {
         };
         let compiler = match self.compiler(inputs) {
             Ok(c) => c,
-            Err(u) => return (Err(u), None, stages, source_code),
+            Err(u) => return (Err(u), None, None, source_code),
         };
         let pragmas = match compiler.pragma_lines(&p) {
             Ok(pr) => pr,
@@ -1150,11 +1191,12 @@ impl State {
                         "a pass's variant choices cannot be read: {e:#}"
                     ))),
                     None,
-                    stages,
+                    None,
                     source_code,
                 );
             }
         };
+        let stages = Some(stages_from_pragmas(&pragmas));
         let choices = unbound_shaders::keywords::variant_sets(&pragmas)
             .map_err(|e| Unknown::fixed(format!("{e:#}")));
         let stage_kws = unbound_shaders::keywords::pass_stage_keywords(&pragmas).ok();

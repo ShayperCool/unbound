@@ -243,12 +243,11 @@ namespace UnityEngine
         internal bool realtimeForceWhiteAlbedo { get => m_State.ForceWhiteAlbedo; set => m_State.ForceWhiteAlbedo = value; }
         internal bool realtimeForceUpdates { get => m_State.ForceUpdates; set => m_State.ForceUpdates = value; }
 
-        /// <summary>Unity 6000.0 always reports Fixed and ignores writes (measured: tests/projects/graphicsrest, lm.mut.samplingAfterAuto).</summary>
-        [Unbound.EditorFaithful("measured: tests/projects/graphicsrest (lm.def.sampling, lm.mut.samplingAfterAuto)")]
+        /// <summary>Unity 6000.0 always reports Fixed and ignores writes (measured: tests/projects/graphicsrest, lm.mut.samplingAfterAuto); unmeasured releases clamp to [Auto, Fixed].</summary>
         public Sampling sampling
         {
-            get => Sampling.Fixed;
-            set { }
+            get => Unbound.Runtime.Compat.BakeFilesMeasured ? Sampling.Fixed : m_State.Sampling;
+            set { if (!Unbound.Runtime.Compat.BakeFilesMeasured) m_State.Sampling = (Sampling)Mathf.Clamp((int)value, (int)Sampling.Auto, (int)Sampling.Fixed); }
         }
 
         public int directSampleCount { get => m_State.DirectSampleCount; set => m_State.DirectSampleCount = SampleCount(value); }

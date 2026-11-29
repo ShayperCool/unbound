@@ -33,7 +33,13 @@
 {"k":"passkw.p1.grab","v":"false"}
 {"k":"passkw.p2.geom","v":"false"}
 {"k":"passkw.p0.get","v":"hasA=True|hasB=True|hasLocal=True|hasFrag=True|hasFall=False"}
+{"k":"passkw.p0.exact","v":"KW_A,KW_B,KW_FRAG_ONLY,KW_LOCAL,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
 {"k":"passkw.p0.getStage","v":"vHasFrag=False|fHasFrag=True|vHasA=True"}
+{"k":"passkw.p0.exactStage","v":"v=KW_A,KW_B,KW_LOCAL,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO|f=KW_A,KW_B,KW_FRAG_ONLY,KW_LOCAL,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"edge.subshaders","v":"sub=1|ser=2|sub0=GL|ser0=D3D|ser1=GL"}
+{"k":"edge.stagesAndKw","v":"hasG=False|p0.absentGeom=False|p0.live=False|p0.skipStereo=True|p1.absentGeom=False|p1.live=True|p1.skipStereo=True|p1.keepStereo=True"}
+{"k":"edge.getKw0","v":"STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"edge.getKw1","v":"KW_LIVE,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
 {"k":"passkw.invalid","v":"nullS=False|badPass=False|badSub=False|defKw=True"}
 {"k":"passkw.getInvalid","v":"nullS=0|badPass=0"}
 {"k":"lm.before.hasSettings","v":"false"}
@@ -58,6 +64,7 @@
 {"k":"lm.depr.def","v":"0|0|False|RGBA(0.000, 0.000, 0.000, 1.000)|0|High|0|0|0|0|2|1024|1024"}
 {"k":"lm.afterSet.hasSettings","v":"true"}
 {"k":"lm.afterSet.syncBounces","v":"4|4"}
+{"k":"lm.mut.maxAtlasHeight","v":"afterSize512=1024|afterSet2048=2048|sizeNow=512"}
 {"k":"lm.mut.samplingAfterAuto","v":"Fixed"}
 {"k":"lm.mut.samplingAfterDirect","v":"Fixed"}
 {"k":"lm.mut.vals","v":"ProgressiveGPU|NonDirectional|Subtractive|Fixed|64|128|512|False|Advanced"}

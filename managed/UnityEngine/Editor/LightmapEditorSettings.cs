@@ -18,7 +18,7 @@ namespace UnityEditor
     /// </summary>
     public static partial class LightmapEditorSettings
     {
-        static ReflectionCubemapCompression s_ReflectionCubemapCompression = ReflectionCubemapCompression.Auto;
+        static int s_MaxAtlasHeight = 1024;
         static LightmapSettings s_LightmapSettings;
 
         internal static UnityEngine.Object GetLightmapSettings()
@@ -310,8 +310,12 @@ namespace UnityEditor
 
         public static ReflectionCubemapCompression reflectionCubemapCompression
         {
-            get => s_ReflectionCubemapCompression;
-            set => s_ReflectionCubemapCompression = value;
+            get => UnityEngine.SceneManagement.SceneManager.GetActiveScene().Data?.ReflectionCubemapCompression ?? ReflectionCubemapCompression.Auto;
+            set
+            {
+                var data = UnityEngine.SceneManagement.SceneManager.GetActiveScene().Data;
+                if (data != null) data.ReflectionCubemapCompression = value;
+            }
         }
 
         [Obsolete("LightmapEditorSettings.enableAmbientOcclusion is obsolete, use LightingSettings.ao instead. ", false)]
@@ -395,8 +399,7 @@ namespace UnityEditor
         [Obsolete("LightmapEditorSettings.maxAtlasWidth is now called maxAtlasSize (UnityUpgradable) -> maxAtlasSize", false)]
         public static int maxAtlasWidth { get => maxAtlasSize; set => maxAtlasSize = value; }
         [Obsolete("LightmapEditorSettings.maxAtlasHeight has been deprecated. Only square atlases are supported, please use the maxAtlasSize instead. ")]
-        [Unbound.EditorFaithful("Unity 6000.0 LightmapEditorSettings.maxAtlasHeight setter is a no-op")]
-        public static int maxAtlasHeight { get => maxAtlasSize; set { } }
+        public static int maxAtlasHeight { get => s_MaxAtlasHeight; set => s_MaxAtlasHeight = value; }
 
         static T LogAndFallback<T>(string message, T fallback)
         {
