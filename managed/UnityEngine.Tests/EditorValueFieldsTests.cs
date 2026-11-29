@@ -7,6 +7,7 @@ namespace UnityEngine.Tests
 {
     /// <summary>EditorGUI's number, text and delayed fields and sliders as tests/projects/editorvaluefields
     /// measures them on the measured release, and the not-implemented notice of other families.</summary>
+    [Collection("Serial")]
     public class EditorValueFieldsTests
     {
         sealed class Capture : ILogHandler
