@@ -459,12 +459,19 @@ namespace Unbound.Runtime
             int at = 0;
             if (!TakeFlowDelimiter(raw, ref at, '[')) return null;
             var list = YText.Seq(flow: true);
+            bool implicitItems = false;
             while (!TakeFlowDelimiter(raw, ref at, ']'))
             {
                 var item = maps ? ReadTagManagerFlowMap(raw, ref at) : ReadTagManagerFlowScalar(raw, ref at);
                 if (item == null) return null;
                 if (maps || item.TagManagerQuote) list.Items.Add(item);
-                else AddTagManagerFlowNames(list, item.Raw);
+                else
+                {
+                    bool terminal = at < raw.Length && raw[at] == ']';
+                    int count = list.Items.Count;
+                    AddTagManagerFlowNames(list, item.Raw, !(terminal && implicitItems));
+                    implicitItems |= list.Items.Count - count > 1;
+                }
                 if (!TakeFlowDelimiter(raw, ref at, ','))
                 {
                     if (!TakeFlowDelimiter(raw, ref at, ']')) return null;
@@ -475,7 +482,7 @@ namespace Unbound.Runtime
             return at == raw.Length || raw[at] == '#' ? list : null;
         }
 
-        static void AddTagManagerFlowNames(YText list, string plain)
+        static void AddTagManagerFlowNames(YText list, string plain, bool keepInvalidSlot)
         {
             var name = new StringBuilder();
             foreach (var raw in plain.Split('\n'))
@@ -491,9 +498,9 @@ namespace Unbound.Runtime
                     list.Items.Add(YText.Scalar(line));
                     if (line.Length == 0) return;
                 }
-                else if (line.Contains(":\t", StringComparison.Ordinal))
+                else if (line.Contains(":\t", StringComparison.Ordinal) || line.Contains(": ", StringComparison.Ordinal))
                 {
-                    list.Items.Add(YText.Scalar(""));
+                    if (keepInvalidSlot) list.Items.Add(YText.Scalar(""));
                     return;
                 }
                 else

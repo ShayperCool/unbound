@@ -319,6 +319,20 @@ fn tag_manager_flow_recovers_empty_items_and_reads_tight_mapping_values() {
 }
 
 #[test]
+fn tag_manager_flow_mapping_items_do_not_erase_following_names() {
+    for (flow, expected) in [
+        ("[Default, A:  B, After]", vec!["Default", "", "After"]),
+        ("[Default,\n    # note\n    Custom, A:\tB]", vec!["Default", "# note", "Custom"]),
+        ("[Default,\n    # note\n    Custom, A:\tB, After]", vec!["Default", "# note", "Custom", "", "After"]),
+    ] {
+        let text = format!("--- !u!78 &1\nTagManager:\n  m_RenderingLayers: {flow}\n");
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let names = documents[0].body.get("m_RenderingLayers").unwrap().as_seq().unwrap();
+        assert_eq!(names.iter().map(|name| name.as_str().unwrap_or("")).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
 fn reads_multiline_double_quoted_and_blank_lines() {
     let text = "a: \"first\n  second\n\n  third\"\nb: 'x\n\n  y'\nc: |\n  line1\n  line2\nd: 1\n";
     let value = parse_value(text).unwrap();
