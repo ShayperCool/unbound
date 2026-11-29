@@ -15,6 +15,11 @@ namespace Unbound.Runtime
         /// 6000.0.71f1, tests/projects/gamepad). Other platforms and families are unmeasured.</summary>
         internal static bool LegacyJoystickHatAxes => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Unmapped SDL joysticks are reported to the Input System with the "Linux"
+        /// interface, evdev usage hints, and the LJOY state format (Linux 6000.0.71f1,
+        /// tests/projects/gamepad). Other platforms and families are unmeasured.</summary>
+        internal static bool LinuxSdlJoystickMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
+
         // Property-editor window default measured by the defaultstate 6000.0.71f1 controls.
         internal const float PropertyEditorMinimumWidth = 275f;
 

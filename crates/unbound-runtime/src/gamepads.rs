@@ -3,15 +3,18 @@
 //! mappings, `data/profiles/sdl-gamecontrollerdb-<family>.txt`). The managed engine polls once per
 //! frame and turns the snapshots into Input System devices and legacy joystick input.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
 const SDL_INIT_JOYSTICK: u32 = 0x200;
+const SDL_INIT_HAPTIC: u32 = 0x1000;
 const SDL_INIT_GAMECONTROLLER: u32 = 0x2000;
 const SDL_INIT_EVENTS: u32 = 0x4000;
+const SDL_HAPTIC_LEFTRIGHT: u16 = 4;
+const SDL_HAPTIC_INFINITY: u32 = u32::MAX;
 /// SDL's controller buttons (A..DPAD_RIGHT) and axes (LEFTX..TRIGGERRIGHT).
 const CONTROLLER_BUTTONS: c_int = 15;
 const CONTROLLER_AXES: c_int = 6;
@@ -22,18 +25,45 @@ const MAPPINGS: &[(&str, &str)] = &[(
     include_str!("../../../data/profiles/sdl-gamecontrollerdb-6000.0.txt"),
 )];
 
+// SDL2's SDL_HapticLeftRight and SDL_HapticEffect union (72 bytes on 64-bit hosts; padded to 80).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SdlHapticLeftRight {
+    effect_type: u16,
+    length: u32,
+    large_magnitude: u16,
+    small_magnitude: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SdlGuid {
+    data: [u8; 16],
+}
+
+#[repr(C)]
+union SdlHapticEffect {
+    leftright: SdlHapticLeftRight,
+    storage: [u64; 10],
+}
+
 macro_rules! sdl_api {
-    ($($name:ident: fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
+    (
+        required { $($name:ident: fn($($arg:ty),*) $(-> $ret:ty)?;)* }
+        optional { $($opt_name:ident: fn($($opt_arg:ty),*) $(-> $opt_ret:ty)?;)* }
+    ) => {
         #[allow(non_snake_case)]
         struct Api {
             _library: libloading::Library,
             $($name: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)*
+            $($opt_name: Option<unsafe extern "C" fn($($opt_arg),*) $(-> $opt_ret)?>,)*
         }
 
         impl Api {
             unsafe fn load(library: libloading::Library) -> Result<Self, libloading::Error> {
                 Ok(Self {
                     $($name: unsafe { *library.get(concat!(stringify!($name), "\0").as_bytes())? },)*
+                    $($opt_name: unsafe { library.get(concat!(stringify!($opt_name), "\0").as_bytes()).ok().map(|s| *s) },)*
                     _library: library,
                 })
             }
@@ -42,35 +72,50 @@ macro_rules! sdl_api {
 }
 
 sdl_api! {
-    SDL_SetHint: fn(*const c_char, *const c_char) -> c_int;
-    SDL_Init: fn(u32) -> c_int;
-    SDL_GetError: fn() -> *const c_char;
-    SDL_GameControllerAddMapping: fn(*const c_char) -> c_int;
-    SDL_PumpEvents: fn();
-    SDL_FlushEvents: fn(u32, u32);
-    SDL_PeepEvents: fn(*mut SdlEvent, c_int, c_int, u32, u32) -> c_int;
-    SDL_NumJoysticks: fn() -> c_int;
-    SDL_JoystickGetDeviceInstanceID: fn(c_int) -> i32;
-    SDL_IsGameController: fn(c_int) -> c_int;
-    SDL_GameControllerOpen: fn(c_int) -> *mut c_void;
-    SDL_GameControllerGetJoystick: fn(*mut c_void) -> *mut c_void;
-    SDL_GameControllerName: fn(*mut c_void) -> *const c_char;
-    SDL_GameControllerGetButton: fn(*mut c_void, c_int) -> u8;
-    SDL_GameControllerGetAxis: fn(*mut c_void, c_int) -> i16;
-    SDL_GameControllerClose: fn(*mut c_void);
-    SDL_JoystickOpen: fn(c_int) -> *mut c_void;
-    SDL_JoystickClose: fn(*mut c_void);
-    SDL_JoystickName: fn(*mut c_void) -> *const c_char;
-    SDL_JoystickGetAttached: fn(*mut c_void) -> c_int;
-    SDL_JoystickNumAxes: fn(*mut c_void) -> c_int;
-    SDL_JoystickNumButtons: fn(*mut c_void) -> c_int;
-    SDL_JoystickNumHats: fn(*mut c_void) -> c_int;
-    SDL_JoystickGetAxis: fn(*mut c_void, c_int) -> i16;
-    SDL_JoystickGetButton: fn(*mut c_void, c_int) -> u8;
-    SDL_JoystickGetHat: fn(*mut c_void, c_int) -> u8;
-    SDL_JoystickGetVendor: fn(*mut c_void) -> u16;
-    SDL_JoystickGetProduct: fn(*mut c_void) -> u16;
-    SDL_JoystickGetProductVersion: fn(*mut c_void) -> u16;
+    required {
+        SDL_SetHint: fn(*const c_char, *const c_char) -> c_int;
+        SDL_Init: fn(u32) -> c_int;
+        SDL_GetError: fn() -> *const c_char;
+        SDL_GameControllerAddMapping: fn(*const c_char) -> c_int;
+        SDL_PumpEvents: fn();
+        SDL_FlushEvents: fn(u32, u32);
+        SDL_PeepEvents: fn(*mut SdlEvent, c_int, c_int, u32, u32) -> c_int;
+        SDL_NumJoysticks: fn() -> c_int;
+        SDL_JoystickGetDeviceInstanceID: fn(c_int) -> i32;
+        SDL_IsGameController: fn(c_int) -> c_int;
+        SDL_GameControllerOpen: fn(c_int) -> *mut c_void;
+        SDL_GameControllerGetJoystick: fn(*mut c_void) -> *mut c_void;
+        SDL_GameControllerName: fn(*mut c_void) -> *const c_char;
+        SDL_GameControllerGetButton: fn(*mut c_void, c_int) -> u8;
+        SDL_GameControllerGetAxis: fn(*mut c_void, c_int) -> i16;
+        SDL_GameControllerClose: fn(*mut c_void);
+        SDL_JoystickOpen: fn(c_int) -> *mut c_void;
+        SDL_JoystickClose: fn(*mut c_void);
+        SDL_JoystickName: fn(*mut c_void) -> *const c_char;
+        SDL_JoystickGetAttached: fn(*mut c_void) -> c_int;
+        SDL_JoystickNumAxes: fn(*mut c_void) -> c_int;
+        SDL_JoystickNumButtons: fn(*mut c_void) -> c_int;
+        SDL_JoystickNumHats: fn(*mut c_void) -> c_int;
+        SDL_JoystickGetAxis: fn(*mut c_void, c_int) -> i16;
+        SDL_JoystickGetButton: fn(*mut c_void, c_int) -> u8;
+        SDL_JoystickGetHat: fn(*mut c_void, c_int) -> u8;
+        SDL_JoystickGetVendor: fn(*mut c_void) -> u16;
+        SDL_JoystickGetProduct: fn(*mut c_void) -> u16;
+        SDL_JoystickGetProductVersion: fn(*mut c_void) -> u16;
+    }
+    optional {
+        SDL_JoystickIsHaptic: fn(*mut c_void) -> c_int;
+        SDL_HapticOpenFromJoystick: fn(*mut c_void) -> *mut c_void;
+        SDL_HapticClose: fn(*mut c_void);
+        SDL_HapticNewEffect: fn(*mut c_void, *mut SdlHapticEffect) -> c_int;
+        SDL_HapticUpdateEffect: fn(*mut c_void, c_int, *mut SdlHapticEffect) -> c_int;
+        SDL_HapticRunEffect: fn(*mut c_void, c_int, u32) -> c_int;
+        SDL_JoystickGetSerial: fn(*mut c_void) -> *const c_char;
+        SDL_JoystickPath: fn(*mut c_void) -> *const c_char;
+        SDL_JoystickGetDeviceGUID: fn(c_int) -> SdlGuid;
+        SDL_GameControllerMappingForGUID: fn(SdlGuid) -> *mut c_char;
+        SDL_free: fn(*mut c_void);
+    }
 }
 
 // SDL2's event ABI. The union is 56 bytes on the supported 64-bit hosts.
@@ -94,11 +139,19 @@ struct Device {
     /// The controller when SDL knows the device's mapping, else null.
     controller: *mut c_void,
     joystick: *mut c_void,
+    /// SDL haptic handle for mapped gamepads that support force feedback, else null.
+    haptic: *mut c_void,
+    /// Uploaded SDL left/right rumble effect id, or -1 before the first rumble request.
+    rumble_effect: c_int,
     name: String,
     manufacturer: String,
+    serial: String,
     vendor: u16,
     product: u16,
     version: u16,
+    /// Linux evdev usage hints aligned with SDL's joystick axes and buttons (unmapped devices).
+    axis_usages: Vec<i32>,
+    button_usages: Vec<i32>,
     /// Signed X/Y of the ordered controller button transitions.
     legacy_dpad: [i8; 2],
 }
@@ -106,6 +159,8 @@ struct Device {
 struct Sdl {
     api: Api,
     devices: HashMap<i32, Device>,
+    /// CRC-qualified GUIDs from Unity's controller database (`crc:XXXX` entries).
+    crc_guids: HashSet<[u8; 16]>,
     /// Counts the changes to the attached set: the managed side asks for the devices' names and
     /// ids (`poll`) only when it moved.
     generation: u32,
@@ -187,27 +242,79 @@ fn init(family: &str) -> Option<Box<Sdl>> {
             // allow (it panics); the IOKit backend runs a run loop mode of its own.
             hint("SDL_JOYSTICK_HIDAPI", "0");
         }
-        if (api.SDL_Init)(SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0 {
+        let base_flags = SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS;
+        if (api.SDL_Init)(base_flags | SDL_INIT_HAPTIC) != 0 {
+            let haptic_err = text((api.SDL_GetError)());
+            if (api.SDL_Init)(base_flags) != 0 {
+                tracing::warn!(
+                    "SDL could not start its joystick subsystem: {}",
+                    text((api.SDL_GetError)())
+                );
+                return None;
+            }
             tracing::warn!(
-                "SDL could not start its joystick subsystem: {}",
-                text((api.SDL_GetError)())
+                "SDL could not start its haptic subsystem (gamepad rumble disabled): {haptic_err}"
             );
-            return None;
         }
         // Unity's mappings replace SDL's own for the same pads (and give them Unity's names).
-        for line in mappings(family).lines().filter(|l| !l.trim().is_empty()) {
+        let db = mappings(family);
+        for line in db.lines().filter(|l| !l.trim().is_empty()) {
             if let Ok(line) = CString::new(line) {
                 (api.SDL_GameControllerAddMapping)(line.as_ptr());
             }
         }
     }
+    let crc_guids = parse_crc_mappings(mappings(family));
     Some(Box::new(Sdl {
         api,
         devices: HashMap::new(),
+        crc_guids,
         generation: 0,
         added: Vec::new(),
         removed: Vec::new(),
     }))
+}
+
+/// Parses `crc:XXXX`-qualified entries in a gamecontrollerdb string into SDL GUID byte arrays
+/// (with the 16-bit CRC stored little-endian in bytes 2..4, matching SDL 2.26+).
+fn parse_crc_mappings(db: &str) -> HashSet<[u8; 16]> {
+    let mut set = HashSet::new();
+    for line in db.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((guid_hex, rest)) = line.split_once(',') else {
+            continue;
+        };
+        if guid_hex.len() != 32 {
+            continue;
+        }
+        let Some(crc_hex) = rest.split(',').find_map(|field| field.strip_prefix("crc:")) else {
+            continue;
+        };
+        let Ok(crc) = u16::from_str_radix(crc_hex, 16) else {
+            continue;
+        };
+        let mut bytes = [0u8; 16];
+        let mut ok = true;
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            match u8::from_str_radix(&guid_hex[2 * i..2 * i + 2], 16) {
+                Ok(b) => *slot = b,
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            let [lo, hi] = crc.to_le_bytes();
+            bytes[2] = lo;
+            bytes[3] = hi;
+            set.insert(bytes);
+        }
+    }
+    set
 }
 
 /// The manufacturer udev's USB database names for a vendor ("Microsoft Corp." for 045e).
@@ -307,6 +414,12 @@ impl Sdl {
                 if (api.SDL_JoystickGetAttached)(device.joystick) != 0 {
                     return true;
                 }
+                if !device.haptic.is_null() {
+                    if let Some(close) = api.SDL_HapticClose {
+                        close(device.haptic);
+                    }
+                    device.haptic = std::ptr::null_mut();
+                }
                 if device.controller.is_null() {
                     (api.SDL_JoystickClose)(device.joystick);
                 } else {
@@ -321,7 +434,39 @@ impl Sdl {
                 if id < 0 || self.devices.contains_key(&id) {
                     continue;
                 }
-                let (controller, joystick, name) = if (api.SDL_IsGameController)(index) != 0 {
+                // System SDL 2.26+ auto-synthesizes a CRC-qualified mapping on Linux for evdev
+                // sticks that expose gamepad button codes (e.g. BTN_SOUTH), appending it to SDL's
+                // mapping table during joystick detection. Checking a zero-CRC GUID matches every
+                // static non-CRC mapping in Unity's and SDL's databases without matching Linux
+                // auto-synthesized mappings; `self.crc_guids` covers explicit `crc:` entries in
+                // Unity's database.
+                let is_controller = (api.SDL_IsGameController)(index) != 0
+                    && (!cfg!(target_os = "linux")
+                        || match (
+                            api.SDL_JoystickGetDeviceGUID,
+                            api.SDL_GameControllerMappingForGUID,
+                            api.SDL_free,
+                        ) {
+                            (Some(get_guid), Some(mapping_for_guid), Some(sdl_free)) => {
+                                let guid = get_guid(index);
+                                if self.crc_guids.contains(&guid.data) {
+                                    true
+                                } else {
+                                    let mut zero_crc = guid;
+                                    zero_crc.data[2] = 0;
+                                    zero_crc.data[3] = 0;
+                                    let mapping = mapping_for_guid(zero_crc);
+                                    if mapping.is_null() {
+                                        false
+                                    } else {
+                                        sdl_free(mapping.cast());
+                                        true
+                                    }
+                                }
+                            }
+                            _ => true,
+                        });
+                let (controller, joystick, name) = if is_controller {
                     let controller = (api.SDL_GameControllerOpen)(index);
                     if controller.is_null() {
                         continue;
@@ -343,15 +488,45 @@ impl Sdl {
                         text((api.SDL_JoystickName)(joystick)),
                     )
                 };
+                let haptic = if !controller.is_null() {
+                    match (api.SDL_JoystickIsHaptic, api.SDL_HapticOpenFromJoystick) {
+                        (Some(is_haptic), Some(open_haptic)) if is_haptic(joystick) == 1 => {
+                            open_haptic(joystick)
+                        }
+                        _ => std::ptr::null_mut(),
+                    }
+                } else {
+                    std::ptr::null_mut()
+                };
+                let serial = api
+                    .SDL_JoystickGetSerial
+                    .map(|get_serial| text(get_serial(joystick)))
+                    .unwrap_or_default();
+                let (axis_usages, button_usages) = if controller.is_null() {
+                    let path = api
+                        .SDL_JoystickPath
+                        .map(|get_path| text(get_path(joystick)))
+                        .unwrap_or_default();
+                    let num_axes = (api.SDL_JoystickNumAxes)(joystick).max(0) as usize;
+                    let num_buttons = (api.SDL_JoystickNumButtons)(joystick).max(0) as usize;
+                    linux_evdev_usages(&path, num_axes, num_buttons)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 let vendor = (api.SDL_JoystickGetVendor)(joystick);
                 let device = Device {
                     controller,
                     joystick,
+                    haptic,
+                    rumble_effect: -1,
                     name,
                     manufacturer: manufacturer(vendor),
+                    serial,
                     vendor,
                     product: (api.SDL_JoystickGetProduct)(joystick),
                     version: (api.SDL_JoystickGetProductVersion)(joystick),
+                    axis_usages,
+                    button_usages,
                     // Legacy axes start centered even when the physical hat is already held.
                     legacy_dpad: [0; 2],
                 };
@@ -395,6 +570,7 @@ impl Sdl {
                         "id": id,
                         "name": d.name,
                         "manufacturer": d.manufacturer,
+                        "serial": d.serial,
                         "vendor": d.vendor,
                         "product": d.product,
                         "version": d.version,
@@ -413,6 +589,9 @@ impl Sdl {
                         device["padButtons"] = json!(pad_buttons);
                         device["padAxes"] = json!(pad_axes);
                         device["legacyDpad"] = json!(d.legacy_dpad);
+                    } else {
+                        device["axisUsages"] = json!(d.axis_usages);
+                        device["buttonUsages"] = json!(d.button_usages);
                     }
                     device
                 }
@@ -474,6 +653,151 @@ impl Sdl {
         }
         bytes.len()
     }
+    fn rumble(&mut self, id: i32, low: f32, high: f32) -> bool {
+        let Some(device) = self.devices.get_mut(&id) else {
+            return false;
+        };
+        if device.haptic.is_null() {
+            return false;
+        }
+        let (Some(new_effect), Some(update_effect), Some(run_effect)) = (
+            self.api.SDL_HapticNewEffect,
+            self.api.SDL_HapticUpdateEffect,
+            self.api.SDL_HapticRunEffect,
+        ) else {
+            return false;
+        };
+        let mut effect = SdlHapticEffect { storage: [0; 10] };
+        effect.leftright = SdlHapticLeftRight {
+            effect_type: SDL_HAPTIC_LEFTRIGHT,
+            length: SDL_HAPTIC_INFINITY,
+            large_magnitude: rumble_magnitude(low),
+            small_magnitude: rumble_magnitude(high),
+        };
+        unsafe {
+            if device.rumble_effect < 0 {
+                let effect_id = new_effect(device.haptic, &mut effect);
+                if effect_id < 0 {
+                    return false;
+                }
+                device.rumble_effect = effect_id;
+                run_effect(device.haptic, effect_id, 1) == 0
+            } else {
+                update_effect(device.haptic, device.rumble_effect, &mut effect) == 0
+            }
+        }
+    }
+}
+
+fn rumble_magnitude(speed: f32) -> u16 {
+    if speed > 0.0 {
+        (speed.min(1.0) * 65535.0) as u16
+    } else {
+        0
+    }
+}
+
+fn test_bit(bits: &[u8], code: usize) -> bool {
+    bits.get(code / 8)
+        .is_some_and(|byte| (byte & (1u8 << (code % 8))) != 0)
+}
+
+/// Maps Linux evdev `EV_KEY` capability bits to Unity's Linux joystick usage hints in SDL's
+/// button enumeration order (`0x120..KEY_MAX`, then `0..0x120`).
+fn key_bits_to_button_usages(bits: &[u8], expected: usize) -> Vec<i32> {
+    const BTN_JOYSTICK: usize = 0x120;
+    const BTN_LAST_HINT: usize = 0x13e;
+    const KEY_MAX: usize = 0x2ff;
+    let mut usages = Vec::with_capacity(expected);
+    for code in (BTN_JOYSTICK..KEY_MAX).chain(0..BTN_JOYSTICK) {
+        if !test_bit(bits, code) {
+            continue;
+        }
+        let hint = if usages.len() < 32 && (BTN_JOYSTICK..=BTN_LAST_HINT).contains(&code) {
+            (code - 0x11f) as i32
+        } else {
+            0
+        };
+        usages.push(hint);
+        if usages.len() == expected {
+            break;
+        }
+    }
+    usages.resize(expected, 0);
+    usages
+}
+
+/// Maps Linux evdev `EV_ABS` capability bits to Unity's Linux joystick usage hints in SDL's
+/// axis enumeration order (`0..ABS_MAX`, skipping hats `0x10..=0x17` and multitouch `0x2f..=0x3f`).
+fn abs_bits_to_axis_usages(bits: &[u8], expected: usize) -> Vec<i32> {
+    const ABS_HAT0X: usize = 0x10;
+    const ABS_HAT3Y: usize = 0x17;
+    const ABS_MT_SLOT: usize = 0x2f;
+    const ABS_MAX: usize = 0x3f;
+    let mut usages = Vec::with_capacity(expected);
+    for code in 0..ABS_MAX {
+        if (ABS_HAT0X..=ABS_HAT3Y).contains(&code) || code >= ABS_MT_SLOT {
+            continue;
+        }
+        if !test_bit(bits, code) {
+            continue;
+        }
+        let hint = if usages.len() < 32 && code <= ABS_HAT3Y {
+            (code + 1) as i32
+        } else {
+            0
+        };
+        usages.push(hint);
+        if usages.len() == expected {
+            break;
+        }
+    }
+    usages.resize(expected, 0);
+    usages
+}
+
+#[cfg(target_os = "linux")]
+fn linux_evdev_usages(path: &str, num_axes: usize, num_buttons: usize) -> (Vec<i32>, Vec<i32>) {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: std::ffi::c_ulong, ...) -> c_int;
+    }
+    // EVIOCGBIT(EV_KEY=1, 96) and EVIOCGBIT(EV_ABS=3, 8) on Linux x86_64.
+    const EVIOCGBIT_KEY: std::ffi::c_ulong = 0x8060_4521;
+    const EVIOCGBIT_ABS: std::ffi::c_ulong = 0x8008_4523;
+    if path.is_empty() {
+        return (vec![0; num_axes], vec![0; num_buttons]);
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return (vec![0; num_axes], vec![0; num_buttons]);
+    };
+    let fd = file.as_raw_fd();
+    let mut key_bits = [0u8; 96];
+    let mut abs_bits = [0u8; 8];
+    let button_usages = if unsafe { ioctl(fd, EVIOCGBIT_KEY, key_bits.as_mut_ptr()) } >= 0 {
+        key_bits_to_button_usages(&key_bits, num_buttons)
+    } else {
+        vec![0; num_buttons]
+    };
+    let axis_usages = if unsafe { ioctl(fd, EVIOCGBIT_ABS, abs_bits.as_mut_ptr()) } >= 0 {
+        abs_bits_to_axis_usages(&abs_bits, num_axes)
+    } else {
+        vec![0; num_axes]
+    };
+    (axis_usages, button_usages)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_evdev_usages(_path: &str, num_axes: usize, num_buttons: usize) -> (Vec<i32>, Vec<i32>) {
+    (vec![0; num_axes], vec![0; num_buttons])
+}
+
+/// Applies dual-motor rumble to a mapped gamepad by SDL instance id.
+pub fn rumble(family: &str, id: i32, low: f32, high: f32) -> bool {
+    match &mut *ready(family) {
+        State::Ready(sdl) => sdl.rumble(id, low, high),
+        _ => false,
+    }
 }
 
 /// The frame's snapshot: the devices attached (in SDL instance order), their joystick axes,
@@ -509,4 +833,70 @@ fn ready(family: &str) -> std::sync::MutexGuard<'static, State> {
         };
     }
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_bit(bits: &mut [u8], code: usize) {
+        bits[code / 8] |= 1u8 << (code % 8);
+    }
+
+    #[test]
+    fn rumble_magnitude_clamps_and_truncates() {
+        assert_eq!(rumble_magnitude(0.0), 0);
+        assert_eq!(rumble_magnitude(-0.5), 0);
+        assert_eq!(rumble_magnitude(f32::NAN), 0);
+        assert_eq!(rumble_magnitude(f32::NEG_INFINITY), 0);
+        assert_eq!(rumble_magnitude(0.1), 6553);
+        assert_eq!(rumble_magnitude(0.25), 16383);
+        assert_eq!(rumble_magnitude(0.3), 19660);
+        assert_eq!(rumble_magnitude(1.0), 65535);
+        assert_eq!(rumble_magnitude(1.5), 65535);
+        assert_eq!(rumble_magnitude(f32::INFINITY), 65535);
+    }
+
+    #[test]
+    fn key_bits_map_to_unity_linux_button_hints() {
+        let mut bits = [0u8; 96];
+        for code in [0x120, 0x121, 0x127, 0x130, 0x132, 0x13e, 0x13f, 0x100] {
+            set_bit(&mut bits, code);
+        }
+        assert_eq!(
+            key_bits_to_button_usages(&bits, 9),
+            vec![1, 2, 8, 17, 19, 31, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn abs_bits_skip_hats_and_multitouch_and_map_hints() {
+        let mut bits = [0u8; 8];
+        for code in [
+            0, 1, 2, 3, 4, 5, 6, 0x10, 0x11, 0x12, 0x13, 0x28, 0x2f, 0x35,
+        ] {
+            set_bit(&mut bits, code);
+        }
+        assert_eq!(
+            abs_bits_to_axis_usages(&bits, 8),
+            vec![1, 2, 3, 4, 5, 6, 7, 0]
+        );
+    }
+
+    #[test]
+    fn parse_crc_mappings_extracts_little_endian_crc_guids() {
+        let crcs = parse_crc_mappings(mappings("6000.0"));
+        // 03000000790000001100000010010000,Elecom Gamepad,crc:e86c,...
+        let elecom = [
+            0x03, 0x00, 0x6c, 0xe8, 0x79, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00, 0x10, 0x01,
+            0x00, 0x00,
+        ];
+        assert!(crcs.contains(&elecom));
+        // Non-CRC entries must not appear in crc_guids.
+        let xbox360 = [
+            0x03, 0x00, 0x00, 0x00, 0x5e, 0x04, 0x00, 0x00, 0x8e, 0x02, 0x00, 0x00, 0x10, 0x01,
+            0x00, 0x00,
+        ];
+        assert!(!crcs.contains(&xbox360));
+    }
 }

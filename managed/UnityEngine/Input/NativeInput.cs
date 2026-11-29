@@ -32,6 +32,7 @@ namespace Unbound.Runtime
         const int KeyboardFormat = 0x4B455953; // 'KEYS'
         const int MouseFormat = 0x4D4F5553; // 'MOUS'
         const int GamepadFormat = 0x47504144; // 'GPAD'
+        const int LinuxJoystickFormat = 0x4C4A4F59; // 'LJOY'
         const int DeviceRemoveEventType = 0x4452454D; // 'DREM'
         const int EventHeaderSize = 20;
         // The native keyboard state is 160 bits (the package's Key enum fits in its first 127);
@@ -48,6 +49,8 @@ namespace Unbound.Runtime
         const int KeyNameCommand = 0x4B594346; // 'KYCF'
         // Mouse.WarpCursorPosition: a Vector2 payload, the position in player window space.
         const int WarpMousePositionCommand = 0x57504D53; // 'WPMS'
+        // Gamepad dual-motor rumble: two floats (lowFrequency, highFrequency).
+        const int DualMotorRumbleCommand = 0x524D424C; // 'RMBL'
 
         /// <summary>Whether the project lets the Input System's native backends run
         /// (Player Settings' active input handling is the Input System package or both).</summary>
@@ -78,13 +81,17 @@ namespace Unbound.Runtime
 
         sealed class Pad
         {
+            internal int SdlId;
             internal int DeviceId;
+            internal bool IsGamepad;
             internal bool Reported;
             internal uint Buttons;
             internal float[] Values = new float[6];
+            internal byte[] JoystickState = Array.Empty<byte>();
+            internal byte[] JoystickEventBuffer = Array.Empty<byte>();
         }
 
-        // The SDL pads by SDL instance id.
+        // The SDL devices (mapped gamepads and, on Linux 6000.0, unmapped joysticks) by SDL instance id.
         static readonly System.Collections.Generic.Dictionary<int, Pad> s_Pads = new System.Collections.Generic.Dictionary<int, Pad>();
         static bool s_WarnedJoystick;
 
@@ -216,7 +223,7 @@ namespace Unbound.Runtime
         {
             if (!Enabled || data == IntPtr.Zero) return GenericFailure;
             if (deviceId == MouseId) return MouseCommand(code, (byte*)data, sizeInBytes);
-            if (deviceId != KeyboardId) return GenericFailure;
+            if (deviceId != KeyboardId) return GamepadCommand(deviceId, code, (byte*)data, sizeInBytes);
             // data points at the command's payload, after its 8-byte header.
             switch (code)
             {
@@ -236,6 +243,22 @@ namespace Unbound.Runtime
                 default:
                     return GenericFailure;
             }
+        }
+
+        /// <summary>Forwards dual-motor rumble commands to a mapped gamepad; tests replace it.</summary>
+        internal static Func<int, float, float, bool> RequestRumble = Gamepads.Rumble;
+
+        static long GamepadCommand(int deviceId, int code, byte* data, int sizeInBytes)
+        {
+            if (code != DualMotorRumbleCommand || sizeInBytes < 8) return GenericFailure;
+            foreach (var pad in s_Pads.Values)
+            {
+                if (pad.DeviceId != deviceId || !pad.IsGamepad || !pad.Reported) continue;
+                float low = ((float*)data)[0];
+                float high = ((float*)data)[1];
+                return RequestRumble(pad.SdlId, low, high) ? GenericSuccess : GenericFailure;
+            }
+            return GenericFailure;
         }
 
         static void EnsureKeyboardConfiguration()
@@ -344,7 +367,96 @@ namespace Unbound.Runtime
         /// serial nor capabilities.</summary>
         static string PadDescription(Gamepads.Device d) =>
             "{\"interface\":\"SDL\",\"type\":\"Gamepad\",\"product\":" + Json(d.Name) + ",\"manufacturer\":" + Json(d.Manufacturer) +
-            ",\"serial\":\"\",\"version\":\"" + d.Version.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\"}";
+            ",\"serial\":" + Json(d.Serial) + ",\"version\":\"" + d.Version.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\"}";
+
+        /// <summary>Unmapped SDL joysticks on Linux 6000.0, as the Editor reports them: the "Linux"
+        /// interface, Joystick device class, and capabilities JSON listing buttons, axes, and hats
+        /// for the package's SDL layout builder (LJOY state format).</summary>
+        internal static string JoystickDescription(Gamepads.Device d)
+        {
+            var caps = new StringBuilder();
+            caps.Append("{\"controls\":[");
+            bool first = true;
+            void Sep() { if (!first) caps.Append(','); first = false; }
+            int numButtons = d.Buttons?.Length ?? 0;
+            int numAxes = d.Axes?.Length ?? 0;
+            int numHats = d.Hats?.Length ?? 0;
+            for (int i = 0; i < numButtons; i++)
+            {
+                Sep();
+                int hint = d.ButtonUsages != null && i < d.ButtonUsages.Length ? d.ButtonUsages[i] : 0;
+                caps.Append("{\"offset\":").Append(i >> 3)
+                    .Append(",\"featureSize\":1,\"featureType\":3,\"usageHint\":").Append(hint)
+                    .Append(",\"bit\":").Append(i & 7).Append('}');
+            }
+            int offset = (((numButtons + 7) / 8) + 3) & ~3;
+            for (int i = 0; i < numAxes; i++)
+            {
+                Sep();
+                int hint = d.AxisUsages != null && i < d.AxisUsages.Length ? d.AxisUsages[i] : 0;
+                caps.Append("{\"offset\":").Append(offset)
+                    .Append(",\"featureSize\":4,\"featureType\":1,\"usageHint\":").Append(hint)
+                    .Append(",\"min\":-32768,\"max\":32767}");
+                offset += 4;
+            }
+            for (int h = 0; h < numHats; h++)
+            {
+                int xHint = h < 4 ? 12 + h : 0;
+                int yHint = h < 4 ? 13 + h : 0;
+                Sep();
+                caps.Append("{\"offset\":").Append(offset)
+                    .Append(",\"featureSize\":4,\"featureType\":4,\"usageHint\":").Append(xHint)
+                    .Append(",\"min\":-1,\"max\":1}");
+                offset += 4;
+                Sep();
+                caps.Append("{\"offset\":").Append(offset)
+                    .Append(",\"featureSize\":4,\"featureType\":4,\"usageHint\":").Append(yHint)
+                    .Append(",\"min\":-1,\"max\":1}");
+                offset += 4;
+            }
+            caps.Append("]}");
+            return "{\"interface\":\"Linux\",\"type\":\"Joystick\",\"product\":" + Json(d.Name) +
+                ",\"manufacturer\":" + Json(d.Manufacturer) +
+                ",\"serial\":" + Json(d.Serial) +
+                ",\"version\":\"" + d.Version.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                "\",\"capabilities\":" + Json(caps.ToString()) + "}";
+        }
+
+        internal static int LinuxJoystickStateSize(Gamepads.Device d)
+        {
+            int numButtons = d.Buttons?.Length ?? 0;
+            int numAxes = d.Axes?.Length ?? 0;
+            int numHats = d.Hats?.Length ?? 0;
+            int buttonBytes = (((numButtons + 7) / 8) + 3) & ~3;
+            return buttonBytes + numAxes * 4 + numHats * 8;
+        }
+
+        internal static void WriteLinuxJoystickState(Gamepads.Device d, Span<byte> state)
+        {
+            state.Clear();
+            int numButtons = d.Buttons?.Length ?? 0;
+            for (int i = 0; i < numButtons; i++)
+                if (d.Buttons[i]) state[i >> 3] |= (byte)(1 << (i & 7));
+            int offset = (((numButtons + 7) / 8) + 3) & ~3;
+            int numAxes = d.Axes?.Length ?? 0;
+            for (int i = 0; i < numAxes; i++)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(state.Slice(offset, 4), d.Axes[i]);
+                offset += 4;
+            }
+            int numHats = d.Hats?.Length ?? 0;
+            for (int h = 0; h < numHats; h++)
+            {
+                byte hat = d.Hats[h];
+                // SDL_HAT_* flags: UP=1, RIGHT=2, DOWN=4, LEFT=8.
+                int hx = ((hat & 2) != 0 ? 1 : 0) - ((hat & 8) != 0 ? 1 : 0);
+                int hy = ((hat & 4) != 0 ? 1 : 0) - ((hat & 1) != 0 ? 1 : 0);
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(state.Slice(offset, 4), hx);
+                offset += 4;
+                System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(state.Slice(offset, 4), hy);
+                offset += 4;
+            }
+        }
 
         static string Json(string s) => System.Text.Json.JsonSerializer.Serialize(s ?? "");
 
@@ -356,12 +468,12 @@ namespace Unbound.Runtime
             {
                 if (!s_Pads.TryGetValue(d.Id, out var pad) || pad.Reported) continue;
                 pad.Reported = true;
-                NativeInputSystem.NotifyDeviceDiscovered(pad.DeviceId, PadDescription(d));
+                NativeInputSystem.NotifyDeviceDiscovered(pad.DeviceId, pad.IsGamepad ? PadDescription(d) : JoystickDescription(d));
             }
         }
 
         /// <summary>A pad's arrival, removal and each change of its state.</summary>
-        static void GamepadEvents(double time)
+        internal static void GamepadEvents(double time)
         {
             foreach (int id in Gamepads.Removed)
             {
@@ -375,7 +487,19 @@ namespace Unbound.Runtime
             {
                 if (d.IsGamepad)
                 {
-                    s_Pads[d.Id] = new Pad { DeviceId = AllocateDeviceId() };
+                    s_Pads[d.Id] = new Pad { SdlId = d.Id, DeviceId = AllocateDeviceId(), IsGamepad = true };
+                }
+                else if (Compat.LinuxSdlJoystickMeasured)
+                {
+                    int stateSize = LinuxJoystickStateSize(d);
+                    s_Pads[d.Id] = new Pad
+                    {
+                        SdlId = d.Id,
+                        DeviceId = AllocateDeviceId(),
+                        IsGamepad = false,
+                        JoystickState = new byte[stateSize],
+                        JoystickEventBuffer = new byte[EventHeaderSize + 4 + stateSize],
+                    };
                 }
                 else if (!s_WarnedJoystick)
                 {
@@ -386,24 +510,75 @@ namespace Unbound.Runtime
             foreach (var d in Gamepads.Attached)
             {
                 if (!s_Pads.TryGetValue(d.Id, out var pad)) continue;
-                uint buttons = PadButtons(d.PadButtons);
-                // SDL's sticks point down for positive y, the Input System's up.
-                var a = d.PadAxes;
-                Span<float> values = stackalloc float[6];
-                values[0] = a[0] / 32768f;
-                values[1] = -(a[1] / 32768f);
-                values[2] = a[2] / 32768f;
-                values[3] = -(a[3] / 32768f);
-                values[4] = a[4] / 32768f;
-                values[5] = a[5] / 32768f;
-                bool changed = buttons != pad.Buttons;
-                for (int i = 0; i < 6; i++)
+                if (pad.IsGamepad)
                 {
-                    if (values[i] != pad.Values[i]) changed = true;
-                    pad.Values[i] = values[i];
+                    uint buttons = PadButtons(d.PadButtons);
+                    // SDL's sticks point down for positive y, the Input System's up.
+                    var a = d.PadAxes;
+                    Span<float> values = stackalloc float[6];
+                    values[0] = a[0] / 32768f;
+                    values[1] = -(a[1] / 32768f);
+                    values[2] = a[2] / 32768f;
+                    values[3] = -(a[3] / 32768f);
+                    values[4] = a[4] / 32768f;
+                    values[5] = a[5] / 32768f;
+                    bool changed = buttons != pad.Buttons;
+                    for (int i = 0; i < 6; i++)
+                    {
+                        if (values[i] != pad.Values[i]) changed = true;
+                        pad.Values[i] = values[i];
+                    }
+                    pad.Buttons = buttons;
+                    if (changed) QueueGamepadState(pad, time);
                 }
-                pad.Buttons = buttons;
-                if (changed) QueueGamepadState(pad, time);
+                else
+                {
+                    int stateSize = LinuxJoystickStateSize(d);
+                    if (stateSize <= 0) continue;
+                    if (pad.JoystickState.Length != stateSize) pad.JoystickState = new byte[stateSize];
+                    int eventSize = EventHeaderSize + 4 + stateSize;
+                    if (pad.JoystickEventBuffer.Length != eventSize) pad.JoystickEventBuffer = new byte[eventSize];
+                    var nextState = pad.JoystickEventBuffer.AsSpan(EventHeaderSize + 4, stateSize);
+                    WriteLinuxJoystickState(d, nextState);
+                    if (!nextState.SequenceEqual(pad.JoystickState))
+                    {
+                        nextState.CopyTo(pad.JoystickState);
+                        QueueJoystickState(pad, eventSize, time);
+                    }
+                }
+            }
+        }
+
+        /// <summary>Clears tracked SDL devices (tests).</summary>
+        internal static void ResetPads()
+        {
+            s_Pads.Clear();
+            s_WarnedJoystick = false;
+        }
+
+        /// <summary>Resets per-domain delivery state after a game-domain reload so the fresh
+        /// domain receives initial discovery for Mouse, Keyboard, and attached SDL devices.</summary>
+        internal static void ResetForDomainReload()
+        {
+            HasDiscoveryCallback = NativeInputSystem.onDeviceDiscovered != null;
+            s_DevicesReported = false;
+            s_KeyboardConfigurationRead = false;
+            s_KeyboardLayout = null;
+            Array.Clear(s_HostKeyNames);
+            Array.Clear(s_Keys);
+            s_MouseButtons = 0;
+            ResetWindowPointer();
+            lock (s_Lock)
+            {
+                s_PendingSize = s_PendingCount = 0;
+                s_BufferSize = s_BufferCount = 0;
+            }
+            foreach (var pad in s_Pads.Values)
+            {
+                pad.Reported = false;
+                pad.Buttons = 0;
+                Array.Clear(pad.Values);
+                Array.Clear(pad.JoystickState);
             }
         }
 
@@ -428,6 +603,16 @@ namespace Unbound.Runtime
             var values = (float*)(e + EventHeaderSize + 8);
             for (int i = 0; i < 6; i++) values[i] = pad.Values[i];
             QueueEvent((IntPtr)e);
+        }
+
+        static void QueueJoystickState(Pad pad, int size, double time)
+        {
+            fixed (byte* e = pad.JoystickEventBuffer)
+            {
+                Header(e, StateEventType, size, pad.DeviceId, time);
+                *(int*)(e + EventHeaderSize) = LinuxJoystickFormat;
+                QueueEvent((IntPtr)e);
+            }
         }
 
         static void KeyAndButtonEvents(FrameInput* input, double time)
