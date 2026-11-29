@@ -1763,10 +1763,12 @@ mod tests {
             "no stale ambisonic buffer may replay after mid-drain one-shot finishes (peak={post_peak})"
         );
 
-        // Case 4: Real-engine deferred submission (`defer_voice_submission = true`): PlayOneShot
-        // queued mid-drain before `update_suspension()` must not silence the remaining ambisonic
-        // buffer, must not enter the decoded path when buffer 0 finishes before submission, and
-        // must play once submitted.
+        // Case 4: Real-engine deferred submission (`defer_voice_submission = true`) with a
+        // straddling render period (`100` frames, crossing `dsp_frames = 1024` inside chunk
+        // `1000..1100`): PlayOneShot queued mid-drain before `update_suspension()` must not
+        // silence the remaining ambisonic buffer, must hit the buffer-boundary handoff guard
+        // (`!voices_running_now`) without entering the decoded path while unsubmitted, and must
+        // play once submitted.
         let mut m = Mixer::new(MixerConfig::default());
         m.defer_voice_submission = true;
         m.plugins = PluginRegistry::new(String::new(), "OneShotAmbi".into());
@@ -1799,8 +1801,8 @@ mod tests {
             }
         ));
         m.update_suspension();
-        let mut chunk = vec![0.0; 256 * 2];
-        m.render(&mut chunk, 2); // computes buffer 0 (0..1024), finishes main at 900
+        let mut chunk = vec![0.0; 100 * 2];
+        m.render(&mut chunk, 2); // 0..100: computes buffer 0 (0..1024), finishes main at 900
         assert!(m.command(
             10,
             &AudioSourceCommand {
@@ -1810,41 +1812,48 @@ mod tests {
                 ..Default::default()
             }
         ));
-        // Before update_suspension(), chunks 1..3 (256..1024) must keep draining frames 256..900
-        // and chunk 4 (1024..1280) must stay silent without starting the unsubmitted one-shot.
-        let mut chunk1 = vec![0.0; 256 * 2];
-        m.render(&mut chunk1, 2); // 256..512
+        // Chunks 1..8 (100..900) keep draining queued ambisonic frames; chunk 9 (900..1000) is the
+        // trailing silence of buffer 0.
+        for step in 1..9 {
+            let mut drain = vec![0.0; 100 * 2];
+            m.render(&mut drain, 2);
+            assert!(
+                drain[50 * 2] > 0.45,
+                "unsubmitted mid-drain PlayOneShot must not silence queued ambisonic frames (step={step}, sample={})",
+                drain[50 * 2]
+            );
+        }
+        let mut tail9 = vec![0.0; 100 * 2];
+        m.render(&mut tail9, 2); // 900..1000
+        assert!(tail9.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6);
+        // Straddling chunk 10 (1000..1100): drains 1000..1024 (written=48) and hits iteration 2 at
+        // the buffer-0 boundary while the deferred one-shot is still unsubmitted. Must stay silent
+        // without handing off to the decoded path (`voices_running_now == false`).
+        let mut straddle = vec![0.0; 100 * 2];
+        m.render(&mut straddle, 2);
         assert!(
-            chunk1[100 * 2] > 0.45,
-            "unsubmitted mid-drain PlayOneShot must not silence queued ambisonic frames (sample={})",
-            chunk1[100 * 2]
-        );
-        let mut chunk2 = vec![0.0; 256 * 2];
-        m.render(&mut chunk2, 2); // 512..768
-        assert!(chunk2[100 * 2] > 0.45);
-        let mut chunk3 = vec![0.0; 256 * 2];
-        m.render(&mut chunk3, 2); // 768..1024 (signal ends at 900 -> index 132)
-        assert!(chunk3[0] > 0.45);
-        assert!(chunk3[200 * 2].abs() < 1e-6);
-        let mut chunk4 = vec![0.0; 256 * 2];
-        m.render(&mut chunk4, 2); // 1024..1280: buffer 0 drained, one-shot still unsubmitted
-        assert!(
-            chunk4.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6,
-            "unsubmitted PlayOneShot must stay silent after buffer 0 finishes draining"
+            straddle.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6,
+            "unsubmitted PlayOneShot must stay silent across straddling buffer 0 boundary"
         );
         m.update_suspension();
-        let mut chunk5 = vec![0.0; 256 * 2];
-        m.render(&mut chunk5, 2);
-        let oneshot_peak = chunk5.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        let mut after_submit = vec![0.0; 100 * 2];
+        m.render(&mut after_submit, 2); // 1100..1200
+        let oneshot_peak = after_submit.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
         assert!(
             oneshot_peak > 0.1,
             "deferred PlayOneShot must play once submitted (peak={oneshot_peak})"
         );
 
         // Case 5: Mid-drain Pause()/UnPause() with `!has_voices` AND an attached component filter
-        // (`chain_tail` active) on both ambisonic-only (`has_spat = false`) and spatialized
-        // (`has_spat = true`) sources must output silence while paused, preserve the queued
-        // buffer, and resume the remaining non-zero samples immediately on UnPause().
+        // (`chain_tail` active) on:
+        // (a) ambisonic-only (`has_spat = false`) and spatialized (`has_spat = true`) sources
+        //     paused for 10 chunks (> 2 * dsp_frames) — must stay silent while paused, shift
+        //     `chain_tail` so resuming does not truncate remaining buffer 0 frames, and drain all
+        //     remaining frames (256..1024) on UnPause();
+        // (b) spatialized source paused right at the buffer 0 boundary (`t0 = 1024`,
+        //     `has_queued == false, tail == true`) — must stay silent while paused and resume tail;
+        // (c) spatialized source with BOTH `OnAudioFilterRead` (`filter == true`) and
+        //     `AudioEchoFilter` — must stay silent and fire zero script filter callbacks while paused.
         unsafe extern "C" fn get_spat_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
             static mut DEF: UnityAudioEffectDefinition =
                 unsafe { std::mem::zeroed::<UnityAudioEffectDefinition>() };
@@ -1929,8 +1938,8 @@ mod tests {
             m.update_suspension();
             let mut c0 = vec![0.0; 256 * 2];
             m.render(&mut c0, 2); // finishes main at 900, sets chain_tail, leaves 256..1024 queued
-            // Now has_voices == false, tail == true, has_queued == true. Pause() must silence all
-            // output (neither draining filtered nor running component tail on silence).
+            // Pause for 10 chunks (2560 frames > 2 * dsp_frames = 2048): must stay silent and must
+            // advance chain_tail so UnPause() does not wipe the remaining queued buffer.
             assert!(m.command(
                 10,
                 &AudioSourceCommand {
@@ -1938,7 +1947,7 @@ mod tests {
                     ..Default::default()
                 }
             ));
-            for step in 0..2 {
+            for step in 0..10 {
                 let mut paused = vec![0.0; 256 * 2];
                 m.render(&mut paused, 2);
                 let peak = paused.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
@@ -1947,8 +1956,163 @@ mod tests {
                     "Pause() mid-drain with component filter must silence output (spatialized={spatialized}, step={step}, peak={peak})"
                 );
             }
-            // UnPause() must immediately resume the preserved queued samples (echo appears at
-            // frame 480 inside buffer 0, i.e. offset 224 of the first chunk after UnPause).
+            // UnPause() must drain all three remaining chunks of buffer 0 (256..512, 512..768,
+            // 768..1024) without truncating frames 512..900.
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::UNPAUSE,
+                    ..Default::default()
+                }
+            ));
+            for step in 0..3 {
+                let mut resumed = vec![0.0; 256 * 2];
+                m.render(&mut resumed, 2);
+                let resumed_peak = resumed.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                assert!(
+                    resumed_peak > 0.1,
+                    "UnPause() after long pause must not truncate queued buffer (spatialized={spatialized}, step={step}, peak={resumed_peak})"
+                );
+            }
+        }
+
+        // Case 5b: Spatialized source paused at exact buffer 0 boundary (t0 = 1024,
+        // has_queued == false, tail == true): must stay silent while paused and resume tail.
+        {
+            let mut m = Mixer::new(MixerConfig::default());
+            m.defer_voice_submission = true;
+            m.plugins = PluginRegistry::new("OneShotSpat".into(), String::new());
+            assert_eq!(
+                unsafe { m.register_audio_plugin(get_spat_defs as *const c_void) },
+                1
+            );
+            m.add_clip(1, Clip::new(1, 48000, vec![0.5; 900]));
+            m.update_source(
+                10,
+                SourceParams {
+                    clip: 1,
+                    volume: 1.0,
+                    spatial_blend: 1.0,
+                    flags: source_flags::SPATIAL_STEREO
+                        | source_flags::SPATIALIZE
+                        | source_flags::COMPONENT_FILTER_TAIL,
+                    filters: vec![make_echo()],
+                    ..Default::default()
+                },
+            );
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                }
+            ));
+            m.update_suspension();
+            for _ in 0..4 {
+                let mut b = vec![0.0; 256 * 2];
+                m.render(&mut b, 2); // 0..1024: drains buffer 0 completely (has_queued == false, tail == true)
+            }
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PAUSE,
+                    ..Default::default()
+                }
+            ));
+            for step in 0..4 {
+                let mut paused = vec![0.0; 256 * 2];
+                m.render(&mut paused, 2);
+                let peak = paused.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                assert!(
+                    peak < 1e-6,
+                    "Pause() at buffer boundary during tail must silence output (step={step}, peak={peak})"
+                );
+            }
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::UNPAUSE,
+                    ..Default::default()
+                }
+            ));
+            let mut resumed_tail = vec![0.0; 256 * 2];
+            m.render(&mut resumed_tail, 2);
+            let tail_peak = resumed_tail.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+            assert!(
+                tail_peak > 0.05,
+                "UnPause() after boundary pause must resume echo tail (peak={tail_peak})"
+            );
+        }
+
+        // Case 5c: Spatialized source with BOTH OnAudioFilterRead (`filter == true`) and
+        // AudioEchoFilter (`tail == true`) paused at t0 = 256: must stay silent and invoke zero
+        // script filter callbacks while paused.
+        {
+            use std::cell::Cell;
+            thread_local! {
+                static SPAT_FILTER_CALLS: Cell<usize> = const { Cell::new(0) };
+            }
+            extern "C" fn count_filter(kind: i32, _: u64, _: *mut f32, _: i32, _: i32, _: i64) {
+                if kind == crate::audio::protocol::callback::SOURCE_FILTER {
+                    SPAT_FILTER_CALLS.with(|c| c.set(c.get() + 1));
+                }
+            }
+            SPAT_FILTER_CALLS.with(|c| c.set(0));
+            let mut m = Mixer::new(MixerConfig::default());
+            m.defer_voice_submission = true;
+            m.set_callback(Some(count_filter));
+            m.plugins = PluginRegistry::new("OneShotSpat".into(), String::new());
+            assert_eq!(
+                unsafe { m.register_audio_plugin(get_spat_defs as *const c_void) },
+                1
+            );
+            m.add_clip(1, Clip::new(1, 48000, vec![0.5; 900]));
+            m.update_source(
+                10,
+                SourceParams {
+                    clip: 1,
+                    volume: 1.0,
+                    spatial_blend: 1.0,
+                    flags: source_flags::SPATIAL_STEREO
+                        | source_flags::SPATIALIZE
+                        | source_flags::FILTER
+                        | source_flags::COMPONENT_FILTER_TAIL,
+                    filters: vec![make_echo()],
+                    ..Default::default()
+                },
+            );
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                }
+            ));
+            m.update_suspension();
+            let mut c0 = vec![0.0; 256 * 2];
+            m.render(&mut c0, 2); // computes buffer 0 (1 callback), finishes main at 900
+            assert_eq!(SPAT_FILTER_CALLS.with(Cell::get), 1);
+            assert!(m.command(
+                10,
+                &AudioSourceCommand {
+                    kind: command::PAUSE,
+                    ..Default::default()
+                }
+            ));
+            for step in 0..4 {
+                let mut paused = vec![0.0; 256 * 2];
+                m.render(&mut paused, 2);
+                let peak = paused.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                assert!(
+                    peak < 1e-6,
+                    "Pause() on spatialized+script-filter source must silence output (step={step}, peak={peak})"
+                );
+            }
+            assert_eq!(
+                SPAT_FILTER_CALLS.with(Cell::get),
+                1,
+                "Pause() on spatialized+script-filter source must not invoke OnAudioFilterRead while paused"
+            );
             assert!(m.command(
                 10,
                 &AudioSourceCommand {
@@ -1957,17 +2121,18 @@ mod tests {
                 }
             ));
             let mut resumed = vec![0.0; 256 * 2];
-            m.render(&mut resumed, 2); // drains queued frames 256..512 (echo starts at 480 -> idx 224)
-            let resumed_peak = resumed.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+            m.render(&mut resumed, 2);
             assert!(
-                resumed_peak > 0.1,
-                "UnPause() must resume preserved queued buffer (spatialized={spatialized}, peak={resumed_peak})"
+                resumed.iter().fold(0.0f32, |a, &b| a.max(b.abs())) > 0.1,
+                "UnPause() on spatialized+script-filter source must resume queued audio"
             );
         }
 
         // Case 6: Spatialized source (`has_spat = true`, no component filter) with deferred
-        // `PlayOneShot` crossing buffer 0 boundary before `update_suspension()` must clear the
-        // finished buffer cleanly without running a silent spatializer refill (`!voices_running_now`).
+        // `PlayOneShot` rendered at a straddling period (`100` frames, crossing `1024` inside
+        // chunk `1000..1100`): iteration 2 at `filtered_offset == 2048` directly executes the
+        // `!voices_running_now` guard, clearing the finished buffer without refilling a silent
+        // 1024-frame spatializer buffer so the one-shot plays immediately after submission.
         let mut m = Mixer::new(MixerConfig::default());
         m.defer_voice_submission = true;
         m.plugins = PluginRegistry::new("OneShotSpat".into(), String::new());
@@ -1995,8 +2160,8 @@ mod tests {
             }
         ));
         m.update_suspension();
-        let mut b0 = vec![0.0; 256 * 2];
-        m.render(&mut b0, 2); // 0..256, finishes main at 900
+        let mut b0 = vec![0.0; 100 * 2];
+        m.render(&mut b0, 2); // 0..100, finishes main at 900
         assert!(m.command(
             10,
             &AudioSourceCommand {
@@ -2006,21 +2171,21 @@ mod tests {
                 ..Default::default()
             }
         ));
-        for _ in 0..3 {
-            let mut drain = vec![0.0; 256 * 2];
-            m.render(&mut drain, 2); // 256..1024
+        for _ in 0..9 {
+            let mut drain = vec![0.0; 100 * 2];
+            m.render(&mut drain, 2); // 100..1000
         }
-        // Buffer 0 is now exhausted while the deferred one-shot is still unsubmitted: chunk 4
-        // (1024..1280) must be silent and must not refill a silent spatializer buffer.
-        let mut boundary = vec![0.0; 256 * 2];
-        m.render(&mut boundary, 2);
+        // Straddling chunk 10 (1000..1100): drains 1000..1024 (written=48) and hits iteration 2 at
+        // filtered_offset == 2048 with voices_live == true && voices_running_now == false.
+        let mut straddle = vec![0.0; 100 * 2];
+        m.render(&mut straddle, 2);
         assert!(
-            boundary.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6,
-            "unsubmitted spatialized PlayOneShot must stay silent across buffer 0 boundary"
+            straddle.iter().fold(0.0f32, |a, &b| a.max(b.abs())) < 1e-6,
+            "unsubmitted spatialized PlayOneShot must stay silent across straddling buffer 0 boundary"
         );
         m.update_suspension();
-        let mut after = vec![0.0; 256 * 2];
-        m.render(&mut after, 2);
+        let mut after = vec![0.0; 100 * 2];
+        m.render(&mut after, 2); // 1100..1200: would be 0.0 if iteration 2 had refilled a silent buffer
         assert!(
             after.iter().fold(0.0f32, |a, &b| a.max(b.abs())) > 0.1,
             "deferred spatialized PlayOneShot must play immediately once submitted"
