@@ -2146,7 +2146,8 @@ namespace Unbound.Runtime
                 // loaded document takes the new import's (clones made after show the new content).
                 if (pair.Value.GetType() == typeof(UnityEngine.UIElements.VisualTreeAsset))
                     Unbound.UIElements.UxmlImporter.Adopt((UnityEngine.UIElements.VisualTreeAsset)pair.Value, (UnityEngine.UIElements.VisualTreeAsset)pair.Key, path, changed);
-                else if (pair.Value.GetType() == typeof(UnityEngine.UIElements.StyleSheet) || pair.Value.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet))
+                else if (Compat.UiToolkitScriptedImportersMeasured
+                    && (pair.Value.GetType() == typeof(UnityEngine.UIElements.StyleSheet) || pair.Value.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet)))
                     Unbound.UIElements.UssImporter.Adopt((UnityEngine.UIElements.StyleSheet)pair.Value, (UnityEngine.UIElements.StyleSheet)pair.Key, path, changed);
                 else if (pair.Value is ScriptableObject) copier.CopyScriptObject(pair.Key, pair.Value);
                 // As a material unloaded reads its file again (it draws the new values).
@@ -2219,8 +2220,7 @@ namespace Unbound.Runtime
         internal static bool TakesContentInPlace(Object o) =>
             (o is ScriptableObject && o.GetType().Assembly != typeof(Object).Assembly)
             || o.GetType() == typeof(UnityEngine.UIElements.VisualTreeAsset)
-            || o.GetType() == typeof(UnityEngine.UIElements.StyleSheet)
-            || o.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet)
+            || (Compat.UiToolkitScriptedImportersMeasured && (o.GetType() == typeof(UnityEngine.UIElements.StyleSheet) || o.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet)))
             || (o is TextAsset && o is not UnityEditor.MonoScript)
             || o.GetType() == typeof(Material)
             || (o.GetType() == typeof(Texture2D) && ((Texture2D)o).IsImported)

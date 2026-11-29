@@ -13,6 +13,7 @@
     "managed/UnityEngine/Runtime/GameDomain.cs",
     "managed/UnityEngine/Runtime/Loading.cs",
     "managed/UnityEngine/UIElements/Assets/UiAssets.cs",
+    "managed/UnityEngine/UIElements/StyleSheets/StyleSheet.cs",
     "managed/UnityEngine/UIElements/StyleSheets/UssParser.cs"
   ]
 }

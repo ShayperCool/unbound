@@ -22,8 +22,16 @@ Measures Unity's built-in UI Toolkit `ScriptedImporter` classes (`StyleSheetImpo
   with a project `ScriptedImporter` without `importerOverride:`): `WrongDefault.uss` keeps its
   `.meta` on open and gets `StyleSheetImporter`'s section on `SetLabels`; `WrongScripted.uss` is
   rewritten to `StyleSheetImporter`'s section on project open.
-* **Importer overrides on `.uss`** (`OverrideStyle.uss` with `UssOverrideImporter` declaring
-  `overrideFileExtensions: ["uss"]`): `GetAvailableImporters` lists `[StyleSheetImporter, UssOverrideImporter]`;
-  `SetImporterOverride<UssOverrideImporter>` switches the asset and `.meta` section to
-  `UssOverrideImporter`, and `ClearImporterOverride` restores `StyleSheetImporter` and its `.meta`
-  section.
+* **Importer overrides on `.uss`** (`OverrideStyle.uss` with `ScriptedImporter:`, `GuidOvrStyle.uss`
+  with GUID-only `.meta`, `DefaultOvrStyle.uss` with `DefaultImporter:`, and `UssOverrideImporter`
+  declaring `overrideFileExtensions: ["uss"]`): `GetAvailableImporters` lists
+  `[StyleSheetImporter, UssOverrideImporter]`; `SetImporterOverride<UssOverrideImporter>` switches
+  the asset and writes `UssOverrideImporter`'s `.meta` section in all three starting states, and
+  `ClearImporterOverride` restores `StyleSheetImporter` and its `.meta` section.
+* **Special default-imported folder** (`Assets/StreamingAssets/StreamStyle.uss`): imports as
+  `DefaultAsset` with `AssetImporter` (`DefaultImporter:` preserved on `SetLabels`), while
+  `GetDefaultImporter` / `GetAvailableImporters` still report the extension's `StyleSheetImporter`
+  and override candidate.
+* **In-place reimport** (`ReloadStyle.uss`, `ReloadTheme.tss`): modifying a loaded `.uss` or `.tss`
+  on disk and calling `AssetDatabase.ImportAsset(..., ForceUpdate)` updates the loaded `StyleSheet` /
+  `ThemeStyleSheet` in place (same instance ID, equality preserved, warnings cleared).

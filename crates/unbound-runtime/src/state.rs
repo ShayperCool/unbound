@@ -269,18 +269,30 @@ impl RuntimeState {
             );
             let importer = match request.main {
                 Some(main) => unbound_assets::new_meta::NewImporter::NativeFormat { main },
-                None => unbound_assets::new_meta::importer_for(&file, file.is_dir())
-                    .or_else(|| {
-                        (!file.is_dir())
-                            .then(|| project_new_importer(&file))
-                            .flatten()
-                    })
+                None => {
+                    let rejected_uitk = !file.is_dir() && is_rejected_uitk(self, &file);
+                    let special_default = !file.is_dir()
+                        && unbound_project::assetdb::is_special_default_imported_folder(
+                            &request.path,
+                        );
+                    if special_default {
+                        Some(unbound_assets::new_meta::NewImporter::Default)
+                    } else if rejected_uitk {
+                        None
+                    } else {
+                        unbound_assets::new_meta::importer_for(&file, file.is_dir()).or_else(|| {
+                            (!file.is_dir())
+                                .then(|| project_new_importer(&file))
+                                .flatten()
+                        })
+                    }
                     .with_context(|| {
                         format!(
                             "Unbound does not know the .meta file the Editor writes for {} yet",
                             request.path
                         )
-                    })?,
+                    })?
+                }
             };
             own_section = matches!(
                 importer,
@@ -2429,7 +2441,13 @@ fn effective_kind(
         .flatten();
     match importer {
         Some(importer) => ("scripted", Some(importer)),
-        None => (listed_kind(asset), None),
+        None => {
+            if !asset.is_folder && is_rejected_uitk(s, &asset.file) {
+                ("unknown", None)
+            } else {
+                (listed_kind(asset), None)
+            }
+        }
     }
 }
 
@@ -2677,7 +2695,11 @@ fn new_importer_of(
 /// section replaced by that ScriptedImporter's with its defaults (its script alone); a project
 /// ScriptedImporter's section left out where none imports the file (the extension's importer then
 /// reads its defaults).
-fn with_effective_importer(meta: &mut unbound_yaml::Value, effective: Option<(String, i64)>) {
+fn with_effective_importer(
+    meta: &mut unbound_yaml::Value,
+    effective: Option<(String, i64)>,
+    drop_builtin_uitk: bool,
+) {
     let Some(map) = meta.as_map_mut() else { return };
     let named = map.get("ScriptedImporter").and_then(|section| {
         let script = section.get("script")?;
@@ -2715,19 +2737,44 @@ fn with_effective_importer(meta: &mut unbound_yaml::Value, effective: Option<(St
             }
         }
         None => {
-            if named.is_some_and(|(guid, _)| guid != unbound_assets::meta::BUILTIN_SCRIPT_GUID) {
+            if named.is_some_and(|(guid, file_id)| {
+                guid != unbound_assets::meta::BUILTIN_SCRIPT_GUID
+                    || (drop_builtin_uitk && matches!(file_id, 12385 | 12388 | 13804))
+            }) {
                 map.remove("ScriptedImporter");
             }
         }
     }
 }
 
+/// Whether `file` has a built-in UI Toolkit extension (`.uss`, `.tss`, `.uxml`) that was rejected
+/// because a project `ScriptedImporter` also declared the same extension.
+fn is_rejected_uitk(s: &RuntimeState, file: &Path) -> bool {
+    let Some(ext) = file.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let ext = ext.to_ascii_lowercase();
+    unbound_assets::new_meta::builtin_uitk_importer(&ext).is_some()
+        && s.scripted_extensions
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| r.rejected.contains(&ext))
+}
+
 /// Built-in UI Toolkit ScriptedImporter script `(guid, file_id)` for `.uss`, `.tss`, `.uxml`
 /// assets on measured release families (Unity 6000.0: `tests/projects/importerpick`,
-/// `tests/projects/scenesave` `label-metas`, `tests/projects/uitkimporters`), unless the extension
-/// was rejected by a duplicate declaration.
-fn builtin_uitk_scripted_importer(s: &RuntimeState, file: &Path) -> Option<(String, i64)> {
-    if !s.new_meta_measured {
+/// `tests/projects/scenesave` `label-metas`, `tests/projects/uitkimporters`), unless the file
+/// lives in a special default-imported folder (`StreamingAssets`, `WebGLTemplates`,
+/// `WebPlayerTemplates`) or the extension was rejected by a duplicate declaration.
+fn builtin_uitk_scripted_importer(
+    s: &RuntimeState,
+    asset_path: &str,
+    file: &Path,
+) -> Option<(String, i64)> {
+    if !s.new_meta_measured
+        || unbound_project::assetdb::is_special_default_imported_folder(asset_path)
+    {
         return None;
     }
     let ext = file.extension()?.to_str()?.to_ascii_lowercase();
@@ -2736,7 +2783,10 @@ fn builtin_uitk_scripted_importer(s: &RuntimeState, file: &Path) -> Option<(Stri
     if registry.as_ref().is_some_and(|r| r.rejected.contains(&ext)) {
         return None;
     }
-    Some((unbound_assets::meta::BUILTIN_SCRIPT_GUID.to_string(), file_id))
+    Some((
+        unbound_assets::meta::BUILTIN_SCRIPT_GUID.to_string(),
+        file_id,
+    ))
 }
 
 /// The project's ScriptedImporters by their extensions, from the editor domain
@@ -2804,12 +2854,14 @@ fn set_scripted_importers(request: &str) -> Result<String> {
             };
             let ext = ext.to_ascii_lowercase();
             let declared = registry.defaults.get(&ext).cloned().or_else(|| {
-                (s.new_meta_measured && !registry.rejected.contains(&ext))
-                    .then(|| {
-                        unbound_assets::new_meta::builtin_uitk_importer(&ext)
-                            .map(|id| (unbound_assets::meta::BUILTIN_SCRIPT_GUID.to_string(), id))
-                    })
-                    .flatten()
+                (s.new_meta_measured
+                    && !registry.rejected.contains(&ext)
+                    && !unbound_project::assetdb::is_special_default_imported_folder(&asset.path))
+                .then(|| {
+                    unbound_assets::new_meta::builtin_uitk_importer(&ext)
+                        .map(|id| (unbound_assets::meta::BUILTIN_SCRIPT_GUID.to_string(), id))
+                })
+                .flatten()
             });
             let Some(declared) = declared else {
                 continue;
@@ -2893,8 +2945,8 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
     }
     if !asset.is_folder {
         let effective = effective_scripted_importer(s, &asset.file)
-            .or_else(|| builtin_uitk_scripted_importer(s, &asset.file));
-        with_effective_importer(&mut meta, effective);
+            .or_else(|| builtin_uitk_scripted_importer(s, &asset.path, &asset.file));
+        with_effective_importer(&mut meta, effective, is_rejected_uitk(s, &asset.file));
     }
     // The maps of SpeedTree 9 trees: the settings the trees give them, which the Editor saves into
     // their .meta files (the texture import reads the same).
@@ -3046,7 +3098,14 @@ fn label_meta_section(request: &str) -> Result<String> {
     let db = s.db();
     let section = db
         .by_path(&path)
-        .filter(|_| s.new_meta_measured)
+        .filter(|asset| {
+            s.new_meta_measured
+                && (asset.is_folder
+                    || (!is_rejected_uitk(s, &asset.file)
+                        && !unbound_project::assetdb::is_special_default_imported_folder(
+                            &asset.path,
+                        )))
+        })
         .and_then(|asset| {
             label_section_of(
                 &asset.file,
@@ -4610,6 +4669,7 @@ mod tests {
         super::with_effective_importer(
             &mut guid_only,
             Some((unbound_assets::meta::BUILTIN_SCRIPT_GUID.into(), 12385)),
+            false,
         );
         let uss_script = guid_only
             .get("ScriptedImporter")
@@ -4618,6 +4678,19 @@ mod tests {
             .unwrap();
         assert_eq!(uss_script.get("fileID").unwrap().as_str(), Some("12385"));
         assert_eq!(uss_script.get("type").unwrap().as_str(), Some("0"));
+
+        // Rejected built-in UI Toolkit extension drops its ScriptedImporter section when effective is None.
+        let mut rejected_uss = guid_only.clone();
+        super::with_effective_importer(&mut rejected_uss, None, true);
+        assert!(rejected_uss.get("ScriptedImporter").is_none());
+
+        // Non-rejected built-in ScriptedImporter (e.g. SpeedTree9Importer 12405) is preserved.
+        let mut st9 = unbound_yaml::parse_value(
+            "fileFormatVersion: 2\nguid: 1\nScriptedImporter:\n  script: {fileID: 12405, guid: 0000000000000000e000000000000000, type: 0}\n",
+        )
+        .unwrap();
+        super::with_effective_importer(&mut st9, None, true);
+        assert!(st9.get("ScriptedImporter").is_some());
     }
 
     /// The importer settings read for a file are its importer's: a section naming another
@@ -4628,7 +4701,7 @@ mod tests {
         let meta = |text: &str| unbound_yaml::parse_value(text).unwrap();
         let other = "fileFormatVersion: 2\nguid: 1\nScriptedImporter:\n  script: {fileID: 11500000, guid: bbbb, type: 3}\n  setting: 7\n";
         let mut read = meta(other);
-        super::with_effective_importer(&mut read, Some(("aaaa".into(), 11500000)));
+        super::with_effective_importer(&mut read, Some(("aaaa".into(), 11500000)), false);
         let section = read.get("ScriptedImporter").unwrap();
         assert_eq!(
             section
@@ -4639,7 +4712,7 @@ mod tests {
         );
         assert!(section.get("setting").is_none());
         let mut own = meta(other);
-        super::with_effective_importer(&mut own, Some(("BBBB".into(), 11500000)));
+        super::with_effective_importer(&mut own, Some(("BBBB".into(), 11500000)), false);
         assert_eq!(
             own.get("ScriptedImporter")
                 .and_then(|s| s.get("setting"))
@@ -4647,16 +4720,16 @@ mod tests {
             Some("7")
         );
         let mut native = meta("fileFormatVersion: 2\nguid: 1\nDefaultImporter:\n  userData: \n");
-        super::with_effective_importer(&mut native, Some(("aaaa".into(), 11500000)));
+        super::with_effective_importer(&mut native, Some(("aaaa".into(), 11500000)), false);
         assert!(
             native.get("DefaultImporter").is_none() && native.get("ScriptedImporter").is_some()
         );
         let mut none = meta(other);
-        super::with_effective_importer(&mut none, None);
+        super::with_effective_importer(&mut none, None, false);
         assert!(none.get("ScriptedImporter").is_none());
         let builtin = "fileFormatVersion: 2\nguid: 1\nScriptedImporter:\n  script: {fileID: 12405, guid: 0000000000000000e000000000000000, type: 0}\n";
         let mut tree = meta(builtin);
-        super::with_effective_importer(&mut tree, None);
+        super::with_effective_importer(&mut tree, None, false);
         assert!(tree.get("ScriptedImporter").is_some());
     }
 

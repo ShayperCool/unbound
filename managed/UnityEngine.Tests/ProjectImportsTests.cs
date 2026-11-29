@@ -237,8 +237,8 @@ namespace UnityEngine.Tests
             {
                 Assert.True(AssetDatabaseRuntime.TakesContentInPlace(game));
                 Assert.False(AssetDatabaseRuntime.TakesContentInPlace(engine));
-                Assert.True(AssetDatabaseRuntime.TakesContentInPlace(sheet));
-                Assert.True(AssetDatabaseRuntime.TakesContentInPlace(theme));
+                Assert.Equal(Compat.UiToolkitScriptedImportersMeasured, AssetDatabaseRuntime.TakesContentInPlace(sheet));
+                Assert.Equal(Compat.UiToolkitScriptedImportersMeasured, AssetDatabaseRuntime.TakesContentInPlace(theme));
                 Assert.True(AssetDatabaseRuntime.TakesContentInPlace(document));
                 Assert.False(AssetDatabaseRuntime.TakesContentInPlace(texture));
                 Assert.True(AssetDatabaseRuntime.TakesContentInPlace(material));

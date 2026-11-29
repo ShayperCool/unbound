@@ -497,6 +497,9 @@ namespace Unbound.Runtime
         internal static void SetNativeDeclared(IEnumerable<string> extensions) =>
             s_NativeDeclared = new HashSet<string>(extensions, StringComparer.Ordinal);
 
+        internal static void SetRejected(IEnumerable<string> extensions) =>
+            s_Rejected = new HashSet<string>(extensions, StringComparer.Ordinal);
+
         static string ExtensionOf(string path) => System.IO.Path.GetExtension(path ?? "").TrimStart('.').ToLowerInvariant();
 
         /// <summary>The ScriptedImporter class declared for a path's extension (a project importer,
@@ -799,7 +802,8 @@ namespace Unbound.Runtime
             if (overridden || !Compat.ScriptedImporterSelectionMeasured) return true;
             if (type?.GetCustomAttributes(typeof(ScriptedImporterAttribute), false) is not { Length: > 0 } attributes) return true;
             var extension = System.IO.Path.GetExtension(path ?? "").TrimStart('.');
-            if (s_NativeDeclared.Contains(extension.ToLowerInvariant())) return false;
+            var lower = extension.ToLowerInvariant();
+            if (s_NativeDeclared.Contains(lower) || s_Rejected.Contains(lower)) return false;
             foreach (var declared in ((ScriptedImporterAttribute)attributes[0]).fileExtensions ?? Array.Empty<string>())
                 if (string.Equals(declared?.Trim('.'), extension, StringComparison.OrdinalIgnoreCase)) return true;
             return false;

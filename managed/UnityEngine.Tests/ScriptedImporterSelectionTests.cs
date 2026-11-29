@@ -10,6 +10,7 @@ namespace UnityEngine.Tests
     /// imports, or when the .meta sets an importer override; else the extension's own. The attribute's
     /// constructors are Unity's (Modules/AssetPipelineEditor/Public/ScriptedImporter.cs).
     /// </summary>
+    [Collection("EditorState")]
     public sealed class ScriptedImporterSelectionTests
     {
         [ScriptedImporter(1, "gen")]
@@ -158,12 +159,12 @@ namespace UnityEngine.Tests
             var themeType = typeof(UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter);
             var viewType = typeof(UnityEditor.UIElements.UIElementsViewImporter);
 
-            Assert.Equal(styleType, EngineScripts.Resolve(builtinGuid, 12385));
-            Assert.Equal(themeType, EngineScripts.Resolve(builtinGuid, 12388));
-            Assert.Equal(viewType, EngineScripts.Resolve(builtinGuid, 13804));
-
             using (TestRelease.Pin(TestRelease.Measured))
             {
+                Assert.Equal(styleType, EngineScripts.Resolve(builtinGuid, 12385));
+                Assert.Equal(themeType, EngineScripts.Resolve(builtinGuid, 12388));
+                Assert.Equal(viewType, EngineScripts.Resolve(builtinGuid, 13804));
+
                 Assert.Equal((builtinGuid, 12385L, 0), ScriptedImports.ScriptOf(styleType));
                 Assert.Equal((builtinGuid, 12388L, 0), ScriptedImports.ScriptOf(themeType));
                 Assert.Equal((builtinGuid, 13804L, 0), ScriptedImports.ScriptOf(viewType));
@@ -185,9 +186,12 @@ namespace UnityEngine.Tests
                 Assert.DoesNotContain("disableValidation", uxmlSection);
             }
 
-            // Unmeasured release family does not expose the 6000.0 UI Toolkit ScriptedImporter selection.
+            // Unmeasured release family does not expose the 6000.0 UI Toolkit ScriptedImporter resolution or selection.
             using (TestRelease.Pin(TestRelease.Unmeasured))
             {
+                Assert.Null(EngineScripts.Resolve(builtinGuid, 12385));
+                Assert.Null(EngineScripts.Resolve(builtinGuid, 12388));
+                Assert.Null(EngineScripts.Resolve(builtinGuid, 13804));
                 Assert.Null(ScriptedImports.ForExtension("Assets/Data/Style.uss"));
                 Assert.Null(ScriptedImports.ScriptOf(styleType));
             }
@@ -207,8 +211,8 @@ namespace UnityEngine.Tests
             if (data == null) return;
 
             var warnings = new System.Collections.Generic.List<string>();
-            Application.LogCallback onLog = (msg, _, type) => { if (type == LogType.Warning) warnings.Add(msg); };
-            Application.logMessageReceived += onLog;
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new WarningCapture(warnings);
             try
             {
                 UnityEditor.UnityInstallInfo.DataPath = data;
@@ -224,27 +228,60 @@ namespace UnityEngine.Tests
                 new Unbound.UIElements.UssImporter("Assets/Test.uss") { validate = false }.Import(sheet2, ".a { width: bogus; }\n");
                 Assert.Empty(warnings);
 
-                // In-place adoption replaces rules/tables and preserves default-stylesheet state.
-                sheet1.isDefaultStyleSheet = true;
-                var sheet3 = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
-                new Unbound.UIElements.UssImporter("Assets/Test.uss").Import(sheet3, ".b { width: 42px; }\n");
-                int expectedHash = sheet3.contentHash;
-                Assert.NotEqual(0, expectedHash);
-                Unbound.UIElements.UssImporter.Adopt(sheet1, sheet3, "Assets/Test.uss", changed: false);
-                Assert.True(sheet1.isDefaultStyleSheet);
-                Assert.Equal(expectedHash, sheet1.contentHash);
-                Assert.False(sheet1.importedWithWarnings);
-                Assert.Single(sheet1.rules);
-                Assert.Equal("width", sheet1.rules[0].properties[0].name);
                 Object.DestroyImmediate(sheet1);
                 Object.DestroyImmediate(sheet2);
-                Object.DestroyImmediate(sheet3);
             }
             finally
             {
-                Application.logMessageReceived -= onLog;
+                Debug.unityLogger.logHandler = prevHandler;
                 UnityEditor.UnityInstallInfo.DataPath = prevData;
                 UnityEngine.UIElements.StyleSheets.UssValidation.Reset();
+            }
+        }
+
+        [Fact]
+        public void UssImporterAdoptReplacesContentAndPreservesDefaultFlag()
+        {
+            var imported = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            imported.isDefaultStyleSheet = true;
+            var kept = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var copy = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            try
+            {
+                new Unbound.UIElements.UssImporter("Assets/Test.uss").Import(kept, ".a { width: 10px; }\n");
+                kept.isDefaultStyleSheet = true;
+
+                // Flattening a fresh non-default copy that @imports a default sheet must not clear the imported sheet's default flag.
+                new Unbound.UIElements.UssImporter("Assets/Test.uss") { resolveImport = _ => imported }
+                    .Import(copy, "@import \"Base.uss\";\n.b { width: 42px; }\n");
+                Assert.True(imported.isDefaultStyleSheet);
+                int expectedHash = copy.contentHash;
+                Assert.NotEqual(0, expectedHash);
+
+                Unbound.UIElements.UssImporter.Adopt(kept, copy, "Assets/Test.uss", changed: false);
+                Assert.True(kept.isDefaultStyleSheet);
+                Assert.True(imported.isDefaultStyleSheet);
+                Assert.Equal(expectedHash, kept.contentHash);
+                Assert.Single(kept.rules);
+                Assert.Equal("width", kept.rules[0].properties[0].name);
+            }
+            finally
+            {
+                Object.DestroyImmediate(imported);
+                Object.DestroyImmediate(kept);
+                Object.DestroyImmediate(copy);
+            }
+        }
+
+        sealed class WarningCapture : ILogHandler
+        {
+            readonly System.Collections.Generic.List<string> m_Warnings;
+            internal WarningCapture(System.Collections.Generic.List<string> warnings) => m_Warnings = warnings;
+            public void LogException(System.Exception exception, Object context) { }
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Warning)
+                    m_Warnings.Add(args == null || args.Length == 0 ? format : string.Format(format, args));
             }
         }
 
@@ -264,6 +301,21 @@ namespace UnityEngine.Tests
             var selection = ScriptedImports.Select(types, type => type.Assembly == typeof(ProjectUssImporter).Assembly);
             Assert.Contains("uss", selection.Rejected);
             Assert.False(selection.ByExtension.ContainsKey("uss"));
+
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                ScriptedImports.SetRejected(selection.Rejected);
+                try
+                {
+                    Assert.Null(ScriptedImports.ForExtension("Assets/Data/Style.uss"));
+                    Assert.False(ScriptedImports.ImportsAsset(typeof(UnityEditor.UIElements.StyleSheets.StyleSheetImporter), "Assets/Data/Style.uss", overridden: false));
+                    Assert.True(ScriptedImports.ImportsAsset(typeof(UnityEditor.UIElements.StyleSheets.StyleSheetImporter), "Assets/Data/Style.uss", overridden: true));
+                }
+                finally
+                {
+                    ScriptedImports.SetRejected(System.Array.Empty<string>());
+                }
+            }
         }
     }
 }

@@ -1084,9 +1084,12 @@ namespace Unbound.Runtime
         internal static string EditorOnlyClass(string guid, long fileId) =>
             string.Equals(guid, DefaultResourcesGuid, StringComparison.OrdinalIgnoreCase) && s_EditorOnly.TryGetValue(fileId, out var name) ? name : null;
 
+        static bool IsBuiltinUiToolkitFileId(long fileId) => fileId is 12385 or 12388 or 13804;
+
         internal static Type Resolve(string guid, long fileId)
         {
             if (!string.Equals(guid, DefaultResourcesGuid, StringComparison.OrdinalIgnoreCase)) return null;
+            if (IsBuiltinUiToolkitFileId(fileId) && !Compat.UiToolkitScriptedImportersMeasured) return null;
             if (!s_DefaultResources.TryGetValue(fileId, out var name)) return null;
             return typeof(EngineScripts).Assembly.GetType(name);
         }
@@ -1097,7 +1100,11 @@ namespace Unbound.Runtime
             if (type == null || type.Assembly != typeof(EngineScripts).Assembly) return null;
             var fullName = type.FullName;
             foreach (var pair in s_DefaultResources)
-                if (pair.Value == fullName) return (DefaultResourcesGuid, pair.Key);
+                if (pair.Value == fullName)
+                {
+                    if (IsBuiltinUiToolkitFileId(pair.Key) && !Compat.UiToolkitScriptedImportersMeasured) return null;
+                    return (DefaultResourcesGuid, pair.Key);
+                }
             return null;
         }
     }
