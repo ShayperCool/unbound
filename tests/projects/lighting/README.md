@@ -37,18 +37,18 @@ its shadow and is not drawn; `shadow_two_sided`: of two quads turned away from t
 `TwoSided` one shades the ground.
 
 `five_points` follows the forward lights' ranking and fades (tests/projects/builtinrp
-`light_rank_*`). `textures_spot` and the spot cone's edge in `spot`/`shadow_spot` differ (the default spot
-cookie is a fitted curve, within 2/255 on average, at worst 57/255 on `spot`, 48 on `shadow_spot` and
-37 on `textures_spot`); the gate below lists every other difference.
+`light_rank_*`). Point/spot attenuation (`Attenuation`, 1024x1 16-bit normalized) and the default
+spot cookie (`Soft.psd` from `unity default resources`) match the Editor within 1–2/255 (mean 0.00)
+across `textures_point`, `textures_spot`, `point_range`, `spot`, `shadow_spot`, and `shadow_point`;
+the gate below lists every remaining difference.
 
 Suite gate (6000.0.71f1, Linux GPU, two identical runs of 2026-11-16): both devices' images are gated by `compare_images.py --gate`, OpenGL Core with
 `image-residuals.json` (28 of 31 images listed) and Vulkan with `image-residuals-vulkan.json` (24 of
-27), each entry with its pixel count, largest difference and reason: the spot cone's edge above;
-shadow edges (pixels along shadow boundaries); a point light's range fade (`point_range`, up to
-12/255); small differences of light attenuation elsewhere (up to 6/255, mostly 1 to 3; not traced);
-and VertexLit's silhouette pixels (13 to 19, up to 44/255; not traced). The shadow edges and the
-silhouettes are open in docs/COMPATIBILITY_GAPS.md (built-in lighting images). Any other difference
-fails.
+27), each entry with its pixel count, largest difference and reason: directional shadow edges
+(pixels along shadow boundaries, 41 to 582 pixels); 1–2/255 sRGB rounding pixels on point/spot
+lighting (mean 0.00); and VertexLit's silhouette pixels (13 to 20, up to 44/255; not traced). The
+directional shadow edges and VertexLit silhouettes are open in docs/COMPATIBILITY_GAPS.md
+(built-in lighting images). Any other difference fails.
 
 VertexLit controls (`vertexlit_ambient`, `vertexlit_point`, `vertexlit_directional`,
 `vertexlit_no_pixel_lights`: the ambient alone, one point light, one directional light, the two

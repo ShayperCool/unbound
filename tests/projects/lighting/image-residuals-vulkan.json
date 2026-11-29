@@ -1,43 +1,43 @@
 {
  "directional_point": {
-  "pixels": 5854,
+  "pixels": 64,
   "worst": 1,
-  "reason": "small: 5854 pixels up to 1/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "1-LSB sRGB rounding: 64 pixels up to 1/255 (was 5854 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "falloff_point": {
-  "pixels": 962,
-  "worst": 2,
-  "reason": "small: 962 pixels up to 2/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 29,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 29 pixels up to 1/255 (was 962 up to 2/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "falloff_spot": {
-  "pixels": 3509,
-  "worst": 4,
-  "reason": "small: 3509 pixels up to 4/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 2,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 2 pixels up to 1/255 (was 3509 up to 4/255 before 16-bit R16 attenuation LUT and Soft.psd default spot cookie); 6000.0.71f1, Linux GPU"
  },
  "five_points": {
-  "pixels": 8494,
-  "worst": 2,
-  "reason": "small: 8494 pixels up to 2/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 114,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 114 pixels up to 1/255 (was 8494 up to 2/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "legacy_diffuse": {
-  "pixels": 7553,
-  "worst": 2,
-  "reason": "small: 7553 pixels up to 2/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 77,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 77 pixels up to 1/255 (was 7553 up to 2/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "pixel_light_count": {
-  "pixels": 2379,
+  "pixels": 21,
   "worst": 1,
-  "reason": "small: 2379 pixels up to 1/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "1-LSB sRGB rounding: 21 pixels up to 1/255 (was 2379 up to 1/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "point": {
-  "pixels": 5294,
-  "worst": 3,
-  "reason": "small: 5294 pixels up to 3/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 38,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 38 pixels up to 1/255 (was 5294 up to 3/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "point_range": {
-  "pixels": 4383,
-  "worst": 12,
-  "reason": "a point light's range fade, up to 12/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 80,
+  "worst": 2,
+  "reason": "small rounding at range fade: 80 pixels up to 2/255 (was 4383 up to 12/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_cascades": {
   "pixels": 212,
@@ -65,9 +65,9 @@
   "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
  },
  "shadow_point": {
-  "pixels": 4029,
-  "worst": 6,
-  "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 26,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 26 pixels up to 1/255 (was 4029 up to 6/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_shadows_only": {
   "pixels": 122,
@@ -75,9 +75,9 @@
   "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
  },
  "shadow_spot": {
-  "pixels": 4295,
-  "worst": 48,
-  "reason": "the spot cone's edge: the default spot cookie is a fitted curve (README); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 4,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 4 pixels up to 1/255 (was 4295 up to 48/255 before Soft.psd default spot cookie and 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "shadow_two_directionals": {
   "pixels": 437,
@@ -90,29 +90,29 @@
   "reason": "shadow edges: pixels along shadow boundaries (shadow map sampling at the edges, not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
  },
  "spot": {
-  "pixels": 2541,
-  "worst": 57,
-  "reason": "the spot cone's edge: the default spot cookie is a fitted curve (README); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 11,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 11 pixels up to 1/255 (was 2541 up to 57/255 before Soft.psd default spot cookie and 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "spot_cookie": {
-  "pixels": 1185,
+  "pixels": 6,
   "worst": 1,
-  "reason": "small: 1185 pixels up to 1/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "reason": "1-LSB sRGB rounding: 6 pixels up to 1/255 (was 1185 up to 1/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "textures_point": {
-  "pixels": 12808,
-  "worst": 5,
-  "reason": "light attenuation and shading, 12808 pixels up to 5/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 196,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding near d2=1: 196 pixels up to 1/255 (was 12808 up to 5/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "textures_spot": {
-  "pixels": 21652,
-  "worst": 37,
-  "reason": "the spot cone's edge: the default spot cookie is a fitted curve (README); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16"
+  "pixels": 16,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 16 pixels up to 1/255 (was 21652 up to 37/255 before Soft.psd default spot cookie and 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "two_points": {
-  "pixels": 9704,
-  "worst": 6,
-  "reason": "light attenuation and shading, 9704 pixels up to 6/255 (not traced); 6000.0.71f1, Linux GPU, two identical runs of 2026-11-16; 9703 pixels up to 6 before Camera.projectionMatrix and worldToCameraMatrix took the Editor's bits (two identical runs of 2026-11-26)"
+  "pixels": 112,
+  "worst": 1,
+  "reason": "1-LSB sRGB rounding: 112 pixels up to 1/255 (was 9704 up to 6/255 before 16-bit R16 attenuation LUT); 6000.0.71f1, Linux GPU"
  },
  "vertexlit": {
   "pixels": 20,
