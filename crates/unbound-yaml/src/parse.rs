@@ -143,8 +143,7 @@ impl<'a> Parser<'a> {
                 self.parse_block(column)?
             } else {
                 self.pos += 1;
-                let sequence_column = self.tag_manager_strings.then_some(column + 1);
-                self.parse_inline(content, indent, line.number, sequence_column)?
+                self.parse_inline(content, indent, line.number, Some(column))?
             };
             items.push(item);
         }
@@ -158,7 +157,7 @@ impl<'a> Parser<'a> {
         rest: &'a str,
         parent_indent: usize,
         number: usize,
-        sequence_column: Option<usize>,
+        sequence_indent: Option<usize>,
     ) -> Result<Value> {
         match rest.as_bytes()[0] {
             b'{' | b'[' => {
@@ -201,19 +200,14 @@ impl<'a> Parser<'a> {
                 let mut value = rest.to_string();
                 let mut pending_breaks = 0;
                 let mut lookahead = self.pos;
-                let mut previous = rest;
-                let mut previous_number = number;
-                let mut column = sequence_column;
+                let continuation_indent = sequence_indent.unwrap_or(parent_indent + 1);
                 while let Some(next) = self.lines.get(lookahead) {
-                    // TagManager's block sequence emitter wraps at a space after column 80.
-                    let wrapped_hash = next.comment
-                        && column.is_some_and(|start| {
-                            next.indent == parent_indent + 2
-                                && pending_breaks == 0
-                                && next.number == previous_number + 1
-                                && start + previous.encode_utf16().count() > 80
-                        });
-                    if next.comment && !wrapped_hash {
+                    // In TagManager, an indented continuation can start with a literal hash.
+                    if next.comment
+                        && (!self.tag_manager_strings
+                            || next.indent < continuation_indent
+                            || pending_breaks != 0)
+                    {
                         lookahead += 1;
                         continue;
                     }
@@ -231,9 +225,6 @@ impl<'a> Parser<'a> {
                         value.push(' ');
                     }
                     value.push_str(next.text);
-                    previous = next.text;
-                    previous_number = next.number;
-                    column = column.map(|_| next.indent);
                     pending_breaks = 0;
                     lookahead += 1;
                     self.pos = lookahead;
