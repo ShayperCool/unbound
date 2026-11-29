@@ -41,6 +41,10 @@ namespace Unbound.Runtime
             /// <summary>Per pass: whether its program declares procedural instancing
             /// (`#pragma instancing_options procedural:...`); null where the host does not know.</summary>
             internal readonly List<bool?> ProceduralInstancing = new List<bool?>();
+            /// <summary>Per pass: whether its program declares GPU instancing
+            /// (`#pragma multi_compile_instancing` or a surface shader without `noinstancing`);
+            /// null where the host does not know.</summary>
+            internal readonly List<bool?> Instancing = new List<bool?>();
             /// <summary>Each pass's variant choices, null when the host cannot read them.</summary>
             internal readonly List<string[][]> KeywordSets = new List<string[][]>();
             /// <summary>Each pass's reason for unknown choices, empty when known.</summary>
@@ -256,6 +260,8 @@ namespace Unbound.Runtime
                         s.PassNames.Add(pass.TryGetProperty("name", out var passName) && passName.ValueKind == JsonValueKind.String ? passName.GetString() : null);
                         s.ProceduralInstancing.Add(pass.TryGetProperty("procedural_instancing", out var procedural)
                             && procedural.ValueKind is JsonValueKind.True or JsonValueKind.False ? procedural.GetBoolean() : null);
+                        s.Instancing.Add(pass.TryGetProperty("instancing", out var instancing)
+                            && instancing.ValueKind is JsonValueKind.True or JsonValueKind.False ? instancing.GetBoolean() : null);
                         string[][] sets = null;
                         if (pass.TryGetProperty("keyword_sets", out var choices) && choices.ValueKind == JsonValueKind.Array)
                         {

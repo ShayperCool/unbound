@@ -199,6 +199,44 @@ namespace Unbound.Runtime
             shader.m_PipelineEditors.Clear();
             foreach (Match m in s_PipelineEditor.Matches(source))
                 shader.m_PipelineEditors.Add((m.Groups[1].Value, m.Groups[2].Value));
+            shader.m_SourceInstancing = HasInstancing(source);
+        }
+
+        /// <summary>Whether ShaderLab source declares GPU instancing (`#pragma multi_compile_instancing`
+        /// or `#pragma surface ...` without `noinstancing`). Returns null if `#include_with_pragmas` is
+        /// present without a direct instancing pragma.</summary>
+        internal static bool? HasInstancing(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return false;
+            bool sawIncludeWithPragmas = false;
+            using var reader = new System.IO.StringReader(source);
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                var trimmed = line.TrimStart();
+                if (trimmed.Length == 0 || trimmed[0] != '#') continue;
+                var parts = trimmed.Substring(1).Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0) continue;
+                if (parts[0] == "include_with_pragmas")
+                {
+                    sawIncludeWithPragmas = true;
+                }
+                else if (parts[0] == "pragma" && parts.Length >= 2)
+                {
+                    if (parts[1] == "multi_compile_instancing") return true;
+                    if (parts[1] == "surface")
+                    {
+                        bool noInstancing = false;
+                        for (int i = 4; i < parts.Length; i++)
+                        {
+                            if (parts[i].StartsWith("//", StringComparison.Ordinal)) break;
+                            if (parts[i] == "noinstancing") { noInstancing = true; break; }
+                        }
+                        if (!noInstancing) return true;
+                    }
+                }
+            }
+            return sawIncludeWithPragmas ? null : false;
         }
 
         /// <summary>A texture property's dimension by its type keyword, in any case (measured,
