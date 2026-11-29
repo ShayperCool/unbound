@@ -69,6 +69,9 @@ public static class EditorAddTagReopenProbe
             case "compact-rendering-comment":
             case "compact-rendering-blank":
             case "compact-rendering-block":
+            case "compact-rendering-tab-header":
+            case "compact-rendering-tab-field":
+            case "compact-rendering-unicode-key":
             case "tabbed-tag-body":
             case "empty-sorting-map":
             case "tag-body-boundary":
