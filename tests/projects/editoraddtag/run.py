@@ -40,6 +40,7 @@ COMPACT_RENDERING_ITEMS = {
     'compact-rendering-quoted-child-outer-field': b'  - - First\n    {Key: {Inner: "Value"}, Other: Plain}\n',
     'compact-rendering-opening-flow-quoted-field': b'  - - {Key: "Value", Other: Plain}\n',
     'compact-rendering-quoted-flow-sequence': b'  - - First\n    ["Key: Value", "Other"]\n',
+    'compact-rendering-nested-quoted-flow-list': b'  - - First\n    {Key: ["Value: Next"]}\n',
 }
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
             'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read',
