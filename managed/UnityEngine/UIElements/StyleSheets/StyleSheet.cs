@@ -93,7 +93,7 @@ namespace UnityEngine.UIElements
             {
                 var imported = import.styleSheet;
                 if (imported == null) continue;
-                imported.isDefaultStyleSheet = isDefaultStyleSheet;
+                if (isDefaultStyleSheet) imported.isDefaultStyleSheet = true;
                 Flatten(imported);
                 m_FlattenedImportedStyleSheets.Add(imported);
             }

@@ -179,5 +179,69 @@ public class UitkImportersProbe : MonoBehaviour
                 + " | " + Imported(ovrPath);
         });
         Meta("override_flow/clear.meta", ovrPath);
+
+        // Override .uss starting from GUID-only and DefaultImporter .meta files
+        foreach (var name in new[] { "GuidOvrStyle.uss", "DefaultOvrStyle.uss" })
+        {
+            var path = Folder + "/" + name;
+            Try("override_" + name + "/set", () =>
+            {
+                var ovrType = AssetDatabase.GetAvailableImporters(path).FirstOrDefault(t => t.Name == "UssOverrideImporter");
+                if (ovrType == null) return "missing-override-type";
+                typeof(AssetDatabase).GetMethod("SetImporterOverride", BindingFlags.Public | BindingFlags.Static)
+                    .MakeGenericMethod(ovrType)
+                    .Invoke(null, new object[] { path });
+                return ImporterSummary(AssetImporter.GetAtPath(path))
+                    + " | override=" + (AssetDatabase.GetImporterOverride(path)?.FullName ?? "null")
+                    + " | " + Imported(path);
+            });
+            Meta("override_" + name + "/set.meta", path);
+            Try("override_" + name + "/clear", () =>
+            {
+                AssetDatabase.ClearImporterOverride(path);
+                return ImporterSummary(AssetImporter.GetAtPath(path))
+                    + " | override=" + (AssetDatabase.GetImporterOverride(path)?.FullName ?? "null")
+                    + " | " + Imported(path);
+            });
+            Meta("override_" + name + "/clear.meta", path);
+        }
+
+        // Special default-imported folder: Assets/StreamingAssets/StreamStyle.uss
+        const string streamPath = "Assets/StreamingAssets/StreamStyle.uss";
+        Meta("streaming/open", streamPath);
+        Try("streaming/importer", () => ImporterSummary(AssetImporter.GetAtPath(streamPath)));
+        Try("streaming/imported", () => Imported(streamPath));
+        Try("streaming/type", () => AssetDatabase.GetImporterType(streamPath)?.FullName ?? "null");
+        Try("streaming/default", () => AssetDatabase.GetDefaultImporter(streamPath)?.FullName ?? "null");
+        Try("streaming/available", () => Names(AssetDatabase.GetAvailableImporters(streamPath)));
+        Try("streaming/override", () => AssetDatabase.GetImporterOverride(streamPath)?.FullName ?? "null");
+        Try("streaming/labels", () =>
+        {
+            AssetDatabase.SetLabels(AssetDatabase.LoadMainAssetAtPath(streamPath), new[] { "probe" });
+            return ImporterSummary(AssetImporter.GetAtPath(streamPath)) + " | " + Imported(streamPath);
+        });
+        Meta("streaming/labels.meta", streamPath);
+
+        // In-place reimport of modified .uss and .tss after loading
+        foreach (var name in new[] { "ReloadStyle.uss", "ReloadTheme.tss" })
+        {
+            var path = Folder + "/" + name;
+            Try("reload/" + name, () =>
+            {
+                var before = AssetDatabase.LoadAssetAtPath<UnityEngine.UIElements.StyleSheet>(path);
+                int beforeId = before.GetInstanceID();
+                bool beforeWarn = before.importedWithWarnings;
+                File.WriteAllText(path, ".ok {\n  width: 42px;\n}\n");
+                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+                var after = AssetDatabase.LoadAssetAtPath<UnityEngine.UIElements.StyleSheet>(path);
+                return "type=" + after.GetType().FullName
+                    + " alive=" + (before != null)
+                    + " equal=" + (before == after)
+                    + " idSame=" + (beforeId == after.GetInstanceID())
+                    + " beforeWarn=" + beforeWarn
+                    + " afterWarn=" + after.importedWithWarnings
+                    + " oldWarn=" + before.importedWithWarnings;
+            });
+        }
     }
 }

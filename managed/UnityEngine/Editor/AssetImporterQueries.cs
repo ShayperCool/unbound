@@ -158,27 +158,26 @@ namespace UnityEditor
             var meta = FileOf(path) + ".meta";
             var text = MetaText(path) ?? "";
             var written = AssetPaths.WithImporterOverride(text, hash);
-            // The section of the importer the asset has now, unless the section stands for its class
-            // already (any of a class's script files).
+            // The section of the importer the asset has now (or the new ScriptedImporter when
+            // overriding or clearing an override on a ScriptedImporter asset, measured on Unity
+            // 6000.0.71f1, tests/projects/uitkimporters override_flow.* / override_GuidOvrStyle.* /
+            // override_DefaultOvrStyle.*), unless the section already stands for its class.
             var named = NamedScript(written);
-            bool own = named is { } n && AssetImporter.GetAtPath(path) is { } current
-                && GameDomain.ResolveScript(n.Guid, n.FileId) == current.GetType();
-            if (hash != null && !own && OwnImporterSection(path, written) is { } section) written = AssetPaths.WithImporterSection(written, section);
-            // When the .meta already has a ScriptedImporter section and the new effective importer
-            // is a different ScriptedImporter (e.g. overriding or clearing an override on a .uss
-            // asset whose default is StyleSheetImporter), Unity writes the new importer's fresh
-            // section (measured on Unity 6000.0.71f1, tests/projects/uitkimporters override_flow.*).
-            if (Compat.UiToolkitScriptedImportersMeasured && named is { } existingScript)
+            var targetType = hash != null ? ScriptedImports.ForOverrideHash(hash) : GetDefaultImporter(path);
+            if (Compat.UiToolkitScriptedImportersMeasured
+                && targetType != null && typeof(ScriptedImporter).IsAssignableFrom(targetType)
+                && (named != null || (hash != null && AssetImporter.GetAtPath(path) is ScriptedImporter))
+                && (named == null || GameDomain.ResolveScript(named.Value.Guid, named.Value.FileId) != targetType)
+                && ScriptedImports.FreshSection(targetType) is { } nextSection)
             {
-                var targetType = hash != null
-                    ? ScriptedImports.ForOverrideHash(hash)
-                    : GetDefaultImporter(path);
-                if (targetType != null && typeof(ScriptedImporter).IsAssignableFrom(targetType)
-                    && GameDomain.ResolveScript(existingScript.Guid, existingScript.FileId) != targetType
-                    && ScriptedImports.FreshSection(targetType) is { } nextSection)
-                {
-                    written = AssetPaths.WithImporterSection(written, nextSection);
-                }
+                written = AssetPaths.WithImporterSection(written, nextSection);
+            }
+            else
+            {
+                bool own = named is { } n && AssetImporter.GetAtPath(path) is { } current
+                    && GameDomain.ResolveScript(n.Guid, n.FileId) == current.GetType();
+                if (hash != null && !own && OwnImporterSection(path, written) is { } section)
+                    written = AssetPaths.WithImporterSection(written, section);
             }
             if (written != text)
             {

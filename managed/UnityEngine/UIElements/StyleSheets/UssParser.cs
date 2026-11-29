@@ -86,7 +86,7 @@ namespace Unbound.UIElements
 
         static bool UsesSheet(UIDocument document, StyleSheet sheet)
         {
-            if (document.panelSettings != null && ReferenceEquals(document.panelSettings.themeStyleSheet, sheet))
+            if (document.panelSettings != null && MatchesOrImports(document.panelSettings.themeStyleSheet, sheet))
                 return true;
             var root = document.rootVisualElement;
             if (root == null) return false;
@@ -97,9 +97,20 @@ namespace Unbound.UIElements
                 var element = stack.Pop();
                 var sheets = element.styleSheets;
                 for (int i = 0; i < sheets.count; i++)
-                    if (ReferenceEquals(sheets[i], sheet)) return true;
+                    if (MatchesOrImports(sheets[i], sheet)) return true;
                 foreach (var child in element.hierarchy.Children()) stack.Push(child);
             }
+            return false;
+        }
+
+        static bool MatchesOrImports(StyleSheet candidate, StyleSheet target)
+        {
+            if (candidate == null) return false;
+            if (ReferenceEquals(candidate, target)) return true;
+            var flattened = candidate.flattenedRecursiveImports;
+            if (flattened != null)
+                for (int i = 0; i < flattened.Count; i++)
+                    if (ReferenceEquals(flattened[i], target)) return true;
             return false;
         }
 
