@@ -91,10 +91,9 @@ namespace Unbound.Runtime
         internal static void FixPlayModeBuildList(EditorSceneManager.PreparedSceneSetup[] preparedReload = null)
         {
             var open = new List<string>();
-            var prepared = preparedReload ?? s_DirectPlayPreparedReload;
-            if (prepared is { Length: > 0 })
+            if (preparedReload is { Length: > 0 })
             {
-                foreach (var entry in prepared)
+                foreach (var entry in preparedReload)
                     if (!string.IsNullOrEmpty(entry.Setup?.path)) open.Add(entry.Setup.path);
             }
             else
@@ -105,6 +104,8 @@ namespace Unbound.Runtime
             EditorBuildSettings.BeginPlayModeList(open);
             EditorBuildSettings.RefreshOpenSceneIndices();
         }
+
+        internal static void FixDirectPlayBuildList() => FixPlayModeBuildList(s_DirectPlayPreparedReload);
 
         internal static void EndEnteringPlayMode(bool entered = true)
         {
@@ -173,15 +174,24 @@ namespace Unbound.Runtime
             s_ForceKeepStartSceneForPlay = false;
         }
 
-        internal static bool CanStartDirectPlayFromEditMode(out string problem, out EditorSceneManager.PreparedSceneSetup[] prepared)
+        internal static bool CanStartDirectPlayFromEditMode(out string problem, out EditorSceneManager.PreparedSceneSetup[] prepared,
+            EditorSceneManager.PreparedSceneSetup[] previousPrepared = null)
         {
             prepared = null;
             problem = null;
             if (!VirtualPlayerActivation.SynchronizesPlayMode || KeepsScenesForPlay) return true;
             Undo.FlushDirtiness();
             var initialSetup = EditorSceneManager.GetSceneManagerSetup();
+            Dictionary<string, EditorSceneManager.PreparedSceneSetup> reuse = null;
+            if (previousPrepared is { Length: > 0 })
+            {
+                reuse = new Dictionary<string, EditorSceneManager.PreparedSceneSetup>(StringComparer.Ordinal);
+                foreach (var item in previousPrepared)
+                    if (item.HasDocuments && !string.IsNullOrEmpty(item.Setup.path))
+                        reuse[item.Setup.path] = item;
+            }
             if ((VirtualPlayerUnsavedSetupProblem(initialSetup) is { } editProblem)
-                || !EditorSceneManager.TryPrepareSceneSetup(initialSetup, out prepared, out editProblem))
+                || !EditorSceneManager.TryPrepareSceneSetup(initialSetup, out prepared, out editProblem, reuse))
             {
                 problem = editProblem;
                 s_EditModeStartRoots = null;
@@ -231,6 +241,8 @@ namespace Unbound.Runtime
 
         static void EnterPlayMode()
         {
+            s_DirectPlayPreparedReload = null;
+            s_DirectPlayPreparedFirstScene = null;
             bool synchronize = VirtualPlayerActivation.SynchronizesPlayMode;
             EditorSceneManager.PreparedSceneSetup[] preparedInitial = null;
             if (synchronize && !KeepsScenesForPlay)
@@ -431,8 +443,8 @@ namespace Unbound.Runtime
             }
             var currentSetup = EditorSceneManager.GetSceneManagerSetup();
             bool hasExtraOrChangedScenes = currentSetup.Length > 1
-                || (currentSetup.Length == 1 && (startScene == null
-                    || !string.Equals(currentSetup[0].path, startScene.Path, StringComparison.Ordinal)));
+                || (currentSetup.Length == 1 && startScene != null
+                    && !string.Equals(currentSetup[0].path, startScene.Path, StringComparison.Ordinal));
             if (VirtualPlayerActivation.SynchronizesPlayMode && s_VirtualPlayerEditScenes != null)
             {
                 if (!TryPrepareReloadFromEditScenes(s_VirtualPlayerEditScenes, preparedInitial, out var preparedReload, out var fallbackProblem))
@@ -445,6 +457,8 @@ namespace Unbound.Runtime
                     }
                     else if (preparedInitial is { Length: > 0 })
                     {
+                        s_VirtualPlayerEditScenes = Array.ConvertAll(preparedInitial, item => item.Setup);
+                        s_VirtualPlayerRestoreProblem = null;
                         StageDirectPlayReload(startScene, preparedInitial);
                     }
                     return;
@@ -487,6 +501,7 @@ namespace Unbound.Runtime
             {
                 foreach (var scene in SceneRegistry.Loaded.ToArray())
                     if (scene != startScene) SceneRegistry.Forget(scene);
+                startScene.IsDirty = false;
                 SceneRegistry.Active = startScene;
                 s_DirectPlayPreparedFirstScene = startScene;
             }

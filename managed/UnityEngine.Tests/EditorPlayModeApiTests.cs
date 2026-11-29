@@ -352,6 +352,12 @@ namespace UnityEngine.Tests
                 };
                 EditorApplication.playModeStateChanged += onPlayChange;
                 AssemblyReloadEvents.afterAssemblyReload += onAfterReload;
+                var assemblies = (List<System.Reflection.Assembly>)typeof(GameDomain)
+                    .GetField("s_Assemblies", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+                    .GetValue(null);
+                var ownAssembly = typeof(KeptSceneEnterPlayMode).Assembly;
+                bool addedAssembly = !assemblies.Contains(ownAssembly);
+                if (addedAssembly) assemblies.Add(ownAssembly);
                 KeptSceneCounter.Calls.Clear();
                 KeptSceneEnterPlayMode.Active = true;
                 try
@@ -389,6 +395,7 @@ namespace UnityEngine.Tests
                 {
                     KeptSceneEnterPlayMode.Active = false;
                     KeptSceneCounter.Calls.Clear();
+                    if (addedAssembly) assemblies.Remove(ownAssembly);
                     EditorApplication.playModeStateChanged -= onPlayChange;
                     AssemblyReloadEvents.afterAssemblyReload -= onAfterReload;
                 }
@@ -715,22 +722,25 @@ namespace UnityEngine.Tests
                 Assert.Equal(new[] { "MainA:4", "AddB:1" }, loadedModes);
                 Assert.Empty(unloadedNames);
 
-                // 2b. FixPlayModeBuildList includes all prepared startup scenes (including additive scenes not in EditorBuildSettings).
+                // 2b. FixDirectPlayBuildList (with IsPlaying = true, matching BeforePlayMode) includes all prepared startup
+                // scenes and populates buildIndex on both the main and additive scenes.
                 EditorSession.IsPlaying = false;
                 SceneRegistry.ClearPlayModeScenes();
                 var startForBuild = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relA);
                 scenes.Loaded("AddB", relB);
                 EditorSession.RememberInitialVirtualPlayerEditScenes();
                 EditorSession.EndEditModeStart(startForBuild);
-                EditorSession.FixPlayModeBuildList();
-                Assert.True(EditorSession.TakeDirectPlayReload(out var buildReload, out var buildFirst));
                 EditorSession.IsPlaying = true;
+                EditorSession.FixDirectPlayBuildList();
+                Assert.True(EditorSession.TakeDirectPlayReload(out var buildReload, out var buildFirst));
                 UnityEditor.SceneManagement.EditorSceneManager.OpenPreparedSceneSetup(buildReload, playModeEntry: true, firstPrepared: buildFirst);
                 Assert.True(UnityEngine.SceneManagement.SceneManager.sceneCountInBuildSettings >= 2);
                 Assert.True(UnityEngine.SceneManagement.SceneUtility.GetBuildIndexByScenePath(relB) >= 0);
+                Assert.True(UnityEngine.SceneManagement.SceneManager.GetSceneByPath(relA).buildIndex >= 0);
+                Assert.True(UnityEngine.SceneManagement.SceneManager.GetSceneByPath(relB).buildIndex >= 0);
 
                 // 2c. EnterPlayModeOptions.None + VP with post-ExitingEditMode dirtying (s_EditModeStartRoots == null)
-                // falls back to staged preparedInitial rather than setting PlaysStartSceneAsOpened on an unloaded scene.
+                // falls back to staged preparedInitial, clears IsDirty & s_VirtualPlayerRestoreProblem, and allows Stop.
                 EditorSession.IsPlaying = false;
                 EditorSettings.enterPlayModeOptionsEnabled = false;
                 EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.None;
@@ -741,9 +751,45 @@ namespace UnityEngine.Tests
                 EditorSession.RememberInitialVirtualPlayerEditScenes();
                 EditorSession.EndEditModeStart(stubStart, initialStaged);
                 Assert.False(EditorSession.PlaysStartSceneAsOpened);
+                Assert.False(stubStart.IsDirty);
                 Assert.True(EditorSession.TakeDirectPlayReload(out var fallbackReload, out var fallbackFirst));
                 Assert.Same(stubStart, fallbackFirst);
                 Assert.Single(fallbackReload);
+                EditorSession.StartedInEditMode = true;
+                EditorSession.IsPlaying = true;
+                UnityEditor.SceneManagement.EditorSceneManager.OpenPreparedSceneSetup(fallbackReload, playModeEntry: true, firstPrepared: fallbackFirst);
+                Assert.False(UnityEngine.SceneManagement.SceneManager.GetActiveScene().isDirty);
+                EditorSession.Request(false);
+                EditorSession.ApplyRequest();
+                Assert.False(EditorSession.IsPlaying);
+
+                // 2e. OpenPreparedSceneSetup(playModeEntry: true) on a firstPrepared untitled scene detaches
+                // HideFlags.DontSaveInEditor roots to SceneRegistry.Detached while keeping normal roots.
+                EditorSession.IsPlaying = true;
+                SceneRegistry.ClearPlayModeScenes();
+                var untitledPrepared = UnityEngine.SceneManagement.SceneManagerInternal.PrepareUntitledPlayModeScene();
+                var keptRoot = new GameObject("DontSaveUntitledRoot") { hideFlags = HideFlags.DontSaveInEditor };
+                var normalRoot = new GameObject("NormalUntitledRoot");
+                try
+                {
+                    Assert.Equal(untitledPrepared.Handle, keptRoot.m_Scene);
+                    Assert.Equal(untitledPrepared.Handle, normalRoot.m_Scene);
+                    var untitledSetup = new[]
+                    {
+                        new UnityEditor.SceneManagement.EditorSceneManager.PreparedSceneSetup(
+                            new UnityEditor.SceneManagement.SceneSetup { path = "", isLoaded = true, isActive = true },
+                            null, false),
+                    };
+                    UnityEditor.SceneManagement.EditorSceneManager.OpenPreparedSceneSetup(
+                        untitledSetup, playModeEntry: true, firstPrepared: untitledPrepared);
+                    Assert.Equal(SceneRegistry.Detached.Handle, keptRoot.m_Scene);
+                    Assert.Equal(untitledPrepared.Handle, normalRoot.m_Scene);
+                }
+                finally
+                {
+                    if (keptRoot != null) Object.DestroyImmediate(keptRoot);
+                    if (normalRoot != null) Object.DestroyImmediate(normalRoot);
+                }
 
                 // 2d. EndEditModeStart does not reuse a forgotten startScene (e.g. replaced by OpenScene(Single) during ExitingEditMode).
                 EditorSession.IsPlaying = false;
