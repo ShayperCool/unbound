@@ -8,7 +8,10 @@
 {"k":"play.renderingLayerRename","v":"True|Play layer boundary|-1|1|5|False|False|False"}
 {"k":"play.renderingLayerRemove","v":"True|Play layer boundary|-1|-1|6|False|False|False"}
 {"k":"play.renderingLayerRetained","v":"True|Play layer boundary|1|-1|7|False|False|False"}
+{"k":"play.sortingAdded","v":"True|861107|True|False|0,861107|8|False"}
+{"k":"play.sortingPerTarget","v":"True|861109|False|True|0,861109|9|False"}
 {"k":"edit.afterPlay","v":"False|False|True|False|True|False|1"}
 {"k":"edit.saved","v":"False|False|False|False|True|True|0"}
 {"k":"edit.layers","v":"True||-1|-1|0|False|False|False"}
+{"k":"edit.sorting","v":"True|0|False|False|0|0|False"}
 {"k":"complete","v":true}

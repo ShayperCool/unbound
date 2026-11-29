@@ -16,18 +16,31 @@ BASE = [(PROBE.parent/'imguiskin', ('Assets/Scenes', 'Assets/Editor')),
         (PROBE.parent/'analyticssession', ('ProjectSettings', 'Packages'))]
 VARIABLE = 'EDITOR_ADD_TAG_OUT'
 CYCLE_VARIABLE = 'EDITOR_ADD_TAG_CYCLE_OUT'
+REOPEN_VARIABLE = 'EDITOR_ADD_TAG_REOPEN_OUT'
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
-            'cycle': 'EditorAddTagCycleProbe.Record'}
+            'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read'}
+REOPEN_WRITE = 'EditorAddTagReopenProbe.Write'
+
+
+def verify_method(root, method):
+    launch = json.loads((root/value_probe.editor_runner.RESULT).read_text())
+    command = launch['command']
+    if '-executeMethod' not in command or command[command.index('-executeMethod') + 1:][:1] != [method]:
+        raise SystemExit(f'{root.name} did not launch {method}')
+    return launch
 
 
 def verify_profile(root, profile):
-    launch = json.loads((root/value_probe.editor_runner.RESULT).read_text())
-    command = launch['command']
-    method = command[command.index('-executeMethod') + 1] if '-executeMethod' in command else None
-    if method != PROFILES[profile]:
-        raise SystemExit(f'{root.name} did not launch the {profile} recording method')
+    launch = verify_method(root, PROFILES[profile])
     values = value_probe.read_values(root/'capture'/value_probe.VALUES)
-    if profile == 'cycle':
+    if profile == 'reopen':
+        saved_launch = verify_method(root/'write', REOPEN_WRITE)
+        if saved_launch['project'] != launch['project']:
+            raise SystemExit(f'{root.name} did not reopen the saved project')
+        saved = value_probe.read_values(root/'write'/'capture'/value_probe.VALUES)
+        if saved != values:
+            raise SystemExit(f'{root.name} differs before and after reopening')
+    elif profile == 'cycle':
         states = ('edit.initial', 'play.initial', 'edit.afterPlay')
         if [str(values.get(key, '')).split('|', 1)[0] for key in states] != ['False', 'True', 'False']:
             raise SystemExit(f'{root.name} did not complete an Edit to Play to Edit cycle')
@@ -35,16 +48,41 @@ def verify_profile(root, profile):
         raise SystemExit(f'{root.name} did not record in {profile} mode')
 
 
+def record_reopen(root, label):
+    project = value_probe.assemble(PROBE, root, BASE)
+    editor = value_probe.editor_runner
+    for phase, out, method in (('write', root/'write', REOPEN_WRITE), ('read', root, PROFILES['reopen'])):
+        capture = out/'capture'
+        capture.mkdir(parents=True)
+        job = editor.EditorJob(project, out/'editor.log', out, ['-executeMethod', method], batch=True,
+                               graphics=True, env={REOPEN_VARIABLE: str(capture)}, label=f'{label}-{phase}',
+                               timeout=value_probe.RECORD_TIMEOUT)
+        print(editor.summary(editor.run(job)))
+        problem = editor.result_problem(out, gpu=True) or editor.jsonl_complete()(capture)
+        if problem:
+            raise SystemExit(f'{out}: {problem}')
+        value_probe.seal_value_capture(out)
+
+
 def gate_editor_session(profile, label):
-    out = value_probe.run_root(PROBE, label)
-    project = value_probe.assemble(PROBE, out, BASE)
-    capture = out/'engine'
-    capture.mkdir(parents=True)
-    command = [value_probe.engine_cli(), 'test', '-p', str(project), '--platform', 'EditMode',
-               '--results', str(out/'results.xml')]
+    root = value_probe.run_root(PROBE, label)
+    project = value_probe.assemble(PROBE, root, BASE)
+    if profile == 'reopen':
+        for phase, out in (('write', root/'write'), ('read', root)):
+            if gate_editor_process(project, out, 'reopen', REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': phase}):
+                return 1
+        return 0
     variable, trigger = ((CYCLE_VARIABLE, 'EDITOR_ADD_TAG_CYCLE_ENGINE') if profile == 'cycle'
                          else (VARIABLE, 'EDITOR_ADD_TAG_ENGINE_EDIT'))
-    env = {**os.environ, variable: str(capture), trigger: '1'}
+    return gate_editor_process(project, root, profile, variable, {trigger: '1'})
+
+
+def gate_editor_process(project, out, profile, variable, trigger):
+    capture = out/'engine'
+    capture.mkdir(parents=True, exist_ok=False)
+    command = [value_probe.engine_cli(), 'test', '-p', str(project), '--platform', 'EditMode',
+               '--results', str(out/'results.xml')]
+    env = {**os.environ, variable: str(capture), **trigger}
     with (out/'engine.log').open('w') as log:
         code = subprocess.run([str(value_probe.LAUNCHER), '--kind', 'engine-cpu', 'timeout', '120', *command],
                               env=env, stdout=log, stderr=subprocess.STDOUT).returncode
@@ -74,20 +112,25 @@ def main():
     if args.mode in ('record', 'publish') and args.profile is None:
         parser.error('record and publish require a profile')
     if args.mode == 'record':
-        variable = CYCLE_VARIABLE if args.profile == 'cycle' else VARIABLE
-        value_probe.record(PROBE, PROFILES[args.profile], variable, args.label, batch=True, base=BASE, macos_batch=True)
         root = value_probe.run_root(PROBE, args.label).resolve()
+        if args.profile == 'reopen':
+            record_reopen(root, args.label)
+        else:
+            variable = CYCLE_VARIABLE if args.profile == 'cycle' else VARIABLE
+            value_probe.record(PROBE, PROFILES[args.profile], variable, args.label, batch=True, base=BASE, macos_batch=True)
+            value_probe.seal_value_capture(root)
         verify_profile(root, args.profile)
-        value_probe.seal_value_capture(root)
         return 0
     if args.mode == 'publish':
         roots = [value_probe.run_root(PROBE, label).resolve() for label in args.labels]
         value_probe.verify_sealed_value_repeats(roots)
+        if args.profile == 'reopen':
+            value_probe.verify_sealed_value_repeats([root/'write' for root in roots])
         for root in roots:
             verify_profile(root, args.profile)
         return value_probe.publish(PROBE, args.labels, profile=args.profile)
     results = []
-    for profile in ('edit', 'cycle'):
+    for profile in ('edit', 'cycle', 'reopen'):
         if args.profile in (profile, None):
             results.append(gate_editor_session(profile, f'{args.label}-{profile}'))
     if args.profile in ('play', None):
