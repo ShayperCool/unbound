@@ -798,6 +798,41 @@ impl<'a> Buffers<'a> {
         indirect_scale: f32,
         ambient_occlusion: Option<AmbientOcclusionData>,
     ) -> Result<()> {
+        self.lightmap_with_denoiser(
+            g,
+            members,
+            renderers,
+            lit,
+            bounced,
+            directional,
+            backface_tolerance,
+            padding,
+            stitched,
+            shadowmask,
+            filtering,
+            indirect_scale,
+            ambient_occlusion,
+            unbound_project::denoiser::library,
+        )
+    }
+
+    fn lightmap_with_denoiser(
+        &mut self,
+        g: &gbuffer::GBuffer,
+        members: &[usize],
+        renderers: &[&Renderer],
+        lit: &direct::Direct,
+        bounced: Option<&indirect::Indirect>,
+        directional: bool,
+        backface_tolerance: f32,
+        padding: u32,
+        stitched: &[(&[EdgePair], [f32; 4])],
+        shadowmask: Option<bool>,
+        filtering: Option<FilteringData>,
+        indirect_scale: f32,
+        ambient_occlusion: Option<AmbientOcclusionData>,
+        load_denoiser: impl FnOnce() -> Result<std::path::PathBuf>,
+    ) -> Result<()> {
         let index = self.lightmaps.len();
         self.write(format!("occupancy{index}.u8"), g.occupancy.clone())?;
         self.write(
@@ -929,7 +964,7 @@ impl<'a> Buffers<'a> {
             });
         let denoiser =
             match denoises.then_some(()) {
-                Some(_) => Some(unbound_project::denoiser::library().context(
+                Some(_) => Some(load_denoiser().context(
                     "the Lighting Settings denoise the lightmaps with Open Image Denoise",
                 )?),
                 None => None,
@@ -3113,6 +3148,74 @@ mod tests {
         // LOD 1 floor sees through a different group's LOD 1 ceiling.
         assert!(sky_of_floor(Some((0, 0b10)), Some((1, 0b10))) >= 4);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn ao_zero_exponents_do_not_require_denoiser() {
+        let g = gbuffer::GBuffer {
+            width: 2,
+            height: 2,
+            supersampling: 1,
+            occupancy: vec![1; 4],
+            charts: vec![0; 4],
+            positions: vec![[0.0, 0.0, 0.0, -1.0]; 4],
+            normals: vec![[0.0, 1.0, 0.0, 0.0]; 4],
+            plane_normals: vec![[0.0, 1.0, 0.0, 0.0]; 4],
+        };
+        let lit = direct::Direct {
+            irradiance: vec![[1.0, 1.0, 1.0, 1.0]; 4],
+            directionality: vec![directional::NONE; 4],
+            shadowmask: vec![[0.0; 4]; 4],
+        };
+        let bounced = indirect::Indirect {
+            irradiance: vec![[0.5, 0.5, 0.5, 1.0]; 4],
+            environment: vec![[0.0; 4]; 4],
+            validity: vec![0.0; 4],
+            directionality: vec![directional::NONE; 4],
+            ambient_occlusion: vec![0.5; 4],
+        };
+        let filtering = Some(FilteringData {
+            direct: PartFilteringData {
+                denoise: false,
+                filter: None,
+            },
+            indirect: PartFilteringData {
+                denoise: false,
+                filter: None,
+            },
+        });
+        let ao_with = |indirect_exponent, direct_exponent| {
+            Some(AmbientOcclusionData {
+                indirect_exponent,
+                direct_exponent,
+                filtering: Some(PartFilteringData {
+                    denoise: true,
+                    filter: None,
+                }),
+            })
+        };
+        let run = |ao| {
+            let mut buffers = Buffers::start(None, true).unwrap();
+            buffers.lightmap_with_denoiser(
+                &g,
+                &[],
+                &[],
+                &lit,
+                Some(&bounced),
+                false,
+                0.9,
+                0,
+                &[],
+                None,
+                filtering,
+                1.0,
+                ao,
+                || anyhow::bail!("denoiser unavailable"),
+            )
+        };
+        assert!(run(ao_with(0.0, 0.0)).is_ok());
+        assert!(run(ao_with(0.0, 0.5)).is_err());
+        assert!(run(ao_with(0.5, 0.0)).is_err());
     }
 
     #[test]
