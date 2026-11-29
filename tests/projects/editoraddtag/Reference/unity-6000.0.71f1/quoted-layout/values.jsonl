@@ -1,0 +1,7 @@
+{"k":"tags.serialized","v":"Escaped%Tail|Padded --- Tail|Literal --- !u!literal|Numeric --- !u!78 literal|Anchor --- !u!78 &bad|Other --- &2 !u!78|Comment --- # text|Following"}
+{"k":"tags.live","v":"True|True|True|True|True|True|True|True"}
+{"k":"sorting.serialized","v":"null|42"}
+{"k":"sorting.live","v":"null|42"}
+{"k":"rendering.serialized","v":"Default|~"}
+{"k":"rendering.live","v":"~|1"}
+{"k":"complete","v":true}
