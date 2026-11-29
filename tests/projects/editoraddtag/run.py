@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
@@ -20,8 +19,10 @@ CYCLE_VARIABLE = 'EDITOR_ADD_TAG_CYCLE_OUT'
 REOPEN_VARIABLE = 'EDITOR_ADD_TAG_REOPEN_OUT'
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
             'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read',
-            'layers': 'EditorAddTagReopenProbe.RecordLayerNames'}
-REOPEN_WRITE = 'EditorAddTagReopenProbe.Write'
+            'layers': 'EditorAddTagReopenProbe.RecordLayerNames',
+            'continuations': 'EditorAddTagReopenProbe.ReadContinuations'}
+WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
+           'continuations': 'EditorAddTagReopenProbe.WriteContinuations'}
 
 
 def verify_method(root, method):
@@ -35,8 +36,8 @@ def verify_method(root, method):
 def verify_profile(root, profile):
     launch = verify_method(root, PROFILES[profile])
     values = value_probe.read_values(root/'capture'/value_probe.VALUES)
-    if profile == 'reopen':
-        saved_launch = verify_method(root/'write', REOPEN_WRITE)
+    if profile in WRITERS:
+        saved_launch = verify_method(root/'write', WRITERS[profile])
         if saved_launch['project'] != launch['project']:
             raise SystemExit(f'{root.name} did not reopen the saved project')
         saved = value_probe.read_values(root/'write'/'capture'/value_probe.VALUES)
@@ -52,8 +53,12 @@ def verify_profile(root, profile):
 
 def assemble_editor_session(root, profile):
     project = value_probe.assemble(PROBE, root, BASE)
-    if profile == 'layers':
-        shutil.copyfile(PROBE/'Fixtures'/'TagManager.asset', project/'ProjectSettings'/'TagManager.asset')
+    if profile in ('layers', 'continuations'):
+        fixture = (PROBE/'Fixtures'/'TagManager.asset').read_bytes()
+        if profile == 'continuations':
+            names = (PROBE/'Fixtures'/'TagContinuations.txt').read_bytes()
+            fixture = fixture.replace(b'  - Ordinary\n', names, 1)
+        (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
 
 
@@ -61,8 +66,8 @@ def record_editor_session(root, label, profile):
     project = assemble_editor_session(root, profile)
     editor = value_probe.editor_runner
     launches = [('read', root, PROFILES[profile])]
-    if profile == 'reopen':
-        launches.insert(0, ('write', root/'write', REOPEN_WRITE))
+    if profile in WRITERS:
+        launches.insert(0, ('write', root/'write', WRITERS[profile]))
     for phase, out, method in launches:
         capture = out/'capture'
         capture.mkdir(parents=True)
@@ -81,14 +86,33 @@ def gate_editor_session(profile, label):
     project = assemble_editor_session(root, profile)
     if profile == 'layers':
         return gate_editor_process(project, root, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': 'layers'})
-    if profile == 'reopen':
+    if profile in WRITERS:
         for phase, out in (('write', root/'write'), ('read', root)):
-            if gate_editor_process(project, out, 'reopen', REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': phase}):
+            trigger = phase if profile == 'reopen' else f'{profile}-{phase}'
+            if gate_editor_process(project, out, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': trigger}):
                 return 1
-        return 0
+        return check_settings_audit(project, root) if profile == 'reopen' else 0
     variable, trigger = ((CYCLE_VARIABLE, 'EDITOR_ADD_TAG_CYCLE_ENGINE') if profile == 'cycle'
                          else (VARIABLE, 'EDITOR_ADD_TAG_ENGINE_EDIT'))
     return gate_editor_process(project, root, profile, variable, {trigger: '1'})
+
+
+def check_settings_audit(project, root):
+    report = root/'doctor.json'
+    log_path = root/'doctor.log'
+    command = [str(value_probe.LAUNCHER), '--kind', 'tool', 'timeout', '120',
+               value_probe.engine_cli(), 'doctor', '-p', str(project), '--json']
+    with report.open('w') as output, log_path.open('w') as log:
+        code = subprocess.run(command, stdout=output, stderr=log).returncode
+    if code:
+        print(f'{PROBE.name} reopen: doctor exit {code}, log {log_path}')
+        return 1
+    incomplete = json.loads(report.read_text())['projectSettingsFields']['incomplete']
+    failures = [row for row in incomplete if row.get('asset') == 'ProjectSettings/TagManager.asset']
+    for failure in failures:
+        print(json.dumps(failure))
+    print(f'{PROBE.name} reopen: {len(failures)} TagManager audit errors, report {report}')
+    return int(bool(failures))
 
 
 def gate_editor_process(project, out, profile, variable, trigger):
@@ -127,7 +151,7 @@ def main():
         parser.error('record and publish require a profile')
     if args.mode == 'record':
         root = value_probe.run_root(PROBE, args.label).resolve()
-        if args.profile in ('reopen', 'layers'):
+        if args.profile in WRITERS or args.profile == 'layers':
             record_editor_session(root, args.label, args.profile)
         else:
             variable = CYCLE_VARIABLE if args.profile == 'cycle' else VARIABLE
@@ -138,13 +162,13 @@ def main():
     if args.mode == 'publish':
         roots = [value_probe.run_root(PROBE, label).resolve() for label in args.labels]
         value_probe.verify_sealed_value_repeats(roots)
-        if args.profile == 'reopen':
+        if args.profile in WRITERS:
             value_probe.verify_sealed_value_repeats([root/'write' for root in roots])
         for root in roots:
             verify_profile(root, args.profile)
         return value_probe.publish(PROBE, args.labels, profile=args.profile)
     results = []
-    for profile in ('edit', 'cycle', 'reopen', 'layers'):
+    for profile in ('edit', 'cycle', 'reopen', 'layers', 'continuations'):
         if args.profile in (profile, None):
             results.append(gate_editor_session(profile, f'{args.label}-{profile}'))
     if args.profile in ('play', None):

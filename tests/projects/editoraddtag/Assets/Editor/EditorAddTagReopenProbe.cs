@@ -31,6 +31,8 @@ public static class EditorAddTagReopenProbe
             case "write": Write(); break;
             case "read": Read(); break;
             case "layers": RecordLayerNames(); break;
+            case "continuations-write": WriteContinuations(); break;
+            case "continuations-read": ReadContinuations(); break;
         }
     }
 
@@ -43,13 +45,46 @@ public static class EditorAddTagReopenProbe
 
     public static void Read() => EditorApplication.delayCall += Capture;
 
+    static readonly string LongSortingName = new string('W', 76) + " #sort";
+
+    public static void WriteContinuations() => EditorApplication.delayCall += () =>
+    {
+        using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
+        var live = InternalEditorUtility.tags;
+        bool allLive = ReadTags(settings).All(live.Contains);
+        SortingName(settings).stringValue = LongSortingName;
+        settings.ApplyModifiedProperties();
+        AssetDatabase.SaveAssets();
+        CaptureContinuations(allLive);
+    };
+
+    public static void ReadContinuations() => EditorApplication.delayCall += () => CaptureContinuations();
+
+    static SerializedProperty SortingName(SerializedObject settings) =>
+        settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(1).FindPropertyRelative("name");
+
+    static void CaptureContinuations(bool? liveBeforeWrite = null)
+    {
+        using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
+        var serialized = ReadTags(settings);
+        var liveTags = InternalEditorUtility.tags;
+        var lines = File.ReadAllLines(SettingsPath);
+        int sorting = Array.FindIndex(lines, line => line.StartsWith("  - name: WWWW", StringComparison.Ordinal));
+        Finish(new[] {
+            Encode("tags.serialized", string.Join("|", serialized)),
+            Encode("tags.allLive", (liveBeforeWrite ?? serialized.All(liveTags.Contains)).ToString()),
+            Encode("sorting.name", SortingLayer.IDToName(42) + "|" + SortingLayer.NameToID(LongSortingName) + "|" + SortingName(settings).stringValue),
+            Encode("sorting.lines", sorting < 0 ? "" : string.Join("\n", lines.Skip(sorting).Take(2))),
+        });
+    }
+
     public static void RecordLayerNames() => EditorApplication.delayCall += () =>
     {
         try
         {
             using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
             var ordinary = settings.FindProperty("layers").GetArrayElementAtIndex(8);
-            var sorting = settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(1).FindPropertyRelative("name");
+            var sorting = SortingName(settings);
             var rendering = settings.FindProperty("m_RenderingLayers").GetArrayElementAtIndex(1);
             Finish(new[] {
                 Encode("layer", LayerMask.NameToLayer("null") + "|" + LayerMask.LayerToName(8) + "|" + ordinary.stringValue),
@@ -68,12 +103,16 @@ public static class EditorAddTagReopenProbe
     {
         var tags = InternalEditorUtility.tags;
         using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
-        var stored = settings.FindProperty("tags");
-        var serialized = Enumerable.Range(0, stored.arraySize)
-            .Select(i => stored.GetArrayElementAtIndex(i).stringValue).ToArray();
+        var serialized = ReadTags(settings);
         var rows = Tags.Select(tag => Encode(tag.Key, tags.Contains(tag.Name) + "|" + serialized.Contains(tag.Name))).ToList();
         rows.Add(Encode("settingsBytes", Convert.ToBase64String(File.ReadAllBytes(SettingsPath))));
         Finish(rows);
+    }
+
+    static string[] ReadTags(SerializedObject settings)
+    {
+        var stored = settings.FindProperty("tags");
+        return Enumerable.Range(0, stored.arraySize).Select(i => stored.GetArrayElementAtIndex(i).stringValue).ToArray();
     }
 
     static void Finish(IEnumerable<string> rows)
