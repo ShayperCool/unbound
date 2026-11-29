@@ -410,12 +410,9 @@ namespace Unbound.Runtime
         static void ApplyTags(YNode body)
         {
             TagManager.SetProjectTags(body.Get("tags")?.Seq().Select(t => t.AsString()) ?? Array.Empty<string>(), replace: true);
-            int i = 0;
-            foreach (var layer in body.Get("layers")?.Seq() ?? Array.Empty<YNode>())
-            {
-                if (i >= 32) break;
-                TagManager.Layers[i++] = layer.AsString();
-            }
+            var layers = body.Get("layers");
+            if (!Compat.TagManagerScalarLayoutMeasured || !IsUnparsedLayerList(layers))
+                TagManager.SetProjectLayers(LayerStrings(layers));
             var sorting = body.Get("m_SortingLayers")?.Seq().ToList();
             if (sorting != null && sorting.Count > 0)
             {
@@ -431,12 +428,21 @@ namespace Unbound.Runtime
             var names = list?.Seq().Select(layer => layer.AsString()).ToArray();
             if (!Compat.TagManagerScalarLayoutMeasured) return names;
             // An undecoded authored list cannot replace the live names.
-            if (list is { Kind: YKind.Scalar } && !string.IsNullOrWhiteSpace(list.Scalar) || list is { Kind: YKind.Map, Count: > 0 })
+            if (IsUnparsedLayerList(list))
                 return null;
             if (names == null || names.Length == 0) return new[] { "Default" };
             names[0] = "Default";
             return names;
         }
+
+        static bool IsUnparsedLayerList(YNode list) =>
+            list is { Kind: YKind.Scalar } && !string.IsNullOrWhiteSpace(list.Scalar) || list is { Kind: YKind.Map, Count: > 0 };
+
+        static IEnumerable<string> LayerStrings(YNode list) =>
+            list?.Seq().Select(layer => layer.AsString()) ?? Array.Empty<string>();
+
+        internal static YText OrdinaryLayerProperty(YText value) =>
+            SerializeTagManagerNames(TagManager.NormalizeLayerNames(LayerStrings(value?.ToNode())), value);
 
         internal static YText RenderingLayerProperty(YText value)
         {
@@ -625,15 +631,7 @@ namespace Unbound.Runtime
             var tags = source.Get("tags")?.Seq().Select(tag => tag.AsString()) ?? Array.Empty<string>();
             body.Add("tags", SerializeTagManagerNames(tags, document.Body.Get("tags")));
 
-            var layers = TagManager.DefaultLayers();
-            int index = 0;
-            foreach (var layer in source.Get("layers")?.Seq() ?? Array.Empty<YNode>())
-            {
-                if (index == layers.Length) break;
-                if (layers[index].Length == 0) layers[index] = layer.AsString();
-                index++;
-            }
-            body.Add("layers", SerializeTagManagerNames(layers, document.Body.Get("layers")));
+            body.Add("layers", OrdinaryLayerProperty(document.Body.Get("layers")));
 
             var sorting = YText.Seq();
             var sortingLayers = source.Get("m_SortingLayers")?.Seq() ?? Array.Empty<YNode>();
@@ -728,7 +726,11 @@ namespace Unbound.Runtime
             foreach (var s in file.Tree)
             {
                 var value = body.Get(s.Name);
-                if (tagManager && s.Name == "m_RenderingLayers") value = SettingsAssets.RenderingLayerProperty(value);
+                if (tagManager)
+                {
+                    if (s.Name == "layers") value = SettingsAssets.OrdinaryLayerProperty(value);
+                    else if (s.Name == "m_RenderingLayers") value = SettingsAssets.RenderingLayerProperty(value);
+                }
                 Add(root, Build(root, s, value, -1));
             }
             return root;
