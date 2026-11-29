@@ -799,6 +799,11 @@ namespace Unbound.Runtime
                         seq.Items.Add(YText.Scalar(""));
                     continue;
                 }
+                if (compactItem && array == TagManagerArray.RenderingLayers && !rest.Contains(":\t", StringComparison.Ordinal))
+                {
+                    ReadCompactRenderingName(rest, lines, ref at, indent, itemIndent, ref resumedIndent, seq.Items);
+                    continue;
+                }
                 if (KeyEnd(rest, sortingEntries) >= 0)
                 {
                     seq.Items.Add(ParseMap(lines, ref at, itemIndent, rest, tagManagerScalars));
@@ -807,11 +812,6 @@ namespace Unbound.Runtime
                 if (tagManagerScalars && rest.Length > 0 && rest[0] is not '\'' and not '"' && rest.Contains(":\t", StringComparison.Ordinal))
                 {
                     seq.Items.Add(YText.Scalar(""));
-                    continue;
-                }
-                if (compactItem && array == TagManagerArray.RenderingLayers)
-                {
-                    ReadCompactRenderingName(rest, lines, ref at, indent, itemIndent, ref resumedIndent, seq.Items);
                     continue;
                 }
                 var value = ReadValue(rest, lines, ref at, line.Indent, tagManagerScalars, out var tail);
@@ -832,8 +832,8 @@ namespace Unbound.Runtime
         static void ReadCompactRenderingName(string text, List<Line> lines, ref int at,
             int sequenceIndent, int itemIndent, ref int? resumedIndent, List<YText> items)
         {
-            var value = new StringBuilder(text);
-            int blankLines = 0;
+            var value = KeyEnd(text, tagManager: true) < 0 ? new StringBuilder(text) : null;
+            bool afterBlank = false;
             bool extraSlot = false;
             while (true)
             {
@@ -844,11 +844,12 @@ namespace Unbound.Runtime
                 }
                 var next = lines[at];
                 var token = next.Text.TrimStart(' ', '\t');
-                if (next.EmptyLinesBefore > 0 || token.Length == 0)
+                if (next.EmptyLinesBefore > 0 || next.Text.Length == 0)
                 {
                     if (next.EmptyLinesBefore == 0 && next.Indent >= itemIndent)
                     {
-                        blankLines++;
+                        if (!next.UnterminatedLine) value?.Append('\n');
+                        afterBlank = true;
                         at++;
                         continue;
                     }
@@ -863,11 +864,10 @@ namespace Unbound.Runtime
                     if (mapping) value = null;
                     else if (value != null)
                     {
-                        if (blankLines == 0) value.Append(' ');
-                        else value.Append('\n', blankLines);
+                        if (!afterBlank) value.Append(' ');
                         value.Append(next.Text);
                     }
-                    blankLines = 0;
+                    afterBlank = false;
                     at++;
                     continue;
                 }
@@ -881,7 +881,7 @@ namespace Unbound.Runtime
             var scalar = YText.Scalar(YamlScalars.Text(value?.ToString(), 0, 0, false));
             scalar.TagManagerQuote = scalar.Raw.StartsWith('"');
             items.Add(scalar);
-            if (extraSlot) items.Add(YText.Scalar(""));
+            if (extraSlot && value != null) items.Add(YText.Scalar(""));
         }
 
         // Count structural delimiters in a tabbed block header and detect an absent final value.

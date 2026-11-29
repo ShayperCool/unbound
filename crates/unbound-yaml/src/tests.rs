@@ -695,6 +695,20 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
             &[Some("- First\nSecond"), Some("Tail")],
             true,
         ),
+        ("First\n    \n", &[Some("- First\n"), Some("Tail")], true),
+        (
+            "First  \n    \n    \n    Second\n",
+            &[Some("- First  \n\nSecond"), Some("Tail")],
+            true,
+        ),
+        (
+            "First\n    \t\n    Second\n",
+            &[Some("- First \t Second"), Some("Tail")],
+            true,
+        ),
+        ("First\n  \t\n    Second\n", &[Some("- First")], false),
+        ("First\n    - Nested: Value\n\n", &[None], false),
+        ("{Name: Value}\n    Second\n", &[None, Some("Tail")], true),
     ];
     for &(tail, names, keeps_fields) in cases {
         let text = format!(

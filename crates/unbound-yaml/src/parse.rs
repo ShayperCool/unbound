@@ -293,6 +293,11 @@ impl<'a> Parser<'a> {
                 items.extend(std::iter::repeat_n(Value::Null, slots));
                 continue;
             }
+            if matches!(kind, SequenceKind::RenderingLayers) && compact_item && !content.contains(":\t") {
+                self.pos += 1;
+                self.parse_compact_rendering_name(indent, column, &mut resumed_indent, &mut items);
+                continue;
+            }
             let item = if content.is_empty() {
                 self.pos += 1;
                 match self.peek_content() {
@@ -311,10 +316,6 @@ impl<'a> Parser<'a> {
                 self.parse_block(column)?
             } else {
                 self.pos += 1;
-                if matches!(kind, SequenceKind::RenderingLayers) && compact_item && !content.contains(":\t") {
-                    self.parse_compact_rendering_name(indent, column, &mut resumed_indent, &mut items);
-                    continue;
-                }
                 if self.tag_manager_lines.is_some() && content.starts_with(['\'', '"']) {
                     let (value, mut tail) =
                         self.parse_quoted_value(self.physical_suffix(content), line.number)?;
@@ -349,15 +350,19 @@ impl<'a> Parser<'a> {
         items: &mut Vec<Value>,
     ) {
         let physical = self.tag_manager_lines.as_ref().unwrap();
-        let mut value = Some(physical[self.pos - 1][column..].to_owned());
-        let mut blank_lines = 0;
+        let first = &physical[self.pos - 1][column..];
+        let mut value = split_key(first, true).is_none().then(|| first.to_owned());
+        let mut after_blank = false;
         let mut extra_slot = false;
         while let Some(next) = self.lines.get(self.pos) {
             let text = &physical[self.pos][next.indent..];
             let token = text.trim_start_matches([' ', '\t']);
-            if token.is_empty() {
+            if text.is_empty() {
                 if next.indent >= column {
-                    blank_lines += 1;
+                    if self.pos + 1 < physical.len() && let Some(value) = &mut value {
+                        value.push('\n');
+                    }
+                    after_blank = true;
                     self.pos += 1;
                     continue;
                 }
@@ -365,21 +370,21 @@ impl<'a> Parser<'a> {
                 self.discard_tag_manager_body();
                 break;
             }
-            let mapping = !token.starts_with(['[', '{']) && split_key(token, true).is_some();
+            let mapping = !token.is_empty()
+                && !token.starts_with(['[', '{'])
+                && split_key(token, true).is_some();
             if next.indent >= column {
                 // A mapping in the value column makes this a structured item, whose name
                 // slot is empty. Consume its physical lines without parsing it as a name.
                 if mapping {
                     value = None;
                 } else if let Some(value) = &mut value {
-                    if blank_lines == 0 {
+                    if !after_blank {
                         value.push(' ');
-                    } else {
-                        value.extend(std::iter::repeat_n('\n', blank_lines));
                     }
                     value.push_str(text);
                 }
-                blank_lines = 0;
+                after_blank = false;
                 self.pos += 1;
                 continue;
             }
@@ -393,8 +398,9 @@ impl<'a> Parser<'a> {
             }
             break;
         }
+        let add_empty = extra_slot && value.is_some();
         items.push(value.map_or(Value::Null, Value::Scalar));
-        if extra_slot {
+        if add_empty {
             items.push(Value::Null);
         }
     }
