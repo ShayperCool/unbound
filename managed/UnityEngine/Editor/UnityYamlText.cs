@@ -257,6 +257,8 @@ namespace Unbound.Runtime
                     doc.Body = ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars);
             }
             doc.Body ??= YText.Map();
+            if (tagManagerScalars && doc.Body.Kind == YKind.Map && doc.Body.Get("tags") == null)
+                doc.Body.Add("tags", YText.Seq(flow: true));
             return doc;
         }
 

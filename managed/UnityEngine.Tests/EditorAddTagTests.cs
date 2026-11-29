@@ -109,6 +109,34 @@ namespace UnityEngine.Tests
             });
         }
 
+        [Fact]
+        public void AddTagCreatesTheFirstEntryWhenTheFieldWasAbsent()
+        {
+            WithTagManager("  serializedVersion: 3\n  m_RenderingLayers: [Default, Custom]\n", (path, file) =>
+            {
+                const string tag = "First measured tag";
+                var priorTags = InternalEditorUtility.tags;
+                string original = File.ReadAllText(path);
+                using var settings = new SerializedObject(file.Object);
+                Assert.Equal(0, settings.FindProperty("tags").arraySize);
+                try
+                {
+                    InternalEditorUtility.AddTag(tag);
+                    settings.Update();
+
+                    Assert.Contains(tag, InternalEditorUtility.tags);
+                    Assert.Equal(tag, settings.FindProperty("tags").GetArrayElementAtIndex(0).stringValue);
+                    Assert.Equal(original, File.ReadAllText(path));
+
+                    AssetDatabase.SaveAssets();
+                    var document = Assert.Single(UnityYamlText.Parse(File.ReadAllText(path)));
+                    Assert.Equal(tag, Assert.Single(document.Body.Get("tags").Items).Text);
+                    Assert.Equal("Custom", document.Body.Get("m_RenderingLayers").Items[1].Text);
+                }
+                finally { Unbound.Runtime.TagManager.SetProjectTags(priorTags, replace: true); }
+            });
+        }
+
         [Theory]
         [InlineData("--- # trailing separator\n")]
         [InlineData("--- &2\nTagManager:\n  tags:\n  - Second\n")]
