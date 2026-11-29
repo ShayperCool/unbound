@@ -53,4 +53,13 @@
 {"k":"polygon.extentNaN","v":"0|Assert:empty|0,0;0,0;0,0;0,0;0,0"}
 {"k":"polygon.scriptTrace","v":"0|Assert:nonempty|0,0;0,0;0,0;0,0;0,0"}
 {"k":"polygon.fullTrace","v":"0|Assert:nonempty|0,0;0,0;0,0;0,0;0,0"}
+{"k":"polygon.physics.invalidFit","v":"0,0;0,0;0,0;0,0;0,0|0|None"}
+{"k":"polygon.physics.overflowY","v":"0,0;0,0;0,0;0,0;0,0|0|None"}
+{"k":"polygon.physics.replacement","v":"0,0;1,0;0,1|1|None"}
+{"k":"polygon.physics.coincident","v":"2,3;2,3;2,3;2,3;2,3|0|None"}
+{"k":"polygon.physics.coincidentRebuild","v":"2,3;2,3;2,3;2,3;2,3|0|None"}
+{"k":"polygon.physics.mixed","v":"0,0;1,0;0,1|1|None"}
+{"k":"polygon.physics.allCoincident","v":"0,0;0,0;0,0|0|None"}
+{"k":"polygon.physics.two","v":"0,0;1,0|0|NoShapes"}
+{"k":"polygon.physics.noPaths","v":"|0|NoShapes"}
 {"k":"complete","v":true}
