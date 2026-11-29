@@ -1,0 +1,100 @@
+{"k":"open/EditStyle.uss","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"importer/EditStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False"}
+{"k":"imported/EditStyle.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"type/EditStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"default/EditStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"available/EditStyle.uss","v":"[UnityEditor.UIElements.StyleSheets.StyleSheetImporter,UssOverrideImporter]"}
+{"k":"override/EditStyle.uss","v":"null"}
+{"k":"open/FullStyle.uss","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"importer/FullStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False"}
+{"k":"imported/FullStyle.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"type/FullStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"default/FullStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"available/FullStyle.uss","v":"[UnityEditor.UIElements.StyleSheets.StyleSheetImporter,UssOverrideImporter]"}
+{"k":"override/FullStyle.uss","v":"null"}
+{"k":"open/FullTheme.tss","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12388, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"importer/FullTheme.tss","v":"UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter disableValidation=False"}
+{"k":"imported/FullTheme.tss","v":"UnityEngine.UIElements.ThemeStyleSheet"}
+{"k":"type/FullTheme.tss","v":"UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter"}
+{"k":"default/FullTheme.tss","v":"UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter"}
+{"k":"available/FullTheme.tss","v":"[UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter]"}
+{"k":"override/FullTheme.tss","v":"null"}
+{"k":"open/FullView.uxml","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 13804, guid: 0000000000000000e000000000000000, type: 0}\n"}
+{"k":"importer/FullView.uxml","v":"UnityEditor.UIElements.UIElementsViewImporter"}
+{"k":"imported/FullView.uxml","v":"UnityEngine.UIElements.VisualTreeAsset"}
+{"k":"type/FullView.uxml","v":"UnityEditor.UIElements.UIElementsViewImporter"}
+{"k":"default/FullView.uxml","v":"UnityEditor.UIElements.UIElementsViewImporter"}
+{"k":"available/FullView.uxml","v":"[UnityEditor.UIElements.UIElementsViewImporter]"}
+{"k":"override/FullView.uxml","v":"null"}
+{"k":"open/GuidStyle.uss","v":"fileFormatVersion: 2\nguid: (guid)\n"}
+{"k":"importer/GuidStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False"}
+{"k":"imported/GuidStyle.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"type/GuidStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"default/GuidStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"available/GuidStyle.uss","v":"[UnityEditor.UIElements.StyleSheets.StyleSheetImporter,UssOverrideImporter]"}
+{"k":"override/GuidStyle.uss","v":"null"}
+{"k":"open/GuidTheme.tss","v":"fileFormatVersion: 2\nguid: (guid)\n"}
+{"k":"importer/GuidTheme.tss","v":"UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter disableValidation=False"}
+{"k":"imported/GuidTheme.tss","v":"UnityEngine.UIElements.ThemeStyleSheet"}
+{"k":"type/GuidTheme.tss","v":"UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter"}
+{"k":"default/GuidTheme.tss","v":"UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter"}
+{"k":"available/GuidTheme.tss","v":"[UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter]"}
+{"k":"override/GuidTheme.tss","v":"null"}
+{"k":"open/GuidView.uxml","v":"fileFormatVersion: 2\nguid: (guid)\n"}
+{"k":"importer/GuidView.uxml","v":"UnityEditor.UIElements.UIElementsViewImporter"}
+{"k":"imported/GuidView.uxml","v":"UnityEngine.UIElements.VisualTreeAsset"}
+{"k":"type/GuidView.uxml","v":"UnityEditor.UIElements.UIElementsViewImporter"}
+{"k":"default/GuidView.uxml","v":"UnityEditor.UIElements.UIElementsViewImporter"}
+{"k":"available/GuidView.uxml","v":"[UnityEditor.UIElements.UIElementsViewImporter]"}
+{"k":"override/GuidView.uxml","v":"null"}
+{"k":"open/NoValidateStyle.uss","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 1\n"}
+{"k":"importer/NoValidateStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=True"}
+{"k":"imported/NoValidateStyle.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"type/NoValidateStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"default/NoValidateStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"available/NoValidateStyle.uss","v":"[UnityEditor.UIElements.StyleSheets.StyleSheetImporter,UssOverrideImporter]"}
+{"k":"override/NoValidateStyle.uss","v":"null"}
+{"k":"open/OverrideStyle.uss","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"importer/OverrideStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False"}
+{"k":"imported/OverrideStyle.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"type/OverrideStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"default/OverrideStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"available/OverrideStyle.uss","v":"[UnityEditor.UIElements.StyleSheets.StyleSheetImporter,UssOverrideImporter]"}
+{"k":"override/OverrideStyle.uss","v":"null"}
+{"k":"open/WrongDefault.uss","v":"fileFormatVersion: 2\nguid: (guid)\nDefaultImporter:\n  externalObjects: {}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"}
+{"k":"importer/WrongDefault.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False"}
+{"k":"imported/WrongDefault.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"type/WrongDefault.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"default/WrongDefault.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"available/WrongDefault.uss","v":"[UnityEditor.UIElements.StyleSheets.StyleSheetImporter,UssOverrideImporter]"}
+{"k":"override/WrongDefault.uss","v":"null"}
+{"k":"open/WrongScripted.uss","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"importer/WrongScripted.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False"}
+{"k":"imported/WrongScripted.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"type/WrongScripted.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"default/WrongScripted.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter"}
+{"k":"available/WrongScripted.uss","v":"[UnityEditor.UIElements.StyleSheets.StyleSheetImporter,UssOverrideImporter]"}
+{"k":"override/WrongScripted.uss","v":"null"}
+{"k":"force/FullStyle.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"force/FullStyle.uss.logs","v":"Warning: Assets/Data/FullStyle.uss (line 2): warning: Expected (<length-percentage> | auto) but found 'bogus'\n    width: bogus"}
+{"k":"force/NoValidateStyle.uss","v":"UnityEngine.UIElements.StyleSheet"}
+{"k":"edit/so_before","v":"Boolean:False"}
+{"k":"edit/set_disableValidation","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=True"}
+{"k":"edit/after_disableValidation.meta","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 1\n"}
+{"k":"edit/set_userData","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=True userData='styled'"}
+{"k":"edit/after_userData.meta","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: styled\n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 1\n"}
+{"k":"labels/GuidStyle.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False | UnityEngine.UIElements.StyleSheet"}
+{"k":"labels/GuidStyle.uss/meta","v":"fileFormatVersion: 2\nguid: (guid)\nlabels:\n- probe\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"labels/GuidTheme.tss","v":"UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter disableValidation=False | UnityEngine.UIElements.ThemeStyleSheet"}
+{"k":"labels/GuidTheme.tss/meta","v":"fileFormatVersion: 2\nguid: (guid)\nlabels:\n- probe\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12388, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"labels/GuidView.uxml","v":"UnityEditor.UIElements.UIElementsViewImporter | UnityEngine.UIElements.VisualTreeAsset"}
+{"k":"labels/GuidView.uxml/meta","v":"fileFormatVersion: 2\nguid: (guid)\nlabels:\n- probe\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 13804, guid: 0000000000000000e000000000000000, type: 0}\n"}
+{"k":"labels/WrongDefault.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False | UnityEngine.UIElements.StyleSheet"}
+{"k":"labels/WrongDefault.uss/meta","v":"fileFormatVersion: 2\nguid: (guid)\nlabels:\n- probe\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"labels/WrongScripted.uss","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False | UnityEngine.UIElements.StyleSheet"}
+{"k":"labels/WrongScripted.uss/meta","v":"fileFormatVersion: 2\nguid: (guid)\nlabels:\n- probe\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"override_flow/set","v":"UssOverrideImporter | override=UssOverrideImporter | UnityEngine.TextAsset 'UssOverrideImporter:.ovr { color: white; }'"}
+{"k":"override_flow/set.meta","v":"fileFormatVersion: 2\nguid: (guid)\nimporterOverride:\n  nativeImporterType: 2089858483\n  scriptedImporterType:\n    serializedVersion: 2\n    Hash: 671aa97d6832fb0aeeb264710d316372\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 11500000, guid: 1a2b3c4d5e6f40118233445566778801, type: 3}\n  tagValue: 0\n"}
+{"k":"override_flow/clear","v":"UnityEditor.UIElements.StyleSheets.StyleSheetImporter disableValidation=False | override=null | UnityEngine.UIElements.StyleSheet"}
+{"k":"override_flow/clear.meta","v":"fileFormatVersion: 2\nguid: (guid)\nScriptedImporter:\n  internalIDToNameTable: []\n  externalObjects: {}\n  serializedVersion: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n  script: {fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}\n  disableValidation: 0\n"}
+{"k":"complete","v":true}

@@ -54,17 +54,6 @@
     "reason": "The runtime's own exception message: Unity's Mono writes NullReferenceException's without the final period CoreCLR writes"
   },
   {
-    "case": "label-metas",
-    "key": "Style.uss.importer",
-    "reference": [
-      "StyleSheetImporter"
-    ],
-    "actual": [
-      "AssetImporter"
-    ],
-    "reason": "The Editor's StyleSheetImporter (a .uss file's importer) has no class in Unbound, which imports style sheets itself: a style sheet's GUID-only .meta answers AssetImporter where the Editor answers StyleSheetImporter (follow-up; tests/projects/importerpick Guid.uss)"
-  },
-  {
     "case": "prefab-dirty-saves",
     "key": "fields.changed.collider",
     "reference": [
