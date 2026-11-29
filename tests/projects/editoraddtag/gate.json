@@ -18,6 +18,7 @@
     "managed/UnityEngine/Runtime/MainThreadCheck.cs",
     "crates/unbound-project/src/settings.rs",
     "crates/unbound-runtime/src/config.rs",
+    "crates/unbound/src/doctor_fields.rs",
     "crates/unbound-yaml/src/",
     "tests/projects/analyticssession/Packages",
     "tests/projects/analyticssession/ProjectSettings",
