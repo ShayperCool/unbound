@@ -61,6 +61,7 @@ public static class EditorAddTagReopenProbe
             case "flow-tab-value":
             case "empty-layer-entries":
             case "first-tag":
+            case "missing-tag-field":
             case "tabbed-tag-body":
             case "empty-sorting-map":
             case "tag-body-boundary":
