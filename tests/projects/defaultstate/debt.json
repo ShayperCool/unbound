@@ -3598,31 +3598,31 @@
     {
       "key": "UnityEditorInternal.ReorderableList+Defaults/Field/UnityEditorInternal.ReorderableList+Defaults/iconToolbarMinus",
       "module": "UnityEditor.CoreModule",
-      "reason": "Q757 context: the reference is the batch-mode Editor's, where ReorderableList.Defaults' constructor reads EditorStyles, which do not exist there before any GUI has run (NullReferenceException). Unbound plays as the interactive Editor, whose styles exist from the start, so the constructor succeeds. The windowed Editor's values are unmeasured (its default-state capture stalls before the probe runs); the raw difference is kept.",
+      "reason": "Q757 context: the reference is the batch-mode Editor's, where ReorderableList.Defaults' constructor reads EditorStyles, which do not exist there before any GUI has run (NullReferenceException). Unbound plays as the interactive Editor, whose styles exist from the start, so the constructor succeeds. The windowed Editor's values are unmeasured (its default-state capture stalls before the probe runs); the raw difference is kept. Its icon fields now load the dark-skin built-in toolbar icons through EditorGUIUtility.TrIconContent.",
       "expected": null,
       "actual": {
         "status": "value",
-        "value": "UnityEngine.GUIContent{image=null;text=null;tooltip=string:Remove selection from the list}"
+        "value": "UnityEngine.GUIContent{image=object:UnityEngine.Texture2D:d_Toolbar Minus;text=string:;tooltip=string:Remove selection from the list}"
       }
     },
     {
       "key": "UnityEditorInternal.ReorderableList+Defaults/Field/UnityEditorInternal.ReorderableList+Defaults/iconToolbarPlus",
       "module": "UnityEditor.CoreModule",
-      "reason": "Q757 context: the reference is the batch-mode Editor's, where ReorderableList.Defaults' constructor reads EditorStyles, which do not exist there before any GUI has run (NullReferenceException). Unbound plays as the interactive Editor, whose styles exist from the start, so the constructor succeeds. The windowed Editor's values are unmeasured (its default-state capture stalls before the probe runs); the raw difference is kept.",
+      "reason": "Q757 context: the reference is the batch-mode Editor's, where ReorderableList.Defaults' constructor reads EditorStyles, which do not exist there before any GUI has run (NullReferenceException). Unbound plays as the interactive Editor, whose styles exist from the start, so the constructor succeeds. The windowed Editor's values are unmeasured (its default-state capture stalls before the probe runs); the raw difference is kept. Its icon fields now load the dark-skin built-in toolbar icons through EditorGUIUtility.TrIconContent.",
       "expected": null,
       "actual": {
         "status": "value",
-        "value": "UnityEngine.GUIContent{image=null;text=null;tooltip=string:Add to the list}"
+        "value": "UnityEngine.GUIContent{image=object:UnityEngine.Texture2D:d_Toolbar Plus;text=string:;tooltip=string:Add to the list}"
       }
     },
     {
       "key": "UnityEditorInternal.ReorderableList+Defaults/Field/UnityEditorInternal.ReorderableList+Defaults/iconToolbarPlusMore",
       "module": "UnityEditor.CoreModule",
-      "reason": "Q757 context: the reference is the batch-mode Editor's, where ReorderableList.Defaults' constructor reads EditorStyles, which do not exist there before any GUI has run (NullReferenceException). Unbound plays as the interactive Editor, whose styles exist from the start, so the constructor succeeds. The windowed Editor's values are unmeasured (its default-state capture stalls before the probe runs); the raw difference is kept.",
+      "reason": "Q757 context: the reference is the batch-mode Editor's, where ReorderableList.Defaults' constructor reads EditorStyles, which do not exist there before any GUI has run (NullReferenceException). Unbound plays as the interactive Editor, whose styles exist from the start, so the constructor succeeds. The windowed Editor's values are unmeasured (its default-state capture stalls before the probe runs); the raw difference is kept. Its icon fields now load the dark-skin built-in toolbar icons through EditorGUIUtility.TrIconContent.",
       "expected": null,
       "actual": {
         "status": "value",
-        "value": "UnityEngine.GUIContent{image=null;text=null;tooltip=string:Choose to add to the list}"
+        "value": "UnityEngine.GUIContent{image=object:UnityEngine.Texture2D:d_Toolbar Plus More;text=string:;tooltip=string:Choose to add to the list}"
       }
     },
     {
