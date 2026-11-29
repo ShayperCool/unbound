@@ -52,7 +52,10 @@ def main():
                     value_probe.record(PROBE, 'EditorStylesRunner.Record', VARIABLE, label, batch=False, base=BASE)
             else:
                 engine_args = ['--frames', '60', '--size', '320x180', '--move', '4:160,90', '--focus', '1:on']
-                codes.append(value_probe.gate(PROBE, VARIABLE, label, 1e-6, engine_args, base=BASE, profile=theme))
+                skin = 1 if theme == 'dark' else 0
+                codes.append(value_probe.gate(
+                    PROBE, VARIABLE, label, 1e-6, engine_args, base=BASE, profile=theme,
+                    engine_env=lambda out, skin=skin: value_probe.private_editor_prefs(out, {'UserSkin': skin})))
     return max(codes, default=0)
 
 

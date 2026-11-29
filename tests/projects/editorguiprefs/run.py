@@ -27,7 +27,9 @@ def main():
         return 0
     if args.mode == 'publish':
         return value_probe.publish(PROBE, args.labels)
-    return value_probe.gate(PROBE, VARIABLE, args.label, 0, ['--headless', '120'], base=BASE)
+    return value_probe.gate(
+        PROBE, VARIABLE, args.label, 0, ['--headless', '120'], base=BASE,
+        engine_env=lambda out: value_probe.private_editor_prefs(out, {}))
 
 
 if __name__ == '__main__':
