@@ -38117,8 +38117,11 @@ namespace UnityEditor.SceneManagement
         [global::Unbound.Stub] internal virtual void OnControlsGUI(global::UnityEditor.SceneView sceneView) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.OnControlsGUI"); }
         [global::Unbound.Stub] protected internal virtual global::UnityEngine.Hash128 GetHashForStateStorage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.GetHashForStateStorage"); return default; }
         internal virtual bool showOptionsButton { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.showOptionsButton"); return default; } }
-        internal virtual bool hasUnsavedChanges { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.hasUnsavedChanges"); return default; } }
         internal bool setSelectionAndScrollWhenBecomingCurrentStage { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.setSelectionAndScrollWhenBecomingCurrentStage"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.Stage.setSelectionAndScrollWhenBecomingCurrentStage"); } }
+    }
+    unsafe partial class StageNavigationManager
+    {
+        [global::Unbound.Stub] internal static void Internal_SaveCurrentStageAsNew() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneManagement.StageNavigationManager.Internal_SaveCurrentStageAsNew"); }
     }
     unsafe static partial class StageUtility
     {

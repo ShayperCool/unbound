@@ -59,6 +59,7 @@ namespace UnityEditor
             typeof(PrefabUtility),
             typeof(PrefabStageUtility),
             typeof(PrefabStage),
+            typeof(SceneHierarchyHooks),
             typeof(Lightmapping),
             typeof(SceneView),
             typeof(EditorWindow),
@@ -329,6 +330,7 @@ namespace UnityEditor
             EditorApplication.RemoveDomainDelayedCallbacks(oldContext);
             UnityEditor.Connect.UnityConnect.RemoveDomainDelegates(oldContext);
             Toolbar.RemoveDomainSubToolbars(oldContext);
+            StageNavigationManager.RemoveDomainDelegates(oldContext);
             DragAndDrop.ClearDropHandlers();
         }
 

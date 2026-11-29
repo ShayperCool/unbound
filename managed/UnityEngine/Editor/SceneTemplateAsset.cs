@@ -93,13 +93,15 @@ namespace UnityEditor.SceneTemplate
         {
             if (script == null) return false;
             var type = script.GetClass();
-            return type != null && !type.IsAbstract && typeof(ISceneTemplatePipeline).IsAssignableFrom(type);
+            return type != null && typeof(ISceneTemplatePipeline).IsAssignableFrom(type);
         }
 
         internal ISceneTemplatePipeline CreatePipeline()
         {
             if (!IsValidPipeline(templatePipeline)) return null;
-            return Activator.CreateInstance(templatePipeline.GetClass()) as ISceneTemplatePipeline;
+            var type = templatePipeline.GetClass();
+            if (type == null || type.IsAbstract) return null;
+            return Activator.CreateInstance(type) as ISceneTemplatePipeline;
         }
 
         internal string GetTemplateScenePath()

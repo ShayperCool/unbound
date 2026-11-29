@@ -41,16 +41,31 @@ namespace UnityEditor.SceneManagement
 
         public T FindComponentOfType<T>() where T : Component
         {
-            foreach (var c in Object.FindObjectsByType<T>(FindObjectsSortMode.None))
-                if (Contains(c.gameObject)) return c;
-            return null;
+            var all = FindComponentsOfType<T>();
+            return all.Length > 0 ? all[0] : null;
         }
 
         public T[] FindComponentsOfType<T>() where T : Component
         {
-            var all = Object.FindObjectsByType<T>(FindObjectsSortMode.None);
-            var self = this;
-            return Array.FindAll(all, c => self.Contains(c.gameObject));
+            if (!IsValid())
+                throw new InvalidOperationException("StageHandle is not valid.");
+            var found = new System.Collections.Generic.List<T>();
+            if (m_IsMainStage)
+            {
+                for (int i = 0; i < SceneManager.sceneCount; i++)
+                {
+                    var s = SceneManager.GetSceneAt(i);
+                    if (!s.IsValid() || !s.isLoaded || s.Data?.IsPreview == true) continue;
+                    foreach (var root in s.GetRootGameObjects())
+                        found.AddRange(root.GetComponentsInChildren<T>(true));
+                }
+            }
+            else if (m_CustomScene.IsValid() && m_CustomScene.isLoaded)
+            {
+                foreach (var root in m_CustomScene.GetRootGameObjects())
+                    found.AddRange(root.GetComponentsInChildren<T>(true));
+            }
+            return found.ToArray();
         }
 
         public static bool operator ==(StageHandle s1, StageHandle s2) => s1.Equals(s2);
