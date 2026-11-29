@@ -593,6 +593,61 @@ namespace UnityEngine
                 || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(baseline.Extra, extra);
         }
 
+        static bool FloatBitEqual(float a, float b) => BitConverter.SingleToInt32Bits(a) == BitConverter.SingleToInt32Bits(b);
+
+        static bool ColorBitEqual(Color a, Color b) =>
+            FloatBitEqual(a.r, b.r) && FloatBitEqual(a.g, b.g) && FloatBitEqual(a.b, b.b) && FloatBitEqual(a.a, b.a);
+
+        static bool ObjectMatchesDocRef(Object current, ObjectRef docRef, bool allowUnloadedBuiltinSkybox = false)
+        {
+            bool hasCurrent = current != null && !current.m_Destroyed;
+            if (docRef.IsNull) return !hasCurrent;
+            if (!hasCurrent)
+                return allowUnloadedBuiltinSkybox && !Native.IsReady
+                    && docRef.FileId == 10304
+                    && string.Equals(docRef.Guid, "0000000000000000f000000000000000", StringComparison.OrdinalIgnoreCase);
+            return UnityEditor.AssetDatabase.TryGetGUIDAndLocalFileIdentifier(current, out var guid, out long fileId)
+                && fileId == docRef.FileId
+                && string.Equals(guid, docRef.Guid, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Whether reloading an unowned scene whose file now carries a RenderSettings
+        /// document <paramref name="docBody"/> would overwrite the currently in-effect settings.
+        /// Non-active scenes do not take effect on load, and owned scenes are tracked by
+        /// <see cref="IsModified"/>.</summary>
+        internal static bool WouldChangeInEffect(SceneData scene, YNode docBody)
+        {
+            if (scene == null || docBody == null || s_SceneSettings.ContainsKey(scene)) return false;
+            if (scene != SceneRegistry.Active) return false;
+            if (UnownedChanged(scene)) return true;
+            if (s_CustomProbe.HasValue) return true;
+            if (PeekNamedSun(s_Sun, s_PendingSun) != null || !docBody.Ref("m_Sun").IsNull) return true;
+            if (docBody.Get("m_AmbientProbe")?.Get("sh[ 0]") != null || !docBody.Ref("m_GeneratedSkyboxReflection").IsNull) return true;
+            if (s_Fog != docBody.Bool("m_Fog")) return true;
+            if (!ColorBitEqual(s_FogColor, docBody.Color("m_FogColor", s_FogColor))) return true;
+            if (s_FogMode != (FogMode)docBody.Int("m_FogMode", 3)) return true;
+            if (!FloatBitEqual(s_FogDensity, docBody.Float("m_FogDensity", 0.01f))) return true;
+            if (!FloatBitEqual(s_FogStart, docBody.Float("m_LinearFogStart"))) return true;
+            if (!FloatBitEqual(s_FogEnd, docBody.Float("m_LinearFogEnd", 300f))) return true;
+            if (!ColorBitEqual(s_AmbientSky, docBody.Color("m_AmbientSkyColor", s_AmbientSky))) return true;
+            if (!ColorBitEqual(s_AmbientEquator, docBody.Color("m_AmbientEquatorColor", s_AmbientEquator))) return true;
+            if (!ColorBitEqual(s_AmbientGround, docBody.Color("m_AmbientGroundColor", s_AmbientGround))) return true;
+            if (!FloatBitEqual(s_AmbientIntensity, docBody.Float("m_AmbientIntensity", 1f))) return true;
+            if (s_AmbientMode != (AmbientMode)docBody.Int("m_AmbientMode")) return true;
+            if (!ColorBitEqual(s_SubtractiveShadowColor, docBody.Color("m_SubtractiveShadowColor", s_SubtractiveShadowColor))) return true;
+            if (!FloatBitEqual(s_ReflectionIntensity, docBody.Float("m_ReflectionIntensity", 1f))) return true;
+            if (s_ReflectionBounces != docBody.Int("m_ReflectionBounces", 1)) return true;
+            if (s_DefaultReflectionMode != (DefaultReflectionMode)docBody.Int("m_DefaultReflectionMode")) return true;
+            if (s_DefaultReflectionResolution != docBody.Int("m_DefaultReflectionResolution", 128)) return true;
+            if (!FloatBitEqual(s_HaloStrength, docBody.Float("m_HaloStrength", 0.5f))) return true;
+            if (!FloatBitEqual(s_FlareStrength, docBody.Float("m_FlareStrength", 1f))) return true;
+            if (!FloatBitEqual(s_FlareFadeSpeed, docBody.Float("m_FlareFadeSpeed", 3f))) return true;
+            if (!ObjectMatchesDocRef(s_Skybox, docBody.Ref("m_SkyboxMaterial"), allowUnloadedBuiltinSkybox: true)) return true;
+            if (!ObjectMatchesDocRef(s_HaloTexture, docBody.Ref("m_HaloTexture"))) return true;
+            if (!ObjectMatchesDocRef(s_CustomReflection, docBody.Ref("m_CustomReflection"))) return true;
+            return false;
+        }
+
         internal static bool IsModified(SceneData scene)
         {
             if (scene == null || !s_SceneSettings.TryGetValue(scene, out var entry)) return false;

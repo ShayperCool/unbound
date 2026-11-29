@@ -826,9 +826,9 @@ namespace UnityEngine
             if (!anchor.IsNull) probeAnchor = resolver.Resolve(anchor, typeof(Transform)) as Transform;
         }
 
-        internal void WriteRendererData(UnityYamlWriter.Writer w)
+        internal void WriteRendererData(UnityYamlWriter.Writer w, bool includeEnabled = true)
         {
-            w.Bool("m_Enabled", m_Enabled);
+            if (includeEnabled) w.Bool("m_Enabled", m_Enabled);
             w.Int("m_CastShadows", (int)m_CastShadows);
             w.Bool("m_ReceiveShadows", m_ReceiveShadows);
             w.Int("m_MotionVectors", (int)motionVectorGenerationMode);

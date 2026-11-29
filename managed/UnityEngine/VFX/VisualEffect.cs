@@ -380,6 +380,16 @@ namespace UnityEngine.VFX
             }
         }
 
+        /// <summary>The effective serialized property sheet including unsaved runtime overrides,
+        /// without mutating this effect's stored sheet or dirty flag.</summary>
+        internal object SnapshotSheet()
+        {
+            if (!m_SheetChanged || m_Overridden == null) return m_Serialized;
+            var entries = m_Serialized == null ? null : new List<SerializedOverride>(m_Serialized);
+            WriteBack(ref entries);
+            return entries;
+        }
+
         /// <summary>Applies overrides to the sheet: an entry names the first property of its
         /// name; when that property has the entry's type it takes the entry's overridden flag,
         /// and its value when overridden. Other entries are left out.</summary>

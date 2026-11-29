@@ -338,7 +338,7 @@ namespace UnityEngine
             m_Enabled = body.Bool("m_Enabled", true);
         }
 
-        internal void WriteColliderData(UnityYamlWriter.Writer w)
+        internal void WriteColliderData(UnityYamlWriter.Writer w, bool includeEnabled = true)
         {
             w.Ref("m_Material", m_Material);
             w.Mask("m_IncludeLayers", m_IncludeLayers);
@@ -346,7 +346,7 @@ namespace UnityEngine
             w.Int("m_LayerOverridePriority", m_LayerOverridePriority);
             w.Bool("m_IsTrigger", m_IsTrigger);
             w.Bool("m_ProvidesContacts", m_ProvidesContacts);
-            w.Bool("m_Enabled", m_Enabled);
+            if (includeEnabled) w.Bool("m_Enabled", m_Enabled);
         }
 
         internal void CopyColliderData(Collider s)

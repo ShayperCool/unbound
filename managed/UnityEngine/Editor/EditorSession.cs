@@ -314,7 +314,7 @@ namespace Unbound.Runtime
 
         static bool IsEngineInternalType(Type type)
         {
-            if (type == typeof(ObjectRef)) return false;
+            if (type == typeof(ObjectRef) || type == typeof(ConstraintData)) return false;
             var ns = type.Namespace;
             if (ns == null) return false;
             return ns == "Unbound" || ns.StartsWith("Unbound.", StringComparison.Ordinal)
@@ -349,6 +349,13 @@ namespace Unbound.Runtime
             // explicitly (FeedComponent).
             if (declaring == typeof(Object) || declaring == typeof(Component) || declaring == typeof(Behaviour)
                 || declaring == typeof(Renderer) || declaring == typeof(Collider))
+                return true;
+            if (declaring == typeof(ConstraintData) && (field.Name == "m_CaptureRest" || field.Name == "Owner"))
+                return true;
+            if (declaring == typeof(UnityEngine.Tilemaps.Tilemap.Cell)
+                && (field.Name == nameof(UnityEngine.Tilemaps.Tilemap.Cell.Instantiated)
+                    || field.Name == nameof(UnityEngine.Tilemaps.Tilemap.Cell.Frame)
+                    || field.Name == nameof(UnityEngine.Tilemaps.Tilemap.Cell.AnimationTime)))
                 return true;
             if (declaring.Assembly == engineAsm)
             {
@@ -441,6 +448,7 @@ namespace Unbound.Runtime
             var previousField = new FieldInfo[4];
             var previousJoin = new bool[4];
             FieldInfo addressed = null;
+            FieldInfo ownedLoaded = null;
             for (int pos = 0; pos < il.Length;)
             {
                 int offset = pos;
@@ -449,6 +457,15 @@ namespace Unbound.Runtime
                 // A field whose address is taken is assigned, unless only to reset it (initobj).
                 if (addressed != null && op != System.Reflection.Emit.OpCodes.Initobj) assigned.Add(addressed);
                 addressed = null;
+                // An owned data field loaded only to call Clear() is a reader reset, not read state.
+                if (ownedLoaded != null)
+                {
+                    bool clearOnly = (op == System.Reflection.Emit.OpCodes.Call || op == System.Reflection.Emit.OpCodes.Callvirt)
+                        && module.ResolveMethod(token, typeArgs, methodArgs) is MethodBase clearMethod
+                        && clearMethod.Name == "Clear" && clearMethod.GetParameters().Length == 0;
+                    if (!clearOnly) assigned.Add(ownedLoaded);
+                    ownedLoaded = null;
+                }
                 FieldInfo ownField = null;
                 if (op.OperandType == System.Reflection.Emit.OperandType.InlineField)
                 {
@@ -479,7 +496,7 @@ namespace Unbound.Runtime
                         else if (op == System.Reflection.Emit.OpCodes.Ldflda)
                             addressed = field;
                         else if (op == System.Reflection.Emit.OpCodes.Ldfld && OwnedData(field.FieldType))
-                            assigned.Add(field);
+                            ownedLoaded = field;
                     }
                 }
                 else if (op == System.Reflection.Emit.OpCodes.Call || op == System.Reflection.Emit.OpCodes.Callvirt
@@ -503,6 +520,7 @@ namespace Unbound.Runtime
                 previous[0] = op; previousField[0] = ownField; previousJoin[0] = join;
             }
             if (addressed != null) assigned.Add(addressed);
+            if (ownedLoaded != null) assigned.Add(ownedLoaded);
         }
 
         /// <summary>Decodes the instruction at <paramref name="pos"/> and moves past it;
@@ -633,19 +651,50 @@ namespace Unbound.Runtime
         static bool OwnedData(Type type) => !type.IsValueType && type != typeof(string)
             && !typeof(Object).IsAssignableFrom(type) && !typeof(Delegate).IsAssignableFrom(type);
 
-        /// <summary>Computes a side-effect-free SHA-256 digest of a scene's serialized/authored
+        /// <summary>Snapshot of a scene's Edit-mode state: the SHA-256 digest of everything
+        /// <see cref="SceneFiles.Save"/> writes, plus per-component SHA-256 digests keyed by
+        /// <c>fileId</c> for components a save keeps as read (<see cref="SceneFiles.Writable"/>
+        /// is false). Storing kept-component digests per <c>fileId</c> keeps partial deletions and
+        /// hierarchy reorders order-independent across <see cref="SnapshotAfterSave"/>.</summary>
+        internal sealed class EditModeSnapshot
+        {
+            internal readonly byte[] MainHash;
+            internal readonly Dictionary<long, byte[]> KeptByFileId;
+            internal readonly bool HasUnfiledKept;
+
+            internal EditModeSnapshot(byte[] mainHash, Dictionary<long, byte[]> keptByFileId, bool hasUnfiledKept)
+            {
+                MainHash = mainHash;
+                KeptByFileId = keptByFileId;
+                HasUnfiledKept = hasUnfiledKept;
+            }
+
+            internal bool Matches(EditModeSnapshot other)
+            {
+                if (other == null || HasUnfiledKept != other.HasUnfiledKept) return false;
+                if (!CryptographicOperations.FixedTimeEquals(MainHash, other.MainHash)) return false;
+                if (KeptByFileId.Count != other.KeptByFileId.Count) return false;
+                foreach (var pair in KeptByFileId)
+                    if (!other.KeptByFileId.TryGetValue(pair.Key, out var cur)
+                        || !CryptographicOperations.FixedTimeEquals(pair.Value, cur))
+                        return false;
+                return true;
+            }
+        }
+
+        /// <summary>Computes a side-effect-free snapshot of a scene's serialized/authored
         /// Edit-mode hierarchy and state (excluding <see cref="SceneManagerInternal.KeptBySingleLoad"/>
         /// roots, shared engine worlds, runtime/render/physics caches and <c>[NonSerialized]</c> script
         /// fields, without invoking <c>OnBeforeSerialize</c>) so unmarked in-memory edits are detected
         /// before reloading from disk.</summary>
-        internal static byte[] CaptureEditModeSnapshot(SceneData scene)
+        internal static EditModeSnapshot CaptureEditModeSnapshot(SceneData scene)
         {
             using var mainHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            using var keptHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            // The Feed* helpers write to the current one: the kept part takes the state of the
-            // components a save keeps as read (see SnapshotAfterSave).
+            // The Feed* helpers write to the current one: each component a save keeps as read
+            // gets its own per-fileId digest and isolated cycle table (see SnapshotAfterSave).
             IncrementalHash hash = mainHash;
-            int keptCount = 0;
+            var keptByFileId = new Dictionary<long, byte[]>();
+            bool hasUnfiledKept = false;
             var visited = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
             var yamlBuffer = new StringBuilder(256);
             var yamlWriter = new UnityYamlWriter.Writer(yamlBuffer, s_EmptyIds, null, SnapshotObjectRef, null);
@@ -967,8 +1016,8 @@ namespace Unbound.Runtime
                 FeedString(c.m_Name);
                 FeedInt((int)c.hideFlags);
                 FeedBool(c.m_PendingDestroy);
-                // A save writes every behaviour's m_Enabled, written classes or not.
-                if (c is Behaviour behaviour) FeedBool(behaviour.m_Enabled);
+                // A save writes m_Enabled for every Behaviour, Renderer and Collider (SceneFiles.Enabled).
+                if (SceneFiles.Enabled(c) is bool enabled) FeedBool(enabled);
                 if (c is MonoBehaviour mb)
                 {
                     FeedByte(1);
@@ -984,24 +1033,44 @@ namespace Unbound.Runtime
                     return;
                 }
                 FeedByte(3);
-                hash = keptHash;
-                keptCount++;
+                using var compHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var prevHash = hash;
+                var prevVisited = visited;
+                hash = compHash;
+                visited = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
                 FeedLong(fileId);
                 FeedString(type.FullName);
                 if (c is Renderer r)
                 {
                     yamlBuffer.Clear();
-                    r.WriteRendererData(yamlWriter);
+                    r.WriteRendererData(yamlWriter, includeEnabled: false);
                     FeedString(yamlBuffer.ToString());
                 }
                 else if (c is Collider col)
                 {
                     yamlBuffer.Clear();
-                    col.WriteColliderData(yamlWriter);
+                    col.WriteColliderData(yamlWriter, includeEnabled: false);
                     FeedString(yamlBuffer.ToString());
                 }
-                foreach (var f in ReadStateFields(type)) FeedValue(f.GetValue(c));
-                hash = mainHash;
+                foreach (var f in ReadStateFields(type))
+                {
+                    if (c is UnityEngine.VFX.VisualEffect vfx && f.Name == "m_Serialized")
+                    {
+                        FeedValue(vfx.SnapshotSheet());
+                        continue;
+                    }
+                    if (c is CompositeCollider2D composite
+                        && composite.generationType != CompositeCollider2D.GenerationType.Manual
+                        && (f.Name == "m_Paths" || f.Name == "m_HavePaths"))
+                        continue;
+                    FeedValue(f.GetValue(c));
+                }
+                hash = prevHash;
+                visited = prevVisited;
+                if (fileId >= 0 && !keptByFileId.ContainsKey(fileId))
+                    keptByFileId[fileId] = compHash.GetHashAndReset();
+                else
+                    hasUnfiledKept = true;
             }
             void Visit(Transform t)
             {
@@ -1030,37 +1099,29 @@ namespace Unbound.Runtime
             }
             FeedInt(rootCount);
             FeedObjectRef(scene.LightingSettings);
-            keptHash.AppendData(BitConverter.GetBytes(keptCount));
-            var digest = new byte[2 * SnapshotHalf];
-            mainHash.GetHashAndReset().CopyTo(digest, 0);
-            keptHash.GetHashAndReset().CopyTo(digest, SnapshotHalf);
-            return digest;
+            return new EditModeSnapshot(mainHash.GetHashAndReset(), keptByFileId, hasUnfiledKept);
         }
 
-        /// <summary>The size of each part of an Edit-mode snapshot (a SHA-256 digest): the scene's
-        /// state a save writes, then that of its components a save keeps as read.</summary>
-        const int SnapshotHalf = 32;
-
-        /// <summary>The kept part of a scene with no component a save keeps as read.</summary>
-        static readonly byte[] s_NothingKept = SHA256.HashData(BitConverter.GetBytes(0));
-
         /// <summary>The Edit-mode snapshot after a save wrote the scene: what the save writes as it
-        /// is now, and the components a save keeps as read (engine classes Unbound reads but does
-        /// not write, <see cref="SceneFiles.Writable"/>) as the file still holds them, which is how
-        /// the snapshot before the save had them. Once the save leaves no such components in the
-        /// scene, the current snapshot is exact. An edit to a surviving such component is not in
-        /// the file, so the reload that would lose it does not happen. Null (no clean reload) when
-        /// there was no snapshot before and the scene has such components.</summary>
-        internal static byte[] SnapshotAfterSave(SceneData scene, byte[] before)
+        /// is now, and each surviving component a save keeps as read (<see cref="SceneFiles.Writable"/>
+        /// is false) as the file still holds it from <paramref name="before"/> (keyed by <c>fileId</c>,
+        /// so deleting or reordering other kept components still reloads cleanly). Once the save leaves
+        /// no such components in the scene, the current snapshot is exact. An edit to a surviving such
+        /// component is not in the file, so the reload that would lose it does not happen. Null (no
+        /// clean reload) when an unfiled or newly added such component has no prior digest.</summary>
+        internal static EditModeSnapshot SnapshotAfterSave(SceneData scene, EditModeSnapshot before)
         {
             var now = CaptureEditModeSnapshot(scene);
-            if (now.AsSpan(SnapshotHalf).SequenceEqual(s_NothingKept)) return now;
-            if (before != null && before.Length == now.Length)
+            if (now.HasUnfiledKept) return null;
+            if (now.KeptByFileId.Count == 0) return now;
+            if (before == null) return null;
+            var kept = new Dictionary<long, byte[]>(now.KeptByFileId.Count);
+            foreach (var fileId in now.KeptByFileId.Keys)
             {
-                Array.Copy(before, SnapshotHalf, now, SnapshotHalf, SnapshotHalf);
-                return now;
+                if (!before.KeptByFileId.TryGetValue(fileId, out var prior)) return null;
+                kept[fileId] = prior;
             }
-            return null;
+            return new EditModeSnapshot(now.MainHash, kept, false);
         }
 
         /// <summary>Whether an open Edit-mode scene matches its file on disk with no unsaved
@@ -1084,7 +1145,7 @@ namespace Unbound.Runtime
                 if (root == null || root.m_Destroyed || SceneManagerInternal.KeptBySingleLoad(root)) continue;
                 if (!AllFromFile(root.m_Transform, scene.FileIds)) return false;
             }
-            return CryptographicOperations.FixedTimeEquals(scene.EditModeSnapshot, CaptureEditModeSnapshot(scene));
+            return scene.EditModeSnapshot.Matches(CaptureEditModeSnapshot(scene));
         }
 
         static bool AllFromFile(Transform t, Dictionary<Object, long> fileIds)
@@ -1124,10 +1185,11 @@ namespace Unbound.Runtime
             {
                 var documents = SceneLoader.ReadDocumentsForReload(scene);
                 if (documents == null) return null;
-                // A scene without RenderSettings of its own whose file has them now (a save writes
-                // the document) would put them in effect: not while those in effect were changed
-                // since the scene was loaded or saved.
-                if (RenderSettings.UnownedChanged(scene) && documents.Exists(d => d.ClassId == RenderSettingsClassId)) return null;
+                // An active scene without RenderSettings of its own whose file has them now (a save
+                // writes the default document) would put them in effect on reload: skip reload when
+                // those in effect changed or differ from the document that would be loaded.
+                var rsDoc = documents.Find(d => d.ClassId == RenderSettingsClassId);
+                if (rsDoc != null && RenderSettings.WouldChangeInEffect(scene, rsDoc.Body)) return null;
                 candidates.Add((scene, documents));
             }
             foreach (var (scene, _) in candidates)
