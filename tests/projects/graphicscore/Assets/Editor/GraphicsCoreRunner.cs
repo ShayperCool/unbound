@@ -113,7 +113,7 @@ public static class GraphicsCoreRunner
 
     static void RecordQualitySettings()
     {
-        string[] platforms = { "Standalone", "Android", "iPhone", "iOS", "WebGL", "tvOS", "UnknownPlatform", "", null };
+        string[] platforms = { "Standalone", "standalone", "Android", "iPhone", "iOS", "WebGL", "tvOS", "UnknownPlatform", "", null };
         var internalGet = typeof(QualitySettings).GetMethod("InternalGetRenderPipelineAssetsForPlatform",
             BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
         Emit("qs.internalGet.found", internalGet != null);
@@ -152,39 +152,86 @@ public static class GraphicsCoreRunner
                 return $"{FmtAssets(set)}|all={all}";
             }));
         }
+
+        // Control: runtime QualitySettings.renderPipeline override vs InternalGetRenderPipelineAssetsForPlatform
+        var prevRp = QualitySettings.renderPipeline;
+        var rpA = AssetDatabase.LoadAssetAtPath<ProbeRpA>("Assets/RpA.asset");
+        try
+        {
+            QualitySettings.renderPipeline = rpA;
+            if (internalGet != null)
+            {
+                var arr = (ScriptableObject[])internalGet.Invoke(null, new object[] { "Standalone" });
+                Emit("qs.runtimeOverride.internal", arr == null ? "<null>" : arr.Length + ":" + string.Join(",", arr.Select(a => a == null ? "<null>" : a.name)));
+            }
+            Emit("qs.runtimeOverride.getAt0", QualitySettings.GetRenderPipelineAssetAt(0)?.name ?? "null");
+        }
+        finally
+        {
+            QualitySettings.renderPipeline = prevRp;
+        }
     }
 
     static void RecordLightmapping()
     {
-        int updatedCount = 0;
-        Action onUpdated = () => updatedCount++;
+        var ev = new List<string>();
+        Action onUpdated = () => ev.Add("updated");
+        Action onCleared = () => ev.Add("cleared");
+        Action onAssetCleared = () => ev.Add("assetCleared");
         Lightmapping.lightingDataUpdated += onUpdated;
+        Lightmapping.lightingDataCleared += onCleared;
+        Lightmapping.lightingDataAssetCleared += onAssetCleared;
         try
         {
+            // Control 1: ClearLightingDataAsset with BOTH active sA and additive sB holding non-null LightingData
             var sA = EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
             var sB = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
 
             Emit("lm.init.a", Lightmapping.GetLightingDataAssetForScene(sA) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sA).name);
             Emit("lm.init.b", Lightmapping.GetLightingDataAssetForScene(sB) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sB).name);
 
-            Emit("lm.setNull.a", TryEval(() => { Lightmapping.SetLightingDataAssetForScene(sA, null); return Lightmapping.GetLightingDataAssetForScene(sA) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sA).name; }));
-            Emit("lm.setNull.invalid", TryEval(() => { Lightmapping.SetLightingDataAssetForScene(default, null); return "ok"; }));
-
-            updatedCount = 0;
+            ev.Clear();
             Emit("lm.clearLda", TryEval(() => { Lightmapping.ClearLightingDataAsset(); return "ok"; }));
-            Emit("lm.clearLda.after", Lightmapping.lightingDataAsset == null ? "null" : Lightmapping.lightingDataAsset.name);
-            Emit("lm.clearLda.updated", updatedCount);
+            Emit("lm.clearLda.afterA", Lightmapping.GetLightingDataAssetForScene(sA) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sA).name);
+            Emit("lm.clearLda.afterB", Lightmapping.GetLightingDataAssetForScene(sB) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sB).name);
+            Emit("lm.clearLda.events", string.Join(",", ev));
 
-            updatedCount = 0;
+            // Control 2: Clear() on fresh scenes BOTH holding non-null LightingData + non-empty lightmaps + Renderer.lightmapIndex
+            sA = EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
+            sB = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
+            var go = new GameObject("LmObj");
+            var mr = go.AddComponent<MeshRenderer>();
+            mr.lightmapIndex = 2;
+            LightmapSettings.lightmaps = new[] { new LightmapData() };
+
+            ev.Clear();
             Emit("lm.clear", TryEval(() => { Lightmapping.Clear(); return "ok"; }));
+            Emit("lm.clear.afterA", Lightmapping.GetLightingDataAssetForScene(sA) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sA).name);
+            Emit("lm.clear.afterB", Lightmapping.GetLightingDataAssetForScene(sB) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sB).name);
             Emit("lm.clear.lightmaps", LightmapSettings.lightmaps.Length);
-            Emit("lm.clear.updated", updatedCount);
+            Emit("lm.clear.mrIndex", mr.lightmapIndex);
+            Emit("lm.clear.events", string.Join(",", ev));
+
+            // Control 3: SetLightingDataAssetForScene (null, non-null restore, invalid, unloaded) and lightingDataAsset setter
+            sA = EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
+            var origLda = Lightmapping.GetLightingDataAssetForScene(sA);
+            Emit("lm.setNull.a", TryEval(() => { Lightmapping.SetLightingDataAssetForScene(sA, null); return Lightmapping.GetLightingDataAssetForScene(sA) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sA).name; }));
+            Emit("lm.setRestore.a", TryEval(() => { Lightmapping.SetLightingDataAssetForScene(sA, origLda); return Lightmapping.GetLightingDataAssetForScene(sA) == null ? "null" : Lightmapping.GetLightingDataAssetForScene(sA).name; }));
+            Emit("lm.setNull.invalid", TryEval(() => { Lightmapping.SetLightingDataAssetForScene(default, null); return "ok"; }));
+            Emit("lm.propSetNull", TryEval(() => { Lightmapping.lightingDataAsset = null; return Lightmapping.lightingDataAsset == null ? "null" : Lightmapping.lightingDataAsset.name; }));
+
+            var sUnloaded = EditorSceneManager.OpenScene("Assets/Scenes/Probe.unity", OpenSceneMode.Single);
+            var sKeep = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Additive);
+            EditorSceneManager.CloseScene(sUnloaded, false);
+            Emit("lm.setNull.unloaded", TryEval(() => { Lightmapping.SetLightingDataAssetForScene(sUnloaded, null); return "ok"; }));
 
             Emit("lm.clearDiskCache", TryEval(() => { Lightmapping.ClearDiskCache(); return "ok"; }));
         }
         finally
         {
             Lightmapping.lightingDataUpdated -= onUpdated;
+            Lightmapping.lightingDataCleared -= onCleared;
+            Lightmapping.lightingDataAssetCleared -= onAssetCleared;
         }
     }
 }

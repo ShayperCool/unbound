@@ -848,6 +848,8 @@ namespace UnityEngine.SceneManagement
             var data = SceneRegistry.Create("", "", -1);
             data.IsLoaded = true;
             data.LoadingState = Scene.LoadingState.Loaded;
+            if (Compat.NewObjectDocumentsMeasured)
+                data.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;
             SceneRegistry.Loaded.Add(data);
             SceneRegistry.Active = data;
             return data;
@@ -1002,7 +1004,8 @@ namespace UnityEngine.SceneManagement
             var data = SceneRegistry.Create("", "", -1);
             data.IsLoaded = true;
             data.LoadingState = Scene.LoadingState.Loaded;
-            data.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;
+            if (Compat.NewObjectDocumentsMeasured)
+                data.LightingDataRef = UnityEditor.LightingDataAsset.BuiltinDefault;
             SceneRegistry.Loaded.Add(data);
             var previous = SceneRegistry.Active;
             if (!additive || previous == null || !previous.IsLoaded) SceneRegistry.Active = data;

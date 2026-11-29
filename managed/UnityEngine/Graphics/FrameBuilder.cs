@@ -2969,9 +2969,16 @@ namespace UnityEngine
             for (int i = 0; i < total; i++)
             {
                 if (!LevelActiveForPlatform(i, buildTargetGroupName)) continue;
-                RenderPipelineAsset asset = s_AllLevels != null
-                    ? GraphicsSettings.LoadRef<RenderPipelineAsset>(s_AllLevels[i].Pipeline)
-                    : GetRenderPipelineAssetAt(i);
+                RenderPipelineAsset asset;
+                if (s_AllLevels != null)
+                {
+                    asset = GraphicsSettings.LoadRef<RenderPipelineAsset>(s_AllLevels[i].Pipeline);
+                }
+                else
+                {
+                    var levels = GraphicsSettings.Project.QualityLevels;
+                    asset = i < levels.Count ? GraphicsSettings.LoadRef<RenderPipelineAsset>(levels[i]) : null;
+                }
                 result.Add(asset);
             }
             return result.ToArray();
