@@ -45,23 +45,34 @@ namespace UnityEngine.Tests
             Assert.Matches("\n  m_Shader: [^\n]*\n  m_Parent: \\{fileID: 0\\}\n  m_ModifiedSerializedProperties: 0\n  m_ValidKeywords: \\[\\]\n", text);
             Assert.Contains("  m_SavedProperties:\n    serializedVersion: 3\n    m_TexEnvs: []\n    m_Ints: []\n    m_Floats:\n    - _Value: 0.25\n    m_Colors:\n    - _Color: {r: 1, g: 1, b: 1, a: 1}\n", text);
             Assert.EndsWith("  m_BuildTextureStacks: []\n  m_AllowLocking: 1\n", text);
-            // An existing file's save keeps its own versions and parent: they are not in the save's body.
+            // An existing file's save keeps its own versions and build texture stacks; variant fields
+            // are included when present or when saving a variant (and omitted for legacy files).
             var saved = MaterialTypeTree.FileBody(material, _ => YText.Scalar("{fileID: 0}"));
             Assert.Null(saved.Get("serializedVersion"));
-            Assert.Null(saved.Get("m_Parent"));
+            Assert.Equal("{fileID: 0}", saved.Get("m_Parent").Raw);
+            Assert.Equal("0", saved.Get("m_ModifiedSerializedProperties").Raw);
             Assert.Null(saved.Get("m_BuildTextureStacks"));
             Assert.Equal("1", saved.Get("m_AllowLocking").Raw);
+            var legacy = MaterialTypeTree.FileBody(material, _ => YText.Scalar("{fileID: 0}"), includeVariantFields: false);
+            Assert.Null(legacy.Get("m_Parent"));
+            Assert.Null(legacy.Get("m_ModifiedSerializedProperties"));
         }
 
         [Fact]
-        public void AMaterialVariantIsNotWrittenIntoANewFile()
+        public void AMaterialVariantIsWrittenIntoANewFile()
         {
             var shader = Own(ShaderUtil.CreateShaderAsset("Shader \"Tests/NewAsset/Variant\" { Properties { _Value (\"Value\", Float) = 0.5 } SubShader { Pass { } } }"));
-            var parent = Own(new Material(shader));
-            var variant = Own(new Material(shader) { parent = parent });
+            var parent = Own(new Material(shader) { name = "Parent" });
+            var variant = Own(new Material(parent) { name = "Variant", parent = parent });
+            variant.SetFloat("_Value", 0.25f);
+            variant.renderQueue = 2300;
             Assert.True(UnityYamlWriter.WritesNew(parent));
-            Assert.False(UnityYamlWriter.WritesNew(variant));
-            Assert.Throws<NotSupportedException>(() => Write(variant, 2100000));
+            Assert.True(UnityYamlWriter.WritesNew(variant));
+            var text = UnityYamlWriter.Write(new Object[] { parent, variant },
+                new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [parent] = 2100000, [variant] = 2100001 });
+            Assert.Contains("  m_Name: Variant\n", text);
+            Assert.Contains("  m_Parent: {fileID: 2100000}\n  m_ModifiedSerializedProperties: 16\n", text);
+            Assert.Contains("    - _Value: 0.25\n", text);
         }
 
         /// <summary>The measured file of a physics material (create-assets Bouncy.physicMaterial),
