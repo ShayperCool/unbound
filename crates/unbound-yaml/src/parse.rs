@@ -61,6 +61,7 @@ enum TabbedBlockEnd {
     OutdentedItem,
 }
 
+#[derive(Clone, Copy)]
 enum SequenceKind {
     Generic,
     Names,
@@ -237,6 +238,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn discard_tag_manager_body(&mut self) {
+        while self
+            .lines
+            .get(self.pos)
+            .is_some_and(|line| !line.is_document_marker())
+        {
+            self.pos += 1;
+        }
+    }
+
     fn parse_seq(&mut self, indent: usize, kind: SequenceKind) -> Result<Value> {
         let mut items = Vec::new();
         let mut resumed_indent = None;
@@ -256,7 +267,7 @@ impl<'a> Parser<'a> {
                 && self.tag_manager_lines.as_ref()
                     .is_some_and(|lines| &lines[self.pos][line.indent..] == "-")
             {
-                self.discard_body_lines(1);
+                self.discard_tag_manager_body();
                 break;
             }
             if content.starts_with(['|', '>'])
@@ -317,7 +328,7 @@ impl<'a> Parser<'a> {
                     }
                     continue;
                 }
-                self.parse_inline(content, line.indent, line.number, Some(column))?
+                self.parse_inline(content, line.indent, line.number, Some((column, kind)))?
             };
             items.push(item);
         }
@@ -405,37 +416,44 @@ impl<'a> Parser<'a> {
         rest: &'a str,
         parent_indent: usize,
         number: usize,
-        sequence_indent: Option<usize>,
+        sequence: Option<(usize, SequenceKind)>,
     ) -> Result<Value> {
         match rest.as_bytes()[0] {
             b'{' | b'[' => {
                 let physical = self.tag_manager_lines.as_deref();
-                let block_item = physical.is_some() && sequence_indent.is_some();
+                let typed_item = matches!(
+                    sequence,
+                    Some((_, SequenceKind::Names | SequenceKind::SortingLayers))
+                );
                 let mut text = self.physical_suffix(rest).to_owned();
                 loop {
                     let boundary = flow_boundary(&text, physical.is_some());
                     match boundary {
                         FlowBoundary::Complete => break,
-                        FlowBoundary::StopsBlock if block_item => {
+                        FlowBoundary::StopsBlock if typed_item => {
+                            self.discard_tag_manager_body();
+                            return Ok(Value::Null);
+                        }
+                        FlowBoundary::StopsBlock if sequence.is_some() => {
                             self.discard_body_lines(1);
                             return Ok(Value::Null);
                         }
                         _ => {}
                     }
                     let Some(next) = self.lines.get(self.pos) else {
-                        if block_item {
+                        if typed_item {
                             return Ok(Value::Null);
                         }
                         bail!("line {}: unterminated flow collection", number + 1);
                     };
-                    if block_item
+                    if typed_item
                         && !matches!(boundary, FlowBoundary::ContinuesQuote)
                         && (next.indent <= parent_indent
                             || physical.is_some_and(|lines| {
                                 lines[self.pos].bytes().all(|b| matches!(b, b' ' | b'\t'))
                             }))
                     {
-                        self.discard_body_lines(1);
+                        self.discard_tag_manager_body();
                         return Ok(Value::Null);
                     }
                     let line = self.pos;
@@ -465,13 +483,17 @@ impl<'a> Parser<'a> {
                 Ok(Value::Scalar(value))
             }
             _ if self.tag_manager_lines.is_some()
-                && sequence_indent.is_some()
+                && sequence.is_some()
                 && rest.contains(":\t") =>
             {
                 Ok(Value::Null)
             }
             b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
-            _ => Ok(self.parse_plain_value(rest.to_owned(), parent_indent, sequence_indent)),
+            _ => Ok(self.parse_plain_value(
+                rest.to_owned(),
+                parent_indent,
+                sequence.map(|(column, _)| column),
+            )),
         }
     }
 

@@ -602,6 +602,50 @@ fn tag_manager_incomplete_block_collection_at_eof_leaves_an_empty_slot() {
 }
 
 #[test]
+fn tag_manager_typed_flow_discards_non_header_lines_at_column_zero() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n",
+        "  - | # Marker:\tcomment\n    Body\n",
+        "   - [First,\n]\n  - Tail\n  tags: [Discarded]\n",
+        "--- !u!78 &2\nTagManager:\n  tags: [Following]\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    assert_eq!(documents.len(), 2);
+    let body = &documents[0].body;
+    let rendering = body
+        .get("m_RenderingLayers")
+        .and_then(Value::as_seq)
+        .unwrap();
+    assert_eq!(rendering[0].as_str(), Some("Default"));
+    assert_eq!(rendering[1..], [Value::Null, Value::Null]);
+    assert!(body.get("tags").is_none());
+    let tags = documents[1].body.get("tags").and_then(Value::as_seq).unwrap();
+    assert_eq!(tags[0].as_str(), Some("Following"));
+}
+
+#[test]
+fn tag_manager_generic_sequences_keep_their_flow_continuations() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n  unknown:\n  - [First,\n  ]\n",
+        "  m_RenderingLayers:\n  - Default\n  - - [Second,\n    ]\n  - Tail\n",
+        "  tags: [Following]\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let body = &documents[0].body;
+    let unknown = body.get("unknown").and_then(Value::as_seq).unwrap();
+    assert_eq!(unknown[0].as_seq().unwrap()[0].as_str(), Some("First"));
+    let rendering = body
+        .get("m_RenderingLayers")
+        .and_then(Value::as_seq)
+        .unwrap();
+    assert_eq!(rendering[2].as_str(), Some("Tail"));
+    let nested = rendering[1].as_seq().unwrap()[0].as_seq().unwrap();
+    assert_eq!(nested[0].as_str(), Some("Second"));
+    let tags = body.get("tags").and_then(Value::as_seq).unwrap();
+    assert_eq!(tags[0].as_str(), Some("Following"));
+}
+
+#[test]
 fn tag_manager_bare_dash_ends_a_names_list_without_adding_a_slot() {
     for (padding, keeps_tail) in [("", false), (" ", true)] {
         let text = format!(
