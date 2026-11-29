@@ -421,20 +421,21 @@ namespace UnityEngine.Rendering
             if (camera == null || splitCount < 1 || splitIndex < 0 || splitIndex >= splitCount || shadowResolution <= 0) return false;
             float near = camera.nearClipPlane;
             if (distance <= near) return false;
+            var inverseProjection = Matrix4x4.Inverse(camera.projectionMatrix);
             // The share of the view frustum (from its near plane) the shadow distance's slice
             // covers; conservative enclosing spheres (ScriptableCullingParameters, URP's asset asks
             // for them) bound the view out to the shadow distance itself.
-            float share = ShadowSliceShare(camera, distance, sliceNearOffset, conservative, out float from);
-            float far = near + share * (camera.farClipPlane - near);
+            float share = ShadowSliceShare(camera, in inverseProjection, distance, sliceNearOffset, conservative, out float from);
             float Ratio(int i) => i >= splitCount - 1 ? 1f : i switch { 0 => splitRatio.x, 1 => splitRatio.y, _ => splitRatio.z };
             // Every cascade bounds its own part of the slice, from the previous split (measured:
             // tests/projects/lighting's globals for the built-in pipeline, tests/projects/urp
             // slice-shares' orthographic and narrow cameras, whose spheres do not reach the far
             // rectangle's, for a scriptable one).
-            float previous = splitIndex > 0 ? near + Ratio(splitIndex - 1) * (far - near) : near;
+            float fromRatio = splitIndex > 0 ? Ratio(splitIndex - 1) : 0f;
+            float toRatio = Ratio(splitIndex);
             var sphere = conservative
-                ? ConservativeSliceSphere(camera, splitIndex > 0 ? Ratio(splitIndex - 1) : 0f, Ratio(splitIndex), share, iterations)
-                : SliceSphere(camera, previous, near + Ratio(splitIndex) * (far - near));
+                ? ConservativeSliceSphere(camera, in inverseProjection, fromRatio, toRatio, share, iterations)
+                : SliceSphere(camera, in inverseProjection, fromRatio, toRatio, share);
             float radius = sphere.w;
             float half = splitCount > 1 ? radius * (1f + 10f / shadowResolution) : radius;
             float texel = 2f * half / shadowResolution;
@@ -479,12 +480,17 @@ namespace UnityEngine.Rendering
         /// </summary>
         internal static float ShadowSliceShare(Camera camera, float distance, float nearOffset, bool conservative, out float from)
         {
+            var inverse = conservative ? default : Matrix4x4.Inverse(camera.projectionMatrix);
+            return ShadowSliceShare(camera, in inverse, distance, nearOffset, conservative, out from);
+        }
+
+        static float ShadowSliceShare(Camera camera, in Matrix4x4 inverse, float distance, float nearOffset, bool conservative, out float from)
+        {
             float far = camera.farClipPlane;
             from = camera.nearClipPlane - nearOffset;
             float s = 1f;
             if (!conservative)
             {
-                var inverse = Matrix4x4.Inverse(camera.projectionMatrix);
                 float w = inverse.m30 + inverse.m31 + inverse.m32 + inverse.m33;
                 if (Math.Abs(w) > FarCornerEpsilon)
                 {
@@ -515,19 +521,26 @@ namespace UnityEngine.Rendering
             return share < 0f ? 0f : Math.Min(share, 1f) * MaximumOffset;
         }
 
-        /// <summary>(tan² of the corner ray's angle from the view axis): lateral² per depth², 0 for an
-        /// orthographic camera, whose cross-section does not grow.</summary>
-        static float SliceCornerFactor(Camera camera)
+        /// <summary>The eight view-space corners of a cascade's frustum slice from split ratios
+        /// <paramref name="from"/> to <paramref name="to"/> of the shadow frustum share, from the
+        /// camera's projection inverted in single precision (near face then far face, each
+        /// left-bottom, right-bottom, right-top, left-top).</summary>
+        static void FrustumSlicePoints(in Matrix4x4 inverse, float from, float to, float share, Span<Vector3> points)
         {
-            if (camera.orthographic) return 0f;
-            float t = Mathf.Tan(camera.fieldOfView * Mathf.Deg2Rad * 0.5f);
-            return t * t * (1f + camera.aspect * camera.aspect);
-        }
-
-        static float SliceSphereDepth(Camera camera, float near, float far)
-        {
-            float k = SliceCornerFactor(camera);
-            return Mathf.Min((far + near) * (1f + k) * 0.5f, far);
+            Span<Vector3> frustum = stackalloc Vector3[8];
+            for (int i = 0; i < 8; i++)
+            {
+                int corner = i & 3;
+                var clip = new Vector4(corner == 0 || corner == 3 ? -1f : 1f, corner < 2 ? -1f : 1f, i < 4 ? -1f : 1f, 1f);
+                var v = inverse * clip;
+                frustum[i] = Math.Abs(v.w) > FarCornerEpsilon ? new Vector3(v.x, v.y, v.z) / v.w : Vector3.zero;
+            }
+            float t0 = from * share, t1 = to * share;
+            for (int i = 0; i < 4; i++)
+            {
+                points[i] = frustum[i] * (1f - t0) + frustum[i + 4] * t0;
+                points[i + 4] = frustum[i] * (1f - t1) + frustum[i + 4] * t1;
+            }
         }
 
         /// <summary>
@@ -544,21 +557,13 @@ namespace UnityEngine.Rendering
         internal static Vector4 ConservativeSliceSphere(Camera camera, float from, float to, float share, int iterations)
         {
             var inverse = Matrix4x4.Inverse(camera.projectionMatrix);
-            Span<Vector3> frustum = stackalloc Vector3[8];
-            for (int i = 0; i < 8; i++)
-            {
-                int corner = i & 3;
-                var clip = new Vector4(corner == 0 || corner == 3 ? -1f : 1f, corner < 2 ? -1f : 1f, i < 4 ? -1f : 1f, 1f);
-                var v = inverse * clip;
-                frustum[i] = new Vector3(v.x, v.y, v.z) / v.w;
-            }
+            return ConservativeSliceSphere(camera, in inverse, from, to, share, iterations);
+        }
+
+        static Vector4 ConservativeSliceSphere(Camera camera, in Matrix4x4 inverse, float from, float to, float share, int iterations)
+        {
             Span<Vector3> points = stackalloc Vector3[8];
-            float t0 = from * share, t1 = to * share;
-            for (int i = 0; i < 4; i++)
-            {
-                points[i] = frustum[i] * (1f - t0) + frustum[i + 4] * t0;
-                points[i + 4] = frustum[i] * (1f - t1) + frustum[i + 4] * t1;
-            }
+            FrustumSlicePoints(in inverse, from, to, share, points);
             var center = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
             float radius = 0f;
             for (int i = 0; i < 8; i++) radius = Math.Max(radius, (points[i] - center).magnitude);
@@ -593,20 +598,92 @@ namespace UnityEngine.Rendering
             return new Vector4(world.x, world.y, world.z, bestRadius);
         }
 
-        /// <summary>The bounding sphere of the view slice [near, far]: on the view axis, through
-        /// the near and far corners, or around the far rectangle when that is smaller. An
-        /// orthographic slice keeps its cross-section at every depth (tests/projects/urp
-        /// slice-shares).</summary>
-        internal static Vector4 SliceSphere(Camera camera, float near, float far)
+        /// <summary>The minimal enclosing sphere of a cascade's frustum slice from its eight view-space
+        /// corners: the far-face or near-face diagonal sphere when it encloses the opposite face, else
+        /// the circumsphere of the four orthogonal diagonal corners, transformed to world space
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/lighting and tests/projects/urp).</summary>
+        internal static Vector4 SliceSphere(Camera camera, float from, float to, float share)
         {
-            float k = SliceCornerFactor(camera);
-            float c = SliceSphereDepth(camera, near, far);
-            float size = camera.orthographicSize;
-            float lateral = camera.orthographic ? size * size * (1f + camera.aspect * camera.aspect) : far * far * k;
-            float r = Mathf.Sqrt((far - c) * (far - c) + lateral);
-            var t = camera.transform;
-            var center = t.position + t.forward * c;
-            return new Vector4(center.x, center.y, center.z, r);
+            var inverse = Matrix4x4.Inverse(camera.projectionMatrix);
+            return SliceSphere(camera, in inverse, from, to, share);
+        }
+
+        static Vector4 SliceSphere(Camera camera, in Matrix4x4 inverse, float from, float to, float share)
+        {
+            Span<Vector3> points = stackalloc Vector3[8];
+            FrustumSlicePoints(in inverse, from, to, share, points);
+            // Orthogonal diagonals of the near and far faces: non-coplanar for any non-degenerate slice.
+            Vector3 p0 = points[0], p1 = points[2], p2 = points[5], p3 = points[7];
+            Vector3 center;
+            float radius;
+            var farCenter = (p2 + p3) * 0.5f;
+            float farR2 = (p2 - farCenter).sqrMagnitude;
+            if ((p0 - farCenter).sqrMagnitude <= farR2 && (p1 - farCenter).sqrMagnitude <= farR2)
+            {
+                center = farCenter;
+                radius = MathF.Sqrt(Math.Max(0f, farR2));
+            }
+            else
+            {
+                var nearCenter = (p0 + p1) * 0.5f;
+                float nearR2 = (p0 - nearCenter).sqrMagnitude;
+                if ((p2 - nearCenter).sqrMagnitude <= nearR2 && (p3 - nearCenter).sqrMagnitude <= nearR2)
+                {
+                    center = nearCenter;
+                    radius = MathF.Sqrt(Math.Max(0f, nearR2));
+                }
+                else
+                {
+                    Circumsphere(p0, p1, p2, p3, points, out center, out radius);
+                }
+            }
+            var world = camera.cameraToWorldMatrix.MultiplyPoint(center);
+            return new Vector4(world.x, world.y, world.z, radius);
+        }
+
+        static void Circumsphere(Vector3 p0, Vector3 p1, Vector3 p2, Vector3 p3, ReadOnlySpan<Vector3> points, out Vector3 center, out float radius)
+        {
+            double a = Det4(p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0, p2.x, p2.y, p2.z, 1.0, p3.x, p3.y, p3.z, 1.0);
+            if (Math.Abs(a) > 1e-12)
+            {
+                double s0 = (double)p0.x * p0.x + (double)p0.y * p0.y + (double)p0.z * p0.z;
+                double s1 = (double)p1.x * p1.x + (double)p1.y * p1.y + (double)p1.z * p1.z;
+                double s2 = (double)p2.x * p2.x + (double)p2.y * p2.y + (double)p2.z * p2.z;
+                double s3 = (double)p3.x * p3.x + (double)p3.y * p3.y + (double)p3.z * p3.z;
+                double dx = Det4(s0, p0.y, p0.z, 1.0, s1, p1.y, p1.z, 1.0, s2, p2.y, p2.z, 1.0, s3, p3.y, p3.z, 1.0);
+                double dy = Det4(p0.x, s0, p0.z, 1.0, p1.x, s1, p1.z, 1.0, p2.x, s2, p2.z, 1.0, p3.x, s3, p3.z, 1.0);
+                double dz = Det4(p0.x, p0.y, s0, 1.0, p1.x, p1.y, s1, 1.0, p2.x, p2.y, s2, 1.0, p3.x, p3.y, s3, 1.0);
+                double inv2a = 0.5 / a;
+                center = new Vector3((float)(dx * inv2a), (float)(dy * inv2a), (float)(dz * inv2a));
+                radius = (p0 - center).magnitude;
+                return;
+            }
+            // Degenerate slice (e.g. collapsed near/far or zero-size frustum): bound the eight points.
+            center = (points[0] + points[1] + points[2] + points[3] + points[4] + points[5] + points[6] + points[7]) * 0.125f;
+            float maxR2 = 0f;
+            for (int i = 0; i < 8; i++) maxR2 = Math.Max(maxR2, (points[i] - center).sqrMagnitude);
+            radius = MathF.Sqrt(maxR2);
+        }
+
+        static double Det4(
+            double m00, double m01, double m02, double m03,
+            double m10, double m11, double m12, double m13,
+            double m20, double m21, double m22, double m23,
+            double m30, double m31, double m32, double m33)
+        {
+            double s0 = m00 * m11 - m10 * m01;
+            double s1 = m00 * m12 - m10 * m02;
+            double s2 = m00 * m13 - m10 * m03;
+            double s3 = m01 * m12 - m11 * m02;
+            double s4 = m01 * m13 - m11 * m03;
+            double s5 = m02 * m13 - m12 * m03;
+            double c5 = m22 * m33 - m32 * m23;
+            double c4 = m21 * m33 - m31 * m23;
+            double c3 = m21 * m32 - m31 * m22;
+            double c2 = m20 * m33 - m30 * m23;
+            double c1 = m20 * m32 - m30 * m22;
+            double c0 = m20 * m31 - m30 * m21;
+            return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0;
         }
 
         [global::System.Diagnostics.Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
