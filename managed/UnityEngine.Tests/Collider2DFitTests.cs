@@ -124,9 +124,38 @@ namespace UnityEngine.Tests
             Near(Vector2.zero, nan.AddComponent<CircleCollider2D>().offset);
             Near(Vector2.zero, nan.AddComponent<EdgeCollider2D>().points[1]);
             // With no sprite outline, invalid projected bounds yield five points at the origin.
-            var pentagon = nan.AddComponent<PolygonCollider2D>().GetPath(0);
+            var polygon = nan.AddComponent<PolygonCollider2D>();
+            var pentagon = polygon.GetPath(0);
             Assert.Equal(5, pentagon.Length);
             Assert.All(pentagon, point => Assert.Equal(Vector2.zero, point));
+            Assert.Equal(0, polygon.shapeCount);
+            Assert.Equal(ColliderErrorState2D.None, polygon.errorState);
+        }
+
+        [Theory]
+        [InlineData(TestRelease.Measured, ColliderErrorState2D.None)]
+        [InlineData(TestRelease.Unmeasured, ColliderErrorState2D.NoShapes)]
+        public void CoincidentPolygonPathsKeepTheirPoints(string version, ColliderErrorState2D expectedError)
+        {
+            using var pin = TestRelease.Pin(version);
+            var owner = new GameObject("polygon"); objects.Add(owner);
+            var polygon = owner.AddComponent<PolygonCollider2D>();
+            var point = new Vector2(2, 3);
+            var coincident = new[] { point, point, point };
+            polygon.points = coincident;
+            polygon.SetPath(1, coincident);
+            Assert.Equal(coincident, polygon.points);
+            Assert.Equal(coincident, polygon.GetPath(1));
+            Assert.Equal(0, polygon.shapeCount);
+            Assert.Equal(expectedError, polygon.errorState);
+
+            polygon.SetPath(0, new[] { Vector2.zero, Vector2.right, Vector2.up });
+            Assert.Equal(1, polygon.shapeCount);
+            Assert.Equal(ColliderErrorState2D.None, polygon.errorState);
+
+            polygon.pathCount = 0;
+            Assert.Equal(0, polygon.shapeCount);
+            Assert.Equal(ColliderErrorState2D.NoShapes, polygon.errorState);
         }
 
         [Fact]
