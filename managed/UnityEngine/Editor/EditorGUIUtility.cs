@@ -58,12 +58,12 @@ namespace UnityEditor
 
         public static bool hierarchyMode { get; set; }
 
-        static int? s_SkinIndexOverride;
+        static int? s_SkinIndex;
 
-        internal static void ClearSkinIndexOverride() => s_SkinIndexOverride = null;
+        internal static void ResetSkinIndexForTests() => s_SkinIndex = null;
 
-        /// <summary>The dark (Pro) skin is the Editor's: the user's choice in its preferences
-        /// (<c>UserSkin</c>), dark when never chosen, or the active <see cref="skinIndex"/> override.</summary>
+        /// <summary>The dark (Pro) skin is the Editor's: initialized from the user's choice in
+        /// preferences (<c>UserSkin</c>, dark when never chosen) and updated via <see cref="skinIndex"/>.</summary>
         public static bool isProSkin => Compat.EditorGuiPrefsHelpersMeasured
             ? skinIndex == 1
             : EditorPrefs.GetInt("UserSkin", 1) == 1;
@@ -77,7 +77,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.EditorGUIUtility.skinIndex");
                     return default;
                 }
-                return s_SkinIndexOverride ?? EditorPrefs.GetInt("UserSkin", 1);
+                return s_SkinIndex ??= EditorPrefs.GetInt("UserSkin", 1);
             }
             set
             {
@@ -86,7 +86,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.EditorGUIUtility.skinIndex");
                     return;
                 }
-                s_SkinIndexOverride = value;
+                s_SkinIndex = value;
+                EditorPrefs.SetIntSilent("UserSkin", value);
             }
         }
 
@@ -812,6 +813,9 @@ namespace UnityEditor
             labelWidth = 0f;
         }
 
+        internal static Rect ComputeDragZoneRect(Rect position, bool hasLabel = true) =>
+            new Rect(position.x, position.y, hasLabel ? labelWidth : 0f, position.height);
+
         internal static Rect DragZoneRect(Rect position, bool hasLabel = true)
         {
             if (!Compat.EditorGuiPrefsHelpersMeasured)
@@ -819,7 +823,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorGUIUtility.DragZoneRect");
                 return default;
             }
-            return new Rect(position.x, position.y, hasLabel ? labelWidth : 0f, position.height);
+            return ComputeDragZoneRect(position, hasLabel);
         }
 
         [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]

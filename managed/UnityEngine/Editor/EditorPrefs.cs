@@ -88,11 +88,19 @@ namespace UnityEditor
             if (key == null) throw new ArgumentNullException(nameof(key));
             Values[key] = value;
             s_Deleted.Remove(key);
-            if (string.Equals(key, "UserSkin", StringComparison.Ordinal))
-                EditorGUIUtility.ClearSkinIndexOverride();
             Save();
             if (Compat.EditorGuiPrefsHelpersMeasured)
                 s_OnValueWasUpdated?.Invoke(key);
+        }
+
+        /// <summary>Writes an integer preference without firing <see cref="onValueWasUpdated"/>
+        /// (matches Unity's native <c>EditorGUIUtility.skinIndex</c> persisting <c>UserSkin</c>).</summary>
+        internal static void SetIntSilent(string key, int value)
+        {
+            if (key == null) throw new ArgumentNullException(nameof(key));
+            Values[key] = value;
+            s_Deleted.Remove(key);
+            Save();
         }
 
         /// <summary>Writes the values that differ from Unity's file to Unbound's.</summary>
@@ -129,14 +137,11 @@ namespace UnityEditor
 
         public static void DeleteKey(string key)
         {
-            if (string.Equals(key, "UserSkin", StringComparison.Ordinal))
-                EditorGUIUtility.ClearSkinIndexOverride();
             if (Values.Remove(key)) Save();
         }
 
         public static void DeleteAll()
         {
-            EditorGUIUtility.ClearSkinIndexOverride();
             Values.Clear();
             Save();
         }

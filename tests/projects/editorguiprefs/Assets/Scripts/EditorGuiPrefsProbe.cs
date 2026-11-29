@@ -14,11 +14,6 @@ public class ProbeIconDerived : ProbeIconBase { }
 
 public class ProbeNoIcon : MonoBehaviour { }
 
-public class ProbeGizmoScript : MonoBehaviour
-{
-    void OnDrawGizmos() { }
-}
-
 public class ProbeGizmoAsset : ScriptableObject { }
 
 public static class EditorGuiPrefsProbe
@@ -246,23 +241,44 @@ public static class EditorGuiPrefsProbe
     static void RecordGuiUtilitySkin()
     {
         var egu = typeof(EditorGUIUtility);
+        var ep = typeof(EditorPrefs);
         var skinProp = egu.GetProperty("skinIndex", k_AnyStatic);
         var switchSkin = egu.GetMethod("Internal_SwitchSkin", k_AnyStatic);
         var hyper = egu.GetMethod("GetHyperlinkColorForSkin", k_AnyStatic);
+        var evt = ep.GetEvent("onValueWasUpdated", k_AnyStatic);
+
+        var skinEvents = new List<string>();
+        Action<string> cb = k => skinEvents.Add(k);
+        var del = Delegate.CreateDelegate(evt.EventHandlerType, cb.Target, cb.Method);
 
         int origSkin = (int)skinProp.GetValue(null);
+        bool origHadPref = EditorPrefs.HasKey("UserSkin");
+        int origPrefVal = EditorPrefs.GetInt("UserSkin", -999);
+        evt.GetAddMethod(true).Invoke(null, new object[] { del });
         try
         {
+            skinEvents.Clear();
             skinProp.SetValue(null, 0);
-            Row("egu.skin.light", (int)skinProp.GetValue(null) + "|" + EditorGUIUtility.isProSkin + "|" + hyper.Invoke(null, null));
+            Row("egu.skin.light", (int)skinProp.GetValue(null) + "|" + EditorGUIUtility.isProSkin + "|" + hyper.Invoke(null, null) + "|" + EditorPrefs.GetInt("UserSkin", -999) + "|" + string.Join(",", skinEvents));
+
+            skinEvents.Clear();
             switchSkin.Invoke(null, null);
-            Row("egu.skin.afterSwitch1", (int)skinProp.GetValue(null) + "|" + EditorGUIUtility.isProSkin + "|" + hyper.Invoke(null, null));
+            Row("egu.skin.afterSwitch1", (int)skinProp.GetValue(null) + "|" + EditorGUIUtility.isProSkin + "|" + hyper.Invoke(null, null) + "|" + EditorPrefs.GetInt("UserSkin", -999) + "|" + string.Join(",", skinEvents));
+
+            skinEvents.Clear();
+            EditorPrefs.SetInt("UserSkin", 0);
+            Row("egu.skin.afterPrefSet0", (int)skinProp.GetValue(null) + "|" + EditorGUIUtility.isProSkin + "|" + EditorPrefs.GetInt("UserSkin", -999) + "|" + string.Join(",", skinEvents));
+
+            skinEvents.Clear();
             switchSkin.Invoke(null, null);
-            Row("egu.skin.afterSwitch2", (int)skinProp.GetValue(null) + "|" + EditorGUIUtility.isProSkin + "|" + hyper.Invoke(null, null));
+            Row("egu.skin.afterSwitch2", (int)skinProp.GetValue(null) + "|" + EditorGUIUtility.isProSkin + "|" + hyper.Invoke(null, null) + "|" + EditorPrefs.GetInt("UserSkin", -999) + "|" + string.Join(",", skinEvents));
         }
         finally
         {
+            evt.GetRemoveMethod(true).Invoke(null, new object[] { del });
             skinProp.SetValue(null, origSkin);
+            if (!origHadPref) EditorPrefs.DeleteKey("UserSkin");
+            else if (origPrefVal != origSkin) EditorPrefs.SetInt("UserSkin", origPrefVal);
         }
     }
 
@@ -319,18 +335,27 @@ public static class EditorGuiPrefsProbe
 
         var go = new GameObject("ProbeObj");
         var cam = go.AddComponent<Camera>();
+        var meshRenderer = go.AddComponent<MeshRenderer>();
         var noIconComp = go.AddComponent<ProbeNoIcon>();
         var so = ScriptableObject.CreateInstance<ProbeGizmoAsset>();
         so.name = "MyAsset";
+        var guiSkin = ScriptableObject.CreateInstance<GUISkin>();
+        guiSkin.name = "MySkin";
         var mat = new Material(Shader.Find("Hidden/InternalErrorShader")) { name = "MyMat" };
         var tex = new Texture2D(2, 2) { name = "MyTex" };
+        var destroyedGo = new GameObject("GoneObj");
+        UnityEngine.Object.DestroyImmediate(destroyedGo);
         try
         {
+            Row("egu.nameInfo.null", Catch(() => getNameInfo.Invoke(null, new object[] { null })));
+            Row("egu.nameInfo.destroyed", Catch(() => getNameInfo.Invoke(null, new object[] { destroyedGo })));
             Row("egu.nameInfo.go", Catch(() => getNameInfo.Invoke(null, new object[] { go })));
             Row("egu.nameInfo.transform", Catch(() => getNameInfo.Invoke(null, new object[] { go.transform })));
             Row("egu.nameInfo.cam", Catch(() => getNameInfo.Invoke(null, new object[] { cam })));
+            Row("egu.nameInfo.meshRenderer", Catch(() => getNameInfo.Invoke(null, new object[] { meshRenderer })));
             Row("egu.nameInfo.mono", Catch(() => getNameInfo.Invoke(null, new object[] { noIconComp })));
             Row("egu.nameInfo.so", Catch(() => getNameInfo.Invoke(null, new object[] { so })));
+            Row("egu.nameInfo.guiSkin", Catch(() => getNameInfo.Invoke(null, new object[] { guiSkin })));
             Row("egu.nameInfo.mat", Catch(() => getNameInfo.Invoke(null, new object[] { mat })));
             Row("egu.nameInfo.tex", Catch(() => getNameInfo.Invoke(null, new object[] { tex })));
         }
@@ -338,6 +363,7 @@ public static class EditorGuiPrefsProbe
         {
             UnityEngine.Object.DestroyImmediate(go);
             UnityEngine.Object.DestroyImmediate(so);
+            UnityEngine.Object.DestroyImmediate(guiSkin);
             UnityEngine.Object.DestroyImmediate(mat);
             UnityEngine.Object.DestroyImmediate(tex);
         }

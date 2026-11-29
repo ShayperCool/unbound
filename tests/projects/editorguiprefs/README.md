@@ -5,7 +5,7 @@ Measures `UnityEditor.EditorGUIUtility` helpers (`TextContent`, `TempContent` ov
 `LookLikeInspector`, `DragZoneRect`, `RGBToHSV`/`HSVToRGB`, `GetCenteredWindowPosition`,
 `GetHyperlinkColorForSkin`, `skinIndex`/`Internal_SwitchSkin`, `comparisonViewMode`,
 `leftMarginCoord`, gesture event types, `BeginPropertyCallback`, `contextualPropertyMenu`,
-`GetObjectNameWithInfo`, `IsGizmosAllowedForObject`, `native`) and `UnityEditor.EditorPrefs`
+`GetObjectNameWithInfo`, `native`) and `UnityEditor.EditorPrefs`
 (`Sync`, `onValueWasUpdated`) against Unity 6000.0.71f1.
 
 ```sh

@@ -1138,7 +1138,7 @@ namespace UnityEditor
             roundingValue == 0f ? value : Mathf.Round(value / roundingValue) * roundingValue;
 
         static Rect DragZoneRect(Rect position, bool hasLabel = true) =>
-            new Rect(position.x, position.y, hasLabel ? EditorGUIUtility.labelWidth : 0, position.height);
+            EditorGUIUtility.ComputeDragZoneRect(position, hasLabel);
 
         internal static float DoSlider(Rect position, Rect dragZonePosition, int id, float value, float left, float right, string formatString, float power = 1f, float logbase = 1f) =>
             DoSlider(position, dragZonePosition, id, value, left, right, formatString, power, logbase, EditorStyles.numberField, GUI.skin.horizontalSlider, GUI.skin.horizontalSliderThumb, null, GUI.skin.horizontalSliderThumbExtent);

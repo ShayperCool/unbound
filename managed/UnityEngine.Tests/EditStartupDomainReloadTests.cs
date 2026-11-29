@@ -50,8 +50,19 @@ namespace UnityEngine.Tests
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
             var prevUpdate = EditorApplication.update;
             var prevFilter = GameDomain.ImageFilter;
+            const BindingFlags k_Static = BindingFlags.NonPublic | BindingFlags.Static;
+            var epValuesField = typeof(EditorPrefs).GetField("s_Values", k_Static);
+            var epDeletedField = typeof(EditorPrefs).GetField("s_Deleted", k_Static);
+            var prevEpValues = epValuesField.GetValue(null);
+            var prevEpDeleted = epDeletedField.GetValue(null);
+            var prevEpDir = Environment.GetEnvironmentVariable("UNBOUND_EDITOR_PREFS");
+            var epTempDir = Path.Combine(tempDir, "editor-prefs");
+            Directory.CreateDirectory(epTempDir);
             try
             {
+                Environment.SetEnvironmentVariable("UNBOUND_EDITOR_PREFS", epTempDir);
+                epValuesField.SetValue(null, null);
+                epDeletedField.SetValue(null, null);
                 ProjectInfo.ProjectPath = tempDir;
                 ProjectInfo.UnboundDirectoryPath = Path.Combine(tempDir, "LibraryUnbound");
                 Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
@@ -200,6 +211,9 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                Environment.SetEnvironmentVariable("UNBOUND_EDITOR_PREFS", prevEpDir);
+                epValuesField.SetValue(null, prevEpValues);
+                epDeletedField.SetValue(null, prevEpDeleted);
                 EditorApplication.update = prevUpdate;
                 GameDomain.ImageFilter = prevFilter;
                 ProjectInfo.ProjectPath = prevProject;
