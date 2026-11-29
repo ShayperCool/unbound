@@ -315,6 +315,7 @@ namespace UnityEngine.Tests
                 Assert.NotNull(focusThrower.focusController);
                 EventCallback<FocusEvent> throwFocus = _ => throw new InvalidOperationException("boom-focus");
                 focusThrower.RegisterCallback(throwFocus);
+                int savedKeyboard = GUIUtility.keyboardControl;
                 try
                 {
                     events.Clear();
@@ -335,20 +336,26 @@ namespace UnityEngine.Tests
                 }
                 finally
                 {
+                    GUIUtility.keyboardControl = savedKeyboard;
                     GUI.color = savedColor;
                     focusThrower.UnregisterCallback(throwFocus);
                 }
 
-                // LayoutFromContainer runs before s_EndContainerCallback so measured layout size is visible to end callbacks
+                // LayoutFromContainer runs before s_EndContainerCallback AND the GUI pass is still active during s_EndContainerCallback
+                // (guiDepth > 0 and GUI.skin accessible without throwing; GUIUtility.EndContainer teardown runs after PopContainer).
                 var widthProp = typeof(IMGUIContainer).GetProperty("layoutMeasuredWidth", BindingFlags.Instance | BindingFlags.NonPublic);
                 var heightProp = typeof(IMGUIContainer).GetProperty("layoutMeasuredHeight", BindingFlags.Instance | BindingFlags.NonPublic);
                 Assert.NotNull(widthProp);
                 Assert.NotNull(heightProp);
                 float measuredInEndW = -1f, measuredInEndH = -1f;
+                int guiDepthInEnd = -1;
+                GUISkin skinInEnd = null;
                 Action<IMGUIContainer> readLayout = c =>
                 {
                     measuredInEndW = (float)widthProp.GetValue(c);
                     measuredInEndH = (float)heightProp.GetValue(c);
+                    guiDepthInEnd = GUIUtility.guiDepth;
+                    skinInEnd = GUI.skin;
                 };
                 UIElementsUtility.s_EndContainerCallback += readLayout;
                 try
@@ -360,6 +367,9 @@ namespace UnityEngine.Tests
                     });
                     Assert.True(measuredInEndW >= 100f, $"expected layoutMeasuredWidth >= 100 in s_EndContainerCallback, got {measuredInEndW}");
                     Assert.True(measuredInEndH >= 40f, $"expected layoutMeasuredHeight >= 40 in s_EndContainerCallback, got {measuredInEndH}");
+                    Assert.True(guiDepthInEnd > 0, $"expected GUIUtility.guiDepth > 0 in s_EndContainerCallback, got {guiDepthInEnd}");
+                    Assert.NotNull(skinInEnd);
+                    Assert.Equal(0, GUIUtility.guiDepth);
                 }
                 finally
                 {

@@ -127,6 +127,8 @@ namespace UnityEngine.UIElements
             GUI.changed = g.changed;
         }
 
+        static readonly Action s_PopContainer = UIElementsUtility.PopContainer;
+
         void DoOnGUI(Event evt, Vector2 origin, Rect clip, bool isComputingLayout, Rect layoutSize, Action handler, bool canAffectFocus = true)
         {
             if (handler == null || panel == null) return;
@@ -172,19 +174,12 @@ namespace UnityEngine.UIElements
                 bool reportClips = !exited && evt.rawType != EventType.Ignore && evt.rawType != EventType.Used;
                 try
                 {
-                    GUIUtility.EndContainerGUI(outer, layoutSize, reportClips);
+                    GUIUtility.EndContainerGUI(outer, layoutSize, reportClips, runLayout: pushed, beforeEnd: pushed ? s_PopContainer : null);
                 }
                 finally
                 {
-                    try
-                    {
-                        if (pushed) UIElementsUtility.PopContainer();
-                    }
-                    finally
-                    {
-                        Event.current = outerEvent;
-                        RestoreGlobals(globals);
-                    }
+                    Event.current = outerEvent;
+                    RestoreGlobals(globals);
                 }
             }
             if (evt.type == EventType.Layout
