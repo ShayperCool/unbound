@@ -756,7 +756,8 @@ namespace Unbound.Runtime
                     itemIndent += rest.Length - trimmed.Length;
                     rest = trimmed;
                 }
-                if (IsItem(rest) && array != TagManagerArray.RenderingLayers)
+                bool compactItem = IsItem(rest);
+                if (compactItem && array != TagManagerArray.RenderingLayers)
                 {
                     // Compact nested sequences, e.g. a Sprite's `- - {x: ..., y: ...}`.
                     lines.Insert(at, new Line { Indent = itemIndent, Text = rest });
@@ -808,6 +809,11 @@ namespace Unbound.Runtime
                     seq.Items.Add(YText.Scalar(""));
                     continue;
                 }
+                if (compactItem && array == TagManagerArray.RenderingLayers)
+                {
+                    seq.Items.Add(ReadCompactRenderingName(rest, lines, ref at, indent, itemIndent, ref resumedIndent));
+                    continue;
+                }
                 var value = ReadValue(rest, lines, ref at, line.Indent, tagManagerScalars, out var tail);
                 seq.Items.Add(value);
                 while (tail != null && tail[0] is '\'' or '"')
@@ -821,6 +827,26 @@ namespace Unbound.Runtime
                 Continuations(value, lines, ref at, line.Indent, tagManagerScalars);
             }
             return seq;
+        }
+
+        static YText ReadCompactRenderingName(string text, List<Line> lines, ref int at,
+            int sequenceIndent, int itemIndent, ref int? resumedIndent)
+        {
+            var value = YText.Scalar(text);
+            Continuations(value, lines, ref at, itemIndent - 1, true);
+            if (at < lines.Count)
+            {
+                var next = lines[at];
+                bool mapping = KeyEnd(next.Text, tagManager: true) >= 0;
+                bool item = IsItem(next.Text);
+                if (next.Indent >= itemIndent && mapping)
+                    return ParseMap(lines, ref at, next.Indent, null, true);
+                if (next.Indent > sequenceIndent && item)
+                    resumedIndent = next.Indent;
+                else if (!DocumentMarker(next) && !(next.Indent <= sequenceIndent && (item || mapping)))
+                    DiscardTagManagerBody(lines, ref at);
+            }
+            return value;
         }
 
         // Count structural delimiters in a tabbed block header and detect an absent final value.

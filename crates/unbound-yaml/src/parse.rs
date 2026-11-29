@@ -263,6 +263,7 @@ impl<'a> Parser<'a> {
             }
             let content = line.text[1..].trim_start_matches(' ');
             let column = line.indent + (line.text.len() - content.len());
+            let compact_item = content == "-" || content.starts_with("- ");
             if matches!(kind, SequenceKind::Names | SequenceKind::RenderingLayers)
                 && content.is_empty()
                 && self.tag_manager_lines.as_ref()
@@ -298,8 +299,7 @@ impl<'a> Parser<'a> {
                     Some(next) if next.indent > line.indent => self.parse_block(next.indent)?,
                     _ => Value::Null,
                 }
-            } else if (!matches!(kind, SequenceKind::RenderingLayers)
-                && (content == "-" || content.starts_with("- ")))
+            } else if (compact_item && !matches!(kind, SequenceKind::RenderingLayers))
                 || starts_block_map(content, matches!(kind, SequenceKind::SortingLayers))
             {
                 // `- key: value` and `- - item`: the rest of the line opens a block at its column.
@@ -311,6 +311,10 @@ impl<'a> Parser<'a> {
                 self.parse_block(column)?
             } else {
                 self.pos += 1;
+                if matches!(kind, SequenceKind::RenderingLayers) && compact_item && !content.contains(":\t") {
+                    items.push(self.parse_compact_rendering_name(content, indent, column, &mut resumed_indent)?);
+                    continue;
+                }
                 if self.tag_manager_lines.is_some() && content.starts_with(['\'', '"']) {
                     let (value, mut tail) =
                         self.parse_quoted_value(self.physical_suffix(content), line.number)?;
@@ -326,6 +330,7 @@ impl<'a> Parser<'a> {
                             tail.trim_end_matches([' ', '\t']).to_owned(),
                             line.indent,
                             Some(column),
+                            false,
                         ));
                     }
                     continue;
@@ -335,6 +340,30 @@ impl<'a> Parser<'a> {
             items.push(item);
         }
         Ok(Value::Seq(items))
+    }
+
+    fn parse_compact_rendering_name(
+        &mut self,
+        content: &str,
+        sequence_indent: usize,
+        column: usize,
+        resumed_indent: &mut Option<usize>,
+    ) -> Result<Value> {
+        let value = self.parse_plain_value(content.to_owned(), column - 1, Some(column), true);
+        if let Some(next) = self.peek_content() {
+            let mapping = starts_block_map(next.text, true);
+            if next.indent >= column && mapping {
+                return self.parse_map(next.indent);
+            }
+            if next.indent > sequence_indent && next.is_seq_item() {
+                *resumed_indent = Some(next.indent);
+            } else if !next.is_document_marker()
+                && !(next.indent <= sequence_indent && (next.is_seq_item() || mapping))
+            {
+                self.discard_tag_manager_body();
+            }
+        }
+        Ok(value)
     }
 
     fn discard_tabbed_block_body(&mut self, sequence_indent: usize, column: usize) -> TabbedBlockEnd {
@@ -500,6 +529,7 @@ impl<'a> Parser<'a> {
                 rest.to_owned(),
                 parent_indent,
                 sequence.map(|(column, _)| column),
+                false,
             )),
         }
     }
@@ -509,6 +539,7 @@ impl<'a> Parser<'a> {
         mut value: String,
         parent_indent: usize,
         sequence_indent: Option<usize>,
+        stop_at_mapping: bool,
     ) -> Value {
         let mut pending_breaks = 0;
         let mut lookahead = self.pos;
@@ -528,7 +559,7 @@ impl<'a> Parser<'a> {
                 lookahead += 1;
                 continue;
             }
-            if next.indent <= parent_indent {
+            if next.indent <= parent_indent || (stop_at_mapping && starts_block_map(next.text, true)) {
                 break;
             }
             if pending_breaks > 0 {
