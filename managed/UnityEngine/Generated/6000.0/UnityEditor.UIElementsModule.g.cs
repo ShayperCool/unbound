@@ -57,12 +57,6 @@ namespace UnityEditor.UIElements
         [global::Unbound.Stub] public ArrayAttributeConverter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.ArrayAttributeConverter<T>.ctor"); }
     }
     [global::Unbound.Stub]
-    public unsafe static partial class AssetMonitoringUtilities
-    {
-        [global::Unbound.Stub] public static bool GetResetPanelRenderingOnAssetChange(global::UnityEditor.EditorWindow window) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.AssetMonitoringUtilities.GetResetPanelRenderingOnAssetChange"); return default; }
-        [global::Unbound.Stub] public static void SetResetPanelRenderingOnAssetChange(global::UnityEditor.EditorWindow window, bool reset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.AssetMonitoringUtilities.SetResetPanelRenderingOnAssetChange"); }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class BoolAttributeConverter : global::UnityEditor.UIElements.UxmlAttributeConverter<bool>
     {
         [global::Unbound.Stub] public override bool FromString(string value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.BoolAttributeConverter.FromString"); return default; }

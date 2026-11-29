@@ -18011,4 +18011,7 @@
 {"key":"UnityEngine.UIElements.IMGUIContainer+UxmlSerializedData/@factory","status":"value","value":"class"}
 {"key":"UnityEngine.UIElements.TemplateContainer+UxmlSerializedData/@factory","status":"value","value":"class"}
 {"key":"UnityEngine.UIElements.TextInputBaseField`1+UxmlSerializedData/@factory","status":"excluded","value":"open-generic"}
+{"key":"UnityEditor.AI.NavMeshVisualizationSettings/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.UIElements.AssetMonitoringUtilities/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.UIElements.UIElementsEntryPoint/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}

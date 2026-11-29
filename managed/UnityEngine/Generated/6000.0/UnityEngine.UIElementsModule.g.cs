@@ -1454,17 +1454,6 @@ namespace UnityEngine.UIElements
         void GetAllAnimations(global::UnityEngine.UIElements.VisualElement owner, global::System.Collections.Generic.List<global::UnityEngine.UIElements.StyleSheets.StylePropertyId> propertyIds);
         void Update();
     }
-    internal unsafe partial interface IUIElementsUtility
-    {
-        bool TakeCapture();
-        bool ReleaseCapture();
-        bool ProcessEvent(int instanceID, global::System.IntPtr nativeEventPtr, ref bool eventHandled);
-        bool CleanupRoots();
-        bool EndContainerGUIFromException(global::System.Exception exception);
-        bool MakeCurrentIMGUIContainerDirty();
-        void UpdateSchedulers();
-        void RequestRepaintForPanels(global::System.Action<global::UnityEngine.ScriptableObject> repaintCallback);
-    }
     [global::System.Obsolete("IUxmlObjectFactory<out T> is deprecated and will be removed. Use UxmlElementAttribute instead.")]
     internal unsafe partial interface IUxmlObjectFactory<out T> : global::UnityEngine.UIElements.IBaseUxmlObjectFactory, global::UnityEngine.UIElements.IBaseUxmlFactory where T : new()
     {
@@ -3477,30 +3466,18 @@ namespace UnityEngine.UIElements
         [global::Unbound.Stub] public static void UnregisterPlayerloopCallback() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsRuntimeUtilityNative.UnregisterPlayerloopCallback"); }
         [global::Unbound.Stub] public static void VisualElementCreation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsRuntimeUtilityNative.VisualElementCreation"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class UIElementsUtility : global::UnityEngine.UIElements.IUIElementsUtility
+    unsafe partial class UIElementsUtility
     {
         [global::Unbound.Stub] internal static global::UnityEngine.Color editorPlayModeTintColor;
         [global::Unbound.Stub] internal static float singleLineHeight;
         public const string hiddenClassName = "unity-hidden";
         [global::Unbound.Stub] internal static bool s_EnableOSXContextualMenuEventsOnNonOSXPlatforms;
-        [global::Unbound.Stub] internal static global::System.Action<global::UnityEngine.UIElements.IMGUIContainer> s_BeginContainerCallback;
-        [global::Unbound.Stub] internal static global::System.Action<global::UnityEngine.UIElements.IMGUIContainer> s_EndContainerCallback;
         [global::Unbound.Stub] internal static global::System.Collections.Generic.List<global::UnityEngine.UIElements.Panel> s_PanelsIterationList;
         [global::Unbound.Stub] internal static readonly string s_RepaintProfilerMarkerName;
         [global::Unbound.Stub] internal static readonly string s_EventProfilerMarkerName;
         [global::Unbound.Stub] internal static char[] s_Modifiers;
         [global::Unbound.Stub] internal static void EnableOSXContextualMenuEventsOnNonOSXPlatforms() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.EnableOSXContextualMenuEventsOnNonOSXPlatforms"); }
         [global::Unbound.Stub] internal static void ResetOSXContextualMenuEventsOnNonOSXPlatforms() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.ResetOSXContextualMenuEventsOnNonOSXPlatforms"); }
-        [global::Unbound.Stub] internal static global::UnityEngine.UIElements.IMGUIContainer GetCurrentIMGUIContainer() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.GetCurrentIMGUIContainer"); return default; }
-        [global::Unbound.Stub] bool global::UnityEngine.UIElements.IUIElementsUtility.MakeCurrentIMGUIContainerDirty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.MakeCurrentIMGUIContainerDirty"); return default; }
-        [global::Unbound.Stub] bool global::UnityEngine.UIElements.IUIElementsUtility.TakeCapture() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.TakeCapture"); return default; }
-        [global::Unbound.Stub] bool global::UnityEngine.UIElements.IUIElementsUtility.ReleaseCapture() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.ReleaseCapture"); return default; }
-        [global::Unbound.Stub] bool global::UnityEngine.UIElements.IUIElementsUtility.ProcessEvent(int instanceID, global::System.IntPtr nativeEventPtr, ref bool eventHandled) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.ProcessEvent"); return default; }
-        [global::Unbound.Stub] bool global::UnityEngine.UIElements.IUIElementsUtility.CleanupRoots() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.CleanupRoots"); return default; }
-        [global::Unbound.Stub] bool global::UnityEngine.UIElements.IUIElementsUtility.EndContainerGUIFromException(global::System.Exception exception) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.EndContainerGUIFromException"); return default; }
-        [global::Unbound.Stub] void global::UnityEngine.UIElements.IUIElementsUtility.UpdateSchedulers() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.UpdateSchedulers"); }
-        [global::Unbound.Stub] void global::UnityEngine.UIElements.IUIElementsUtility.RequestRepaintForPanels(global::System.Action<global::UnityEngine.ScriptableObject> repaintCallback) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.RequestRepaintForPanels"); }
         [global::Unbound.Stub] public static void RegisterCachedPanel(int instanceID, global::UnityEngine.UIElements.Panel panel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.RegisterCachedPanel"); }
         [global::Unbound.Stub] public static void RemoveCachedPanel(int instanceID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.RemoveCachedPanel"); }
         [global::Unbound.Stub] public static bool TryGetPanel(int instanceID, out global::UnityEngine.UIElements.Panel panel) { panel = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.UIElementsUtility.TryGetPanel"); return default; }

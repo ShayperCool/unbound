@@ -4568,8 +4568,7 @@ namespace Unity.UI.Builder
         [global::Unbound.Stub] public static void Select(this global::UnityEngine.UIElements.VisualElementAsset vea) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementAssetExtensions.Select"); }
         [global::Unbound.Stub] public static void Deselect(this global::UnityEngine.UIElements.VisualElementAsset vea) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementAssetExtensions.Deselect"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class VisualElementExtensions
+    unsafe static partial class VisualElementExtensions
     {
         [global::Unbound.Stub] public static bool HasLinkedAttributeDescription(this global::UnityEngine.UIElements.VisualElement ve) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.HasLinkedAttributeDescription"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.UIElements.UxmlAttributeDescription GetLinkedAttributeDescription(this global::UnityEngine.UIElements.VisualElement ve) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.GetLinkedAttributeDescription"); return default; }
@@ -4605,7 +4604,6 @@ namespace Unity.UI.Builder
         [global::Unbound.Stub] public static bool IsFocused(this global::UnityEngine.UIElements.VisualElement element) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.IsFocused"); return default; }
         [global::Unbound.Stub] public static bool HasAnyAncestorInList(this global::UnityEngine.UIElements.VisualElement element, global::System.Collections.Generic.IEnumerable<global::UnityEngine.UIElements.VisualElement> ancestors) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.HasAnyAncestorInList"); return default; }
         [global::Unbound.Stub] public static bool HasAncestor(this global::UnityEngine.UIElements.VisualElement element, global::UnityEngine.UIElements.VisualElement ancestor) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.HasAncestor"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.UIElements.VisualElement GetFirstAncestorWithClass(this global::UnityEngine.UIElements.VisualElement element, string className) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.GetFirstAncestorWithClass"); return default; }
         [global::Unbound.Stub] public static void RegisterCustomBuilderStyleChangeEvent(this global::UnityEngine.UIElements.VisualElement element, global::System.Action<global::Unity.UI.Builder.BuilderElementStyle> onElementStyleChanged) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.RegisterCustomBuilderStyleChangeEvent"); }
         [global::Unbound.Stub] public static global::UnityEngine.UIElements.VisualElement GetVisualInput(this global::UnityEngine.UIElements.VisualElement ve) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.GetVisualInput"); return default; }
         [global::Unbound.Stub] public static global::Unity.UI.Builder.FieldStatusIndicator GetFieldStatusIndicator(this global::UnityEngine.UIElements.VisualElement field) { global::Unbound.Runtime.Stubs.NotImplemented("Unity.UI.Builder.VisualElementExtensions.GetFieldStatusIndicator"); return default; }

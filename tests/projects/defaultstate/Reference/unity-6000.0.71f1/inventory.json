@@ -910,6 +910,12 @@
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
+      "type": "UnityEditor.AI.NavMeshVisualizationSettings"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
       "type": "UnityEditor.ActiveEditorTracker"
     },
     {
@@ -2948,6 +2954,12 @@
     },
     {
       "category": "class",
+      "module": "UnityEditor.UIElementsModule",
+      "status": "static",
+      "type": "UnityEditor.UIElements.AssetMonitoringUtilities"
+    },
+    {
+      "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "open-generic",
       "type": "UnityEditor.UIElements.BaseMaskField`1"
@@ -3425,6 +3437,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.UIElements.ToolbarToggle+UxmlTraits"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditor.UIElements.UIElementsEntryPoint"
     },
     {
       "category": "class",
