@@ -218,20 +218,32 @@ namespace MaterialEditorFieldsProbe
             var prevEvent = Event.current;
             var vcModeField = typeof(VersionControlSettings).GetField("s_SetMode", BindingFlags.Static | BindingFlags.NonPublic)!;
             var prevVc = vcModeField.GetValue(null);
-            Debug.unityLogger.logHandler = capture;
             var assemblies = (List<Assembly>)typeof(GameDomain)
                 .GetField("s_Assemblies", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            var genField = typeof(GameDomain).GetField("s_Generation", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var typeCacheForField = typeof(TypeCache).GetField("s_CachedFor", BindingFlags.NonPublic | BindingFlags.Static)!;
+            void InvalidateDomainCaches()
+            {
+                genField.SetValue(null, (int)genField.GetValue(null)! + 1);
+                typeCacheForField.SetValue(null, null);
+            }
             var probeAsm = s_CustomGuiProbeAssembly.Value;
             var probeGuiType = probeAsm.GetType("MaterialEditorFieldsProbe.NoOpShaderGUI")!;
-            bool addedAssembly = !assemblies.Contains(probeAsm);
-            if (addedAssembly) assemblies.Add(probeAsm);
-
-            var customShader = ShaderUtil.CreateShaderAsset(CustomGuiSrc, false);
-            var customMat = new Material(customShader) { name = "CustomGuiMat" };
+            bool addedAssembly = false;
             MaterialEditor meCustom = null;
 
             try
             {
+                Debug.unityLogger.logHandler = capture;
+                if (!assemblies.Contains(probeAsm))
+                {
+                    assemblies.Add(probeAsm);
+                    addedAssembly = true;
+                    InvalidateDomainCaches();
+                }
+
+                var customShader = ShaderUtil.CreateShaderAsset(CustomGuiSrc, false);
+                var customMat = new Material(customShader) { name = "CustomGuiMat" };
                 meCustom = (MaterialEditor)Editor.CreateEditor(customMat);
                 Assert.Equal(probeGuiType, meCustom.customShaderGUI?.GetType());
 
@@ -338,7 +350,11 @@ namespace MaterialEditorFieldsProbe
             }
             finally
             {
-                if (addedAssembly) assemblies.Remove(probeAsm);
+                if (addedAssembly)
+                {
+                    assemblies.Remove(probeAsm);
+                    InvalidateDomainCaches();
+                }
                 vcModeField.SetValue(null, prevVc);
                 Event.current = prevEvent;
                 Debug.unityLogger.logHandler = prevLog;
@@ -572,7 +588,15 @@ namespace MaterialEditorFieldsProbe
                 var pInt = MaterialEditor.GetMaterialProperty(new Object[] { mat1, mat2 }, "_IntVal");
                 var fieldRect = new Rect(0, 0, 200, 18);
                 var fieldClick = new Vector2(150f, 9f);
-                void ResetFocus() { GUIUtility.hotControl = 0; GUIUtility.keyboardControl = 0; EditorGUIUtility.editingTextField = false; Input.imeCompositionMode = IMECompositionMode.Auto; }
+                void ResetFocus()
+                {
+                    EditorGUI.s_RecycledEditor.EndEditing();
+                    EditorGUI.s_DelayedTextEditor.EndEditing();
+                    GUIUtility.hotControl = 0;
+                    GUIUtility.keyboardControl = 0;
+                    EditorGUIUtility.editingTextField = false;
+                    Input.imeCompositionMode = IMECompositionMode.Auto;
+                }
                 ResetFocus();
                 void DrawFloat(Event e) => Pass(e, () => meMulti.FloatProperty(fieldRect, pVal, "Val"), instance: 915);
                 DrawFloat(new Event { type = EventType.MouseDown, button = 0, mousePosition = fieldClick });
@@ -633,6 +657,8 @@ namespace MaterialEditorFieldsProbe
             {
                 EditorGUI.PopupCallbackInfo.instance = null;
                 GUI.ResetState();
+                EditorGUI.s_RecycledEditor.EndEditing();
+                EditorGUI.s_DelayedTextEditor.EndEditing();
                 GUIUtility.hotControl = 0;
                 GUIUtility.keyboardControl = 0;
                 EditorGUIUtility.editingTextField = false;
