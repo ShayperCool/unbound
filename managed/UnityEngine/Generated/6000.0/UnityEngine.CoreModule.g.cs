@@ -3405,20 +3405,6 @@ namespace UnityEngine.Rendering
         [global::Unbound.Stub] public PIX() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PIX.ctor"); }
     }
     [global::Unbound.Stub]
-    public unsafe readonly partial struct PassIdentifier : global::System.IEquatable<global::UnityEngine.Rendering.PassIdentifier>
-    {
-        [global::Unbound.Stub] internal readonly uint m_SubShaderIndex;
-        [global::Unbound.Stub] internal readonly uint m_PassIndex;
-        [global::Unbound.Stub] public PassIdentifier(uint subshaderIndex, uint passIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PassIdentifier.ctor"); }
-        [global::Unbound.Stub] public override bool Equals(object o) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PassIdentifier.Equals"); return default; }
-        [global::Unbound.Stub] public bool Equals(global::UnityEngine.Rendering.PassIdentifier rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PassIdentifier.Equals"); return default; }
-        [global::Unbound.Stub] public static bool operator ==(global::UnityEngine.Rendering.PassIdentifier lhs, global::UnityEngine.Rendering.PassIdentifier rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PassIdentifier.op_Equality"); return default; }
-        [global::Unbound.Stub] public static bool operator !=(global::UnityEngine.Rendering.PassIdentifier lhs, global::UnityEngine.Rendering.PassIdentifier rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PassIdentifier.op_Inequality"); return default; }
-        [global::Unbound.Stub] public override int GetHashCode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PassIdentifier.GetHashCode"); return default; }
-        public uint SubshaderIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PassIdentifier.SubshaderIndex"); return default; } }
-        public uint PassIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.PassIdentifier.PassIndex"); return default; } }
-    }
-    [global::Unbound.Stub]
     public unsafe partial struct PlatformKeywordSet
     {
         [global::Unbound.Stub] internal ulong m_Bits;
@@ -3693,12 +3679,6 @@ namespace UnityEngine.Rendering
         [global::Unbound.Stub] public global::UnityEngine.Rendering.RayTracingSubMeshFlags opaqueMaterials;
         [global::Unbound.Stub] public global::UnityEngine.Rendering.RayTracingSubMeshFlags transparentMaterials;
         [global::Unbound.Stub] public global::UnityEngine.Rendering.RayTracingSubMeshFlags alphaTestedMaterials;
-    }
-    public enum ReflectionCubemapCompression
-    {
-        Uncompressed = 0,
-        Compressed = 1,
-        Auto = 2,
     }
     unsafe partial struct RendererListParams
     {

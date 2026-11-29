@@ -92,14 +92,50 @@ fn pass_json(
     choices: Result<Vec<Vec<String>>, Unknown>,
     procedural_instancing: Option<bool>,
     instancing: Option<bool>,
+    is_grab_pass: bool,
+    source_code: Option<&str>,
+    stages: Option<u8>,
+    stage_keywords: Option<Vec<(String, u8)>>,
 ) -> Value {
     let (sets, reason, transient) = match choices {
         Ok(sets) => (Some(sets), String::new(), false),
         Err(unknown) => (None, unknown.reason, unknown.transient),
     };
+    let stage_kw_json = stage_keywords
+        .map(|kws| Value::Array(kws.into_iter().map(|(k, mask)| json!([k, mask])).collect()));
     json!({"name": name, "tags": tags_json(tags), "keyword_sets": sets,
         "keyword_sets_reason": reason, "keyword_sets_transient": transient,
-        "procedural_instancing": procedural_instancing, "instancing": instancing})
+        "procedural_instancing": procedural_instancing, "instancing": instancing,
+        "is_grab_pass": is_grab_pass, "source_code": source_code,
+        "stages": stages, "stage_keywords": stage_kw_json})
+}
+
+/// Bitmask of declared `#pragma <stage>` entry points in a ShaderLab program
+/// (using `unbound_shaders::keywords::STAGE_*` bits).
+fn program_stages(code: &str) -> u8 {
+    use unbound_shaders::keywords::{
+        STAGE_DOMAIN, STAGE_FRAGMENT, STAGE_GEOMETRY, STAGE_HULL, STAGE_VERTEX,
+    };
+    let stripped = blank_comments(code);
+    let mut mask = 0u8;
+    for line in stripped.lines() {
+        let Some(rest) = line.trim_start().strip_prefix('#') else {
+            continue;
+        };
+        let mut words = rest.split_whitespace();
+        if words.next() != Some("pragma") {
+            continue;
+        }
+        match words.next() {
+            Some("vertex") => mask |= STAGE_VERTEX,
+            Some("fragment") => mask |= STAGE_FRAGMENT,
+            Some("geometry") => mask |= STAGE_GEOMETRY,
+            Some("hull") => mask |= STAGE_HULL,
+            Some("domain") => mask |= STAGE_DOMAIN,
+            _ => {}
+        }
+    }
+    mask
 }
 
 /// The keyword of a procedural instancing variant (`#pragma instancing_options procedural:...`).
@@ -289,6 +325,21 @@ impl unbound_runtime::shader_declarations::Provider for Provider {
         state.warn(&answer);
         answer.to_string()
     }
+
+    fn all_shaders(&self) -> String {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut names = std::collections::BTreeSet::<String>::new();
+        for name in state.project(&self.inputs).names() {
+            names.insert(name);
+        }
+        if let Ok(map) = state.builtin(&self.inputs) {
+            for name in map.keys() {
+                names.insert(name.clone());
+            }
+        }
+        serde_json::to_string(&names.into_iter().collect::<Vec<_>>())
+            .unwrap_or_else(|_| "[]".into())
+    }
 }
 
 pub use unbound_assets::shader_tags::canonical_tags;
@@ -338,7 +389,8 @@ fn builtin_subshaders(builtin: &Builtin) -> Result<Vec<Value>, Unknown> {
             json!({
                 "tags": tags_json(&sub.tags),
                 "passes": sub.passes.iter().map(|p| pass_json(&p.name, &p.tags,
-                    Err(Unknown::fixed("serialized built-in variant choices are not read")), Some(procedural), Some(has_instancing))).collect::<Vec<_>>(),
+                    Err(Unknown::fixed("serialized built-in variant choices are not read")), Some(procedural), Some(has_instancing),
+                    p.is_grab_pass, None, if p.is_grab_pass { Some(0) } else { None }, None)).collect::<Vec<_>>(),
                 "lod": sub.lod,
                 // The serialized form does not say which devices a SubShader runs on; a built-in
                 // SubShader is taken as one the device runs, as the renderer does.
@@ -369,6 +421,7 @@ fn runs_no_subshader(lab: &ShaderLab) -> bool {
 struct Description {
     found: bool,
     builtin: bool,
+    serialized_subshader_count: Option<usize>,
     subshaders: Result<Vec<Value>, Unknown>,
     keywords: Result<Vec<Declared>, Unknown>,
 }
@@ -379,6 +432,7 @@ impl Description {
         Description {
             found: false,
             builtin: false,
+            serialized_subshader_count: None,
             subshaders: Err(why.clone()),
             keywords: Err(why),
         }
@@ -404,6 +458,7 @@ impl Description {
         json!({
             "found": self.found,
             "builtin": self.builtin,
+            "serialized_subshader_count": self.serialized_subshader_count,
             "subshaders_known": self.subshaders.is_ok(),
             "keywords_known": self.keywords.is_ok(),
             "transient": transient,
@@ -557,11 +612,13 @@ impl State {
             return Description {
                 found: true,
                 builtin: true,
+                serialized_subshader_count: None,
                 subshaders: Err(why.clone()),
                 keywords: Err(why),
             };
         }
         let mut subshaders = builtin_subshaders(builtin);
+        let serialized_count = subshaders.as_ref().ok().map(Vec::len);
         if let Ok(list) = &mut subshaders
             && let Err(u) = self.fallbacks(inputs, &builtin.fallback, list, 0)
         {
@@ -579,6 +636,7 @@ impl State {
         Description {
             found: true,
             builtin: true,
+            serialized_subshader_count: serialized_count,
             subshaders,
             keywords: Ok(keywords),
         }
@@ -593,6 +651,7 @@ impl State {
             return Description {
                 found: true,
                 builtin: false,
+                serialized_subshader_count: None,
                 subshaders: Err(why.clone()),
                 keywords: Err(why),
             };
@@ -606,6 +665,7 @@ impl State {
         } else {
             self.subshaders(inputs, lab)
         };
+        let serialized_count = subshaders.as_ref().ok().map(Vec::len);
         if let (Ok(list), Some(fallback)) = (&mut subshaders, &lab.fallback)
             && let Err(u) = self.fallbacks(inputs, fallback, list, 0)
         {
@@ -620,6 +680,7 @@ impl State {
         Description {
             found: true,
             builtin: false,
+            serialized_subshader_count: serialized_count,
             subshaders,
             keywords,
         }
@@ -962,19 +1023,28 @@ impl State {
                                 Err(Unknown::fixed("surface variant choices are not read")),
                                 procedural_instancing(&program.code),
                                 surface_instancing,
+                                false,
+                                Some(&program.code),
+                                Some(
+                                    unbound_shaders::keywords::STAGE_VERTEX
+                                        | unbound_shaders::keywords::STAGE_FRAGMENT,
+                                ),
+                                None,
                             ));
                         }
                     }
                     continue;
                 }
-                let (name, tags) = if pass.grab.is_some() {
+                let is_grab = pass.grab.is_some();
+                let (name, tags) = if is_grab {
                     (String::new(), one_tag("LightMode", "GrabPass"))
                 } else if let Some(target) = &pass.use_pass {
                     self.use_pass_meta(inputs, target, 0)?
                 } else {
                     (pass.name.clone(), canonical_tags(pass.own_tags.iter()))
                 };
-                let choices = self.pass_variant_sets(inputs, pass);
+                let (choices, stage_keywords, stages, source_code) =
+                    self.pass_program_metadata(inputs, pass);
                 // A UsePass's program is another shader's: not followed here.
                 let procedural = match (&pass.use_pass, &pass.program) {
                     (None, Some(program)) => procedural_instancing(&program.code),
@@ -992,6 +1062,10 @@ impl State {
                     choices,
                     procedural,
                     pass_instancing,
+                    is_grab,
+                    source_code.as_deref(),
+                    stages,
+                    stage_keywords,
                 ));
             }
             out.push(json!({
@@ -1004,27 +1078,59 @@ impl State {
         Ok(out)
     }
 
-    /// Variant choices belong to the resolved pass's own program, including its scoped
-    /// includes. Unknown source forms leave this field null, preserving older-host behaviour.
-    fn pass_variant_sets(
+    /// Variant choices, per-stage keywords, declared shader stages, and source code of a pass.
+    fn pass_program_metadata(
         &mut self,
         inputs: &Inputs,
         pass: &PassInfo,
-    ) -> Result<Vec<Vec<String>>, Unknown> {
+    ) -> (
+        Result<Vec<Vec<String>>, Unknown>,
+        Option<Vec<(String, u8)>>,
+        Option<u8>,
+        Option<String>,
+    ) {
         let pass = match &pass.use_pass {
-            Some(target) => self.use_pass_program(inputs, target, 0)?,
+            Some(target) => match self.use_pass_program(inputs, target, 0) {
+                Ok(p) => p,
+                Err(u) => return (Err(u), None, None, None),
+            },
             None => pass.clone(),
         };
-        if pass.glsl || pass.grab.is_some() {
-            return Err(Unknown::fixed("this pass's variant choices are not read"));
+        if pass.grab.is_some() {
+            return (
+                Err(Unknown::fixed("this pass's variant choices are not read")),
+                Some(Vec::new()),
+                Some(0),
+                None,
+            );
+        }
+        if pass.glsl {
+            return (
+                Err(Unknown::fixed("this pass's variant choices are not read")),
+                None,
+                None,
+                None,
+            );
         }
         let Some(program) = &pass.program else {
-            return Err(Unknown::fixed(
-                "fixed-function variant choices are not read",
-            ));
+            return (
+                Err(Unknown::fixed(
+                    "fixed-function variant choices are not read",
+                )),
+                None,
+                Some(0),
+                None,
+            );
         };
+        let stages = Some(program_stages(&program.code));
+        let source_code = Some(program.code.clone());
         if program.surface {
-            return Err(Unknown::fixed("surface variant choices are not read"));
+            return (
+                Err(Unknown::fixed("surface variant choices are not read")),
+                None,
+                stages,
+                source_code,
+            );
         }
         let p = unbound_shaders::Program {
             file: program.file.clone(),
@@ -1032,11 +1138,27 @@ impl State {
             cg: program.cg,
             light_mode: pass.states.tags.get("LightMode").cloned(),
         };
-        let pragmas = self.compiler(inputs)?.pragma_lines(&p).map_err(|e| {
-            Unknown::fixed(format!("a pass's variant choices cannot be read: {e:#}"))
-        })?;
-        unbound_shaders::keywords::variant_sets(&pragmas)
-            .map_err(|e| Unknown::fixed(format!("{e:#}")))
+        let compiler = match self.compiler(inputs) {
+            Ok(c) => c,
+            Err(u) => return (Err(u), None, stages, source_code),
+        };
+        let pragmas = match compiler.pragma_lines(&p) {
+            Ok(pr) => pr,
+            Err(e) => {
+                return (
+                    Err(Unknown::fixed(format!(
+                        "a pass's variant choices cannot be read: {e:#}"
+                    ))),
+                    None,
+                    stages,
+                    source_code,
+                );
+            }
+        };
+        let choices = unbound_shaders::keywords::variant_sets(&pragmas)
+            .map_err(|e| Unknown::fixed(format!("{e:#}")));
+        let stage_kws = unbound_shaders::keywords::pass_stage_keywords(&pragmas).ok();
+        (choices, stage_kws, stages, source_code)
     }
 
     /// The keywords a project shader's own SubShaders declare, every declared pass's (the ones

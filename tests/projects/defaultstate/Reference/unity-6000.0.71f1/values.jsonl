@@ -18057,4 +18057,16 @@
 {"key":"UnityEditor.SceneTemplate.SceneTemplateAsset/Property/UnityEditor.SceneTemplate.SceneTemplateAsset/isValid","status":"value","value":"false"}
 {"key":"UnityEditor.SceneTemplate.SceneTemplateAsset/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:0"}
 {"key":"UnityEditor.SceneTemplate.SceneTemplateAsset/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"UnityEditor.LightmapEditorSettings/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.ShaderData/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.ShaderData+Pass/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.ShaderData+Subshader/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.ShaderInfo/@factory","status":"value","value":"struct"}
+{"key":"UnityEditor.ShaderInfo/Property/UnityEditor.ShaderInfo/hasErrors","status":"value","value":"false"}
+{"key":"UnityEditor.ShaderInfo/Property/UnityEditor.ShaderInfo/hasWarnings","status":"value","value":"false"}
+{"key":"UnityEditor.ShaderInfo/Property/UnityEditor.ShaderInfo/name","status":"value","value":"null"}
+{"key":"UnityEditor.ShaderInfo/Property/UnityEditor.ShaderInfo/supported","status":"value","value":"false"}
+{"key":"UnityEngine.Rendering.PassIdentifier/@factory","status":"value","value":"struct"}
+{"key":"UnityEngine.Rendering.PassIdentifier/Property/UnityEngine.Rendering.PassIdentifier/PassIndex","status":"value","value":"0"}
+{"key":"UnityEngine.Rendering.PassIdentifier/Property/UnityEngine.Rendering.PassIdentifier/SubshaderIndex","status":"value","value":"0"}
 {"key":"complete","status":"value","value":"1"}

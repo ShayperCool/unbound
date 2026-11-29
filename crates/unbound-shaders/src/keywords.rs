@@ -237,6 +237,41 @@ fn declared(pragmas: &[Pragma], placeholders: bool) -> Result<Vec<Declaration>> 
     Ok(out)
 }
 
+/// Bitmask of shader stages a pass keyword applies to (`ShaderUtil.PassHasKeyword` /
+/// `ShaderUtil.GetPassKeywords` stage filtering, matching `UnityEngine.Rendering.ShaderType`).
+pub const STAGE_VERTEX: u8 = 1 << 0;
+pub const STAGE_FRAGMENT: u8 = 1 << 1;
+pub const STAGE_GEOMETRY: u8 = 1 << 2;
+pub const STAGE_HULL: u8 = 1 << 3;
+pub const STAGE_DOMAIN: u8 = 1 << 4;
+pub const STAGE_RAYTRACING: u8 = 1 << 5;
+/// Keyword applies to every stage present in the pass (unqualified `#pragma multi_compile` etc.).
+pub const STAGE_ALL: u8 = 0x7F;
+
+/// Declared keywords of a pass together with the bitmask of shader stages each keyword applies to.
+pub fn pass_stage_keywords(pragmas: &[Pragma]) -> Result<Vec<(String, u8)>> {
+    let mut out: Vec<(String, u8)> = Vec::new();
+    for d in declarations(pragmas)? {
+        let mask = match d.stage {
+            Stage::All => STAGE_ALL,
+            Stage::Vertex => STAGE_VERTEX,
+            Stage::Fragment => STAGE_FRAGMENT,
+            Stage::Geometry => STAGE_GEOMETRY,
+            Stage::Hull => STAGE_HULL,
+            Stage::Domain => STAGE_DOMAIN,
+            Stage::RayTracing => STAGE_RAYTRACING,
+        };
+        for kw in d.keywords {
+            if let Some(existing) = out.iter_mut().find(|(n, _)| *n == kw) {
+                existing.1 |= mask;
+            } else {
+                out.push((kw, mask));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// A pass's keyword choices for variant validation. Explicit declarations retain their
 /// placeholders, which the variant constructor treats as choices even though keywordSpace
 /// omits them. Light-pass shorthand lists describe keyword membership, not exclusive choices:

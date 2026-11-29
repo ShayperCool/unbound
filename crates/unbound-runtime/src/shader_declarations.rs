@@ -46,6 +46,10 @@ pub trait Provider: Send + Sync {
     fn shader(&self, name: &str) -> String;
     /// A compute shader file's keywords (see the module documentation).
     fn compute(&self, file: &str) -> String;
+    /// All known project and built-in shader names as a JSON array of strings.
+    fn all_shaders(&self) -> String {
+        "[]".into()
+    }
 }
 
 static PROVIDER: RwLock<Option<Arc<dyn Provider>>> = RwLock::new(None);
@@ -83,6 +87,12 @@ pub(crate) fn compute_request(request: &str) -> anyhow::Result<String> {
     let r: Request = serde_json::from_str(request)?;
     let provider = provider().ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
     Ok(provider.compute(&r.file))
+}
+
+/// `shader-list`: returns JSON array of all known shader names (built-in + project).
+pub(crate) fn all_shaders_request() -> anyhow::Result<String> {
+    let provider = provider().ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))?;
+    Ok(provider.all_shaders())
 }
 
 #[cfg(test)]

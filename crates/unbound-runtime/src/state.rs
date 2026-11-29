@@ -1152,6 +1152,7 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         // What shaders declare, from the host's provider (with or without a renderer).
         "shader-declarations" => crate::shader_declarations::shader_request(request),
         "compute-declarations" => crate::shader_declarations::compute_request(request),
+        "shader-list" => crate::shader_declarations::all_shaders_request(),
         "graphics-fence" => backend()
             .graphics_fence(request == "insert")
             .map(|sequence| sequence.to_string())

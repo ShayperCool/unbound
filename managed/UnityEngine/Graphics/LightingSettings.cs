@@ -243,11 +243,12 @@ namespace UnityEngine
         internal bool realtimeForceWhiteAlbedo { get => m_State.ForceWhiteAlbedo; set => m_State.ForceWhiteAlbedo = value; }
         internal bool realtimeForceUpdates { get => m_State.ForceUpdates; set => m_State.ForceUpdates = value; }
 
-        /// <summary>Values past Fixed store Fixed (only values above the range were measured).</summary>
+        /// <summary>Unity 6000.0 always reports Fixed and ignores writes (measured: tests/projects/graphicsrest, lm.mut.samplingAfterAuto).</summary>
+        [Unbound.EditorFaithful("measured: tests/projects/graphicsrest (lm.def.sampling, lm.mut.samplingAfterAuto)")]
         public Sampling sampling
         {
-            get => m_State.Sampling;
-            set => m_State.Sampling = (Sampling)Mathf.Clamp((int)value, (int)Sampling.Auto, (int)Sampling.Fixed);
+            get => Sampling.Fixed;
+            set { }
         }
 
         public int directSampleCount { get => m_State.DirectSampleCount; set => m_State.DirectSampleCount = SampleCount(value); }
