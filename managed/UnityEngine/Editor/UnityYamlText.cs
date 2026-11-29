@@ -811,7 +811,7 @@ namespace Unbound.Runtime
                 }
                 if (compactItem && array == TagManagerArray.RenderingLayers)
                 {
-                    seq.Items.Add(ReadCompactRenderingName(rest, lines, ref at, indent, itemIndent, ref resumedIndent));
+                    ReadCompactRenderingName(rest, lines, ref at, indent, itemIndent, ref resumedIndent, seq.Items);
                     continue;
                 }
                 var value = ReadValue(rest, lines, ref at, line.Indent, tagManagerScalars, out var tail);
@@ -829,24 +829,59 @@ namespace Unbound.Runtime
             return seq;
         }
 
-        static YText ReadCompactRenderingName(string text, List<Line> lines, ref int at,
-            int sequenceIndent, int itemIndent, ref int? resumedIndent)
+        static void ReadCompactRenderingName(string text, List<Line> lines, ref int at,
+            int sequenceIndent, int itemIndent, ref int? resumedIndent, List<YText> items)
         {
-            var value = YText.Scalar(text);
-            Continuations(value, lines, ref at, itemIndent - 1, true);
-            if (at < lines.Count)
+            var value = new StringBuilder(text);
+            int blankLines = 0;
+            bool extraSlot = false;
+            while (true)
             {
+                if (at == lines.Count)
+                {
+                    extraSlot = lines[^1].TrailingBlankLine;
+                    break;
+                }
                 var next = lines[at];
-                bool mapping = KeyEnd(next.Text, tagManager: true) >= 0;
+                var token = next.Text.TrimStart(' ', '\t');
+                if (next.EmptyLinesBefore > 0 || token.Length == 0)
+                {
+                    if (next.EmptyLinesBefore == 0 && next.Indent >= itemIndent)
+                    {
+                        blankLines++;
+                        at++;
+                        continue;
+                    }
+                    extraSlot = next.EmptyLinesBefore > 0 || !next.UnterminatedLine;
+                    DiscardTagManagerBody(lines, ref at);
+                    break;
+                }
+                bool mapping = KeyEnd(token, tagManager: true) >= 0;
                 bool item = IsItem(next.Text);
-                if (next.Indent >= itemIndent && mapping)
-                    return ParseMap(lines, ref at, next.Indent, null, true);
+                if (next.Indent >= itemIndent)
+                {
+                    if (mapping) value = null;
+                    else if (value != null)
+                    {
+                        if (blankLines == 0) value.Append(' ');
+                        else value.Append('\n', blankLines);
+                        value.Append(next.Text);
+                    }
+                    blankLines = 0;
+                    at++;
+                    continue;
+                }
                 if (next.Indent > sequenceIndent && item)
                     resumedIndent = next.Indent;
-                else if (!DocumentMarker(next) && !(next.Indent <= sequenceIndent && (item || mapping)))
+                else if (!DocumentMarker(next) && !(next.Indent <= sequenceIndent &&
+                    (item || (mapping && !token.StartsWith('#')))))
                     DiscardTagManagerBody(lines, ref at);
+                break;
             }
-            return value;
+            var scalar = YText.Scalar(YamlScalars.Text(value?.ToString(), 0, 0, false));
+            scalar.TagManagerQuote = scalar.Raw.StartsWith('"');
+            items.Add(scalar);
+            if (extraSlot) items.Add(YText.Scalar(""));
         }
 
         // Count structural delimiters in a tabbed block header and detect an absent final value.
