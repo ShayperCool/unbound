@@ -4,6 +4,8 @@
   ],
   "engine_paths": [
     "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/AssetDatabase.SelectionPath.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
     "managed/UnityEngine/Editor/EditorGUIState.cs",
     "managed/UnityEngine/Editor/EditorPrefs.cs",
     "managed/UnityEngine/Editor/InternalEditorUtility.FileIcons.cs",

@@ -134,6 +134,7 @@ namespace UnityEditor
             if (s_ByPath.TryGetValue(path, out var old))
             {
                 replaced = old;
+                InvalidateUnicodeIconPath(old.Path);
                 s_Entries.Remove(old);
                 s_ByPath.Remove(path);
                 if (s_ByGuid.TryGetValue(old.Guid, out var same) && same == old) s_ByGuid.Remove(old.Guid);
@@ -141,6 +142,7 @@ namespace UnityEditor
             if (asset == null || string.IsNullOrEmpty(asset.Guid)) return;
             if (s_ByGuid.TryGetValue(asset.Guid, out var moved))
             {
+                InvalidateUnicodeIconPath(moved.Path);
                 s_Entries.Remove(moved);
                 s_ByPath.Remove(moved.Path);
             }
@@ -149,6 +151,7 @@ namespace UnityEditor
                 Guid = asset.Guid, Path = path, Kind = asset.Kind, Importer = asset.Importer, Labels = asset.Labels ?? Array.Empty<string>(),
                 Bundle = asset.Bundle ?? "", Variant = asset.Variant ?? "",
             };
+            InvalidateUnicodeIconPath(path);
             s_Entries.Add(entry);
             s_ByPath[path] = entry;
             s_ByGuid[asset.Guid] = entry;

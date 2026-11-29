@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using Unbound.Runtime;
 using UnityEngine;
@@ -32,6 +33,7 @@ namespace UnityEditor
         static List<Entry> s_Entries;
         static Dictionary<string, Entry> s_ByGuid;
         static Dictionary<string, Entry> s_ByPath;
+        static HashSet<string> s_UnicodeIconPaths;
         static readonly JsonSerializerOptions s_Json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
         static List<Entry> Entries
@@ -48,6 +50,7 @@ namespace UnityEditor
         internal static void List(string json)
         {
             var previous = s_ByPath;
+            s_UnicodeIconPaths = null;
             s_Entries = JsonSerializer.Deserialize<List<Entry>>(json, s_Json) ?? new List<Entry>();
             s_ByGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
             s_ByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
@@ -62,7 +65,11 @@ namespace UnityEditor
             }
         }
 
-        internal static void Invalidate() => s_Entries = null;
+        internal static void Invalidate()
+        {
+            s_Entries = null;
+            s_UnicodeIconPaths = null;
+        }
 
         /// <summary>For tests: the listing of <paramref name="json"/> until disposed, then the one
         /// before, as it was (a later test sees the engine's listing, not a stale index).</summary>
@@ -77,7 +84,11 @@ namespace UnityEditor
         {
             readonly (List<Entry>, Dictionary<string, Entry>, Dictionary<string, Entry>) m_Saved;
             internal ListingScope((List<Entry>, Dictionary<string, Entry>, Dictionary<string, Entry>) saved) => m_Saved = saved;
-            public void Dispose() => (s_Entries, s_ByGuid, s_ByPath) = m_Saved;
+            public void Dispose()
+            {
+                (s_Entries, s_ByGuid, s_ByPath) = m_Saved;
+                s_UnicodeIconPaths = null;
+            }
         }
 
         /// <summary>Whether the asset database lists an asset of this GUID.</summary>
@@ -114,11 +125,44 @@ namespace UnityEditor
 
         internal static bool HasIndexedIconPath(string path)
         {
+            if (path.AsSpan().IndexOfAnyInRange('\uD800', '\uDFFF') >= 0)
+            {
+                var chars = path.ToCharArray();
+                path = new string(chars.AsSpan(0, RepairAssetPathUtf16(chars)));
+            }
+            int nul = path.IndexOf('\0');
+            if (nul >= 0)
+            {
+                if (!OperatingSystem.IsMacOS()) return false;
+                path = path[..nul];
+            }
             path = path.Replace('\\', '/');
             if (path.StartsWith('/')) return false;
             if (path.Contains("//", StringComparison.Ordinal))
                 path = string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries));
-            return SettingsAssets.HasFileAtPath(path) || ListedEntry(path) != null;
+
+            path = NormalizeIconPath(path);
+            if (Ascii.IsValid(path))
+            {
+                if (SettingsAssets.HasFileAtPath(path)) return true;
+                if (ListedEntry(path) is Entry listed && Ascii.IsValid(listed.Path)) return true;
+                if (!OperatingSystem.IsMacOS()) return false;
+            }
+
+            var entries = Entries;
+            // Keep the additional index to names whose Unicode spelling needs special handling.
+            s_UnicodeIconPaths ??= new HashSet<string>(entries.Where(e => !Ascii.IsValid(e.Path))
+                .Select(e => FoldAsciiCase(NormalizeIconPath(e.Path))), StringComparer.Ordinal);
+            return s_UnicodeIconPaths.Contains(FoldAsciiCase(path));
+        }
+
+        // Compose before folding ASCII so the case of accented characters stays significant.
+        static string NormalizeIconPath(string path) =>
+            OperatingSystem.IsMacOS() && !Ascii.IsValid(path) ? NormalizeAssetPath(path, NormalizationForm.FormC) : path;
+
+        static void InvalidateUnicodeIconPath(string path)
+        {
+            if (s_UnicodeIconPaths != null && !Ascii.IsValid(path)) s_UnicodeIconPaths = null;
         }
 
         static Entry ListedEntry(string path)

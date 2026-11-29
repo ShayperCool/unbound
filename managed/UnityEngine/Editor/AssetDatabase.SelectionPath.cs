@@ -73,6 +73,25 @@ namespace UnityEditor
             var trimmed = name.AsSpan().TrimStart(' ');
             if (trimmed.IsEmpty) return "";
             Span<char> chars = trimmed.ToArray();
+            chars = chars[..RepairAssetPathUtf16(chars)];
+            for (int i = 0; i < chars.Length; i++)
+                if (chars[i] is '\0' or '\\' or '/' or ':' or '*' or '?' or '|' or '<' or '>' or '"') chars[i] = '_';
+            if (chars[0] == '.') chars[0] = '_';
+            if (chars[^1] is '.' or ' ') chars[^1] = '_';
+
+            ReadOnlySpan<char> stem = chars;
+            int dot = stem.IndexOf('.');
+            if (dot >= 0) stem = stem[..dot];
+            const StringComparison compare = StringComparison.OrdinalIgnoreCase;
+            if (stem.Equals("CON", compare) || stem.Equals("NUL", compare) || stem.Equals("PRN", compare)
+                || stem.Equals("AUX", compare) || (stem.Length == 4 && char.IsAsciiDigit(stem[3])
+                    && (stem[..3].Equals("COM", compare) || stem[..3].Equals("LPT", compare)))) return "";
+            string result = new string(chars);
+            return OperatingSystem.IsMacOS() ? NormalizeAssetPath(result, NormalizationForm.FormD) : result;
+        }
+
+        static int RepairAssetPathUtf16(Span<char> chars)
+        {
             int length = 0;
             for (int i = 0; i < chars.Length; i++)
             {
@@ -89,32 +108,20 @@ namespace UnityEditor
                     c = '\uFFFD';
                 }
                 else if (char.IsLowSurrogate(c)) c = '\uFFFD';
-                chars[length++] = c is '\0' or '\\' or '/' or ':' or '*' or '?' or '|' or '<' or '>' or '"' ? '_' : c;
+                chars[length++] = c;
             }
-            chars = chars[..length];
-            if (chars[0] == '.') chars[0] = '_';
-            if (chars[^1] is '.' or ' ') chars[^1] = '_';
-
-            ReadOnlySpan<char> stem = chars;
-            int dot = stem.IndexOf('.');
-            if (dot >= 0) stem = stem[..dot];
-            const StringComparison compare = StringComparison.OrdinalIgnoreCase;
-            if (stem.Equals("CON", compare) || stem.Equals("NUL", compare) || stem.Equals("PRN", compare)
-                || stem.Equals("AUX", compare) || (stem.Length == 4 && char.IsAsciiDigit(stem[3])
-                    && (stem[..3].Equals("COM", compare) || stem[..3].Equals("LPT", compare)))) return "";
-            string result = new string(chars);
-            return OperatingSystem.IsMacOS() ? DecomposeSelectedAssetName(result) : result;
+            return length;
         }
 
-        static string DecomposeSelectedAssetName(string name)
+        static string NormalizeAssetPath(string name, NormalizationForm form)
         {
             const char noncharacter = '\uFFFE';
-            if (!name.Contains(noncharacter)) return name.Normalize(NormalizationForm.FormD);
+            if (!name.Contains(noncharacter)) return name.Normalize(form);
 
             // CoreCLR's normalizer rejects U+FFFE. The Editor preserves it between decomposed runs.
             string[] parts = name.Split(noncharacter);
             for (int i = 0; i < parts.Length; i++)
-                parts[i] = parts[i].Normalize(NormalizationForm.FormD);
+                parts[i] = parts[i].Normalize(form);
             return string.Join(noncharacter, parts);
         }
     }
