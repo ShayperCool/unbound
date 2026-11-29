@@ -1,0 +1,23 @@
+{"k":"before.tags","v":"Following|False|False"}
+{"k":"before.layers.live","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||"}
+{"k":"before.layers.serialized","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||"}
+{"k":"before.rendering.live","v":"Default|Tail"}
+{"k":"before.rendering.serialized","v":"Default|||Tail"}
+{"k":"before.sorting.live","v":"Default:0|Later:42"}
+{"k":"before.sorting.serialized","v":"Default:0|Later:42"}
+{"k":"applied.tags","v":"Following|False|False"}
+{"k":"applied.layers.live","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||Changed user layer"}
+{"k":"applied.layers.serialized","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||Changed user layer"}
+{"k":"applied.rendering.live","v":"Default|Tail"}
+{"k":"applied.rendering.serialized","v":"Default|||Tail"}
+{"k":"applied.sorting.live","v":"Default:0|Later:42"}
+{"k":"applied.sorting.serialized","v":"Default:0|Later:42"}
+{"k":"saved.tags","v":"Following|Added after unrelated edit|False|True"}
+{"k":"saved.layers.live","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||Changed user layer"}
+{"k":"saved.layers.serialized","v":"Default|TransparentFX|Ignore Raycast||Water|UI|||Changed user layer"}
+{"k":"saved.rendering.live","v":"Default|Tail"}
+{"k":"saved.rendering.serialized","v":"Default|||Tail"}
+{"k":"saved.sorting.live","v":"Default:0|Later:42"}
+{"k":"saved.sorting.serialized","v":"Default:0|Later:42"}
+{"k":"settingsBytes","v":"JVlBTUwgMS4xCiVUQUcgIXUhIHRhZzp1bml0eTNkLmNvbSwyMDExOgotLS0gIXUhNzggJjEKVGFnTWFuYWdlcjoKICBzZXJpYWxpemVkVmVyc2lvbjogMwogIHRhZ3M6CiAgLSBGb2xsb3dpbmcKICAtIEFkZGVkIGFmdGVyIHVucmVsYXRlZCBlZGl0CiAgbGF5ZXJzOgogIC0gRGVmYXVsdAogIC0gVHJhbnNwYXJlbnRGWAogIC0gSWdub3JlIFJheWNhc3QKICAtIAogIC0gV2F0ZXIKICAtIFVJCiAgLSAKICAtIAogIC0gQ2hhbmdlZCB1c2VyIGxheWVyCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIG1fU29ydGluZ0xheWVyczoKICAtIG5hbWU6IERlZmF1bHQKICAgIHVuaXF1ZUlEOiAwCiAgICBsb2NrZWQ6IDAKICAtIG5hbWU6IExhdGVyCiAgICB1bmlxdWVJRDogNDIKICAgIGxvY2tlZDogMAogIG1fUmVuZGVyaW5nTGF5ZXJzOgogIC0gRGVmYXVsdAogIC0gCiAgLSAKICAtIFRhaWwK"}
+{"k":"complete","v":true}
