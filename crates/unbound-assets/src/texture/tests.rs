@@ -2285,16 +2285,14 @@ fn android_uncompressed_automatic_hdr_uses_rgbm_and_eac_checks_default_format() 
             }
         }
     }
-    // Automatic SingleChannel red at mipmapped NPOT falls back to R8 with GpuChannel::Red.
+    // Automatic SingleChannel red at mipmapped NPOT stays loudly unsupported (unmeasured fallback).
     let auto_sc = TextureImporter {
         build_target: "Android".into(),
         ..TextureImporter::default()
     }
     .import(Path::new("Assets/npot_sc.png"), &npot, &meta)
     .unwrap();
-    assert!(auto_sc.blocks.is_none() && auto_sc.uncompressed);
-    assert_eq!(auto_sc.reported_format(), Some(unity_format::R8));
-    assert_eq!(auto_sc.gpu_channel(), Some(GpuChannel::Red));
+    assert!(auto_sc.blocks.is_none() && !auto_sc.uncompressed && auto_sc.approximation.is_some());
 }
 
 #[test]
