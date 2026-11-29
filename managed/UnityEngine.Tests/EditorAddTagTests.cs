@@ -125,7 +125,11 @@ namespace UnityEngine.Tests
             using var engine = MainThreadCheck.Engine();
             var directory = Directory.CreateTempSubdirectory("unbound-addtag-").FullName;
             var previousProject = ProjectInfo.ProjectPath;
+            bool previousPlaying = EditorSession.IsPlaying;
+            bool previousReadOnly = ProjectInfo.ReadOnly;
             ProjectInfo.ProjectPath = directory;
+            EditorSession.IsPlaying = false;
+            ProjectInfo.ReadOnly = false;
             SettingsAssets.Reset();
             try
             {
@@ -136,6 +140,8 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                ProjectInfo.ReadOnly = previousReadOnly;
+                EditorSession.IsPlaying = previousPlaying;
                 ProjectInfo.ProjectPath = previousProject;
                 SettingsAssets.Reset();
                 Directory.Delete(directory, true);
