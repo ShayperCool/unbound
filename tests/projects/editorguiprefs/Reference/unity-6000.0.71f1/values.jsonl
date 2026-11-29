@@ -48,16 +48,21 @@
 {"k":"egu.iconAttr.base","v":"Assets/Icons/BaseCustom.png"}
 {"k":"egu.iconAttr.derived","v":"Assets/Icons/BaseCustom.png"}
 {"k":"egu.iconAttr.none","v":"<null>"}
-{"k":"egu.skin.light","v":"0|False|#0000FF"}
-{"k":"egu.skin.afterSwitch1","v":"1|True|#40a0ff"}
-{"k":"egu.skin.afterSwitch2","v":"0|False|#0000FF"}
+{"k":"egu.skin.light","v":"0|False|#0000FF|0|"}
+{"k":"egu.skin.afterSwitch1","v":"1|True|#40a0ff|1|"}
+{"k":"egu.skin.afterPrefSet0","v":"1|True|0|UserSkin"}
+{"k":"egu.skin.afterSwitch2","v":"0|False|#0000FF|0|"}
 {"k":"egu.beginProp","v":"1,2,3,4|True"}
 {"k":"egu.ctxMenu","v":"2|0|2"}
+{"k":"egu.nameInfo.null","v":"ok:"}
+{"k":"egu.nameInfo.destroyed","v":"ok:"}
 {"k":"egu.nameInfo.go","v":"ok:ProbeObj"}
 {"k":"egu.nameInfo.transform","v":"ok:ProbeObj (Transform)"}
 {"k":"egu.nameInfo.cam","v":"ok:ProbeObj (Camera)"}
+{"k":"egu.nameInfo.meshRenderer","v":"ok:ProbeObj (Mesh Renderer)"}
 {"k":"egu.nameInfo.mono","v":"ok:ProbeObj (Probe No Icon)"}
 {"k":"egu.nameInfo.so","v":"ok:MyAsset (Probe Gizmo Asset)"}
+{"k":"egu.nameInfo.guiSkin","v":"ok:MySkin (GUI Skin)"}
 {"k":"egu.nameInfo.mat","v":"ok:MyMat"}
 {"k":"egu.nameInfo.tex","v":"ok:MyTex"}
 {"k":"complete","v":true}

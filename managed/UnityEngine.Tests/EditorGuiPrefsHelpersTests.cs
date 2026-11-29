@@ -29,26 +29,67 @@ namespace UnityEngine.Tests
         static int StubHits(string member) =>
             Stubs.HitReport().FirstOrDefault(h => h.Key == member).Value;
 
+        sealed class IsolatedEditorPrefs : IDisposable
+        {
+            const BindingFlags k_Static = BindingFlags.NonPublic | BindingFlags.Static;
+            static readonly FieldInfo s_ValuesField = typeof(EditorPrefs).GetField("s_Values", k_Static);
+            static readonly FieldInfo s_DeletedField = typeof(EditorPrefs).GetField("s_Deleted", k_Static);
+            static readonly FieldInfo s_SkinIndexField = typeof(EditorGUIUtility).GetField("s_SkinIndex", k_Static);
+
+            readonly object m_OldValues;
+            readonly object m_OldDeleted;
+            readonly object m_OldSkinIndex;
+            readonly string m_PrevPrefsDir;
+            public string Dir { get; }
+
+            public IsolatedEditorPrefs(string prefix)
+            {
+                m_OldValues = s_ValuesField.GetValue(null);
+                m_OldDeleted = s_DeletedField.GetValue(null);
+                m_OldSkinIndex = s_SkinIndexField.GetValue(null);
+                m_PrevPrefsDir = Environment.GetEnvironmentVariable("UNBOUND_EDITOR_PREFS");
+                Dir = Path.Combine(Path.GetTempPath(), prefix + System.Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(Dir);
+                Environment.SetEnvironmentVariable("UNBOUND_EDITOR_PREFS", Dir);
+                s_ValuesField.SetValue(null, null);
+                s_DeletedField.SetValue(null, null);
+                EditorGUIUtility.ResetSkinIndexForTests();
+            }
+
+            public void Dispose()
+            {
+                Environment.SetEnvironmentVariable("UNBOUND_EDITOR_PREFS", m_PrevPrefsDir);
+                s_ValuesField.SetValue(null, m_OldValues);
+                s_DeletedField.SetValue(null, m_OldDeleted);
+                s_SkinIndexField.SetValue(null, m_OldSkinIndex);
+                try { Directory.Delete(Dir, true); } catch { }
+            }
+        }
+
         [Fact]
         public void EditorPrefsEventsAndSyncMatchUnity6000()
         {
             using var _ = TestRelease.Pin(TestRelease.Measured);
-            var prevPrefsDir = Environment.GetEnvironmentVariable("UNBOUND_EDITOR_PREFS");
-            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-ep-s10-" + System.Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(tempDir);
+            using var prefs = new IsolatedEditorPrefs("unbound-ep-s10-");
             var events = new List<string>();
             EditorPrefs.ValueWasUpdated handler = key => events.Add(key);
+            EditorPrefs.onValueWasUpdated += handler;
             try
             {
-                Environment.SetEnvironmentVariable("UNBOUND_EDITOR_PREFS", tempDir);
-                EditorPrefs.onValueWasUpdated += handler;
-
                 EditorPrefs.SetInt("s10.int", 7);
                 EditorPrefs.SetInt("s10.int", 7); // repeat value still fires in Unity 6000.0
                 EditorPrefs.SetFloat("s10.float", 1.5f);
                 EditorPrefs.SetString("s10.str", "ok");
                 EditorPrefs.SetBool("s10.bool", true);
+
+                string prefsFile = Path.Combine(prefs.Dir, "EditorPrefs");
+                Assert.True(File.Exists(prefsFile));
+                File.Delete(prefsFile);
+                Assert.False(File.Exists(prefsFile));
+
                 EditorPrefs.Sync();
+                Assert.True(File.Exists(prefsFile));
+                Assert.Contains("s10.int", File.ReadAllText(prefsFile));
 
                 Assert.Equal(7, EditorPrefs.GetInt("s10.int"));
                 Assert.Equal("ok", EditorPrefs.GetString("s10.str"));
@@ -61,12 +102,6 @@ namespace UnityEngine.Tests
             finally
             {
                 EditorPrefs.onValueWasUpdated -= handler;
-                EditorPrefs.DeleteKey("s10.int");
-                EditorPrefs.DeleteKey("s10.float");
-                EditorPrefs.DeleteKey("s10.str");
-                EditorPrefs.DeleteKey("s10.bool");
-                Environment.SetEnvironmentVariable("UNBOUND_EDITOR_PREFS", prevPrefsDir);
-                try { Directory.Delete(tempDir, true); } catch { }
             }
         }
 
@@ -244,29 +279,50 @@ namespace UnityEngine.Tests
             Assert.Equal("Assets/Icons/UnitParent.png", EditorGUIUtility.GetIconPathFromAttribute(typeof(UnitIconChild)));
             Assert.Null(EditorGUIUtility.GetIconPathFromAttribute(typeof(UnitNoIcon)));
 
-            // skinIndex, Internal_SwitchSkin, GetHyperlinkColorForSkin, isProSkin
-            int savedSkin = EditorGUIUtility.skinIndex;
-            try
+            // skinIndex, Internal_SwitchSkin, GetHyperlinkColorForSkin, isProSkin & UserSkin interaction
+            using (new IsolatedEditorPrefs("unbound-skin-s10-"))
             {
-                EditorGUIUtility.skinIndex = 0;
-                Assert.Equal(0, EditorGUIUtility.skinIndex);
-                Assert.False(EditorGUIUtility.isProSkin);
-                Assert.Equal("#0000FF", EditorGUIUtility.GetHyperlinkColorForSkin());
+                var skinPrefEvents = new List<string>();
+                EditorPrefs.ValueWasUpdated skinPrefHandler = k => skinPrefEvents.Add(k);
+                EditorPrefs.onValueWasUpdated += skinPrefHandler;
+                try
+                {
+                    Assert.Equal(1, EditorGUIUtility.skinIndex);
+                    Assert.True(EditorGUIUtility.isProSkin);
 
-                EditorGUIUtility.Internal_SwitchSkin();
-                Assert.Equal(1, EditorGUIUtility.skinIndex);
-                Assert.True(EditorGUIUtility.isProSkin);
-                Assert.Equal("#40a0ff", EditorGUIUtility.GetHyperlinkColorForSkin());
+                    EditorGUIUtility.skinIndex = 0;
+                    Assert.Equal(0, EditorGUIUtility.skinIndex);
+                    Assert.False(EditorGUIUtility.isProSkin);
+                    Assert.Equal("#0000FF", EditorGUIUtility.GetHyperlinkColorForSkin());
+                    Assert.Equal(0, EditorPrefs.GetInt("UserSkin", -999));
+                    Assert.Empty(skinPrefEvents);
 
-                EditorGUIUtility.Internal_SwitchSkin();
-                Assert.Equal(0, EditorGUIUtility.skinIndex);
-                Assert.False(EditorGUIUtility.isProSkin);
-                Assert.Equal("#0000FF", EditorGUIUtility.GetHyperlinkColorForSkin());
-            }
-            finally
-            {
-                EditorGUIUtility.skinIndex = savedSkin;
-                EditorGUIUtility.ClearSkinIndexOverride();
+                    EditorGUIUtility.Internal_SwitchSkin();
+                    Assert.Equal(1, EditorGUIUtility.skinIndex);
+                    Assert.True(EditorGUIUtility.isProSkin);
+                    Assert.Equal("#40a0ff", EditorGUIUtility.GetHyperlinkColorForSkin());
+                    Assert.Equal(1, EditorPrefs.GetInt("UserSkin", -999));
+                    Assert.Empty(skinPrefEvents);
+
+                    // Updating UserSkin via EditorPrefs after skinIndex initialization does not alter live skinIndex.
+                    EditorPrefs.SetInt("UserSkin", 0);
+                    Assert.Equal(1, EditorGUIUtility.skinIndex);
+                    Assert.True(EditorGUIUtility.isProSkin);
+                    Assert.Equal(0, EditorPrefs.GetInt("UserSkin", -999));
+                    Assert.Equal(new[] { "UserSkin" }, skinPrefEvents);
+
+                    skinPrefEvents.Clear();
+                    EditorGUIUtility.Internal_SwitchSkin();
+                    Assert.Equal(0, EditorGUIUtility.skinIndex);
+                    Assert.False(EditorGUIUtility.isProSkin);
+                    Assert.Equal("#0000FF", EditorGUIUtility.GetHyperlinkColorForSkin());
+                    Assert.Equal(0, EditorPrefs.GetInt("UserSkin", -999));
+                    Assert.Empty(skinPrefEvents);
+                }
+                finally
+                {
+                    EditorPrefs.onValueWasUpdated -= skinPrefHandler;
+                }
             }
 
             // BeginPropertyCallback & contextualPropertyMenu / ContextualPropertyMenuCallback
@@ -301,9 +357,12 @@ namespace UnityEngine.Tests
 
             // GetObjectNameWithInfo (shared with ObjectContent)
             var go = new GameObject("UnitObj");
+            var meshRenderer = go.AddComponent<MeshRenderer>();
             var comp = go.AddComponent<UnitNoIcon>();
             var so = ScriptableObject.CreateInstance<UnitAsset>();
             so.name = "MySo";
+            var guiSkin = ScriptableObject.CreateInstance<GUISkin>();
+            guiSkin.name = "UnitSkin";
             var texObj = new Texture2D(2, 2) { name = "MyTex" };
             var destroyed = new GameObject("Gone");
             Object.DestroyImmediate(destroyed);
@@ -313,8 +372,10 @@ namespace UnityEngine.Tests
                 Assert.Equal("", EditorGUIUtility.GetObjectNameWithInfo(destroyed));
                 Assert.Equal("UnitObj", EditorGUIUtility.GetObjectNameWithInfo(go));
                 Assert.Equal("UnitObj (Transform)", EditorGUIUtility.GetObjectNameWithInfo(go.transform));
+                Assert.Equal("UnitObj (Mesh Renderer)", EditorGUIUtility.GetObjectNameWithInfo(meshRenderer));
                 Assert.Equal("UnitObj (Unit No Icon)", EditorGUIUtility.GetObjectNameWithInfo(comp));
                 Assert.Equal("MySo (Unit Asset)", EditorGUIUtility.GetObjectNameWithInfo(so));
+                Assert.Equal("UnitSkin (GUI Skin)", EditorGUIUtility.GetObjectNameWithInfo(guiSkin));
                 Assert.Equal("MyTex", EditorGUIUtility.GetObjectNameWithInfo(texObj));
                 Assert.Equal(EditorGUIUtility.GetObjectNameWithInfo(comp), EditorGUIUtility.ObjectContent(comp, typeof(UnitNoIcon)).text);
             }
@@ -322,6 +383,7 @@ namespace UnityEngine.Tests
             {
                 Object.DestroyImmediate(go);
                 Object.DestroyImmediate(so);
+                Object.DestroyImmediate(guiSkin);
                 Object.DestroyImmediate(texObj);
             }
         }
@@ -329,10 +391,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void UnmeasuredReleaseReportsNotImplementedForAllGatedMembers()
         {
-            var prevPrefsDir = Environment.GetEnvironmentVariable("UNBOUND_EDITOR_PREFS");
-            var tempDir = Path.Combine(Path.GetTempPath(), "unbound-ep-unm-" + System.Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(tempDir);
-            Environment.SetEnvironmentVariable("UNBOUND_EDITOR_PREFS", tempDir);
+            using var prefs = new IsolatedEditorPrefs("unbound-ep-unm-");
 
             int prefEventsWhileUnmeasured = 0;
             EditorPrefs.ValueWasUpdated measuredPrefHandler = _ => prefEventsWhileUnmeasured++;
@@ -456,9 +515,6 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(tex);
                 using (TestRelease.Pin(TestRelease.Measured))
                     EditorPrefs.onValueWasUpdated -= measuredPrefHandler;
-                EditorPrefs.DeleteKey("unm.k");
-                Environment.SetEnvironmentVariable("UNBOUND_EDITOR_PREFS", prevPrefsDir);
-                try { Directory.Delete(tempDir, true); } catch { }
             }
         }
     }
