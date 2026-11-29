@@ -133,7 +133,7 @@ namespace Unbound.Runtime
         {
             var body = Write(m, reference);
             // Not modeled: the file keeps its own.
-            foreach (var kept in new[] { "m_BuildTextureStacks", "m_AllowLocking" })
+            foreach (var kept in new[] { "m_BuildTextureStacks" })
             {
                 int at = body.Keys.IndexOf(kept);
                 body.Keys.RemoveAt(at);
@@ -243,7 +243,7 @@ namespace Unbound.Runtime
             saved.Add("m_Colors", Flowed(colors));
             body.Add("m_SavedProperties", saved);
             body.Add("m_BuildTextureStacks", YText.Seq(flow: true));
-            body.Add("m_AllowLocking", Number(1));
+            body.Add("m_AllowLocking", Number(m.m_AllowLockingValue ? 1 : 0));
             return body;
         }
 

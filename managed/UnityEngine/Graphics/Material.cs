@@ -78,6 +78,16 @@ namespace UnityEngine
                 foreach (var p in shader.m_Properties)
                     List(KindOf(p.Type))?.Add(Shader.PropertyToID(p.Name));
             }
+
+            internal bool SameAs(SavedSheet other)
+            {
+                if (other == null) return false;
+                if (FilledFor != other.FilledFor) return false;
+                for (int k = 1; k < m_Lists.Length; k++)
+                    if (m_Lists[k].Count != other.m_Lists[k].Count || !m_Lists[k].SetEquals(other.m_Lists[k]))
+                        return false;
+                return true;
+            }
         }
 
         /// <summary>The sheet's lists: a legacy Int property is a float, an Integer an int, a
@@ -394,6 +404,9 @@ namespace UnityEngine
             m_Parent = source.m_Parent;
             m_Own = source.m_Own != null ? new HashSet<int>(source.m_Own) : null;
             m_Locked = source.m_Locked != null ? new HashSet<int>(source.m_Locked) : null;
+            m_State.m_OwnSerialized = source.m_State.m_OwnSerialized;
+            m_State.m_LockedSerialized = source.m_State.m_LockedSerialized;
+            // m_AllowLocking defaults to true on copies (measured: tests/projects/materialeditor matState/ser.copy.allowLocking).
             m_InheritQueue = source.m_InheritQueue;
             m_InheritFlags = source.m_InheritFlags;
             m_InheritKeywords = source.m_InheritKeywords;
@@ -666,7 +679,11 @@ namespace UnityEngine
             set
             { MainThreadCheck.Check("set_renderQueue");
                 m_CustomRenderQueue = value;
-                if (m_Parent != null) m_State.m_OwnSerialized |= MaterialSerializedProperty.CustomRenderQueue;
+                if (m_Parent != null)
+                {
+                    m_State.m_OwnSerialized |= MaterialSerializedProperty.CustomRenderQueue;
+                    m_InheritQueue = false;
+                }
                 MarkDirty();
             }
         }
@@ -756,6 +773,7 @@ namespace UnityEngine
             get { Inherit(); return m_GIFlags; }
             set
             {
+                Inherit();
                 if (m_GIFlags == value) return;
                 StopMeasuringPropertyStorage();
                 m_GIFlags = value;
@@ -769,6 +787,7 @@ namespace UnityEngine
             get { Inherit(); return m_DoubleSidedGI; }
             set
             {
+                Inherit();
                 if (m_DoubleSidedGI == value) return;
                 StopMeasuringPropertyStorage();
                 m_DoubleSidedGI = value;
@@ -783,6 +802,7 @@ namespace UnityEngine
             get { MainThreadCheck.Check("get_enableInstancing"); Inherit(); return m_EnableInstancing; }
             set
             { MainThreadCheck.Check("set_enableInstancing");
+                Inherit();
                 if (m_EnableInstancing == value) return;
                 m_EnableInstancing = value;
                 if (m_Parent != null) m_State.m_OwnSerialized |= MaterialSerializedProperty.EnableInstancingVariants;
@@ -979,6 +999,8 @@ namespace UnityEngine
             Inherit();
         }
 
+        internal bool m_AllowLockingValue => m_State.m_AllowLocking;
+
         internal bool allowLocking
         {
             [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
@@ -1066,12 +1088,16 @@ namespace UnityEngine
                     m_KeywordExtras.Clear();
                     m_KeywordExtras.AddRange(parent.m_KeywordExtras);
                 }
-                if (m_InheritQueue) m_CustomRenderQueue = parent.m_CustomRenderQueue;
+                if (m_InheritQueue && (m_State.m_OwnSerialized & MaterialSerializedProperty.CustomRenderQueue) == 0)
+                    m_CustomRenderQueue = parent.m_CustomRenderQueue;
                 if (m_InheritFlags)
                 {
-                    m_EnableInstancing = parent.m_EnableInstancing;
-                    m_DoubleSidedGI = parent.m_DoubleSidedGI;
-                    m_GIFlags = parent.m_GIFlags;
+                    if ((m_State.m_OwnSerialized & MaterialSerializedProperty.EnableInstancingVariants) == 0)
+                        m_EnableInstancing = parent.m_EnableInstancing;
+                    if ((m_State.m_OwnSerialized & MaterialSerializedProperty.DoubleSidedGI) == 0)
+                        m_DoubleSidedGI = parent.m_DoubleSidedGI;
+                    if ((m_State.m_OwnSerialized & MaterialSerializedProperty.LightmapFlags) == 0)
+                        m_GIFlags = parent.m_GIFlags;
                 }
                 MarkChanged();
             }
@@ -1982,13 +2008,17 @@ namespace UnityEngine
         internal sealed class UndoSnapshot
         {
             internal Shader Shader;
+            internal ObjectRef? UnresolvedShader;
+            internal Dictionary<int, (float Written, float Saved)> ValidatedFloats;
             internal int CustomRenderQueue;
             internal int SerializedQueue;
             internal Dictionary<int, float> Floats;
             internal Dictionary<int, int> Ints;
             internal Dictionary<int, Vector4> Vectors;
             internal Dictionary<int, Matrix4x4> Matrices;
-            internal Dictionary<int, (Texture Texture, Vector2 Scale, Vector2 Offset)> Textures;
+            internal Dictionary<int, (Texture Texture, ObjectRef? Unresolved, RenderTextureSubElement Element, bool ElementBinding, Vector2 Scale, Vector2 Offset)> Textures;
+            internal Dictionary<int, object> Buffers;
+            internal Dictionary<int, object> Arrays;
             internal HashSet<string> Keywords;
             internal List<string> KeywordExtras;
             internal Dictionary<string, string> Tags;
@@ -1998,26 +2028,49 @@ namespace UnityEngine
             internal Material Parent;
             internal HashSet<int> Own;
             internal HashSet<int> Locked;
+            internal bool AllowLocking;
             internal MaterialSerializedProperty OwnSerialized;
             internal MaterialSerializedProperty LockedSerialized;
+            internal DisabledPassList DisabledPasses;
             internal bool InheritQueue;
             internal bool InheritFlags;
             internal bool InheritKeywords;
+            internal SavedSheet Sheet;
             internal HashSet<int> ScriptSet;
             internal HashSet<int> RawBindings;
+            internal HashSet<int> VectorsAfterTexture;
             internal HashSet<int> TextureNames;
 
             internal bool SameAs(UndoSnapshot other)
             {
                 if (other == null) return false;
-                if (Shader != other.Shader || CustomRenderQueue != other.CustomRenderQueue || SerializedQueue != other.SerializedQueue
+                if (Shader != other.Shader || !Nullable.Equals(UnresolvedShader, other.UnresolvedShader)
+                    || CustomRenderQueue != other.CustomRenderQueue || SerializedQueue != other.SerializedQueue
                     || EnableInstancing != other.EnableInstancing || GIFlags != other.GIFlags || DoubleSidedGI != other.DoubleSidedGI
-                    || Parent != other.Parent || OwnSerialized != other.OwnSerialized || LockedSerialized != other.LockedSerialized
+                    || Parent != other.Parent || AllowLocking != other.AllowLocking
+                    || OwnSerialized != other.OwnSerialized || LockedSerialized != other.LockedSerialized
                     || InheritQueue != other.InheritQueue || InheritFlags != other.InheritFlags || InheritKeywords != other.InheritKeywords)
+                    return false;
+                if ((DisabledPasses == null) != (other.DisabledPasses == null)
+                    || (DisabledPasses != null && !DisabledPasses.SequenceEquals(other.DisabledPasses)))
+                    return false;
+                if ((Sheet == null) != (other.Sheet == null) || (Sheet != null && !Sheet.SameAs(other.Sheet)))
                     return false;
                 return DictEqual(Floats, other.Floats) && DictEqual(Ints, other.Ints) && DictEqual(Vectors, other.Vectors)
                     && DictEqual(Matrices, other.Matrices) && DictEqual(Textures, other.Textures) && DictEqual(Tags, other.Tags)
-                    && SetEqual(Keywords, other.Keywords) && SetEqual(Own, other.Own) && SetEqual(Locked, other.Locked);
+                    && DictEqual(Buffers, other.Buffers) && ArraysEqual(Arrays, other.Arrays)
+                    && NullableDictEqual(ValidatedFloats, other.ValidatedFloats)
+                    && SetEqual(Keywords, other.Keywords) && ListEqual(KeywordExtras, other.KeywordExtras)
+                    && SetEqual(Own, other.Own) && SetEqual(Locked, other.Locked)
+                    && SetEqual(ScriptSet, other.ScriptSet) && SetEqual(RawBindings, other.RawBindings)
+                    && SetEqual(VectorsAfterTexture, other.VectorsAfterTexture) && SetEqual(TextureNames, other.TextureNames);
+            }
+
+            static bool NullableDictEqual<TK, TV>(Dictionary<TK, TV> a, Dictionary<TK, TV> b)
+            {
+                if (a == null && b == null) return true;
+                if (a == null || b == null) return false;
+                return DictEqual(a, b);
             }
 
             static bool DictEqual<TK, TV>(Dictionary<TK, TV> a, Dictionary<TK, TV> b)
@@ -2025,6 +2078,30 @@ namespace UnityEngine
                 if (a.Count != b.Count) return false;
                 foreach (var p in a)
                     if (!b.TryGetValue(p.Key, out var v) || !EqualityComparer<TV>.Default.Equals(p.Value, v)) return false;
+                return true;
+            }
+
+            static bool ArraysEqual(Dictionary<int, object> a, Dictionary<int, object> b)
+            {
+                if (a.Count != b.Count) return false;
+                foreach (var p in a)
+                {
+                    if (!b.TryGetValue(p.Key, out var bv)) return false;
+                    if (ReferenceEquals(p.Value, bv)) continue;
+                    if (p.Value is not Array arrA || bv is not Array arrB
+                        || arrA.GetType() != arrB.GetType() || arrA.Length != arrB.Length)
+                        return false;
+                    for (int i = 0; i < arrA.Length; i++)
+                        if (!Equals(arrA.GetValue(i), arrB.GetValue(i))) return false;
+                }
+                return true;
+            }
+
+            static bool ListEqual(List<string> a, List<string> b)
+            {
+                if (a.Count != b.Count) return false;
+                for (int i = 0; i < a.Count; i++)
+                    if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
                 return true;
             }
 
@@ -2038,11 +2115,17 @@ namespace UnityEngine
 
         internal UndoSnapshot CaptureUndoSnapshot()
         {
-            var textures = new Dictionary<int, (Texture, Vector2, Vector2)>(m_Textures.Count);
-            foreach (var p in m_Textures) textures[p.Key] = (p.Value.Texture, p.Value.Scale, p.Value.Offset);
+            var textures = new Dictionary<int, (Texture, ObjectRef?, RenderTextureSubElement, bool, Vector2, Vector2)>(m_Textures.Count);
+            foreach (var p in m_Textures)
+                textures[p.Key] = (p.Value.Texture, p.Value.Unresolved, p.Value.Element, p.Value.ElementBinding, p.Value.Scale, p.Value.Offset);
+            var arrays = new Dictionary<int, object>(m_Arrays.Count);
+            foreach (var p in m_Arrays)
+                arrays[p.Key] = p.Value is Array arr ? arr.Clone() : p.Value;
             return new UndoSnapshot
             {
                 Shader = m_Shader,
+                UnresolvedShader = m_State.m_UnresolvedShader,
+                ValidatedFloats = m_State.m_ValidatedFloats != null ? new Dictionary<int, (float, float)>(m_State.m_ValidatedFloats) : null,
                 CustomRenderQueue = m_CustomRenderQueue,
                 SerializedQueue = m_SerializedQueue,
                 Floats = new Dictionary<int, float>(m_Floats),
@@ -2050,6 +2133,8 @@ namespace UnityEngine
                 Vectors = new Dictionary<int, Vector4>(m_Vectors),
                 Matrices = new Dictionary<int, Matrix4x4>(m_Matrices),
                 Textures = textures,
+                Buffers = new Dictionary<int, object>(m_Buffers),
+                Arrays = arrays,
                 Keywords = new HashSet<string>(m_Keywords),
                 KeywordExtras = new List<string>(m_KeywordExtras),
                 Tags = new Dictionary<string, string>(m_Tags),
@@ -2059,13 +2144,17 @@ namespace UnityEngine
                 Parent = m_Parent,
                 Own = m_Own != null ? new HashSet<int>(m_Own) : null,
                 Locked = m_Locked != null ? new HashSet<int>(m_Locked) : null,
+                AllowLocking = m_State.m_AllowLocking,
                 OwnSerialized = m_State.m_OwnSerialized,
                 LockedSerialized = m_State.m_LockedSerialized,
+                DisabledPasses = m_DisabledPasses?.Clone(),
                 InheritQueue = m_InheritQueue,
                 InheritFlags = m_InheritFlags,
                 InheritKeywords = m_InheritKeywords,
+                Sheet = m_Sheet?.Clone(),
                 ScriptSet = new HashSet<int>(m_ScriptSet),
                 RawBindings = new HashSet<int>(m_RawBindings),
+                VectorsAfterTexture = new HashSet<int>(m_VectorsAfterTexture),
                 TextureNames = new HashSet<int>(m_TextureNames),
             };
         }
@@ -2074,6 +2163,8 @@ namespace UnityEngine
         {
             if (s == null) return;
             m_Shader = s.Shader;
+            m_State.m_UnresolvedShader = s.UnresolvedShader;
+            m_State.m_ValidatedFloats = s.ValidatedFloats != null ? new Dictionary<int, (float, float)>(s.ValidatedFloats) : null;
             m_CustomRenderQueue = s.CustomRenderQueue;
             m_SerializedQueue = s.SerializedQueue;
             m_Floats.Clear(); foreach (var p in s.Floats) m_Floats[p.Key] = p.Value;
@@ -2085,10 +2176,15 @@ namespace UnityEngine
             {
                 var slot = NewSlot();
                 slot.Texture = p.Value.Texture;
+                slot.Unresolved = p.Value.Unresolved;
+                slot.Element = p.Value.Element;
+                slot.ElementBinding = p.Value.ElementBinding;
                 slot.Scale = p.Value.Scale;
                 slot.Offset = p.Value.Offset;
                 m_Textures[p.Key] = slot;
             }
+            m_Buffers.Clear(); foreach (var p in s.Buffers) m_Buffers[p.Key] = p.Value;
+            m_Arrays.Clear(); foreach (var p in s.Arrays) m_Arrays[p.Key] = p.Value is Array arr ? arr.Clone() : p.Value;
             m_Keywords.Clear(); foreach (var k in s.Keywords) m_Keywords.Add(k);
             m_KeywordExtras.Clear(); m_KeywordExtras.AddRange(s.KeywordExtras);
             m_Tags.Clear(); foreach (var t in s.Tags) m_Tags[t.Key] = t.Value;
@@ -2098,13 +2194,17 @@ namespace UnityEngine
             m_Parent = s.Parent;
             m_Own = s.Own != null ? new HashSet<int>(s.Own) : null;
             m_Locked = s.Locked != null ? new HashSet<int>(s.Locked) : null;
+            m_State.m_AllowLocking = s.AllowLocking;
             m_State.m_OwnSerialized = s.OwnSerialized;
             m_State.m_LockedSerialized = s.LockedSerialized;
+            m_DisabledPasses = s.DisabledPasses?.Clone();
             m_InheritQueue = s.InheritQueue;
             m_InheritFlags = s.InheritFlags;
             m_InheritKeywords = s.InheritKeywords;
+            m_Sheet = s.Sheet?.Clone();
             m_ScriptSet.Clear(); foreach (var id in s.ScriptSet) m_ScriptSet.Add(id);
             m_RawBindings.Clear(); foreach (var id in s.RawBindings) m_RawBindings.Add(id);
+            m_VectorsAfterTexture.Clear(); foreach (var id in s.VectorsAfterTexture) m_VectorsAfterTexture.Add(id);
             m_TextureNames.Clear(); foreach (var id in s.TextureNames) m_TextureNames.Add(id);
             m_InheritedVersion = -1;
             MarkChanged();
@@ -2325,6 +2425,7 @@ namespace UnityEngine
             m_EnableInstancing = body.Bool("m_EnableInstancingVariants");
             m_DoubleSidedGI = body.Bool("m_DoubleSidedGI");
             m_GIFlags = (MaterialGlobalIlluminationFlags)body.Int("m_LightmapFlags", (int)MaterialGlobalIlluminationFlags.EmissiveIsBlack);
+            m_State.m_AllowLocking = body.Get("m_AllowLocking") != null ? body.Bool("m_AllowLocking") : true;
             // Properties locked for variants: names separated by spaces.
             foreach (var name in body.Str("m_LockedProperties").Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 SetPropertyLock(name, true);
@@ -2339,9 +2440,10 @@ namespace UnityEngine
                 foreach (var key in new[] { "m_TexEnvs", "m_Floats", "m_Ints", "m_Colors" })
                     foreach (var (name, _) in Entries(saved?.Get(key)))
                         m_Own.Add(Shader.PropertyToID(name));
-                bool modified = body.Long("m_ModifiedSerializedProperties") != 0;
-                m_InheritQueue = !modified && m_CustomRenderQueue < 0;
-                m_InheritFlags = !modified;
+                var modified = (MaterialSerializedProperty)body.Long("m_ModifiedSerializedProperties");
+                m_State.m_OwnSerialized = modified;
+                m_InheritQueue = (modified & MaterialSerializedProperty.CustomRenderQueue) == 0 && m_CustomRenderQueue < 0;
+                m_InheritFlags = true;
                 bool ownKeywords = (body.Get("m_ValidKeywords")?.Count ?? 0) + (body.Get("m_InvalidKeywords")?.Count ?? 0) > 0;
                 m_InheritKeywords = !ownKeywords;
                 m_InheritedVersion = -1;

@@ -321,6 +321,22 @@ namespace UnityEditor
             var rpEditor = GetCustomEditorForRenderPipeline(shader, GraphicsSettings.currentRenderPipeline?.GetType());
             return string.IsNullOrEmpty(rpEditor) ? shader.customEditor : rpEditor;
         }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        internal static string[] GetMaterialPropertyNames(UnityEngine.Object[] mats)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ShaderUtil.GetMaterialPropertyNames");
+                return Array.Empty<string>();
+            }
+            if (mats == null || mats.Length == 0 || mats[0] is not Material first || first.shader == null)
+                return Array.Empty<string>();
+            int count = first.shader.GetPropertyCount();
+            var names = new string[count];
+            for (int i = 0; i < count; i++) names[i] = first.shader.GetPropertyName(i);
+            return names;
+        }
     }
 
     /// <summary>Default textures of a shader's texture properties, which materials made with it
@@ -364,7 +380,6 @@ namespace UnityEditor
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             if (string.IsNullOrEmpty(name)) return null;
             shader.ImportedTextures();
-            if (shader.m_NonModifiableTextures.TryGetValue(name, out var nonMod) && nonMod != null) return nonMod;
             return shader.m_DefaultTextures.TryGetValue(name, out var tex) && tex != null ? tex : null;
         }
 
@@ -400,11 +415,13 @@ namespace UnityEditor
             if (shader == null) throw new ArgumentNullException(nameof(shader));
             if (names == null || textures == null) return;
             if (names.Length != textures.Length) throw new ArgumentException("The names and textures arrays must have the same length.");
+            var into = nonModifiable ? shader.m_NonModifiableTextures : shader.m_DefaultTextures;
+            var other = nonModifiable ? shader.m_DefaultTextures : shader.m_NonModifiableTextures;
             for (int i = 0; i < names.Length; i++)
             {
                 if (string.IsNullOrEmpty(names[i])) continue;
-                shader.m_DefaultTextures[names[i]] = textures[i];
-                if (nonModifiable) shader.m_NonModifiableTextures[names[i]] = textures[i];
+                into[names[i]] = textures[i];
+                other.Remove(names[i]);
             }
         }
     }

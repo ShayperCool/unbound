@@ -432,6 +432,35 @@ namespace UnityEditor
             if (data.isLockedByAncestor)
                 EditorGUI.EndDisabledGroup();
 
+            var evt = Event.current;
+            if (evt != null)
+            {
+                Rect position = data.position;
+                if (data.startY != -1)
+                {
+                    position = GUILayoutUtility.GetLastRect();
+                    position.yMin = data.startY;
+                    position.x = 1f;
+                    position.width = EditorGUIUtility.labelWidth;
+                }
+                bool mouseOnLock = false;
+                if (position != Rect.zero)
+                {
+                    Rect lockRegion = position;
+                    lockRegion.width = 14f;
+                    lockRegion.height = 14f;
+                    lockRegion.x = 11f;
+                    lockRegion.y += (position.height - lockRegion.height) * 0.5f;
+                    mouseOnLock = lockRegion.Contains(evt.mousePosition);
+                }
+                if (evt.rawType == EventType.ContextClick && (position.Contains(evt.mousePosition) || mouseOnLock))
+                    Unbound.Runtime.Stubs.Ignored("MaterialProperty.EndProperty context menu",
+                        "property right-click context menu is not implemented");
+                else if (evt.type == EventType.MouseUp && evt.button == 0 && mouseOnLock && data.allowLocking)
+                    Unbound.Runtime.Stubs.Ignored("MaterialProperty.EndProperty lock action",
+                        "lock icon click action is not implemented");
+            }
+
             s_PropertyStack.RemoveAt(s_PropertyStack.Count - 1);
         }
     }

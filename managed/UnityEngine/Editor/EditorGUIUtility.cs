@@ -32,7 +32,12 @@ namespace UnityEditor
             }
             int wantsBold = isBold ? 1 : 0;
             if (wantsBold != s_FontIsBold)
+            {
+                if (isBold)
+                    Unbound.Runtime.Stubs.Ignored("EditorGUIUtility.SetBoldDefaultFont",
+                        "tracks bold state for GetBoldDefaultFont without switching GUIStyle's default font");
                 s_FontIsBold = wantsBold;
+            }
         }
 
         [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorMaterialEditorFamily)]

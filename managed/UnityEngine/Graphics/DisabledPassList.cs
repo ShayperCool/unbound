@@ -74,5 +74,21 @@ namespace UnityEngine
             m_Names.Clear();
             m_Names.AddRange(source.m_Names);
         }
+
+        internal DisabledPassList Clone()
+        {
+            var copy = new DisabledPassList();
+            copy.m_Names.AddRange(m_Names);
+            return copy;
+        }
+
+        internal bool SequenceEquals(DisabledPassList other)
+        {
+            if (other == null) return false;
+            if (m_Names.Count != other.m_Names.Count) return false;
+            for (int i = 0; i < m_Names.Count; i++)
+                if (!string.Equals(m_Names[i], other.m_Names[i], StringComparison.Ordinal)) return false;
+            return true;
+        }
     }
 }

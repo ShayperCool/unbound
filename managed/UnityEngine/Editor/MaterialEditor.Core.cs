@@ -64,7 +64,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.MaterialEditor.targetTitle");
                     return default;
                 }
-                var allTargets = targets;
+                var allTargets = m_Targets;
                 var typeName = GetVariantCount(allTargets) == allTargets.Length ? "Material Variant" : "Material";
                 return (!m_AllowMultiObjectAccess || allTargets.Length == 1)
                     ? target.name + " (" + typeName + ")"
@@ -80,6 +80,32 @@ namespace UnityEditor
             m_CustomEditorClassName = "";
             CreateCustomShaderEditorIfNeeded(m_Shader);
             s_MaterialEditors.Add(this);
+            Undo.undoRedoEvent += UndoRedoPerformed;
+            PropertiesChanged();
+        }
+
+        [global::System.Obsolete("MaterialEditor.UndoRedoPerformed() has been deprecated. Use MaterialEditor.UndoRedoPerformed(in UndoRedoInfo) instead", false)]
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        public virtual void UndoRedoPerformed()
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.MaterialEditor.UndoRedoPerformed");
+                return;
+            }
+            UpdateAllOpenMaterialEditors();
+            PropertiesChanged();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
+        public virtual void UndoRedoPerformed(in UndoRedoInfo info)
+        {
+            if (!Compat.EditorMaterialEditorMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.MaterialEditor.UndoRedoPerformed");
+                return;
+            }
+            UpdateAllOpenMaterialEditors();
             PropertiesChanged();
         }
 
@@ -87,6 +113,7 @@ namespace UnityEditor
         {
             if (!Compat.EditorMaterialEditorMeasured) return;
             s_MaterialEditors.Remove(this);
+            Undo.undoRedoEvent -= UndoRedoPerformed;
         }
 
         void CreateCustomShaderEditorIfNeeded(Shader shader)
@@ -385,11 +412,7 @@ namespace UnityEditor
             }
             if (mats == null) throw new ArgumentNullException("mats");
             if (Array.IndexOf(mats, null) >= 0) throw new ArgumentException("List of materials contains null");
-            if (mats.Length == 0 || mats[0] is not Material first || first.shader == null) return Array.Empty<string>();
-            int count = first.shader.GetPropertyCount();
-            var names = new string[count];
-            for (int i = 0; i < count; i++) names[i] = first.shader.GetPropertyName(i);
-            return names;
+            return ShaderUtil.GetMaterialPropertyNames(mats);
         }
 
         [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
