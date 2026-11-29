@@ -1,0 +1,24 @@
+  - "TrailingTab<TAB>
+    End"
+  - "TrailingWide<NBSP>
+    End"
+  - "LeadingTab
+    <TAB>End"
+  - "LeadingWide
+    <NBSP>End"
+  - "JoinedTab\
+    <TAB>End"
+  - "JoinedWide\
+    <NBSP>End"
+  - "EscapedTab\t
+    End"
+  - "TwoSlashes\\
+    End"
+  - 'SingleTrailingTab<TAB>
+    End'
+  - 'SingleTrailingWide<NBSP>
+    End'
+  - 'SingleLeadingTab
+    <TAB>End'
+  - 'SingleLeadingWide
+    <NBSP>End'

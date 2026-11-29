@@ -42,6 +42,7 @@ public static class EditorAddTagReopenProbe
             case "trailing-separator": RecordTrailingSeparator(); break;
             case "untagged-settings": RecordUntaggedSettings(); break;
             case "tagged-boundary": RecordTaggedBoundary(); break;
+            case "quoted-whitespace": RecordQuotedWhitespace(); break;
         }
     }
 
@@ -164,6 +165,14 @@ public static class EditorAddTagReopenProbe
 
     public static void RecordTaggedBoundary() => EditorApplication.delayCall += () =>
         CaptureTagSettings(new[] { "Lead ", "Following" });
+
+    public static void RecordQuotedWhitespace() => EditorApplication.delayCall += () =>
+        CaptureTagSettings(new[] {
+            "TrailingTab\t End", "TrailingWide\u00a0 End", "LeadingTab End", "LeadingWide \u00a0End",
+            "JoinedTabEnd", "JoinedWide\u00a0End", "EscapedTab\t End", "TwoSlashes\\ End",
+            "SingleTrailingTab\t End", "SingleTrailingWide\u00a0 End",
+            "SingleLeadingTab End", "SingleLeadingWide \u00a0End",
+        });
 
     static void CaptureTagSettings(string[] expected)
     {

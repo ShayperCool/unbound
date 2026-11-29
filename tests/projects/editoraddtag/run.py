@@ -27,15 +27,18 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'quoted-layout': 'EditorAddTagReopenProbe.RecordQuotedLayout',
             'trailing-separator': 'EditorAddTagReopenProbe.RecordTrailingSeparator',
             'untagged-settings': 'EditorAddTagReopenProbe.RecordUntaggedSettings',
-            'tagged-boundary': 'EditorAddTagReopenProbe.RecordTaggedBoundary'}
+            'tagged-boundary': 'EditorAddTagReopenProbe.RecordTaggedBoundary',
+            'quoted-whitespace': 'EditorAddTagReopenProbe.RecordQuotedWhitespace'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
            'apostrophe': 'EditorAddTagReopenProbe.WriteApostropheName'}
 
-COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings', 'tagged-boundary')
+COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
+              'tagged-boundary', 'quoted-whitespace')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
-                'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt'}
+                'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
+                'quoted-whitespace': 'TagQuotedWhitespace.txt'}
 SETTINGS_TAILS = {'trailing-separator': b'--- # trailing separator\n',
                   'untagged-settings': b'--- &2\nTagManager:\n  tags:\n  - Second\n'}
 
@@ -74,6 +77,8 @@ def assemble_editor_session(root, profile):
             names = (PROBE/'Fixtures'/TAG_FIXTURES[profile]).read_bytes()
             if profile == 'quoted-layout':
                 names = names.replace(b"--- Tail'\n", b"--- Tail'  \n", 1)
+            elif profile == 'quoted-whitespace':
+                names = names.replace(b'<TAB>', b'\t').replace(b'<NBSP>', '\u00a0'.encode())
             fixture = fixture.replace(b'  - Ordinary\n', names, 1)
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
