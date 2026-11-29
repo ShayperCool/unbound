@@ -182,7 +182,7 @@ impl<'a> Parser<'a> {
             }
             let physical = self.tag_manager_lines.as_ref().map(|lines| lines[self.pos]);
             let entry = if physical.is_some() {
-                line.text.trim_start_matches('\t')
+                line.text.trim_start_matches([' ', '\t'])
             } else {
                 line.text
             };
@@ -370,7 +370,8 @@ impl<'a> Parser<'a> {
     ) {
         let physical = self.tag_manager_lines.as_ref().unwrap();
         let first = &physical[self.pos - 1][column..];
-        let initial = compact_rendering_field(first);
+        let initial =
+            compact_rendering_field(first, self.is_compact_rendering_child(self.pos, column));
         if initial == CompactField::EndsBody {
             self.discard_tag_manager_body();
             items.push(Value::Null);
@@ -400,7 +401,10 @@ impl<'a> Parser<'a> {
             if next.indent >= column {
                 // A mapping in the value column makes this a structured item, whose name
                 // slot is empty. Consume its physical lines without parsing it as a name.
-                match compact_rendering_field(token) {
+                match compact_rendering_field(
+                    token,
+                    self.is_compact_rendering_child(self.pos + 1, column),
+                ) {
                     CompactField::EndsBody => {
                         value = None;
                         self.discard_tag_manager_body();
@@ -439,6 +443,16 @@ impl<'a> Parser<'a> {
         if add_empty {
             items.push(Value::Null);
         }
+    }
+
+    fn is_compact_rendering_child(&self, pos: usize, column: usize) -> bool {
+        self.lines.get(pos).is_some_and(|child| {
+            let token = child.text.trim_start_matches([' ', '\t']);
+            child.indent >= column
+                && !token.starts_with('#')
+                && (child.is_seq_item()
+                    || compact_rendering_field(token, true) == CompactField::Structured)
+        })
     }
 
     fn discard_tabbed_block_body(&mut self, sequence_indent: usize, column: usize) -> TabbedBlockEnd {
@@ -734,17 +748,14 @@ fn plain_key_end(text: &str, tab_separator: bool) -> Option<usize> {
     })
 }
 
-fn compact_rendering_field(text: &str) -> CompactField {
-    if text.starts_with(['[', '{']) {
-        return CompactField::Literal;
-    }
+fn compact_rendering_field(text: &str, has_child: bool) -> CompactField {
     let Some(mut separator) = plain_key_end(text, true) else {
         return CompactField::Literal;
     };
     let bytes = text.as_bytes();
     if matches!(bytes[0], b'\'' | b'"') {
         // Once the line has a mapping delimiter, a quoted key must end against its colon.
-        let Some(end) = quoted_token_end(bytes, 1, bytes[0]) else {
+        let Some(end) = quoted_token_end(bytes, 1, bytes[0], true) else {
             return CompactField::EndsBody;
         };
         if bytes.get(end) != Some(&b':') {
@@ -752,11 +763,17 @@ fn compact_rendering_field(text: &str) -> CompactField {
         }
         separator = end;
     }
-    if text[separator + 1..].trim_matches([' ', '\t']).is_empty() {
-        CompactField::EndsBody
-    } else {
-        CompactField::Structured
+    let mut value = text[separator + 1..].trim_start_matches([' ', '\t']);
+    while !value.starts_with(['\'', '"', '[', '{']) {
+        let Some(at) = plain_key_end(value, true) else {
+            break;
+        };
+        value = value[at + 1..].trim_start_matches([' ', '\t']);
     }
+    if value.is_empty() && !has_child {
+        return CompactField::EndsBody;
+    }
+    CompactField::Structured
 }
 
 // Count structural delimiters in a tabbed block header and detect an absent final value.
@@ -771,17 +788,24 @@ fn tabbed_block_header(header: &str) -> Option<(usize, bool)> {
     while at < bytes.len() {
         let byte = bytes[at];
         at += 1;
-        if byte != b':' || bytes.get(at).is_some_and(|next| !matches!(next, b' ' | b'\t')) {
+        if byte != b':'
+            || bytes
+                .get(at)
+                .is_some_and(|next| !matches!(next, b' ' | b'\t'))
+        {
             continue;
         }
         slots += 1;
         has_tab |= bytes.get(at) == Some(&b'\t');
-        while bytes.get(at).is_some_and(|next| matches!(next, b' ' | b'\t')) {
+        while bytes
+            .get(at)
+            .is_some_and(|next| matches!(next, b' ' | b'\t'))
+        {
             at += 1;
         }
         match bytes.get(at).copied() {
             None => return Some((slots, true)),
-            Some(quote @ (b'\'' | b'"')) => match quoted_token_end(bytes, at + 1, quote) {
+            Some(quote @ (b'\'' | b'"')) => match quoted_token_end(bytes, at + 1, quote, false) {
                 Some(end) => at = end,
                 None => return Some((slots, true)),
             },
@@ -792,7 +816,7 @@ fn tabbed_block_header(header: &str) -> Option<(usize, bool)> {
 }
 
 // Header recovery only needs the closing delimiter. It never decodes the token.
-fn quoted_token_end(bytes: &[u8], mut at: usize, quote: u8) -> Option<usize> {
+fn quoted_token_end(bytes: &[u8], mut at: usize, quote: u8, require_scalar: bool) -> Option<usize> {
     while let Some(byte) = bytes.get(at).copied() {
         if quote == b'"' && byte == b'\\' {
             let digits = match bytes.get(at + 1).copied()? {
@@ -806,6 +830,10 @@ fn quoted_token_end(bytes: &[u8], mut at: usize, quote: u8) -> Option<usize> {
             let end = start + digits;
             if !bytes.get(start..end)?.iter().all(u8::is_ascii_hexdigit) {
                 return None;
+            }
+            if require_scalar && digits != 0 {
+                let hex = std::str::from_utf8(&bytes[start..end]).ok()?;
+                char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
             }
             at = end;
         } else if quote == b'\'' && byte == quote && bytes.get(at + 1) == Some(&quote) {

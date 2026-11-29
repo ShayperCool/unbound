@@ -711,6 +711,34 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
         ("{Name: Value}\n    Second\n", &[None, Some("Tail")], true),
         ("First:\t\n    Body\n", &[None], false),
         ("First:\tValue\n    Body\n", &[None, Some("Tail")], true),
+        ("First:\n    Key: Value\n", &[None, Some("Tail")], true),
+        (
+            "First:\t\n      Child: Value\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        ("First:\n      - Value\n", &[None, Some("Tail")], true),
+        (
+            "First\n    Key:\n      Child: Value\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        ("First\n    Key:\n\n      Child: Value\n", &[None], false),
+        ("First\n    Key: Value:\n      Child\n", &[None], false),
+        (
+            "First\n    Key: Value:\n      Child: Next\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        ("First\n    Key: \"Value\":\n", &[None, Some("Tail")], true),
+        ("First\n    {Key: Value}\n", &[None, Some("Tail")], true),
+        ("First\n    {}\n", &[Some("- First {}"), Some("Tail")], true),
+        ("First\n    \"\\uD800\": Value\n", &[None], false),
+        (
+            "First\n    \"\\U00010000\": Value\n",
+            &[None, Some("Tail")],
+            true,
+        ),
         ("First\n    \"Key\"\u{a0}: Value\n", &[None], false),
         ("First\n    \"Key\" : Value\n", &[None], false),
         ("First\n    \"Key\\xZZ\": Value\n", &[None], false),
@@ -749,7 +777,7 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
 
 #[test]
 fn tag_manager_retains_the_field_before_an_orphaned_dash() {
-    for padding in ["", "\t", "\t\t"] {
+    for padding in ["", "\t", "\t\t", "\t "] {
         let text = format!(
             "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n  - - First\n  {padding}tags: [Tabbed]\n  - Tail\n  tags: [Following]\n--- !u!78 &2\nTagManager:\n  tags: [Second]\n"
         );
