@@ -22,9 +22,9 @@ namespace UnityEngine
     {
         internal static bool IsCardinalDirection(Vector3 direction)
         {
-            return (Mathf.Abs(direction.x) > 0f && direction.y == 0f && direction.z == 0f)
-                || (direction.x == 0f && Mathf.Abs(direction.y) > 0f && direction.z == 0f)
-                || (direction.x == 0f && direction.y == 0f && Mathf.Abs(direction.z) > 0f);
+            return (Mathf.Abs(direction.x) > 0f && Mathf.Approximately(direction.y, 0f) && Mathf.Approximately(direction.z, 0f))
+                || (Mathf.Abs(direction.y) > 0f && Mathf.Approximately(direction.x, 0f) && Mathf.Approximately(direction.z, 0f))
+                || (Mathf.Abs(direction.z) > 0f && Mathf.Approximately(direction.x, 0f) && Mathf.Approximately(direction.y, 0f));
         }
 
         public static float Snap(float val, float snap)
@@ -52,6 +52,7 @@ namespace UnityEngine
         static class ListAccessor<T>
         {
             internal static readonly Func<List<T>, T[]> GetItems;
+            internal static readonly Action<List<T>, T[]> SetItems;
             internal static readonly Action<List<T>, int> SetSize;
             internal static readonly Action<List<T>> BumpVersion;
 
@@ -59,6 +60,7 @@ namespace UnityEngine
             {
                 const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
                 var listParam = Expression.Parameter(typeof(List<T>), "list");
+                var itemsParam = Expression.Parameter(typeof(T[]), "items");
                 var sizeParam = Expression.Parameter(typeof(int), "size");
 
                 var itemsField = typeof(List<T>).GetField("_items", flags);
@@ -67,6 +69,8 @@ namespace UnityEngine
 
                 GetItems = Expression.Lambda<Func<List<T>, T[]>>(
                     Expression.Field(listParam, itemsField), listParam).Compile();
+                SetItems = Expression.Lambda<Action<List<T>, T[]>>(
+                    Expression.Assign(Expression.Field(listParam, itemsField), itemsParam), listParam, itemsParam).Compile();
                 SetSize = Expression.Lambda<Action<List<T>, int>>(
                     Expression.Assign(Expression.Field(listParam, sizeField), sizeParam), listParam, sizeParam).Compile();
                 var v = Expression.Field(listParam, versionField);
@@ -83,7 +87,6 @@ namespace UnityEngine
             if (list.Capacity < count) list.Capacity = count;
             if (count > 0)
             {
-                Array.Clear(ListAccessor<T>.GetItems(list), 0, count);
                 ListAccessor<T>.SetSize(list, count);
                 ListAccessor<T>.BumpVersion(list);
             }
@@ -101,20 +104,15 @@ namespace UnityEngine
         public static void ResetListContents<T>(List<T> list, ReadOnlySpan<T> span)
         {
             if (list == null) throw new NullReferenceException();
-            list.Clear();
-            if (span.Length > 0)
-            {
-                if (list.Capacity < span.Length) list.Capacity = span.Length;
-                span.CopyTo(ListAccessor<T>.GetItems(list));
-                ListAccessor<T>.SetSize(list, span.Length);
-                ListAccessor<T>.BumpVersion(list);
-            }
+            ListAccessor<T>.SetItems(list, span.ToArray());
+            ListAccessor<T>.SetSize(list, span.Length);
+            ListAccessor<T>.BumpVersion(list);
         }
 
         public static void ResetListSize<T>(List<T> list, int size) where T : unmanaged
         {
             if (list == null) throw new NullReferenceException();
-            if (size > 0 && list.Capacity < size) list.Capacity = size;
+            Debug.Assert(list.Capacity >= size);
             ListAccessor<T>.SetSize(list, size);
             ListAccessor<T>.BumpVersion(list);
         }

@@ -31,7 +31,24 @@ namespace UnityEngine.Tests
         {
             public bool Check(MethodInfo m, object target, PersistentListenerMode mode) => ValidateRegistration(m, target, mode);
             public void RegisterProtected(int index, object target, MethodInfo m) => RegisterPersistentListener(index, target, m);
+            public void RegisterProtected(int index, object target, Type targetType, MethodInfo m) => RegisterPersistentListener(index, target, targetType, m);
             public MethodInfo FindImpl(string name, object target) => FindMethod_Impl(name, target);
+        }
+
+        sealed class AliasEvent : UnityEvent
+        {
+            public int FindCalls;
+            protected override MethodInfo FindMethod_Impl(string name, Type targetObjType)
+            {
+                FindCalls++;
+                return base.FindMethod_Impl(name == "AliasPing" ? nameof(TargetBehaviour.Ping) : name, targetObjType);
+            }
+            public void RegisterAlias(int index, Object target)
+            {
+                var field = typeof(UnityEventBase).GetField("m_PersistentCalls", BindingFlags.Instance | BindingFlags.NonPublic);
+                var group = (PersistentCallGroup)field.GetValue(this);
+                group.RegisterEventPersistentListener(index, target, target.GetType(), "AliasPing");
+            }
         }
 
         [Fact]
@@ -48,6 +65,7 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector3(1f, 2.6f, -4f), Snapping.Snap(new Vector3(1.4f, 2.6f, -3.4f), new Vector3(1f, 0.5f, 2f), SnapAxis.X | SnapAxis.Z));
 
             Assert.True(Snapping.IsCardinalDirection(new Vector3(-3f, 0f, 0f)));
+            Assert.True(Snapping.IsCardinalDirection(new Vector3(1f, float.Epsilon, 0f)));
             Assert.False(Snapping.IsCardinalDirection(Vector3.zero));
             Assert.False(Snapping.IsCardinalDirection(new Vector3(1f, 1e-7f, 0f)));
             Assert.False(Snapping.IsCardinalDirection(new Vector3(float.NaN, 0f, 0f)));
@@ -67,30 +85,45 @@ namespace UnityEngine.Tests
             backing[1] = 77;
             Assert.Equal(77, ints[1]);
 
-            // EnsureListElemCount clears existing values (even for unmanaged value types) and bumps list version.
+            // EnsureListElemCount clears via List<T>.Clear (preserving unmanaged backing slots when
+            // capacity suffices, clearing reference types), keeps pre-sized backing array, and bumps version.
             using var enumerator = ints.GetEnumerator();
             NoAllocHelpers.EnsureListElemCount(ints, 4);
-            Assert.Equal(new[] { 0, 0, 0, 0 }, ints);
+            Assert.Equal(new[] { 10, 77, 30, 0 }, ints);
+            Assert.Same(backing, NoAllocHelpers.ExtractArrayFromList(ints));
             Assert.Throws<InvalidOperationException>(() => enumerator.MoveNext());
+            var refList = new List<string>(4) { "a", "b" };
+            NoAllocHelpers.EnsureListElemCount(refList, 3);
+            Assert.Equal(new string[] { null, null, null }, refList);
             Assert.Throws<ArgumentNullException>(() => NoAllocHelpers.EnsureListElemCount<int>(null, 1));
             Assert.Throws<ArgumentException>(() => NoAllocHelpers.EnsureListElemCount(ints, -1));
 
-            // ResetListSize preserves existing values and grows capacity when needed.
+            // ResetListSize preserves existing values and backing array without growing capacity, asserting when size > capacity.
             ints.Clear();
             ints.AddRange(new[] { 4, 5, 6 });
+            var beforeSize = NoAllocHelpers.ExtractArrayFromList(ints);
             NoAllocHelpers.ResetListSize(ints, 5);
             Assert.Equal(5, ints.Count);
+            Assert.Equal(8, ints.Capacity);
+            Assert.Same(beforeSize, NoAllocHelpers.ExtractArrayFromList(ints));
             Assert.Equal(4, ints[0]);
             Assert.Equal(6, ints[2]);
             NoAllocHelpers.ResetListSize(ints, 2);
             Assert.Equal(new[] { 4, 5 }, ints);
             Assert.Throws<NullReferenceException>(() => NoAllocHelpers.ResetListSize<int>(null, 1));
 
-            // ResetListContents replaces items and drops stale reference-type slots.
+            // ResetListContents replaces the backing array (safe for self-aliasing slices) and matches span capacity.
+            var alias = new List<int>(8) { 10, 20, 30, 40 };
+            var aliasBefore = NoAllocHelpers.ExtractArrayFromList(alias);
+            NoAllocHelpers.ResetListContents(alias, aliasBefore.AsSpan(1, 2));
+            Assert.Equal(new[] { 20, 30 }, alias);
+            Assert.Equal(2, alias.Capacity);
+            Assert.NotSame(aliasBefore, NoAllocHelpers.ExtractArrayFromList(alias));
+
             var strings = new List<string> { "a", "b", "c" };
             NoAllocHelpers.ResetListContents(strings, new[] { "x" });
             Assert.Equal(new[] { "x" }, strings);
-            Assert.Null(NoAllocHelpers.ExtractArrayFromList(strings)[1]);
+            Assert.Equal(1, strings.Capacity);
             Assert.Throws<NullReferenceException>(() => NoAllocHelpers.ResetListContents<string>(null, new[] { "x" }));
         }
 
@@ -144,8 +177,27 @@ namespace UnityEngine.Tests
 
                 Assert.Throws<NullReferenceException>(() => ev.FindImpl("Ping", null));
                 Assert.Throws<ArgumentNullException>(() => ev.Check(null, recv, PersistentListenerMode.Void));
-                Assert.Throws<ArgumentException>(() => ev.Check(typeof(TargetBehaviour).GetMethod(nameof(TargetBehaviour.Ping)), new object(), PersistentListenerMode.Void));
+                var exNonObj = Assert.Throws<ArgumentException>(() => ev.Check(typeof(TargetBehaviour).GetMethod(nameof(TargetBehaviour.Ping)), new object(), PersistentListenerMode.EventDefined));
+                Assert.Contains("System.Object", exNonObj.Message);
+                var exWrongDecl = Assert.Throws<ArgumentException>(() => ev.Check(typeof(Transform).GetMethod(nameof(Transform.SetAsFirstSibling)), recv, PersistentListenerMode.Void));
+                Assert.Contains("is not assignable from object type", exWrongDecl.Message);
                 Assert.True(ev.Check(typeof(TargetBehaviour).GetMethod(nameof(TargetBehaviour.StaticPing)), null, PersistentListenerMode.Void));
+
+                var mStatic = typeof(TargetBehaviour).GetMethod(nameof(TargetBehaviour.StaticPing));
+                Assert.Throws<NullReferenceException>(() => ev.RegisterProtected(0, null, mStatic));
+                Assert.Throws<NullReferenceException>(() => ev.RegisterProtected(0, null, null, mStatic));
+                var pc = new PersistentCall();
+                Assert.Throws<NullReferenceException>(() => pc.RegisterPersistentListener(recv, null, "Ping"));
+
+                // PersistentCall.GetRuntimeCall delegates method resolution to owner.FindMethod(this).
+                var aliasEv = new AliasEvent();
+                aliasEv.AddPersistentListener();
+                aliasEv.RegisterAlias(0, recv);
+                aliasEv.SetPersistentListenerState(0, UnityEventCallState.EditorAndRuntime);
+                int beforeHits = recv.Hits;
+                aliasEv.Invoke();
+                Assert.Equal(beforeHits + 1, recv.Hits);
+                Assert.True(aliasEv.FindCalls > 0);
             }
             finally
             {

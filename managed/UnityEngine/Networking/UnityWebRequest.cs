@@ -236,6 +236,7 @@ namespace UnityEngine.Networking
             {
                 if (m_Disposed) throw new NullReferenceException();
                 CheckModifiable("suppressErrorsToConsole");
+                if (value) Stubs.Ignored("UnityEngine.Networking.UnityWebRequest.suppressErrorsToConsole");
                 m_SuppressErrorsToConsole = value;
             }
         }
