@@ -1633,10 +1633,15 @@ namespace Unbound.Runtime
             return null;
         }
 
-        /// <summary>`Assembly Namespace.Class` (nested classes `Outer/Inner`), as Unity names a managed reference type.</summary>
+        /// <summary>`Assembly Namespace.Class` (nested classes `Outer/Inner`, closed generic
+        /// arguments formatted as in YAML RefIds), as Unity names a managed reference type
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave generic-refs-ext).</summary>
         internal static string ManagedTypeName(Type type)
         {
             if (type == null) return "";
+            if (!type.ContainsGenericParameters && !type.HasElementType
+                && ManagedReferenceIds.TryTypeParts(type, out var cls, out var ns, out var asm))
+                return asm + " " + (ns.Length == 0 ? cls : ns + "." + cls);
             return type.Assembly.GetName().Name + " " + (type.FullName ?? type.Name).Replace('+', '/');
         }
     }
