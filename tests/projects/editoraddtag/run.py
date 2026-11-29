@@ -34,17 +34,22 @@ PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record'
             'reset-rendering': 'EditorAddTagReopenProbe.RecordRenderingReset',
             'quoted-save': 'EditorAddTagReopenProbe.ReadQuotedLayout',
             'recovered-save': 'EditorAddTagReopenProbe.ReadRecoveredLayout',
-            'typed-save': 'EditorAddTagReopenProbe.ReadTypedLayout'}
+            'typed-save': 'EditorAddTagReopenProbe.ReadTypedLayout',
+            'flow-edit': 'EditorAddTagReopenProbe.RecordFlowEdit',
+            'flow-edit-wrapped': 'EditorAddTagReopenProbe.RecordWrappedFlowEdit',
+            'flow-save': 'EditorAddTagReopenProbe.ReadFlowSettings'}
 WRITERS = {'reopen': 'EditorAddTagReopenProbe.Write',
            'continuations': 'EditorAddTagReopenProbe.WriteContinuations',
            'dash': 'EditorAddTagReopenProbe.WriteDashName',
            'apostrophe': 'EditorAddTagReopenProbe.WriteApostropheName',
            'quoted-save': 'EditorAddTagReopenProbe.WriteQuotedLayout',
            'recovered-save': 'EditorAddTagReopenProbe.WriteRecoveredLayout',
-           'typed-save': 'EditorAddTagReopenProbe.WriteTypedLayout'}
+           'typed-save': 'EditorAddTagReopenProbe.WriteTypedLayout',
+           'flow-save': 'EditorAddTagReopenProbe.WriteFlowSettings'}
 
 COLD_READS = ('layers', 'quoted-markers', 'quoted-layout', 'trailing-separator', 'untagged-settings',
-              'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering')
+              'tagged-boundary', 'quoted-whitespace', 'layout-recovery', 'quoted-padding', 'reset-rendering',
+              'flow-edit', 'flow-edit-wrapped')
 TAG_FIXTURES = {'continuations': 'TagContinuations.txt', 'quoted-markers': 'TagQuotedMarkers.txt',
                 'quoted-layout': 'TagQuotedLayout.txt', 'tagged-boundary': 'TagTaggedBoundary.txt',
                 'quoted-whitespace': 'TagQuotedWhitespace.txt', 'quoted-padding': 'TagQuotedPadding.txt',
@@ -98,6 +103,17 @@ def assemble_editor_session(root, profile):
             fixture = fixture.replace(b'  m_RenderingLayers:\n  - Default\n  - ~\n', b'  m_RenderingLayers:\n', 1)
         if profile == 'typed-save':
             fixture = fixture[:fixture.index(b'  layers:\n')] + (PROBE/'Fixtures'/'TagManagerSaveTypes.txt').read_bytes()
+        if profile in ('flow-edit', 'flow-edit-wrapped', 'flow-save'):
+            fixture = fixture.replace(b'TagManager:\n', b'TagManager:  \n', 1)
+            fixture = fixture.replace(b'  - Ordinary\n', b'  - "Ordinary" Second\n    Tail\n  - Following\n', 1)
+            fixture = fixture[:fixture.index(b'  m_SortingLayers:\n')] + (
+                b'  m_SortingLayers: [{name: Default, uniqueID: 0, locked: 0},\n'
+                b'    {name: null, uniqueID: 42, locked: 0}, {name: "Sort, Name", uniqueID: 77, locked: 0}]\n'
+            )
+            if profile == 'flow-edit':
+                fixture += b'  m_RenderingLayers: [Custom0, "~", "Draw, Last"]  \n'
+            else:
+                fixture += b'  m_RenderingLayers: [Custom0,\n    "~", "Draw, Last"]  \n'
         fixture += SETTINGS_TAILS.get(profile, b'')
         (project/'ProjectSettings'/'TagManager.asset').write_bytes(fixture)
     return project
@@ -135,7 +151,7 @@ def gate_editor_session(profile, label):
             trigger = phase if profile == 'reopen' else f'{profile}-{phase}'
             if gate_editor_process(project, out, profile, REOPEN_VARIABLE, {'EDITOR_ADD_TAG_REOPEN_ENGINE': trigger}):
                 return 1
-        return check_settings_audit(project, root, profile) if profile in ('reopen', 'quoted-save', 'recovered-save', 'typed-save') else 0
+        return check_settings_audit(project, root, profile) if profile in ('reopen', 'quoted-save', 'recovered-save', 'typed-save', 'flow-save') else 0
     variable, trigger = ((CYCLE_VARIABLE, 'EDITOR_ADD_TAG_CYCLE_ENGINE') if profile == 'cycle'
                          else (VARIABLE, 'EDITOR_ADD_TAG_ENGINE_EDIT'))
     return gate_editor_process(project, root, profile, variable, {trigger: '1'})
