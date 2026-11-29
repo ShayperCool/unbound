@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using UnityEditor;
@@ -29,6 +30,7 @@ public static class EditorAddTagReopenProbe
         {
             case "write": Write(); break;
             case "read": Read(); break;
+            case "layers": RecordLayerNames(); break;
         }
     }
 
@@ -41,6 +43,27 @@ public static class EditorAddTagReopenProbe
 
     public static void Read() => EditorApplication.delayCall += Capture;
 
+    public static void RecordLayerNames() => EditorApplication.delayCall += () =>
+    {
+        try
+        {
+            using var settings = new SerializedObject(AssetDatabase.LoadMainAssetAtPath(SettingsPath));
+            var ordinary = settings.FindProperty("layers").GetArrayElementAtIndex(8);
+            var sorting = settings.FindProperty("m_SortingLayers").GetArrayElementAtIndex(1).FindPropertyRelative("name");
+            var rendering = settings.FindProperty("m_RenderingLayers").GetArrayElementAtIndex(1);
+            Finish(new[] {
+                Encode("layer", LayerMask.NameToLayer("null") + "|" + LayerMask.LayerToName(8) + "|" + ordinary.stringValue),
+                Encode("sorting", SortingLayer.NameToID("null") + "|" + SortingLayer.IDToName(42) + "|" + sorting.stringValue),
+                Encode("rendering", RenderingLayerMask.NameToRenderingLayer("~") + "|" + RenderingLayerMask.RenderingLayerToName(1) + "|" + rendering.stringValue),
+            });
+        }
+        catch (Exception error)
+        {
+            Debug.LogException(error);
+            EditorApplication.Exit(1);
+        }
+    };
+
     static void Capture()
     {
         var tags = InternalEditorUtility.tags;
@@ -50,8 +73,13 @@ public static class EditorAddTagReopenProbe
             .Select(i => stored.GetArrayElementAtIndex(i).stringValue).ToArray();
         var rows = Tags.Select(tag => Encode(tag.Key, tags.Contains(tag.Name) + "|" + serialized.Contains(tag.Name))).ToList();
         rows.Add(Encode("settingsBytes", Convert.ToBase64String(File.ReadAllBytes(SettingsPath))));
-        rows.Add("{\"k\":\"complete\",\"v\":true}");
-        File.WriteAllLines(Path.Combine(Environment.GetEnvironmentVariable(Output), "values.jsonl"), rows);
+        Finish(rows);
+    }
+
+    static void Finish(IEnumerable<string> rows)
+    {
+        File.WriteAllLines(Path.Combine(Environment.GetEnvironmentVariable(Output), "values.jsonl"),
+            rows.Append("{\"k\":\"complete\",\"v\":true}"));
         EditorApplication.Exit(0);
     }
 
