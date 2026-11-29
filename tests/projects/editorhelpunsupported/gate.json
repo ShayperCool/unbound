@@ -1,0 +1,18 @@
+{
+  "commands": [
+    "python3 tests/projects/editorhelpunsupported/run.py gate"
+  ],
+  "summary": "editorhelpunsupported: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Core/Attributes.cs",
+    "managed/UnityEngine/Editor/EditorHelp.cs",
+    "managed/UnityEngine/Editor/EditorUnsupported.cs",
+    "managed/UnityEngine/Editor/EditorGUI.InspectorTitlebar.cs",
+    "managed/UnityEngine/Editor/InternalEditorUtilityState.cs",
+    "managed/UnityEngine/Graphics/Lighting.cs",
+    "tests/projects/editorhelpunsupported/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
