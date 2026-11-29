@@ -1198,7 +1198,6 @@ namespace UnityEngine.UIElements
         internal const int k_MaxGateDepth = 500;
         internal const int k_NumberOfEventsWithStackInfo = 10;
         internal const int k_NumberOfEventsWithEventInfo = 100;
-        [global::Unbound.Stub] internal static void ClearEditorDispatcher() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.EventDispatcher.ClearEditorDispatcher"); }
         internal global::UnityEngine.UIElements.PointerDispatchState pointerState { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.EventDispatcher.pointerState"); return default; } }
     }
     [global::Unbound.Stub]

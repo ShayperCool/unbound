@@ -298,6 +298,7 @@ namespace UnityEditor
             Unbound.UIElements.UxmlTypeIndex.ClearDomainCaches();
             UnityEngine.UIElements.UxmlSerializedDataUtility.ClearDomainCaches(oldContext);
             Unbound.UIElements.UxmlBuilder.ClearDomainCaches();
+            UnityEngine.UIElements.EventDispatcher.ClearEditorDispatcher();
             Unbound.NativeCallbackRoots.RemoveDomainDelegates(oldContext);
             Unbound.MonoMarshal.RemoveDomainDelegates(oldContext);
             PlayerLoopDriver.ResetForDomainReload(oldContext);
