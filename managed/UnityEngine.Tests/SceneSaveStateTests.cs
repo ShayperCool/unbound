@@ -191,6 +191,12 @@ namespace UnityEngine.Tests
                 // Written by a bake: named (tests/projects/bakeenvironment EnvBakedNoSky.unity).
                 scene.LightingDataWritten = true;
                 Assert.Contains("m_LightingDataAsset: {fileID: 112000000, guid: 50042a4f547431650857c17841b6c382, type: 2}", SceneFiles.Write(scene));
+                // Cleared via Lightmapping: written as {fileID: 0} (not malformed empty guid).
+                scene.IsLoaded = true;
+                Lightmapping.SetLightingDataAssetForScene(new UnityEngine.SceneManagement.Scene(scene.Handle), null);
+                var clearedYaml = SceneFiles.Write(scene);
+                Assert.Contains("m_LightingDataAsset: {fileID: 0}", clearedYaml);
+                Assert.DoesNotContain("guid: ,", clearedYaml);
             }
             finally
             {
