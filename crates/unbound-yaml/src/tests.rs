@@ -179,6 +179,31 @@ fn tag_manager_strings_leave_generic_nulls_and_comments_intact() {
 }
 
 #[test]
+fn tag_manager_distinguishes_quoted_markers_from_document_boundaries() {
+    let text = "--- !u!78 &1\nTagManager:\n  tags:\n  - 'Literal\n--- !u!78 &bad'\n  - Following\n--- # tail\n--- &2\nTagManager:\n  tags:\n  - Second\n";
+    let documents = super::parse_documents_with(text, true).unwrap();
+    assert_eq!(documents.len(), 3);
+    let tags = documents[0].body.get("tags").unwrap().as_seq().unwrap();
+    assert_eq!(tags[0].as_str(), Some("Literal --- !u!78 &bad"));
+    assert_eq!(tags[1].as_str(), Some("Following"));
+    assert_eq!(documents[2].file_id, 2);
+}
+
+#[test]
+fn tag_manager_tagged_headers_can_end_a_quoted_line() {
+    for header in ["---  !u!78 &2'", "---\t!u!78\t&2'", "---!u!78&2x'"] {
+        let text =
+            format!("--- !u!78 &1\nTagManager:\n  tags:\n  - 'Lead\n{header}\n  - Following\n");
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        assert_eq!(documents.len(), 2);
+        let tags = documents[0].body.get("tags").unwrap().as_seq().unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].as_str(), Some("Lead "));
+        assert_eq!(documents[1].file_id, 2);
+    }
+}
+
+#[test]
 fn reads_multiline_double_quoted_and_blank_lines() {
     let text = "a: \"first\n  second\n\n  third\"\nb: 'x\n\n  y'\nc: |\n  line1\n  line2\nd: 1\n";
     let value = parse_value(text).unwrap();
