@@ -223,7 +223,7 @@ namespace Unbound.Runtime
                 Active.IsLoaded = true;
                 Active.LoadingState = Scene.LoadingState.Loaded;
                 Loaded.Add(Active);
-                if (!UnityEditor.EditorApplication.isPlaying && Compat.SceneFileInstanceIdsMeasured)
+                if (!EditorSession.IsPlaying && Compat.SceneFileInstanceIdsMeasured)
                     RenderSettings.RefreshBaseline(Active);
             }
             return Active;
