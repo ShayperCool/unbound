@@ -3793,7 +3793,7 @@ impl Mixer {
                         false,
                     );
                 }
-            } else if filter || has_spat || has_ambi || plugin_queued {
+            } else if filter || has_spat || has_ambi || has_queued {
                 if filter
                     && (source
                         .main
@@ -3804,7 +3804,8 @@ impl Mixer {
                     source.filter_started = true;
                 }
                 let run_dsp_queue = (filter && source.filter_started && !source.filter_paused)
-                    || ((has_spat || has_ambi) && (voices_running || tail))
+                    || ((has_spat || has_ambi)
+                        && (voices_running || (tail && !(has_queued && source.filter_paused))))
                     || plugin_queued;
                 if run_dsp_queue {
                     let length = config.buffer_size.max(1) as usize * 2;
