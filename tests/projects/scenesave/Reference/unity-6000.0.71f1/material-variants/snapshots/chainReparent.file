@@ -9,7 +9,7 @@ Material:
   m_PrefabAsset: {fileID: 0}
   m_Name: ChainVar
   m_Shader: {fileID: 46, guid: 0000000000000000f000000000000000, type: 0}
-  m_Parent: {fileID: 2100000, guid: b03e83580f8c7425fb723589b3e459b7, type: 2}
+  m_Parent: {fileID: 2100000, guid: 940de3db83aaf4ab1ab580b53b893b47, type: 2}
   m_ModifiedSerializedProperties: 30
   m_ValidKeywords:
   - _EMISSION
