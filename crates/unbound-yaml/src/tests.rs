@@ -460,6 +460,7 @@ fn tag_manager_tabbed_block_preserves_slots_and_stops_at_shallow_boundaries() {
 fn tag_manager_tabbed_block_counts_quoted_and_terminal_delimiters() {
     for (header, slots, keeps_tail) in [
         ("| # Mark: \"Quoted: Text\":\tcomment", 2, true),
+        ("| # Mark: \"Quoted:\tText\"", 1, false),
         ("| # Marker:\t", 1, false),
         ("| # Marker:\tcomment:", 2, false),
         ("| # Marker:\tcomment: ", 2, false),
@@ -472,6 +473,24 @@ fn tag_manager_tabbed_block_counts_quoted_and_terminal_delimiters() {
         assert!(rendering[1..=slots].iter().all(|value| *value == Value::Null));
         assert_eq!(rendering.len(), 1 + slots + usize::from(keeps_tail));
     }
+}
+
+#[test]
+fn tag_manager_tabbed_block_can_resume_at_an_outdented_item() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n",
+        "  m_RenderingLayers:\n",
+        "  - Default\n",
+        "  - | # Marker:\tcomment\n",
+        "    Body\n",
+        "   - Added\n",
+        "  - Tail\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let rendering = documents[0].body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+    assert_eq!(rendering[1], Value::Null);
+    assert_eq!(rendering[2].as_str(), Some("Added"));
+    assert_eq!(rendering[3].as_str(), Some("Tail"));
 }
 
 #[test]

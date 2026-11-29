@@ -55,6 +55,12 @@ pub(crate) fn decimal_prefix(text: &str) -> Option<(&str, &str)> {
     (digits != 0).then(|| text.split_at(sign + digits))
 }
 
+enum TabbedBlockEnd {
+    NextLine,
+    EmptySlot,
+    OutdentedItem,
+}
+
 pub(crate) struct Parser<'a> {
     lines: Vec<Line<'a>>,
     pos: usize,
@@ -220,12 +226,14 @@ impl<'a> Parser<'a> {
 
     fn parse_seq(&mut self, indent: usize, sorting_entries: bool) -> Result<Value> {
         let mut items = Vec::new();
+        let mut resume_outdented = false;
         while let Some(line) = self.peek_content() {
-            if line.indent != indent || !line.is_seq_item() {
+            if (line.indent != indent && !resume_outdented) || !line.is_seq_item() {
                 break;
             }
+            resume_outdented = false;
             let content = line.text[1..].trim_start_matches(' ');
-            let column = indent + (line.text.len() - content.len());
+            let column = line.indent + (line.text.len() - content.len());
             if content.starts_with(['|', '>'])
                 && let Some((mut slots, terminal)) = self
                     .tag_manager_lines
@@ -236,7 +244,11 @@ impl<'a> Parser<'a> {
                 if terminal {
                     self.discard_body_lines(1);
                 } else {
-                    slots += usize::from(self.discard_tabbed_block_body(indent));
+                    match self.discard_tabbed_block_body(indent) {
+                        TabbedBlockEnd::NextLine => {}
+                        TabbedBlockEnd::EmptySlot => slots += 1,
+                        TabbedBlockEnd::OutdentedItem => resume_outdented = true,
+                    }
                 }
                 items.extend(std::iter::repeat_n(Value::Null, slots));
                 continue;
@@ -283,8 +295,7 @@ impl<'a> Parser<'a> {
         Ok(Value::Seq(items))
     }
 
-    // Return whether a shallow whitespace boundary contributes an additional empty slot.
-    fn discard_tabbed_block_body(&mut self, indent: usize) -> bool {
+    fn discard_tabbed_block_body(&mut self, indent: usize) -> TabbedBlockEnd {
         let physical = self.tag_manager_lines.as_ref().unwrap();
         let mut body_indent = None;
         while let Some(next) = self.lines.get(self.pos) {
@@ -296,6 +307,9 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 continue;
             }
+            if next.indent > indent && next.is_seq_item() {
+                return TabbedBlockEnd::OutdentedItem;
+            }
             if next.indent <= indent
                 && !next.is_blank()
                 && !next.text.trim_start_matches([' ', '\t']).starts_with('#')
@@ -303,13 +317,17 @@ impl<'a> Parser<'a> {
                     || next.is_seq_item()
                     || starts_block_map(next.text, true))
             {
-                return false;
+                return TabbedBlockEnd::NextLine;
             }
             let blank_slot = self.pos + 1 < physical.len() && raw.bytes().all(|b| b == b' ');
             self.discard_body_lines(1);
-            return blank_slot;
+            return if blank_slot {
+                TabbedBlockEnd::EmptySlot
+            } else {
+                TabbedBlockEnd::NextLine
+            };
         }
-        false
+        TabbedBlockEnd::NextLine
     }
 
     fn physical_suffix(&self, rest: &'a str) -> &'a str {
@@ -557,7 +575,7 @@ fn tabbed_block_header(header: &str) -> Option<(usize, bool)> {
             at += 1;
         }
         match bytes.get(at).copied() {
-            None => return has_tab.then_some((slots, true)),
+            None => return Some((slots, true)),
             Some(quote @ (b'\'' | b'"')) => match read_quoted(header, at, quote, true) {
                 Ok((_, end)) => at = end,
                 Err(_) => break,
@@ -565,7 +583,7 @@ fn tabbed_block_header(header: &str) -> Option<(usize, bool)> {
             _ => {}
         }
     }
-    has_tab.then_some((slots, false))
+    Some((slots, !has_tab))
 }
 
 fn starts_block_map(content: &str, tab_separator: bool) -> bool {
