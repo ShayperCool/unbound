@@ -44,20 +44,13 @@ namespace Unbound.Runtime
 
         internal static void Apply(YNode body)
         {
-            if (body == null || !Compat.EditorUnityConnectMeasured) return;
+            if (body == null || !Compat.EditorAnalyticsSettingsMeasured) return;
+            Ensure();
             lock (s_Lock)
             {
-                if (!s_Loaded)
-                {
-                    ReadBody(body);
-                    s_Loaded = true;
-                }
-                else
-                {
-                    // Live UnityConnectSettings edits update UnityAnalyticsSettings.m_Enabled without
-                    // recomputing CoreStatsRequested (measured: tests/projects/xrservices analytics.so.setTrue).
-                    Configured = body.Get("UnityAnalyticsSettings")?.Bool("m_Enabled") == true;
-                }
+                // Live UnityConnectSettings edits update UnityAnalyticsSettings.m_Enabled without
+                // recomputing CoreStatsRequested (measured: tests/projects/xrservices analytics.so.setTrue).
+                Configured = body.Get("UnityAnalyticsSettings")?.Bool("m_Enabled") == true;
             }
         }
 
