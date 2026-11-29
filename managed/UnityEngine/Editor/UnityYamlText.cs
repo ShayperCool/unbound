@@ -806,11 +806,37 @@ namespace Unbound.Runtime
                 if (header[at] is '\'' or '"')
                 {
                     int closing = ClosingQuote(header, at + 1, header[at]);
-                    if (closing < 0) break;
+                    if (closing < 0 || (header[at] == '"' && !ValidHeaderEscapes(header.AsSpan(at + 1, closing - at - 1))))
+                    {
+                        terminal = true;
+                        break;
+                    }
                     at = closing + 1;
                 }
             }
             terminal |= !hasTab;
+            return true;
+        }
+
+        static bool ValidHeaderEscapes(ReadOnlySpan<char> text)
+        {
+            const string singleCharacterEscapes = "0abtnvfre \t\"\\/N_LP";
+            for (int at = 0; at < text.Length; at++)
+            {
+                if (text[at] != '\\') continue;
+                if (++at == text.Length) return false;
+                int digits = text[at] switch
+                {
+                    'x' => 2,
+                    'u' => 4,
+                    'U' => 8,
+                    var escape when singleCharacterEscapes.Contains(escape) => 0,
+                    _ => -1
+                };
+                if (digits < 0 || digits >= text.Length - at) return false;
+                for (int i = 0; i < digits; i++)
+                    if (!char.IsAsciiHexDigit(text[++at])) return false;
+            }
             return true;
         }
 

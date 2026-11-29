@@ -460,8 +460,8 @@ fn tag_manager_tabbed_block_preserves_slots_and_stops_at_shallow_boundaries() {
 fn tag_manager_tabbed_block_counts_quoted_and_terminal_delimiters() {
     for (header, slots, keeps_tail) in [
         ("| # Mark: \"Quoted: Text\":\tcomment", 2, true),
-        ("| # Mark: \"Quot\\éed\":\tcomment", 2, true),
-        ("| # Mark: \"Quot\\xZZed\":\tcomment", 2, true),
+        ("| # Mark: \"Quot\\éed\":\tcomment", 1, false),
+        ("| # Mark: \"Quot\\xZZed\":\tcomment", 1, false),
         ("| # Mark: \"Quoted:\tText\"", 1, false),
         ("| # Marker:\t", 1, false),
         ("| # Marker:\tcomment:", 2, false),

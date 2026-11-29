@@ -584,7 +584,7 @@ fn tabbed_block_header(header: &str) -> Option<(usize, bool)> {
             None => return Some((slots, true)),
             Some(quote @ (b'\'' | b'"')) => match quoted_token_end(bytes, at + 1, quote) {
                 Some(end) => at = end,
-                None => break,
+                None => return Some((slots, true)),
             },
             _ => {}
         }
@@ -595,9 +595,21 @@ fn tabbed_block_header(header: &str) -> Option<(usize, bool)> {
 // Header recovery only needs the closing delimiter. It never decodes the token.
 fn quoted_token_end(bytes: &[u8], mut at: usize, quote: u8) -> Option<usize> {
     while let Some(byte) = bytes.get(at).copied() {
-        if (quote == b'"' && byte == b'\\')
-            || (quote == b'\'' && byte == quote && bytes.get(at + 1) == Some(&quote))
-        {
+        if quote == b'"' && byte == b'\\' {
+            let digits = match bytes.get(at + 1).copied()? {
+                b'x' => 2,
+                b'u' => 4,
+                b'U' => 8,
+                escape if b"0abtnvfre \t\"\\/N_LP".contains(&escape) => 0,
+                _ => return None,
+            };
+            let start = at + 2;
+            let end = start + digits;
+            if !bytes.get(start..end)?.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            at = end;
+        } else if quote == b'\'' && byte == quote && bytes.get(at + 1) == Some(&quote) {
             at += 2;
         } else if byte == quote {
             return Some(at + 1);
