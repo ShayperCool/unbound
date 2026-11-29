@@ -1,0 +1,155 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1386491679 &1
+PresetManager:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_DefaultPresets:
+  - first:
+      m_NativeTypeID: 65
+      m_ManagedTypePPtr: {fileID: 0}
+      m_ManagedTypeFallback: 
+    second:
+    - m_Preset: {fileID: 2655988077585873504, guid: af99ee132c521b6489126a87f7aa3ffb, type: 2}
+      m_Filter: 
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 794322ea73b9ed84ba9a5488a9263915, type: 2}
+      m_Filter: 
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: d4f0a5701cb416b6ab3ce163100b6e30, type: 2}
+      m_Filter: 
+      m_Disabled: 1
+  - first:
+      m_NativeTypeID: 2089858483
+      m_ManagedTypePPtr: {fileID: 11500000, guid: d504a6964d71e94b1b5a5bba45e3f68a, type: 3}
+      m_ManagedTypeFallback: 
+    second:
+    - m_Preset: {fileID: 2655988077585873504, guid: d7aaab3021f714362ad3684dc2c59365, type: 2}
+      m_Filter: glob:"*.fp"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 836fc873a23658ebbb8454b117340144, type: 2}
+      m_Filter: glob:"Assets/Filters/????.fp"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: f4aba6ddb5539df15aa99df2257d0d6d, type: 2}
+      m_Filter: glob:"assets/filters/*.fp"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: c74cff3cdf123ee62b302a2f70825266, type: 2}
+      m_Filter: glob:"Assets/Filters/**/*.{fp|FP}"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 50c3055d3a7b955d19ff0334da6b8754, type: 2}
+      m_Filter: Hero
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 1b5b1666784fbae0aa34ff847ea4884c, type: 2}
+      m_Filter: glob:"Assets/Filters/**" Hero
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 6ee4b296cfdad765ba6d41bdfb493ff1, type: 2}
+      m_Filter: glob:"Assets/Filters/Sub/*"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 0ad9c5cdeb825afe98b8359fa22a497f, type: 2}
+      m_Filter: Assets/Filters/Sub
+      m_Disabled: 0
+  - first:
+      m_NativeTypeID: 1006
+      m_ManagedTypePPtr: {fileID: 0}
+      m_ManagedTypeFallback: 
+    second:
+    - m_Preset: {fileID: 2655988077585873504, guid: d4ac243a003f28f13a378ffc31b3dc60, type: 2}
+      m_Filter: glob:"Assets/Textures/**/*.png"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 19e79012cebe75f1bb00411980409b40, type: 2}
+      m_Filter: glob:"Assets/Textures/*.png"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 0fea156dd4d3d9df5bd387c0987b93c8, type: 2}
+      m_Filter: glob:"Assets/Textures/Sub/**"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: ddff06069cef1f58283d7b6e03068d9e, type: 2}
+      m_Filter: 
+      m_Disabled: 1
+  - first:
+      m_NativeTypeID: 135
+      m_ManagedTypePPtr: {fileID: 0}
+      m_ManagedTypeFallback: 
+    second:
+    - m_Preset: {fileID: 2655988077585873504, guid: 53f375b54126acc6b9ad6fdfed6e71aa, type: 2}
+      m_Filter: 
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: d358fa0723da14b5893b637a1f75b877, type: 2}
+      m_Filter: glob:"Hero*"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 061990c8749a6b791b5d02cd1cc3805a, type: 2}
+      m_Filter: glob:"hero*"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 8af28c06f55a91126b31bdd972821668, type: 2}
+      m_Filter: glob:"Item?"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: eaa21bed369c0316bbf919d16100aa9c, type: 2}
+      m_Filter: glob:"Hero**"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 87614530b8915b226a14dde7304501a8, type: 2}
+      m_Filter: Hero
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 87599d7381111dae29998874530a2a12, type: 2}
+      m_Filter: Hero Sub
+      m_Disabled: 0
+  - first:
+      m_NativeTypeID: 114
+      m_ManagedTypePPtr: {fileID: 11500000, guid: 908bcfcd2cc31db5fa9f8bd9a38a4549, type: 3}
+      m_ManagedTypeFallback: 
+    second:
+    - m_Preset: {fileID: 2655988077585873504, guid: 9eb80b75210059b44ac5256510c00f8e, type: 2}
+      m_Filter: 
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 7cdb523fd212af6f2801559bfec68610, type: 2}
+      m_Filter: glob:"Hero*"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: d3f0a9f3942e6bf5e94b69a0efe5c48c, type: 2}
+      m_Filter: 
+      m_Disabled: 1
+  - first:
+      m_NativeTypeID: 4
+      m_ManagedTypePPtr: {fileID: 0}
+      m_ManagedTypeFallback: 
+    second:
+    - m_Preset: {fileID: 2655988077585873504, guid: ee810d70d73009e96a54dca784ec0aba, type: 2}
+      m_Filter: glob:"Hero*"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 7cf6844775a3257ff8149f4cac59c546, type: 2}
+      m_Filter: 
+      m_Disabled: 1
+  - first:
+      m_NativeTypeID: 2089858483
+      m_ManagedTypePPtr: {fileID: 11500000, guid: c0ee10fa0be33ac81bce10b0136fbd18, type: 3}
+      m_ManagedTypeFallback: 
+    second:
+    - m_Preset: {fileID: 2655988077585873504, guid: 2dc18ec89031973018b49b9debfa0f7c, type: 2}
+      m_Filter: glob:"Assets/Tunes/**/*.dp"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: f8fbc264f4945435d97ea51ede5eb5ad, type: 2}
+      m_Filter: glob:"Assets/Tunes/*.dp"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 80a25bfda105b7a1a82c51207884dbdd, type: 2}
+      m_Filter: glob:"Assets/Tunes/Sub/**"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 2f2f3b0ed97d44706938a25455529e9c, type: 2}
+      m_Filter: 
+      m_Disabled: 1
+  - first:
+      m_NativeTypeID: 114
+      m_ManagedTypePPtr: {fileID: 11500000, guid: cabec3398ae6857df93c4c1dd6ad8800, type: 3}
+      m_ManagedTypeFallback: 
+    second:
+    - m_Preset: {fileID: 2655988077585873504, guid: de3d3d9eadf10e778842925c1d46cbeb, type: 2}
+      m_Filter: 
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 97a667371bbd3c0b9b3cb2556bf71abe, type: 2}
+      m_Filter: 
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 4b6b93e7f5a139694b04d5636237dbfa, type: 2}
+      m_Filter: glob:"My*"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: 4be25e8f878e5acdd9903af171723d28, type: 2}
+      m_Filter: glob:"Assets/Data/**"
+      m_Disabled: 0
+    - m_Preset: {fileID: 2655988077585873504, guid: eed2e8dbc58b1edcaa84d232ec5e320e, type: 2}
+      m_Filter: My
+      m_Disabled: 0
