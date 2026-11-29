@@ -43176,46 +43176,6 @@ namespace UnityEditor.UIElements
         }
     }
     [global::Unbound.Stub]
-    public unsafe partial class LayerField : global::UnityEngine.UIElements.PopupField<int>
-    {
-        [global::Unbound.Stub] public static readonly string ussClassName;
-        [global::Unbound.Stub] public static readonly string labelUssClassName;
-        [global::Unbound.Stub] public static readonly string inputUssClassName;
-        [global::Unbound.Stub] internal override string GetValueToDisplay() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.GetValueToDisplay"); return default; }
-        [global::Unbound.Stub] public override void SetValueWithoutNotify(int newValue) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.SetValueWithoutNotify"); }
-        [global::Unbound.Stub] public LayerField(string label) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.ctor"); }
-        [global::Unbound.Stub] public LayerField() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.ctor"); }
-        [global::Unbound.Stub] public LayerField(int defaultValue) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.ctor"); }
-        [global::Unbound.Stub] public LayerField(string label, int defaultValue) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.ctor"); }
-        [global::Unbound.Stub] internal override void AddMenuItems(global::UnityEngine.UIElements.IGenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.AddMenuItems"); }
-        internal int layer { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.layer"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.layer"); } }
-        public override int value { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.value"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.value"); } }
-        public override global::System.Func<int, string> formatSelectedValueCallback { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.formatSelectedValueCallback"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.formatSelectedValueCallback"); } }
-        public override global::System.Func<int, string> formatListItemCallback { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.formatListItemCallback"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.formatListItemCallback"); } }
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlSerializedData : global::UnityEngine.UIElements.BaseField<int>.UxmlSerializedData
-        {
-            [global::Unbound.Stub] public static void Register() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.UxmlSerializedData.Register"); }
-            [global::Unbound.Stub] public override object CreateInstance() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.UxmlSerializedData.CreateInstance"); return default; }
-            [global::Unbound.Stub] public override void Deserialize(object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.UxmlSerializedData.Deserialize"); }
-            [global::Unbound.Stub] public UxmlSerializedData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.UxmlSerializedData.ctor"); }
-        }
-        [global::System.Obsolete("UxmlFactory is deprecated and will be removed. Use UxmlElementAttribute instead.")]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlFactory : global::UnityEngine.UIElements.UxmlFactory<global::UnityEditor.UIElements.LayerField, global::UnityEditor.UIElements.LayerField.UxmlTraits>
-        {
-            [global::Unbound.Stub] public UxmlFactory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.UxmlFactory.ctor"); }
-        }
-        [global::System.Obsolete("UxmlTraits is deprecated and will be removed. Use UxmlElementAttribute instead.")]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlTraits : global::UnityEngine.UIElements.BaseField<int>.UxmlTraits
-        {
-            [global::Unbound.Stub] public override void Init(global::UnityEngine.UIElements.VisualElement ve, global::UnityEngine.UIElements.IUxmlAttributes bag, global::UnityEngine.UIElements.CreationContext cc) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.UxmlTraits.Init"); }
-            [global::Unbound.Stub] public UxmlTraits() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LayerField.UxmlTraits.ctor"); }
-        }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class LiveReloadStyleSheetAssetTracker : global::UnityEditor.UIElements.BaseLiveReloadAssetTracker<global::UnityEngine.UIElements.StyleSheet>
     {
         [global::Unbound.Stub] public override bool OnAssetsImported(global::System.Collections.Generic.HashSet<global::UnityEngine.UIElements.StyleSheet> changedAssets, global::System.Collections.Generic.HashSet<string> deletedAssets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.LiveReloadStyleSheetAssetTracker.OnAssetsImported"); return default; }
@@ -43278,44 +43238,6 @@ namespace UnityEditor.UIElements
         [global::Unbound.Stub] public void OnBeforeSerialize() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.SerializableJsonDictionary.OnBeforeSerialize"); }
         [global::Unbound.Stub] public void OnAfterDeserialize() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.SerializableJsonDictionary.OnAfterDeserialize"); }
         [global::Unbound.Stub] public SerializableJsonDictionary() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.SerializableJsonDictionary.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class TagField : global::UnityEngine.UIElements.PopupField<string>
-    {
-        [global::Unbound.Stub] public static readonly string ussClassName;
-        [global::Unbound.Stub] public static readonly string labelUssClassName;
-        [global::Unbound.Stub] public static readonly string inputUssClassName;
-        [global::Unbound.Stub] internal override string GetValueToDisplay() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.GetValueToDisplay"); return default; }
-        [global::Unbound.Stub] public override void SetValueWithoutNotify(string newValue) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.SetValueWithoutNotify"); }
-        [global::Unbound.Stub] public TagField() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.ctor"); }
-        [global::Unbound.Stub] public TagField(string label, string defaultValue = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.ctor"); }
-        [global::Unbound.Stub] internal override void AddMenuItems(global::UnityEngine.UIElements.IGenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.AddMenuItems"); }
-        internal string overrideValue { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.overrideValue"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.overrideValue"); } }
-        public override string value { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.value"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.value"); } }
-        public override global::System.Func<string, string> formatSelectedValueCallback { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.formatSelectedValueCallback"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.formatSelectedValueCallback"); } }
-        public override global::System.Func<string, string> formatListItemCallback { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.formatListItemCallback"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.formatListItemCallback"); } }
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlSerializedData : global::UnityEngine.UIElements.BaseField<string>.UxmlSerializedData
-        {
-            [global::Unbound.Stub] public static void Register() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.UxmlSerializedData.Register"); }
-            [global::Unbound.Stub] public override object CreateInstance() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.UxmlSerializedData.CreateInstance"); return default; }
-            [global::Unbound.Stub] public override void Deserialize(object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.UxmlSerializedData.Deserialize"); }
-            [global::Unbound.Stub] public UxmlSerializedData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.UxmlSerializedData.ctor"); }
-        }
-        [global::System.Obsolete("UxmlFactory is deprecated and will be removed. Use UxmlElementAttribute instead.")]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlFactory : global::UnityEngine.UIElements.UxmlFactory<global::UnityEditor.UIElements.TagField, global::UnityEditor.UIElements.TagField.UxmlTraits>
-        {
-            [global::Unbound.Stub] public UxmlFactory() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.UxmlFactory.ctor"); }
-        }
-        [global::System.Obsolete("UxmlTraits is deprecated and will be removed. Use UxmlElementAttribute instead.")]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlTraits : global::UnityEngine.UIElements.BaseField<string>.UxmlTraits
-        {
-            [global::Unbound.Stub] public override void Init(global::UnityEngine.UIElements.VisualElement ve, global::UnityEngine.UIElements.IUxmlAttributes bag, global::UnityEngine.UIElements.CreationContext cc) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.UxmlTraits.Init"); }
-            [global::Unbound.Stub] public UxmlTraits() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.TagField.UxmlTraits.ctor"); }
-        }
     }
     [global::Unbound.Stub]
     internal unsafe static partial class UIElementsEditorUtility

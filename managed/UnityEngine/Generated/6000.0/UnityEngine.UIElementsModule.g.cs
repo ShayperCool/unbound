@@ -407,15 +407,6 @@ namespace UnityEngine.UIElements
             [global::Unbound.Stub] public UxmlSerializedData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Box.UxmlSerializedData.ctor"); }
         }
     }
-    unsafe partial class Button
-    {
-        [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId iconImageProperty;
-        unsafe partial class UxmlSerializedData
-        {
-            [global::Unbound.Stub] public static void Register() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Button.UxmlSerializedData.Register"); }
-            [global::Unbound.Stub] public override void Deserialize(object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Button.UxmlSerializedData.Deserialize"); }
-        }
-    }
     [global::Unbound.Stub]
     internal unsafe partial class ButtonStripField : global::UnityEngine.UIElements.BaseField<int>
     {
@@ -1209,7 +1200,6 @@ namespace UnityEngine.UIElements
         internal const int k_NumberOfEventsWithEventInfo = 100;
         [global::Unbound.Stub] internal static void ClearEditorDispatcher() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.EventDispatcher.ClearEditorDispatcher"); }
         internal global::UnityEngine.UIElements.PointerDispatchState pointerState { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.EventDispatcher.pointerState"); return default; } }
-        internal static global::UnityEngine.UIElements.EventDispatcher editorDispatcher { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.EventDispatcher.editorDispatcher"); return default; } }
     }
     [global::Unbound.Stub]
     public unsafe partial struct EventDispatcherGate : global::System.IDisposable, global::System.IEquatable<global::UnityEngine.UIElements.EventDispatcherGate>
@@ -1257,19 +1247,7 @@ namespace UnityEngine.UIElements
     }
     unsafe partial class Foldout
     {
-        [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId textProperty;
-        [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId toggleOnLabelClickProperty;
-        [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId valueProperty;
         [global::Unbound.Stub] internal override void OnViewDataReady() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Foldout.OnViewDataReady"); }
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlSerializedData : global::UnityEngine.UIElements.BindableElement.UxmlSerializedData
-        {
-            [global::Unbound.Stub] public static void Register() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Foldout.UxmlSerializedData.Register"); }
-            [global::Unbound.Stub] public override object CreateInstance() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Foldout.UxmlSerializedData.CreateInstance"); return default; }
-            [global::Unbound.Stub] public override void Deserialize(object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Foldout.UxmlSerializedData.Deserialize"); }
-            [global::Unbound.Stub] public UxmlSerializedData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Foldout.UxmlSerializedData.ctor"); }
-        }
     }
     unsafe partial struct FontDefinition
     {
@@ -1391,13 +1369,6 @@ namespace UnityEngine.UIElements
         [global::Unbound.Stub] protected virtual void Dispose(bool disposeManaged) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.Dispose"); }
         internal global::UnityEngine.ObjectGUIState guiState { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.guiState"); return default; } }
         internal global::UnityEngine.Rect lastWorldClip { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.lastWorldClip"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.lastWorldClip"); } }
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlSerializedData : global::UnityEngine.UIElements.VisualElement.UxmlSerializedData
-        {
-            [global::Unbound.Stub] public override object CreateInstance() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.UxmlSerializedData.CreateInstance"); return default; }
-            [global::Unbound.Stub] public UxmlSerializedData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.IMGUIContainer.UxmlSerializedData.ctor"); }
-        }
     }
     internal unsafe partial interface IPanelDebug
     {
@@ -1530,11 +1501,6 @@ namespace UnityEngine.UIElements
         [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId uvProperty;
         [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId scaleModeProperty;
         [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId tintColorProperty;
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class ImageFieldValueDecoratorAttribute : global::UnityEngine.PropertyAttribute
-    {
-        [global::Unbound.Stub] public ImageFieldValueDecoratorAttribute() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.ImageFieldValueDecoratorAttribute.ctor"); }
     }
     unsafe partial class ImmediateModeElement
     {
@@ -1748,11 +1714,6 @@ namespace UnityEngine.UIElements
     internal unsafe static partial class LanguageDirectionExtensions
     {
         [global::Unbound.Stub] internal static global::UnityEngine.TextCore.LanguageDirection toTextCore(this global::UnityEngine.UIElements.LanguageDirection dir) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.LanguageDirectionExtensions.toTextCore"); return default; }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class LayerDecoratorAttribute : global::UnityEngine.PropertyAttribute
-    {
-        [global::Unbound.Stub] public LayerDecoratorAttribute() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.LayerDecoratorAttribute.ctor"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial struct LayoutData : global::UnityEngine.UIElements.IStyleDataGroup<global::UnityEngine.UIElements.LayoutData>, global::System.IEquatable<global::UnityEngine.UIElements.LayoutData>
@@ -2144,7 +2105,6 @@ namespace UnityEngine.UIElements
         [global::Unbound.Stub] public void ResetRendering() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Panel.ResetRendering"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Object LoadResource(string pathName, global::System.Type type, float dpiScaling) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Panel.LoadResource"); return default; }
         [global::Unbound.Stub] public override void ValidateFocus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Panel.ValidateFocus"); }
-        [global::Unbound.Stub] internal static global::UnityEngine.UIElements.Panel CreateEditorPanel(global::UnityEngine.ScriptableObject ownerObject) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Panel.CreateEditorPanel"); return default; }
         [global::Unbound.Stub] internal static long DefaultTimeSinceStartupMs() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Panel.DefaultTimeSinceStartupMs"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.UIElements.VisualElement PickAllWithoutValidatingLayout(global::UnityEngine.UIElements.VisualElement root, global::UnityEngine.Vector2 point) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Panel.PickAllWithoutValidatingLayout"); return default; }
         [global::Unbound.Stub] public override void UpdateBindings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.Panel.UpdateBindings"); }
@@ -3044,11 +3004,6 @@ namespace UnityEngine.UIElements
         }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class TagFieldValueDecoratorAttribute : global::UnityEngine.PropertyAttribute
-    {
-        [global::Unbound.Stub] public TagFieldValueDecoratorAttribute() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TagFieldValueDecoratorAttribute.ctor"); }
-    }
-    [global::Unbound.Stub]
     public unsafe partial struct TempMeshAllocator
     {
         [global::Unbound.Stub] internal static void Create(global::System.Runtime.InteropServices.GCHandle handle, global::Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle safety, out global::UnityEngine.UIElements.TempMeshAllocator allocator) { allocator = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TempMeshAllocator.Create"); }
@@ -3083,20 +3038,6 @@ namespace UnityEngine.UIElements
             [global::Unbound.Stub] public int m_ElementId;
             [global::Unbound.Stub] public global::System.Collections.Generic.List<int> m_ElementIdsPath;
             [global::Unbound.Stub] public global::UnityEngine.UIElements.UxmlSerializedData m_SerializedData;
-        }
-    }
-    unsafe partial class TemplateContainer
-    {
-        [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId templateIdProperty;
-        [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId templateSourceProperty;
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        public unsafe partial class UxmlSerializedData : global::UnityEngine.UIElements.BindableElement.UxmlSerializedData
-        {
-            [global::Unbound.Stub] public static void Register() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TemplateContainer.UxmlSerializedData.Register"); }
-            [global::Unbound.Stub] public override object CreateInstance() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TemplateContainer.UxmlSerializedData.CreateInstance"); return default; }
-            [global::Unbound.Stub] public override void Deserialize(object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TemplateContainer.UxmlSerializedData.Deserialize"); }
-            [global::Unbound.Stub] public UxmlSerializedData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TemplateContainer.UxmlSerializedData.ctor"); }
         }
     }
     [global::Unbound.Stub]
@@ -3184,17 +3125,6 @@ namespace UnityEngine.UIElements
         [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId isDelayedProperty;
         [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId maskCharProperty;
         [global::Unbound.Stub] internal static readonly global::UnityEngine.UIElements.BindingId verticalScrollerVisibilityProperty;
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        public unsafe abstract partial class UxmlSerializedData : global::UnityEngine.UIElements.BaseField<TValueType>.UxmlSerializedData
-        {
-            [global::Unbound.Stub] private protected global::UnityEngine.UIElements.ScrollerVisibility verticalScrollerVisibility;
-            [global::Unbound.Stub] private protected global::UnityEngine.UIElements.UxmlSerializedData.UxmlAttributeFlags verticalScrollerVisibility_UxmlAttributeFlags;
-            [global::Unbound.Stub] public static void Register() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TextInputBaseField<TValueType>.UxmlSerializedData.Register"); }
-            [global::Unbound.Stub] public override object CreateInstance() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TextInputBaseField<TValueType>.UxmlSerializedData.CreateInstance"); return default; }
-            [global::Unbound.Stub] public override void Deserialize(object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TextInputBaseField<TValueType>.UxmlSerializedData.Deserialize"); }
-            [global::Unbound.Stub] protected UxmlSerializedData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.UIElements.TextInputBaseField<TValueType>.UxmlSerializedData.ctor"); }
-        }
     }
     [global::Unbound.Stub]
     internal unsafe partial class TextJobSystem

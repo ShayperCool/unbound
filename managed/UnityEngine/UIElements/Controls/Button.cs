@@ -11,7 +11,14 @@ namespace UnityEngine.UIElements
         public static readonly string iconUssClassName = ussClassName + "--with-icon";
         public static readonly string iconOnlyUssClassName = ussClassName + "--with-icon-only";
         public static readonly string imageUSSClassName = ussClassName + "__image";
+        internal static readonly BindingId iconImageProperty = nameof(iconImage);
         static readonly string s_NonEmptyString = " ";
+
+        internal Object iconImageReference
+        {
+            get => iconImage.GetSelectedImage();
+            set => iconImage = Background.FromObject(value);
+        }
 
         Clickable m_Clickable;
         TextElement m_TextElement;

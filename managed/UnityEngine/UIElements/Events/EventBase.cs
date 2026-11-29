@@ -405,6 +405,10 @@ namespace UnityEngine.UIElements
         internal uint GateDepth => m_GateDepth;
         internal bool processingEvents { get; private set; }
 
+        static EventDispatcher s_EditorEventDispatcher;
+
+        internal static EventDispatcher editorDispatcher => s_EditorEventDispatcher ??= CreateDefault();
+
         internal static EventDispatcher CreateDefault() => new EventDispatcher();
 
         [Obsolete("Please use EventDispatcher.CreateDefault().")]
