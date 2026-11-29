@@ -460,6 +460,8 @@ namespace UnityEditor
             s_ProjectBootConfigEntries.Clear();
         }
 
+        internal static void ClearForDomainReload() => s_ProjectBootConfigEntries.Clear();
+
         internal static string GetStreamingAssetsBundleManifestPath()
         {
             if (!Compat.EditorJsonBuildHelpersMeasured)
@@ -486,9 +488,26 @@ namespace UnityEditor
     public partial class EditorUtility
     {
         internal delegate void AudioMasterMuteWasUpdated(bool value);
-        internal static event AudioMasterMuteWasUpdated onAudioMasterMuteWasUpdated;
+        static AudioMasterMuteWasUpdated s_OnAudioMasterMuteWasUpdated;
+        internal static event AudioMasterMuteWasUpdated onAudioMasterMuteWasUpdated
+        {
+            add
+            {
+                if (!Compat.EditorJsonBuildHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorUtility.onAudioMasterMuteWasUpdated");
+                    return;
+                }
+                s_OnAudioMasterMuteWasUpdated += value;
+            }
+            remove
+            {
+                if (!Compat.EditorJsonBuildHelpersMeasured) return;
+                s_OnAudioMasterMuteWasUpdated -= value;
+            }
+        }
 
-        static void NotifyAudioMasterMuteChanged(bool value) => onAudioMasterMuteWasUpdated?.Invoke(value);
+        static void NotifyAudioMasterMuteChanged(bool value) => s_OnAudioMasterMuteWasUpdated?.Invoke(value);
 
         internal static bool Internal_AudioMasterMute
         {
@@ -604,7 +623,7 @@ namespace UnityEditor
             if (includeScene)
             {
                 var sceneName = gameObject.scene.name;
-                if (string.IsNullOrEmpty(sceneName))
+                if (sceneName == string.Empty)
                 {
                     var prefabStage = PrefabStageUtility.GetPrefabStage(gameObject);
                     sceneName = prefabStage != null ? "Prefab Stage" : "Unsaved Scene";
