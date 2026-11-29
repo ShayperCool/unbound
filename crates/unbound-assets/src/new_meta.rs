@@ -567,23 +567,66 @@ pub fn write(
     context: &MetaContext,
     project: ProjectImporters,
 ) -> anyhow::Result<Option<Guid>> {
+    write_with(asset, context, false, project, &|_| false)
+}
+
+/// Top-level `Assets/` trees whose files the Editor imports with `DefaultImporter`
+/// (`Assets/StreamingAssets/`, `Assets/WebGLTemplates/`, `Assets/WebPlayerTemplates/`).
+fn is_in_special_default_folder(root: &Path, path: &Path) -> bool {
+    if !root
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Assets"))
+    {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = rel.components();
+    let Some(std::path::Component::Normal(first)) = components.next() else {
+        return false;
+    };
+    // The folder itself (e.g. Assets/StreamingAssets) is a normal folder; only children inside it
+    // are forced to DefaultImporter.
+    if components.next().is_none() {
+        return false;
+    }
+    first.to_str().is_some_and(|name| {
+        name.eq_ignore_ascii_case("StreamingAssets")
+            || name.eq_ignore_ascii_case("WebGLTemplates")
+            || name.eq_ignore_ascii_case("WebPlayerTemplates")
+    })
+}
+
+fn write_with(
+    asset: &Path,
+    context: &MetaContext,
+    special_default: bool,
+    project: ProjectImporters,
+    skip_builtin: &dyn Fn(&Path) -> bool,
+) -> anyhow::Result<Option<Guid>> {
     let meta = meta_path(asset);
     if meta.exists() {
         return Ok(None);
     }
     let is_dir = asset.is_dir();
-    let importer = importer_for(asset, is_dir)
-        .or_else(|| (!is_dir).then(|| project(asset)).flatten())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{}: Unbound does not know the .meta file the Editor writes for a new {} file yet",
-                asset.display(),
-                asset
-                    .extension()
-                    .map(|e| format!(".{}", e.to_string_lossy()))
-                    .unwrap_or_else(|| "extensionless".into())
-            )
-        })?;
+    let importer = if !is_dir && special_default {
+        Some(NewImporter::Default)
+    } else if !is_dir && skip_builtin(asset) {
+        None
+    } else {
+        importer_for(asset, is_dir).or_else(|| (!is_dir).then(|| project(asset)).flatten())
+    }
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}: Unbound does not know the .meta file the Editor writes for a new {} file yet",
+            asset.display(),
+            asset
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_else(|| "extensionless".into())
+        )
+    })?;
     let guid = new_guid();
     std::fs::write(&meta, text(importer, guid, asset, context))?;
     Ok(Some(guid))
@@ -613,6 +656,18 @@ pub fn import_new(
     hidden: impl Fn(&str) -> bool,
     project: ProjectImporters,
 ) -> Imported {
+    import_new_with(root, context, hidden, project, &|_| false)
+}
+
+/// [`import_new`] with a predicate `skip_builtin` for files whose built-in importer must not be
+/// used (e.g. a built-in UI Toolkit extension rejected by a duplicate project `ScriptedImporter`).
+pub fn import_new_with(
+    root: &Path,
+    context: &MetaContext,
+    hidden: impl Fn(&str) -> bool,
+    project: ProjectImporters,
+    skip_builtin: &dyn Fn(&Path) -> bool,
+) -> Imported {
     let mut imported = Imported::default();
     let mut walker = walkdir::WalkDir::new(root)
         .follow_links(true)
@@ -636,7 +691,8 @@ pub fn import_new(
         {
             continue;
         }
-        match write(path, context, project) {
+        let special_default = is_in_special_default_folder(root, path);
+        match write_with(path, context, special_default, project, skip_builtin) {
             Ok(Some(_)) => imported.written.push(meta_path(path)),
             Ok(None) => {}
             Err(error) => imported.unsupported.push(error.to_string()),
@@ -654,9 +710,20 @@ pub fn import_roots<P: AsRef<Path>>(
     hidden: impl Fn(&str) -> bool + Copy,
     project: ProjectImporters,
 ) -> Imported {
+    import_roots_with(roots, context, hidden, project, &|_| false)
+}
+
+/// [`import_roots`] with a `skip_builtin` predicate forwarded to [`import_new_with`].
+pub fn import_roots_with<P: AsRef<Path>>(
+    roots: &[P],
+    context: &MetaContext,
+    hidden: impl Fn(&str) -> bool + Copy,
+    project: ProjectImporters,
+    skip_builtin: &dyn Fn(&Path) -> bool,
+) -> Imported {
     let mut imported = Imported::default();
     for root in roots.iter().map(AsRef::as_ref).filter(|r| r.is_dir()) {
-        let found = import_new(root, context, hidden, project);
+        let found = import_new_with(root, context, hidden, project, skip_builtin);
         imported.written.extend(found.written);
         imported.unsupported.extend(found.unsupported);
     }
@@ -1157,5 +1224,73 @@ mod tests {
         let unversioned =
             unbound_yaml::parse_value("guid: 0123456789abcdef0123456789abcdef\n").unwrap();
         assert!(!names_no_importer(&unversioned));
+    }
+
+    #[test]
+    fn special_default_folders_and_skipped_builtins_in_import_new() {
+        let root = std::env::temp_dir().join(format!("unbound-special-meta-{}", new_guid()));
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(assets.join("StreamingAssets")).unwrap();
+        std::fs::create_dir_all(assets.join("WebGLTemplates/Custom")).unwrap();
+        std::fs::create_dir_all(assets.join("WebPlayerTemplates/Legacy")).unwrap();
+        std::fs::create_dir_all(assets.join("Data/StreamingAssets")).unwrap();
+
+        std::fs::write(assets.join("StreamingAssets/Stream.uss"), ".a {}\n").unwrap();
+        std::fs::write(assets.join("WebGLTemplates/Custom/Theme.tss"), ".a {}\n").unwrap();
+        std::fs::write(
+            assets.join("WebPlayerTemplates/Legacy/View.uxml"),
+            "<ui:UXML />\n",
+        )
+        .unwrap();
+        std::fs::write(assets.join("Data/StreamingAssets/Nested.uss"), ".a {}\n").unwrap();
+        std::fs::write(assets.join("Data/Rejected.uss"), ".a {}\n").unwrap();
+
+        let skip_rejected = |file: &Path| {
+            file.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "Rejected.uss")
+        };
+        let imported = import_new_with(
+            &assets,
+            &MetaContext::default(),
+            |_| false,
+            &no_project_importers,
+            &skip_rejected,
+        );
+
+        // Files directly under Assets/{StreamingAssets,WebGLTemplates,WebPlayerTemplates} get DefaultImporter.
+        for rel in [
+            "StreamingAssets/Stream.uss.meta",
+            "WebGLTemplates/Custom/Theme.tss.meta",
+            "WebPlayerTemplates/Legacy/View.uxml.meta",
+        ] {
+            let content = std::fs::read_to_string(assets.join(rel)).unwrap();
+            assert!(
+                content.contains("DefaultImporter:"),
+                "{rel} expected DefaultImporter:\n{content}"
+            );
+            assert!(
+                !content.contains("folderAsset: yes"),
+                "{rel} should not be folderAsset:\n{content}"
+            );
+        }
+        // The StreamingAssets folder itself still gets a folder .meta.
+        assert!(
+            std::fs::read_to_string(assets.join("StreamingAssets.meta"))
+                .unwrap()
+                .contains("folderAsset: yes")
+        );
+        // Nested Assets/Data/StreamingAssets/Nested.uss is NOT special -> StyleSheetImporter.
+        assert!(
+            std::fs::read_to_string(assets.join("Data/StreamingAssets/Nested.uss.meta"))
+                .unwrap()
+                .contains("fileID: 12385")
+        );
+        // Skipped built-in UI Toolkit file is left without a .meta and recorded as unsupported.
+        assert!(!assets.join("Data/Rejected.uss.meta").exists());
+        assert_eq!(imported.unsupported.len(), 1);
+        assert!(imported.unsupported[0].contains("Rejected.uss"));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

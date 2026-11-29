@@ -24,7 +24,11 @@ namespace UnityEditor.UIElements.StyleSheets
         public override void OnImportAsset(global::UnityEditor.AssetImporters.AssetImportContext ctx) =>
             global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.StyleSheetImporter.OnImportAsset");
 
-        internal bool IsWhiteListed(global::UnityEditor.AssetImporters.AssetImportContext ctx) => isWhitelisted;
+        internal bool IsWhiteListed(global::UnityEditor.AssetImporters.AssetImportContext ctx)
+        {
+            global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UIElements.StyleSheets.StyleSheetImporter.IsWhiteListed");
+            return default;
+        }
     }
 
     /// <summary>

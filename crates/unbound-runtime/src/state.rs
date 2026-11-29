@@ -393,12 +393,14 @@ impl RuntimeState {
             }
             importer
         };
+        let skip_builtin = |file: &Path| is_rejected_uitk(self, file);
         let written = if warn {
-            unbound_assets::new_meta::import_roots(
+            unbound_assets::new_meta::import_roots_with(
                 &self.editable_roots,
                 &self.new_meta,
                 unbound_project::assetdb::is_hidden,
                 &project,
+                &skip_builtin,
             )
             .written
         } else {
@@ -406,11 +408,12 @@ impl RuntimeState {
                 .iter()
                 .filter(|root| root.is_dir())
                 .flat_map(|root| {
-                    unbound_assets::new_meta::import_new(
+                    unbound_assets::new_meta::import_new_with(
                         root,
                         &self.new_meta,
                         unbound_project::assetdb::is_hidden,
                         &project,
+                        &skip_builtin,
                     )
                     .written
                 })
@@ -2946,7 +2949,9 @@ fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
     if !asset.is_folder {
         let effective = effective_scripted_importer(s, &asset.file)
             .or_else(|| builtin_uitk_scripted_importer(s, &asset.path, &asset.file));
-        with_effective_importer(&mut meta, effective, is_rejected_uitk(s, &asset.file));
+        let drop_builtin_uitk = is_rejected_uitk(s, &asset.file)
+            || unbound_project::assetdb::is_special_default_imported_folder(&asset.path);
+        with_effective_importer(&mut meta, effective, drop_builtin_uitk);
     }
     // The maps of SpeedTree 9 trees: the settings the trees give them, which the Editor saves into
     // their .meta files (the texture import reads the same).
