@@ -32,6 +32,7 @@
 {"k":"passkw.p0.stage","v":"fragInV=False|fragInF=True|aInV=True|aInF=True"}
 {"k":"passkw.p1.grab","v":"false"}
 {"k":"passkw.p2.geom","v":"false"}
+{"k":"passkw.fallback","v":"hasFall=False|getLen=0"}
 {"k":"passkw.p0.get","v":"hasA=True|hasB=True|hasLocal=True|hasFrag=True|hasFall=False"}
 {"k":"passkw.p0.exact","v":"KW_A,KW_B,KW_FRAG_ONLY,KW_LOCAL,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
 {"k":"passkw.p0.getStage","v":"vHasFrag=False|fHasFrag=True|vHasA=True"}
@@ -71,4 +72,5 @@
 {"k":"lm.mut.denoiseFilter","v":"OpenImage|None|OpenImage|ATrous|None|ATrous|3|4|2|1.25|0.75|0.75"}
 {"k":"lm.mut.atlasAo","v":"512|3.5|25|False|True|2.5|1.5|0.5|6|True|CustomData|Uncompressed"}
 {"k":"lm.mut.internal","v":"0|1024|2"}
+{"k":"lm.reflSaveReload","v":"has0=True|reloaded=Uncompressed"}
 {"k":"complete","v":true}

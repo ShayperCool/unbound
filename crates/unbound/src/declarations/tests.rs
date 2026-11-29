@@ -1599,4 +1599,84 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
         ])),
         "{stage_kws:?}"
     );
+
+    // Unsupported SubShader failing to resolve (unresolved UsePass) sets serialized_subshaders_known=false
+    // rather than silently copying runtime SubShaders; UsePass targeting a surface shader reports V|F stages.
+    write(
+        &scratch.0,
+        "Assets/SurfTarget.shader",
+        r#"Shader "Tests/S7SurfTarget" {
+            SubShader {
+                CGPROGRAM
+                #pragma surface surf Lambert
+                struct Input { float2 uv; };
+                void surf(Input i, inout SurfaceOutput o) {}
+                ENDCG
+            }
+        }"#,
+    );
+    write(
+        &scratch.0,
+        "Assets/UseSurf.shader",
+        r#"Shader "Tests/S7UseSurf" {
+            SubShader {
+                UsePass "Tests/S7SurfTarget/FORWARD"
+            }
+        }"#,
+    );
+    write(
+        &scratch.0,
+        "Assets/BadUnsup.shader",
+        r#"Shader "Tests/S7BadUnsup" {
+            SubShader {
+                Tags { "Custom"="D3D" }
+                UsePass "Tests/DoesNotExist/MAIN"
+                Pass {
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+            SubShader {
+                Tags { "Custom"="GL" }
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let provider2 = Provider::new(inputs(
+        &scratch,
+        scratch.0.join("CGIncludes"),
+        scratch.0.join("unity"),
+        MEASURED,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let use_surf = ask(&provider2, "Tests/S7UseSurf");
+    assert_eq!(use_surf["subshaders_known"], true, "{use_surf}");
+    assert_eq!(
+        use_surf["subshaders"][0]["passes"][0]["stages"].as_u64(),
+        Some(
+            (unbound_shaders::keywords::STAGE_VERTEX | unbound_shaders::keywords::STAGE_FRAGMENT)
+                as u64
+        ),
+        "{use_surf}"
+    );
+    let bad_unsup = ask(&provider2, "Tests/S7BadUnsup");
+    assert_eq!(bad_unsup["subshaders_known"], true, "{bad_unsup}");
+    assert_eq!(
+        bad_unsup["serialized_subshaders_known"], false,
+        "{bad_unsup}"
+    );
+    assert!(bad_unsup["serialized_subshaders"].is_null(), "{bad_unsup}");
+    assert!(
+        !bad_unsup["reason"].as_str().unwrap_or("").is_empty(),
+        "{bad_unsup}"
+    );
 }

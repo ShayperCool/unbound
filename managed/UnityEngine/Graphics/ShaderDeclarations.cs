@@ -72,6 +72,8 @@ namespace Unbound.Runtime
         /// <summary>Whether <see cref="SubShaders"/> is complete (own SubShaders, then the Fallback
         /// chain's, every pass resolved).</summary>
         internal bool SubShadersKnown;
+        /// <summary>Whether <see cref="SerializedSubShaders"/> is complete.</summary>
+        internal bool SerializedSubShadersKnown;
         /// <summary>Count of the shader's own serialized SubShaders (excluding Fallbacks); null when unknown.</summary>
         internal int? SerializedSubShaderCount;
         /// <summary>Whether <see cref="Keywords"/> is the complete keyword space (it may be known and
@@ -324,10 +326,15 @@ namespace Unbound.Runtime
             int? serializedCount = null;
             if (root.TryGetProperty("serialized_subshader_count", out var serCnt) && serCnt.ValueKind == JsonValueKind.Number && serCnt.TryGetInt32(out var sc) && sc >= 0)
                 serializedCount = sc;
+            bool hasSerKnown = root.TryGetProperty("serialized_subshaders_known", out var serKnownProp)
+                && serKnownProp.ValueKind is JsonValueKind.True or JsonValueKind.False;
+            bool subKnown = Flag("subshaders_known");
+            bool serKnown = hasSerKnown ? serKnownProp.GetBoolean() : subKnown;
             var d = new ShaderDeclarations
             {
                 Found = Flag("found"),
-                SubShadersKnown = Flag("subshaders_known"),
+                SubShadersKnown = subKnown,
+                SerializedSubShadersKnown = serKnown,
                 SerializedSubShaderCount = serializedCount,
                 KeywordsKnown = Flag("keywords_known"),
                 Transient = Flag("transient"),
@@ -336,8 +343,11 @@ namespace Unbound.Runtime
             if (d.SubShadersKnown && root.TryGetProperty("subshaders", out var subs) && subs.ValueKind == JsonValueKind.Array)
                 ParseSubShaderList(subs, d.SubShaders, d);
             if (root.TryGetProperty("serialized_subshaders", out var serSubs) && serSubs.ValueKind == JsonValueKind.Array)
+            {
                 ParseSubShaderList(serSubs, d.SerializedSubShaders, d);
-            else if (d.SubShadersKnown)
+                d.SerializedSubShadersKnown = true;
+            }
+            else if (d.SerializedSubShadersKnown && d.SubShadersKnown)
             {
                 int own = Math.Min(d.SerializedSubShaderCount ?? d.SubShaders.Count, d.SubShaders.Count);
                 for (int i = 0; i < own; i++) d.SerializedSubShaders.Add(d.SubShaders[i]);

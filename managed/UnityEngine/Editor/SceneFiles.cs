@@ -1291,7 +1291,13 @@ namespace Unbound.Runtime
                     // A scene file CreateSceneAsset writes has no skybox, unlike a new scene saved.
                     if (classId == RenderSettingsId && m_Target.Scene.IsNewSceneAsset)
                         doc.Body.Set("m_SkyboxMaterial", FlowValue("{fileID: 0}"));
-                    if (classId == LightmapSettingsId) LightingSettingsReference(doc.Body);
+                    if (classId == LightmapSettingsId)
+                    {
+                        LightingSettingsReference(doc.Body);
+                        var lmEd = doc.Body.Get("m_LightmapEditorSettings");
+                        if (lmEd != null && lmEd.Kind == YKind.Map)
+                            lmEd.Set("m_ReflectionCompression", YText.Scalar(((int)m_Target.Scene.ReflectionCubemapCompression).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                    }
                     // A bake that wrote the scene's lighting data names it (as the Editor's
                     // saved scene does: tests/projects/bakeenvironment EnvBakedNoSky.unity).
                     if (classId == LightmapSettingsId && m_Target.Scene.LightingDataWritten)

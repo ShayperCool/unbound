@@ -247,6 +247,49 @@ namespace UnityEngine.Tests
                 Xunit.Assert.Contains("KW_FRAG", glKws);
                 Xunit.Assert.DoesNotContain("KW_ABSENT_GEOM", glKws);
                 Xunit.Assert.Contains("STEREO_INSTANCING_ON", glKws);
+
+                // Fallback SubShader index (2,0) beyond SerializedSubShaders is NOT indexed by PassHasKeyword/GetPassKeywords.
+                var pidFallback = new PassIdentifier(2, 0);
+                Xunit.Assert.False(ShaderUtil.PassHasKeyword(shader, pidFallback, kwLive));
+                Xunit.Assert.Empty(ShaderUtil.GetPassKeywords(shader, pidFallback));
+
+                // Out-of-range GetSubshaderLOD on a known shader returns 0 quietly without Stubs.Ignored.
+                Xunit.Assert.Equal(0, sd.GetSerializedSubshader(1).LevelOfDetail);
+
+                // serialized_subshaders_known: false must NOT silently fall back to copying SubShaders.
+                const string unknownSerName = "Tests/GraphicsRestUnknownSer";
+                const string unknownSerJson = """
+                {
+                  "found": true,
+                  "builtin": false,
+                  "serialized_subshader_count": 2,
+                  "serialized_subshaders_known": false,
+                  "serialized_subshaders": null,
+                  "subshaders_known": true,
+                  "keywords_known": true,
+                  "transient": false,
+                  "reason": "",
+                  "subshaders": [
+                    {"tags": [["Custom", "GL"]], "lod": 200, "runs": true, "passes": [{"name": "P0", "tags": [], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_LIVE", 127]]}]}
+                  ],
+                  "keywords": [
+                    {"name": "STEREO_INSTANCING_ON", "local": false, "dynamic": false},
+                    {"name": "UNITY_SINGLE_PASS_STEREO", "local": false, "dynamic": false},
+                    {"name": "STEREO_MULTIVIEW_ON", "local": false, "dynamic": false},
+                    {"name": "STEREO_CUBEMAP_RENDER_ON", "local": false, "dynamic": false},
+                    {"name": "KW_LIVE", "local": false, "dynamic": false}
+                  ]
+                }
+                """;
+                Unbound.Runtime.ShaderDeclarations.s_CallForTests = (op, arg) =>
+                {
+                    if (op == "shader-declarations" && arg.Contains(unknownSerName, StringComparison.Ordinal)) return unknownSerJson;
+                    return "{\"found\":false}";
+                };
+                var unknownSerShader = ShaderUtil.CreateShaderAsset($"Shader \"{unknownSerName}\" {{ SubShader {{ Pass {{}} }} }}");
+                var unknownSd = ShaderUtil.GetShaderData(unknownSerShader);
+                Xunit.Assert.Equal(ShaderTagId.none, unknownSd.GetSerializedSubshader(0).FindTagValue(new ShaderTagId("Custom")));
+                Xunit.Assert.Empty(ShaderUtil.GetPassKeywords(unknownSerShader, new PassIdentifier(0, 0)));
             }
             finally
             {
@@ -314,7 +357,7 @@ namespace UnityEngine.Tests
                 Xunit.Assert.Equal(0.75f, LightmapEditorSettings.filteringAtrousPositionSigmaIndirect);
                 Xunit.Assert.Equal(0.75f, LightmapEditorSettings.filteringAtrousPositionSigmaAO);
 
-                // Reflection cubemap compression is per-scene (does not leak across active scenes).
+                // Reflection cubemap compression is per-scene (does not leak across active scenes) and loads from ClassId 157 YAML.
                 LightmapEditorSettings.reflectionCubemapCompression = ReflectionCubemapCompression.Uncompressed;
                 Xunit.Assert.Equal(ReflectionCubemapCompression.Uncompressed, LightmapEditorSettings.reflectionCubemapCompression);
                 var otherScene = UnityEngine.SceneManagement.SceneManager.CreateScene("GraphicsRestOtherScene");
@@ -322,6 +365,10 @@ namespace UnityEngine.Tests
                 {
                     UnityEngine.SceneManagement.SceneManager.SetActiveScene(otherScene);
                     Xunit.Assert.Equal(ReflectionCubemapCompression.Auto, LightmapEditorSettings.reflectionCubemapCompression);
+                    // Feed a ClassId 157 YAML document with non-default m_ReflectionCompression: 0 (Uncompressed) through SceneSettings.Apply.
+                    var doc157 = Unbound.Tests.UnityYaml.Parse("--- !u!157 &157\nLightmapSettings:\n  m_LightmapEditorSettings:\n    m_ReflectionCompression: 0\n")[0];
+                    Unbound.Runtime.SceneSettings.Apply(doc157, null, Unbound.Runtime.SceneRegistry.Active);
+                    Xunit.Assert.Equal(ReflectionCubemapCompression.Uncompressed, LightmapEditorSettings.reflectionCubemapCompression);
                 }
                 finally
                 {
