@@ -419,32 +419,115 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void LoadedVariantKeepsNonShaderSheetOverrideAcrossReparentAndFlatten()
+        public void NonShaderSavedSheetFollowsVariantReparentRevertAndFlattenWithoutPhantomEntries()
         {
             var shader = MakeShader("OldPropSheet");
+            var parentAYaml = UnityYamlText.Preamble
+                + "--- !u!21 &2100000\nMaterial:\n  serializedVersion: 8\n  m_Name: ParentA\n"
+                + "  m_Shader: {fileID: 4800000, guid: 22222222222222222222222222222222, type: 3}\n"
+                + "  m_Parent: {fileID: 0}\n  m_ModifiedSerializedProperties: 0\n"
+                + "  m_ValidKeywords: []\n  m_InvalidKeywords: []\n"
+                + "  m_SavedProperties:\n    serializedVersion: 3\n    m_TexEnvs: []\n    m_Ints: []\n"
+                + "    m_Floats:\n    - _OldProp: 1.5\n    m_Colors: []\n";
             var parentA = Made(new Material(shader) { name = "ParentA" });
+            parentA.ReadSerialized(UnityYaml.Parse(parentAYaml)[0].Body, new MapResolver(shader, null));
             var parentB = Made(new Material(shader) { name = "ParentB" });
 
-            var yaml = UnityYamlText.Preamble
-                + "--- !u!21 &2100000\nMaterial:\n  serializedVersion: 8\n  m_Name: LoadedVar\n"
+            // Case A: copy from parentA -> variant of A -> reparent B -> flatten drops stale _OldProp.
+            var fromA = Made(new Material(parentA) { name = "FromA", parent = parentA });
+            fromA.parent = parentB;
+            fromA.parent = null;
+            Assert.DoesNotContain("_OldProp", SavedYaml(fromA));
+
+            // Case D: plain variant of parentA flattened directly inherits parentA's _OldProp: 1.5.
+            var flatFromA = Made(new Material(parentA) { name = "FlatFromA", parent = parentA });
+            flatFromA.parent = null;
+            Assert.Contains("_OldProp: 1.5", SavedYaml(flatFromA));
+            Assert.Contains("_Glossiness: 0.5", SavedYaml(flatFromA));
+
+            string VariantYaml(string name) => UnityYamlText.Preamble
+                + $"--- !u!21 &2100000\nMaterial:\n  serializedVersion: 8\n  m_Name: {name}\n"
                 + "  m_Shader: {fileID: 4800000, guid: 22222222222222222222222222222222, type: 3}\n"
                 + "  m_Parent: {fileID: 2100000, guid: 11111111111111111111111111111111, type: 2}\n"
                 + "  m_ModifiedSerializedProperties: 0\n  m_ValidKeywords: []\n  m_InvalidKeywords: []\n"
                 + "  m_SavedProperties:\n    serializedVersion: 3\n    m_TexEnvs: []\n    m_Ints: []\n"
-                + "    m_Floats:\n    - _OldProp: 1.5\n    m_Colors: []\n";
-            var variant = Made(new Material(shader) { name = "LoadedVar" });
-            variant.ReadSerialized(UnityYaml.Parse(yaml)[0].Body, new MapResolver(shader, parentA));
-            Assert.Contains("_OldProp: 1.5", SavedYaml(variant));
+                + "    m_Floats:\n    - _OldProp: 2.5\n    m_Colors: []\n";
 
-            // Reparent preserves _OldProp in m_Sheet and m_Own.
-            variant.parent = parentB;
-            Assert.Contains("_OldProp: 1.5", SavedYaml(variant));
+            // Case B: loaded variant with non-shader override keeps _OldProp: 2.5 across reparent and flatten.
+            var loadedOv = Made(new Material(shader) { name = "LoadedOv" });
+            loadedOv.ReadSerialized(UnityYaml.Parse(VariantYaml("LoadedOv"))[0].Body, new MapResolver(shader, parentA));
+            loadedOv.parent = parentB;
+            Assert.Contains("_OldProp: 2.5", SavedYaml(loadedOv));
+            loadedOv.parent = null;
+            Assert.Contains("_OldProp: 2.5", SavedYaml(loadedOv));
+            Assert.Contains("_Glossiness: 0.5", SavedYaml(loadedOv));
 
-            // Flatten keeps _OldProp and also includes shader properties (_Metallic, _Glossiness, _BumpScale).
-            variant.parent = null;
-            var flat = SavedYaml(variant);
-            Assert.Contains("_OldProp: 1.5", flat);
-            Assert.Contains("_Glossiness: 0.5", flat);
+            // Case C: loaded variant of parentA reverted then flattened inherits parentA's _OldProp: 1.5.
+            var revertFromA = Made(new Material(shader) { name = "RevertFromA" });
+            revertFromA.ReadSerialized(UnityYaml.Parse(VariantYaml("RevertFromA"))[0].Body, new MapResolver(shader, parentA));
+            revertFromA.RevertAllPropertyOverrides();
+            Assert.DoesNotContain("_OldProp", SavedYaml(revertFromA));
+            revertFromA.parent = null;
+            Assert.Contains("_OldProp: 1.5", SavedYaml(revertFromA));
+
+            // Case E: loaded variant of parentB (no _OldProp) reverted then flattened emits no phantom _OldProp.
+            var revertFromB = Made(new Material(shader) { name = "RevertFromB" });
+            revertFromB.ReadSerialized(UnityYaml.Parse(VariantYaml("RevertFromB"))[0].Body, new MapResolver(shader, parentB));
+            revertFromB.RevertAllPropertyOverrides();
+            Assert.DoesNotContain("_OldProp", SavedYaml(revertFromB));
+            revertFromB.parent = null;
+            Assert.DoesNotContain("_OldProp", SavedYaml(revertFromB));
+
+            // Single-property revert also prunes m_Sheet so flattening emits no phantom _OldProp: 0.
+            var revertOne = Made(new Material(shader) { name = "RevertOne" });
+            revertOne.ReadSerialized(UnityYaml.Parse(VariantYaml("RevertOne"))[0].Body, new MapResolver(shader, parentB));
+            revertOne.RevertPropertyOverride("_OldProp");
+            revertOne.parent = null;
+            Assert.DoesNotContain("_OldProp", SavedYaml(revertOne));
+        }
+
+        [Fact]
+        public void ScriptVariantWithPreParentRenderQueueOverrideResetsQueueOnShaderChangeWithoutWarning()
+        {
+            var geom = Made(ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/MatVar/GeomQueue\" { Properties { _Glossiness (\"G\", Range(0,1)) = 0.5 } SubShader { Tags { \"Queue\"=\"Geometry\" } Pass { } } }"));
+            var transp = Made(ShaderUtil.CreateShaderAsset(
+                "Shader \"Tests/MatVar/TranspQueue\" { Properties { _Glossiness (\"G\", Range(0,1)) = 0.5 } SubShader { Tags { \"Queue\"=\"Transparent\" } Pass { } } }"));
+
+            var parent = Made(new Material(geom) { name = "Parent" });
+            var variant = Made(new Material(geom) { name = "QueueOverrideVar", renderQueue = 2100 });
+            variant.parent = parent;
+            Assert.Equal(2100, variant.rawRenderQueue);
+
+            const string key = "Material.shader of a variant that takes its parent's render queue";
+            Stubs.Forget(key);
+            var prev = Debug.unityLogger.logHandler;
+            var warnings = new List<string>();
+            var capture = new WarningLogHandler(warnings);
+            try
+            {
+                Debug.unityLogger.logHandler = capture;
+                variant.shader = transp;
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prev;
+                Stubs.Forget(key);
+            }
+            Assert.DoesNotContain(warnings, w => w.Contains(key));
+            Assert.Equal(-1, variant.rawRenderQueue);
+            Assert.Equal(3000, variant.renderQueue);
+        }
+
+        sealed class WarningLogHandler : ILogHandler
+        {
+            readonly List<string> m_Warnings;
+            internal WarningLogHandler(List<string> warnings) => m_Warnings = warnings;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Warning) m_Warnings.Add(string.Format(format, args));
+            }
+            public void LogException(Exception exception, Object context) { }
         }
 
         sealed class NullResolver : IReferenceResolver

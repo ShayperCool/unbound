@@ -1,3 +1,4 @@
+using System.IO;
 using System.Linq;
 using NUnit.Framework;
 using UnityEditor;
@@ -175,5 +176,77 @@ public class MaterialVariantTests
         ProbeLog.Row("parentEdit.plainUnchanged", ProbeLog.Hash(Folder + "/PlainVar.mat") == plainHashBefore);
         ProbeLog.Snapshot("parentEdit.parentA.file", Folder + "/ParentA.mat");
         ProbeLog.Snapshot("parentEdit.plainVar.file", Folder + "/PlainVar.mat");
+
+        // 9. Non-shader m_SavedProperties on loaded parents and variants across reparent, revert and flatten
+        var oldParentB = new Material(unlit);
+        AssetDatabase.CreateAsset(oldParentB, Folder + "/OldParentB.mat");
+        var oldParentBGuid = AssetDatabase.AssetPathToGUID(Folder + "/OldParentB.mat");
+
+        File.WriteAllText(Folder + "/OldParentA.mat",
+            File.ReadAllText(Folder + "/OldParentB.mat")
+                .Replace("  m_Name: OldParentB", "  m_Name: OldParentA")
+                .Replace("    m_Floats: []", "    m_Floats:\n    - _OldProp: 1.5"));
+        AssetDatabase.ImportAsset(Folder + "/OldParentA.mat");
+        var oldParentA = AssetDatabase.LoadAssetAtPath<Material>(Folder + "/OldParentA.mat");
+        var oldParentAGuid = AssetDatabase.AssetPathToGUID(Folder + "/OldParentA.mat");
+
+        // 9a. Copy from parent with non-shader prop -> variant of A -> reparent B -> flatten (drops stale _OldProp)
+        var oldReparentFlat = new Material(oldParentA) { parent = oldParentA };
+        AssetDatabase.CreateAsset(oldReparentFlat, Folder + "/OldReparentFlat.mat");
+        var varOfATemplate = File.ReadAllText(Folder + "/OldReparentFlat.mat");
+        oldReparentFlat.parent = oldParentB;
+        AssetDatabase.SaveAssets();
+        oldReparentFlat.parent = null;
+        AssetDatabase.SaveAssets();
+        ProbeLog.Snapshot("oldReparentFlat.file", Folder + "/OldReparentFlat.mat");
+
+        // 9b. Plain variant of parent with non-shader prop -> flatten directly (inherits parent's _OldProp: 1.5)
+        var oldFlattenFromA = new Material(oldParentA) { parent = oldParentA };
+        AssetDatabase.CreateAsset(oldFlattenFromA, Folder + "/OldFlattenFromA.mat");
+        oldFlattenFromA.parent = null;
+        AssetDatabase.SaveAssets();
+        ProbeLog.Snapshot("oldFlattenFromA.file", Folder + "/OldFlattenFromA.mat");
+
+        // 9c. Loaded variant with non-shader override _OldProp: 2.5 -> reparent B -> flatten (keeps _OldProp: 2.5)
+        File.WriteAllText(Folder + "/OldLoadedOv.mat",
+            varOfATemplate
+                .Replace("  m_Name: OldReparentFlat", "  m_Name: OldLoadedOv")
+                .Replace("    m_Floats: []", "    m_Floats:\n    - _OldProp: 2.5"));
+        AssetDatabase.ImportAsset(Folder + "/OldLoadedOv.mat");
+        var oldLoadedOv = AssetDatabase.LoadAssetAtPath<Material>(Folder + "/OldLoadedOv.mat");
+        oldLoadedOv.parent = oldParentB;
+        AssetDatabase.SaveAssets();
+        ProbeLog.Snapshot("oldLoadedOv.reparent.file", Folder + "/OldLoadedOv.mat");
+        oldLoadedOv.parent = null;
+        AssetDatabase.SaveAssets();
+        ProbeLog.Snapshot("oldLoadedOv.flatten.file", Folder + "/OldLoadedOv.mat");
+
+        // 9d. Loaded variant of A with _OldProp: 2.5 -> RevertAll -> flatten (inherits A's _OldProp: 1.5)
+        File.WriteAllText(Folder + "/OldRevertFromA.mat",
+            varOfATemplate
+                .Replace("  m_Name: OldReparentFlat", "  m_Name: OldRevertFromA")
+                .Replace("    m_Floats: []", "    m_Floats:\n    - _OldProp: 2.5"));
+        AssetDatabase.ImportAsset(Folder + "/OldRevertFromA.mat");
+        var oldRevertFromA = AssetDatabase.LoadAssetAtPath<Material>(Folder + "/OldRevertFromA.mat");
+        oldRevertFromA.RevertAllPropertyOverrides();
+        AssetDatabase.SaveAssets();
+        ProbeLog.Snapshot("oldRevertFromA.reverted.file", Folder + "/OldRevertFromA.mat");
+        oldRevertFromA.parent = null;
+        AssetDatabase.SaveAssets();
+        ProbeLog.Snapshot("oldRevertFromA.flatten.file", Folder + "/OldRevertFromA.mat");
+
+        // 9e. Loaded variant of B (no _OldProp) with _OldProp: 2.5 -> RevertAll -> flatten (no _OldProp)
+        File.WriteAllText(Folder + "/OldRevertFromB.mat",
+            varOfATemplate
+                .Replace("  m_Name: OldReparentFlat", "  m_Name: OldRevertFromB")
+                .Replace(oldParentAGuid, oldParentBGuid)
+                .Replace("    m_Floats: []", "    m_Floats:\n    - _OldProp: 2.5"));
+        AssetDatabase.ImportAsset(Folder + "/OldRevertFromB.mat");
+        var oldRevertFromB = AssetDatabase.LoadAssetAtPath<Material>(Folder + "/OldRevertFromB.mat");
+        oldRevertFromB.RevertAllPropertyOverrides();
+        AssetDatabase.SaveAssets();
+        oldRevertFromB.parent = null;
+        AssetDatabase.SaveAssets();
+        ProbeLog.Snapshot("oldRevertFromB.flatten.file", Folder + "/OldRevertFromB.mat");
     }
 }

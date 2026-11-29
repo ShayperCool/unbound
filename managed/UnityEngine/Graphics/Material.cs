@@ -863,8 +863,10 @@ namespace UnityEngine
         /// tests/projects/builtinfx material.variant.*). A variant loaded from its asset overrides
         /// the properties it saves; one made a variant from script those whose values differ from
         /// the parent's then (canonical tests/projects/shaderkeywords variant.script); either
-        /// overrides the properties set from script afterwards. A script-made variant keeps its own
-        /// queue, keywords and flags (builtinfx material.made.*).</summary>
+        /// overrides the properties set from script afterwards. Differing queue and flags are
+        /// recorded as overrides while matching ones inherit from the parent; keywords stay the
+        /// variant's own (tests/projects/gameinterop mat.variant.*, tests/projects/scenesave
+        /// material-variants).</summary>
         public Material parent
         {
             get => m_Parent;
@@ -874,9 +876,24 @@ namespace UnityEngine
                 var oldParent = m_Parent;
                 var nextParent = value == this ? null : value;
                 if (oldParent == nextParent) return;
-                m_Parent = nextParent;
                 if (nextParent == null)
                 {
+                    // Flattening keeps this variant's own overrides plus its ancestor chain's saved
+                    // sheet (including non-shader entries) and all current shader properties, while
+                    // dropping any stale entries from reverted overrides or earlier parents
+                    // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave material-variants).
+                    bool hasAnySheet = m_Sheet != null;
+                    if (!hasAnySheet)
+                        foreach (var a in Ancestors())
+                            if (a.m_Sheet != null) { hasAnySheet = true; break; }
+                    if (hasAnySheet)
+                    {
+                        var flattened = new SavedSheet();
+                        CollectEffectiveSheet(flattened, new HashSet<Material>(ReferenceEqualityComparer.Instance));
+                        flattened.Fill(m_Shader);
+                        m_Sheet = flattened;
+                    }
+                    m_Parent = null;
                     m_Own = null;
                     m_State.m_OwnSerialized = MaterialSerializedProperty.None;
                     m_InheritQueue = m_InheritFlags = m_InheritKeywords = false;
@@ -884,13 +901,13 @@ namespace UnityEngine
                     m_State.m_SerializedInstancing = m_EnableInstancing;
                     m_State.m_SerializedDoubleSidedGI = m_DoubleSidedGI;
                     m_State.m_SerializedGIFlags = m_GIFlags;
-                    // Keep any non-shader entries already in m_Sheet while filling shader properties.
-                    if (m_Sheet != null) TouchSheet(profileAccess: false, validateDeferred: false);
                 }
                 else if (oldParent == null)
                 {
+                    m_Parent = nextParent;
                     StopMeasuringPropertyStorage();
                     m_Own = Differences(nextParent);
+                    PruneSheetTo(m_Own);
                     m_State.m_OwnSerialized = SerializedDifferences(nextParent);
                     if ((m_State.m_OwnSerialized & MaterialSerializedProperty.CustomRenderQueue) == 0) m_SerializedQueue = -1;
                     if ((m_State.m_OwnSerialized & MaterialSerializedProperty.EnableInstancingVariants) == 0) m_State.m_SerializedInstancing = false;
@@ -898,13 +915,75 @@ namespace UnityEngine
                     if ((m_State.m_OwnSerialized & MaterialSerializedProperty.LightmapFlags) == 0) m_State.m_SerializedGIFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
                     // Differences already flagged overridden queue/flags in m_OwnSerialized; unoverridden
                     // ones inherit live from the parent (also across SerializedObject apply and reparent).
-                    m_InheritQueue = m_InheritFlags = true;
+                    m_InheritQueue = (m_State.m_OwnSerialized & MaterialSerializedProperty.CustomRenderQueue) == 0;
+                    m_InheritFlags = true;
                     m_InheritKeywords = false;
                 }
-                // Reparenting an existing variant keeps its override set, m_Sheet, and m_ModifiedSerializedProperties
-                // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave material-variants).
+                else
+                {
+                    // Reparenting an existing variant keeps its override set, m_Sheet, and m_ModifiedSerializedProperties
+                    // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave material-variants).
+                    m_Parent = nextParent;
+                }
                 m_InheritedVersion = -1;
                 MarkDirty();
+            }
+        }
+
+        void PruneSheetTo(HashSet<int> keep)
+        {
+            var sheet = m_Sheet;
+            if (sheet == null) return;
+            if (keep == null || keep.Count == 0)
+            {
+                m_Sheet = null;
+                return;
+            }
+            var pruned = new SavedSheet();
+            bool any = false;
+            for (int k = 1; k <= 4; k++)
+            {
+                var src = sheet.List((SheetKind)k);
+                var dst = pruned.List((SheetKind)k);
+                foreach (var id in src)
+                    if (keep.Contains(id)) { dst.Add(id); any = true; }
+            }
+            m_Sheet = any ? pruned : null;
+        }
+
+        void RemoveFromSheet(int nameID)
+        {
+            var sheet = m_Sheet;
+            if (sheet == null) return;
+            bool found = false;
+            for (int k = 1; k <= 4; k++)
+                if (sheet.List((SheetKind)k).Contains(nameID)) { found = true; break; }
+            if (!found) return;
+            if (sheet.Shared) m_Sheet = sheet = sheet.Clone();
+            for (int k = 1; k <= 4; k++) sheet.List((SheetKind)k).Remove(nameID);
+            sheet.FilledFor = null;
+        }
+
+        void CollectEffectiveSheet(SavedSheet target, HashSet<Material> seen)
+        {
+            if (!seen.Add(this)) return;
+            if (m_Parent != null && m_Own != null)
+            {
+                m_Parent.CollectEffectiveSheet(target, seen);
+                if (m_Sheet != null)
+                {
+                    for (int k = 1; k <= 4; k++)
+                    {
+                        var dst = target.List((SheetKind)k);
+                        foreach (var id in m_Sheet.List((SheetKind)k))
+                            if (m_Own.Contains(id)) dst.Add(id);
+                    }
+                }
+            }
+            else if (m_Sheet != null)
+            {
+                for (int k = 1; k <= 4; k++)
+                    AddAll(target.List((SheetKind)k), m_Sheet.List((SheetKind)k));
             }
         }
 
@@ -1054,6 +1133,7 @@ namespace UnityEngine
         public void RevertPropertyOverride(int nameID)
         {
             if (m_Parent == null || m_Own == null || !m_Own.Remove(nameID)) return;
+            RemoveFromSheet(nameID);
             m_ScriptSet.Remove(nameID);
             m_InheritedVersion = -1;
             Inherit();
@@ -1070,6 +1150,7 @@ namespace UnityEngine
             if (m_Parent == null || m_Own == null) return;
             foreach (var id in m_Own) m_ScriptSet.Remove(id);
             m_Own.Clear();
+            m_Sheet = null;
             m_State.m_OwnSerialized = MaterialSerializedProperty.None;
             m_InheritQueue = m_InheritFlags = true;
             m_InheritedVersion = -1;

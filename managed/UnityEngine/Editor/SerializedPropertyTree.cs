@@ -1636,15 +1636,20 @@ namespace Unbound.Runtime
         /// <summary>`Assembly Namespace.Class` (nested classes `Outer/Inner`, closed generic
         /// arguments formatted as in YAML RefIds), as Unity names a managed reference type
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave generic-refs-ext).</summary>
-        internal static string ManagedTypeName(Type type)
+        internal static string ManagedTypeName(Type type, string propertyName = "SerializedProperty.managedReferenceFullTypename")
         {
             if (type == null) return "";
             if (!type.ContainsGenericParameters && !type.HasElementType)
             {
                 if (ManagedReferenceIds.TryTypeParts(type, out var cls, out var ns, out var asm))
                     return asm + " " + (ns.Length == 0 ? cls : ns + "." + cls);
-                Stubs.Ignored("SerializedProperty.managedReferenceFullTypename",
+                Stubs.Ignored(propertyName,
                     $"falls back to .NET type name for '{type.FullName ?? type.Name}' because its Mono or Unity module assembly is not known");
+            }
+            else
+            {
+                Stubs.Ignored(propertyName,
+                    $"falls back to .NET type name for element or open generic type '{type.FullName ?? type.Name}'");
             }
             return type.Assembly.GetName().Name + " " + (type.FullName ?? type.Name).Replace('+', '/');
         }

@@ -1534,7 +1534,9 @@ namespace UnityEditor
             get
             {
                 var n = N;
-                return n.Kind == SerializedNodeKind.ManagedReference ? SerializedTree.ManagedTypeName(n.Value?.GetType()) : "";
+                return n.Kind == SerializedNodeKind.ManagedReference
+                    ? SerializedTree.ManagedTypeName(n.Value?.GetType(), "SerializedProperty.managedReferenceFullTypename")
+                    : "";
             }
         }
 
@@ -1543,7 +1545,9 @@ namespace UnityEditor
             get
             {
                 var n = N;
-                return n.Kind == SerializedNodeKind.ManagedReference ? SerializedTree.ManagedTypeName(n.ClrType) : "";
+                return n.Kind == SerializedNodeKind.ManagedReference
+                    ? SerializedTree.ManagedTypeName(n.ClrType, "SerializedProperty.managedReferenceFieldTypename")
+                    : "";
             }
         }
 
