@@ -40,7 +40,6 @@ namespace Unbound.Runtime
         public void Applied()
         {
             m_Material.ApplySerialized(Body.ToNode(), InMemory);
-            EditorUtility.SetDirty(m_Material);
         }
 
         static readonly InstanceReferences InMemory = new InstanceReferences();
@@ -129,7 +128,7 @@ namespace Unbound.Runtime
         /// <summary>The fields a material's file stores that Unbound models, laid out as its .mat
         /// file has them (the saved property sheet's lists as sequences of one-entry maps), with
         /// references as <paramref name="reference"/> writes them.</summary>
-        internal static YText FileBody(Material m, Func<Object, YText> reference)
+        internal static YText FileBody(Material m, Func<Object, YText> reference, bool includeVariantFields = true)
         {
             var body = Write(m, reference);
             // Not modeled: the file keeps its own.
@@ -139,8 +138,18 @@ namespace Unbound.Runtime
                 body.Keys.RemoveAt(at);
                 body.Values.RemoveAt(at);
             }
+            if (includeVariantFields) InsertVariantFields(body, m, reference);
             SheetsAsFileLists(body);
             return body;
+        }
+
+        static void InsertVariantFields(YText body, Material m, Func<Object, YText> reference)
+        {
+            int at = body.Keys.IndexOf("m_Shader") + 1;
+            body.Keys.Insert(at, "m_Parent");
+            body.Values.Insert(at, reference(m.parent));
+            body.Keys.Insert(at + 1, "m_ModifiedSerializedProperties");
+            body.Values.Insert(at + 1, Number((int)m.ModifiedSerializedProperties));
         }
 
         /// <summary>The material's data as text (what its SerializedObject and a save see), to tell
@@ -155,24 +164,18 @@ namespace Unbound.Runtime
         const string SheetSerializedVersion = "3";
 
         /// <summary>
-        /// The whole document of a material written into a new file (AssetDatabase.CreateAsset,
-        /// AddObjectToAsset): the file layout of <see cref="FileBody"/> with the fields a new file
-        /// has besides (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave
-        /// create-assets: the serialized versions, no parent, no modified properties, no texture
-        /// stacks, locking allowed). A material variant is not written (unmeasured).
+        /// The whole document of a material or material variant written into a new file
+        /// (AssetDatabase.CreateAsset, AddObjectToAsset): the file layout of <see cref="FileBody"/>
+        /// with the fields a new file has besides (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/scenesave create-assets and material-variants).
         /// </summary>
         internal static YText NewFileBody(Material m, Func<Object, YText> reference)
         {
-            if (m.isVariant) throw new NotSupportedException($"Unbound does not write material variants into new files yet ('{m.name}')");
             var body = Write(m, reference);
             SheetsAsFileLists(body);
             body.Keys.Insert(0, "serializedVersion");
             body.Values.Insert(0, Scalar(SerializedVersion));
-            int at = body.Keys.IndexOf("m_Shader") + 1;
-            body.Keys.Insert(at, "m_Parent");
-            body.Values.Insert(at, reference(null));
-            body.Keys.Insert(at + 1, "m_ModifiedSerializedProperties");
-            body.Values.Insert(at + 1, Number(0));
+            InsertVariantFields(body, m, reference);
             var saved = body.Get("m_SavedProperties");
             saved.Keys.Insert(0, "serializedVersion");
             saved.Values.Insert(0, Scalar(SheetSerializedVersion));
@@ -209,9 +212,9 @@ namespace Unbound.Runtime
             var (valid, invalid) = m.SerializedKeywords();
             body.Add("m_ValidKeywords", Strings(valid));
             body.Add("m_InvalidKeywords", Strings(invalid));
-            body.Add("m_LightmapFlags", Number((int)m.globalIlluminationFlags));
-            body.Add("m_EnableInstancingVariants", Number(m.enableInstancing ? 1 : 0));
-            body.Add("m_DoubleSidedGI", Number(m.doubleSidedGI ? 1 : 0));
+            body.Add("m_LightmapFlags", Number((int)m.SerializedLightmapFlags));
+            body.Add("m_EnableInstancingVariants", Number(m.SerializedEnableInstancing ? 1 : 0));
+            body.Add("m_DoubleSidedGI", Number(m.SerializedDoubleSidedGI ? 1 : 0));
             body.Add("m_CustomRenderQueue", Number(m.SerializedRenderQueue));
             var tags = YText.Map();
             foreach (var key in Sorted(m.m_Tags.Keys)) tags.Add(UnityYamlWriter.Scalar(key), Text(m.m_Tags[key]));
