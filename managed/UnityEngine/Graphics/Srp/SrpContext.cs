@@ -1073,7 +1073,8 @@ namespace UnityEngine.Rendering
                 CommandBuffer.BindCameraTarget(camera);
                 GfxStream.Viewport(camera.pixelRect);
             }
-            GfxStream.Camera(camera.worldToCameraMatrix, camera.projectionMatrix, GfxStream.CameraProperties);
+            GfxStream.Camera(camera.worldToCameraMatrix, camera.projectionMatrix,
+                GfxStream.CameraProperties | (camera.m_CubeFaceCamera ? GfxStream.CameraInvertCulling : 0u));
         }
 
         [Unbound.EditorFaithful("no XR device in the Editor: there is no stereo rendering to end or start (tests/projects/xr)")]

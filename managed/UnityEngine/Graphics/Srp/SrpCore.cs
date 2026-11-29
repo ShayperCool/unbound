@@ -198,14 +198,13 @@ namespace UnityEngine.Rendering
         internal static void ProcessRenderRequest<RequestData>(Camera camera, RequestData data)
         {
             if (!RenderPipelineManager.TryPrepareRenderPipeline(GraphicsSettings.currentRenderPipeline)) return;
-            var context = ScriptableRenderContext.Begin();
+            using var renderScope = ScriptableRenderContext.EnterRender(null, out var context);
             using var observations = context.TrackProfilerDraws();
             FrameBuilder.BeginCameraRendering();
             try { RenderPipelineManager.currentPipeline.InternalProcessRenderRequests(context, camera, data); }
             finally
             {
                 FrameBuilder.EndCameraRendering();
-                Culling.EndRender();
             }
         }
 

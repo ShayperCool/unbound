@@ -86,7 +86,7 @@ namespace Unbound.Runtime
             if (s_CameraDepth != null) return s_CameraDepth;
             s_CameraDepth = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt));
             camera ??= context.Camera;
-            SetupCamera(TextureHandles.Of(s_CameraDepth), new Rect(0, 0, width, height), CameraClearFlags.Depth, Color.black, context.View, context.Projection, 0);
+            SetupCamera(TextureHandles.Of(s_CameraDepth), new Rect(0, 0, width, height), CameraClearFlags.Depth, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
             RunEvent(camera, CameraEvent.BeforeDepthTexture, s_CameraDepth);
             GfxStream.Keyword("SHADOWS_DEPTH", true);
             GfxStream.GlobalVector("unity_LightShadowBias", Vector4.zero);
@@ -262,7 +262,7 @@ namespace Unbound.Runtime
 
             // Collect into the screen-space mask.
             var mask = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = false });
-            SetupCamera(TextureHandles.Of(mask), new Rect(0, 0, width, height), CameraClearFlags.SolidColor, Color.white, context.View, context.Projection, 0);
+            SetupCamera(TextureHandles.Of(mask), new Rect(0, 0, width, height), CameraClearFlags.SolidColor, Color.white, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View));
             GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(depth));
             GfxStream.GlobalTexture("_ShadowMapTexture", shadowTarget);
             GfxStream.GlobalArray("unity_WorldToShadow", 16, worldToShadow);
