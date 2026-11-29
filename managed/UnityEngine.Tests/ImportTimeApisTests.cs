@@ -11,6 +11,7 @@ namespace UnityEngine.Tests
     /// now does what Unity's own C# does (ArrayUtility, Undo.selectionUndoRedoPerformed,
     /// ShaderUtil.RegisterShader) or what a project without an inspector window gets.
     /// </summary>
+    [Collection("Frames")]
     public sealed class ImportTimeApisTests : IDisposable
     {
         readonly ILogHandler m_Handler = Debug.unityLogger.logHandler;
@@ -112,20 +113,32 @@ namespace UnityEngine.Tests
         [Fact]
         public void PresetSettingsWithDefaultPresetsSayTheyAreNotApplied()
         {
+            using var measured = TestRelease.Pin(TestRelease.Measured);
             Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
             UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings("m_DefaultPresets: {}"))[0].Body);
             Assert.Empty(m_Logs.Lines);
-            // The layouts projects of this release hold: serializedVersion 2's, and the one before.
-            foreach (var presets in new[]
+            const string v2 = "m_DefaultPresets:\n  - first:\n      m_NativeTypeID: 1006\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    second:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}\n      m_Filter: \n      m_Disabled: 0";
+            const string v1 = "m_DefaultList:\n  - type:\n      m_NativeTypeID: 108\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    defaultPresets:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}";
+
+            // Measured release: v2 m_DefaultPresets are applied silently; legacy v1 m_DefaultList keeps its notice.
+            Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
+            UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(v2))[0].Body);
+            Assert.Empty(m_Logs.Lines);
+
+            Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
+            UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(v1))[0].Body);
+            Assert.Equal(new[] { "Warning: Unbound: PresetManager default presets are not applied to new imports or objects yet" }, m_Logs.Lines);
+
+            // Unmeasured release: both v2 and v1 report loudly.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
             {
-                "m_DefaultPresets:\n  - first:\n      m_NativeTypeID: 1006\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    second:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}\n      m_Filter: \n      m_Disabled: 0",
-                "m_DefaultList:\n  - type:\n      m_NativeTypeID: 108\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    defaultPresets:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}",
-            })
-            {
-                m_Logs.Lines.Clear();
-                Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
-                UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(presets))[0].Body);
-                Assert.Equal(new[] { "Warning: Unbound: PresetManager default presets are not applied to new imports or objects yet" }, m_Logs.Lines);
+                foreach (var presets in new[] { v2, v1 })
+                {
+                    m_Logs.Lines.Clear();
+                    Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
+                    UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(presets))[0].Body);
+                    Assert.Equal(new[] { "Warning: Unbound: PresetManager default presets are not applied to new imports or objects yet" }, m_Logs.Lines);
+                }
             }
             Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
         }

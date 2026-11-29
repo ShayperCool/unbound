@@ -9,6 +9,7 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    [Collection("Frames")]
     public class PresetsTests
     {
         sealed class PresetScript : MonoBehaviour
@@ -44,8 +45,21 @@ namespace UnityEngine.Tests
 
         sealed class SampleScriptedImporter : ScriptedImporter
         {
+            public int scale = 2;
+            public string tag = "initial";
             public override void OnImportAsset(AssetImportContext ctx) { }
         }
+
+        sealed class AwakeOrderScript : MonoBehaviour
+        {
+            public int count = 3;
+            public string label = "initial";
+            [NonSerialized] public string AwakeSnapshot = "not-awoken";
+            void Awake() => AwakeSnapshot = $"{count}|{label}";
+        }
+
+        [RequireComponent(typeof(BoxCollider))]
+        sealed class RequireBoxScript : MonoBehaviour { }
 
         [ExcludeFromPreset]
         sealed class ExcludedScript : MonoBehaviour { }
@@ -258,7 +272,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void UnmappedTypesUnserializedLeafFieldsCoupledPresetsAndCompoundFiltersReportLoudly()
+        public void UnmappedTypesUnserializedLeafFieldsCoupledPresetsAndUnsupportedFiltersReportLoudly()
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
             var clip = new AnimationClip();
@@ -268,30 +282,29 @@ namespace UnityEngine.Tests
             var curveScript = curveGo.AddComponent<CurveScript>();
             var managedRefGo = new GameObject("ManagedRef");
             var managedRefScript = managedRefGo.AddComponent<ManagedRefScript>();
-            var texImporter = (TextureImporter)AssetImporter.FromMeta(
-                "Assets/T.png",
+            var audioImporter = (AudioImporter)AssetImporter.FromMeta(
+                "Assets/A.wav",
                 "0123456789abcdef0123456789abcdef",
-                "TextureImporter",
-                TestYaml.DocumentBody("TextureImporter:\n  externalObjects: {}\n  serializedVersion: 13\n  userData: \n"));
+                "AudioImporter",
+                TestYaml.DocumentBody("AudioImporter:\n  externalObjects: {}\n  serializedVersion: 6\n  userData: \n"));
             var shader = Shader.Create("PresetsTests/Variant", 2000);
             var parentMat = new Material(shader);
             var variantMat = new Material(shader) { parent = parentMat };
-            var data = ScriptableObject.CreateInstance<PresetData>();
             Preset clipPreset = null, rectPreset = null, curvePreset = null, managedRefPreset = null;
-            Preset texPreset = null, variantPreset = null, coupledPreset = null;
+            Preset audioPreset = null, variantPreset = null, coupledPreset = null;
             string clipMember = "UnityEditor.Presets.Preset (serialized properties of UnityEngine.AnimationClip)";
             string rectMember = "UnityEditor.Presets.Preset (serialized properties of UnityEngine.RectTransform)";
-            string texCaptureMember = "UnityEditor.Presets.Preset (serialized properties of UnityEditor.TextureImporter)";
-            string texApplyMember = "UnityEditor.Presets.Preset.ApplyTo (serialized properties of UnityEditor.TextureImporter)";
+            string audioCaptureMember = "UnityEditor.Presets.Preset (serialized properties of UnityEditor.AudioImporter)";
+            string audioApplyMember = "UnityEditor.Presets.Preset.ApplyTo (serialized properties of UnityEditor.AudioImporter)";
             string variantCaptureMember = "UnityEditor.Presets.Preset (serialized properties of UnityEngine.Material (variant))";
             string variantApplyMember = "UnityEditor.Presets.Preset.ApplyTo (serialized properties of UnityEngine.Material (variant))";
             string curveMember = $"UnityEditor.Presets.Preset (property type AnimationCurve on {typeof(CurveScript).FullName}.curve)";
             string managedRefMember = $"UnityEditor.Presets.Preset (property type ManagedReference on {typeof(ManagedRefScript).FullName}.item)";
             string coupledMember = "UnityEditor.Presets.Preset (coupled presets)";
-            string filterMember = "UnityEditor.Presets.Preset.GetDefaultPresetsForObject (a filter other than single-token glob:\"...\" on a component's GameObject name)";
+            string filterMember = Preset.UnsupportedFilterNotice;
             string[] allMembers =
             {
-                clipMember, rectMember, texCaptureMember, texApplyMember,
+                clipMember, rectMember, audioCaptureMember, audioApplyMember,
                 variantCaptureMember, variantApplyMember, curveMember, managedRefMember,
                 coupledMember, filterMember,
             };
@@ -305,11 +318,11 @@ namespace UnityEngine.Tests
                 rectPreset = new Preset(rectGo.GetComponent<RectTransform>());
                 Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(rectMember));
 
-                // .meta-backed TextureImporter (TypeTreeTargets.Of != null) reports loudly on both capture and apply.
-                texPreset = new Preset(texImporter);
-                Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(texCaptureMember));
-                Assert.True(texPreset.ApplyTo(texImporter));
-                Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(texApplyMember));
+                // Unmeasured native importer (AudioImporter) reports loudly on both capture and apply.
+                audioPreset = new Preset(audioImporter);
+                Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(audioCaptureMember));
+                Assert.True(audioPreset.ApplyTo(audioImporter));
+                Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(audioApplyMember));
 
                 // Material variants report loudly on both capture and apply.
                 Assert.True(variantMat.isVariant);
@@ -357,7 +370,7 @@ Preset:
                 // PresetType equality distinguishes null vs empty fallback (matching Unity's PresetType.Equals).
                 Assert.False(default(PresetType).Equals(new PresetType(0, null, "")));
 
-                // Single-token glob matches exact end (\z, not before trailing \n); compound, unquoted, **, ?, and non-component targets report loudly.
+                // Exact end (\z, not before trailing \n); unsupported keywords (t:), unquoted glob:, unclosed quote, and non-default target report loudly.
                 Assert.True(Preset.FilterTakes("glob:\"Rect*\"", rectGo.transform));
                 Assert.False(Preset.FilterTakes("glob:\"Rect\"", newlineGo.transform));
                 Assert.False(Preset.FilterTakes("glob:\"Rect*\" t:Transform", rectGo.transform));
@@ -368,15 +381,15 @@ Preset:
                 Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(filterMember));
                 Stubs.Forget(filterMember);
                 logs.Lines.Clear();
-                Assert.False(Preset.FilterTakes("glob:\"Rect?\"", rectGo.transform));
+                Assert.False(Preset.FilterTakes("\"Rect\"", rectGo.transform));
                 Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(filterMember));
                 Stubs.Forget(filterMember);
                 logs.Lines.Clear();
-                Assert.False(Preset.FilterTakes("glob:\"Rect**\"", rectGo.transform));
+                Assert.False(Preset.FilterTakes("\"Rect", rectGo.transform));
                 Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(filterMember));
                 Stubs.Forget(filterMember);
                 logs.Lines.Clear();
-                Assert.False(Preset.FilterTakes("glob:\"Preset*\"", data));
+                Assert.False(Preset.FilterTakes("glob:\"Mat*\"", parentMat));
                 Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(filterMember));
             }
             finally
@@ -384,20 +397,335 @@ Preset:
                 foreach (var m in allMembers) Stubs.Forget(m);
                 if (coupledPreset != null) Object.DestroyImmediate(coupledPreset);
                 if (variantPreset != null) Object.DestroyImmediate(variantPreset);
-                if (texPreset != null) Object.DestroyImmediate(texPreset);
+                if (audioPreset != null) Object.DestroyImmediate(audioPreset);
                 if (managedRefPreset != null) Object.DestroyImmediate(managedRefPreset);
                 if (curvePreset != null) Object.DestroyImmediate(curvePreset);
                 if (rectPreset != null) Object.DestroyImmediate(rectPreset);
                 if (clipPreset != null) Object.DestroyImmediate(clipPreset);
-                Object.DestroyImmediate(data);
                 Object.DestroyImmediate(variantMat);
                 Object.DestroyImmediate(parentMat);
-                Object.DestroyImmediate(texImporter);
+                Object.DestroyImmediate(audioImporter);
                 Object.DestroyImmediate(managedRefGo);
                 Object.DestroyImmediate(curveGo);
                 Object.DestroyImmediate(newlineGo);
                 Object.DestroyImmediate(rectGo);
                 Object.DestroyImmediate(clip);
+            }
+        }
+
+        [Fact]
+        public void FilterTakesMatchesMeasuredComponentAssetImporterAndScriptableObjectRules()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var hero = new GameObject("HeroUnit");
+            var lower = new GameObject("heroLower");
+            var item1 = new GameObject("Item1");
+            var item12 = new GameObject("Item12");
+            var multi = new GameObject("My Hero Sub Item");
+            var slash = new GameObject("Hero/Slash");
+            var texRoot = (TextureImporter)AssetImporter.FromMeta("Assets/Textures/Hero.png", "11111111111111111111111111111111", "TextureImporter",
+                TestYaml.DocumentBody("TextureImporter:\n  externalObjects: {}\n  serializedVersion: 13\n  userData: \n"));
+            var texSub = (TextureImporter)AssetImporter.FromMeta("Assets/Textures/Sub/Icon.png", "22222222222222222222222222222222", "TextureImporter",
+                TestYaml.DocumentBody("TextureImporter:\n  externalObjects: {}\n  serializedVersion: 13\n  userData: \n"));
+            var texDeep = (TextureImporter)AssetImporter.FromMeta("Assets/Textures/Sub/Deep/Map.png", "33333333333333333333333333333333", "TextureImporter",
+                TestYaml.DocumentBody("TextureImporter:\n  externalObjects: {}\n  serializedVersion: 13\n  userData: \n"));
+            var fpSub = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
+            fpSub.m_AssetPath = "Assets/Filters/Sub/HeroChild.fp";
+            var memSo = ScriptableObject.CreateInstance<PresetData>();
+            memSo.name = "MyMemory";
+            try
+            {
+                // Component filters
+                Assert.True(Preset.FilterTakes("glob:\"Hero*\"", hero.transform));
+                Assert.False(Preset.FilterTakes("glob:\"Hero*\"", lower.transform));
+                Assert.True(Preset.FilterTakes("glob:\"hero*\"", lower.transform));
+                Assert.True(Preset.FilterTakes("glob:\"Item?\"", item1.transform));
+                Assert.False(Preset.FilterTakes("glob:\"Item?\"", item12.transform));
+                Assert.False(Preset.FilterTakes("glob:\"Hero*\"", slash.transform));
+                Assert.True(Preset.FilterTakes("glob:\"Hero**\"", slash.transform));
+                Assert.True(Preset.FilterTakes("Hero", lower.transform));
+                Assert.True(Preset.FilterTakes("Hero Sub", multi.transform));
+                Assert.False(Preset.FilterTakes("Hero Sub", hero.transform));
+
+                // AssetImporter filters (**/ zero-or-more dirs, filename glob without /, literal {}, plain name without dir)
+                Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texRoot));
+                Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texSub));
+                Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/**/*.png\"", texDeep));
+                Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/*.png\"", texRoot));
+                Assert.False(Preset.FilterTakes("glob:\"Assets/Textures/*.png\"", texSub));
+                Assert.True(Preset.FilterTakes("glob:\"Assets/Textures/Sub/**\"", texSub));
+                Assert.True(Preset.FilterTakes("glob:\"*.fp\"", fpSub));
+                Assert.False(Preset.FilterTakes("glob:\"assets/filters/**/*.fp\"", fpSub));
+                Assert.False(Preset.FilterTakes("glob:\"Assets/Filters/**/*.{fp|FP}\"", fpSub));
+                Assert.True(Preset.FilterTakes("glob:\"Assets/Filters/**\" Hero", fpSub));
+                Assert.False(Preset.FilterTakes("Assets/Filters/Sub", fpSub));
+
+                // In-memory ScriptableObject matches name glob/word, fails path glob
+                Assert.True(Preset.FilterTakes("glob:\"My*\"", memSo));
+                Assert.True(Preset.FilterTakes("my", memSo));
+                Assert.False(Preset.FilterTakes("glob:\"Assets/Data/**\"", memSo));
+            }
+            finally
+            {
+                Object.DestroyImmediate(memSo);
+                Object.DestroyImmediate(fpSub);
+                Object.DestroyImmediate(texDeep);
+                Object.DestroyImmediate(texSub);
+                Object.DestroyImmediate(texRoot);
+                Object.DestroyImmediate(slash);
+                Object.DestroyImmediate(multi);
+                Object.DestroyImmediate(item12);
+                Object.DestroyImmediate(item1);
+                Object.DestroyImmediate(lower);
+                Object.DestroyImmediate(hero);
+            }
+        }
+
+        [Fact]
+        public void PresetTypeResolvesAssemblyQualifiedManagedFallback()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var go = new GameObject("Fallback");
+            var script = go.AddComponent<PresetScript>();
+            try
+            {
+                var fromObj = new PresetType(script);
+                var fromFallback = new PresetType(114, null, $"{typeof(PresetScript).Assembly.GetName().Name}::{typeof(PresetScript).FullName}");
+                Assert.Equal(fromObj, fromFallback);
+                Assert.True(fromFallback.IsValid());
+                Assert.True(fromFallback.IsValidDefault());
+                Assert.Equal(typeof(PresetScript).FullName, fromFallback.GetManagedTypeName());
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void ObjectFactoryAppliesDefaultsBeforeAwakeAndComponentWasAddedWhileRuntimeAndUnmeasuredDoNot()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var srcGo = new GameObject("Src");
+            srcGo.transform.localPosition = new Vector3(1, 2, 3);
+            var srcBox = srcGo.AddComponent<BoxCollider>();
+            srcBox.size = new Vector3(4, 5, 6);
+            srcBox.isTrigger = true;
+            var srcBeh = srcGo.AddComponent<AwakeOrderScript>();
+            srcBeh.count = 10;
+            srcBeh.label = "base";
+            var srcSo = ScriptableObject.CreateInstance<PresetData>();
+            srcSo.value = 11;
+
+            var tPreset = new Preset(srcGo.transform);
+            var boxBase = new Preset(srcBox);
+            srcBox.size = new Vector3(9, 8, 7);
+            srcBox.isTrigger = false;
+            var boxOverlay = new Preset(srcBox) { excludedProperties = new[] { "m_IsTrigger" } };
+            srcBox.size = new Vector3(99, 99, 99);
+            var boxDisabled = new Preset(srcBox);
+            var behBase = new Preset(srcBeh);
+            srcBeh.count = 99;
+            srcBeh.label = "overlay";
+            var behOverlay = new Preset(srcBeh) { excludedProperties = new[] { "count" } };
+            var soPreset = new Preset(srcSo);
+
+            var defaults = new List<(PresetType, List<DefaultPreset>)>
+            {
+                (new PresetType(srcGo.transform), new List<DefaultPreset> { new DefaultPreset("glob:\"Hero*\"", tPreset, true) }),
+                (new PresetType(srcBox), new List<DefaultPreset>
+                {
+                    new DefaultPreset("", boxBase, true),
+                    new DefaultPreset("", boxOverlay, true),
+                    new DefaultPreset("", boxDisabled, false),
+                }),
+                (new PresetType(srcBeh), new List<DefaultPreset>
+                {
+                    new DefaultPreset("", behBase, true),
+                    new DefaultPreset("glob:\"Hero*\"", behOverlay, true),
+                }),
+                (new PresetType(srcSo), new List<DefaultPreset> { new DefaultPreset("", soPreset, true) }),
+            };
+
+            var events = new List<string>();
+            Action<Component> onAdded = c =>
+            {
+                if (c is BoxCollider b) events.Add($"Box:{b.size}:{b.isTrigger}");
+                else if (c is AwakeOrderScript a) events.Add($"Beh:{a.count}|{a.label}|awake={a.AwakeSnapshot}");
+            };
+
+            var cleanup = new List<Object>();
+            bool prevPlay = EditorSession.IsPlaying;
+            ObjectFactory.componentWasAdded += onAdded;
+            try
+            {
+                EditorSession.IsPlaying = true;
+                using var scope = Preset.DefaultsForTests(defaults);
+
+                // CreateGameObject applies defaults before componentWasAdded and before Awake.
+                var hero = ObjectFactory.CreateGameObject("HeroRoot", typeof(BoxCollider), typeof(AwakeOrderScript));
+                cleanup.Add(hero);
+                Assert.Equal(new Vector3(1, 2, 3), hero.transform.localPosition);
+                Assert.Equal(new Vector3(9, 8, 7), hero.GetComponent<BoxCollider>().size);
+                Assert.True(hero.GetComponent<BoxCollider>().isTrigger);
+                var heroBeh = hero.GetComponent<AwakeOrderScript>();
+                Assert.Equal((10, "overlay", "10|overlay"), (heroBeh.count, heroBeh.label, heroBeh.AwakeSnapshot));
+                Assert.Contains("Beh:10|overlay|awake=not-awoken", events);
+
+                // AddComponent on already-active GameObject applies defaults BEFORE Awake, then componentWasAdded.
+                events.Clear();
+                var activeHost = new GameObject("HeroActive");
+                cleanup.Add(activeHost);
+                var activeBeh = ObjectFactory.AddComponent<AwakeOrderScript>(activeHost);
+                Assert.Equal((10, "overlay", "10|overlay"), (activeBeh.count, activeBeh.label, activeBeh.AwakeSnapshot));
+                Assert.Equal(new[] { "Beh:10|overlay|awake=10|overlay" }, events);
+
+                // RequireComponent dependency also receives defaults before componentWasAdded.
+                events.Clear();
+                var reqHost = new GameObject("HeroReq");
+                cleanup.Add(reqHost);
+                ObjectFactory.AddComponent<RequireBoxScript>(reqHost);
+                Assert.Equal(new Vector3(9, 8, 7), reqHost.GetComponent<BoxCollider>().size);
+                Assert.True(reqHost.GetComponent<BoxCollider>().isTrigger);
+                Assert.Contains("Box:(9.00, 8.00, 7.00):True", events);
+
+                // CreateInstance<ScriptableObject> applies defaults.
+                var factorySo = ObjectFactory.CreateInstance<PresetData>();
+                cleanup.Add(factorySo);
+                Assert.Equal(11, factorySo.value);
+
+                // Runtime APIs do NOT apply defaults.
+                var rtGo = new GameObject("HeroRuntime");
+                cleanup.Add(rtGo);
+                var rtBox = rtGo.AddComponent<BoxCollider>();
+                var rtBeh = rtGo.AddComponent<AwakeOrderScript>();
+                var rtSo = ScriptableObject.CreateInstance<PresetData>();
+                cleanup.Add(rtSo);
+                Assert.Equal(Vector3.zero, rtGo.transform.localPosition);
+                Assert.Equal(Vector3.one, rtBox.size);
+                Assert.False(rtBox.isTrigger);
+                Assert.Equal((3, "initial", "3|initial"), (rtBeh.count, rtBeh.label, rtBeh.AwakeSnapshot));
+                Assert.Equal(4, rtSo.value);
+
+                // Unmeasured release does NOT apply defaults through ObjectFactory.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var unmeasuredGo = ObjectFactory.CreateGameObject("HeroUnmeasured", typeof(BoxCollider));
+                    cleanup.Add(unmeasuredGo);
+                    Assert.Equal(Vector3.zero, unmeasuredGo.transform.localPosition);
+                    Assert.Equal(Vector3.one, unmeasuredGo.GetComponent<BoxCollider>().size);
+                    Assert.False(unmeasuredGo.GetComponent<BoxCollider>().isTrigger);
+                }
+            }
+            finally
+            {
+                EditorSession.IsPlaying = prevPlay;
+                ObjectFactory.componentWasAdded -= onAdded;
+                foreach (var o in cleanup) Object.DestroyImmediate(o);
+                Object.DestroyImmediate(soPreset);
+                Object.DestroyImmediate(behOverlay);
+                Object.DestroyImmediate(behBase);
+                Object.DestroyImmediate(boxDisabled);
+                Object.DestroyImmediate(boxOverlay);
+                Object.DestroyImmediate(boxBase);
+                Object.DestroyImmediate(tPreset);
+                Object.DestroyImmediate(srcSo);
+                Object.DestroyImmediate(srcGo);
+            }
+        }
+
+        [Fact]
+        public void PresetManagerPostProcessorAppliesTextureAndScriptedImporterDefaultsOnlyWhenImportSettingsMissing()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var texSrc = (TextureImporter)AssetImporter.FromMeta(
+                "Assets/Textures/Src.png", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "TextureImporter",
+                TestYaml.DocumentBody("TextureImporter:\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 0\n  isReadable: 1\n  spritePixelsToUnits: 32\n  textureSettings:\n    filterMode: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"));
+            var texDst = (TextureImporter)AssetImporter.FromMeta(
+                "Assets/Textures/Fresh.png", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "TextureImporter",
+                TestYaml.DocumentBody("TextureImporter:\n  externalObjects: {}\n  serializedVersion: 13\n  mipmaps:\n    enableMipMap: 1\n  isReadable: 0\n  spritePixelsToUnits: 100\n  textureSettings:\n    filterMode: 1\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"));
+            var scriptedSrc = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
+            scriptedSrc.scale = 10;
+            scriptedSrc.tag = "tuned";
+            var scriptedDst = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
+            scriptedDst.m_AssetPath = "Assets/Tunes/Fresh.dp";
+
+            Preset texPreset = null, scriptedPreset = null;
+            try
+            {
+                using var logs = new LogCapture();
+                texPreset = new Preset(texSrc);
+                scriptedPreset = new Preset(scriptedSrc);
+                Assert.DoesNotContain(logs.Lines, line => line.Contains("not implemented"));
+
+                var defaults = new List<(PresetType, List<DefaultPreset>)>
+                {
+                    (new PresetType(texSrc), new List<DefaultPreset> { new DefaultPreset("glob:\"Assets/Textures/**/*.png\"", texPreset, true) }),
+                    (new PresetType(scriptedSrc), new List<DefaultPreset> { new DefaultPreset("glob:\"Assets/Tunes/*.dp\"", scriptedPreset, true) }),
+                };
+                using var scope = Preset.DefaultsForTests(defaults);
+
+                var pp = new PresetManagerPostProcessor();
+                Assert.Equal(-1000, pp.GetPostprocessOrder());
+
+                // importSettingsMissing == false: does nothing.
+                pp.m_AssetImporter = texDst;
+                pp.OnPreprocessAsset();
+                Assert.False(texDst.isReadable);
+                Assert.True(texDst.mipmapEnabled);
+
+                pp.m_AssetImporter = scriptedDst;
+                pp.OnPreprocessAsset();
+                Assert.Equal((2, "initial"), (scriptedDst.scale, scriptedDst.tag));
+
+                // importSettingsMissing == true: applies defaults cleanly without NotImplemented notices.
+                texDst.m_ImportSettingsMissing = true;
+                pp.m_AssetImporter = texDst;
+                pp.OnPreprocessAsset();
+                texDst.m_ImportSettingsMissing = false;
+                Assert.True(texDst.isReadable);
+                Assert.False(texDst.mipmapEnabled);
+                Assert.Equal(FilterMode.Trilinear, texDst.filterMode);
+                Assert.Equal(32f, texDst.spritePixelsPerUnit);
+
+                scriptedDst.m_ImportSettingsMissing = true;
+                pp.m_AssetImporter = scriptedDst;
+                pp.OnPreprocessAsset();
+                scriptedDst.m_ImportSettingsMissing = false;
+                Assert.Equal((10, "tuned"), (scriptedDst.scale, scriptedDst.tag));
+                Assert.DoesNotContain(logs.Lines, line => line.Contains("not implemented") || line.Contains("skipped"));
+
+                // Unmeasured release does NOT apply importer defaults even when importSettingsMissing is true.
+                var unmeasuredScripted = (SampleScriptedImporter)ObjectConstruction.CreateWithBacking(typeof(SampleScriptedImporter));
+                unmeasuredScripted.m_AssetPath = "Assets/Tunes/Fresh.dp";
+                try
+                {
+                    using (TestRelease.Pin(TestRelease.Unmeasured))
+                    {
+                        unmeasuredScripted.m_ImportSettingsMissing = true;
+                        pp.m_AssetImporter = unmeasuredScripted;
+                        pp.OnPreprocessAsset();
+                        unmeasuredScripted.m_ImportSettingsMissing = false;
+                    }
+                    Assert.Equal((2, "initial"), (unmeasuredScripted.scale, unmeasuredScripted.tag));
+                }
+                finally { Object.DestroyImmediate(unmeasuredScripted); }
+
+                // Startup script/assembly assets are excluded from startup new-meta preprocessing.
+                Assert.True(AssetPostprocessing.IsStartupScriptAsset("Assets/Editor/Foo.cs", "script"));
+                Assert.True(AssetPostprocessing.IsStartupScriptAsset("Assets/Editor/Foo.asmdef", "text"));
+                Assert.True(AssetPostprocessing.IsStartupScriptAsset("Assets/Editor/Foo.asmref", "text"));
+                Assert.False(AssetPostprocessing.IsStartupScriptAsset("Assets/Textures/Fresh.png", "texture"));
+                Assert.False(AssetPostprocessing.IsStartupScriptAsset("Assets/Tunes/Fresh.dp", "other"));
+            }
+            finally
+            {
+                if (scriptedPreset != null) Object.DestroyImmediate(scriptedPreset);
+                if (texPreset != null) Object.DestroyImmediate(texPreset);
+                Object.DestroyImmediate(scriptedDst);
+                Object.DestroyImmediate(scriptedSrc);
+                Object.DestroyImmediate(texDst);
+                Object.DestroyImmediate(texSrc);
             }
         }
 
