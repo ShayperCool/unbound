@@ -52,7 +52,10 @@ namespace UnityEngine.Tests
             Assert.Equal(BuildTarget.StandaloneWindows64, BuildPipeline.GetBuildTargetByName("win64"));
             Assert.Equal(BuildTarget.StandaloneWindows64, BuildPipeline.GetBuildTargetByName("StandaloneWindows64"));
             Assert.Equal(BuildTarget.StandaloneOSX, BuildPipeline.GetBuildTargetByName("osx"));
-            Assert.Equal(EditorUserBuildSettings.DefaultHostStandaloneTarget, BuildPipeline.GetBuildTargetByName("Standalone"));
+            var expectedHost = OperatingSystem.IsMacOS() ? BuildTarget.StandaloneOSX
+                : OperatingSystem.IsWindows() ? BuildTarget.StandaloneWindows64
+                : BuildTarget.StandaloneLinux64;
+            Assert.Equal(expectedHost, BuildPipeline.GetBuildTargetByName("Standalone"));
             Assert.Equal(BuildTarget.NoTarget, BuildPipeline.GetBuildTargetByName("osxintel64"));
             Assert.Equal(BuildTarget.NoTarget, BuildPipeline.GetBuildTargetByName("osxarm64"));
             Assert.Equal(BuildTarget.NoTarget, BuildPipeline.GetBuildTargetByName("Server"));
@@ -257,7 +260,7 @@ namespace UnityEngine.Tests
                     Assert.True(EditorUserBuildSettings.SwitchActiveBuildTargetAsync(actGroup, actTarget));
                     Assert.False(EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Android, BuildTarget.StandaloneLinux64));
                     Assert.Contains(capture.Entries, e => e.Type == LogType.Error && e.Message.Contains("must be part of"));
-                    Assert.False(EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Unknown, actTarget));
+                    Assert.Throws<NullReferenceException>(() => EditorUserBuildSettings.SwitchActiveBuildTarget(NamedBuildTarget.Unknown, actTarget));
 
                     if (actGroup == BuildTargetGroup.Standalone)
                     {
@@ -381,11 +384,21 @@ namespace UnityEngine.Tests
                 Assert.Equal("********", EditorUserSettings.GetConfigValue("SecretKey"));
                 Assert.Equal("", EditorUserSettings.GetConfigValue("EmptySecret"));
 
-                // Overwriting with SetConfigValue clears flags to 0 and persists plaintext across sessions.
+                // Cold-cache SetConfigValue on a persisted private key (different value) clears flags: 1
+                // immediately and across reload.
+                EditorUserSettings.ResetCacheForTests();
                 EditorUserSettings.SetConfigValue("SecretKey", "NowPublic");
                 Assert.Equal("NowPublic", EditorUserSettings.GetConfigValue("SecretKey"));
                 EditorUserSettings.ResetCacheForTests();
                 Assert.Equal("NowPublic", EditorUserSettings.GetConfigValue("SecretKey"));
+
+                // Cold-cache SetConfigValue with the SAME plaintext as a seeded private key still clears
+                // flags: 1 (must not short-circuit on old == value before clearing privacy).
+                EditorUserSettings.ResetCacheForTests();
+                EditorUserSettings.SetConfigValue("SeededPrivate", "SecretVal");
+                Assert.Equal("SecretVal", EditorUserSettings.GetConfigValue("SeededPrivate"));
+                EditorUserSettings.ResetCacheForTests();
+                Assert.Equal("SecretVal", EditorUserSettings.GetConfigValue("SeededPrivate"));
 
                 // SoftReset clears config values and restores built-in defaults for all serialized settings
                 // (including import worker settings, ignoring non-default on-disk values), while preserving

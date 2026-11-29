@@ -122,8 +122,9 @@ namespace UnityEditor
         {
             if (name == null) throw new ArgumentNullException(nameof(name));
             value ??= "";
+            var values = Values;
             bool wasPrivate = s_PrivateKeys.Remove(name);
-            if (!wasPrivate && Values.TryGetValue(name, out var old) && old == value) return;
+            if (!wasPrivate && values.TryGetValue(name, out var old) && old == value) return;
             s_Values[name] = value;
             s_Own[name] = value;
             try

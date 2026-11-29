@@ -5,6 +5,7 @@
   "summary": "editoruserbuildsettings: [0-9]+/[0-9]+ values match.*",
   "engine_paths": [
     "managed/UnityEngine/Editor/AssetDatabaseQueries.cs",
+    "managed/UnityEngine/Editor/BuildPlatforms.cs",
     "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
     "managed/UnityEngine/Editor/EditorPrefs.cs",
     "managed/UnityEngine/Editor/EditorUserBuildSettingsEnums.cs",
