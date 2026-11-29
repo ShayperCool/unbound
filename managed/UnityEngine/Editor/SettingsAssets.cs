@@ -413,11 +413,17 @@ namespace Unbound.Runtime
             var layers = body.Get("layers");
             if (!Compat.TagManagerScalarLayoutMeasured || !IsUnparsedLayerList(layers))
                 TagManager.SetProjectLayers(LayerStrings(layers));
-            var sorting = body.Get("m_SortingLayers")?.Seq().ToList();
+            var sortingNode = body.Get("m_SortingLayers");
+            var sorting = sortingNode?.Seq().ToList();
             if (sorting != null && sorting.Count > 0)
             {
                 SortingLayer.s_Layers.Clear();
                 foreach (var l in sorting) SortingLayer.s_Layers.Add((l.Str("name"), unchecked((int)(uint)l.Long("uniqueID"))));
+            }
+            else if (Compat.TagManagerScalarLayoutMeasured && !IsUnparsedLayerList(sortingNode))
+            {
+                SortingLayer.s_Layers.Clear();
+                SortingLayer.s_Layers.Add(("Default", 0));
             }
             var rendering = RenderingLayerNames(body.Get("m_RenderingLayers"));
             if (rendering != null && rendering.Length > 0) RenderingLayerMask.s_Names = rendering;
@@ -448,6 +454,14 @@ namespace Unbound.Runtime
         {
             var names = RenderingLayerNames(value?.ToNode());
             return names == null ? value : SerializeTagManagerNames(names, value);
+        }
+
+        internal static YText SortingLayerProperty(YText value)
+        {
+            if (value != null && (value.Kind != YKind.Seq || value.Items.Count != 0)) return value;
+            var layers = YText.Seq();
+            layers.Items.Add(SerializeSortingLayer("Default", 0, false));
+            return layers;
         }
 
         static void ApplyPlayer(YNode body)
@@ -730,6 +744,7 @@ namespace Unbound.Runtime
                 {
                     if (s.Name == "layers") value = SettingsAssets.OrdinaryLayerProperty(value);
                     else if (s.Name == "m_RenderingLayers") value = SettingsAssets.RenderingLayerProperty(value);
+                    else if (s.Name == "m_SortingLayers") value = SettingsAssets.SortingLayerProperty(value);
                 }
                 Add(root, Build(root, s, value, -1));
             }
