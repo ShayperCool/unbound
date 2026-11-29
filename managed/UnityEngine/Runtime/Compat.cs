@@ -58,9 +58,12 @@ namespace Unbound.Runtime
 
         // AnimationUtility.GetCurveBindings order for clips without m_EditorCurves (non-Transform
         // float curves in insertion/file order, then Transform rotation, Euler, position, scale
-        // vector curves by kind and path order) and AnimationClip.hasGenericRootTransform requiring
-        // a compiled clip (false after SetCurve alone until loaded or compiled by AnimationUtility),
-        // measured on 6000.0.71f1 (tests/projects/scenesave clip-assets, native-saves).
+        // vector curves by kind and path order), AnimationClip.hasGenericRootTransform requiring
+        // a compiled clip (false after SetCurve alone until loaded, played, or compiled by
+        // AnimationUtility), serialized m_HasGenericRootTransform (AnimationClipFiles.GenericRoot)
+        // updated on compile / kept across SetCurve / cleared by ClearCurves, and curve edits
+        // resetting stored start/stop ranges (m_HasRange), measured on 6000.0.71f1
+        // (tests/projects/scenesave clip-assets, native-saves; tests/projects/animclipsaves).
         internal static bool ClipBindingsAndGenericRootMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>A Single sprite's first import: the Editor gives a sprite without an ID its ID

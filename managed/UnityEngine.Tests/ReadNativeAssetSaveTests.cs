@@ -206,9 +206,15 @@ namespace UnityEngine.Tests
                 Assert.Null(Rewrite(motionFloatText, o => o));
                 Assert.Null(Rewrite(compressedRotText, o => o));
                 Assert.Null(Rewrite(eulerEditorText, o => o));
-                // ClearCurves clears curve-only loaded unwritable reasons (compressed rotation / Euler editor) but keeps clip-level flags refused.
-                Assert.NotNull(Rewrite(compressedRotText, o => { ((AnimationClip)o).ClearCurves(); return o; }));
-                Assert.NotNull(Rewrite(eulerEditorText, o => { ((AnimationClip)o).ClearCurves(); return o; }));
+                // ClearCurves clears curve-only loaded unwritable reasons (compressed rotation / Euler editor) and rewrites those sections to [], while keeping clip-level flags refused.
+                var clearedCompressedRot = Rewrite(compressedRotText, o => { ((AnimationClip)o).ClearCurves(); return o; });
+                Assert.NotNull(clearedCompressedRot);
+                Assert.Contains("  m_CompressedRotationCurves: []\n", clearedCompressedRot);
+                Assert.DoesNotContain("  - m_Path: \n", clearedCompressedRot);
+                var clearedEulerEditor = Rewrite(eulerEditorText, o => { ((AnimationClip)o).ClearCurves(); return o; });
+                Assert.NotNull(clearedEulerEditor);
+                Assert.Contains("  m_EulerEditorCurves: []\n", clearedEulerEditor);
+                Assert.DoesNotContain("  m_EulerEditorCurves:\n  - serializedVersion: 2\n", clearedEulerEditor);
                 Assert.Null(Rewrite(compressedText, o => { ((AnimationClip)o).ClearCurves(); return o; }));
                 Assert.Null(Rewrite(motionFloatText, o => { ((AnimationClip)o).ClearCurves(); return o; }));
                 // Unmodeled m_UseHighQualityCurve: 0 is preserved on in-place save.
@@ -253,6 +259,58 @@ namespace UnityEngine.Tests
                 Assert.Contains("time: 2\n", posSection);
                 Assert.DoesNotContain("time: 1\n", posSection);
                 Assert.Contains("    m_StopTime: 2\n", editorSetEditorCurveSaved);
+
+                // Multi-authored Transform m_EditorCurves (x: 0..1, z: 0..2 merged at {0,1,2}): shortening or deleting z
+                // replaces stale Flags==0 merged x with its authored m_EditorCurves copy so no phantom t=2 key remains.
+                var multiSource = new AnimationClip();
+                try
+                {
+                    AnimationUtility.SetEditorCurve(multiSource, EditorCurveBinding.FloatCurve("Child", typeof(Transform), "m_LocalPosition.x"), AnimationCurve.Linear(0f, 0f, 1f, 2f));
+                    AnimationUtility.SetEditorCurve(multiSource, EditorCurveBinding.FloatCurve("Child", typeof(Transform), "m_LocalPosition.z"), AnimationCurve.Linear(0f, 0f, 2f, 4f));
+                    var multiYaml = UnityYamlWriter.Write(new Object[] { multiSource }, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [multiSource] = 7400000 });
+                    var shortened = Rewrite(multiYaml, o =>
+                    {
+                        AnimationUtility.SetEditorCurve((AnimationClip)o, EditorCurveBinding.FloatCurve("Child", typeof(Transform), "m_LocalPosition.z"), AnimationCurve.Linear(0f, 0f, 0.5f, 1f));
+                        return o;
+                    });
+                    Assert.NotNull(shortened);
+                    var shortPos = shortened.Substring(shortened.IndexOf("  m_PositionCurves:", StringComparison.Ordinal),
+                        shortened.IndexOf("  m_ScaleCurves:", StringComparison.Ordinal) - shortened.IndexOf("  m_PositionCurves:", StringComparison.Ordinal));
+                    Assert.Contains("time: 0\n", shortPos);
+                    Assert.Contains("time: 0.5\n", shortPos);
+                    Assert.Contains("time: 1\n", shortPos);
+                    Assert.DoesNotContain("time: 2\n", shortPos);
+                    Assert.Contains("    m_StopTime: 1\n", shortened);
+
+                    var deletedZ = Rewrite(multiYaml, o =>
+                    {
+                        AnimationUtility.SetEditorCurve((AnimationClip)o, EditorCurveBinding.FloatCurve("Child", typeof(Transform), "m_LocalPosition.z"), null);
+                        return o;
+                    });
+                    Assert.NotNull(deletedZ);
+                    var delPos = deletedZ.Substring(deletedZ.IndexOf("  m_PositionCurves:", StringComparison.Ordinal),
+                        deletedZ.IndexOf("  m_ScaleCurves:", StringComparison.Ordinal) - deletedZ.IndexOf("  m_PositionCurves:", StringComparison.Ordinal));
+                    Assert.Contains("time: 0\n", delPos);
+                    Assert.Contains("time: 1\n", delPos);
+                    Assert.DoesNotContain("time: 2\n", delPos);
+                    Assert.Contains("    m_StopTime: 1\n", deletedZ);
+                }
+                finally { Object.DestroyImmediate(multiSource); }
+
+                // Loaded clip with m_EulerCurves (EulerStart on .x) followed by m_PositionCurves: editing .y clears EulerStart
+                // so adjacent curves in m_Curves are never treated as Euler y/z channels.
+                var eulerClip = new AnimationClip();
+                try
+                {
+                    AnimationUtility.SetEditorCurve(eulerClip, EditorCurveBinding.FloatCurve("", typeof(Transform), "localEulerAnglesRaw.x"), AnimationCurve.Linear(0f, 0f, 1f, 45f));
+                    AnimationUtility.SetEditorCurve(eulerClip, EditorCurveBinding.FloatCurve("Child", typeof(Transform), "m_LocalPosition.x"), AnimationCurve.Linear(0f, 0f, 1f, 3f));
+                    var eulerYaml = UnityYamlWriter.Write(new Object[] { eulerClip }, new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [eulerClip] = 7400000 });
+                    ClipReader.Read(clip, TestYaml.DocumentBody(eulerYaml), new NullResolver());
+                    Assert.Contains(clip.m_Curves, c => c.EulerStart);
+                    AnimationUtility.SetEditorCurve(clip, EditorCurveBinding.FloatCurve("", typeof(Transform), "localEulerAnglesRaw.y"), AnimationCurve.Linear(0f, 0f, 2f, 90f));
+                    Assert.DoesNotContain(clip.m_Curves, c => c.EulerStart);
+                }
+                finally { Object.DestroyImmediate(eulerClip); }
 
                 // Range updates on loaded clips with non-zero startTime / zero stopTime are gated on Compat.
                 var addStartText = File.ReadAllText(Path.Combine(Repo(), "tests", "projects", "animatoradditive", "Assets", "Resources", "AddStart.anim"));
@@ -373,11 +431,22 @@ namespace UnityEngine.Tests
                 checkedFiles++;
                 if (written == null) { m_Output.WriteLine("kept as read: " + file); continue; }
                 var normalized = text.Replace("\r\n", "\n");
-                // Loading and re-saving an uncompiled SetCurve-created clip with root position/rotation curves
-                // updates m_HasGenericRootTransform from 0 to 1, matching Unity 6000.0.71f1 (native-saves Move.anim).
-                bool expectedClipRootUpgrade = text.Contains("--- !u!74 &")
+                // Loading and re-saving an uncompiled non-legacy SetCurve-created clip with root
+                // position/rotation/Euler curves updates m_HasGenericRootTransform from 0 to 1,
+                // matching Unity 6000.0.71f1 (native-saves Move.anim).
+                bool expectedClipRootUpgrade = false;
+                if (text.Contains("--- !u!74 &") && !normalized.Contains("  m_Legacy: 1\n")
                     && normalized.Contains("  m_HasGenericRootTransform: 0\n")
-                    && written == normalized.Replace("  m_HasGenericRootTransform: 0\n", "  m_HasGenericRootTransform: 1\n");
+                    && written == normalized.Replace("  m_HasGenericRootTransform: 0\n", "  m_HasGenericRootTransform: 1\n"))
+                {
+                    var probeClip = new AnimationClip();
+                    try
+                    {
+                        Read(probeClip, normalized);
+                        expectedClipRootUpgrade = probeClip.HasRootTransformCurves();
+                    }
+                    finally { Object.DestroyImmediate(probeClip); }
+                }
                 if (written != normalized && !expectedClipRootUpgrade && !(relative == SNormMinimumMesh && written == text.Replace(SNormMinimum, SNormMinimumWritten)))
                 {
                     var a = text.Replace("\r\n", "\n").Split('\n');
