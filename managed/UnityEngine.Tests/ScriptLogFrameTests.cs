@@ -3,6 +3,8 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using Microsoft.CodeAnalysis;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -49,18 +51,142 @@ namespace UnityEngine.Tests
             }
         }
 
+        static readonly Lazy<Assembly> s_ScriptProbeAssembly = new Lazy<Assembly>(CompileScriptProbeAssembly);
+
+        static Assembly CompileScriptProbeAssembly()
+        {
+            const string Source = @"
+using System;
+using System.Globalization;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+public static class ScriptLogFrameProbe
+{
+    const string Marker = ""full log frame control"";
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void RunDirect() => WriteOuter(HandlerLeaf);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void RunReflected()
+    {
+        var leaf = typeof(ScriptLogFrameProbe).GetMethod(nameof(HandlerLeaf), BindingFlags.Static | BindingFlags.NonPublic);
+        WriteOuter(() => leaf.Invoke(null, null));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void RunViaEngineSendMessage()
+    {
+        var go = new GameObject(""SendMessageLogProbe"");
+        try
+        {
+            go.AddComponent<LoggingMessageReceiver>();
+            go.SendMessage(nameof(LoggingMessageReceiver.OnProbeMessage));
+        }
+        finally
+        {
+            Object.DestroyImmediate(go);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void RunViaEngineCreateInstance()
+    {
+        var so = ScriptableObject.CreateInstance<LoggingScriptableObject>();
+        try
+        {
+            _ = so.name;
+        }
+        finally
+        {
+            Object.DestroyImmediate(so);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void RunViaCustomMethodInfo()
+    {
+        MethodInfo custom = new CustomMethodInfo();
+        custom.Invoke(null, BindingFlags.Default, null, null, null);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void RunViaConstructorInvoke()
+    {
+        var ctor = typeof(LoggingCtorTarget).GetConstructor(Type.EmptyTypes);
+        _ = ctor.Invoke(Array.Empty<object>());
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void WriteOuter(Action leaf) => WriteCaller(leaf);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void WriteCaller(Action leaf) => leaf();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void HandlerLeaf() => Debug.unityLogger.logHandler.LogFormat(LogType.Log, null, Marker);
+
+    sealed class LoggingMessageReceiver : MonoBehaviour
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public void OnProbeMessage() => HandlerLeaf();
+    }
+
+    sealed class LoggingScriptableObject : ScriptableObject
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public void OnEnable() => HandlerLeaf();
+    }
+
+    sealed class LoggingCtorTarget
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public LoggingCtorTarget() => HandlerLeaf();
+    }
+
+    sealed class CustomMethodInfo : MethodInfo
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public override object Invoke(object obj, BindingFlags invokeAttr, Binder binder, object[] parameters, CultureInfo culture)
+        {
+            HandlerLeaf();
+            return null;
+        }
+        public override ICustomAttributeProvider ReturnTypeCustomAttributes => null;
+        public override MethodAttributes Attributes => MethodAttributes.Public;
+        public override RuntimeMethodHandle MethodHandle => default;
+        public override Type DeclaringType => typeof(CustomMethodInfo);
+        public override string Name => nameof(Invoke);
+        public override Type ReflectedType => typeof(CustomMethodInfo);
+        public override MethodInfo GetBaseDefinition() => this;
+        public override object[] GetCustomAttributes(bool inherit) => Array.Empty<object>();
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => Array.Empty<object>();
+        public override MethodImplAttributes GetMethodImplementationFlags() => MethodImplAttributes.IL;
+        public override ParameterInfo[] GetParameters() => Array.Empty<ParameterInfo>();
+        public override bool IsDefined(Type attributeType, bool inherit) => false;
+    }
+}
+";
+            var (image, pdb) = WideFloatsTests.Emit(WideFloatsTests.Compilation(Source, OptimizationLevel.Release, "ScriptLogFrameProbe", engine: true));
+            return new AssemblyLoadContext("script log frames " + Guid.NewGuid())
+                .LoadFromStream(new MemoryStream(image), new MemoryStream(pdb));
+        }
+
         [Fact]
         public void ScriptOnlyKeepsManagedReflectionInvokeBetweenScriptCallersOnly()
         {
-            // Load a byte-backed copy first (its module initializer runs on load) so its frames have
-            // empty Location and are treated as script frames (unlike UnityEngine.Tests on disk,
-            // which shares s_EngineDirectory).
-            var loaded = Assembly.Load(File.ReadAllBytes(typeof(ScriptLogFrameTests).Assembly.Location));
-            RuntimeHelpers.RunModuleConstructor(loaded.ManifestModule.ModuleHandle);
-            var loadedType = loaded.GetType(typeof(ScriptLogFrameTests).FullName);
+            // Compile a dedicated in-memory script probe assembly so its frames have empty Location
+            // (treated as script frames, unlike UnityEngine.Tests on disk which shares
+            // s_EngineDirectory) without loading a duplicate copy of UnityEngine.Tests into the
+            // AppDomain (which would duplicate [UxmlElement] types for UxmlTypeIndex).
+            var loaded = s_ScriptProbeAssembly.Value;
+            var loadedType = loaded.GetType("ScriptLogFrameProbe");
             Assert.NotNull(loadedType);
-            var runDirect = loadedType.GetMethod(nameof(RunDirect), BindingFlags.Static | BindingFlags.NonPublic);
-            var runReflected = loadedType.GetMethod(nameof(RunReflected), BindingFlags.Static | BindingFlags.NonPublic);
+            var runDirect = loadedType.GetMethod("RunDirect", BindingFlags.Static | BindingFlags.NonPublic);
+            var runReflected = loadedType.GetMethod("RunReflected", BindingFlags.Static | BindingFlags.NonPublic);
             Assert.NotNull(runDirect);
             Assert.NotNull(runReflected);
 
@@ -83,7 +209,7 @@ namespace UnityEngine.Tests
                 runDirect.Invoke(null, null);
                 Assert.NotNull(trace);
                 Assert.Contains(nameof(HandlerLeaf), trace);
-                Assert.Contains(nameof(RunDirect), trace);
+                Assert.Contains("RunDirect", trace);
                 Assert.DoesNotContain("MethodBase:Invoke", trace);
                 Assert.DoesNotContain("RuntimeMethodInfo:Invoke", trace);
                 Assert.DoesNotContain("MethodBaseInvoker", trace);
@@ -96,7 +222,7 @@ namespace UnityEngine.Tests
                 Assert.NotNull(trace);
                 int leafIdx = trace.IndexOf(nameof(HandlerLeaf), StringComparison.Ordinal);
                 int invokeIdx = trace.IndexOf("System.Reflection.MethodBase:Invoke (object,object[])", StringComparison.Ordinal);
-                int outerIdx = trace.IndexOf(nameof(RunReflected), StringComparison.Ordinal);
+                int outerIdx = trace.IndexOf("RunReflected", StringComparison.Ordinal);
                 Assert.True(leafIdx >= 0, trace);
                 Assert.True(invokeIdx > leafIdx, trace);
                 Assert.True(outerIdx > invokeIdx, trace);
@@ -106,10 +232,10 @@ namespace UnityEngine.Tests
 
                 // Engine-internal reflection (GameObject.SendMessage / ScriptableObject.CreateInstance)
                 // between two script frames must NOT leak System.Reflection.MethodBase:Invoke.
-                var runSendMessage = loadedType.GetMethod(nameof(RunViaEngineSendMessage), BindingFlags.Static | BindingFlags.NonPublic);
-                var runCreateInstance = loadedType.GetMethod(nameof(RunViaEngineCreateInstance), BindingFlags.Static | BindingFlags.NonPublic);
-                var runCustomMethodInfo = loadedType.GetMethod(nameof(RunViaCustomMethodInfo), BindingFlags.Static | BindingFlags.NonPublic);
-                var runConstructorInvoke = loadedType.GetMethod(nameof(RunViaConstructorInvoke), BindingFlags.Static | BindingFlags.NonPublic);
+                var runSendMessage = loadedType.GetMethod("RunViaEngineSendMessage", BindingFlags.Static | BindingFlags.NonPublic);
+                var runCreateInstance = loadedType.GetMethod("RunViaEngineCreateInstance", BindingFlags.Static | BindingFlags.NonPublic);
+                var runCustomMethodInfo = loadedType.GetMethod("RunViaCustomMethodInfo", BindingFlags.Static | BindingFlags.NonPublic);
+                var runConstructorInvoke = loadedType.GetMethod("RunViaConstructorInvoke", BindingFlags.Static | BindingFlags.NonPublic);
                 Assert.NotNull(runSendMessage);
                 Assert.NotNull(runCreateInstance);
                 Assert.NotNull(runCustomMethodInfo);
@@ -118,15 +244,15 @@ namespace UnityEngine.Tests
                 trace = null;
                 runSendMessage.Invoke(null, null);
                 Assert.NotNull(trace);
-                Assert.Contains(nameof(LoggingMessageReceiver.OnProbeMessage), trace);
-                Assert.Contains(nameof(RunViaEngineSendMessage), trace);
+                Assert.Contains("OnProbeMessage", trace);
+                Assert.Contains("RunViaEngineSendMessage", trace);
                 Assert.DoesNotContain("MethodBase:Invoke", trace);
 
                 trace = null;
                 runCreateInstance.Invoke(null, null);
                 Assert.NotNull(trace);
-                Assert.Contains(nameof(LoggingScriptableObject.OnEnable), trace);
-                Assert.Contains(nameof(RunViaEngineCreateInstance), trace);
+                Assert.Contains("OnEnable", trace);
+                Assert.Contains("RunViaEngineCreateInstance", trace);
                 Assert.DoesNotContain("MethodBase:Invoke", trace);
 
                 // A script subclass of MethodInfo keeps its own frame and source instead of being
@@ -135,7 +261,7 @@ namespace UnityEngine.Tests
                 runCustomMethodInfo.Invoke(null, null);
                 Assert.NotNull(trace);
                 Assert.Contains("CustomMethodInfo:Invoke", trace);
-                Assert.Contains(nameof(RunViaCustomMethodInfo), trace);
+                Assert.Contains("RunViaCustomMethodInfo", trace);
                 Assert.DoesNotContain("System.Reflection.MethodBase:Invoke", trace);
 
                 // ConstructorInfo.Invoke(object[]) must not be rewritten to MethodBase:Invoke (object,object[]).
@@ -143,7 +269,7 @@ namespace UnityEngine.Tests
                 runConstructorInvoke.Invoke(null, null);
                 Assert.NotNull(trace);
                 Assert.Contains("LoggingCtorTarget:.ctor", trace);
-                Assert.Contains(nameof(RunViaConstructorInvoke), trace);
+                Assert.Contains("RunViaConstructorInvoke", trace);
                 Assert.DoesNotContain("MethodBase:Invoke (object,object[])", trace);
             }
             finally
@@ -152,99 +278,6 @@ namespace UnityEngine.Tests
                 Application.SetStackTraceLogType(LogType.Log, priorPolicy);
                 Debug.s_Logger = priorLogger;
             }
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        static void RunViaEngineSendMessage()
-        {
-            var go = new GameObject("SendMessageLogProbe");
-            try
-            {
-                go.AddComponent<LoggingMessageReceiver>();
-                go.SendMessage(nameof(LoggingMessageReceiver.OnProbeMessage));
-            }
-            finally
-            {
-                Object.DestroyImmediate(go);
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        static void RunViaEngineCreateInstance()
-        {
-            var so = ScriptableObject.CreateInstance<LoggingScriptableObject>();
-            try
-            {
-                _ = so.name;
-            }
-            finally
-            {
-                Object.DestroyImmediate(so);
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        static void RunViaCustomMethodInfo()
-        {
-            MethodInfo custom = new CustomMethodInfo();
-            custom.Invoke(null, BindingFlags.Default, null, null, null);
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        static void RunViaConstructorInvoke()
-        {
-            var ctor = typeof(LoggingCtorTarget).GetConstructor(Type.EmptyTypes);
-            _ = ctor.Invoke(Array.Empty<object>());
-        }
-
-        sealed class LoggingMessageReceiver : MonoBehaviour
-        {
-            [MethodImpl(MethodImplOptions.NoInlining)]
-            public void OnProbeMessage() => HandlerLeaf();
-        }
-
-        sealed class LoggingScriptableObject : ScriptableObject
-        {
-            [MethodImpl(MethodImplOptions.NoInlining)]
-            public void OnEnable() => HandlerLeaf();
-        }
-
-        sealed class LoggingCtorTarget
-        {
-            [MethodImpl(MethodImplOptions.NoInlining)]
-            public LoggingCtorTarget() => HandlerLeaf();
-        }
-
-        sealed class CustomMethodInfo : MethodInfo
-        {
-            [MethodImpl(MethodImplOptions.NoInlining)]
-            public override object Invoke(object obj, BindingFlags invokeAttr, Binder binder, object[] parameters, CultureInfo culture)
-            {
-                HandlerLeaf();
-                return null;
-            }
-            public override ICustomAttributeProvider ReturnTypeCustomAttributes => null;
-            public override MethodAttributes Attributes => MethodAttributes.Public;
-            public override RuntimeMethodHandle MethodHandle => default;
-            public override Type DeclaringType => typeof(CustomMethodInfo);
-            public override string Name => nameof(Invoke);
-            public override Type ReflectedType => typeof(CustomMethodInfo);
-            public override MethodInfo GetBaseDefinition() => this;
-            public override object[] GetCustomAttributes(bool inherit) => Array.Empty<object>();
-            public override object[] GetCustomAttributes(Type attributeType, bool inherit) => Array.Empty<object>();
-            public override MethodImplAttributes GetMethodImplementationFlags() => MethodImplAttributes.IL;
-            public override ParameterInfo[] GetParameters() => Array.Empty<ParameterInfo>();
-            public override bool IsDefined(Type attributeType, bool inherit) => false;
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        static void RunDirect() => WriteOuter(HandlerLeaf);
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        static void RunReflected()
-        {
-            var leaf = typeof(ScriptLogFrameTests).GetMethod(nameof(HandlerLeaf), BindingFlags.Static | BindingFlags.NonPublic);
-            WriteOuter(() => leaf.Invoke(null, null));
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
