@@ -133,12 +133,25 @@ namespace UnityEditor
         }
 
         /// <summary>The instance callback <paramref name="name"/> of every loaded postprocessor, in
-        /// calling order (found once per session).</summary>
+        /// calling order (found once per session). For <c>OnPreprocessAsset</c>, Unity's built-in
+        /// <see cref="UnityEditor.Presets.PresetManagerPostProcessor"/> (order -1000) is included.</summary>
         internal static List<(int Order, Type Type, MethodInfo Method)> Hooks(string name, params Type[] parameters)
         {
             if (!s_Hooks.TryGetValue(name, out var hooks))
-                s_Hooks[name] = hooks = AssetPostprocessorHooks.Find(name, parameters);
+            {
+                hooks = name == "OnPreprocessAsset" && parameters.Length == 0
+                    ? AssetPostprocessorHooks.Find(name, parameters, typeof(UnityEditor.Presets.PresetManagerPostProcessor))
+                    : AssetPostprocessorHooks.Find(name, parameters);
+                s_Hooks[name] = hooks;
+            }
             return hooks;
+        }
+
+        static bool HasUserOnPreprocessAsset()
+        {
+            foreach (var (_, type, _) in Hooks("OnPreprocessAsset"))
+                if (type != typeof(UnityEditor.Presets.PresetManagerPostProcessor)) return true;
+            return false;
         }
 
         // ------------------------------------------------------------------ OnPostprocessAllAssets
@@ -426,25 +439,96 @@ namespace UnityEditor
         /// <summary>The asset's import is done: a later one makes new postprocessors.</summary>
         internal static void EndSession(string path) => s_Sessions.Remove(path);
 
+        static readonly List<string> s_StartupNewMetas = new List<string>();
+
+        /// <summary>Records an asset whose .meta was created at project open once ScriptedImporters
+        /// registered, so <see cref="PrepareImports"/> preprocesses it with
+        /// <see cref="AssetImporter.importSettingsMissing"/> true.</summary>
+        internal static void NoteStartupNewMeta(string path)
+        {
+            if (!string.IsNullOrEmpty(path) && !s_StartupNewMetas.Contains(path))
+                s_StartupNewMetas.Add(path);
+        }
+
         /// <summary>As the editor domain loads: the preprocessors of every model, whose prefab the
         /// native side expands in scenes before any script asks for it (textures and audio clips
-        /// are preprocessed when they first load, <see cref="EnsurePreprocessed"/>), and the kinds
-        /// of imports the postprocessors change, for the native expansion.</summary>
+        /// are preprocessed when they first load, <see cref="EnsurePreprocessed"/>), the
+        /// preprocessors (and PresetManager default presets) of any assets whose .meta was created
+        /// as the project opened, and the kinds of imports the postprocessors change, for the
+        /// native expansion.</summary>
         internal static void PrepareImports()
         {
             ReportUnsupported();
             HierarchyPostprocessing.Announce();
-            if (Hooks("OnPreprocessAsset").Count == 0 && Hooks("OnPreprocessModel").Count == 0 && Hooks("OnPreprocessAnimation").Count == 0)
+            PreprocessStartupNewMetas();
+            if (!HasUserOnPreprocessAsset() && Hooks("OnPreprocessModel").Count == 0 && Hooks("OnPreprocessAnimation").Count == 0)
                 return;
             foreach (var path in AssetDatabase.GetAllAssetPaths())
                 if (AssetDatabase.Kind(path) == "model") EnsurePreprocessed(path, "model");
         }
 
+        static void PreprocessStartupNewMetas()
+        {
+            var paths = new List<string>();
+            if (Native.IsReady)
+            {
+                try
+                {
+                    var native = JsonSerializer.Deserialize<string[]>(Native.Call("startup-new-metas", "{}"));
+                    if (native != null) paths.AddRange(native);
+                }
+                catch (Exception) { }
+            }
+            if (s_StartupNewMetas.Count > 0)
+            {
+                foreach (var p in s_StartupNewMetas)
+                    if (!paths.Contains(p)) paths.Add(p);
+                s_StartupNewMetas.Clear();
+            }
+            if (paths.Count == 0 || ProjectInfo.ReadOnly) return;
+            foreach (var path in paths)
+            {
+                var kind = AssetDatabase.Kind(path);
+                if (kind == null || kind == "folder" || IsStartupScriptAsset(path, kind))
+                    continue;
+                PreprocessNewAsset(path, kind);
+            }
+        }
+
+        /// <summary>Scripts and assembly definitions are imported before editor assemblies compile,
+        /// so the project's own AssetPostprocessors never run on their startup import
+        /// (tests/projects/assetpostprocessors).</summary>
+        internal static bool IsStartupScriptAsset(string path, string kind) =>
+            kind == "script"
+            || path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".asmref", StringComparison.OrdinalIgnoreCase);
+
         /// <summary>The asset is imported again: its preprocessors run again before that import.</summary>
-        internal static void ForgetPreprocessed(string path) => s_Preprocessed.Remove(path);
+        internal static void ForgetPreprocessed(string path)
+        {
+            s_Preprocessed.Remove(path);
+            if (path != null) EndSession(path);
+        }
 
         /// <summary>Whether the asset's preprocessors ran for its import this session (tests).</summary>
         internal static bool Preprocessed(string path) => s_Preprocessed.Contains(path);
+
+        /// <summary>Runs the preprocessors (including PresetManagerPostProcessor) for a newly
+        /// imported asset whose .meta was just created, with
+        /// <see cref="AssetImporter.importSettingsMissing"/> set to true.</summary>
+        internal static void PreprocessNewAsset(string path, string kind, string guid = null)
+        {
+            if (string.IsNullOrEmpty(path) || kind == "folder") return;
+            string own = kind switch { "texture" => "OnPreprocessTexture", "model" => "OnPreprocessModel", "audio" => "OnPreprocessAudio", _ => null };
+            bool hasPresets = UnityEditor.Presets.Preset.HasConfiguredDefaults();
+            bool hasUserHooks = HasUserOnPreprocessAsset() || (own != null && Hooks(own).Count > 0)
+                || (kind == "model" && Hooks("OnPreprocessAnimation").Count > 0);
+            if (!hasPresets && !hasUserHooks) return;
+            if (!s_Preprocessed.Add(path)) return;
+            Preprocess(path, kind, guid, importSettingsMissing: true);
+            if (own == null) EndSession(path);
+        }
 
         /// <summary>Runs an asset's preprocessors once per session, before its import.</summary>
         internal static void EnsurePreprocessed(string path, string kind, string guid = null)
@@ -459,7 +543,7 @@ namespace UnityEditor
             // measured (the listed importer, which follows the extension; a .meta's ScriptedImporter
             // override is not told apart here).
             if (kind == "text" && Unbound.Runtime.Native.IsReady && AssetDatabase.ImporterOf(path) != "TextScriptImporter") return;
-            if (Hooks("OnPreprocessAsset").Count == 0 && (own == null || Hooks(own).Count == 0) && (kind != "model" || Hooks("OnPreprocessAnimation").Count == 0))
+            if (!HasUserOnPreprocessAsset() && (own == null || Hooks(own).Count == 0) && (kind != "model" || Hooks("OnPreprocessAnimation").Count == 0))
                 return;
             Preprocess(path, kind, guid);
             // A text asset's import has no other callback: it ends here, so the next import makes
@@ -471,7 +555,7 @@ namespace UnityEditor
         /// OnPreprocessModel, then OnPreprocessAnimation), on the asset's importer, which
         /// <see cref="AssetImporter.GetAtPath"/> also gives. Settings they changed are handed to the
         /// native import for this session.</summary>
-        internal static void Preprocess(string path, string kind, string guid = null)
+        internal static void Preprocess(string path, string kind, string guid = null, bool importSettingsMissing = false)
         {
             // The import takes the importer's settings as the preprocessors leave them: with what a
             // script changed on it before (Unbound's choice, unmeasured). Without a preprocessor of
@@ -479,24 +563,39 @@ namespace UnityEditor
             // (a stub) does not import them.
             var session = Session(path);
             var importer = session.Importer;
-            using var callbacks = AssetDatabaseRuntime.ImportCallbacks(guid ?? AssetDatabase.AssetPathToGUID(path));
-            AssetPostprocessorHooks.Run(Hooks("OnPreprocessAsset"), session, Array.Empty<object>());
-            switch (kind)
+            if (importer != null && importSettingsMissing) importer.m_ImportSettingsMissing = true;
+            try
             {
-                case "texture":
-                    AssetPostprocessorHooks.Run(Hooks("OnPreprocessTexture"), session, Array.Empty<object>());
-                    break;
-                case "model":
-                    // OnPreprocessAnimation follows (the Editor calls it after the hierarchy's
-                    // callbacks): the settings it sets must be known before Unbound's import.
-                    AssetPostprocessorHooks.Run(Hooks("OnPreprocessModel"), session, Array.Empty<object>());
-                    AssetPostprocessorHooks.Run(Hooks("OnPreprocessAnimation"), session, Array.Empty<object>());
-                    break;
-                case "audio":
-                    AssetPostprocessorHooks.Run(Hooks("OnPreprocessAudio"), session, Array.Empty<object>());
-                    break;
+                using var callbacks = AssetDatabaseRuntime.ImportCallbacks(guid ?? AssetDatabase.AssetPathToGUID(path));
+                AssetPostprocessorHooks.Run(Hooks("OnPreprocessAsset"), session, Array.Empty<object>());
+                switch (kind)
+                {
+                    case "texture":
+                        AssetPostprocessorHooks.Run(Hooks("OnPreprocessTexture"), session, Array.Empty<object>());
+                        break;
+                    case "model":
+                        // OnPreprocessAnimation follows (the Editor calls it after the hierarchy's
+                        // callbacks): the settings it sets must be known before Unbound's import.
+                        AssetPostprocessorHooks.Run(Hooks("OnPreprocessModel"), session, Array.Empty<object>());
+                        AssetPostprocessorHooks.Run(Hooks("OnPreprocessAnimation"), session, Array.Empty<object>());
+                        break;
+                    case "audio":
+                        AssetPostprocessorHooks.Run(Hooks("OnPreprocessAudio"), session, Array.Empty<object>());
+                        break;
+                }
             }
-            if (importer == null || !importer.m_SettingsChanged || importer.m_Settings == null) return;
+            finally
+            {
+                if (importer != null && importSettingsMissing) importer.m_ImportSettingsMissing = false;
+            }
+            if (importer == null) return;
+            if (importer.UsesDirtyFlagForWrite)
+            {
+                if (EditorUtility.IsDirty(importer) || importer.m_SettingsChanged)
+                    ImporterMeta.Write(importer);
+                return;
+            }
+            if (!importer.m_SettingsChanged || importer.m_Settings == null) return;
             // Settings set to the values they had are the .meta's: the import stays the file's.
             var settings = MetaSettings.ToJson(importer.m_Settings);
             if (settings == importer.m_ImportedSettings) return;

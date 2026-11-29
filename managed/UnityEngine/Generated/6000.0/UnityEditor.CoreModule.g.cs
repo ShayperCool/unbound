@@ -37628,13 +37628,6 @@ namespace UnityEditor.Presets
     {
         [global::Unbound.Stub] internal void AddPresetType(global::UnityEditor.Presets.PresetType presetType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Presets.PresetManager.AddPresetType"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class PresetManagerPostProcessor : global::UnityEditor.AssetPostprocessor
-    {
-        [global::Unbound.Stub] public override int GetPostprocessOrder() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Presets.PresetManagerPostProcessor.GetPostprocessOrder"); return default; }
-        [global::Unbound.Stub] public void OnPreprocessAsset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Presets.PresetManagerPostProcessor.OnPreprocessAsset"); }
-        [global::Unbound.Stub] public PresetManagerPostProcessor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Presets.PresetManagerPostProcessor.ctor"); }
-    }
     unsafe partial struct PresetType
     {
         [global::Unbound.Stub] internal PresetType(global::UnityEditor.SerializedProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Presets.PresetType.ctor"); }

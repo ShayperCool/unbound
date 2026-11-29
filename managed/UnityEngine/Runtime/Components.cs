@@ -55,8 +55,10 @@ namespace Unbound.Runtime
         /// <summary>GameObject.AddComponent. On the measured release (Unity 6000.0.71f1,
         /// tests/projects/objecterrors and componentlogs) a type that cannot be added is refused
         /// with the engine's diagnostic and no component; other releases keep the earlier,
-        /// unmeasured exceptions and error logs.</summary>
-        internal static Component Add(GameObject go, Type type)
+        /// unmeasured exceptions and error logs. When <paramref name="beforeLifecycle"/> is supplied
+        /// (ObjectFactory), it runs on each attached component and required dependency before
+        /// lifecycle activation (Awake/OnEnable).</summary>
+        internal static Component Add(GameObject go, Type type, Action<Component> beforeLifecycle = null)
         {
             bool measured = Compat.ComponentFactoryEligibilityMeasured;
             if (type == null)
@@ -132,20 +134,22 @@ namespace Unbound.Runtime
                     && (required.IsAbstract || Compat.NativeComponentIsAbstract(required))) return null;
                 if (required.IsAbstract)
                 {
-                    if (required == typeof(Collider)) Add(go, typeof(BoxCollider));
+                    if (required == typeof(Collider)) Add(go, typeof(BoxCollider), beforeLifecycle);
                     continue;
                 }
-                var dependency = Add(go, required);
+                var dependency = Add(go, required, beforeLifecycle);
                 if (Compat.ComponentFactoryEligibilityMeasured && ReferenceEquals(dependency, null)) return null;
             }
             var c = Create(type, go);
             go.AddComponentToList(c);
+            beforeLifecycle?.Invoke(c);
             var companionType = c.AddedCompanion;
             Component companion = null;
             if (companionType != null && go.FindComponent(companionType) == null)
             {
                 companion = Create(companionType, go);
                 go.AddComponentToList(companion);
+                beforeLifecycle?.Invoke(companion);
             }
             if (Compat.AudioComponentActivationMeasured)
             {

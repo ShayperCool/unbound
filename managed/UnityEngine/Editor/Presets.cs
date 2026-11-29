@@ -38,13 +38,13 @@ namespace UnityEditor.Presets
             {
                 m_NativeTypeID = ScriptClassId;
                 m_ManagedTypePPtr = MonoScript.FromType(type);
-                if (m_ManagedTypePPtr == null) m_ManagedTypeFallback = type.FullName ?? string.Empty;
+                if (m_ManagedTypePPtr == null) m_ManagedTypeFallback = FallbackTypeName(type);
             }
             else if (o is UnityEditor.AssetImporters.ScriptedImporter)
             {
                 m_NativeTypeID = ScriptedImporterClassId;
                 m_ManagedTypePPtr = MonoScript.FromType(type);
-                if (m_ManagedTypePPtr == null) m_ManagedTypeFallback = type.FullName ?? string.Empty;
+                if (m_ManagedTypePPtr == null) m_ManagedTypeFallback = FallbackTypeName(type);
             }
             else
             {
@@ -92,7 +92,13 @@ namespace UnityEditor.Presets
         public string GetManagedTypeName()
         {
             if (m_ManagedTypePPtr != null) return m_ManagedTypePPtr.GetClass()?.FullName ?? m_ManagedTypePPtr.name;
-            if (!string.IsNullOrEmpty(m_ManagedTypeFallback)) return m_ManagedTypeFallback;
+            if (!string.IsNullOrEmpty(m_ManagedTypeFallback))
+            {
+                if (ResolveManagedType(m_ManagedTypeFallback) is Type resolved && !string.IsNullOrEmpty(resolved.FullName))
+                    return resolved.FullName;
+                int sep = m_ManagedTypeFallback.IndexOf("::", StringComparison.Ordinal);
+                return sep >= 0 ? m_ManagedTypeFallback.Substring(sep + 2) : m_ManagedTypeFallback;
+            }
             return TargetType?.FullName ?? string.Empty;
         }
 
@@ -163,8 +169,27 @@ namespace UnityEditor.Presets
             return s_NativeTypeById.TryGetValue(classId, out type) ? type : null;
         }
 
+        static string FallbackTypeName(Type type)
+        {
+            var full = type.FullName ?? string.Empty;
+            var assembly = type.Assembly.GetName().Name;
+            return string.IsNullOrEmpty(assembly) || string.IsNullOrEmpty(full) ? full : $"{assembly}::{full}";
+        }
+
         static Type ResolveManagedType(string fullName)
         {
+            if (string.IsNullOrEmpty(fullName)) return null;
+            int sep = fullName.IndexOf("::", StringComparison.Ordinal);
+            if (sep >= 0)
+            {
+                string assemblyName = fullName.Substring(0, sep);
+                string typeName = fullName.Substring(sep + 2);
+                foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                    if (string.Equals(assembly.GetName().Name, assemblyName, StringComparison.Ordinal)
+                        && assembly.GetType(typeName) is Type exact)
+                        return exact;
+                fullName = typeName;
+            }
             if (typeof(Object).Assembly.GetType(fullName) is Type builtIn) return builtIn;
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 if (assembly.GetType(fullName) is Type found) return found;
@@ -301,19 +326,65 @@ namespace UnityEditor.Presets
             bool filterSelected = selectedPropertyPaths != null && selectedPropertyPaths.Length > 0;
             bool anyWritten = false;
             int skipped = 0;
+            string pendingUserData = null, pendingBundleName = null, pendingBundleVariant = null;
             foreach (var m in m_Properties)
             {
                 if (m == null || string.IsNullOrEmpty(m.propertyPath)) continue;
                 if (IsExcluded(m.propertyPath)) continue;
                 if (filterSelected && !MatchesAny(m.propertyPath, selectedPropertyPaths)) continue;
-                if (ApplyModification(so, m)) anyWritten = true;
+                if (TryApplyImporterCommon(target, m, ref pendingUserData, ref pendingBundleName, ref pendingBundleVariant)) continue;
+                if (ApplyModification(so, m))
+                {
+                    anyWritten = true;
+                    if (target is AssetImporter)
+                        CaptureImporterCommon(m, ref pendingUserData, ref pendingBundleName, ref pendingBundleVariant);
+                }
                 else if (!IsDefaultUnmappedMaterialVariantField(target, m))
                     skipped++;
             }
             if (skipped > 0)
                 Stubs.Ignored($"UnityEditor.Presets.Preset.ApplyTo ({target.GetType().FullName})", $"skipped {skipped} serialized properties not mapped in SerializedObject yet");
             if (anyWritten) so.ApplyModifiedPropertiesWithoutUndo();
+            if (target is AssetImporter importer)
+                SyncImporterCommon(importer, pendingUserData, pendingBundleName, pendingBundleVariant);
             return true;
+        }
+
+        static bool TryApplyImporterCommon(Object target, PropertyModification m,
+            ref string userData, ref string bundleName, ref string bundleVariant)
+        {
+            if (target is not AssetImporter importer) return false;
+            if (m.propertyPath == "m_ExternalObjects.Array.size"
+                && (string.IsNullOrEmpty(m.value) || m.value == "0")
+                && importer.GetExternalObjectMap().Count == 0)
+                return true;
+            if (target is not UnityEditor.AssetImporters.ScriptedImporter) return false;
+            return CaptureImporterCommon(m, ref userData, ref bundleName, ref bundleVariant);
+        }
+
+        static bool CaptureImporterCommon(PropertyModification m,
+            ref string userData, ref string bundleName, ref string bundleVariant)
+        {
+            switch (m.propertyPath)
+            {
+                case "m_UserData": userData = m.value ?? ""; return true;
+                case "m_AssetBundleName": bundleName = m.value ?? ""; return true;
+                case "m_AssetBundleVariant": bundleVariant = m.value ?? ""; return true;
+                default: return false;
+            }
+        }
+
+        static void SyncImporterCommon(AssetImporter importer, string userData, string bundleName, string bundleVariant)
+        {
+            if (userData != null && importer.userData != userData)
+            {
+                importer.userData = userData;
+                importer.Changed();
+            }
+            string nextName = bundleName != null ? bundleName.ToLowerInvariant() : importer.assetBundleName;
+            string nextVariant = bundleVariant != null ? bundleVariant.ToLowerInvariant() : importer.assetBundleVariant;
+            if (nextName != importer.assetBundleName || nextVariant != importer.assetBundleVariant)
+                importer.SetBundle(nextName, nextVariant);
         }
 
         static bool IsDefaultUnmappedMaterialVariantField(Object target, PropertyModification m) =>
@@ -479,9 +550,10 @@ namespace UnityEditor.Presets
 
         static bool IsMeasuredPropertyTarget(Object target)
         {
-            if (SerializedTree.IsScript(target)) return true;
+            if (SerializedTree.HasScriptFields(target)) return true;
             var type = target.GetType();
             if (type == typeof(Transform) || type == typeof(BoxCollider)) return true;
+            if (type == typeof(TextureImporter) && TypeTreeTargets.Of(target) != null) return true;
             return target is Material material && type == typeof(Material) && !material.isVariant;
         }
 
@@ -630,11 +702,30 @@ namespace UnityEditor.Presets
             }
         }
 
+        static List<(PresetType Type, List<DefaultPreset> Presets)> s_TestDefaults;
+
+        /// <summary>Overrides the Preset Manager's defaults for managed unit tests (which have no
+        /// native asset database to resolve .preset GUIDs); disposing restores previous state.</summary>
+        internal static IDisposable DefaultsForTests(List<(PresetType Type, List<DefaultPreset> Presets)> defaults)
+        {
+            var previous = s_TestDefaults;
+            s_TestDefaults = defaults;
+            return new RestoreDefaults(previous);
+        }
+
+        sealed class RestoreDefaults : IDisposable
+        {
+            readonly List<(PresetType Type, List<DefaultPreset> Presets)> m_Previous;
+            internal RestoreDefaults(List<(PresetType Type, List<DefaultPreset> Presets)> previous) => m_Previous = previous;
+            public void Dispose() => s_TestDefaults = m_Previous;
+        }
+
         /// <summary>The Preset Manager's default presets by type, as ProjectSettings/PresetManager.asset
         /// lists them (serializedVersion 2 <c>m_DefaultPresets</c>; legacy v1 <c>m_DefaultList</c>
         /// is unmeasured and reported loudly).</summary>
         static List<(PresetType Type, List<DefaultPreset> Presets)> ManagerDefaults()
         {
+            if (s_TestDefaults != null) return s_TestDefaults;
             var result = new List<(PresetType, List<DefaultPreset>)>();
             var body = SettingsAssets.AtPath("ProjectSettings/PresetManager.asset")?.Body?.ToNode();
             if (body == null) return result;
@@ -664,36 +755,157 @@ namespace UnityEditor.Presets
             return result;
         }
 
-        /// <summary>Whether a default preset's filter takes <paramref name="target"/>: an empty one
-        /// takes every object; a quoted single-token <c>glob:"pattern"</c> (using <c>*</c> only, not
-        /// <c>**</c> or <c>?</c>) matches a component's GameObject's own name (case-sensitive,
-        /// <c>*</c> not crossing <c>/</c>; matches the Unity 6000.0.71f1 Editor, tests/projects/presets
-        /// defaults.*). Non-component targets with filters and other search expressions are not
-        /// measured and reported loudly.</summary>
+        /// <summary>Whether ProjectSettings/PresetManager.asset holds any v2 <c>m_DefaultPresets</c>
+        /// entries on the measured release family (fast check for ObjectFactory and new imports).</summary>
+        internal static bool HasConfiguredDefaults()
+        {
+            if (!Compat.EditorTitlebarMeasured) return false;
+            if (s_TestDefaults != null) return s_TestDefaults.Count > 0;
+            var body = SettingsAssets.AtPath("ProjectSettings/PresetManager.asset")?.Body;
+            if (body == null) return false;
+            var entries = body.Get("m_DefaultPresets");
+            return entries != null && (entries.Keys.Count > 0 || entries.Items.Count > 0);
+        }
+
+        /// <summary>Applies all matching enabled default presets from ProjectSettings/PresetManager.asset
+        /// to <paramref name="target"/> in order (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/defaultpresets).</summary>
+        internal static void ApplyDefaultPresets(Object target)
+        {
+            if (target == null || !HasConfiguredDefaults()) return;
+            var type = new PresetType(target);
+            if (!type.IsValidDefault()) return;
+            foreach (var preset in GetDefaultPresetsForObject(target))
+                preset.ApplyTo(target);
+        }
+
+        internal const string UnsupportedFilterNotice =
+            "UnityEditor.Presets.Preset.GetDefaultPresetsForObject (unsupported filter expression or target)";
+
+        /// <summary>Whether a default preset's filter takes <paramref name="target"/> (matches the
+        /// Unity 6000.0.71f1 Editor, tests/projects/presets defaults.* and
+        /// tests/projects/defaultpresets edit.filter.*): an empty/blank filter takes every object;
+        /// quoted <c>glob:"pattern"</c> tokens match case-sensitively (<c>**/</c> zero-or-more
+        /// segments, <c>**</c> across <c>/</c>, <c>*</c> within a segment, <c>?</c> one non-<c>/</c>
+        /// char) against a component's GameObject name, an importer's full assetPath (when the
+        /// pattern contains <c>/</c>) or file name (otherwise), or a ScriptableObject's assetPath
+        /// (when the pattern contains <c>/</c>) or object name (otherwise); plain name tokens match
+        /// case-insensitively as substrings against the GameObject name, asset file stem, or
+        /// ScriptableObject name; multiple tokens are ANDed. Unquoted <c>glob:</c>, search keywords
+        /// (<c>t:</c>, <c>l:</c>, <c>ref:</c>, ...), unclosed quotes, and other target kinds are
+        /// unmeasured and reported loudly.</summary>
         internal static bool FilterTakes(string filter, Object target)
         {
             if (string.IsNullOrEmpty(filter)) return true;
-            if (target is Component component && TryParseSingleGlob(filter, out var pattern))
-                return Regex.IsMatch(component.gameObject.name ?? "", @"\A" + GlobToRegex(pattern) + @"\z");
-            Stubs.NotImplemented("UnityEditor.Presets.Preset.GetDefaultPresetsForObject (a filter other than single-token glob:\"...\" on a component's GameObject name)");
-            return false;
+            if (target is not Component && target is not AssetImporter && target is not ScriptableObject)
+            {
+                Stubs.NotImplemented(UnsupportedFilterNotice);
+                return false;
+            }
+            if (!TryTokenizeFilter(filter, out var tokens))
+            {
+                Stubs.NotImplemented(UnsupportedFilterNotice);
+                return false;
+            }
+            foreach (var token in tokens)
+            {
+                if (token.IsGlob)
+                {
+                    if (!MatchesGlob(token.Value, target)) return false;
+                }
+                else
+                {
+                    if (!MatchesName(token.Value, target)) return false;
+                }
+            }
+            return true;
         }
 
-        static bool TryParseSingleGlob(string filter, out string pattern)
+        readonly struct FilterToken
         {
-            pattern = null;
-            var trimmed = filter.Trim();
-            const string glob = "glob:";
-            if (!trimmed.StartsWith(glob, StringComparison.Ordinal)) return false;
-            var rest = trimmed.Substring(glob.Length);
-            if (rest.Length >= 2 && rest[0] == '"' && rest[rest.Length - 1] == '"')
+            internal readonly bool IsGlob;
+            internal readonly string Value;
+            internal FilterToken(bool isGlob, string value) { IsGlob = isGlob; Value = value; }
+        }
+
+        static bool TryTokenizeFilter(string filter, out List<FilterToken> tokens)
+        {
+            tokens = new List<FilterToken>();
+            int i = 0;
+            int n = filter.Length;
+            while (i < n)
             {
-                var inner = rest.Substring(1, rest.Length - 2);
-                if (inner.IndexOf('"') >= 0 || inner.IndexOf('?') >= 0 || inner.Contains("**")) return false;
-                pattern = inner;
-                return true;
+                while (i < n && (filter[i] == ' ' || filter[i] == '\t')) i++;
+                if (i >= n) break;
+                const string globPrefix = "glob:";
+                if (i + globPrefix.Length <= n && string.Compare(filter, i, globPrefix, 0, globPrefix.Length, StringComparison.Ordinal) == 0)
+                {
+                    int qStart = i + globPrefix.Length;
+                    if (qStart >= n || filter[qStart] != '"') return false;
+                    int qEnd = filter.IndexOf('"', qStart + 1);
+                    if (qEnd < 0) return false;
+                    // Ensure token ends cleanly at whitespace or end.
+                    int next = qEnd + 1;
+                    if (next < n && filter[next] != ' ' && filter[next] != '\t') return false;
+                    tokens.Add(new FilterToken(true, filter.Substring(qStart + 1, qEnd - qStart - 1)));
+                    i = next;
+                    continue;
+                }
+                if (filter[i] == '"') return false;
+                int start = i;
+                while (i < n && filter[i] != ' ' && filter[i] != '\t')
+                {
+                    if (filter[i] == '"') return false;
+                    i++;
+                }
+                var word = filter.Substring(start, i - start);
+                if (word.IndexOf(':') >= 0) return false;
+                tokens.Add(new FilterToken(false, word));
             }
-            return false;
+            return true;
+        }
+
+        static bool MatchesGlob(string pattern, Object target)
+        {
+            bool hasSlash = pattern.IndexOf('/') >= 0;
+            string candidate;
+            if (target is Component component)
+            {
+                candidate = component.gameObject.name ?? "";
+            }
+            else if (target is AssetImporter importer)
+            {
+                var path = (importer.assetPath ?? "").Replace('\\', '/');
+                candidate = hasSlash ? path : System.IO.Path.GetFileName(path);
+            }
+            else if (target is ScriptableObject so)
+            {
+                if (hasSlash)
+                {
+                    var path = (AssetDatabase.GetAssetPath(so) ?? "").Replace('\\', '/');
+                    if (string.IsNullOrEmpty(path)) return false;
+                    candidate = path;
+                }
+                else
+                {
+                    candidate = so.name ?? "";
+                }
+            }
+            else
+            {
+                return false;
+            }
+            return Regex.IsMatch(candidate, @"\A" + GlobToRegex(pattern) + @"\z");
+        }
+
+        static bool MatchesName(string token, Object target)
+        {
+            string name;
+            if (target is Component component) name = component.gameObject.name ?? "";
+            else if (target is AssetImporter importer) name = System.IO.Path.GetFileNameWithoutExtension((importer.assetPath ?? "").Replace('\\', '/'));
+            else if (target is ScriptableObject so) name = so.name ?? "";
+            else return false;
+            return name.IndexOf(token, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         /// <summary>References to assets, as a settings file holds them.</summary>
@@ -713,10 +925,42 @@ namespace UnityEditor.Presets
             for (int i = 0; i < pattern.Length; i++)
             {
                 char c = pattern[i];
-                if (c == '*') sb.Append("[^/]*");
+                if (c == '*' && i + 1 < pattern.Length && pattern[i + 1] == '*')
+                {
+                    if (i + 2 < pattern.Length && pattern[i + 2] == '/')
+                    {
+                        sb.Append("(?:.*/)?");
+                        i += 2;
+                    }
+                    else
+                    {
+                        sb.Append(".*");
+                        i++;
+                    }
+                }
+                else if (c == '*') sb.Append("[^/]*");
+                else if (c == '?') sb.Append("[^/]");
                 else sb.Append(Regex.Escape(c.ToString()));
             }
             return sb.ToString();
+        }
+    }
+
+    /// <summary>Applies ProjectSettings/PresetManager.asset default presets to newly imported assets
+    /// whose .meta was just created (Unity's Modules/PresetsEditor/PresetManagerPostProcessor.cs:
+    /// order -1000, gated on <see cref="AssetImporter.importSettingsMissing"/>).</summary>
+    internal partial class PresetManagerPostProcessor : AssetPostprocessor
+    {
+        public PresetManagerPostProcessor() { }
+
+        [Unbound.EditorFaithful("Unity's PresetManagerPostProcessor.GetPostprocessOrder returns -1000 (Modules/PresetsEditor/PresetManagerPostProcessor.cs)")]
+        public override int GetPostprocessOrder() => -1000;
+
+        public void OnPreprocessAsset()
+        {
+            if (!Compat.EditorTitlebarMeasured) return;
+            if (assetImporter != null && assetImporter.importSettingsMissing)
+                Preset.ApplyDefaultPresets(assetImporter);
         }
     }
 }

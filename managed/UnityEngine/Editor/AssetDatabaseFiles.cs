@@ -61,6 +61,9 @@ namespace UnityEditor
             /// <summary>Its new .meta names a project's ScriptedImporter, whose fields are written
             /// here (<see cref="Unbound.Runtime.ScriptedImports.WriteOwnSection"/>).</summary>
             public bool OwnSection { get; set; }
+            /// <summary>The asset's .meta was just created by this import (preprocessors see
+            /// <see cref="AssetImporter.importSettingsMissing"/> true).</summary>
+            public bool NewMeta { get; set; }
         }
 
         sealed class Conflict
@@ -87,8 +90,11 @@ namespace UnityEditor
         /// <c>.meta</c> written, a gone asset dropped), and the listing with it; each path's GUID,
         /// "" for a gone one or one that was not imported (said in a warning: its importer is not
         /// measured, it is hidden, ...).</summary>
-        internal static string[] Import(IEnumerable<ImportRequest> requests)
+        internal static string[] Import(IEnumerable<ImportRequest> requests) => Import(requests, out _);
+
+        static string[] Import(IEnumerable<ImportRequest> requests, out HashSet<string> newMetas)
         {
+            newMetas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var list = requests.ToList();
             if (list.Count == 0) return Array.Empty<string>();
             // The project's scripts hear of each .meta file about to be written for a new asset
@@ -116,6 +122,7 @@ namespace UnityEditor
                 SayConflict(list[i].Path, asset);
                 if (relist) Relist(list[i].Path, asset);
                 if (!string.IsNullOrEmpty(guids[i])) SessionImports.Imported(list[i].Path);
+                if (asset?.NewMeta == true && !list[i].Baked) newMetas.Add(list[i].Path);
             }
             if (!relist) Invalidate();
             WriteOwnSections(assets);
@@ -266,10 +273,15 @@ namespace UnityEditor
                 foreach (var p in folders.Append(path))
                     if (listed.Add(p)) requests.Add(p);
             }
-            Import(requests.Select(p => new ImportRequest { Path = p }));
+            Import(requests.Select(p => new ImportRequest { Path = p }), out var newMetas);
             foreach (var p in requests) ProjectImports.Wrote(p);
-            // The import runs the assets' preprocessors (whose settings changes their .meta keeps).
-            foreach (var path in paths) AssetPostprocessing.EnsurePreprocessed(path, Kind(path));
+            // The import runs the assets' preprocessors (with importSettingsMissing true for newly
+            // created .meta files, so PresetManager default presets apply and their .meta keeps them).
+            foreach (var path in paths)
+            {
+                if (newMetas.Contains(path)) AssetPostprocessing.PreprocessNewAsset(path, Kind(path));
+                else AssetPostprocessing.EnsurePreprocessed(path, Kind(path));
+            }
         }
 
         [Unbound.EditorFaithful("tests/projects/projectwrites 01.refresh: new files and folders get their .meta, the database is scanned again")]
@@ -389,6 +401,14 @@ namespace UnityEditor
             }
             if (changes.Length > RelistLimit) Invalidate();
             WriteOwnSections(changes);
+            foreach (var change in changes)
+            {
+                if (change == null || !change.NewMeta || !string.IsNullOrEmpty(change.Error) || !string.IsNullOrEmpty(change.Removed)
+                    || string.IsNullOrEmpty(change.Path) || change.Kind == "folder")
+                    continue;
+                if (session) AssetPostprocessing.PreprocessNewAsset(change.Path, change.Kind, change.Guid);
+                else AssetPostprocessing.NoteStartupNewMeta(change.Path);
+            }
         }
 
         /// <summary>Holds back imports (Refresh, ImportAsset of new files) until the matching
