@@ -112,10 +112,120 @@ public static class EditorTransformBoundsProbe
         RecordFit(rows, "nanCenter", Vector3.one, Vector3.one, new Bounds(new Vector3(float.NaN, -3, 5), b.size));
         RecordFit(rows, "regular", new Vector3(2, 4, 8), new Vector3(-0.5f, 2, 4), b);
         RecordFit(rows, "zeroWidth", Vector3.one, new Vector3(0, 1, 1), b);
+        var skinOwner = new GameObject("Skin owner");
+        var parentBone = new GameObject("Skin root parent");
+        var bone = new GameObject("Skin root");
+        bone.transform.SetParent(parentBone.transform, false);
+        var skin = skinOwner.AddComponent<SkinnedMeshRenderer>();
+        skin.rootBone = bone.transform;
+        parentBone.transform.localScale = new Vector3(float.MaxValue, 1, 1);
+        bone.transform.localScale = new Vector3(2, 1, 1);
+        skin.localBounds = b;
+        SampleResult("skin.world.authored", () => skin.bounds);
+        skin.enabled = false;
+        skin.localBounds = b;
+        SampleResult("skin.world.disabled", () => skin.bounds);
+        skin.enabled = true;
+        skin.updateWhenOffscreen = true;
+        skin.localBounds = b;
+        SampleResult("skin.world.offscreen", () => skin.bounds);
+        Object.DestroyImmediate(skinOwner);
+        parentBone.transform.localScale = Vector3.one;
+        bone.transform.localScale = Vector3.one;
+        Object.DestroyImmediate(parentBone);
+
+        RecordProjectionCases(rows, b);
         rows.Add("{\"k\":\"complete\",\"v\":true}");
         Directory.CreateDirectory(output);
         File.WriteAllLines(Path.Combine(output, "values.jsonl"), rows);
         EditorApplication.Exit(0);
+    }
+
+    static void RecordProjectionCases(List<string> rows, Bounds local)
+    {
+        var previousHandler = Debug.unityLogger.logHandler;
+        var handler = new ProjectionLogHandler(previousHandler);
+        var previousTrace = Application.GetStackTraceLogType(LogType.Assert);
+        var messages = new List<string>();
+        void Observe(string message, string trace, LogType type)
+        {
+            if (message == "Invalid AABB result")
+                messages.Add(type + ":" + (string.IsNullOrEmpty(trace) ? "empty" : "nonempty"));
+        }
+
+        Debug.unityLogger.logHandler = handler;
+        Application.logMessageReceived += Observe;
+        try
+        {
+            var x = new Vector3(1e20f, 1, 1);
+            Record<BoxCollider2D>("route.boxX", x, local);
+            Record<CapsuleCollider2D>("route.capsuleX", x, local);
+            Record<EdgeCollider2D>("route.edgeX", x, local);
+            Record<CircleCollider2D>("route.circleX", x, local);
+            Record<PolygonCollider2D>("polygon.overflowX", x, local);
+            Record<PolygonCollider2D>("polygon.overflowY", new Vector3(1, 1e20f, 1), local);
+            Record<PolygonCollider2D>("polygon.overflowZ", new Vector3(1, 1, 1e20f), local);
+            Record<PolygonCollider2D>("polygon.finite", Vector3.one, local);
+            Record<PolygonCollider2D>("polygon.xyZero", Vector3.one, new Bounds(local.center, new Vector3(0, 0, 10)));
+            Record<PolygonCollider2D>("polygon.centerNaN", Vector3.one,
+                new Bounds(new Vector3(float.NaN, -3, 5), local.size));
+            var infiniteExtent = new Bounds(local.center, new Vector3(float.PositiveInfinity, 6, 10));
+            Record<PolygonCollider2D>("polygon.extentInf", Vector3.one, infiniteExtent);
+            Record<PolygonCollider2D>("polygon.depthInf", Vector3.one,
+                new Bounds(local.center, new Vector3(4, 6, float.PositiveInfinity)));
+            Record<PolygonCollider2D>("polygon.extentNaN", Vector3.one,
+                new Bounds(local.center, new Vector3(float.NaN, 6, 10)));
+            Record<PolygonCollider2D>("polygon.scriptTrace", Vector3.one, infiniteExtent, StackTraceLogType.ScriptOnly);
+            Record<PolygonCollider2D>("polygon.fullTrace", Vector3.one, infiniteExtent, StackTraceLogType.Full);
+        }
+        finally
+        {
+            Application.logMessageReceived -= Observe;
+            Debug.unityLogger.logHandler = previousHandler;
+            Application.SetStackTraceLogType(LogType.Assert, previousTrace);
+        }
+
+        void Record<T>(string key, Vector3 scale, Bounds bounds, StackTraceLogType trace = StackTraceLogType.None)
+            where T : Collider2D
+        {
+            var parent = new GameObject("Projection parent");
+            var child = new GameObject("Projection child");
+            child.transform.SetParent(parent.transform, false);
+            parent.transform.localScale = child.transform.localScale = scale;
+            child.AddComponent<MeshRenderer>().localBounds = bounds;
+            try
+            {
+                messages.Clear();
+                handler.Count = 0;
+                Application.SetStackTraceLogType(LogType.Assert, trace);
+                var collider = child.AddComponent<T>();
+                string observed = handler.Count + "|" + string.Join(",", messages);
+                if (collider is PolygonCollider2D polygon)
+                    observed += "|" + string.Join(";", polygon.points.Select(point =>
+                        point.x.ToString("R", CultureInfo.InvariantCulture) + "," +
+                        point.y.ToString("R", CultureInfo.InvariantCulture)));
+                rows.Add(JsonUtility.ToJson(new TextRow { k = key, v = observed }));
+            }
+            finally
+            {
+                parent.transform.localScale = child.transform.localScale = Vector3.one;
+                Object.DestroyImmediate(parent);
+            }
+        }
+    }
+
+    sealed class ProjectionLogHandler : ILogHandler
+    {
+        readonly ILogHandler m_Original;
+        internal int Count;
+
+        internal ProjectionLogHandler(ILogHandler original) => m_Original = original;
+        public void LogException(Exception exception, Object context) => m_Original.LogException(exception, context);
+        public void LogFormat(LogType type, Object context, string format, params object[] args)
+        {
+            if (string.Format(CultureInfo.InvariantCulture, format, args) == "Invalid AABB result") Count++;
+            m_Original.LogFormat(type, context, format, args);
+        }
     }
 
     static float[] SizeAndOffset(Vector2 size, Vector2 offset) => new[] { size.x, size.y, offset.x, offset.y };
