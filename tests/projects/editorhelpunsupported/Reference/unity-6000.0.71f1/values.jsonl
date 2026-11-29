@@ -1,0 +1,151 @@
+{"k":"help.server.init","v":"PublicRedirect"}
+{"k":"help.baseUrl.init","v":"https://docs-redirects.unity.com"}
+{"k":"help.has1.null","v":"False"}
+{"k":"help.has2_false.null","v":"False"}
+{"k":"help.url1.null","v":""}
+{"k":"help.url2_false.null","v":""}
+{"k":"help.has1.go","v":"True"}
+{"k":"help.has2_false.go","v":"True"}
+{"k":"help.url1.go","v":"https://docs-redirects.unity.com/class-GameObject?version=6000.0"}
+{"k":"help.url2_false.go","v":"https://docs-redirects.unity.com/class-GameObject?version=6000.0"}
+{"k":"help.fname.go","v":"class-GameObject"}
+{"k":"help.nice1.go","v":"GameObject"}
+{"k":"help.nice2_false.go","v":"GameObject"}
+{"k":"help.has1.transform","v":"True"}
+{"k":"help.has2_false.transform","v":"True"}
+{"k":"help.url1.transform","v":"https://docs-redirects.unity.com/class-Transform?version=6000.0"}
+{"k":"help.url2_false.transform","v":"https://docs-redirects.unity.com/class-Transform?version=6000.0"}
+{"k":"help.fname.transform","v":"class-Transform"}
+{"k":"help.nice1.transform","v":"Transform"}
+{"k":"help.nice2_false.transform","v":"Transform"}
+{"k":"help.has1.camera","v":"True"}
+{"k":"help.has2_false.camera","v":"True"}
+{"k":"help.url1.camera","v":"https://docs-redirects.unity.com/class-Camera?version=6000.0"}
+{"k":"help.url2_false.camera","v":"https://docs-redirects.unity.com/class-Camera?version=6000.0"}
+{"k":"help.fname.camera","v":"class-Camera"}
+{"k":"help.nice1.camera","v":"Camera"}
+{"k":"help.nice2_false.camera","v":"Camera"}
+{"k":"help.has1.helpurl","v":"True"}
+{"k":"help.has2_false.helpurl","v":"True"}
+{"k":"help.url1.helpurl","v":"https://example.com/custom-help"}
+{"k":"help.url2_false.helpurl","v":"https://example.com/custom-help"}
+{"k":"help.fname.helpurl","v":"script-HelpUrlScript"}
+{"k":"help.nice1.helpurl","v":"HelpUrlScript"}
+{"k":"help.nice2_false.helpurl","v":"HelpUrlScript"}
+{"k":"help.has1.helptopic","v":"True"}
+{"k":"help.has2_false.helptopic","v":"True"}
+{"k":"help.url1.helptopic","v":"https://docs-redirects.unity.com/ManualTopicWithoutScheme?version=6000.0"}
+{"k":"help.url2_false.helptopic","v":"https://docs-redirects.unity.com/ManualTopicWithoutScheme?version=6000.0"}
+{"k":"help.fname.helptopic","v":"script-HelpTopicScript"}
+{"k":"help.nice1.helptopic","v":"HelpTopicScript"}
+{"k":"help.nice2_false.helptopic","v":"HelpTopicScript"}
+{"k":"help.has1.plain_mb","v":"True"}
+{"k":"help.has2_false.plain_mb","v":"True"}
+{"k":"help.url1.plain_mb","v":"https://docs-redirects.unity.com/script-PlainHelpScript?version=6000.0"}
+{"k":"help.url2_false.plain_mb","v":"https://docs-redirects.unity.com/script-PlainHelpScript?version=6000.0"}
+{"k":"help.fname.plain_mb","v":"script-PlainHelpScript"}
+{"k":"help.nice1.plain_mb","v":"PlainHelpScript"}
+{"k":"help.nice2_false.plain_mb","v":"PlainHelpScript"}
+{"k":"help.has1.plain_so","v":"True"}
+{"k":"help.has2_false.plain_so","v":"True"}
+{"k":"help.url1.plain_so","v":"https://docs-redirects.unity.com/class-PlainHelpSO?version=6000.0"}
+{"k":"help.url2_false.plain_so","v":"https://docs-redirects.unity.com/class-PlainHelpSO?version=6000.0"}
+{"k":"help.fname.plain_so","v":"class-PlainHelpSO"}
+{"k":"help.nice1.plain_so","v":"PlainHelpSO"}
+{"k":"help.nice2_false.plain_so","v":"PlainHelpSO"}
+{"k":"help.has1.folder","v":"False"}
+{"k":"help.has2_false.folder","v":"False"}
+{"k":"help.url1.folder","v":""}
+{"k":"help.url2_false.folder","v":""}
+{"k":"help.fname.folder","v":""}
+{"k":"help.nice1.folder","v":""}
+{"k":"help.nice2_false.folder","v":""}
+{"k":"help.has1.textasset","v":"True"}
+{"k":"help.has2_false.textasset","v":"True"}
+{"k":"help.url1.textasset","v":"https://docs-redirects.unity.com/class-TextAsset?version=6000.0"}
+{"k":"help.url2_false.textasset","v":"https://docs-redirects.unity.com/class-TextAsset?version=6000.0"}
+{"k":"help.fname.textasset","v":"class-TextAsset"}
+{"k":"help.nice1.textasset","v":"TextAsset"}
+{"k":"help.nice2_false.textasset","v":"TextAsset"}
+{"k":"help.has1.monoscript","v":"True"}
+{"k":"help.has2_false.monoscript","v":"True"}
+{"k":"help.url1.monoscript","v":"https://docs-redirects.unity.com/class-TextAsset?version=6000.0"}
+{"k":"help.url2_false.monoscript","v":"https://docs-redirects.unity.com/class-TextAsset?version=6000.0"}
+{"k":"help.fname.monoscript","v":"class-TextAsset"}
+{"k":"help.nice1.monoscript","v":"TextAsset"}
+{"k":"help.nice2_false.monoscript","v":"TextAsset"}
+{"k":"help.find.http","v":"https://example.com/a"}
+{"k":"help.find.topic","v":"https://docs-redirects.unity.com/class-Transform?version=6000.0"}
+{"k":"help.find.unity_uri","v":"https://docs-redirects.unity.com/ScriptReference/MonoBehaviour.html"}
+{"k":"help.find.manual_idx","v":"https://docs-redirects.unity.com/?section=manual&version=6000.0"}
+{"k":"help.find.api_idx","v":"https://docs-redirects.unity.com/?section=api&version=6000.0"}
+{"k":"help.translate.manual","v":"https://docs-redirects.unity.com/?section=manual&version=6000.0"}
+{"k":"help.translate.api","v":"https://docs-redirects.unity.com/?section=api&version=6000.0"}
+{"k":"help.translate.other","v":"https://example.com/x"}
+{"k":"help.relnotes.final","v":"https://unity3d.com/unity/whats-new/6000.0.71"}
+{"k":"help.relnotes.alpha","v":"https://unity3d.com/unity/alpha/6000.1.0a5"}
+{"k":"help.relnotes.beta","v":"https://unity3d.com/unity/beta/6000.1.0b2"}
+{"k":"help.relnotes.beta_plain","v":"https://unity3d.com/unity/beta/6000.1.0b2"}
+{"k":"help.clearCache.ok","v":"True"}
+{"k":"unsup.isSource0","v":"False"}
+{"k":"unsup.isSourceT","v":"False"}
+{"k":"unsup.isSourceF","v":"False"}
+{"k":"unsup.isBleeding","v":"False"}
+{"k":"unsup.isRelease","v":"True"}
+{"k":"unsup.regVal.after_set_true","v":"False"}
+{"k":"unsup.isDestroySO.live","v":"False"}
+{"k":"unsup.renderSettings.same","v":"True"}
+{"k":"unsup.type.null","v":"<null>"}
+{"k":"unsup.type.empty","v":"<null>"}
+{"k":"unsup.type.transform","v":"UnityEngine.Transform"}
+{"k":"unsup.type.editor","v":"UnityEditor.Editor"}
+{"k":"unsup.type.script","v":"PlainHelpScript"}
+{"k":"unsup.type.system","v":"System.Int32"}
+{"k":"unsup.type.unknown","v":"<null>"}
+{"k":"unsup.nice3.zero","v":"(0,0,0)"}
+{"k":"unsup.nice3.neg_zero","v":"(0,0,0)"}
+{"k":"unsup.nice3.exact","v":"(1,-2.5,3.25)"}
+{"k":"unsup.nice3.tiny_err","v":"(1,0.3,90)"}
+{"k":"unsup.nice3.small","v":"(0,0,0.0001)"}
+{"k":"unsup.nice3.thresh","v":"(1E-05,5E-05,9.9E-05)"}
+{"k":"unsup.nice3.near_int","v":"(1.00001,1.0001,1.500001)"}
+{"k":"unsup.nice3.near_big","v":"(89.9999,89.9995,1000.00012)"}
+{"k":"unsup.nice3.frac","v":"(0.123456784,12.3456783,1234.56775)"}
+{"k":"unsup.nice3.large","v":"(123456.781,-9999.999,1)"}
+{"k":"unsup.nice3.special","v":"(NaN,Infinity,-Infinity)"}
+{"k":"unsup.hidden.normal","v":"False"}
+{"k":"unsup.hidden.dot","v":"False"}
+{"k":"unsup.hidden.tilde","v":"False"}
+{"k":"unsup.hidden.meta","v":"False"}
+{"k":"unsup.hidden.missing","v":"False"}
+{"k":"unsup.hidden.missing_dot","v":"False"}
+{"k":"unsup.hidden.empty","v":"False"}
+{"k":"unsup.hidden.null","v":"ok:False"}
+{"k":"unsup.localid.null","v":"ex:ArgumentNullException"}
+{"k":"unsup.localid.rt","v":"ex:ArgumentException:Input object must be persistent"}
+{"k":"unsup.localid.txt_matches","v":"True"}
+{"k":"unsup.localid_int.txt_matches","v":"True"}
+{"k":"unsup.localid_int.rt","v":"0"}
+{"k":"unsup.localid_int.zero","v":"0"}
+{"k":"unsup.fog_toggled","v":"True"}
+{"k":"unsup.fog_restored","v":"True"}
+{"k":"unsup.shadow_dist_set","v":"123.5"}
+{"k":"unsup.shadow_dist_restored","v":"True"}
+{"k":"unsup.symlink.normal","v":"Assets/SampleText.txt"}
+{"k":"unsup.symlink.empty","v":""}
+{"k":"ap.miniType.null","v":"<null>"}
+{"k":"ap.miniType.go","v":"d_GameObject Icon"}
+{"k":"ap.miniType.transform","v":"d_Transform Icon"}
+{"k":"ap.miniType.camera","v":"d_Camera Icon"}
+{"k":"ap.miniType.tex2d","v":"d_Texture2D Icon"}
+{"k":"ap.miniType.obj","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.comp","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.beh","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.so","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.default_asset","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.monoscript","v":"d_TextAsset Icon"}
+{"k":"ap.miniType.mb","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.script_mb","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.script_so","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniType.int","v":"<null>"}
+{"k":"complete","v":true}
