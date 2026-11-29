@@ -1,0 +1,6 @@
+{
+  "Pre-existing AnimationClip.length returns m_StopTime - m_StartTime when m_HasRange is set (0.75 for AddStart.anim 0.25..1, 0.5 for ranged 0.25..0.75), while Unity 6000.0.71f1 returns the curve duration (1) and keeps startTime/stopTime as stored; startTime, stopTime, and post-edit lengths match, and AnimationClip.length on stored ranges is left for its own task so animatoradditive playback stays unchanged": [
+    "range.addStart.loaded",
+    "range.ranged.beforeSetCurve"
+  ]
+}

@@ -183,6 +183,26 @@ namespace UnityEngine.Tests
                 clip.SetCurve("", typeof(Transform), "localScale.y", AnimationCurve.Linear(0f, 1f, 1f, 2f));
                 Assert.False(clip.hasGenericRootTransform);
                 Assert.Contains("  m_HasGenericRootTransform: 1\n", Write(clip, "EditedAfterBuild"));
+
+                // Unmeasured release family keeps earlier m_BindingsBuilt-based GenericRoot fallback.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                    Assert.Contains("  m_HasGenericRootTransform: 0\n", Write(clip, "EditedAfterBuildUnmeasured"));
+
+                // ClearCurves clears m_SerializedGenericRoot too (m_HasGenericRootTransform: 0).
+                clip.ClearCurves();
+                Assert.False(clip.hasGenericRootTransform);
+                Assert.Contains("  m_HasGenericRootTransform: 0\n", Write(clip, "ClearedAfterBuild"));
+
+                // Overwriting an existing non-Transform float curve via SetCurve preserves insertion order.
+                clip.SetCurve("Z", typeof(Light), "m_Range", AnimationCurve.Linear(0f, 1f, 1f, 2f));
+                clip.SetCurve("A", typeof(Light), "m_Intensity", AnimationCurve.Linear(0f, 1f, 1f, 2f));
+                clip.SetCurve("Z", typeof(Light), "m_Range", AnimationCurve.Linear(0f, 5f, 1f, 6f));
+                var overwritten = AnimationUtility.GetCurveBindings(clip);
+                Assert.Equal(new[] { "Z|Light|m_Range", "A|Light|m_Intensity" }, System.Array.ConvertAll(overwritten, Format));
+
+                // MonoBehaviour.m_Enabled uses customType 24 (matches Bools.anim and animclipsaves).
+                Assert.Equal(24, AnimationClipFiles.CustomType(typeof(MonoBehaviour), "m_Enabled"));
+                Assert.Equal(0, AnimationClipFiles.CustomType(typeof(MonoBehaviour), "ratio"));
             }
             finally { Object.DestroyImmediate(clip); }
         }

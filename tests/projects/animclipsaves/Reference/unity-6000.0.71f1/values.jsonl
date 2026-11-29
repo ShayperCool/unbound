@@ -1,0 +1,49 @@
+{"k":"dirty.loaded","v":false}
+{"k":"dirty.frameRate.same","v":true}
+{"k":"dirty.frameRate.changed","v":true}
+{"k":"dirty.wrapMode.same","v":true}
+{"k":"dirty.wrapMode.changed","v":true}
+{"k":"dirty.localBounds.same","v":true}
+{"k":"dirty.localBounds.changed","v":true}
+{"k":"dirty.ensureQuat.noQuat","v":true}
+{"k":"dirty.setSettings.same","v":true}
+{"k":"dirty.setSettings.changed","v":true}
+{"k":"dirty.setAdditivePose.noopNull","v":false}
+{"k":"dirty.setAdditivePose.timeChanged","v":true}
+{"k":"dirty.setCurve","v":true}
+{"k":"dirty.setEditorCurve","v":true}
+{"k":"dirty.setObjectRefCurve","v":true}
+{"k":"dirty.setEvents","v":true}
+{"k":"dirty.clearCurves","v":true}
+{"k":"dirty.addEvent","v":false}
+{"k":"dirty.eventsSetter","v":false}
+{"k":"dirty.legacySetter","v":false}
+{"k":"range.addStart.loaded","v":"1|0.25|1"}
+{"k":"range.addStart.afterSetCurve","v":"2|0|2"}
+{"k":"range.addStart.afterSetEditorCurve","v":"2|0|2"}
+{"k":"range.addStart.afterSetObjectRef","v":"2.017|0|2.017"}
+{"k":"range.ranged.beforeSetCurve","v":"1|0.25|0.75"}
+{"k":"range.ranged.afterSetCurve","v":"2|0|2"}
+{"k":"range.pose.loaded","v":"0|0|0"}
+{"k":"range.pose.afterClear","v":"1|0|1"}
+{"k":"root.move.loaded","v":true}
+{"k":"root.move.afterSetCurveScale","v":false}
+{"k":"root.move.afterSetCurveScale.saved","v":"m_HasGenericRootTransform: 1"}
+{"k":"root.move.removeRootPos","v":false}
+{"k":"root.move.removeRootPos.saved","v":"m_HasGenericRootTransform: 1"}
+{"k":"root.clearAfterBuild.beforeClear","v":true}
+{"k":"root.clearAfterBuild.afterClear","v":false}
+{"k":"root.clearAfterBuild.saved","v":"m_HasGenericRootTransform: 0"}
+{"k":"root.editor.afterSetCurve.dirty","v":true}
+{"k":"root.editor.afterSetCurve.genericRoot","v":false}
+{"k":"root.editor.afterSetCurve.emptyEditorCurves","v":true}
+{"k":"root.editor.afterSetCurve.emptyBindings","v":true}
+{"k":"root.editor.afterSetCurve.savedGenRoot","v":"m_HasGenericRootTransform: 1"}
+{"k":"root.editor.afterSetCurve.stopTime","v":"m_StopTime: 2"}
+{"k":"root.editor.afterSetEditorCurve.posKeyTimes","v":"0,2"}
+{"k":"root.editor.afterSetEditorCurve.stopTime","v":"m_StopTime: 2"}
+{"k":"root.animatorPlayed.genericRoot","v":true}
+{"k":"root.animatorPlayed.saved","v":"m_HasGenericRootTransform: 1"}
+{"k":"order.overwriteFloat","v":"Z|m_Range; A|m_Intensity"}
+{"k":"binding.monoEnabled.customType","v":"24"}
+{"k":"complete","v":true}
