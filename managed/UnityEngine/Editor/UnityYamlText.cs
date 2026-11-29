@@ -17,6 +17,8 @@ namespace Unbound.Runtime
     {
         internal YKind Kind;
         internal bool Flow;
+        internal bool TagManagerQuote;
+        internal bool QuoteEndsAtHeader;
         /// <summary>A scalar's text as written (quotes included, lines the Editor wrapped kept); empty
         /// for an empty scalar. A flow map's text as read, or null once it changed (it is then
         /// written from its entries).</summary>
@@ -110,11 +112,11 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A scalar's value (quotes and escapes resolved).</summary>
-        internal string Text => Kind == YKind.Scalar ? UnityYamlText.Unquote(Raw) : "";
+        internal string Text => Kind == YKind.Scalar ? UnityYamlText.Unquote(Raw, TagManagerQuote, QuoteEndsAtHeader) : "";
 
         internal YText Clone()
         {
-            var copy = new YText { Kind = Kind, Flow = Flow, Raw = Raw };
+            var copy = new YText { Kind = Kind, Flow = Flow, Raw = Raw, TagManagerQuote = TagManagerQuote, QuoteEndsAtHeader = QuoteEndsAtHeader };
             copy.Keys.AddRange(Keys);
             foreach (var v in Values) copy.Values.Add(v.Clone());
             foreach (var i in Items) copy.Items.Add(i.Clone());
@@ -176,52 +178,108 @@ namespace Unbound.Runtime
             // The Editor writes LF; a file saved with CRLF reads as the same YAML (and is written
             // back with LF, as the Editor writes it).
             text = text.Replace("\r\n", "\n");
+            if (tagManagerScalars) return ParseTagManager(text);
+
             var docs = new List<YTextDocument>();
             var lines = new List<Line>();
-            YTextDocument current = null;
+            string header = null;
             void Flush()
             {
-                if (current == null) return;
+                if (header == null) return;
                 int at = 0;
-                if (lines.Count > 0)
-                {
-                    var first = lines[0].Text;
-                    current.ClassName = first.EndsWith(":", StringComparison.Ordinal) ? first.Substring(0, first.Length - 1) : first;
-                    at = 1;
-                    current.Body = lines.Count > 1 ? ParseBlock(lines, ref at, lines[1].Indent, tagManagerScalars) : YText.Map();
-                }
-                else current.Body = YText.Map();
-                docs.Add(current);
+                docs.Add(ReadDocument(header, lines, ref at, false));
                 lines.Clear();
             }
             char quote = '\0';
+            foreach (var raw in text.Split('\n'))
+            {
+                if (Continues(lines, raw, ref quote)) continue;
+                if (raw.StartsWith("%", StringComparison.Ordinal)) continue;
+                if (raw.StartsWith("--- ", StringComparison.Ordinal))
+                {
+                    Flush();
+                    header = raw;
+                    continue;
+                }
+                if (header != null) Add(lines, raw, ref quote);
+            }
+            Flush();
+            return docs;
+        }
+
+        static List<YTextDocument> ParseTagManager(string text)
+        {
+            var docs = new List<YTextDocument>();
+            var lines = new List<Line>();
             int emptyLines = 0;
             foreach (var raw in text.Split('\n'))
             {
-                if (!tagManagerScalars && Continues(lines, raw, ref quote)) continue;
-                // TagManager quoted values can start physical lines with percent signs or
-                // dashes. Tagged Unity headers still delimit the settings documents.
-                bool insideTagManager = tagManagerScalars && current != null;
-                if (!insideTagManager && raw.StartsWith("%", StringComparison.Ordinal)) continue;
-                if (raw.StartsWith(insideTagManager ? "--- !u!" : "--- ", StringComparison.Ordinal))
-                {
-                    Flush();
-                    emptyLines = 0;
-                    current = new YTextDocument { Header = raw };
-                    ParseHeader(raw, current);
-                    continue;
-                }
-                if (current == null) continue;
-                if (!tagManagerScalars) Add(lines, raw, ref quote);
-                else if (raw.Length == 0) emptyLines++;
+                if (raw.Length == 0) emptyLines++;
                 else
                 {
                     lines.Add(PhysicalLine(raw, emptyLines));
                     emptyLines = 0;
                 }
             }
-            Flush();
+            int at = 0;
+            while (at < lines.Count)
+            {
+                var line = lines[at++];
+                if (DocumentMarker(line))
+                    docs.Add(ReadDocument(line.Text, lines, ref at, true));
+            }
             return docs;
+        }
+
+        static YTextDocument ReadDocument(string header, List<Line> lines, ref int at, bool tagManagerScalars)
+        {
+            var doc = new YTextDocument { Header = header };
+            if (!tagManagerScalars || !TryTagManagerHeader(header, out doc.ClassId, out doc.FileId))
+                ParseHeader(header, doc);
+            if (at < lines.Count && (!tagManagerScalars || !DocumentMarker(lines[at])))
+            {
+                var first = lines[at++];
+                doc.ClassName = first.Text.EndsWith(":", StringComparison.Ordinal) ? first.Text.Substring(0, first.Text.Length - 1) : first.Text;
+                if (at < lines.Count && (!tagManagerScalars || lines[at].Indent > first.Indent))
+                    doc.Body = ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars);
+            }
+            doc.Body ??= YText.Map();
+            return doc;
+        }
+
+        static bool DocumentMarker(Line line) =>
+            line.Indent == 0 && (line.Text == "---" || line.Text.StartsWith("--- ", StringComparison.Ordinal) ||
+                line.Text.StartsWith("---\t", StringComparison.Ordinal) || TryTagManagerHeader(line.Text, out _, out _));
+
+        static bool TryTagManagerHeader(string text, out int classId, out long fileId)
+        {
+            classId = 0;
+            fileId = 0;
+            if (!text.StartsWith("---", StringComparison.Ordinal)) return false;
+            const string whitespace = " \t\r\v\f";
+            var rest = text.AsSpan(3).TrimStart(whitespace);
+            if (!rest.StartsWith("!u!", StringComparison.Ordinal)) return false;
+            rest = rest.Slice(3).TrimStart(whitespace);
+            var classNumber = DecimalPrefix(ref rest);
+            rest = rest.TrimStart(whitespace);
+            if (classNumber.IsEmpty || rest.IsEmpty || rest[0] != '&') return false;
+            rest = rest.Slice(1).TrimStart(whitespace);
+            var fileNumber = DecimalPrefix(ref rest);
+            if (fileNumber.IsEmpty) return false;
+            int.TryParse(classNumber, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out classId);
+            long.TryParse(fileNumber, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out fileId);
+            return true;
+        }
+
+        static ReadOnlySpan<char> DecimalPrefix(ref ReadOnlySpan<char> text)
+        {
+            int sign = !text.IsEmpty && text[0] is '+' or '-' ? 1 : 0;
+            int end = sign;
+            while (end < text.Length && char.IsAsciiDigit(text[end])) end++;
+            if (end == sign) return default;
+            var number = text.Slice(0, end);
+            text = text.Slice(end);
+            return number;
         }
 
         /// <summary>Adds a line of a block (none for a blank one); <paramref name="quote"/> says
@@ -264,16 +322,18 @@ namespace Unbound.Runtime
 
         /// <summary>Whether a closing <paramref name="quote"/> follows <paramref name="from"/>
         /// (<c>''</c> inside single quotes and <c>\"</c> inside double quotes are no ends).</summary>
-        static bool Closes(string text, int from, char quote)
+        static bool Closes(string text, int from, char quote) => ClosingQuote(text, from, quote) >= 0;
+
+        static int ClosingQuote(string text, int from, char quote)
         {
             for (int i = from; i < text.Length; i++)
             {
                 if (quote == '"' && text[i] == '\\') { i++; continue; }
                 if (text[i] != quote) continue;
                 if (quote == '\'' && i + 1 < text.Length && text[i + 1] == '\'') { i++; continue; }
-                return true;
+                return i;
             }
-            return false;
+            return -1;
         }
 
         /// <summary>A file that is one block map at its top level (a <c>.meta</c> file).</summary>
@@ -359,7 +419,7 @@ namespace Unbound.Runtime
         /// scalar's.</summary>
         static void Continuations(YText value, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
-            if (value.Kind != YKind.Scalar) return;
+            if (value.Kind != YKind.Scalar || value.TagManagerQuote) return;
             // The TagManager emitter can wrap a plain name immediately before a dash.
             bool allowDash = tagManagerScalars && value.Raw.Length > 0 && value.Raw[0] is not '\'' and not '"' and not '|' and not '>';
             while (at < lines.Count && lines[at].Indent > indent && KeyEnd(lines[at].Text) < 0 && (allowDash || !IsItem(lines[at].Text)))
@@ -405,19 +465,30 @@ namespace Unbound.Runtime
         static YText ReadValue(string raw, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
             // Parse a quote at the start of the value, after the map or sequence identifies it.
-            if (tagManagerScalars && raw.Length > 0 && (raw[0] is '\'' or '"') && !Closes(raw, 1, raw[0]))
+            if (!tagManagerScalars || raw.Length == 0 || raw[0] is not '\'' and not '"')
+                return Value(FlowLines(raw, lines, ref at, indent));
+
+            char quote = raw[0];
+            bool endsAtHeader = false;
+            if (!Closes(raw, 1, quote))
             {
-                char quote = raw[0];
                 var quoted = new StringBuilder(raw);
                 while (at < lines.Count)
                 {
-                    var next = lines[at++];
+                    var next = lines[at];
+                    if (next.Indent == 0 && TryTagManagerHeader(next.Text, out _, out _))
+                    {
+                        quoted.Append('\n', next.EmptyLinesBefore);
+                        endsAtHeader = true;
+                        break;
+                    }
+                    at++;
                     quoted.Append('\n', next.EmptyLinesBefore + 1).Append(' ', next.Indent).Append(next.Text);
                     if (Closes(next.Text, 0, quote)) break;
                 }
                 raw = quoted.ToString();
             }
-            return Value(FlowLines(raw, lines, ref at, indent));
+            return new YText { Kind = YKind.Scalar, Raw = raw, TagManagerQuote = true, QuoteEndsAtHeader = endsAtHeader };
         }
 
         /// <summary>Where a map entry's key ends (its colon, followed by a space or the line's end);
@@ -694,60 +765,99 @@ namespace Unbound.Runtime
         // ---------------------------------------------------------------- scalars
 
         /// <summary>A scalar's text as written: quotes and escapes resolved, folded lines joined.</summary>
-        internal static string Unquote(string raw)
+        internal static string Unquote(string raw, bool tagManagerQuote = false, bool endsAtHeader = false)
         {
             if (string.IsNullOrEmpty(raw)) return "";
-            if (raw[0] == '\'')
+            string QuotedBody()
             {
-                var body = Fold(raw.Length >= 2 && raw[raw.Length - 1] == '\'' ? raw.Substring(1, raw.Length - 2) : raw.Substring(1));
-                return body.Replace("''", "'");
+                int close = tagManagerQuote ? ClosingQuote(raw, 1, raw[0])
+                    : raw.Length >= 2 && raw[raw.Length - 1] == raw[0] ? raw.Length - 1 : -1;
+                if (close >= 0) return raw.Substring(1, close - 1);
+                return endsAtHeader ? raw.Substring(1) + "\n" : raw.Substring(1);
             }
+            if (raw[0] == '\'')
+                return Fold(QuotedBody()).Replace("''", "'");
             if (raw[0] == '"')
             {
-                var body = Fold(raw.Length >= 2 && raw[raw.Length - 1] == '"' ? raw.Substring(1, raw.Length - 2) : raw.Substring(1));
-                var sb = new StringBuilder();
-                for (int i = 0; i < body.Length; i++)
-                {
-                    char c = body[i];
-                    if (c != '\\' || i + 1 >= body.Length) { sb.Append(c); continue; }
-                    char e = body[++i];
-                    switch (e)
-                    {
-                        case 'n': sb.Append('\n'); break;
-                        case 't': sb.Append('\t'); break;
-                        case 'r': sb.Append('\r'); break;
-                        case '0': sb.Append('\0'); break;
-                        case '"': sb.Append('"'); break;
-                        case '\\': sb.Append('\\'); break;
-                        case '/': sb.Append('/'); break;
-                        case ' ': sb.Append(' '); break;
-                        case 'a': sb.Append('\a'); break;
-                        case 'b': sb.Append('\b'); break;
-                        case 'v': sb.Append('\v'); break;
-                        case 'f': sb.Append('\f'); break;
-                        case 'e': sb.Append('\x1b'); break;
-                        case 'N': sb.Append('\u0085'); break;
-                        case '_': sb.Append('\u00a0'); break;
-                        case 'L': sb.Append('\u2028'); break;
-                        case 'P': sb.Append('\u2029'); break;
-                        case 'U' when i + 8 < body.Length && int.TryParse(body.AsSpan(i + 1, 8), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int scalar) && Rune.IsValid(scalar):
-                            sb.Append(char.ConvertFromUtf32(scalar));
-                            i += 8;
-                            break;
-                        case 'x' when i + 2 < body.Length:
-                            sb.Append((char)int.Parse(body.Substring(i + 1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
-                            i += 2;
-                            break;
-                        case 'u' when i + 4 < body.Length:
-                            sb.Append((char)int.Parse(body.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
-                            i += 4;
-                            break;
-                        default: sb.Append(e); break;
-                    }
-                }
-                return sb.ToString();
+                var body = QuotedBody();
+                return DecodeDoubleQuote(tagManagerQuote ? body : Fold(body), tagManagerQuote);
             }
             return Fold(raw);
+        }
+
+        static string DecodeDoubleQuote(string body, bool physicalLines)
+        {
+            var sb = new StringBuilder();
+            int start = 0;
+            for (int i = 0; i < body.Length; i++)
+            {
+                char c = body[i];
+                if (physicalLines && c == '\n')
+                {
+                    sb.Append(body.AsSpan(start, i - start).TrimEnd(' '));
+                    start = FoldQuotedBreak(body, i + 1, sb);
+                    i = start - 1;
+                    continue;
+                }
+                if (c != '\\' || i + 1 >= body.Length) continue;
+                sb.Append(body.AsSpan(start, i - start));
+                char e = body[++i];
+                switch (e)
+                {
+                    case '\n' when physicalLines:
+                        // An escaped physical break adds no separator to the value.
+                        while (i + 1 < body.Length && body[i + 1] == ' ') i++;
+                        break;
+                    case 'n': sb.Append('\n'); break;
+                    case 't': sb.Append('\t'); break;
+                    case 'r': sb.Append('\r'); break;
+                    case '0': sb.Append('\0'); break;
+                    case '"': sb.Append('"'); break;
+                    case '\\': sb.Append('\\'); break;
+                    case '/': sb.Append('/'); break;
+                    case ' ': sb.Append(' '); break;
+                    case 'a': sb.Append('\a'); break;
+                    case 'b': sb.Append('\b'); break;
+                    case 'v': sb.Append('\v'); break;
+                    case 'f': sb.Append('\f'); break;
+                    case 'e': sb.Append('\x1b'); break;
+                    case 'N': sb.Append('\u0085'); break;
+                    case '_': sb.Append('\u00a0'); break;
+                    case 'L': sb.Append('\u2028'); break;
+                    case 'P': sb.Append('\u2029'); break;
+                    case 'U' when i + 8 < body.Length && int.TryParse(body.AsSpan(i + 1, 8), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int scalar) && Rune.IsValid(scalar):
+                        sb.Append(char.ConvertFromUtf32(scalar));
+                        i += 8;
+                        break;
+                    case 'x' when i + 2 < body.Length:
+                        sb.Append((char)int.Parse(body.Substring(i + 1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                        i += 2;
+                        break;
+                    case 'u' when i + 4 < body.Length:
+                        sb.Append((char)int.Parse(body.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
+                        i += 4;
+                        break;
+                    default: sb.Append(e); break;
+                }
+                start = i + 1;
+            }
+            sb.Append(body.AsSpan(start));
+            return sb.ToString();
+        }
+
+        static int FoldQuotedBreak(string body, int next, StringBuilder sb)
+        {
+            int blanks = 0;
+            while (true)
+            {
+                while (next < body.Length && body[next] == ' ') next++;
+                if (next == body.Length || body[next] != '\n') break;
+                blanks++;
+                next++;
+            }
+            if (blanks == 0) sb.Append(' ');
+            else sb.Append('\n', blanks);
+            return next;
         }
 
         /// <summary>Joins a multi-line scalar's lines as YAML folds them (one line break becomes a
