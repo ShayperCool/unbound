@@ -143,6 +143,7 @@ namespace UnityEngine.Tests
             var point = new Vector2(2, 3);
             var coincident = new[] { point, point, point };
             polygon.points = coincident;
+            polygon.pathCount = 2;
             polygon.SetPath(1, coincident);
             Assert.Equal(coincident, polygon.points);
             Assert.Equal(coincident, polygon.GetPath(1));
@@ -154,6 +155,35 @@ namespace UnityEngine.Tests
             Assert.Equal(ColliderErrorState2D.None, polygon.errorState);
 
             polygon.pathCount = 0;
+            Assert.Equal(0, polygon.shapeCount);
+            Assert.Equal(ColliderErrorState2D.NoShapes, polygon.errorState);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(2)]
+        public void ShortPolygonPathsDependOnTheirOrder(int shortPathLength)
+        {
+            var owner = new GameObject("polygon"); objects.Add(owner);
+            var polygon = owner.AddComponent<PolygonCollider2D>();
+            var point = new Vector2(2, 3);
+            var coincident = new[] { point, point, point };
+            var shortPath = shortPathLength == 0 ? Array.Empty<Vector2>() : new[] { Vector2.zero, Vector2.right };
+
+            polygon.pathCount = 2;
+            polygon.SetPath(0, coincident);
+            if (shortPath.Length > 0) polygon.SetPath(1, shortPath);
+            Assert.Equal(coincident, polygon.GetPath(0));
+            Assert.Equal(shortPath, polygon.GetPath(1));
+            Assert.Equal(0, polygon.shapeCount);
+            Assert.Equal(ColliderErrorState2D.None, polygon.errorState);
+
+            polygon.pathCount = 0;
+            polygon.pathCount = 2;
+            if (shortPath.Length > 0) polygon.SetPath(0, shortPath);
+            polygon.SetPath(1, coincident);
+            Assert.Equal(shortPath, polygon.GetPath(0));
+            Assert.Equal(coincident, polygon.GetPath(1));
             Assert.Equal(0, polygon.shapeCount);
             Assert.Equal(ColliderErrorState2D.NoShapes, polygon.errorState);
         }
