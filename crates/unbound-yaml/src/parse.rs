@@ -226,12 +226,16 @@ impl<'a> Parser<'a> {
 
     fn parse_seq(&mut self, indent: usize, sorting_entries: bool) -> Result<Value> {
         let mut items = Vec::new();
-        let mut resume_outdented = false;
+        let mut resumed_indent = None;
         while let Some(line) = self.peek_content() {
-            if (line.indent != indent && !resume_outdented) || !line.is_seq_item() {
+            if !line.is_seq_item() {
                 break;
             }
-            resume_outdented = false;
+            if line.indent == indent {
+                resumed_indent = None;
+            } else if resumed_indent != Some(line.indent) {
+                break;
+            }
             let content = line.text[1..].trim_start_matches(' ');
             let column = line.indent + (line.text.len() - content.len());
             if content.starts_with(['|', '>'])
@@ -244,10 +248,12 @@ impl<'a> Parser<'a> {
                 if terminal {
                     self.discard_body_lines(1);
                 } else {
-                    match self.discard_tabbed_block_body(indent) {
+                    match self.discard_tabbed_block_body(line.indent) {
                         TabbedBlockEnd::NextLine => {}
                         TabbedBlockEnd::EmptySlot => slots += 1,
-                        TabbedBlockEnd::OutdentedItem => resume_outdented = true,
+                        TabbedBlockEnd::OutdentedItem => {
+                            resumed_indent = self.lines.get(self.pos).map(|next| next.indent);
+                        }
                     }
                 }
                 items.extend(std::iter::repeat_n(Value::Null, slots));
@@ -256,7 +262,7 @@ impl<'a> Parser<'a> {
             let item = if content.is_empty() {
                 self.pos += 1;
                 match self.peek_content() {
-                    Some(next) if next.indent > indent => self.parse_block(next.indent)?,
+                    Some(next) if next.indent > line.indent => self.parse_block(next.indent)?,
                     _ => Value::Null,
                 }
             } else if content == "-" || content.starts_with("- ") || starts_block_map(content, sorting_entries) {
@@ -282,13 +288,13 @@ impl<'a> Parser<'a> {
                     if let Some(tail) = tail {
                         items.push(self.parse_plain_value(
                             tail.trim_end_matches([' ', '\t']).to_owned(),
-                            indent,
+                            line.indent,
                             Some(column),
                         ));
                     }
                     continue;
                 }
-                self.parse_inline(content, indent, line.number, Some(column))?
+                self.parse_inline(content, line.indent, line.number, Some(column))?
             };
             items.push(item);
         }

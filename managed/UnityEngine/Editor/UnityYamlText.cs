@@ -708,11 +708,11 @@ namespace Unbound.Runtime
         static YText ParseSeq(List<Line> lines, ref int at, int indent, bool tagManagerScalars, TagManagerArray array = TagManagerArray.None)
         {
             var seq = YText.Seq();
-            bool resumeOutdented = false;
-            while (at < lines.Count && (lines[at].Indent == indent || resumeOutdented) && IsItem(lines[at].Text))
+            int? resumedIndent = null;
+            while (at < lines.Count && (lines[at].Indent == indent || lines[at].Indent == resumedIndent) && IsItem(lines[at].Text))
             {
-                resumeOutdented = false;
                 var line = lines[at++];
+                if (line.Indent == indent) resumedIndent = null;
                 var text = line.Text;
                 var rest = text.Length > 2 ? text.Substring(2) : "";
                 int itemIndent = line.Indent + 2;
@@ -731,14 +731,14 @@ namespace Unbound.Runtime
                 }
                 if (text == "-" || (tagManagerScalars && rest.Length == 0))
                 {
-                    seq.Items.Add(at < lines.Count && lines[at].Indent > indent ? ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars) : YText.Scalar(null));
+                    seq.Items.Add(at < lines.Count && lines[at].Indent > line.Indent ? ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars) : YText.Scalar(null));
                     seq.Items[seq.Items.Count - 1].Flow = seq.Items[seq.Items.Count - 1].Flow;
                     continue;
                 }
                 bool sortingEntries = array == TagManagerArray.SortingLayers;
                 if (array != TagManagerArray.None && rest.Length > 0 && rest[0] is '[' or '{')
                 {
-                    var item = ReadTagManagerFlow(rest, lines, ref at, indent, sortingEntries, arrayField: false);
+                    var item = ReadTagManagerFlow(rest, lines, ref at, line.Indent, sortingEntries, arrayField: false);
                     if (item != null)
                     {
                         seq.Items.Add(item);
@@ -751,9 +751,9 @@ namespace Unbound.Runtime
                         DiscardTagManagerBody(lines, ref at);
                     else
                     {
-                        var boundary = DiscardTabbedBlockBody(lines, ref at, indent);
+                        var boundary = DiscardTabbedBlockBody(lines, ref at, line.Indent);
                         if (boundary == TabbedBlockEnd.EmptySlot) slots++;
-                        resumeOutdented = boundary == TabbedBlockEnd.OutdentedItem;
+                        if (boundary == TabbedBlockEnd.OutdentedItem) resumedIndent = lines[at].Indent;
                     }
                     for (int i = 0; i < slots; i++)
                         seq.Items.Add(YText.Scalar(""));
@@ -769,17 +769,17 @@ namespace Unbound.Runtime
                     seq.Items.Add(YText.Scalar(""));
                     continue;
                 }
-                var value = ReadValue(rest, lines, ref at, indent, tagManagerScalars, out var tail);
+                var value = ReadValue(rest, lines, ref at, line.Indent, tagManagerScalars, out var tail);
                 seq.Items.Add(value);
                 while (tail != null && tail[0] is '\'' or '"')
-                    seq.Items.Add(ReadValue(tail, lines, ref at, indent, tagManagerScalars, out tail));
+                    seq.Items.Add(ReadValue(tail, lines, ref at, line.Indent, tagManagerScalars, out tail));
                 if (tail != null)
                 {
                     var continued = YText.Scalar(tail.TrimEnd(' ', '\t'));
-                    Continuations(continued, lines, ref at, indent, tagManagerScalars);
+                    Continuations(continued, lines, ref at, line.Indent, tagManagerScalars);
                     seq.Items.Add(continued);
                 }
-                Continuations(value, lines, ref at, indent, tagManagerScalars);
+                Continuations(value, lines, ref at, line.Indent, tagManagerScalars);
             }
             return seq;
         }
