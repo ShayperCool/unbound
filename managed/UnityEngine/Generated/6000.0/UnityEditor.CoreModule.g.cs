@@ -26517,6 +26517,7 @@ namespace UnityEditor.Connect
         [global::Unbound.Stub] public void UnhandledError(string request, int responseCode, string response) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.UnhandledError"); }
         [global::Unbound.Stub] public void ComputerGoesToSleep() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.ComputerGoesToSleep"); }
         [global::Unbound.Stub] public void ComputerDidWakeUp() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.ComputerDidWakeUp"); }
+        public bool online { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.online"); return default; } }
         [global::System.Flags]
         internal enum UnityErrorPriority
         {

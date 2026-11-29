@@ -22,14 +22,24 @@
 {"k":"uc.meta","v":"env=production|apiVer=0.2|config=production|errCode=0|errMsg=Unknown Unity Connect error (0). Please contact support at support@unity.com"}
 {"k":"uc.emptyIds","v":"tokenEmpty=True|uid=anonymous|uname=anonymous|udisp=anonymous|projGuidEmpty=True|orgIdEmpty=True|orgFkEmpty=True"}
 {"k":"uc.projName","v":""}
+{"k":"uc.orgName","v":""}
 {"k":"uc.projectInfo","v":"valid=False|bound=False|buildAllowed=False|coppa=CoppaUndefined|coppaLock=False|moveLock=False"}
+{"k":"uc.projectInfoStrs","v":"pid=|guid=|pname=|oid=|oname=|ofk="}
+{"k":"uc.projectInfoDef","v":"pidNull=True"}
 {"k":"uc.userInfo","v":"valid=False|whitelisted=False|primaryOrgEmpty=True"}
+{"k":"uc.userInfoExtra","v":"uid=anonymous|uname=anonymous|disp=anonymous|ofk=|tok=|orgNames=0"}
+{"k":"uc.userInfoDef","v":"whitelisted=True|uidNull=True|orgNamesNull=True"}
 {"k":"uc.connectInfo","v":"init=True|ready=True|loggedIn=False|error=False|maint=False"}
-{"k":"drawer.coppa","v":"veNotNull=True|veType=VisualElement|children=1|c0Type=TemplateContainer|c0Name="}
-{"k":"drawer.bind","v":"veNotNull=True|veType=VisualElement|children=1|c0Type=TemplateContainer|c0Name="}
+{"k":"uc.connectInfoExtra","v":"workOffline=False|showLogin=False|errMsg="}
+{"k":"uc.connectInfoDef","v":"errMsgNull=True"}
+{"k":"drawer.coppa","v":"veNotNull=True|veType=VisualElement|children=1|c0Type=TemplateContainer|c0Name=|nullAfterDispose=True"}
+{"k":"drawer.bind","v":"veNotNull=True|veType=VisualElement|children=1|c0Type=TemplateContainer|c0Name=|nullAfterDispose=True"}
 {"k":"analytics.orig","v":"False"}
+{"k":"analytics.snap.orig","v":"en=False|plat=False|core=False|dev=False|rt=False|so=False"}
 {"k":"analytics.afterFalse","v":"False"}
+{"k":"analytics.snap.false","v":"en=False|plat=False|core=False|dev=False|rt=False|so=False"}
 {"k":"analytics.afterTrue","v":"True"}
+{"k":"analytics.snap.true","v":"en=True|plat=True|core=False|dev=False|rt=True|so=True"}
 {"k":"uwr.suppress.propFound","v":"True"}
 {"k":"uwr.suppress.def","v":"False"}
 {"k":"uwr.suppress.setTrue","v":"True"}
