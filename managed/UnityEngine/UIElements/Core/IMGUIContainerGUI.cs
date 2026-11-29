@@ -142,38 +142,36 @@ namespace UnityEngine.UIElements
             var type = evt.type;
             if (type != EventType.Layout) ApplyFocusEvents();
             bool exited = false;
-            bool pushed = false;
             try
             {
-                pushed = true;
                 UIElementsUtility.PushContainer(this);
-                handler();
-            }
-            catch (Exception exception)
-            {
-                // A Layout pass never interrupts the panel's layout or the event that follows it.
-                if (type != EventType.Layout) throw;
-                exited = GUIUtility.IsExitGUIException(exception);
-                if (!exited) Debug.LogException(exception);
-            }
-            finally
-            {
-                if (evt.type != EventType.Layout && canAffectFocus)
-                {
-                    SyncPanelFocus(type);
-                    m_HasFocusableControls = GUIUtility.HasFocusableControls();
-                }
                 try
                 {
-                    if (pushed) UIElementsUtility.PopContainer(this);
+                    handler();
+                }
+                catch (Exception exception)
+                {
+                    // A Layout pass never interrupts the panel's layout or the event that follows it.
+                    if (type != EventType.Layout) throw;
+                    exited = GUIUtility.IsExitGUIException(exception);
+                    if (!exited) Debug.LogException(exception);
                 }
                 finally
                 {
-                    bool reportClips = !exited && evt.rawType != EventType.Ignore && evt.rawType != EventType.Used;
-                    GUIUtility.EndContainerGUI(outer, layoutSize, reportClips);
-                    Event.current = outerEvent;
-                    RestoreGlobals(globals);
+                    if (evt.type != EventType.Layout && canAffectFocus)
+                    {
+                        SyncPanelFocus(type);
+                        m_HasFocusableControls = GUIUtility.HasFocusableControls();
+                    }
+                    UIElementsUtility.PopContainer();
                 }
+            }
+            finally
+            {
+                bool reportClips = !exited && evt.rawType != EventType.Ignore && evt.rawType != EventType.Used;
+                GUIUtility.EndContainerGUI(outer, layoutSize, reportClips);
+                Event.current = outerEvent;
+                RestoreGlobals(globals);
             }
             if (evt.type == EventType.Layout
                 && (!Mathf.Approximately(measuredWidth, layoutMeasuredWidth) || !Mathf.Approximately(measuredHeight, layoutMeasuredHeight)))
