@@ -144,47 +144,29 @@ namespace UnityEngine.VFX
             get { Load(); return s_RenderPipeSettingsPath; }
         }
 
-        internal static void ResyncMaterials(VisualEffectAsset asset) { }
-
         internal static void CleanupEmptyBatches(bool force = false) { }
 
         public static void FlushEmptyBatches() => CleanupEmptyBatches(true);
 
         public static VFXBatchedEffectInfo GetBatchedEffectInfo(VisualEffectAsset vfx)
         {
-            if (vfx == null) throw new ArgumentNullException(nameof(vfx));
-            uint active = 0;
-            for (int i = 0; i < s_Effects.Count; i++)
-                if (s_Effects[i] != null && ReferenceEquals(s_Effects[i].visualEffectAsset, vfx))
-                    active++;
-            return new VFXBatchedEffectInfo
-            {
-                vfxAsset = vfx,
-                activeBatchCount = active > 0 ? 1u : 0u,
-                activeInstanceCount = active,
-                totalInstanceCapacity = active,
-                maxInstancePerBatchCapacity = active,
-            };
+            Object.ThrowIfNullArgument(vfx, nameof(vfx));
+            Stubs.NotImplemented("UnityEngine.VFX.VFXManager.GetBatchedEffectInfo");
+            return default;
         }
 
         public static void GetBatchedEffectInfos(List<VFXBatchedEffectInfo> infos)
         {
             if (infos == null) throw new ArgumentNullException(nameof(infos));
             infos.Clear();
-            HashSet<VisualEffectAsset> seen = null;
             for (int i = 0; i < s_Effects.Count; i++)
             {
-                var asset = s_Effects[i]?.visualEffectAsset;
-                if (asset == null) continue;
-                seen ??= new HashSet<VisualEffectAsset>();
-                if (seen.Add(asset)) infos.Add(GetBatchedEffectInfo(asset));
+                if (s_Effects[i]?.visualEffectAsset != null)
+                {
+                    Stubs.Ignored("VFXManager.GetBatchedEffectInfos", "live VFX batch metrics are not implemented; returns empty list");
+                    break;
+                }
             }
-        }
-
-        internal static VFXBatchInfo GetBatchInfo(VisualEffectAsset vfx, uint batchIndex)
-        {
-            if (vfx == null) throw new ArgumentNullException(nameof(vfx));
-            return default;
         }
     }
 }

@@ -9,6 +9,7 @@ using Unity.Profiling.Editor;
 using UnityEditor;
 using UnityEditor.Profiling;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.VFX;
 
@@ -241,16 +242,29 @@ public static class VfxProfRunner
         // Texture format
         var texRgba = new Texture2D(2, 2, TextureFormat.RGBA32, false);
         var texFloat = new Texture2D(2, 2, TextureFormat.RGBAFloat, false);
+        var tex3d = new Texture3D(2, 2, 2, TextureFormat.RGBA32, false);
+        var texCube = new Cubemap(2, TextureFormat.RGBA32, false);
+        var texDestroyed = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+        UnityEngine.Object.DestroyImmediate(texDestroyed);
+        var rtUnorm = new RenderTexture(4, 4, 0, GraphicsFormat.R8G8B8A8_UNorm);
+        var rtSnorm = new RenderTexture(4, 4, 0, GraphicsFormat.R8G8B8A8_SNorm);
+        var rtDepth = new RenderTexture(4, 4, 24, GraphicsFormat.None);
         try
         {
             uint fmtRgba = (uint)M(etType, "GetTextureFormat").Invoke(null, new object[] { texRgba });
             uint fmtFloat = (uint)M(etType, "GetTextureFormat").Invoke(null, new object[] { texFloat });
             Emit("vfx.expr.tex.fmt", $"rgba32={fmtRgba}|rgbaFloat={fmtFloat}|null={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { null }))}");
+            Emit("vfx.expr.tex.extra", $"t3d={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { tex3d }))}|cube={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { texCube }))}|destroyed={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { texDestroyed }))}|rtUnorm={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtUnorm }))}|rtSnorm={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtSnorm }))}|rtDepth={TryEval(() => M(etType, "GetTextureFormat").Invoke(null, new object[] { rtDepth }))}");
         }
         finally
         {
             UnityEngine.Object.DestroyImmediate(texRgba);
             UnityEngine.Object.DestroyImmediate(texFloat);
+            UnityEngine.Object.DestroyImmediate(tex3d);
+            UnityEngine.Object.DestroyImmediate(texCube);
+            UnityEngine.Object.DestroyImmediate(rtUnorm);
+            UnityEngine.Object.DestroyImmediate(rtSnorm);
+            UnityEngine.Object.DestroyImmediate(rtDepth);
         }
     }
 
@@ -260,8 +274,11 @@ public static class VfxProfRunner
         var c2 = new ProfilerCounterDescriptor("DrawCalls", ProfilerCategory.Render);
         Emit("prof.counter", $"c1={c1.Name}:{c1.CategoryName}:{c1}|c2={c2.Name}:{c2.CategoryName}");
 
+        var attrDef = new ProfilerModuleMetadataAttribute("Default Module");
         var attr = new ProfilerModuleMetadataAttribute("Custom Module") { IconPath = "Icons/Test.png" };
         Emit("prof.attr", $"name={attr.DisplayName}|icon={attr.IconPath}");
+        var locCtor = typeof(ProfilerModuleMetadataAttribute).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null, new[] { typeof(string), typeof(Type) }, null);
+        Emit("prof.attr.def", $"defIcon={attrDef.IconPath}|badType={TryEval(() => locCtor.Invoke(new object[] { "Key", typeof(object) }))}|nullType={TryEval(() => locCtor.Invoke(new object[] { "Key", null }))}");
 
         var sel1 = new ProfilerTimeSampleSelection(5, "Main Group", "Main Thread", 1234UL, 7, "MySample");
         Emit("prof.sel1", $"frame={sel1.frameIndex}|grp={sel1.threadGroupName}|thr={sel1.threadName}|tid={sel1.threadId}|idx={sel1.rawSampleIndex}|cnt={sel1.rawSampleIndices.Count}|name={sel1.sampleDisplayName}|depth={sel1.markerPathDepth}");
@@ -272,5 +289,8 @@ public static class VfxProfRunner
         var selCopy = new ProfilerTimeSampleSelection(sel2);
         Emit("prof.selCopy", $"frame={selCopy.frameIndex}|idx={selCopy.rawSampleIndex}|cnt={selCopy.rawSampleIndices.Count}|name={selCopy.sampleDisplayName}");
         Emit("prof.selInvalid", $"nullList={TryEval(() => new ProfilerTimeSampleSelection(0, "", "Main", 0, (IList<int>)null))}|emptyList={TryEval(() => new ProfilerTimeSampleSelection(0, "", "Main", 0, Array.Empty<int>()))}|nullCopy={TryEval(() => new ProfilerTimeSampleSelection(null))}");
+
+        var selNullGrp = new ProfilerTimeSampleSelection(5, null, "Main Thread", 0UL, 0);
+        Emit("prof.sel.extra", $"grp={(selNullGrp.threadGroupName == null ? "<null>" : selNullGrp.threadGroupName)}|mPathNull={selNullGrp.markerNamePath == null}|negFrame={TryEval(() => new ProfilerTimeSampleSelection(-1, "", "Main", 0UL, 0))}|nullThr={TryEval(() => new ProfilerTimeSampleSelection(0, "", null, 0UL, 0))}|emptyThr={TryEval(() => new ProfilerTimeSampleSelection(0, "", "", 0UL, 0))}|negIdx={TryEval(() => new ProfilerTimeSampleSelection(0, "", "Main", 0UL, new[] { -1 }))}");
     }
 }

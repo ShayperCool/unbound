@@ -5,6 +5,7 @@ using Unity.Profiling.Editor;
 using UnityEditor.Profiling;
 using UnityEditor.VFX;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.VFX;
 using Xunit;
 
@@ -133,16 +134,31 @@ namespace UnityEngine.Tests
 
             var tRgba = new Texture2D(2, 2, TextureFormat.RGBA32, false);
             var tFloat = new Texture2D(2, 2, TextureFormat.RGBAFloat, false);
+            var t3d = new Texture3D(2, 2, 2, TextureFormat.RGBA32, false);
+            var tCube = new Cubemap(2, TextureFormat.RGBA32, false);
+            var tDestroyed = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+            UnityEngine.Object.DestroyImmediate(tDestroyed);
+            var rtUnorm = new RenderTexture(4, 4, 0, GraphicsFormat.R8G8B8A8_UNorm);
+            var rtDepth = new RenderTexture(4, 4, 24, GraphicsFormat.None);
             try
             {
                 Assert.Equal((uint)TextureFormat.RGBA32, VFXExpressionTexture.GetTextureFormat(tRgba));
                 Assert.Equal((uint)TextureFormat.RGBAFloat, VFXExpressionTexture.GetTextureFormat(tFloat));
+                Assert.Equal((uint)TextureFormat.RGBA32, VFXExpressionTexture.GetTextureFormat(t3d));
+                Assert.Equal((uint)TextureFormat.RGBA32, VFXExpressionTexture.GetTextureFormat(tCube));
+                Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(tDestroyed));
+                Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(rtUnorm));
+                Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(rtDepth));
                 Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(null));
             }
             finally
             {
                 UnityEngine.Object.DestroyImmediate(tRgba);
                 UnityEngine.Object.DestroyImmediate(tFloat);
+                UnityEngine.Object.DestroyImmediate(t3d);
+                UnityEngine.Object.DestroyImmediate(tCube);
+                UnityEngine.Object.DestroyImmediate(rtUnorm);
+                UnityEngine.Object.DestroyImmediate(rtDepth);
             }
         }
 
@@ -158,6 +174,11 @@ namespace UnityEngine.Tests
             Assert.Equal("DrawCalls", c2.Name);
             Assert.Equal("Render", c2.CategoryName);
 
+            var attrDefault = new ProfilerModuleMetadataAttribute("Default Module");
+            Assert.Equal("Profiler.Custom", attrDefault.IconPath);
+            Assert.Throws<ArgumentNullException>(() => new ProfilerModuleMetadataAttribute("X", null));
+            Assert.Throws<ArgumentException>(() => new ProfilerModuleMetadataAttribute("X", typeof(object)));
+
             var attr = new ProfilerModuleMetadataAttribute("Custom Module") { IconPath = "Icons/Test.png" };
             Assert.Equal("Custom Module", attr.DisplayName);
             Assert.Equal("Icons/Test.png", attr.IconPath);
@@ -166,14 +187,16 @@ namespace UnityEngine.Tests
             Assert.True(ProfilerModuleChartType.StackedTimeArea.IsStackedChartType());
             Assert.False(ProfilerModuleChartType.Line.IsStackedChartType());
 
-            var sel1 = new ProfilerTimeSampleSelection(5, "Main Group", "Main Thread", 1234UL, 7, "MySample");
+            var sel1 = new ProfilerTimeSampleSelection(5, null, "Main Thread", 1234UL, 7, "MySample");
             Assert.Equal(5, sel1.frameIndex);
-            Assert.Equal("Main Group", sel1.threadGroupName);
+            Assert.Equal("", sel1.threadGroupName);
             Assert.Equal("Main Thread", sel1.threadName);
             Assert.Equal(1234UL, sel1.threadId);
             Assert.Equal(7, sel1.rawSampleIndex);
             Assert.Single(sel1.rawSampleIndices);
             Assert.Equal("MySample", sel1.sampleDisplayName);
+            Assert.Null(sel1.markerNamePath);
+            Assert.Null(sel1.markerIdPath);
             Assert.Equal(0, sel1.markerPathDepth);
 
             var sel2 = new ProfilerTimeSampleSelection(9, "", "Worker 0", 99UL, new[] { 3, 5, 8 }, "BatchSample");
@@ -184,7 +207,13 @@ namespace UnityEngine.Tests
             Assert.Equal(9, copy.frameIndex);
             Assert.Equal(3, copy.rawSampleIndex);
             Assert.Equal("BatchSample", copy.sampleDisplayName);
+            Assert.False(copy.frameIndexIsSafe);
 
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ProfilerTimeSampleSelection(-1, "", "Main", 0, 0));
+            Assert.Throws<ArgumentNullException>(() => new ProfilerTimeSampleSelection(0, "", null, 0, 0));
+            Assert.Throws<ArgumentException>(() => new ProfilerTimeSampleSelection(0, "", "", 0, 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ProfilerTimeSampleSelection(0, "", "Main", 0, -1));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new ProfilerTimeSampleSelection(0, "", "Main", 0, new[] { 0, -2 }));
             Assert.Throws<ArgumentNullException>(() => new ProfilerTimeSampleSelection(0, "", "Main", 0, (IList<int>)null));
             Assert.Throws<ArgumentException>(() => new ProfilerTimeSampleSelection(0, "", "Main", 0, Array.Empty<int>()));
             Assert.Throws<ArgumentNullException>(() => new ProfilerTimeSampleSelection(null));

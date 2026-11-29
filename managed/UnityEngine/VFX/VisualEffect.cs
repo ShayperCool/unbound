@@ -140,7 +140,11 @@ namespace UnityEngine.VFX
             EvaluateExpressions = 2,
         }
 
-        internal void RecreateData() => AssetRebuilt();
+        internal void RecreateData()
+        {
+            if (m_Asset == null) return;
+            Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.RecreateData");
+        }
 
         internal void RegisterForProfiling() => m_RegisteredForProfiling = true;
 
@@ -150,25 +154,28 @@ namespace UnityEngine.VFX
 
         internal string GetCPUEffectMarkerName(int markerIndex)
         {
-            if (m_Asset == null || markerIndex < 0 || markerIndex > (int)VFXCPUEffectMarkers.EvaluateExpressions)
-                throw new ArgumentException($"Invalid CPU effect marker index {markerIndex}.", nameof(markerIndex));
-            return $"{m_Asset.name}.{(VFXCPUEffectMarkers)markerIndex}";
+            if (m_Asset == null)
+                throw new ArgumentException($"CPU effect marker #{markerIndex} is not available on VisualEffect '{name}' without an asset.", nameof(markerIndex));
+            Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.GetCPUEffectMarkerName");
+            return null;
         }
 
         internal string GetCPUEffectMarkerName(VFXCPUEffectMarkers markerId) => GetCPUEffectMarkerName((int)markerId);
 
         internal string GetCPUSystemMarkerName(string systemName)
         {
-            if (m_Asset == null || string.IsNullOrEmpty(systemName))
-                throw new ArgumentException($"CPU system marker '{systemName}' is not available on VisualEffect '{name}'.", nameof(systemName));
-            return $"{m_Asset.name}.{systemName}";
+            if (m_Asset == null)
+                throw new ArgumentException($"CPU system marker '{systemName}' is not available on VisualEffect '{name}' without an asset.", nameof(systemName));
+            Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.GetCPUSystemMarkerName");
+            return null;
         }
 
         internal string GetGPUTaskMarkerName(string systemName, int taskIndex)
         {
-            if (m_Asset == null || string.IsNullOrEmpty(systemName) || taskIndex < 0)
-                throw new ArgumentException($"GPU task marker '{systemName}' #{taskIndex} is not available on VisualEffect '{name}'.", nameof(systemName));
-            return $"{m_Asset.name}.{systemName}.{taskIndex}";
+            if (m_Asset == null)
+                throw new ArgumentException($"GPU task marker '{systemName}' #{taskIndex} is not available on VisualEffect '{name}' without an asset.", nameof(systemName));
+            Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.GetGPUTaskMarkerName");
+            return null;
         }
 
         public bool pause
