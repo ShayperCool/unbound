@@ -75,16 +75,23 @@ namespace UnityEngine.Tests
             var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             candidates.Add(Path.Combine(home, "Unity/Hub/Editor/6000.0.71f1/Editor/Data/MonoBleedingEdge/lib/mono/4.5"));
             candidates.Add("/Applications/Unity/Hub/Editor/6000.0.71f1/Unity.app/Contents/MonoBleedingEdge/lib/mono/4.5");
+            static void AddEditorRoot(List<string> candidates, string root)
+            {
+                candidates.Add(Path.Combine(root, "Editor/Data/MonoBleedingEdge/lib/mono/4.5"));
+                candidates.Add(Path.Combine(root, "Unity.app/Contents/MonoBleedingEdge/lib/mono/4.5"));
+                candidates.Add(Path.Combine(root, "Data/MonoBleedingEdge/lib/mono/4.5"));
+                candidates.Add(Path.Combine(root, "Contents/MonoBleedingEdge/lib/mono/4.5"));
+            }
+
             var xdg = Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
             var editorsDir = Path.Combine(string.IsNullOrEmpty(xdg) ? Path.Combine(home, ".cache") : xdg, "unbound", "editors");
             if (Directory.Exists(editorsDir))
             {
                 foreach (var entry in Directory.GetDirectories(editorsDir))
                 {
-                    candidates.Add(Path.Combine(entry, "Editor/Data/MonoBleedingEdge/lib/mono/4.5"));
-                    candidates.Add(Path.Combine(entry, "Unity.app/Contents/MonoBleedingEdge/lib/mono/4.5"));
-                    candidates.Add(Path.Combine(entry, "Data/MonoBleedingEdge/lib/mono/4.5"));
-                    candidates.Add(Path.Combine(entry, "Contents/MonoBleedingEdge/lib/mono/4.5"));
+                    AddEditorRoot(candidates, entry);
+                    foreach (var sub in Directory.GetDirectories(entry))
+                        AddEditorRoot(candidates, sub);
                 }
             }
             foreach (var dir in candidates)
@@ -238,8 +245,9 @@ namespace UnityEngine.Tests
             Assert.Equal("{class: 'TypeTextBox`1[[System.Object, mscorlib]]', ns: UnityEngine.Tests, asm: " + Assembly + "}",
                 ManagedReferenceIds.TypeText(typeof(TypeTextBox<object>)));
 
-            // ManagedTypeName reports loudly via Stubs.Ignored when falling back on a closed unmapped type.
+            // ManagedTypeName reports loudly via Stubs.Ignored when falling back on unmapped, element, or open generic types.
             Stubs.Forget("SerializedProperty.managedReferenceFullTypename");
+            Stubs.Forget("SerializedProperty.managedReferenceFieldTypename");
             var prev = Debug.unityLogger.logHandler;
             var capture = new WarningCapture();
             try
@@ -248,11 +256,17 @@ namespace UnityEngine.Tests
                 var fallback = SerializedTree.ManagedTypeName(typeof(TypeTextBox<HashSet<int>>));
                 Assert.Contains("TypeTextBox`1", fallback);
                 Assert.Contains(capture.Warnings, w => w.Contains("SerializedProperty.managedReferenceFullTypename"));
+
+                capture.Warnings.Clear();
+                var fieldFallback = SerializedTree.ManagedTypeName(typeof(int[]), "SerializedProperty.managedReferenceFieldTypename");
+                Assert.Contains("System.Int32[]", fieldFallback);
+                Assert.Contains(capture.Warnings, w => w.Contains("SerializedProperty.managedReferenceFieldTypename"));
             }
             finally
             {
                 Debug.unityLogger.logHandler = prev;
                 Stubs.Forget("SerializedProperty.managedReferenceFullTypename");
+                Stubs.Forget("SerializedProperty.managedReferenceFieldTypename");
             }
 
             // A plain class is written as before.
