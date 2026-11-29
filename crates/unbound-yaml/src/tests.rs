@@ -141,22 +141,22 @@ fn comment_markers_in_scalar_continuations_are_kept() {
 }
 
 #[test]
-fn string_documents_preserve_null_spellings() {
-    let text = "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  flow: [null, ~]\n";
+fn string_documents_preserve_unquoted_literals() {
+    let text = "--- !u!78 &1\nTagManager:\n  tags:\n  - null\n  - ~\n  -\n  - wrapped\n    #tail\n  # comment\n  flow: [null, ~]\n";
     let documents = super::parse_documents_with(text, true).unwrap();
     let body = &documents[0].body;
     let tags = body.get("tags").unwrap().as_seq().unwrap();
     assert_eq!(tags[0].as_str(), Some("null"));
     assert_eq!(tags[1].as_str(), Some("~"));
     assert_eq!(tags[2], Value::Null);
+    assert_eq!(tags[3].as_str(), Some("wrapped #tail"));
     let flow = body.get("flow").unwrap().as_seq().unwrap();
     assert_eq!(flow, &tags[..2]);
 
     let ordinary = parse_documents(text).unwrap();
-    assert_eq!(
-        ordinary[0].body.get("tags").unwrap().as_seq().unwrap(),
-        &[const { Value::Null }; 3]
-    );
+    let ordinary_tags = ordinary[0].body.get("tags").unwrap().as_seq().unwrap();
+    assert_eq!(&ordinary_tags[..3], &[const { Value::Null }; 3]);
+    assert_eq!(ordinary_tags[3].as_str(), Some("wrapped"));
 }
 
 #[test]

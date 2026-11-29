@@ -31,7 +31,7 @@ pub fn parse_documents(text: &str) -> Result<Vec<Document>> {
     parse_documents_with(text, false)
 }
 
-fn parse_documents_with(text: &str, null_scalars_are_strings: bool) -> Result<Vec<Document>> {
+fn parse_documents_with(text: &str, literal_strings: bool) -> Result<Vec<Document>> {
     let mut chunks = Vec::new();
     let mut offset = 0;
     let mut line = 0;
@@ -52,7 +52,7 @@ fn parse_documents_with(text: &str, null_scalars_are_strings: bool) -> Result<Ve
     chunks
         .into_par_iter()
         .map(|(header, body, first_line)| {
-            parse_document(header, body, first_line, null_scalars_are_strings)
+            parse_document(header, body, first_line, literal_strings)
                 .with_context(|| format!("in document `{header}` (line {first_line})"))
         })
         .collect()
@@ -62,7 +62,7 @@ fn parse_document(
     header: &str,
     body: &str,
     first_line: usize,
-    null_scalars_are_strings: bool,
+    literal_strings: bool,
 ) -> Result<Document> {
     // `--- !u!1 &123 stripped`
     let mut class_id = 0;
@@ -77,7 +77,7 @@ fn parse_document(
             stripped = true;
         }
     }
-    let mut parser = parse::Parser::new(body, first_line, null_scalars_are_strings);
+    let mut parser = parse::Parser::new(body, first_line, literal_strings);
     let value = parser.parse_block(0)?;
     let (type_name, body) = match value {
         Value::Map(mut map) if !map.is_empty() => map.0.swap_remove(0),
