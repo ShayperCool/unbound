@@ -353,6 +353,33 @@ fn tag_manager_block_tabs_distinguish_names_and_sorting_entries() {
 }
 
 #[test]
+fn tag_manager_tabs_are_classified_at_the_value_boundary() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n",
+        "  \"tags\":\t[Ordinary]\n",
+        "  m_SortingLayers:\n",
+        "  - {name: \"Fore:\tGround\", uniqueID: 42, locked: 0}\n",
+        "  -  {name: Next, uniqueID: 77, locked: 0}\n",
+        "  m_RenderingLayers: [Default, After]\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let body = &documents[0].body;
+    assert!(body.get("tags").and_then(Value::as_seq).unwrap().is_empty());
+    let sorting = body.get("m_SortingLayers").and_then(Value::as_seq).unwrap();
+    assert_eq!(
+        sorting[1].get("name").and_then(Value::as_str),
+        Some("Fore:\tGround")
+    );
+    assert_eq!(sorting[1].get("uniqueID").and_then(Value::as_i64), Some(42));
+    assert_eq!(sorting[2].get("name").and_then(Value::as_str), Some("Next"));
+    let rendering = body
+        .get("m_RenderingLayers")
+        .and_then(Value::as_seq)
+        .unwrap();
+    assert_eq!(rendering[1].as_str(), Some("After"));
+}
+
+#[test]
 fn tag_manager_sorting_collections_read_values_in_source_order() {
     for (items, expected) in [
         ("{name: Custom, uniqueID: 42, locked: 0}", vec![("Default", 0), ("", 1), ("", 1)]),

@@ -706,14 +706,21 @@ namespace Unbound.Runtime
                 var text = lines[at].Text;
                 at++;
                 var rest = text.Length > 2 ? text.Substring(2) : "";
+                int itemIndent = indent + 2;
+                if (tagManagerScalars)
+                {
+                    var value = rest.TrimStart(' ');
+                    itemIndent += rest.Length - value.Length;
+                    rest = value;
+                }
                 if (IsItem(rest))
                 {
                     // Compact nested sequences, e.g. a Sprite's `- - {x: ..., y: ...}`.
-                    lines.Insert(at, new Line { Indent = indent + 2, Text = rest });
-                    seq.Items.Add(ParseSeq(lines, ref at, indent + 2, tagManagerScalars));
+                    lines.Insert(at, new Line { Indent = itemIndent, Text = rest });
+                    seq.Items.Add(ParseSeq(lines, ref at, itemIndent, tagManagerScalars));
                     continue;
                 }
-                if (text == "-")
+                if (text == "-" || (tagManagerScalars && rest.Length == 0))
                 {
                     seq.Items.Add(at < lines.Count && lines[at].Indent > indent ? ParseBlock(lines, ref at, lines[at].Indent, tagManagerScalars) : YText.Scalar(null));
                     seq.Items[seq.Items.Count - 1].Flow = seq.Items[seq.Items.Count - 1].Flow;
@@ -731,7 +738,7 @@ namespace Unbound.Runtime
                 }
                 if (KeyEnd(rest, sortingEntries) >= 0)
                 {
-                    seq.Items.Add(ParseMap(lines, ref at, indent + 2, rest, tagManagerScalars));
+                    seq.Items.Add(ParseMap(lines, ref at, itemIndent, rest, tagManagerScalars));
                     continue;
                 }
                 if (tagManagerScalars && rest.Length > 0 && rest[0] is not '\'' and not '"' && rest.Contains(":\t", StringComparison.Ordinal))
