@@ -1015,11 +1015,12 @@ pub fn storage(
         {
             return unsupported("automatic ETC_RGB4 textures whose sides are not powers of two");
         }
-        // Uncompressible-size fallback formats for explicit EAC_R, EAC_RG and ETC2_RGBA1 are
-        // unmeasured in Unity 6000.0.71f1; stay loudly unsupported instead of guessing RGB24/RGBA32.
-        if s.explicit_format.is_some() && (format.is_eac() || format == BlockFormat::Etc2Rgba1) {
+        // Uncompressible-size fallback formats for EAC_R, EAC_RG and ETC2_RGBA1 (automatic or
+        // explicit) are unmeasured in Unity 6000.0.71f1; stay loudly unsupported instead of
+        // guessing R8/RGB24/RGBA32.
+        if format.is_eac() || format == BlockFormat::Etc2Rgba1 {
             return unsupported(&format!(
-                "uncompressible size {}x{} for explicit {format:?}",
+                "uncompressible size {}x{} for {format:?}",
                 texture.width, texture.height
             ));
         }
