@@ -256,6 +256,15 @@ namespace Unbound.Runtime
             if (!text.StartsWith("%YAML", StringComparison.Ordinal)) return false;
             bool tagManager = file.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured;
             file.Documents = UnityYamlText.Parse(text, tagManager);
+            if (tagManager)
+            {
+                foreach (var document in file.Documents)
+                {
+                    var sorting = document.Body.Get("m_SortingLayers");
+                    if (sorting is { Kind: YKind.Map or YKind.Seq })
+                        document.Body.Set("m_SortingLayers", ReadSortingLayers(sorting));
+                }
+            }
             file.LoadedPath = file.FilePath;
             return true;
         }
@@ -418,7 +427,7 @@ namespace Unbound.Runtime
             if (sorting != null && sorting.Count > 0)
             {
                 SortingLayer.s_Layers.Clear();
-                foreach (var l in sorting) SortingLayer.s_Layers.Add((l.Str("name"), unchecked((int)(uint)l.Long("uniqueID"))));
+                foreach (var l in sorting) SortingLayer.AddProjectLayer(l.Str("name"), unchecked((int)(uint)l.Long("uniqueID")));
             }
             else if (Compat.TagManagerScalarLayoutMeasured && !IsUnparsedLayerList(sortingNode))
             {
@@ -463,6 +472,24 @@ namespace Unbound.Runtime
             var layers = YText.Seq();
             layers.Items.Add(SerializeSortingLayer("Default", 0, false));
             return layers;
+        }
+
+        static YText ReadSortingLayers(YText value)
+        {
+            var list = YText.Seq();
+            var entries = value.Kind == YKind.Map ? value.Values : value.Items;
+            bool hasDefault = false;
+            foreach (var entry in entries)
+            {
+                bool first = list.Items.Count == 0;
+                var layer = entry.Kind == YKind.Map ? entry : YText.Map();
+                if (layer.Get("name") == null) layer.Add("name", YText.Scalar(first ? "Default" : ""));
+                if (layer.Get("uniqueID") == null) layer.Add("uniqueID", YText.Scalar(first ? "0" : "1"));
+                hasDefault |= unchecked((uint)layer.Get("uniqueID").ToNode().AsLong()) == 0;
+                list.Items.Add(layer);
+            }
+            if (!hasDefault) list.Items.Insert(0, SerializeSortingLayer("Default", 0, false));
+            return list;
         }
 
         static void ApplyPlayer(YNode body)
@@ -655,7 +682,7 @@ namespace Unbound.Runtime
             foreach (var layer in sortingLayers)
                 sorting.Items.Add(SerializeSortingLayer(layer.Str("name"), unchecked((uint)layer.Long("uniqueID")), layer.Int("locked") != 0));
             var originalSorting = document.Body.Get("m_SortingLayers");
-            body.Add("m_SortingLayers", IsUnparsedList(originalSorting) ? originalSorting : sorting);
+            body.Add("m_SortingLayers", IsUnparsedLayerList(source.Get("m_SortingLayers")) ? originalSorting : sorting);
 
             body.Add("m_RenderingLayers", RenderingLayerProperty(document.Body.Get("m_RenderingLayers")));
             return new YTextDocument

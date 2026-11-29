@@ -160,10 +160,10 @@ fn tag_manager_reads_literal_names_and_indented_hash_continuations() {
     assert_eq!(body.get("layers").unwrap().as_seq().unwrap(), &tags[..2]);
     let sorting = body.get("m_SortingLayers").unwrap().as_seq().unwrap();
     assert_eq!(
-        sorting[0].get("name").unwrap().as_str(),
+        sorting[1].get("name").unwrap().as_str(),
         Some("Sort #layer")
     );
-    assert_eq!(sorting[0].get("uniqueID").unwrap().as_i64(), Some(42));
+    assert_eq!(sorting[1].get("uniqueID").unwrap().as_i64(), Some(42));
 }
 
 #[test]
@@ -295,7 +295,7 @@ fn tag_manager_flow_distinguishes_plain_folding_from_standalone_names() {
         ["Default", "# note", "Plain Wrapped", "Left #literal"]
     );
     assert_eq!(
-        body.get("m_SortingLayers").unwrap().as_seq().unwrap()[0]
+        body.get("m_SortingLayers").unwrap().as_seq().unwrap()[1]
             .get("name").unwrap().as_str(),
         Some("Main")
     );
@@ -313,7 +313,7 @@ fn tag_manager_flow_recovers_empty_items_and_reads_tight_mapping_values() {
         ["Default", "", "Plain", ""]
     );
     assert_eq!(
-        body.get("m_SortingLayers").unwrap().as_seq().unwrap()[0].get("name").unwrap().as_str(),
+        body.get("m_SortingLayers").unwrap().as_seq().unwrap()[1].get("name").unwrap().as_str(),
         Some("Tight")
     );
 }
@@ -323,6 +323,7 @@ fn tag_manager_recovers_discarded_lists_at_the_measured_boundary() {
     for (tag_field, retains_rendering) in [
         ("tags:\t\n  - Ordinary", true),
         ("tags:  \n  # note before tags\n  - Ordinary", false),
+        ("tags:\t\n  # note before tags\n  - Ordinary", false),
     ] {
         let text = format!(
             "--- !u!78 &1\nTagManager:\n  {tag_field}\n\n  m_RenderingLayers: [Default, ~]\n\n\
@@ -337,8 +338,42 @@ fn tag_manager_recovers_discarded_lists_at_the_measured_boundary() {
 }
 
 #[test]
+fn tag_manager_block_tabs_distinguish_names_and_sorting_entries() {
+    let text = "--- !u!78 &1\nTagManager:\n  tags:\n  - A:\tB\n  - Ordinary\n  m_SortingLayers:\n  - name:\tNext\n    uniqueID: 42\n    locked: 0\n  m_RenderingLayers: [Default, CustomDraw]\n";
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let body = &documents[0].body;
+    let names = body.get("tags").and_then(Value::as_seq).unwrap();
+    assert_eq!(names[0], Value::Null);
+    assert_eq!(names[1].as_str(), Some("Ordinary"));
+    let sorting = &body.get("m_SortingLayers").and_then(Value::as_seq).unwrap()[1];
+    assert_eq!(sorting.get("name").and_then(Value::as_str), Some("Next"));
+    assert_eq!(sorting.get("uniqueID").and_then(Value::as_i64), Some(42));
+    let rendering = body.get("m_RenderingLayers").and_then(Value::as_seq).unwrap();
+    assert_eq!(rendering[1].as_str(), Some("CustomDraw"));
+}
+
+#[test]
+fn tag_manager_sorting_collections_read_values_in_source_order() {
+    for (items, expected) in [
+        ("{name: Custom, uniqueID: 42, locked: 0}", vec![("Default", 0), ("", 1), ("", 1)]),
+        ("{first: {name: Other, uniqueID: 77}, unused: [One, Two], last: {name: Tail}}",
+            vec![("Default", 0), ("Other", 77), ("", 1), ("Tail", 1)]),
+    ] {
+        let text = format!("--- !u!78 &1\nTagManager:\n  m_SortingLayers: {items}\n");
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let layers = documents[0].body.get("m_SortingLayers").and_then(Value::as_seq).unwrap();
+        let layers: Vec<_> = layers.iter().map(|layer| (
+            layer.get("name").and_then(Value::as_str).unwrap(),
+            layer.get("uniqueID").and_then(Value::as_i64).unwrap(),
+        )).collect();
+        assert_eq!(layers, expected);
+    }
+}
+
+#[test]
 fn tag_manager_flow_mapping_items_do_not_erase_following_names() {
     for (flow, expected) in [
+        ("[Default, {name: [Wrong]}, After]", vec!["Default", "", "After"]),
         ("[Default, A:  B, After]", vec!["Default", "", "After"]),
         ("[Default,\n    # note\n    Custom, A:\tB]", vec!["Default", "# note", "Custom"]),
         ("[Default,\n    # note\n    Custom, A:\tB, After]", vec!["Default", "# note", "Custom", "", "After"]),

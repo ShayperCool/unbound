@@ -131,7 +131,7 @@ impl<'a> Parser<'a> {
             return self.parse_inline(line.text, line.indent.saturating_sub(1), line.number, None);
         }
         if line.is_seq_item() {
-            self.parse_seq(line.indent)
+            self.parse_seq(line.indent, false)
         } else {
             self.parse_map(line.indent)
         }
@@ -151,22 +151,8 @@ impl<'a> Parser<'a> {
                 }
                 break;
             }
-            if let Some(raw) = self.tag_manager_lines.as_ref().map(|lines| lines[self.pos])
-                && let Some((key, _)) = raw.trim_start_matches(' ').split_once(":\t")
-                && is_tag_manager_list(key)
-            {
-                self.pos += 1;
-                // A tab after the key discards an inline value and any following list body.
-                while let Some(next) = self.peek_content() {
-                    if next.indent < indent || (next.indent == indent && !next.is_seq_item()) {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                map.0.push((key.to_owned(), Value::Seq(Vec::new())));
-                continue;
-            }
-            let Some((key, rest)) = split_key(line.text) else {
+            let physical = self.tag_manager_lines.as_ref().map(|lines| lines[self.pos]);
+            let Some((key, rest)) = split_key(line.text, physical.is_some()) else {
                 bail!(
                     "line {}: expected `key:` in `{}`",
                     line.number + 1,
@@ -174,28 +160,31 @@ impl<'a> Parser<'a> {
                 );
             };
             self.pos += 1;
-            let value = if rest.is_empty() {
-                let interrupted_list = self.tag_manager_lines.is_some()
-                    && is_tag_manager_list(&key)
-                    && self.lines[self.pos..].iter().find(|next| !next.is_blank())
-                        .is_some_and(|next| next.indent == indent && next.comment);
-                let next = self.peek_content();
-                if interrupted_list && next.is_some_and(|next| next.indent == indent && next.is_seq_item()) {
-                    map.0.push((key, Value::Seq(Vec::new())));
-                    // Drop the remainder of this body so the enclosing map can reach
-                    // the next document boundary.
-                    while self.lines.get(self.pos).is_some_and(|next|
-                        next.is_blank() || next.comment || next.indent >= indent)
-                    {
-                        self.pos += 1;
+            let tag_list = physical.is_some() && is_tag_manager_list(&key);
+            let tabbed_list = tag_list && physical.is_some_and(|raw| {
+                raw.trim_start_matches(' ')
+                    .strip_prefix(key.as_str())
+                    .is_some_and(|tail| tail.starts_with(":\t"))
+            });
+            if tag_list && (tabbed_list || rest.is_empty()) && self.discard_body_at_list_comment(indent) {
+                map.0.push((key, Value::Seq(Vec::new())));
+                break;
+            }
+            let value = if tabbed_list {
+                // A tab after the key discards an inline value and any following list body.
+                while let Some(next) = self.peek_content() {
+                    if next.indent < indent || (next.indent == indent && !next.is_seq_item()) {
+                        break;
                     }
-                    break;
+                    self.pos += 1;
                 }
-                match next {
-                    Some(next) if next.indent > indent => self.parse_block(next.indent)?,
-                    Some(next) if next.indent == indent && next.is_seq_item() => {
-                        self.parse_seq(indent)?
+                Value::Seq(Vec::new())
+            } else if rest.is_empty() {
+                match self.peek_content() {
+                    Some(next) if next.indent >= indent && next.is_seq_item() => {
+                        self.parse_seq(next.indent, tag_list && key == "m_SortingLayers")?
                     }
+                    Some(next) if next.indent > indent => self.parse_block(next.indent)?,
                     _ => Value::Null,
                 }
             } else {
@@ -206,7 +195,24 @@ impl<'a> Parser<'a> {
         Ok(Value::Map(map))
     }
 
-    fn parse_seq(&mut self, indent: usize) -> Result<Value> {
+    fn discard_body_at_list_comment(&mut self, indent: usize) -> bool {
+        let comment = self.lines[self.pos..]
+            .iter()
+            .find(|next| !next.is_blank())
+            .is_some_and(|next| next.indent == indent && next.comment);
+        if !comment || !self.peek_content().is_some_and(|next| next.indent == indent && next.is_seq_item()) {
+            return false;
+        }
+        // Leave the next document available to the enclosing reader.
+        while self.lines.get(self.pos).is_some_and(|next|
+            next.is_blank() || next.comment || next.indent >= indent)
+        {
+            self.pos += 1;
+        }
+        true
+    }
+
+    fn parse_seq(&mut self, indent: usize, sorting_entries: bool) -> Result<Value> {
         let mut items = Vec::new();
         while let Some(line) = self.peek_content() {
             if line.indent != indent || !line.is_seq_item() {
@@ -220,7 +226,7 @@ impl<'a> Parser<'a> {
                     Some(next) if next.indent > indent => self.parse_block(next.indent)?,
                     _ => Value::Null,
                 }
-            } else if content == "-" || content.starts_with("- ") || starts_block_map(content) {
+            } else if content == "-" || content.starts_with("- ") || starts_block_map(content, sorting_entries) {
                 // `- key: value` and `- - item`: the rest of the line opens a block at its column.
                 self.lines[self.pos] = Line {
                     indent: column,
@@ -453,7 +459,7 @@ fn is_tag_manager_list(key: &str) -> bool {
 
 /// `key: value` or `key:`; quoted keys are unquoted. Plain scalars on a mapping line never start
 /// with a flow or quote character, so the first `: ` outside quotes ends the key.
-fn split_key(text: &str) -> Option<(String, &str)> {
+fn split_key(text: &str, tab_separator: bool) -> Option<(String, &str)> {
     let bytes = text.as_bytes();
     if bytes[0] == b'\'' || bytes[0] == b'"' {
         let (key, end) = read_quoted(text, 0, bytes[0], false).ok()?;
@@ -463,7 +469,8 @@ fn split_key(text: &str) -> Option<(String, &str)> {
     }
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b':' && (i + 1 == bytes.len() || bytes[i + 1] == b' ') {
+        if bytes[i] == b':' && (i + 1 == bytes.len() || bytes[i + 1] == b' '
+            || (tab_separator && bytes[i + 1] == b'\t')) {
             return Some((text[..i].to_string(), text[i + 1..].trim_start()));
         }
         i += 1;
@@ -471,7 +478,7 @@ fn split_key(text: &str) -> Option<(String, &str)> {
     None
 }
 
-fn starts_block_map(content: &str) -> bool {
+fn starts_block_map(content: &str, tab_separator: bool) -> bool {
     match content.as_bytes()[0] {
         b'{' | b'[' | b'|' | b'>' => false,
         b'\'' | b'"' => {
@@ -481,7 +488,7 @@ fn starts_block_map(content: &str) -> bool {
                 Err(_) => false,
             }
         }
-        _ => split_key(content).is_some(),
+        _ => split_key(content, tab_separator).is_some(),
     }
 }
 
