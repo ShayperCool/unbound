@@ -182,6 +182,13 @@ impl<'a> Parser<'a> {
                 let next = self.peek_content();
                 if interrupted_list && next.is_some_and(|next| next.indent == indent && next.is_seq_item()) {
                     map.0.push((key, Value::Seq(Vec::new())));
+                    // Drop the remainder of this body so the enclosing map can reach
+                    // the next document boundary.
+                    while self.lines.get(self.pos).is_some_and(|next|
+                        next.is_blank() || next.comment || next.indent >= indent)
+                    {
+                        self.pos += 1;
+                    }
                     break;
                 }
                 match next {
