@@ -518,6 +518,9 @@ namespace UnityEditor.SceneManagement
                         if (first && firstPrepared != null && SceneRegistry.Get(firstPrepared.Handle) == firstPrepared)
                         {
                             untitled = firstPrepared;
+                            foreach (var root in untitled.Roots.ToArray())
+                                if (root != null && SceneManagerInternal.KeptBySingleLoad(root))
+                                    SceneRegistry.MoveToScene(root, SceneRegistry.Detached);
                             if (!SceneRegistry.Loaded.Contains(untitled)) SceneRegistry.Loaded.Add(untitled);
                             untitled.IsLoaded = true;
                             untitled.LoadingState = Scene.LoadingState.Loaded;

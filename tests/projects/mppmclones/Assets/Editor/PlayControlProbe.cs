@@ -15,6 +15,8 @@ internal static class PlayControlProbe
     static int s_Phase;
     static int s_Frame;
     static int s_Ticks;
+    static int s_DupOpening;
+    static int s_DupOpened;
     static DateTime s_Start;
     static readonly System.Collections.Generic.List<string> s_LoadedModes = new System.Collections.Generic.List<string>();
 
@@ -24,10 +26,20 @@ internal static class PlayControlProbe
         s_Start = DateTime.UtcNow;
         EditorApplication.update += Tick;
         if (Lifecycle)
+        {
             SceneManager.sceneLoaded += (scene, mode) =>
             {
                 if (s_Phase == 1) s_LoadedModes.Add(scene.name + ":" + (int)mode);
             };
+            EditorSceneManager.sceneOpening += (path, mode) =>
+            {
+                if (mode == OpenSceneMode.Additive && path == AdditiveScene) s_DupOpening++;
+            };
+            EditorSceneManager.sceneOpened += (scene, mode) =>
+            {
+                if (mode == OpenSceneMode.Additive && scene.path == AdditiveScene) s_DupOpened++;
+            };
+        }
         EditorApplication.pauseStateChanged += state =>
         {
             Write("pause.event", state + "/" + EditorApplication.isPlaying);
@@ -38,7 +50,14 @@ internal static class PlayControlProbe
         {
             Write("play.event", state);
             if (Lifecycle && state == PlayModeStateChange.ExitingEditMode)
-                EditorSceneManager.OpenScene(AdditiveScene, OpenSceneMode.Additive);
+            {
+                var first = EditorSceneManager.OpenScene(AdditiveScene, OpenSceneMode.Additive);
+                var dup = EditorSceneManager.OpenScene(AdditiveScene, OpenSceneMode.Additive);
+                Write("edit.dup.count", SceneManager.sceneCount);
+                Write("edit.dup.sameHandle", dup.handle == first.handle);
+                Write("edit.dup.openingCount", s_DupOpening);
+                Write("edit.dup.openedCount", s_DupOpened);
+            }
         };
     }
 
