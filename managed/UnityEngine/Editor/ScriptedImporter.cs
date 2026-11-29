@@ -796,10 +796,17 @@ namespace Unbound.Runtime
             overridden || !Compat.ScriptedImporterSelectionMeasured || string.IsNullOrEmpty(script)
             || ImportsAsset(GameDomain.ResolveScript(script, scriptFileId), path, overridden: false);
 
+        static bool IsSpecialDefaultImportedFolder(string path) =>
+            !string.IsNullOrEmpty(path) && (
+                path.StartsWith("Assets/StreamingAssets/", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("Assets/WebGLTemplates/", StringComparison.OrdinalIgnoreCase)
+                || path.StartsWith("Assets/WebPlayerTemplates/", StringComparison.OrdinalIgnoreCase));
+
         /// <summary><see cref="ImportsAsset(string, long, string, bool)"/> of an importer class.</summary>
         internal static bool ImportsAsset(Type type, string path, bool overridden)
         {
             if (overridden || !Compat.ScriptedImporterSelectionMeasured) return true;
+            if (IsSpecialDefaultImportedFolder(path)) return false;
             if (type?.GetCustomAttributes(typeof(ScriptedImporterAttribute), false) is not { Length: > 0 } attributes) return true;
             var extension = System.IO.Path.GetExtension(path ?? "").TrimStart('.');
             var lower = extension.ToLowerInvariant();

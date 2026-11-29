@@ -197,17 +197,37 @@ namespace UnityEngine.Tests
             }
         }
 
+        static string FindMeasuredUnityDataPath()
+        {
+            var candidates = new System.Collections.Generic.List<string>();
+            var envUnity = System.Environment.GetEnvironmentVariable("UNBOUND_UNITY");
+            if (!string.IsNullOrEmpty(envUnity))
+            {
+                candidates.Add(envUnity);
+                candidates.Add(System.IO.Path.Combine(envUnity, "Data"));
+                candidates.Add(System.IO.Path.Combine(envUnity, "Editor/Data"));
+                candidates.Add(System.IO.Path.Combine(envUnity, "Contents"));
+            }
+            var home = System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile);
+            var xdg = System.Environment.GetEnvironmentVariable("XDG_CACHE_HOME");
+            var cacheRoot = string.IsNullOrEmpty(xdg) ? System.IO.Path.Combine(home, ".cache") : xdg;
+            var cachedEditor = System.IO.Path.Combine(cacheRoot, "unbound/editors/6000.0.71f1");
+            candidates.Add(System.IO.Path.Combine(cachedEditor, "Editor/Data"));
+            candidates.Add(System.IO.Path.Combine(cachedEditor, "Unity.app/Contents"));
+            candidates.Add(System.IO.Path.Combine(home, "Unity/Hub/Editor/6000.0.71f1/Editor/Data"));
+            candidates.Add("/Applications/Unity/Hub/Editor/6000.0.71f1/Unity.app/Contents");
+
+            foreach (var candidate in candidates)
+                if (System.IO.File.Exists(System.IO.Path.Combine(candidate, "Managed/UnityEngine/UnityEngine.UIElementsModule.dll")))
+                    return candidate;
+            return null;
+        }
+
         [Fact]
         public void UssImporterDisableValidationSuppressesPropertyWarnings()
         {
             var prevData = UnityEditor.UnityInstallInfo.DataPath;
-            string data = null;
-            foreach (var candidate in new[]
-            {
-                System.IO.Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), "Unity/Hub/Editor/6000.0.71f1/Editor/Data"),
-                "/Applications/Unity/Hub/Editor/6000.0.71f1/Unity.app/Contents",
-            })
-                if (System.IO.File.Exists(System.IO.Path.Combine(candidate, "Managed/UnityEngine/UnityEngine.UIElementsModule.dll"))) { data = candidate; break; }
+            var data = FindMeasuredUnityDataPath();
             if (data == null) return;
 
             var warnings = new System.Collections.Generic.List<string>();
@@ -273,6 +293,104 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void UssImporterAdoptWarnsActiveUiDocumentsUsingSheet()
+        {
+            var warnings = new System.Collections.Generic.List<string>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new WarningCapture(warnings);
+
+            var host = new GameObject("DocHost");
+            var settings = ScriptableObject.CreateInstance<UnityEngine.UIElements.PanelSettings>();
+            var direct = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var directCopy = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var imported = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var importedCopy = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var wrapper = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var themeBase = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var themeBaseCopy = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var theme = ScriptableObject.CreateInstance<UnityEngine.UIElements.ThemeStyleSheet>();
+            var themeCopy = ScriptableObject.CreateInstance<UnityEngine.UIElements.ThemeStyleSheet>();
+            var unrelated = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            var unrelatedCopy = ScriptableObject.CreateInstance<UnityEngine.UIElements.StyleSheet>();
+            try
+            {
+                new Unbound.UIElements.UssImporter("Assets/Direct.uss").Import(direct, ".a { width: 10px; }\n");
+                new Unbound.UIElements.UssImporter("Assets/Direct.uss").Import(directCopy, ".a { width: 20px; }\n");
+                new Unbound.UIElements.UssImporter("Assets/Imported.uss").Import(imported, ".b { height: 5px; }\n");
+                new Unbound.UIElements.UssImporter("Assets/Imported.uss").Import(importedCopy, ".b { height: 15px; }\n");
+                new Unbound.UIElements.UssImporter("Assets/Wrapper.uss") { resolveImport = _ => imported }
+                    .Import(wrapper, "@import \"Imported.uss\";\n.w { opacity: 1; }\n");
+                new Unbound.UIElements.UssImporter("Assets/ThemeBase.uss").Import(themeBase, ".t { width: 1px; }\n");
+                new Unbound.UIElements.UssImporter("Assets/ThemeBase.uss").Import(themeBaseCopy, ".t { width: 2px; }\n");
+                new Unbound.UIElements.UssImporter("Assets/Theme.tss") { resolveImport = _ => themeBase }
+                    .Import(theme, "@import \"ThemeBase.uss\";\n.th { opacity: 1; }\n");
+                new Unbound.UIElements.UssImporter("Assets/Theme.tss") { resolveImport = _ => themeBase }
+                    .Import(themeCopy, "@import \"ThemeBase.uss\";\n.th { opacity: 0.5; }\n");
+                new Unbound.UIElements.UssImporter("Assets/Unrelated.uss").Import(unrelated, ".u { width: 1px; }\n");
+                new Unbound.UIElements.UssImporter("Assets/Unrelated.uss").Import(unrelatedCopy, ".u { width: 2px; }\n");
+
+                settings.themeStyleSheet = theme;
+                var doc = host.AddComponent<UnityEngine.UIElements.UIDocument>();
+                doc.panelSettings = settings;
+                Assert.NotNull(doc.rootVisualElement);
+                var child = new UnityEngine.UIElements.VisualElement();
+                child.styleSheets.Add(direct);
+                child.styleSheets.Add(wrapper);
+                doc.rootVisualElement.Add(child);
+
+                // changed: false must not warn.
+                warnings.Clear();
+                Unbound.UIElements.UssImporter.Adopt(direct, directCopy, "Assets/Direct.uss", changed: false);
+                Assert.Empty(warnings);
+
+                // Direct element stylesheet warns when changed: true.
+                Unbound.UIElements.UssImporter.Adopt(direct, directCopy, "Assets/Direct.uss", changed: true);
+                Assert.Single(warnings);
+                Assert.Contains("Assets/Direct.uss", warnings[0]);
+                Assert.Contains("DocHost", warnings[0]);
+
+                // @import'ed sheet reachable through element stylesheet's flattenedRecursiveImports warns.
+                warnings.Clear();
+                Unbound.UIElements.UssImporter.Adopt(imported, importedCopy, "Assets/Imported.uss", changed: true);
+                Assert.Single(warnings);
+                Assert.Contains("Assets/Imported.uss", warnings[0]);
+
+                // panelSettings.themeStyleSheet warns directly and via its flattenedRecursiveImports.
+                warnings.Clear();
+                Unbound.UIElements.UssImporter.Adopt(theme, themeCopy, "Assets/Theme.tss", changed: true);
+                Assert.Single(warnings);
+                Assert.Contains("Assets/Theme.tss", warnings[0]);
+
+                warnings.Clear();
+                Unbound.UIElements.UssImporter.Adopt(themeBase, themeBaseCopy, "Assets/ThemeBase.uss", changed: true);
+                Assert.Single(warnings);
+                Assert.Contains("Assets/ThemeBase.uss", warnings[0]);
+
+                // Unreferenced stylesheet does not warn.
+                warnings.Clear();
+                Unbound.UIElements.UssImporter.Adopt(unrelated, unrelatedCopy, "Assets/Unrelated.uss", changed: true);
+                Assert.Empty(warnings);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Object.DestroyImmediate(host);
+                Object.DestroyImmediate(settings);
+                Object.DestroyImmediate(direct);
+                Object.DestroyImmediate(directCopy);
+                Object.DestroyImmediate(imported);
+                Object.DestroyImmediate(importedCopy);
+                Object.DestroyImmediate(wrapper);
+                Object.DestroyImmediate(themeBase);
+                Object.DestroyImmediate(themeBaseCopy);
+                Object.DestroyImmediate(theme);
+                Object.DestroyImmediate(themeCopy);
+                Object.DestroyImmediate(unrelated);
+                Object.DestroyImmediate(unrelatedCopy);
+            }
+        }
+
         sealed class WarningCapture : ILogHandler
         {
             readonly System.Collections.Generic.List<string> m_Warnings;
@@ -315,6 +433,13 @@ namespace UnityEngine.Tests
                 {
                     ScriptedImports.SetRejected(System.Array.Empty<string>());
                 }
+
+                // Special default-imported folders never use a ScriptedImporter unless overridden.
+                Assert.False(ScriptedImports.ImportsAsset(typeof(UnityEditor.UIElements.StyleSheets.StyleSheetImporter), "Assets/StreamingAssets/Moved.uss", overridden: false));
+                Assert.False(ScriptedImports.ImportsAsset(typeof(UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter), "Assets/WebGLTemplates/Custom/Theme.tss", overridden: false));
+                Assert.False(ScriptedImports.ImportsAsset(typeof(UnityEditor.UIElements.UIElementsViewImporter), "Assets/WebPlayerTemplates/Legacy/View.uxml", overridden: false));
+                Assert.True(ScriptedImports.ImportsAsset(typeof(UnityEditor.UIElements.StyleSheets.StyleSheetImporter), "Assets/StreamingAssets/Moved.uss", overridden: true));
+                Assert.True(ScriptedImports.ImportsAsset(typeof(UnityEditor.UIElements.StyleSheets.StyleSheetImporter), "Assets/Data/StreamingAssets/Nested.uss", overridden: false));
             }
         }
     }
