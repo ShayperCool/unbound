@@ -40,8 +40,9 @@ namespace UnityEditor
         /// <summary>The Lighting Data asset the active scene's lighting settings name, one object
         /// per asset (named as its file; the built-in one, which scenes made in Unity 6 name,
         /// "LightingData"), or null when they name none. Matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/tiersettings and indirectspec. Assigning one (which in the Editor
-        /// replaces the scene's baked lighting) is not supported.</summary>
+        /// tests/projects/tiersettings, indirectspec, and graphicscore. Assigning null clears the
+        /// active scene's lighting data asset; assigning a non-null asset throws
+        /// <see cref="NotSupportedException"/>.</summary>
         public static LightingDataAsset lightingDataAsset
         {
             get => LightingDataOf(SceneRegistry.Active, "Lightmapping.lightingDataAsset");
@@ -102,7 +103,6 @@ namespace UnityEditor
         public static void Clear()
         {
             LightmapSettings.lightmaps = Array.Empty<LightmapData>();
-            LightmapSettings.lightProbes = null;
             foreach (var scene in SceneRegistry.Loaded)
             {
                 if (!scene.IsLoaded) continue;

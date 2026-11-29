@@ -121,11 +121,43 @@ namespace UnityEngine.Tests
                 QualitySettings.GetRenderPipelineAssetsForPlatform<RenderPipelineAsset>("Standalone", out var stSet, out bool stAll);
                 Assert.Empty(stSet);
                 Assert.False(stAll);
+
+                // Fallback when s_AllLevels is null ignores runtime QualitySettings.renderPipeline overrides.
+                var prevPipeline = QualitySettings.renderPipeline;
+                var prevNames = QualitySettings.names;
+                var prevProjLevels = new List<(string Guid, long FileId)?>(GraphicsSettings.Project.QualityLevels);
+                var overrideRp = ScriptableObject.CreateInstance<DummyRpA>();
+                try
+                {
+                    QualitySettings.Internal_SetAllLevels(null);
+                    QualitySettings.Internal_SetNames(new[] { "L0", "L1" });
+                    GraphicsSettings.Project.QualityLevels.Clear();
+                    GraphicsSettings.Project.QualityLevels.Add(null);
+                    GraphicsSettings.Project.QualityLevels.Add(null);
+                    QualitySettings.renderPipeline = overrideRp;
+                    Assert.Same(overrideRp, QualitySettings.GetRenderPipelineAssetAt(QualitySettings.GetQualityLevel()));
+                    var fallback = QualitySettings.InternalGetRenderPipelineAssetsForPlatform("Standalone");
+                    Assert.Equal(2, fallback.Length);
+                    Assert.All(fallback, a => Assert.Null(a));
+                }
+                finally
+                {
+                    QualitySettings.renderPipeline = prevPipeline;
+                    QualitySettings.Internal_SetNames(prevNames);
+                    GraphicsSettings.Project.QualityLevels.Clear();
+                    GraphicsSettings.Project.QualityLevels.AddRange(prevProjLevels);
+                    Object.DestroyImmediate(overrideRp);
+                }
             }
             finally
             {
                 QualitySettings.Internal_SetAllLevels(prev);
             }
+        }
+
+        sealed class DummyRpA : RenderPipelineAsset
+        {
+            protected override RenderPipeline CreatePipeline() => null;
         }
 
         [Fact]
@@ -188,13 +220,25 @@ namespace UnityEngine.Tests
                 Assert.Throws<ArgumentException>(() => Lightmapping.SetLightingDataAssetForScene(default, null));
                 Assert.Throws<ArgumentException>(() => Lightmapping.SetLightingDataAssetForScene(new Scene(sUnloaded.Handle), null));
 
-                // Clear() keeps LightingDataRef on loaded scenes, clears lightmaps & renderer lightmapIndex, and raises lightingDataCleared.
+                // Clear() keeps LightingDataRef on loaded scenes, clears lightmaps & renderer lightmapIndex,
+                // does not raise LightProbes.lightProbesUpdated, and raises lightingDataCleared.
                 var go = new GameObject("LmRenderer");
                 var mr = go.AddComponent<MeshRenderer>();
                 mr.lightmapIndex = 3;
                 LightmapSettings.lightmaps = new[] { new LightmapData() };
+                int probesUpdated = 0;
+                Action onProbesUpdated = () => probesUpdated++;
+                LightProbes.lightProbesUpdated += onProbesUpdated;
                 events.Clear();
-                Lightmapping.Clear();
+                try
+                {
+                    Lightmapping.Clear();
+                }
+                finally
+                {
+                    LightProbes.lightProbesUpdated -= onProbesUpdated;
+                }
+                Assert.Equal(0, probesUpdated);
                 Assert.Empty(LightmapSettings.lightmaps);
                 Assert.Equal(-1, mr.lightmapIndex);
                 Assert.NotNull(Lightmapping.GetLightingDataAssetForScene(new Scene(sA.Handle)));
