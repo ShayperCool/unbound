@@ -62,4 +62,10 @@
 {"k":"polygon.physics.allCoincident","v":"0,0;0,0;0,0|0|None"}
 {"k":"polygon.physics.two","v":"0,0;1,0|0|NoShapes"}
 {"k":"polygon.physics.noPaths","v":"|0|NoShapes"}
+{"k":"polygon.paths.mixed","v":"2|0,0;1,0;0,1/2,3;2,3;2,3;2,3;2,3|1|None"}
+{"k":"polygon.paths.allCoincident","v":"2|0,0;0,0;0,0/2,3;2,3;2,3;2,3;2,3|0|None"}
+{"k":"polygon.paths.coincidentThenEmpty","v":"2|2,3;2,3;2,3;2,3;2,3/|0|None"}
+{"k":"polygon.paths.emptyThenCoincident","v":"2|/2,3;2,3;2,3;2,3;2,3|0|NoShapes"}
+{"k":"polygon.paths.shortThenCoincident","v":"2|0,0;1,0/2,3;2,3;2,3;2,3;2,3|0|NoShapes"}
+{"k":"polygon.paths.coincidentThenShort","v":"2|2,3;2,3;2,3;2,3;2,3/0,0;1,0|0|None"}
 {"k":"complete","v":true}
