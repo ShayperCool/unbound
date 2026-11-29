@@ -137,7 +137,7 @@ namespace UnityEditor
                 path = path[..nul];
             }
             path = path.Replace('\\', '/');
-            if (path.StartsWith('/')) return false;
+            if (path.StartsWith('/') || path.EndsWith('/')) return false;
             if (path.Contains("//", StringComparison.Ordinal))
                 path = string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries));
 
