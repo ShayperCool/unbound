@@ -34,6 +34,9 @@ COMPACT_RENDERING_ITEMS = {
     'compact-rendering-terminal-tail': b'  - - First\n    Key: Value:\n      Child\n',
     'compact-rendering-scalar-escape': b'  - - First\n    "\\uD800": Value\n',
     'compact-rendering-flow-map': b'  - - First\n    {Key: Value}\n',
+    'compact-rendering-shallow-child': b'  - - First\n      Key:\n    Child: Value\n',
+    'compact-rendering-nbsp-child': '  - - First\n    Key:\n      Child:\u00a0\n'.encode('utf-8'),
+    'compact-rendering-quoted-flow-value': b'  - - First\n    {Key: "Value: Next"}\n',
 }
 PROFILES = {'edit': 'EditorAddTagProbe.Record', 'play': 'ImguiSkinRunner.Record',
             'cycle': 'EditorAddTagCycleProbe.Record', 'reopen': 'EditorAddTagReopenProbe.Read',
