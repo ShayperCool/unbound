@@ -101,7 +101,7 @@ namespace UnityEditor
                 }
                 clip.m_ObjectCurves.Add(new ClipObjectCurve { Binding = CurveBinding.ForClipCurve(binding.path ?? "", binding.propertyName, binding.type), Times = times, Values = values });
             }
-            clip.m_HasRange = false;
+            if (Unbound.Runtime.Compat.ClipBindingsAndGenericRootMeasured) clip.m_HasRange = false;
             clip.m_Version++;
             clip.HoldLength(held);
             clip.MarkAssetEdited();

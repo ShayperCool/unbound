@@ -159,7 +159,7 @@ namespace Unbound.Runtime
         {
             if (type == null) return null;
             if (type == typeof(GameObject) || type == typeof(CanvasGroup) || type == typeof(AudioSource)) return 0;
-            if (typeof(MonoBehaviour).IsAssignableFrom(type)) return 0;
+            if (typeof(MonoBehaviour).IsAssignableFrom(type)) return attribute == "m_Enabled" ? 24 : 0;
             if (type == typeof(RectTransform)) return 28;
             if (type == typeof(Camera)) return 37;
             if (type == typeof(Light)) return 25;
@@ -257,12 +257,19 @@ namespace Unbound.Runtime
             return changing;
         }
 
-        /// <summary>Whether the clip's serialized <c>m_HasGenericRootTransform</c> is set: computed
-        /// on load or AnimationUtility compile and kept across SetCurve edits (scale alone does not
-        /// count; matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave native-saves,
-        /// clip-assets, engine-assets Rich).</summary>
-        internal static bool GenericRoot(AnimationClip clip, List<VectorGroup> groups) =>
-            clip.m_SerializedGenericRoot;
+        /// <summary>Whether the clip's serialized <c>m_HasGenericRootTransform</c> is set: on
+        /// 6000.0 computed on load or AnimationUtility compile, kept across SetCurve edits, and
+        /// cleared by ClearCurves (scale alone does not count; matches the Unity 6000.0.71f1
+        /// Editor, tests/projects/scenesave native-saves, clip-assets, engine-assets Rich; other
+        /// release families compute it from built vector groups).</summary>
+        internal static bool GenericRoot(AnimationClip clip, List<VectorGroup> groups)
+        {
+            if (Compat.ClipBindingsAndGenericRootMeasured) return clip.m_SerializedGenericRoot;
+            if (!clip.m_BindingsBuilt) return false;
+            foreach (var g in groups)
+                if (g.Path.Length == 0 && VectorKinds[g.Kind].Head != "m_LocalScale") return true;
+            return false;
+        }
 
         /// <summary>The class id a curve names its class by (shared with <see cref="ClassIds.IdOf"/>,
         /// returning -1 when unknown so <see cref="Unnamed"/> can reject it).</summary>

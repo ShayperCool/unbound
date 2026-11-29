@@ -121,6 +121,7 @@ namespace UnityEngine
         /// <summary>Why a clip read from its file cannot be written back in place yet (compressed
         /// curves, Euler editor curves, motion float curves), or null.</summary>
         internal string m_UnwritableLoadedReason;
+        internal bool m_UnwritableLoadedCurveOnly;
         internal float m_SampleRate = 60f;
         /// <summary>A Humanoid model clip under a reducing animation compression: the error (a
         /// fraction) its converted curves are reduced with (<see cref="Unbound.Runtime.Humanoid.HumanClipReduction"/>);
@@ -534,18 +535,35 @@ namespace UnityEngine
                 if (TransformVectorAxes(whole + ".x", out _) != null)
                     m_Curves.RemoveAll(c => c.Binding.Path == relativePath && c.Binding.Attribute.StartsWith(whole + ".", StringComparison.Ordinal) && c.Binding.Matches(type));
             }
-            m_Curves.RemoveAll(c => c.Binding.Path == relativePath && c.Binding.Attribute == attribute && c.Binding.Matches(type));
-            if (curve != null)
+            int existingIndex = !transform && curve != null
+                ? m_Curves.FindIndex(c => c.Binding.Path == relativePath && c.Binding.Attribute == attribute && c.Binding.Matches(type))
+                : -1;
+            if (existingIndex >= 0)
             {
                 var copy = new AnimationCurve(curve.keys) { preWrapMode = curve.preWrapMode, postWrapMode = curve.postWrapMode };
-                m_Curves.Add(new ClipCurve { Binding = CurveBinding.ForClipCurve(relativePath, attribute, type), Curve = copy });
-                if (axes != null) KeyVectorTogether(relativePath, head, attribute, axes, type);
+                m_Curves[existingIndex] = new ClipCurve { Binding = CurveBinding.ForClipCurve(relativePath, attribute, type), Curve = copy };
+                for (int i = m_Curves.Count - 1; i > existingIndex; i--)
+                {
+                    var c = m_Curves[i];
+                    if (c.Binding.Path == relativePath && c.Binding.Attribute == attribute && c.Binding.Matches(type))
+                        m_Curves.RemoveAt(i);
+                }
+            }
+            else
+            {
+                m_Curves.RemoveAll(c => c.Binding.Path == relativePath && c.Binding.Attribute == attribute && c.Binding.Matches(type));
+                if (curve != null)
+                {
+                    var copy = new AnimationCurve(curve.keys) { preWrapMode = curve.preWrapMode, postWrapMode = curve.postWrapMode };
+                    m_Curves.Add(new ClipCurve { Binding = CurveBinding.ForClipCurve(relativePath, attribute, type), Curve = copy });
+                    if (axes != null) KeyVectorTogether(relativePath, head, attribute, axes, type);
+                }
             }
             m_EditorCurves = null;
             m_EditorCurvesSynced = false;
             m_BindingsBuilt = false;
             m_Compiled = false;
-            m_HasRange = false;
+            if (Compat.ClipBindingsAndGenericRootMeasured) m_HasRange = false;
             m_Version++;
             if (eulerRemoval) m_KeptSettingsRange = (m_Version, keptStart, keptStop);
             MarkAssetEdited();
@@ -969,7 +987,13 @@ namespace UnityEngine
             m_BindingsBuilt = false;
             m_ObjectCurves.Clear();
             m_Compiled = false;
-            m_HasRange = false;
+            m_SerializedGenericRoot = false;
+            if (Compat.ClipBindingsAndGenericRootMeasured) m_HasRange = false;
+            if (m_UnwritableLoadedCurveOnly)
+            {
+                m_UnwritableLoadedReason = null;
+                m_UnwritableLoadedCurveOnly = false;
+            }
             m_Version++;
             MarkAssetEdited();
         }
@@ -1033,6 +1057,7 @@ namespace UnityEngine
                 m_GenericRoot = m_GenericRoot,
                 m_SerializedGenericRoot = m_SerializedGenericRoot,
                 m_UnwritableLoadedReason = m_UnwritableLoadedReason,
+                m_UnwritableLoadedCurveOnly = m_UnwritableLoadedCurveOnly,
             };
             foreach (var e in m_Events) clip.m_Events.Add(e.Copy());
             clip.m_Name = m_Name;
@@ -1451,11 +1476,31 @@ namespace Unbound.Runtime
                 clip.m_HumanTransformPaths = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var path in humanTransforms.Seq() ?? Array.Empty<YNode>()) clip.m_HumanTransformPaths.Add(path.Scalar ?? "");
             }
-            clip.m_UnwritableLoadedReason = body.Bool("m_Compressed") ? "it is a compressed clip"
-                : (body.Get("m_CompressedRotationCurves")?.Count ?? 0) > 0 ? "it holds compressed rotation curves"
-                : (body.Get("m_EulerEditorCurves")?.Count ?? 0) > 0 ? "it holds Euler editor curves"
-                : body.Bool("m_HasMotionFloatCurves") ? "it holds motion float curves"
-                : null;
+            if (body.Bool("m_Compressed"))
+            {
+                clip.m_UnwritableLoadedReason = "it is a compressed clip";
+                clip.m_UnwritableLoadedCurveOnly = false;
+            }
+            else if (body.Bool("m_HasMotionFloatCurves"))
+            {
+                clip.m_UnwritableLoadedReason = "it holds motion float curves";
+                clip.m_UnwritableLoadedCurveOnly = false;
+            }
+            else if ((body.Get("m_CompressedRotationCurves")?.Count ?? 0) > 0)
+            {
+                clip.m_UnwritableLoadedReason = "it holds compressed rotation curves";
+                clip.m_UnwritableLoadedCurveOnly = true;
+            }
+            else if ((body.Get("m_EulerEditorCurves")?.Count ?? 0) > 0)
+            {
+                clip.m_UnwritableLoadedReason = "it holds Euler editor curves";
+                clip.m_UnwritableLoadedCurveOnly = true;
+            }
+            else
+            {
+                clip.m_UnwritableLoadedReason = null;
+                clip.m_UnwritableLoadedCurveOnly = false;
+            }
             clip.m_WrapMode = (WrapMode)body.Int("m_WrapMode");
             var bounds = body.Get("m_Bounds");
             if (bounds != null) clip.m_Bounds = new Bounds(bounds.Vector3("m_Center"), bounds.Vector3("m_Extent") * 2f);
