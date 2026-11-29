@@ -115,6 +115,8 @@ namespace Unbound.Runtime
                     + "the Editor writes them in the release's layout after converting such settings, which is not measured");
             if (unwritten.Count > 0)
                 Debug.LogWarning($"Unbound does not write these {importer.m_SettingsType} settings of '{path}' into its .meta yet (their place in it is not measured): {string.Join(", ", unwritten)}");
+            bool syncBundle = importer.m_BundleFieldsChanged;
+            importer.m_BundleFieldsChanged = false;
             if (written == null) return false;
             // The importer then holds the settings as written (its getters and the import read
             // them, a later save compares with them).
@@ -123,8 +125,6 @@ namespace Unbound.Runtime
                 importer.m_Settings = savedSection.ToNode();
                 importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
             }
-            bool syncBundle = importer.m_BundleFieldsChanged;
-            importer.m_BundleFieldsChanged = false;
             File.WriteAllText(meta, written);
             UnityEditor.ProjectImports.Wrote(meta);
             importer.SettingsWritten();

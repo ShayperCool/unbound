@@ -1169,9 +1169,75 @@ Preset:
                     Assert.True(audio.m_BundleFieldsChanged);
                     audio.assetBundleVariant = "Ultra";
                     Assert.False(audio.m_BundleFieldsChanged);
+
+                    // Reverting SetBundleFields back to the on-disk .meta clears m_BundleFieldsChanged even when Write returns false.
+                    audio.SetBundleFields("TempBundle", "");
+                    audio.SetBundleFields("direct", "ultra");
+                    Assert.True(audio.m_BundleFieldsChanged);
+                    Assert.False(ImporterMeta.Write(audio));
+                    Assert.False(audio.m_BundleFieldsChanged);
+
+                    // AssetPostprocessing.Preprocess must write bundle-only SetBundleFields changes on non-UsesDirtyFlagForWrite
+                    // importers without calling native import-settings.
+                    AssetDatabase.List("[{\"guid\":\"cccccccccccccccccccccccccccccccc\",\"path\":\"Assets/Clip.wav\",\"kind\":\"audio\"}]");
+                    try
+                    {
+                        var bundleHook = typeof(AudioBundleOnlyPostprocessor).GetMethod(nameof(AudioBundleOnlyPostprocessor.OnPreprocessAsset));
+                        using (AssetImporter.Importing("Assets/Clip.wav", audio))
+                        using (AssetPostprocessing.HooksForTests("OnPreprocessAsset", new List<(int, Type, System.Reflection.MethodInfo)>
+                            { (0, typeof(AudioBundleOnlyPostprocessor), bundleHook) }))
+                        using (var preprocessLogs = new LogCapture())
+                        {
+                            AssetPostprocessing.Preprocess("Assets/Clip.wav", "audio", "cccccccccccccccccccccccccccccccc");
+                            Assert.False(audio.m_BundleFieldsChanged);
+                            Assert.Contains("assetBundleName: ppbundle", System.IO.File.ReadAllText(audioPath + ".meta"));
+                            Assert.Contains("assetBundleVariant: pphd", System.IO.File.ReadAllText(audioPath + ".meta"));
+                            Assert.DoesNotContain(preprocessLogs.Lines, line => line.Contains("settings its preprocessors set were refused"));
+                        }
+                    }
+                    finally
+                    {
+                        AssetPostprocessing.ForgetPreprocessed("Assets/Clip.wav");
+                    }
+
+                    // EnsurePreprocessed marks Preprocessed(path) true even when no user postprocessor is loaded.
+                    AssetPostprocessing.ForgetPreprocessed("Assets/NoHooks.png");
+                    try
+                    {
+                        AssetPostprocessing.EnsurePreprocessed("Assets/NoHooks.png", "texture");
+                        Assert.True(AssetPostprocessing.Preprocessed("Assets/NoHooks.png"));
+                    }
+                    finally { AssetPostprocessing.ForgetPreprocessed("Assets/NoHooks.png"); }
+
+                    // PreprocessNewAsset on a new prefab preserves the ImportSession when OnPostprocessPrefab hooks exist,
+                    // so OnPreprocessAsset and OnPostprocessPrefab share the same postprocessor instance.
+                    const string prefabPath = "Assets/NewItem.prefab";
+                    AssetPostprocessing.ForgetPreprocessed(prefabPath);
+                    PrefabSessionReusePostprocessor.LastOnPreprocess = null;
+                    try
+                    {
+                        var preMethod = typeof(PrefabSessionReusePostprocessor).GetMethod(nameof(PrefabSessionReusePostprocessor.OnPreprocessAsset));
+                        var postMethod = typeof(PrefabSessionReusePostprocessor).GetMethod(nameof(PrefabSessionReusePostprocessor.OnPostprocessPrefab));
+                        using (AssetPostprocessing.HooksForTests("OnPreprocessAsset", new List<(int, Type, System.Reflection.MethodInfo)>
+                            { (0, typeof(PrefabSessionReusePostprocessor), preMethod) }))
+                        using (AssetPostprocessing.HooksForTests("OnPostprocessPrefab", new List<(int, Type, System.Reflection.MethodInfo)>
+                            { (0, typeof(PrefabSessionReusePostprocessor), postMethod) }))
+                        {
+                            AssetPostprocessing.PreprocessNewAsset(prefabPath, "prefab");
+                            Assert.NotNull(PrefabSessionReusePostprocessor.LastOnPreprocess);
+                            var reused = AssetPostprocessing.Session(prefabPath).Instance(typeof(PrefabSessionReusePostprocessor));
+                            Assert.Same(PrefabSessionReusePostprocessor.LastOnPreprocess, reused);
+                        }
+                    }
+                    finally
+                    {
+                        PrefabSessionReusePostprocessor.LastOnPreprocess = null;
+                        AssetPostprocessing.ForgetPreprocessed(prefabPath);
+                    }
                 }
                 finally
                 {
+                    AssetDatabase.Invalidate();
                     Object.DestroyImmediate(audio);
                     if (hadAudioLayout) layouts["AudioImporter"] = prevAudioLayout;
                     else layouts.Remove("AudioImporter");
@@ -1187,6 +1253,18 @@ Preset:
                 Object.DestroyImmediate(soAsset);
                 Object.DestroyImmediate(tex);
             }
+        }
+
+        sealed class AudioBundleOnlyPostprocessor : AssetPostprocessor
+        {
+            public void OnPreprocessAsset() => assetImporter?.SetBundleFields("PPBundle", "PPHD");
+        }
+
+        sealed class PrefabSessionReusePostprocessor : AssetPostprocessor
+        {
+            internal static PrefabSessionReusePostprocessor LastOnPreprocess;
+            public void OnPreprocessAsset() => LastOnPreprocess = this;
+            public void OnPostprocessPrefab(GameObject _) { }
         }
 
         [Fact]
