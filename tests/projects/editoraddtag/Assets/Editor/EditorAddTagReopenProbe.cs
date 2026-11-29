@@ -78,6 +78,9 @@ public static class EditorAddTagReopenProbe
             case "compact-rendering-terminal-tail":
             case "compact-rendering-scalar-escape":
             case "compact-rendering-flow-map":
+            case "compact-rendering-shallow-child":
+            case "compact-rendering-nbsp-child":
+            case "compact-rendering-quoted-flow-value":
             case "tabbed-tag-body":
             case "empty-sorting-map":
             case "tag-body-boundary":
