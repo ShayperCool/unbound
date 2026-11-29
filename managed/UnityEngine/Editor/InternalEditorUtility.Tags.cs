@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.IO;
 using System.Text;
 using Unbound.Runtime;
 using UnityEditor;
@@ -23,7 +24,13 @@ namespace UnityEditorInternal
                 Stubs.NotImplemented(api + ": embedded NUL or invalid UTF-16 in a tag name");
                 return;
             }
-            var file = SettingsAssets.AtPath("ProjectSettings/TagManager.asset");
+            SettingsFile file;
+            try { file = SettingsAssets.AtPath("ProjectSettings/TagManager.asset"); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Stubs.NotImplemented(api + ": cannot read TagManager settings");
+                return;
+            }
             var tags = file?.Body?.Get("tags");
             if (tags == null || tags.Kind != YKind.Seq)
             {
