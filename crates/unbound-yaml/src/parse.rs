@@ -28,11 +28,11 @@ impl Line<'_> {
 pub(crate) struct Parser<'a> {
     lines: Vec<Line<'a>>,
     pos: usize,
-    null_scalars_are_strings: bool,
+    literal_strings: bool,
 }
 
 impl<'a> Parser<'a> {
-    pub(crate) fn new(text: &'a str, first_line: usize, null_scalars_are_strings: bool) -> Self {
+    pub(crate) fn new(text: &'a str, first_line: usize, literal_strings: bool) -> Self {
         let lines = text
             .split('\n')
             .enumerate()
@@ -50,7 +50,7 @@ impl<'a> Parser<'a> {
         Self {
             lines,
             pos: 0,
-            null_scalars_are_strings,
+            literal_strings,
         }
     }
 
@@ -173,7 +173,7 @@ impl<'a> Parser<'a> {
                     chars: text.as_bytes(),
                     pos: 0,
                     text: &text,
-                    null_scalars_are_strings: self.null_scalars_are_strings,
+                    literal_strings: self.literal_strings,
                 };
                 let value = flow.value()?;
                 Ok(value)
@@ -198,7 +198,8 @@ impl<'a> Parser<'a> {
                 let mut pending_breaks = 0;
                 let mut lookahead = self.pos;
                 while let Some(next) = self.lines.get(lookahead) {
-                    if next.is_comment() {
+                    if next.is_comment() && (!self.literal_strings || next.indent <= parent_indent)
+                    {
                         lookahead += 1;
                         continue;
                     }
@@ -220,7 +221,7 @@ impl<'a> Parser<'a> {
                     lookahead += 1;
                     self.pos = lookahead;
                 }
-                Ok(scalar_or_null(value, self.null_scalars_are_strings))
+                Ok(scalar_or_null(value, self.literal_strings))
             }
         }
     }
@@ -273,9 +274,9 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn scalar_or_null(text: String, null_scalars_are_strings: bool) -> Value {
+fn scalar_or_null(text: String, literal_strings: bool) -> Value {
     match text.as_str() {
-        "~" | "null" if !null_scalars_are_strings => Value::Null,
+        "~" | "null" if !literal_strings => Value::Null,
         _ => Value::Scalar(text),
     }
 }
@@ -451,7 +452,7 @@ struct Flow<'t> {
     chars: &'t [u8],
     pos: usize,
     text: &'t str,
-    null_scalars_are_strings: bool,
+    literal_strings: bool,
 }
 
 impl Flow<'_> {
@@ -541,7 +542,7 @@ impl Flow<'_> {
                 Ok(if text.is_empty() {
                     Value::Null
                 } else {
-                    scalar_or_null(text.to_string(), self.null_scalars_are_strings)
+                    scalar_or_null(text.to_string(), self.literal_strings)
                 })
             }
         }

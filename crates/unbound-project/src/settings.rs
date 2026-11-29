@@ -564,7 +564,7 @@ impl Settings {
         }
         if let Some(tags) = first_document_with(
             &dir.join("TagManager.asset"),
-            unbound_yaml::reads::read_documents_with_literal_nulls,
+            unbound_yaml::reads::read_documents_with_literal_strings,
         )? {
             settings.tags = string_list(tags.body.get("tags"));
             settings.layers = string_list(tags.body.get("layers"));
