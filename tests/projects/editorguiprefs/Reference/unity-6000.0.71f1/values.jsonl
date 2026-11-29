@@ -1,0 +1,63 @@
+{"k":"ep.sync.int","v":"11"}
+{"k":"ep.sync.str","v":"abc"}
+{"k":"ep.events.afterSets","v":"unbound_probe_s10_int,unbound_probe_s10_int,unbound_probe_s10_float,unbound_probe_s10_str,unbound_probe_s10_bool"}
+{"k":"ep.events.deleteDelta","v":"0"}
+{"k":"egu.native","v":"Keyboard"}
+{"k":"egu.rgb2hsv.red","v":"0,1,1"}
+{"k":"egu.rgb2hsv.mid","v":"0.583,0.667,0.75"}
+{"k":"egu.hsv2rgb.cyan","v":"0,1,1,1"}
+{"k":"egu.hsv2rgb.hdrTrue","v":"2,0,0,1"}
+{"k":"egu.hsv2rgb.hdrFalse","v":"1,0,0,1"}
+{"k":"egu.look.both","v":"180,75"}
+{"k":"egu.look.one","v":"210,50"}
+{"k":"egu.look.zero","v":"150,50"}
+{"k":"egu.look.inspector","v":"150,50"}
+{"k":"egu.dragZone.true","v":"10,20,175,18"}
+{"k":"egu.dragZone.false","v":"10,20,0,18"}
+{"k":"egu.centered.fits","v":"300,200,400,300"}
+{"k":"egu.centered.clamped","v":"140,80,720,540"}
+{"k":"egu.mainWin.positive","v":"True"}
+{"k":"egu.mainWin.rect","v":"0,0,1000,600"}
+{"k":"egu.flow.empty","v":"0"}
+{"k":"egu.flow.count","v":"4"}
+{"k":"egu.flow.r0","v":"10,20,40,16"}
+{"k":"egu.flow.r1","v":"55,20,40,16"}
+{"k":"egu.flow.r2","v":"10,40,40,16"}
+{"k":"egu.flow.r3","v":"55,40,40,16"}
+{"k":"egu.compMode.init","v":"None"}
+{"k":"egu.compMode.orig","v":"Original"}
+{"k":"egu.compMode.mod","v":"Modified"}
+{"k":"egu.leftMargin.init","v":"0"}
+{"k":"egu.leftMargin.set","v":"42.5"}
+{"k":"egu.gesture.magnify","v":"1000"}
+{"k":"egu.gesture.swipe","v":"1001"}
+{"k":"egu.gesture.rotate","v":"1002"}
+{"k":"egu.tc.plain","v":"Plain|"}
+{"k":"egu.tc.cached","v":"True"}
+{"k":"egu.tc.tip","v":"Name|Tip text"}
+{"k":"egu.tc.null","v":"|"}
+{"k":"egu.temp.strTip","v":"lbl|tip|True"}
+{"k":"egu.temp.sharesText","v":"True"}
+{"k":"egu.temp.tex","v":"<null>|<null>|True"}
+{"k":"egu.temp.distinctImg","v":"True"}
+{"k":"egu.temp.strTex","v":"cap|<null>|True"}
+{"k":"egu.temp.distinctStrImg","v":"True"}
+{"k":"egu.temp.arr1","v":"2:a,b"}
+{"k":"egu.temp.arr2","v":"2:x|tx,y|ty"}
+{"k":"egu.basicTexStyle","v":"True|True|True"}
+{"k":"egu.iconAttr.base","v":"Assets/Icons/BaseCustom.png"}
+{"k":"egu.iconAttr.derived","v":"Assets/Icons/BaseCustom.png"}
+{"k":"egu.iconAttr.none","v":"<null>"}
+{"k":"egu.skin.light","v":"0|False|#0000FF"}
+{"k":"egu.skin.afterSwitch1","v":"1|True|#40a0ff"}
+{"k":"egu.skin.afterSwitch2","v":"0|False|#0000FF"}
+{"k":"egu.beginProp","v":"1,2,3,4|True"}
+{"k":"egu.ctxMenu","v":"2|0|2"}
+{"k":"egu.nameInfo.go","v":"ok:ProbeObj"}
+{"k":"egu.nameInfo.transform","v":"ok:ProbeObj (Transform)"}
+{"k":"egu.nameInfo.cam","v":"ok:ProbeObj (Camera)"}
+{"k":"egu.nameInfo.mono","v":"ok:ProbeObj (Probe No Icon)"}
+{"k":"egu.nameInfo.so","v":"ok:MyAsset (Probe Gizmo Asset)"}
+{"k":"egu.nameInfo.mat","v":"ok:MyMat"}
+{"k":"egu.nameInfo.tex","v":"ok:MyTex"}
+{"k":"complete","v":true}
