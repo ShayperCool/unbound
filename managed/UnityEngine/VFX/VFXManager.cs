@@ -35,6 +35,25 @@ namespace UnityEngine.VFX
             TryGetComponent<VisualEffect>(out var effect) && effect.RendererBounds(out var bounds) ? bounds : new Bounds(Vector3.zero, Vector3.zero);
     }
 
+    internal partial struct VFXBatchInfo
+    {
+        public uint capacity;
+        public uint activeInstanceCount;
+    }
+
+    public partial struct VFXBatchedEffectInfo
+    {
+        public VisualEffectAsset vfxAsset;
+        public uint activeBatchCount;
+        public uint inactiveBatchCount;
+        public uint activeInstanceCount;
+        public uint unbatchedInstanceCount;
+        public uint totalInstanceCapacity;
+        public uint maxInstancePerBatchCapacity;
+        public ulong totalGPUSizeInBytes;
+        public ulong totalCPUSizeInBytes;
+    }
+
     /// <summary>
     /// The Visual Effect module's project settings (<c>ProjectSettings/VFXManager.asset</c>): the
     /// fixed time step effects in Fixed Delta Time mode advance by, the longest step any effect
@@ -45,9 +64,13 @@ namespace UnityEngine.VFX
     {
         /// <summary>A new project's settings, as the Unity 6000.0.71f1 Editor writes them.</summary>
         const float DefaultFixedTimeStep = 1f / 60f, DefaultMaxDeltaTime = 0.05f, DefaultMaxScrubTime = 30f;
+        const uint DefaultMaxCapacity = 100000000u, DefaultBatchEmptyLifetime = 300u;
 
         static bool s_Loaded;
         static float s_FixedTimeStep = DefaultFixedTimeStep, s_MaxDeltaTime = DefaultMaxDeltaTime, s_MaxScrubTime = DefaultMaxScrubTime;
+        static uint s_MaxCapacity = DefaultMaxCapacity, s_BatchEmptyLifetime = DefaultBatchEmptyLifetime;
+        static bool s_RenderInSceneView = true;
+        static string s_RenderPipeSettingsPath = "";
         static ObjectRef s_RuntimeResources;
 
         static void Load()
@@ -59,6 +82,9 @@ namespace UnityEngine.VFX
             s_FixedTimeStep = body.Float("m_FixedTimeStep", DefaultFixedTimeStep);
             s_MaxDeltaTime = body.Float("m_MaxDeltaTime", DefaultMaxDeltaTime);
             s_MaxScrubTime = body.Float("m_MaxScrubTime", DefaultMaxScrubTime);
+            s_MaxCapacity = (uint)body.Long("m_MaxCapacity", DefaultMaxCapacity);
+            s_BatchEmptyLifetime = (uint)body.Long("m_BatchEmptyLifetime", DefaultBatchEmptyLifetime);
+            s_RenderPipeSettingsPath = body.Str("m_RenderPipeSettingsPath") ?? "";
             s_RuntimeResources = body.Ref("m_RuntimeResources");
         }
 
@@ -93,6 +119,72 @@ namespace UnityEngine.VFX
         {
             get { Load(); return s_MaxDeltaTime; }
             set { Load(); s_MaxDeltaTime = value; }
+        }
+
+        internal static uint maxCapacity
+        {
+            get { Load(); return s_MaxCapacity; }
+            set { Load(); s_MaxCapacity = value; }
+        }
+
+        internal static uint batchEmptyLifetime
+        {
+            get { Load(); return s_BatchEmptyLifetime; }
+            set { Load(); s_BatchEmptyLifetime = value; }
+        }
+
+        internal static bool renderInSceneView
+        {
+            get => s_RenderInSceneView;
+            set => s_RenderInSceneView = value;
+        }
+
+        internal static string renderPipeSettingsPath
+        {
+            get { Load(); return s_RenderPipeSettingsPath; }
+        }
+
+        internal static void ResyncMaterials(VisualEffectAsset asset) { }
+
+        internal static void CleanupEmptyBatches(bool force = false) { }
+
+        public static void FlushEmptyBatches() => CleanupEmptyBatches(true);
+
+        public static VFXBatchedEffectInfo GetBatchedEffectInfo(VisualEffectAsset vfx)
+        {
+            if (vfx == null) throw new ArgumentNullException(nameof(vfx));
+            uint active = 0;
+            for (int i = 0; i < s_Effects.Count; i++)
+                if (s_Effects[i] != null && ReferenceEquals(s_Effects[i].visualEffectAsset, vfx))
+                    active++;
+            return new VFXBatchedEffectInfo
+            {
+                vfxAsset = vfx,
+                activeBatchCount = active > 0 ? 1u : 0u,
+                activeInstanceCount = active,
+                totalInstanceCapacity = active,
+                maxInstancePerBatchCapacity = active,
+            };
+        }
+
+        public static void GetBatchedEffectInfos(List<VFXBatchedEffectInfo> infos)
+        {
+            if (infos == null) throw new ArgumentNullException(nameof(infos));
+            infos.Clear();
+            HashSet<VisualEffectAsset> seen = null;
+            for (int i = 0; i < s_Effects.Count; i++)
+            {
+                var asset = s_Effects[i]?.visualEffectAsset;
+                if (asset == null) continue;
+                seen ??= new HashSet<VisualEffectAsset>();
+                if (seen.Add(asset)) infos.Add(GetBatchedEffectInfo(asset));
+            }
+        }
+
+        internal static VFXBatchInfo GetBatchInfo(VisualEffectAsset vfx, uint batchIndex)
+        {
+            if (vfx == null) throw new ArgumentNullException(nameof(vfx));
+            return default;
         }
     }
 }
