@@ -689,15 +689,37 @@ Material:
             freshMat.SetPropertyLock("_Val", true);
             freshMat.SetPropertyLock("_Val", false);
             Assert.True(snapBefore.SameAs(freshMat.CaptureUndoSnapshot()));
+            var freshUndoMat = new Material(plain) { name = "FreshUndoNoOpMat" };
             Undo.IncrementCurrentGroup();
-            Undo.RecordObject(freshMat, "NoOp Pass Toggle");
-            freshMat.SetShaderPassEnabled("ShadowCaster", false);
-            freshMat.SetShaderPassEnabled("ShadowCaster", true);
+            Undo.RecordObject(freshUndoMat, "NoOp Pass Toggle");
+            freshUndoMat.SetShaderPassEnabled("ShadowCaster", false);
+            freshUndoMat.SetShaderPassEnabled("ShadowCaster", true);
             Undo.FlushUndoRecordObjects();
             undoRecs.Clear();
             redoRecs.Clear();
             Undo.GetRecords(undoRecs, redoRecs);
             Assert.DoesNotContain("NoOp Pass Toggle", undoRecs);
+
+            // Inheriting variant's rawRenderQueue reflects parent edits immediately without calling renderQueue first,
+            // so BeginProperty(CustomRenderQueue) reports non-mixed.
+            var rqParent = new Material(plain) { name = "RqParent" };
+            rqParent.renderQueue = 2500;
+            var rqVar = new Material(plain) { name = "RqVar", parent = rqParent };
+            rqVar.RevertAllPropertyOverrides();
+            rqParent.renderQueue = 2600;
+            Assert.Equal(2600, rqVar.rawRenderQueue);
+            GUIUtility.BeginGUI(1, 777, 0);
+            try
+            {
+                MaterialProperty.ClearStack();
+                MaterialEditor.BeginProperty(new Rect(0f, 0f, 200f, 18f), MaterialSerializedProperty.CustomRenderQueue, new Object[] { rqParent, rqVar });
+                Assert.False(EditorGUI.showMixedValue);
+                MaterialEditor.EndProperty();
+            }
+            finally
+            {
+                GUIUtility.EndGUI(1);
+            }
 
             // Element / ElementBinding & FloatArray preserved across Undo.
             int undeclId = Shader.PropertyToID("_UndeclaredRt");
@@ -738,12 +760,23 @@ Material:
             EditorMaterialUtility.SetShaderDefaults(impShader, new[] { "_MainTex" }, new Texture[] { texOverride });
             Assert.Same(texOverride, EditorMaterialUtility.GetShaderDefaultTexture(impShader, "_MainTex"));
             Assert.Null(impShader.NonModifiableTexture("_MainTex"));
-            // Also verify lazy m_ImporterTextures list is drained by SetShaderDefaults before adding.
-            var impShader2 = ShaderUtil.CreateShaderAsset(PlainShaderSrc, false);
-            impShader2.m_ImporterTextures = new List<(string, ObjectRef, bool)> { ("_MainTex", default, true) };
-            EditorMaterialUtility.SetShaderDefaults(impShader2, new[] { "_MainTex" }, new Texture[] { texOverride });
-            Assert.Null(impShader2.m_ImporterTextures);
-            Assert.Same(texOverride, EditorMaterialUtility.GetShaderDefaultTexture(impShader2, "_MainTex"));
+            // Also verify lazy m_ImporterTextures with a real loadable texture is drained BEFORE SetShaderDefaults
+            // removes the opposite dictionary entry (otherwise NonModifiableTexture would still return texMeta).
+            const string metaGuid = "a5a00000000000000000000000000999";
+            AssetDatabaseRuntime.Adopt(metaGuid, "Assets/MaterialEditorMetaLocked.png", texMeta, 2800000);
+            try
+            {
+                var impShader2 = ShaderUtil.CreateShaderAsset(PlainShaderSrc, false);
+                impShader2.m_ImporterTextures = new List<(string, ObjectRef, bool)> { ("_MainTex", new ObjectRef(2800000, metaGuid, 3), true) };
+                EditorMaterialUtility.SetShaderDefaults(impShader2, new[] { "_MainTex" }, new Texture[] { texOverride });
+                Assert.Null(impShader2.m_ImporterTextures);
+                Assert.Same(texOverride, EditorMaterialUtility.GetShaderDefaultTexture(impShader2, "_MainTex"));
+                Assert.Null(impShader2.NonModifiableTexture("_MainTex"));
+            }
+            finally
+            {
+                AssetDatabaseRuntime.Invalidate(metaGuid);
+            }
 
             // 2. Loaded variant with m_ModifiedSerializedProperties: 16 marks CustomRenderQueue overridden.
             var parentMat = new Material(plain) { name = "ParentMat" };

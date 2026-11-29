@@ -690,7 +690,7 @@ namespace UnityEngine
             }
         }
 
-        public int rawRenderQueue => m_CustomRenderQueue;
+        public int rawRenderQueue => Inherited().m_CustomRenderQueue;
 
         /// <summary>The keywords its shader declares that are on (sorted), then the names it does
         /// not declare (sorted, as often and as empty as given; canonical mat.*.shaderKeywords and
