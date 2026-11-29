@@ -380,6 +380,25 @@ fn tag_manager_tabs_are_classified_at_the_value_boundary() {
 }
 
 #[test]
+fn tag_manager_tabbed_block_scalar_retains_an_empty_rendering_slot() {
+    let text = concat!(
+        "--- !u!78 &1\nTagManager:\n",
+        "  m_RenderingLayers:\n",
+        "  - Default\n",
+        "  - | # Marker:\tcomment\n",
+        "  - After\n",
+    );
+    let documents = super::parse_documents_with(text, true).unwrap();
+    let rendering = documents[0]
+        .body
+        .get("m_RenderingLayers")
+        .and_then(Value::as_seq)
+        .unwrap();
+    assert_eq!(rendering[1], Value::Null);
+    assert_eq!(rendering[2].as_str(), Some("After"));
+}
+
+#[test]
 fn tag_manager_sorting_collections_read_values_in_source_order() {
     for (items, expected) in [
         ("{name: Custom, uniqueID: 42, locked: 0}", vec![("Default", 0), ("", 1), ("", 1)]),

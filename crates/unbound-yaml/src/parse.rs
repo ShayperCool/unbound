@@ -357,13 +357,13 @@ impl<'a> Parser<'a> {
                 let (value, _) = self.parse_quoted_value(self.physical_suffix(rest), number)?;
                 Ok(Value::Scalar(value))
             }
-            b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
             _ if self.tag_manager_lines.is_some()
                 && sequence_indent.is_some()
                 && rest.contains(":\t") =>
             {
                 Ok(Value::Null)
             }
+            b'|' | b'>' => Ok(Value::Scalar(self.block_scalar(rest, parent_indent))),
             _ => Ok(self.parse_plain_value(rest.to_owned(), parent_indent, sequence_indent)),
         }
     }
