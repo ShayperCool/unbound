@@ -12,9 +12,10 @@
 {"k":"vfx.expr.mesh.basic","v":"vCount=3|iFmt=0|iCount=3|idx=0,2,1"}
 {"k":"vfx.expr.mesh.channels","v":"stride=12|pos=0:768|nrm=3:768|col=6:1024|uv=10:512|miss=4294967295"}
 {"k":"vfx.expr.mesh.read","v":"p1=4,5,6|uv0=0.25,0.75|c0=3,13,32,80"}
+{"k":"vfx.expr.mesh.readExtra","v":"f1=4|f4=20,40,60,80"}
 {"k":"vfx.expr.mesh.null","v":"vCount=0|iCount=0"}
 {"k":"vfx.expr.tex.fmt","v":"rgba32=4|rgbaFloat=20|null=4294967295"}
-{"k":"vfx.expr.tex.extra","v":"t3d=4|cube=4|destroyed=4294967295|rtUnorm=4294967295|rtSnorm=4294967295|rtDepth=4294967295"}
+{"k":"vfx.expr.tex.extra","v":"t3d=4|cube=4|t2da=4294967295|cubea=4294967295|destroyed=4294967295|rtUnorm=4294967295|rtSnorm=4294967295|rtDepth=4294967295"}
 {"k":"prof.counter","v":"c1=MyCounter:Scripts:MyCounter (Scripts)|c2=DrawCalls:Render"}
 {"k":"prof.attr","v":"name=Custom Module|icon=Icons/Test.png"}
 {"k":"prof.attr.def","v":"defIcon=Profiler.Custom|badType=ERR:ArgumentException|nullType=ERR:ArgumentNullException"}

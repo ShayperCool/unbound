@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using Unbound.Runtime;
 using Unity.Profiling;
 using Unity.Profiling.Editor;
 using UnityEditor.Profiling;
@@ -13,6 +16,20 @@ namespace UnityEngine.Tests
 {
     public class VfxProfTests
     {
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            public readonly List<string> Messages = new();
+            public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args) =>
+                Messages.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            public void LogException(Exception exception, UnityEngine.Object context) =>
+                Messages.Add(exception?.ToString() ?? "");
+        }
+
+        sealed class TestLocalizationResource : ProfilerModuleMetadataAttribute.IResource
+        {
+            public string GetLocalizedString(string key) => "Localized:" + key;
+        }
+
         [Fact]
         public void VfxManager_BatchAndSettings()
         {
@@ -40,12 +57,85 @@ namespace UnityEngine.Tests
                 VFXManager.renderInSceneView = origScene;
             }
 
+            // Load non-default ProjectSettings/VFXManager.asset fields
+            var prevProject = ProjectInfo.ProjectPath;
+            var temp = Path.Combine(Path.GetTempPath(), "unbound-vfxmgr-yaml-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(temp, "ProjectSettings"));
+                const string yaml = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!193 &1\nVFXManager:\n  m_ObjectHideFlags: 0\n  m_RenderPipeSettingsPath: Assets/CustomRP\n  m_FixedTimeStep: 0.02\n  m_MaxDeltaTime: 0.1\n  m_MaxScrubTime: 45\n  m_MaxCapacity: 12345\n  m_BatchEmptyLifetime: 77\n";
+                File.WriteAllText(Path.Combine(temp, "ProjectSettings", "VFXManager.asset"), yaml);
+                ProjectInfo.ProjectPath = temp;
+                SettingsAssets.Reset();
+                VFXManager.ResetForTests();
+
+                Assert.Equal(12345u, VFXManager.maxCapacity);
+                Assert.Equal(77u, VFXManager.batchEmptyLifetime);
+                Assert.Equal("Assets/CustomRP", VFXManager.renderPipeSettingsPath);
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevProject;
+                SettingsAssets.Reset();
+                VFXManager.ResetForTests();
+                try { Directory.Delete(temp, true); } catch { }
+            }
+
             Assert.Throws<ArgumentNullException>(() => VFXManager.GetBatchedEffectInfo(null));
             Assert.Throws<ArgumentNullException>(() => VFXManager.GetBatchedEffectInfos(null));
             var list = new List<VFXBatchedEffectInfo> { default };
             VFXManager.GetBatchedEffectInfos(list);
             Assert.Empty(list);
             VFXManager.FlushEmptyBatches();
+
+            // Destroyed / unbacked asset throws ArgumentNullException; live asset emits Stubs.NotImplemented / Stubs.Ignored.
+            var liveAsset = VisualEffectAsset.Create();
+            var destroyedAsset = VisualEffectAsset.Create();
+            UnityEngine.Object.DestroyImmediate(destroyedAsset);
+            var go = new GameObject("VfxLiveBatchTest");
+            var vfx = go.AddComponent<VisualEffect>();
+            var prevLog = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                Assert.Throws<MissingReferenceException>(() => VFXManager.GetBatchedEffectInfo(destroyedAsset));
+                if (Compat.UncreatedObjectWrappersMeasured)
+                    Assert.Throws<ArgumentNullException>(() => VFXManager.GetBatchedEffectInfo(new VisualEffectAsset()));
+
+                Stubs.Forget("UnityEngine.VFX.VFXManager.GetBatchedEffectInfo");
+                _ = VFXManager.GetBatchedEffectInfo(liveAsset);
+                Assert.Contains(capture.Messages, m => m.Contains("VFXManager.GetBatchedEffectInfo", StringComparison.Ordinal));
+
+                vfx.visualEffectAsset = liveAsset;
+                capture.Messages.Clear();
+                Stubs.Forget("VFXManager.GetBatchedEffectInfos");
+                VFXManager.GetBatchedEffectInfos(list);
+                Assert.Empty(list);
+                Assert.Contains(capture.Messages, m => m.Contains("VFXManager.GetBatchedEffectInfos", StringComparison.Ordinal));
+
+                // Bound-asset VisualEffect.RecreateData and marker queries emit loud Stubs.NotImplemented.
+                capture.Messages.Clear();
+                Stubs.Forget("UnityEngine.VFX.VisualEffect.RecreateData");
+                Stubs.Forget("UnityEngine.VFX.VisualEffect.GetCPUEffectMarkerName");
+                Stubs.Forget("UnityEngine.VFX.VisualEffect.GetCPUSystemMarkerName");
+                Stubs.Forget("UnityEngine.VFX.VisualEffect.GetGPUTaskMarkerName");
+                vfx.RecreateData();
+                _ = vfx.GetCPUEffectMarkerName(0);
+                _ = vfx.GetCPUEffectMarkerName(VisualEffect.VFXCPUEffectMarkers.FullUpdate);
+                _ = vfx.GetCPUSystemMarkerName("SysA");
+                _ = vfx.GetGPUTaskMarkerName("SysA", 0);
+                Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.RecreateData", StringComparison.Ordinal));
+                Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.GetCPUEffectMarkerName", StringComparison.Ordinal));
+                Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.GetCPUSystemMarkerName", StringComparison.Ordinal));
+                Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.GetGPUTaskMarkerName", StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevLog;
+                UnityEngine.Object.DestroyImmediate(go);
+                UnityEngine.Object.DestroyImmediate(liveAsset);
+            }
         }
 
         [Fact]
@@ -116,8 +206,14 @@ namespace UnityEngine.Tests
                 Assert.Equal(512u, uvInfos);
                 Assert.Equal(uint.MaxValue, VFXExpressionMesh.GetChannelInfos(mesh, 7u));
 
+                Assert.Equal(4f, VFXExpressionMesh.GetFloat(mesh, stride + posOff, posInfos));
                 Assert.Equal(new Vector3(4f, 5f, 6f), VFXExpressionMesh.GetFloat3(mesh, stride + posOff, posInfos));
                 Assert.Equal(new Vector2(0.25f, 0.75f), VFXExpressionMesh.GetFloat2(mesh, uvOff, uvInfos));
+                var f4 = VFXExpressionMesh.GetFloat4(mesh, colOff, colInfos);
+                Assert.Equal(20f, Mathf.Round(f4.x * 100f));
+                Assert.Equal(40f, Mathf.Round(f4.y * 100f));
+                Assert.Equal(60f, Mathf.Round(f4.z * 100f));
+                Assert.Equal(80f, Mathf.Round(f4.w * 100f));
                 var c0 = VFXExpressionMesh.GetColor(mesh, colOff, colInfos);
                 Assert.Equal(3f, Mathf.Round(c0.x * 100f));
                 Assert.Equal(13f, Mathf.Round(c0.y * 100f));
@@ -136,6 +232,8 @@ namespace UnityEngine.Tests
             var tFloat = new Texture2D(2, 2, TextureFormat.RGBAFloat, false);
             var t3d = new Texture3D(2, 2, 2, TextureFormat.RGBA32, false);
             var tCube = new Cubemap(2, TextureFormat.RGBA32, false);
+            var t2dArr = new Texture2DArray(2, 2, 2, TextureFormat.RGBA32, false);
+            var tCubeArr = new CubemapArray(2, 2, TextureFormat.RGBA32, false);
             var tDestroyed = new Texture2D(2, 2, TextureFormat.RGBA32, false);
             UnityEngine.Object.DestroyImmediate(tDestroyed);
             var rtUnorm = new RenderTexture(4, 4, 0, GraphicsFormat.R8G8B8A8_UNorm);
@@ -146,6 +244,8 @@ namespace UnityEngine.Tests
                 Assert.Equal((uint)TextureFormat.RGBAFloat, VFXExpressionTexture.GetTextureFormat(tFloat));
                 Assert.Equal((uint)TextureFormat.RGBA32, VFXExpressionTexture.GetTextureFormat(t3d));
                 Assert.Equal((uint)TextureFormat.RGBA32, VFXExpressionTexture.GetTextureFormat(tCube));
+                Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(t2dArr));
+                Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(tCubeArr));
                 Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(tDestroyed));
                 Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(rtUnorm));
                 Assert.Equal(uint.MaxValue, VFXExpressionTexture.GetTextureFormat(rtDepth));
@@ -157,6 +257,8 @@ namespace UnityEngine.Tests
                 UnityEngine.Object.DestroyImmediate(tFloat);
                 UnityEngine.Object.DestroyImmediate(t3d);
                 UnityEngine.Object.DestroyImmediate(tCube);
+                UnityEngine.Object.DestroyImmediate(t2dArr);
+                UnityEngine.Object.DestroyImmediate(tCubeArr);
                 UnityEngine.Object.DestroyImmediate(rtUnorm);
                 UnityEngine.Object.DestroyImmediate(rtDepth);
             }
@@ -178,6 +280,8 @@ namespace UnityEngine.Tests
             Assert.Equal("Profiler.Custom", attrDefault.IconPath);
             Assert.Throws<ArgumentNullException>(() => new ProfilerModuleMetadataAttribute("X", null));
             Assert.Throws<ArgumentException>(() => new ProfilerModuleMetadataAttribute("X", typeof(object)));
+            var attrLoc = new ProfilerModuleMetadataAttribute("MyKey", typeof(TestLocalizationResource));
+            Assert.Equal("Localized:MyKey", attrLoc.DisplayName);
 
             var attr = new ProfilerModuleMetadataAttribute("Custom Module") { IconPath = "Icons/Test.png" };
             Assert.Equal("Custom Module", attr.DisplayName);
@@ -202,12 +306,20 @@ namespace UnityEngine.Tests
             var sel2 = new ProfilerTimeSampleSelection(9, "", "Worker 0", 99UL, new[] { 3, 5, 8 }, "BatchSample");
             Assert.Equal(3, sel2.rawSampleIndex);
             Assert.Equal(new[] { 3, 5, 8 }, sel2.rawSampleIndices);
+            sel2.frameIndexIsSafe = true;
+            Assert.Equal(9, sel2.safeFrameIndex);
 
             var copy = new ProfilerTimeSampleSelection(sel2);
             Assert.Equal(9, copy.frameIndex);
             Assert.Equal(3, copy.rawSampleIndex);
             Assert.Equal("BatchSample", copy.sampleDisplayName);
             Assert.False(copy.frameIndexIsSafe);
+            Assert.Equal(-1, copy.safeFrameIndex);
+
+            // Mismatched markerNamePath / markerIdPath lengths throw ArgumentException on copy (matching Unity SampleSelection.cs).
+            typeof(ProfilerTimeSampleSelection).GetField("m_MarkerNamePath", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(sel2, new List<string> { "A", "B" });
+            typeof(ProfilerTimeSampleSelection).GetField("m_MarkerIdPath", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(sel2, new List<int> { 1 });
+            Assert.Throws<ArgumentException>(() => new ProfilerTimeSampleSelection(sel2));
 
             Assert.Throws<ArgumentOutOfRangeException>(() => new ProfilerTimeSampleSelection(-1, "", "Main", 0, 0));
             Assert.Throws<ArgumentNullException>(() => new ProfilerTimeSampleSelection(0, "", null, 0, 0));

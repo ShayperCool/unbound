@@ -179,7 +179,9 @@ namespace UnityEditor.Profiling
             legacyMarkerPath = selection.legacyMarkerPath;
             m_MarkerNamePath = selection.m_MarkerNamePath != null ? new List<string>(selection.m_MarkerNamePath) : null;
             m_MarkerIdPath = selection.m_MarkerIdPath != null ? new List<int>(selection.m_MarkerIdPath) : null;
-            markerPathDepth = selection.markerPathDepth;
+            if (m_MarkerNamePath != null && m_MarkerIdPath != null && m_MarkerNamePath.Count != m_MarkerIdPath.Count)
+                throw new ArgumentException("Marker name path and marker ID path must have the same length.");
+            markerPathDepth = m_MarkerNamePath != null ? m_MarkerNamePath.Count : (m_MarkerIdPath != null ? m_MarkerIdPath.Count : 0);
             m_RawSampleIndices = selection.m_RawSampleIndices != null ? new List<int>(selection.m_RawSampleIndices) : null;
         }
     }
