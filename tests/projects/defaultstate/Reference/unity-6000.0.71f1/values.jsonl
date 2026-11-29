@@ -18014,4 +18014,6 @@
 {"key":"UnityEditor.AI.NavMeshVisualizationSettings/@factory","status":"value","value":"class"}
 {"key":"UnityEditor.UIElements.AssetMonitoringUtilities/@factory","status":"excluded","value":"static"}
 {"key":"UnityEditor.UIElements.UIElementsEntryPoint/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.Connect.CoppaDrawer/@factory","status":"value","value":"class"}
+{"key":"UnityEditor.Connect.ProjectBindDrawer/@factory","status":"value","value":"class"}
 {"key":"complete","status":"value","value":"1"}

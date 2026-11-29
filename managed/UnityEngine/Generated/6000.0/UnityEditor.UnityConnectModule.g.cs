@@ -193,15 +193,6 @@ namespace UnityEditor.Connect
         public int timeout { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CoppaComplianceWebConfigurationException.timeout"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CoppaComplianceWebConfigurationException.timeout"); } }
     }
     [global::Unbound.Stub]
-    public unsafe partial class CoppaDrawer : global::UnityEditor.Connect.IProjectEditorDrawer, global::System.IDisposable
-    {
-        [global::Unbound.Stub] public CoppaDrawer() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CoppaDrawer.ctor"); }
-        [global::Unbound.Stub] public global::UnityEngine.UIElements.VisualElement GetVisualElement() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CoppaDrawer.GetVisualElement"); return default; }
-        [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CoppaDrawer.Dispose"); }
-        public event global::System.Action stateChangeButtonFired { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CoppaDrawer.stateChangeButtonFired"); } [global::Unbound.Stub] remove { } }
-        public event global::System.Action<global::UnityEditor.CoppaCompliance, global::System.Exception> exceptionCallback { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CoppaDrawer.exceptionCallback"); } [global::Unbound.Stub] remove { } }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class CoppaManager
     {
         public const string CoppaComplianceChangedMessage = "COPPA compliance changed";
@@ -272,11 +263,6 @@ namespace UnityEditor.Connect
         void ReceiveNotification(global::UnityEditor.Connect.Notification notification);
         void DismissNotification(long notificationId);
     }
-    public unsafe partial interface IProjectEditorDrawer
-    {
-        global::UnityEngine.UIElements.VisualElement GetVisualElement();
-        event global::System.Action stateChangeButtonFired;
-    }
     [global::Unbound.Stub]
     internal unsafe partial class InsightsProjectSettings : global::UnityEditor.Connect.ServicesProjectSettings
     {
@@ -345,15 +331,6 @@ namespace UnityEditor.Connect
         [global::Unbound.Stub] public static bool IsCorePackageRegistered() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.PackageHelper.IsCorePackageRegistered"); return default; }
         [global::Unbound.Stub] public static bool HasCoreDependency(string packageName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.PackageHelper.HasCoreDependency"); return default; }
         [global::Unbound.Stub] public static bool IsInstalledPackageAtMinimumVersionOrHigher(string packageName, string minimumVersionString) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.PackageHelper.IsInstalledPackageAtMinimumVersionOrHigher"); return default; }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class ProjectBindDrawer : global::UnityEditor.Connect.IProjectEditorDrawer, global::System.IDisposable
-    {
-        [global::Unbound.Stub] public ProjectBindDrawer() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectBindDrawer.ctor"); }
-        [global::Unbound.Stub] public global::UnityEngine.UIElements.VisualElement GetVisualElement() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectBindDrawer.GetVisualElement"); return default; }
-        [global::Unbound.Stub] public void Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectBindDrawer.Dispose"); }
-        public event global::System.Action stateChangeButtonFired { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectBindDrawer.stateChangeButtonFired"); } [global::Unbound.Stub] remove { } }
-        public event global::System.Action<global::System.Exception> exceptionCallback { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectBindDrawer.exceptionCallback"); } [global::Unbound.Stub] remove { } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class ProjectBindManager : global::System.IDisposable

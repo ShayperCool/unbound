@@ -1405,6 +1405,18 @@
       "type": "UnityEditor.ComputeShaderImporter"
     },
     {
+      "category": "class",
+      "module": "UnityEditor.UnityConnectModule",
+      "status": "candidate",
+      "type": "UnityEditor.Connect.CoppaDrawer"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.UnityConnectModule",
+      "status": "candidate",
+      "type": "UnityEditor.Connect.ProjectBindDrawer"
+    },
+    {
       "category": "scriptable",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",

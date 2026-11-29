@@ -93,7 +93,6 @@ namespace UnityEngine.XR
     {
         [global::System.Obsolete("This API is obsolete, and should no longer be used. Please use InputDevice.TryGetFeatureValue with the CommonUsages.devicePosition usage instead.")] [global::Unbound.Stub] public static global::UnityEngine.Vector3 GetLocalPosition(global::UnityEngine.XR.XRNode node) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.InputTracking.GetLocalPosition"); return default; }
         [global::System.Obsolete("This API is obsolete, and should no longer be used. Please use InputDevice.TryGetFeatureValue with the CommonUsages.deviceRotation usage instead.")] [global::Unbound.Stub] public static global::UnityEngine.Quaternion GetLocalRotation(global::UnityEngine.XR.XRNode node) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.InputTracking.GetLocalRotation"); return default; }
-        [global::System.Obsolete("This API is obsolete, and should no longer be used. Please use XRInputSubsystem.TryRecenter() instead.")] [global::Unbound.Stub] public static void Recenter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.InputTracking.Recenter"); }
         [global::System.Obsolete("This API is obsolete, and should no longer be used. Please use InputDevice.name with the device associated with that tracking data instead.")] [global::Unbound.Stub] public static string GetNodeName(ulong uniqueId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.InputTracking.GetNodeName"); return default; }
         [global::Unbound.Stub] internal static ulong GetDeviceIdAtXRNode(global::UnityEngine.XR.XRNode node) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.InputTracking.GetDeviceIdAtXRNode"); return default; }
         [global::Unbound.Stub] internal static void GetDeviceIdsAtXRNode_Internal(global::UnityEngine.XR.XRNode node, global::System.Collections.Generic.List<ulong> deviceIds) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.InputTracking.GetDeviceIdsAtXRNode_Internal"); }
@@ -195,14 +194,6 @@ namespace UnityEngine.XR
         [global::Unbound.Stub] public static long LocalDateTimeToUnixTimeMilliseconds(global::System.DateTime date) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.TimeConverter.LocalDateTimeToUnixTimeMilliseconds"); return default; }
         [global::Unbound.Stub] public static global::System.DateTime UnixTimeMillisecondsToLocalDateTime(long unixTimeInMilliseconds) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.TimeConverter.UnixTimeMillisecondsToLocalDateTime"); return default; }
         public static global::System.DateTime now { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.TimeConverter.now"); return default; } }
-    }
-    public enum TrackingOriginModeFlags
-    {
-        Unknown = 0,
-        Device = 1,
-        Floor = 2,
-        TrackingReference = 4,
-        Unbounded = 8,
     }
     [global::Unbound.Stub]
     public unsafe partial class XRDisplaySubsystem : global::UnityEngine.IntegratedSubsystem<global::UnityEngine.XR.XRDisplaySubsystemDescriptor>
@@ -340,24 +331,6 @@ namespace UnityEngine.XR
         internal unsafe static partial class BindingsMarshaller
         {
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.XR.XRDisplaySubsystemDescriptor descriptor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRDisplaySubsystemDescriptor.BindingsMarshaller.ConvertToNative"); return default; }
-        }
-    }
-    unsafe partial class XRInputSubsystem
-    {
-        [global::Unbound.Stub] internal uint GetIndex() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.GetIndex"); return default; }
-        [global::Unbound.Stub] public bool TryRecenter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.TryRecenter"); return default; }
-        [global::Unbound.Stub] public bool TryGetInputDevices(global::System.Collections.Generic.List<global::UnityEngine.XR.InputDevice> devices) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.TryGetInputDevices"); return default; }
-        [global::Unbound.Stub] public bool TrySetTrackingOriginMode(global::UnityEngine.XR.TrackingOriginModeFlags origin) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.TrySetTrackingOriginMode"); return default; }
-        [global::Unbound.Stub] public global::UnityEngine.XR.TrackingOriginModeFlags GetTrackingOriginMode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.GetTrackingOriginMode"); return default; }
-        [global::Unbound.Stub] public global::UnityEngine.XR.TrackingOriginModeFlags GetSupportedTrackingOriginModes() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.GetSupportedTrackingOriginModes"); return default; }
-        [global::Unbound.Stub] public bool TryGetBoundaryPoints(global::System.Collections.Generic.List<global::UnityEngine.Vector3> boundaryPoints) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.TryGetBoundaryPoints"); return default; }
-        [global::Unbound.Stub] internal void TryGetDeviceIds_AsList(global::System.Collections.Generic.List<ulong> deviceIds) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.TryGetDeviceIds_AsList"); }
-        public event global::System.Action<global::UnityEngine.XR.XRInputSubsystem> trackingOriginUpdated { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.trackingOriginUpdated"); } [global::Unbound.Stub] remove { } }
-        public event global::System.Action<global::UnityEngine.XR.XRInputSubsystem> boundaryChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.boundaryChanged"); } [global::Unbound.Stub] remove { } }
-        [global::Unbound.Stub]
-        internal unsafe static partial class BindingsMarshaller
-        {
-            [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.XR.XRInputSubsystem xrInputSubsystem) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.XR.XRInputSubsystem.BindingsMarshaller.ConvertToNative"); return default; }
         }
     }
     unsafe partial class XRInputSubsystemDescriptor

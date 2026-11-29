@@ -26399,33 +26399,10 @@ namespace UnityEditor.Connect
         [global::Unbound.Stub] internal static global::System.Threading.Tasks.Task RunNextActionOnMainThread(global::System.Action action, string file = null, string caller = null, int line = 0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.AsyncUtils.RunNextActionOnMainThread"); return default; }
         [global::Unbound.Stub] internal static global::System.Threading.Tasks.Task RunUnityWebRequestOnMainThread(global::UnityEngine.Networking.UnityWebRequest request, string file = null, string caller = null, int line = 0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.AsyncUtils.RunUnityWebRequestOnMainThread"); return default; }
     }
-    internal enum COPPACompliance
-    {
-        COPPAUndefined = 0,
-        COPPACompliant = 1,
-        COPPANotCompliant = 2,
-    }
     [global::Unbound.Stub]
     internal unsafe static partial class COPPAComplianceExtensions
     {
         [global::Unbound.Stub] internal static global::UnityEditor.CoppaCompliance ToCoppaCompliance(this global::UnityEditor.Connect.COPPACompliance coppaCompliance) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.COPPAComplianceExtensions.ToCoppaCompliance"); return default; }
-    }
-    internal enum CloudConfigUrl
-    {
-        CloudCore = 0,
-        CloudCollab = 1,
-        CloudWebauth = 2,
-        CloudLogin = 3,
-        CloudLicense = 4,
-        CloudActivation = 5,
-        CloudIdentity = 6,
-        CloudPortal = 7,
-        CloudPerfEvents = 8,
-        CloudAdsDashboard = 9,
-        CloudServicesDashboard = 10,
-        CloudPackagesApi = 11,
-        CloudPackagesKey = 12,
-        CloudAssetStoreUrl = 13,
     }
     [global::Unbound.Stub]
     internal unsafe partial class CloudEnvironmentConfigProvider : global::UnityEditor.Connect.ICloudEnvironmentConfigProvider
@@ -26435,19 +26412,6 @@ namespace UnityEditor.Connect
         [global::Unbound.Stub] public bool IsStaging() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CloudEnvironmentConfigProvider.IsStaging"); return default; }
         [global::Unbound.Stub] internal string GetCloudEnvironment(string[] commandLineArgs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CloudEnvironmentConfigProvider.GetCloudEnvironment"); return default; }
         [global::Unbound.Stub] public CloudEnvironmentConfigProvider() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.CloudEnvironmentConfigProvider.ctor"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial struct ConnectInfo
-    {
-        public bool initialized { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.initialized"); return default; } }
-        public bool ready { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.ready"); return default; } }
-        public bool online { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.online"); return default; } }
-        public bool loggedIn { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.loggedIn"); return default; } }
-        public bool workOffline { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.workOffline"); return default; } }
-        public bool showLoginWindow { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.showLoginWindow"); return default; } }
-        public bool error { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.error"); return default; } }
-        public string lastErrorMsg { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.lastErrorMsg"); return default; } }
-        public bool maintenance { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ConnectInfo.maintenance"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class GenesisAndServiceTokenCaching : global::UnityEditor.Connect.IGenesisAndServiceTokenCaching
@@ -26481,31 +26445,12 @@ namespace UnityEditor.Connect
         public global::System.DateTime exp { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.JsonWebToken.exp"); return default; } }
     }
     [global::Unbound.Stub]
-    internal unsafe partial struct ProjectInfo
-    {
-        public bool valid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.valid"); return default; } }
-        public bool buildAllowed { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.buildAllowed"); return default; } }
-        public bool projectBound { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.projectBound"); return default; } }
-        public string projectId { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.projectId"); return default; } }
-        public string projectGUID { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.projectGUID"); return default; } }
-        public string projectName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.projectName"); return default; } }
-        public string organizationId { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.organizationId"); return default; } }
-        public string organizationName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.organizationName"); return default; } }
-        public string organizationForeignKey { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.organizationForeignKey"); return default; } }
-        public global::UnityEditor.CoppaCompliance COPPA { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.COPPA"); return default; } }
-        public bool coppaLock { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.coppaLock"); return default; } }
-        public bool moveLock { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ProjectInfo.moveLock"); return default; } }
-    }
-    internal unsafe delegate void ProjectRefreshedDelegate(global::UnityEditor.Connect.ProjectInfo state);
-    internal unsafe delegate void ProjectStateChangedDelegate(global::UnityEditor.Connect.ProjectInfo state);
-    [global::Unbound.Stub]
     internal unsafe partial class ServiceToken
     {
         [global::Unbound.Stub] internal ServiceToken(global::UnityEditor.Connect.ITokenExchange tokenExchange, global::UnityEditor.Connect.IGenesisAndServiceTokenCaching genesisAndServiceTokenCaching) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ServiceToken.ctor"); }
         [global::Unbound.Stub] public global::System.Threading.Tasks.Task<string> GetServiceTokenAsync(string genesisToken, global::System.Threading.CancellationToken cancellationToken = default) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ServiceToken.GetServiceTokenAsync"); return default; }
         internal static global::UnityEditor.Connect.ServiceToken Instance { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.ServiceToken.Instance"); return default; } }
     }
-    internal unsafe delegate void StateChangedDelegate(global::UnityEditor.Connect.ConnectInfo state);
     [global::Unbound.Stub]
     internal unsafe partial class TokenExchange : global::UnityEditor.Connect.ITokenExchange
     {
@@ -26543,14 +26488,10 @@ namespace UnityEditor.Connect
         [global::Unbound.Stub] public string GenesisToken;
         [global::Unbound.Stub] public Tokens() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.Tokens.ctor"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class UnityConnect
+    unsafe partial class UnityConnect
     {
         [global::System.Obsolete] [global::Unbound.Stub] public void GoToHub(string page) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GoToHub"); }
         [global::Unbound.Stub] public void UnbindProject() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.UnbindProject"); }
-        [global::Unbound.Stub] public global::UnityEditor.Connect.ProjectInfo GetProjectInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetProjectInfo"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.Connect.UserInfo GetUserInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetUserInfo"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.Connect.ConnectInfo GetConnectInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetConnectInfo"); return default; }
         [global::Unbound.Stub] public string GetConfigurationUrlByIndex(int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetConfigurationUrlByIndex"); return default; }
         [global::Unbound.Stub] public string GetCoreConfigurationUrl() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetCoreConfigurationUrl"); return default; }
         [global::Unbound.Stub] public bool DisplayDialog(string title, string message, string okBtn, string cancelBtn) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.DisplayDialog"); return default; }
@@ -26559,20 +26500,9 @@ namespace UnityEditor.Connect
         [global::Unbound.Stub] public static void TestComputerGoesToSleep() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.TestComputerGoesToSleep"); }
         [global::Unbound.Stub] public static void TestComputerDidWakeUp() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.TestComputerDidWakeUp"); }
         [global::Unbound.Stub] public string GetConfigurationURL(global::UnityEditor.Connect.CloudConfigUrl config) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetConfigurationURL"); return default; }
-        [global::Unbound.Stub] public string GetEnvironment() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetEnvironment"); return default; }
-        [global::Unbound.Stub] public string GetAPIVersion() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetAPIVersion"); return default; }
-        [global::Unbound.Stub] public string GetUserId() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetUserId"); return default; }
-        [global::Unbound.Stub] public string GetUserName() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetUserName"); return default; }
-        [global::Unbound.Stub] public string GetUserDisplayName() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetUserDisplayName"); return default; }
-        [global::Unbound.Stub] public string GetAccessToken() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetAccessToken"); return default; }
         [global::Unbound.Stub] public void ClearAccessToken() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.ClearAccessToken"); }
         [global::Unbound.Stub] public void RefreshAccessToken(global::System.Action<bool> refresh) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.RefreshAccessToken"); }
         [global::Unbound.Stub] internal static void AccessTokenRefreshed(bool success) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.AccessTokenRefreshed"); }
-        [global::Unbound.Stub] public string GetProjectGUID() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetProjectGUID"); return default; }
-        [global::Unbound.Stub] public string GetProjectName() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetProjectName"); return default; }
-        [global::Unbound.Stub] public string GetOrganizationId() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetOrganizationId"); return default; }
-        [global::Unbound.Stub] public string GetOrganizationName() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetOrganizationName"); return default; }
-        [global::Unbound.Stub] public string GetOrganizationForeignKey() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.GetOrganizationForeignKey"); return default; }
         [global::Unbound.Stub] public void RefreshProject() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.RefreshProject"); }
         [global::Unbound.Stub] public void ClearCache() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.ClearCache"); }
         [global::Unbound.Stub] public void Logout() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.Logout"); }
@@ -26587,27 +26517,6 @@ namespace UnityEditor.Connect
         [global::Unbound.Stub] public void UnhandledError(string request, int responseCode, string response) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.UnhandledError"); }
         [global::Unbound.Stub] public void ComputerGoesToSleep() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.ComputerGoesToSleep"); }
         [global::Unbound.Stub] public void ComputerDidWakeUp() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.ComputerDidWakeUp"); }
-        public static global::UnityEditor.Connect.UnityConnect instance { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.instance"); return default; } }
-        public static bool preferencesEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.preferencesEnabled"); return default; } }
-        public static bool skipMissingUPID { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.skipMissingUPID"); return default; } }
-        public bool online { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.online"); return default; } }
-        public bool loggedIn { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.loggedIn"); return default; } }
-        public bool projectValid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.projectValid"); return default; } }
-        public bool workingOffline { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.workingOffline"); return default; } }
-        public string configuration { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.configuration"); return default; } }
-        public bool isDisableServicesWindow { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.isDisableServicesWindow"); return default; } }
-        public bool isDisableUserLogin { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.isDisableUserLogin"); return default; } }
-        public string lastErrorMessage { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.lastErrorMessage"); return default; } }
-        public int lastErrorCode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.lastErrorCode"); return default; } }
-        public global::UnityEditor.Connect.UserInfo userInfo { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.userInfo"); return default; } }
-        public bool isUserInfoReady { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.isUserInfoReady"); return default; } }
-        public global::UnityEditor.Connect.ProjectInfo projectInfo { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.projectInfo"); return default; } }
-        public global::UnityEditor.Connect.ConnectInfo connectInfo { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.connectInfo"); return default; } }
-        public bool canBuildWithUPID { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.canBuildWithUPID"); return default; } }
-        public event global::UnityEditor.Connect.StateChangedDelegate StateChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.StateChanged"); } [global::Unbound.Stub] remove { } }
-        public event global::UnityEditor.Connect.ProjectRefreshedDelegate ProjectRefreshed { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.ProjectRefreshed"); } [global::Unbound.Stub] remove { } }
-        public event global::UnityEditor.Connect.ProjectStateChangedDelegate ProjectStateChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.ProjectStateChanged"); } [global::Unbound.Stub] remove { } }
-        public event global::UnityEditor.Connect.UserStateChangedDelegate UserStateChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityConnect.UserStateChanged"); } [global::Unbound.Stub] remove { } }
         [global::System.Flags]
         internal enum UnityErrorPriority
         {
@@ -26679,22 +26588,6 @@ namespace UnityEditor.Connect
             public global::System.Exception Exception { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityOAuth.AuthCodeResponse.Exception"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UnityOAuth.AuthCodeResponse.Exception"); } }
         }
     }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    internal unsafe partial class UserInfo
-    {
-        [global::Unbound.Stub] public UserInfo() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.ctor"); }
-        public bool valid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.valid"); return default; } }
-        public string userId { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.userId"); return default; } }
-        public string userName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.userName"); return default; } }
-        public string displayName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.displayName"); return default; } }
-        public string primaryOrg { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.primaryOrg"); return default; } }
-        public bool whitelisted { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.whitelisted"); return default; } }
-        public string organizationForeignKeys { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.organizationForeignKeys"); return default; } }
-        public string accessToken { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.accessToken"); return default; } }
-        public string[] organizationNames { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Connect.UserInfo.organizationNames"); return global::System.Array.Empty<string>(); } }
-    }
-    internal unsafe delegate void UserStateChangedDelegate(global::UnityEditor.Connect.UserInfo state);
 }
 namespace UnityEditor.CrashReporting
 {
