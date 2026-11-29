@@ -255,8 +255,8 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Whether <see cref="Write(Object[], Dictionary{Object, long})"/> writes the
-        /// object whole into a new file (not a material variant: unmeasured).</summary>
-        internal static bool WritesNew(Object o) => SerializedTree.IsScript(o) || o is Material { isVariant: false } || o is PhysicsMaterial
+        /// object whole into a new file.</summary>
+        internal static bool WritesNew(Object o) => SerializedTree.IsScript(o) || o is Material || o is PhysicsMaterial
             || o is AnimationClip clip && AnimationClipFiles.Unwritable(clip) == null
             || ControllerFiles.Writes(o)
             || o is Texture2D { isReadable: true } && !UnityEngine.Experimental.Rendering.GraphicsFormatUtility.IsCompressedFormat(((Texture2D)o).format)
@@ -603,7 +603,7 @@ namespace Unbound.Runtime
                 {
                     Item("rid", m_Rids[o].ToString(CultureInfo.InvariantCulture), level + 1);
                     Line(level + 2, "type", ManagedReferenceIds.TypeText(o.GetType()));
-                    if (data[o].Length == 0) Line(level + 2, "data", "{}");
+                    if (data[o].Length == 0) Line(level + 2, "data", "");
                     else
                     {
                         Key("data", level + 2);
@@ -1240,18 +1240,37 @@ namespace Unbound.Runtime
         /// namespace and its assembly's name.</summary>
         internal static string TypeText(Type type)
         {
+            var (name, ns, asm) = TypeParts(type);
+            return $"{{class: {YamlScalars.FlowText(name)}, ns: {YamlScalars.FlowText(ns)}, asm: {YamlScalars.FlowText(asm)}}}";
+        }
+
+        /// <summary>The <c>(class, namespace, assembly)</c> triple Unity writes for a
+        /// <c>[SerializeReference]</c> type (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/scenesave generic-refs and generic-refs-ext).</summary>
+        internal static (string Class, string Namespace, string Assembly) TypeParts(Type type)
+        {
+            if (type.ContainsGenericParameters || type.HasElementType)
+                throw new NotSupportedException($"Unbound does not write [SerializeReference] objects of open generic or element types ({type.FullName ?? type.Name}).");
             var name = type.Name;
-            if (type.IsGenericType)
-            {
-                // A generic class: its name with its type arguments, each by full name and assembly
-                // (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave generic-refs).
-                if (type.DeclaringType != null || type.ContainsGenericParameters)
-                    throw new NotSupportedException($"Unbound does not write [SerializeReference] objects of nested or open generic types yet ({type.FullName}).");
-                name += Arguments(type);
-            }
             for (var outer = type.DeclaringType; outer != null; outer = outer.DeclaringType) name = outer.Name + "/" + name;
+            if (type.IsGenericType) name += Arguments(type);
             var ns = type.Namespace ?? "";
-            return $"{{class: {YamlScalars.FlowText(name)}, ns: {YamlScalars.FlowText(ns)}, asm: {YamlScalars.FlowText(type.Assembly.GetName().Name)}}}";
+            var asm = AssemblyName(type);
+            return (name, ns, asm);
+        }
+
+        internal static bool TryTypeParts(Type type, out string className, out string ns, out string asm)
+        {
+            try
+            {
+                (className, ns, asm) = TypeParts(type);
+                return true;
+            }
+            catch (NotSupportedException)
+            {
+                className = ns = asm = null;
+                return false;
+            }
         }
 
         /// <summary>A generic type's arguments as Unity writes them: <c>[[Full.Name, Assembly],...]</c>,
@@ -1269,19 +1288,49 @@ namespace Unbound.Runtime
             return sb.Append(']').ToString();
         }
 
+        /// <summary>A generic type argument's full name inside <c>[[...]]</c>: nested types use
+        /// <c>/</c>, constructed generic types format their arguments with short assembly names, and
+        /// arrays of generic types format their element's type arguments with full Mono assembly
+        /// identities (matching Mono's <c>Type.FullName</c>, tests/projects/scenesave generic-refs-ext).</summary>
         static string FullName(Type type)
         {
-            if (type.IsArray)
-                throw new NotSupportedException($"Unbound does not write [SerializeReference] type arguments that are arrays yet ({type.FullName}).");
-            if (!type.IsGenericType) return type.FullName;
-            var definition = type.GetGenericTypeDefinition().FullName;
+            if (type.IsArray) return ArrayFullName(type);
+            if (!type.IsGenericType) return type.FullName.Replace('+', '/');
+            var definition = type.GetGenericTypeDefinition().FullName.Replace('+', '/');
             return definition + Arguments(type);
         }
 
+        static string ArrayFullName(Type type)
+        {
+            var element = type.GetElementType();
+            var suffix = type.Name.Substring(element.Name.Length);
+            if (element.IsArray) return ArrayFullName(element) + suffix;
+            if (!element.IsGenericType) return element.FullName.Replace('+', '/') + suffix;
+            return FullQualifiedName(element) + suffix;
+        }
+
+        static string FullQualifiedName(Type type)
+        {
+            if (type.IsArray)
+            {
+                var element = type.GetElementType();
+                return FullQualifiedName(element) + type.Name.Substring(element.Name.Length);
+            }
+            if (!type.IsGenericType) return type.FullName.Replace('+', '/');
+            var sb = new StringBuilder(type.GetGenericTypeDefinition().FullName.Replace('+', '/')).Append('[');
+            var arguments = type.GetGenericArguments();
+            for (int i = 0; i < arguments.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                var argument = arguments[i];
+                sb.Append('[').Append(FullQualifiedName(argument)).Append(", ").Append(FullAssemblyName(argument)).Append(']');
+            }
+            return sb.Append(']').ToString();
+        }
+
         /// <summary>The class library types Mono keeps in mscorlib, as .NET's core library holds
-        /// them too: the primitive types, string and List (the Editor writes mscorlib for them,
-        /// tests/projects/scenesave generic-refs). .NET's core library holds others Mono keeps
-        /// elsewhere (HashSet in System.Core, for one): those are not written.</summary>
+        /// them too: fallback when the Editor's Mono class library directory is not configured
+        /// (unit tests without an Editor installation).</summary>
         internal static readonly HashSet<string> s_MonoCoreLibrary = new HashSet<string>(StringComparer.Ordinal)
         {
             "System.Boolean", "System.Byte", "System.SByte", "System.Int16", "System.UInt16", "System.Int32", "System.UInt32",
@@ -1293,27 +1342,42 @@ namespace Unbound.Runtime
         /// name (a Visual Effect Graph file's type names, tests/projects/vfxwrites).</summary>
         internal const string MonoCoreLibraryIdentity = "mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089";
 
-        /// <summary>The engine types whose Unity module is measured as a type argument (Unbound
-        /// builds every module's types into one assembly; Unity's modules are many).</summary>
+        /// <summary>Fallback engine-module map when facade metadata is not configured (unit tests).</summary>
         static readonly Dictionary<Type, string> s_EngineModules = new Dictionary<Type, string>
         {
             [typeof(Vector3)] = "UnityEngine.CoreModule",
         };
 
-        /// <summary>The assembly the Editor's Mono names a type argument's; a class library or
-        /// engine type whose assembly there is not known throws.</summary>
+        /// <summary>The short assembly name the Editor's Mono gives a type (unwrapping arrays and
+        /// constructed generics); a class library or engine type whose assembly there is not known
+        /// throws loudly.</summary>
         static string AssemblyName(Type type)
         {
+            while (type.HasElementType) type = type.GetElementType();
+            if (type.IsGenericType) type = type.GetGenericTypeDefinition();
+            if (Unbound.MonoTypeNames.TryShortAssemblyName(type, out var mono)) return mono;
             var assembly = type.Assembly;
             if (assembly == typeof(Vector3).Assembly)
                 return s_EngineModules.TryGetValue(type, out var module) ? module
                     : throw new NotSupportedException($"Unbound does not write [SerializeReference] type arguments of the engine's {type.FullName} yet (its Unity module is not known).");
             var name = assembly.GetName().Name;
-            bool library = assembly == typeof(object).Assembly || name.StartsWith("System.", StringComparison.Ordinal) || name == "System" || name == "netstandard";
+            bool library = assembly == typeof(object).Assembly || name.StartsWith("System.", StringComparison.Ordinal) || name == "System" || name == "netstandard" || name == "mscorlib" || name.StartsWith("Microsoft.", StringComparison.Ordinal);
             if (!library) return name;
-            var key = type.IsGenericType ? type.GetGenericTypeDefinition().FullName : type.FullName;
+            var key = type.FullName;
             if (assembly == typeof(object).Assembly && s_MonoCoreLibrary.Contains(key)) return "mscorlib";
             throw new NotSupportedException($"Unbound does not write [SerializeReference] type arguments of the class library's {key} yet (its assembly under the Editor's Mono is not known).");
+        }
+
+        static string FullAssemblyName(Type type)
+        {
+            while (type.HasElementType) type = type.GetElementType();
+            if (type.IsGenericType) type = type.GetGenericTypeDefinition();
+            if (Unbound.MonoTypeNames.TryFullAssemblyName(type, out var mono)) return mono;
+            var shortName = AssemblyName(type);
+            if (shortName == "mscorlib") return MonoCoreLibraryIdentity;
+            if (type.Assembly == typeof(Vector3).Assembly)
+                return shortName + ", Version=0.0.0.0, Culture=neutral, PublicKeyToken=null";
+            return type.Assembly.FullName;
         }
     }
 }

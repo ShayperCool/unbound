@@ -30,6 +30,7 @@ namespace Unbound
     {
         static volatile Dictionary<string, string> s_ClassLibrary;
         static volatile Dictionary<string, string> s_Modules;
+        static volatile bool s_HasFacades;
         /// <summary>The Mono class library's assemblies by full name, as their metadata names them.</summary>
         static readonly Dictionary<string, AssemblyName> s_MonoAssemblies = new Dictionary<string, AssemblyName>(StringComparer.Ordinal);
         static readonly object s_Lock = new object();
@@ -44,7 +45,7 @@ namespace Unbound
         /// <summary>Forgets the maps (tests that point the directories elsewhere).</summary>
         internal static void Reset()
         {
-            lock (s_Lock) { s_ClassLibrary = null; s_Modules = null; s_MonoAssemblies.Clear(); }
+            lock (s_Lock) { s_ClassLibrary = null; s_Modules = null; s_HasFacades = false; s_MonoAssemblies.Clear(); }
         }
 
         public static string get_AssemblyQualifiedName(Type type)
@@ -104,6 +105,49 @@ namespace Unbound
             while (type.HasElementType) type = type.GetElementType();
             if (type.IsGenericType) type = type.GetGenericTypeDefinition();
             return MappedType(type) ?? type.Assembly.FullName;
+        }
+
+        /// <summary>The full assembly name Unity's Mono gives <paramref name="type"/> (unwrapping
+        /// arrays/element types and constructed generic types): e.g. <c>mscorlib, Version=4.0.0.0, ...</c>,
+        /// <c>System.Core, ...</c>, <c>UnityEngine.PhysicsModule, ...</c>, <c>UnityEngine.CoreModule, ...</c>,
+        /// or a project assembly's full name. Returns false when <paramref name="type"/> belongs to
+        /// .NET's class library or the engine assembly and the installation's Mono/facade metadata
+        /// is not available or does not define it.</summary>
+        internal static bool TryFullAssemblyName(Type type, out string fullName)
+        {
+            fullName = null;
+            if (type == null) return false;
+            while (type.HasElementType) type = type.GetElementType();
+            if (type.IsGenericType) type = type.GetGenericTypeDefinition();
+            if (type.Assembly == typeof(UnityEngine.Object).Assembly)
+            {
+                var modules = Modules();
+                if (modules.TryGetValue(type.FullName, out fullName)) return true;
+                if (s_HasFacades)
+                {
+                    fullName = type.Assembly.FullName;
+                    return !string.IsNullOrEmpty(fullName);
+                }
+                return false;
+            }
+            if (IsClassLibrary(type.Assembly))
+                return ClassLibrary().TryGetValue(type.FullName, out fullName);
+            fullName = type.Assembly.FullName;
+            return !string.IsNullOrEmpty(fullName);
+        }
+
+        /// <summary>The short assembly name Unity's Mono gives <paramref name="type"/>
+        /// (<c>mscorlib</c>, <c>System.Core</c>, <c>UnityEngine.PhysicsModule</c>, ...).</summary>
+        internal static bool TryShortAssemblyName(Type type, out string shortName)
+        {
+            if (!TryFullAssemblyName(type, out var fullName))
+            {
+                shortName = null;
+                return false;
+            }
+            int comma = fullName.IndexOf(',');
+            shortName = comma < 0 ? fullName.Trim() : fullName.Substring(0, comma).Trim();
+            return shortName.Length > 0;
         }
 
         static string MappedType(Type type)
@@ -240,11 +284,17 @@ namespace Unbound
                     }
                 }
                 var dir = FacadeDir;
+                bool hasFacades = false;
                 if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
                 {
                     foreach (var file in Directory.GetFiles(dir, "*.dll").OrderBy(f => f, StringComparer.Ordinal))
-                        if (Path.GetFileNameWithoutExtension(file) is not ("UnityEngine" or "UnityEditor")) AddForwarders(file, map);
+                        if (Path.GetFileNameWithoutExtension(file) is not ("UnityEngine" or "UnityEditor"))
+                        {
+                            AddForwarders(file, map);
+                            hasFacades = true;
+                        }
                 }
+                s_HasFacades = hasFacades;
                 return s_Modules = map;
             }
         }

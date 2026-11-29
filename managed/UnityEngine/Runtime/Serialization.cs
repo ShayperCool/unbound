@@ -1043,22 +1043,78 @@ namespace Unbound.Runtime
             var key = $"{assembly}|{ns}|{className}";
             return s_Cache.GetOrAdd(key, _ =>
             {
-                // Nested types are written `Outer/Inner`.
+                // Nested types are written `Outer/Inner` (including inside generic arguments).
                 var fullName = (string.IsNullOrEmpty(ns) ? "" : ns + ".") + className.Replace('/', '+');
                 foreach (var asm in GameDomain.Assemblies())
                 {
                     if (!string.IsNullOrEmpty(assembly) && asm.GetName().Name != assembly) continue;
-                    var type = asm.GetType(fullName, false);
+                    var type = ResolveInAssembly(asm, fullName);
                     if (type != null) return type;
                 }
                 foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
                 {
                     if (GameDomain.IsStaleCollectible(asm)) continue;
-                    var type = asm.GetType(fullName, false);
+                    var type = ResolveInAssembly(asm, fullName);
                     if (type != null) return type;
+                }
+                if (fullName.IndexOf('[') >= 0)
+                {
+                    var qualified = string.IsNullOrEmpty(assembly) ? fullName : $"{fullName}, {assembly}";
+                    return Type.GetType(qualified, ResolveReferencedAssembly, ResolveNamedType, throwOnError: false);
                 }
                 return null;
             });
+        }
+
+        static Type ResolveInAssembly(Assembly asm, string fullName)
+        {
+            var type = asm.GetType(fullName, false);
+            if (type != null) return type;
+            int bracket = fullName.IndexOf('[');
+            if (bracket < 0) return null;
+            // Only invoke the full resolver on the assembly that actually defines the generic type.
+            if (asm.GetType(fullName.Substring(0, bracket), false) == null) return null;
+            return Type.GetType(
+                $"{fullName}, {asm.GetName().Name}",
+                an => string.Equals(an.Name, asm.GetName().Name, StringComparison.Ordinal) ? asm : ResolveReferencedAssembly(an),
+                ResolveNamedType,
+                throwOnError: false);
+        }
+
+        static Assembly ResolveReferencedAssembly(AssemblyName name)
+        {
+            var shortName = name?.Name;
+            if (string.IsNullOrEmpty(shortName)) return null;
+            if (shortName == "UnityEngine" || shortName.StartsWith("UnityEngine.", StringComparison.Ordinal)
+                || shortName == "UnityEditor" || shortName.StartsWith("UnityEditor.", StringComparison.Ordinal))
+                return typeof(UnityEngine.Object).Assembly;
+            foreach (var asm in GameDomain.Assemblies())
+                if (string.Equals(asm.GetName().Name, shortName, StringComparison.Ordinal)) return asm;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                if (!GameDomain.IsStaleCollectible(asm) && string.Equals(asm.GetName().Name, shortName, StringComparison.Ordinal)) return asm;
+            try { return Assembly.Load(name); }
+            catch { return null; }
+        }
+
+        static Type ResolveNamedType(Assembly asm, string typeName, bool ignoreCase)
+        {
+            if (asm != null)
+            {
+                var direct = asm.GetType(typeName, false, ignoreCase);
+                if (direct != null) return direct;
+            }
+            foreach (var a in GameDomain.Assemblies())
+            {
+                var found = a.GetType(typeName, false, ignoreCase);
+                if (found != null) return found;
+            }
+            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (GameDomain.IsStaleCollectible(a)) continue;
+                var found = a.GetType(typeName, false, ignoreCase);
+                if (found != null) return found;
+            }
+            return null;
         }
     }
 }
