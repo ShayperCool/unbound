@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/defaultpresets/run.py gate"
+  ],
+  "summary": "defaultpresets: .*",
+  "engine_paths": [
+    "crates/unbound/src/commands.rs",
+    "crates/unbound-runtime/src/state.rs",
+    "managed/UnityEngine/Editor/Presets.cs",
+    "managed/UnityEngine/Editor/ObjectFactory.cs",
+    "managed/UnityEngine/Runtime/Components.cs",
+    "managed/UnityEngine/Editor/ScriptedImporter.cs",
+    "managed/UnityEngine/Editor/AssetPostprocessing.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
+    "managed/UnityEngine/Editor/ImportTimeApis.cs"
+  ]
+}
