@@ -160,12 +160,24 @@ namespace Unbound.Runtime
             return name.IndexOf('/') >= 0 ? null : name;
         }
 
+        static SettingsFile FileAtPath(string assetPath)
+        {
+            var name = FileName(assetPath);
+            return name != null && Files.TryGetValue(name, out var file) ? file : null;
+        }
+
         /// <summary>The file at a path when it is a settings asset the project has.</summary>
         internal static SettingsFile AtPath(string assetPath)
         {
-            var name = FileName(assetPath);
-            if (name == null || !Files.TryGetValue(name, out var file)) return null;
-            return Load(file) ? file : null;
+            var file = FileAtPath(assetPath);
+            return file != null && Load(file) ? file : null;
+        }
+
+        internal static bool HasFileAtPath(string assetPath)
+        {
+            var file = FileAtPath(assetPath);
+            return file != null && (file.Documents != null ||
+                (!string.IsNullOrEmpty(ProjectInfo.ProjectPath) && File.Exists(file.FilePath)));
         }
 
         /// <summary>The project paths of the settings files the project has

@@ -1,3 +1,4 @@
+using System.IO;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEditorInternal;
@@ -37,6 +38,41 @@ namespace UnityEngine.Tests
                 ]
                 """);
             CheckDiagnostic(useDefault, path, "per-asset cached icons");
+        }
+
+        [Fact]
+        public void IndexedSettingsPathDoesNotLoadSettingsObject()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+            var project = Directory.CreateTempSubdirectory("unbound-file-icon-settings-");
+            string previousProject = ProjectInfo.ProjectPath;
+            const string path = "ProjectSettings/TagManager.asset";
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(project.FullName, "ProjectSettings"));
+                File.WriteAllText(Path.Combine(project.FullName, path), """
+                    %YAML 1.1
+                    %TAG !u! tag:unity3d.com,2011:
+                    --- !u!78 &1
+                    TagManager:
+                      serializedVersion: 3
+                      tags: []
+                    """);
+                ProjectInfo.ProjectPath = project.FullName;
+                SettingsAssets.Reset();
+                int loaded = Resources.FindObjectsOfTypeAll<UnityEditor.TagManager>().Length;
+
+                CheckDiagnostic(useDefault: false, path, "per-asset cached icons");
+
+                Assert.Equal(loaded, Resources.FindObjectsOfTypeAll<UnityEditor.TagManager>().Length);
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = previousProject;
+                SettingsAssets.Reset();
+                project.Delete(recursive: true);
+            }
         }
 
         static void CheckDiagnostic(bool useDefault, string path, string context)
