@@ -117,6 +117,10 @@ public static class ScenePrefabRestRunner
         tpl.templatePipeline = pipeScript;
         var createdPipe = createPipeMethod?.Invoke(tpl, null);
         Emit("tpl.set.pipe", $"script={pipeScript != null}|valid={isValidPipeMethod?.Invoke(null, new object[] { pipeScript })}|createdType={createdPipe?.GetType().Name ?? "null"}");
+
+        var absScript = AssetDatabase.LoadAssetAtPath<MonoScript>("Assets/Editor/AbstractProbePipeline.cs");
+        tpl.templatePipeline = absScript;
+        Emit("tpl.set.abstractPipe", $"script={absScript != null}|valid={isValidPipeMethod?.Invoke(null, new object[] { absScript })}|create={TryEval(() => createPipeMethod?.Invoke(tpl, null))}");
         tpl.templatePipeline = null;
 
         var sceneAsset = AssetDatabase.LoadAssetAtPath<SceneAsset>("Assets/Scenes/Probe.unity");
@@ -265,6 +269,7 @@ public static class ScenePrefabRestRunner
         var stageFound = stIso.FindComponentsOfType<Transform>();
         var handleFound = stIso.stageHandle.FindComponentsOfType<Transform>();
         Emit("stage.handle.find", $"stage={stageFound.Length}|handle={handleFound.Length}|firstNonNull={stIso.stageHandle.FindComponentOfType<Transform>() != null}");
+        Emit("stage.handle.invalid", TryEval(() => default(StageHandle).FindComponentsOfType<Transform>()));
 
         // PlaceGameObjectInCurrentStage preserves world position (worldPositionStays: true)
         stIso.prefabContentsRoot.transform.position = new Vector3(10f, 0f, 0f);

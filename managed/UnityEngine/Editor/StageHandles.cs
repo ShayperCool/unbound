@@ -41,29 +41,47 @@ namespace UnityEditor.SceneManagement
 
         public T FindComponentOfType<T>() where T : Component
         {
-            var all = FindComponentsOfType<T>();
-            return all.Length > 0 ? all[0] : null;
+            if (!IsValid())
+                throw new Exception("Stage is not valid.");
+            var all = Resources.FindObjectsOfTypeAll<T>();
+            for (int i = 0; i < all.Length; i++)
+            {
+                var obj = all[i];
+                if (obj == null) continue;
+                var go = obj.gameObject;
+                if (m_IsMainStage)
+                {
+                    if (!EditorUtility.IsPersistent(obj) && !EditorSceneManager.IsPreviewScene(go.scene))
+                        return obj;
+                }
+                else if (go.scene == m_CustomScene)
+                {
+                    return obj;
+                }
+            }
+            return null;
         }
 
         public T[] FindComponentsOfType<T>() where T : Component
         {
             if (!IsValid())
-                throw new InvalidOperationException("StageHandle is not valid.");
+                throw new Exception("Stage is not valid.");
             var found = new System.Collections.Generic.List<T>();
-            if (m_IsMainStage)
+            var all = Resources.FindObjectsOfTypeAll<T>();
+            for (int i = 0; i < all.Length; i++)
             {
-                for (int i = 0; i < SceneManager.sceneCount; i++)
+                var obj = all[i];
+                if (obj == null) continue;
+                var go = obj.gameObject;
+                if (m_IsMainStage)
                 {
-                    var s = SceneManager.GetSceneAt(i);
-                    if (!s.IsValid() || !s.isLoaded || s.Data?.IsPreview == true) continue;
-                    foreach (var root in s.GetRootGameObjects())
-                        found.AddRange(root.GetComponentsInChildren<T>(true));
+                    if (!EditorUtility.IsPersistent(obj) && !EditorSceneManager.IsPreviewScene(go.scene))
+                        found.Add(obj);
                 }
-            }
-            else if (m_CustomScene.IsValid() && m_CustomScene.isLoaded)
-            {
-                foreach (var root in m_CustomScene.GetRootGameObjects())
-                    found.AddRange(root.GetComponentsInChildren<T>(true));
+                else if (go.scene == m_CustomScene)
+                {
+                    found.Add(obj);
+                }
             }
             return found.ToArray();
         }

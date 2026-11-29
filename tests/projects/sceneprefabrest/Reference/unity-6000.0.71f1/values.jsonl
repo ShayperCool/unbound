@@ -5,6 +5,7 @@
 {"k":"tpl.def.scenePath","v":"null"}
 {"k":"tpl.def.pipe","v":"False|True"}
 {"k":"tpl.set.pipe","v":"script=True|valid=True|createdType=ProbeTemplatePipeline"}
+{"k":"tpl.set.abstractPipe","v":"script=True|valid=True|create=ERR:MissingMethodException"}
 {"k":"tpl.set.isValid","v":"true"}
 {"k":"tpl.set.scenePath","v":"Assets/Scenes/Probe.unity"}
 {"k":"tpl.set.hasCloneable","v":"true"}
@@ -29,6 +30,7 @@
 {"k":"stage.open.nonInst","v":"ERR:ArgumentException"}
 {"k":"stage.open.iso","v":"path=Assets/StageTest.prefab|mode=InIsolation|rootName=StageTest|childCount=1|sceneValid=True|isCur=True|byGo=True|snmCur=True|utilCur=True|partOf=True|plainPartOf=False"}
 {"k":"stage.handle.find","v":"stage=2|handle=2|firstNonNull=True"}
+{"k":"stage.handle.invalid","v":"ERR:Exception"}
 {"k":"stage.place.worldPos","v":"parented=True|world=3,4,5|local=-7,4,5"}
 {"k":"stage.open.unrelated","v":"ERR:ArgumentException"}
 {"k":"stage.open.clampIso","v":"mode=InIsolation|same=True"}
