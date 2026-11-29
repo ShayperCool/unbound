@@ -684,6 +684,19 @@ namespace Unbound.Runtime
                         case '\\': sb.Append('\\'); break;
                         case '/': sb.Append('/'); break;
                         case ' ': sb.Append(' '); break;
+                        case 'a': sb.Append('\a'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'v': sb.Append('\v'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'e': sb.Append('\x1b'); break;
+                        case 'N': sb.Append('\u0085'); break;
+                        case '_': sb.Append('\u00a0'); break;
+                        case 'L': sb.Append('\u2028'); break;
+                        case 'P': sb.Append('\u2029'); break;
+                        case 'U' when i + 8 < body.Length && int.TryParse(body.AsSpan(i + 1, 8), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int scalar) && Rune.IsValid(scalar):
+                            sb.Append(char.ConvertFromUtf32(scalar));
+                            i += 8;
+                            break;
                         case 'x' when i + 2 < body.Length:
                             sb.Append((char)int.Parse(body.Substring(i + 1, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture));
                             i += 2;

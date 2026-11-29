@@ -1174,8 +1174,16 @@ namespace Unbound.Runtime
         static string DoubleQuoted(string s)
         {
             var sb = new StringBuilder("\"");
-            foreach (var c in s)
+            bool escapeSupplementary = Compat.EditorYamlSupplementaryEscapesMeasured;
+            for (int i = 0; i < s.Length; i++)
             {
+                char c = s[i];
+                if (escapeSupplementary && char.IsSurrogatePair(s, i))
+                {
+                    sb.Append("\\U").Append(char.ConvertToUtf32(s, i).ToString("X8", CultureInfo.InvariantCulture));
+                    i++;
+                    continue;
+                }
                 switch (c)
                 {
                     case '\0': sb.Append("\\0"); break;
