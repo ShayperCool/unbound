@@ -418,6 +418,7 @@ namespace Unbound.Runtime
 
         static void Entry(YText map, string text, List<Line> lines, ref int at, int indent, bool tagManagerScalars)
         {
+            if (tagManagerScalars) text = text.TrimStart('\t');
             int colon = KeyEnd(text, tagManagerScalars);
             if (colon < 0)
             {
@@ -799,7 +800,7 @@ namespace Unbound.Runtime
                         seq.Items.Add(YText.Scalar(""));
                     continue;
                 }
-                if (compactItem && array == TagManagerArray.RenderingLayers && !rest.Contains(":\t", StringComparison.Ordinal))
+                if (compactItem && array == TagManagerArray.RenderingLayers)
                 {
                     ReadCompactRenderingName(rest, lines, ref at, indent, itemIndent, ref resumedIndent, seq.Items);
                     continue;
@@ -832,7 +833,14 @@ namespace Unbound.Runtime
         static void ReadCompactRenderingName(string text, List<Line> lines, ref int at,
             int sequenceIndent, int itemIndent, ref int? resumedIndent, List<YText> items)
         {
-            var value = KeyEnd(text, tagManager: true) < 0 ? new StringBuilder(text) : null;
+            var initial = CompactRenderingField(text);
+            if (initial == CompactField.EndsBody)
+            {
+                DiscardTagManagerBody(lines, ref at);
+                items.Add(YText.Scalar(""));
+                return;
+            }
+            var value = initial == CompactField.Literal ? new StringBuilder(text) : null;
             bool afterBlank = false;
             bool extraSlot = false;
             while (true)
@@ -857,11 +865,17 @@ namespace Unbound.Runtime
                     DiscardTagManagerBody(lines, ref at);
                     break;
                 }
-                bool mapping = KeyEnd(token, tagManager: true) >= 0;
                 bool item = IsItem(next.Text);
                 if (next.Indent >= itemIndent)
                 {
-                    if (mapping) value = null;
+                    var field = CompactRenderingField(token);
+                    if (field == CompactField.EndsBody)
+                    {
+                        value = null;
+                        DiscardTagManagerBody(lines, ref at);
+                        break;
+                    }
+                    if (field == CompactField.Structured) value = null;
                     else if (value != null)
                     {
                         if (!afterBlank) value.Append(' ');
@@ -874,7 +888,7 @@ namespace Unbound.Runtime
                 if (next.Indent > sequenceIndent && item)
                     resumedIndent = next.Indent;
                 else if (!DocumentMarker(next) && !(next.Indent <= sequenceIndent &&
-                    (item || (mapping && !token.StartsWith('#')))))
+                    (item || (!token.StartsWith('#') && KeyEnd(token, tagManager: true) >= 0))))
                     DiscardTagManagerBody(lines, ref at);
                 break;
             }
@@ -882,6 +896,24 @@ namespace Unbound.Runtime
             scalar.TagManagerQuote = scalar.Raw.StartsWith('"');
             items.Add(scalar);
             if (extraSlot && value != null) items.Add(YText.Scalar(""));
+        }
+
+        enum CompactField { Literal, Structured, EndsBody }
+
+        static CompactField CompactRenderingField(string text)
+        {
+            if (text.StartsWith('[') || text.StartsWith('{')) return CompactField.Literal;
+            int separator = PlainKeyEnd(text, true);
+            if (separator < 0) return CompactField.Literal;
+            if (text[0] is '\'' or '"')
+            {
+                int close = ClosingQuote(text, 1, text[0]);
+                separator = close + 1;
+                if (close < 0 || separator >= text.Length || text[separator] != ':' ||
+                    (text[0] == '"' && !ValidHeaderEscapes(text.AsSpan(1, close - 1))))
+                    return CompactField.EndsBody;
+            }
+            return text.AsSpan(separator + 1).Trim(" \t").IsEmpty ? CompactField.EndsBody : CompactField.Structured;
         }
 
         // Count structural delimiters in a tabbed block header and detect an absent final value.
@@ -1044,6 +1076,11 @@ namespace Unbound.Runtime
                 }
                 return -1;
             }
+            return PlainKeyEnd(text, tagManager);
+        }
+
+        static int PlainKeyEnd(ReadOnlySpan<char> text, bool tagManager)
+        {
             for (int i = 0; i < text.Length; i++)
             {
                 if (text[i] != ':') continue;

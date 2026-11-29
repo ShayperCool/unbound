@@ -709,6 +709,23 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
         ("First\n  \t\n    Second\n", &[Some("- First")], false),
         ("First\n    - Nested: Value\n\n", &[None], false),
         ("{Name: Value}\n    Second\n", &[None, Some("Tail")], true),
+        ("First:\t\n    Body\n", &[None], false),
+        ("First:\tValue\n    Body\n", &[None, Some("Tail")], true),
+        ("First\n    \"Key\"\u{a0}: Value\n", &[None], false),
+        ("First\n    \"Key\" : Value\n", &[None], false),
+        ("First\n    \"Key\\xZZ\": Value\n", &[None], false),
+        ("First\n    \"Key: Value\"\n", &[None], false),
+        (
+            "First\n    \"Key: Value\":Other\n",
+            &[None, Some("Tail")],
+            true,
+        ),
+        ("First\n    \"Key\": Value\n", &[None, Some("Tail")], true),
+        (
+            "First\n    \"Key\":\u{a0}Value\n",
+            &[Some("- First \"Key\":\u{a0}Value"), Some("Tail")],
+            true,
+        ),
     ];
     for &(tail, names, keeps_fields) in cases {
         let text = format!(
@@ -727,6 +744,25 @@ fn tag_manager_compact_rendering_names_follow_the_value_column() {
         let actual: Vec<_> = rendering[1..].iter().map(Value::as_str).collect();
         assert_eq!(actual, names, "{tail:?}");
         assert_eq!(body.get("tags").is_some(), keeps_fields);
+    }
+}
+
+#[test]
+fn tag_manager_retains_the_field_before_an_orphaned_dash() {
+    for padding in ["", "\t", "\t\t"] {
+        let text = format!(
+            "--- !u!78 &1\nTagManager:\n  m_RenderingLayers:\n  - Default\n  - - First\n  {padding}tags: [Tabbed]\n  - Tail\n  tags: [Following]\n--- !u!78 &2\nTagManager:\n  tags: [Second]\n"
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        assert_eq!(documents.len(), 2);
+        let tags = |doc: &super::Document, name| {
+            assert_eq!(
+                doc.body.get("tags").and_then(Value::as_seq).unwrap()[0].as_str(),
+                Some(name)
+            );
+        };
+        tags(&documents[0], "Tabbed");
+        tags(&documents[1], "Second");
     }
 }
 
