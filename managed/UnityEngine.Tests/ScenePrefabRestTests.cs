@@ -270,6 +270,25 @@ namespace UnityEngine.Tests
                     Assert.Equal(1, openedEvents);
                     Assert.Equal(pfPath, stage.assetPath);
                     Assert.Equal(PrefabStage.Mode.InIsolation, stage.mode);
+                    Assert.Equal("", stage.scene.path);
+                    Assert.Equal("StageUnit", stage.scene.name);
+                    Assert.Equal(stage.GetSceneCullingMask(), stage.GetCombinedSceneCullingMaskForCamera());
+                    Assert.True(StageNavigationManager.Internal_CurrentNonMainStageSupportsSaving());
+                    Assert.False(stage.hasUnsavedChanges);
+                    {
+                        var logs = new List<string>();
+                        var prevLog = Debug.unityLogger.logHandler;
+                        Debug.unityLogger.logHandler = new SimpleCaptureLogHandler(logs);
+                        try
+                        {
+                            StageNavigationManager.Internal_SaveCurrentStage();
+                        }
+                        finally
+                        {
+                            Debug.unityLogger.logHandler = prevLog;
+                        }
+                        Assert.DoesNotContain(logs, m => m.Contains("NotImplemented", StringComparison.Ordinal));
+                    }
                     Assert.NotNull(stage.prefabContentsRoot);
                     Assert.True(stage.scene.IsValid());
                     Assert.Same(stage, PrefabStageUtility.GetCurrentPrefabStage());
@@ -306,6 +325,24 @@ namespace UnityEngine.Tests
                     var clamped = PrefabStageUtility.OpenPrefab(pfPath, null, PrefabStage.Mode.InContext);
                     Assert.Same(stage, clamped);
                     Assert.Equal(PrefabStage.Mode.InIsolation, clamped.mode);
+
+                    // MainStage.OnCloseStage logs Unity error message rather than silent no-op.
+                    {
+                        var logs = new List<string>();
+                        var prevLog = Debug.unityLogger.logHandler;
+                        Debug.unityLogger.logHandler = new SimpleCaptureLogHandler(logs);
+                        var tmpMain = MainStage.CreateMainStage();
+                        try
+                        {
+                            typeof(MainStage).GetMethod("OnCloseStage", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(tmpMain, null);
+                        }
+                        finally
+                        {
+                            Object.DestroyImmediate(tmpMain);
+                            Debug.unityLogger.logHandler = prevLog;
+                        }
+                        Assert.Contains(logs, m => m.Contains("MainStage should not be destroyed", StringComparison.Ordinal));
+                    }
 
                     orderLog.Clear();
                     sawPrefabStageSceneInChanged = false;
@@ -488,6 +525,15 @@ namespace UnityEngine.Tests
                 ProjectInfo.ProjectPath = prevProject;
                 try { Directory.Delete(project, true); } catch (IOException) { }
             }
+        }
+
+        sealed class SimpleCaptureLogHandler : ILogHandler
+        {
+            readonly List<string> m_Logs;
+            public SimpleCaptureLogHandler(List<string> logs) => m_Logs = logs;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                m_Logs.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            public void LogException(Exception exception, Object context) => m_Logs.Add(exception?.ToString() ?? "");
         }
 
         sealed class TestDirectStage : Stage

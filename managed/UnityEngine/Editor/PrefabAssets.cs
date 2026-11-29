@@ -804,10 +804,10 @@ namespace Unbound.Runtime
         /// <summary>The contents of the prefab at a project path, in a preview scene named after
         /// the prefab whose path is the prefab's (measured: tests/projects/scenesave
         /// scene-api-rest contents.scene).</summary>
-        internal static GameObject Load(LoadedFile file, string assetPath, Action<Scene> beforeActivate = null)
+        internal static GameObject Load(LoadedFile file, string assetPath, Action<Scene> beforeActivate = null, string scenePath = null)
         {
             var assetRoot = (GameObject)file.MainObject;
-            var scene = SceneRegistry.CreatePreview(System.IO.Path.GetFileNameWithoutExtension(assetPath), assetPath);
+            var scene = SceneRegistry.CreatePreview(System.IO.Path.GetFileNameWithoutExtension(assetPath), scenePath ?? assetPath);
             var clone = Instantiation.Prepare(assetRoot, assetRoot, scene.Handle, "");
             Instantiation.Place(clone, null, scene.Handle, false, false, null, null);
             var contents = new PrefabContents { File = file, Root = clone.RootGo, Scene = scene };

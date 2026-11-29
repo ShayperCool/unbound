@@ -91,7 +91,7 @@ namespace UnityEditor.SceneManagement
         /// global illumination, audio) is not measured: its objects are treated as those of
         /// prefab contents are.</summary>
         internal static Scene NewPreviewScene(bool allocateSceneCullingMask, PreviewSceneFlags previewSceneFlags = PreviewSceneFlags.IsPreviewScene) =>
-            new Scene(SceneRegistry.CreatePreview("", "").Handle);
+            new Scene(SceneRegistry.CreatePreview("", "", allocateSceneCullingMask).Handle);
 
         /// <summary>Closes a preview scene and destroys its objects; prefab contents loaded into
         /// it are no longer contents. False for a scene that is not valid (one closed before);
@@ -112,9 +112,10 @@ namespace UnityEditor.SceneManagement
         [Unbound.EditorFaithful("scenes only reload from Edit mode (after an asset change), never while playing")]
         public static bool IsReloading(Scene scene) => false;
 
-        /// <summary>The scene culling mask of a scene of the main stage, the default one (measured:
-        /// tests/projects/scenesave cull.mask); none for an invalid scene (unmeasured).</summary>
-        public static ulong GetSceneCullingMask(Scene scene) => scene.IsValid() ? SceneCullingMasks.DefaultSceneCullingMask : 0;
+        /// <summary>The scene culling mask of a scene: the default mask for main-stage scenes,
+        /// a per-scene allocated bit (0..59) for preview scenes, and 0 for an invalid scene
+        /// (measured: tests/projects/scenesave cull.mask, sceneprefabrest stage.open.isoExtra).</summary>
+        public static ulong GetSceneCullingMask(Scene scene) => scene.Data is SceneData d ? d.CullingMask : 0UL;
 
         /// <summary>Unbound's Editor opens preview scenes only for prefab contents loaded by script
         /// (PrefabUtility.LoadPrefabContents, measured: tests/projects/scenesave prefab-writes

@@ -149,8 +149,8 @@ namespace UnityEditor
             var oldContext = GameDomain.CurrentContext;
             Undo.FlushDirtiness();
             var captured = CaptureAndEvictDomainAssets(oldContext);
-            ClearDomainState(oldContext);
             StripAllDomainDelegates(oldContext);
+            ClearDomainState(oldContext);
             NativeInput.ResetForDomainReload();
             weak = GameDomain.UnloadCurrent();
             return captured;
