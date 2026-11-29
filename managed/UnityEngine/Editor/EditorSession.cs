@@ -174,6 +174,16 @@ namespace Unbound.Runtime
             s_ForceKeepStartSceneForPlay = false;
         }
 
+        static Dictionary<string, EditorSceneManager.PreparedSceneSetup> BuildPreparedReuseMap(EditorSceneManager.PreparedSceneSetup[] prepared)
+        {
+            if (prepared is not { Length: > 0 }) return null;
+            var reuse = new Dictionary<string, EditorSceneManager.PreparedSceneSetup>(StringComparer.Ordinal);
+            foreach (var item in prepared)
+                if (item.HasDocuments && !string.IsNullOrEmpty(item.Setup.path))
+                    reuse[item.Setup.path] = item;
+            return reuse;
+        }
+
         internal static bool CanStartDirectPlayFromEditMode(out string problem, out EditorSceneManager.PreparedSceneSetup[] prepared,
             EditorSceneManager.PreparedSceneSetup[] previousPrepared = null)
         {
@@ -182,16 +192,9 @@ namespace Unbound.Runtime
             if (!VirtualPlayerActivation.SynchronizesPlayMode || KeepsScenesForPlay) return true;
             Undo.FlushDirtiness();
             var initialSetup = EditorSceneManager.GetSceneManagerSetup();
-            Dictionary<string, EditorSceneManager.PreparedSceneSetup> reuse = null;
-            if (previousPrepared is { Length: > 0 })
-            {
-                reuse = new Dictionary<string, EditorSceneManager.PreparedSceneSetup>(StringComparer.Ordinal);
-                foreach (var item in previousPrepared)
-                    if (item.HasDocuments && !string.IsNullOrEmpty(item.Setup.path))
-                        reuse[item.Setup.path] = item;
-            }
+            var reuse = BuildPreparedReuseMap(previousPrepared);
             if ((VirtualPlayerUnsavedSetupProblem(initialSetup) is { } editProblem)
-                || !EditorSceneManager.TryPrepareSceneSetup(initialSetup, out prepared, out editProblem, reuse))
+                || !EditorSceneManager.TryPrepareSceneSetup(initialSetup, out prepared, out editProblem, reuse, allowMissingReuse: false))
             {
                 problem = editProblem;
                 s_EditModeStartRoots = null;
@@ -374,21 +377,14 @@ namespace Unbound.Runtime
         static bool TryPrepareReloadFromEditScenes(SceneSetup[] currentSetup, EditorSceneManager.PreparedSceneSetup[] preparedInitial,
             out EditorSceneManager.PreparedSceneSetup[] preparedReload, out string problem)
         {
-            Dictionary<string, EditorSceneManager.PreparedSceneSetup> reuse = null;
-            if (preparedInitial is { Length: > 0 })
-            {
-                reuse = new Dictionary<string, EditorSceneManager.PreparedSceneSetup>(StringComparer.Ordinal);
-                foreach (var item in preparedInitial)
-                    if (item.HasDocuments && !string.IsNullOrEmpty(item.Setup.path))
-                        reuse[item.Setup.path] = item;
-            }
+            var reuse = BuildPreparedReuseMap(preparedInitial);
             problem = VirtualPlayerUnsavedSetupProblem(currentSetup);
             if (problem != null)
             {
                 preparedReload = null;
                 return false;
             }
-            return EditorSceneManager.TryPrepareSceneSetup(currentSetup, out preparedReload, out problem, reuse);
+            return EditorSceneManager.TryPrepareSceneSetup(currentSetup, out preparedReload, out problem, reuse, allowMissingReuse: true);
         }
 
         static SceneData PrepareFirstPlayScene(string path) =>
@@ -442,9 +438,9 @@ namespace Unbound.Runtime
                 return;
             }
             var currentSetup = EditorSceneManager.GetSceneManagerSetup();
-            bool hasExtraOrChangedScenes = currentSetup.Length > 1
-                || (currentSetup.Length == 1 && startScene != null
-                    && !string.Equals(currentSetup[0].path, startScene.Path, StringComparison.Ordinal));
+            bool hasExtraOrChangedScenes = startScene != null
+                && (currentSetup.Length > 1
+                    || (currentSetup.Length == 1 && !string.Equals(currentSetup[0].path, startScene.Path, StringComparison.Ordinal)));
             if (VirtualPlayerActivation.SynchronizesPlayMode && s_VirtualPlayerEditScenes != null)
             {
                 if (!TryPrepareReloadFromEditScenes(s_VirtualPlayerEditScenes, preparedInitial, out var preparedReload, out var fallbackProblem))

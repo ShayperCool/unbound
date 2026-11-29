@@ -423,7 +423,7 @@ namespace UnityEditor.SceneManagement
         }
 
         internal static bool TryPrepareSceneSetup(SceneSetup[] setup, out PreparedSceneSetup[] prepared, out string problem,
-            Dictionary<string, PreparedSceneSetup> reuse = null)
+            Dictionary<string, PreparedSceneSetup> reuse = null, bool allowMissingReuse = false)
         {
             if (setup == null || setup.Length == 0)
             {
@@ -462,7 +462,7 @@ namespace UnityEditor.SceneManagement
                     catch (UnauthorizedAccessException) { exists = false; }
                 }
                 if (reuse != null && reuse.TryGetValue(item.path, out var reused) && reused.HasDocuments
-                    && (!exists || (writeTime == reused.FileTimestampUtc && fileLength == reused.FileLength)))
+                    && ((allowMissingReuse && !exists) || (exists && writeTime == reused.FileTimestampUtc && fileLength == reused.FileLength)))
                 {
                     staged[i] = new PreparedSceneSetup(item, reused.Documents, true, reused.FileTimestampUtc, reused.FileLength);
                     continue;

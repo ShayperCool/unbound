@@ -739,15 +739,40 @@ namespace UnityEngine.Tests
                 Assert.True(UnityEngine.SceneManagement.SceneManager.GetSceneByPath(relA).buildIndex >= 0);
                 Assert.True(UnityEngine.SceneManagement.SceneManager.GetSceneByPath(relB).buildIndex >= 0);
 
-                // 2c. EnterPlayModeOptions.None + VP with post-ExitingEditMode dirtying (s_EditModeStartRoots == null)
-                // falls back to staged preparedInitial, clears IsDirty & s_VirtualPlayerRestoreProblem, and allows Stop.
+                // 2c. EnterPlayModeOptions.None + VP with post-ExitingEditMode dirtying + diverging additive scene
+                // (s_EditModeStartRoots == null) falls back to staged preparedInitial, resets s_VirtualPlayerEditScenes
+                // to [relA], clears IsDirty & s_VirtualPlayerRestoreProblem, and restores only relA on Stop.
                 EditorSession.IsPlaying = false;
                 EditorSettings.enterPlayModeOptionsEnabled = false;
                 EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.None;
                 SceneRegistry.ClearPlayModeScenes();
                 var stubStart = UnityEngine.SceneManagement.SceneManagerInternal.PreparePlayModeScene(relA);
+                int readCalls = 0;
+                SceneLoader.DocumentReader = _ => { readCalls++; return new List<YDocument>(); };
                 Assert.True(EditorSession.CanStartDirectPlayFromEditMode(out _, out var initialStaged));
+                Assert.Equal(1, readCalls);
+                // Second preflight reuses unchanged documents without re-reading disk.
+                Assert.True(EditorSession.CanStartDirectPlayFromEditMode(out _, out var reusedStaged, previousPrepared: initialStaged));
+                Assert.Equal(1, readCalls);
+                // Deleting the scene file between preflight #1 and preflight #2 refuses Play entry (allowMissingReuse: false).
+                string fullA = System.IO.Path.Combine(tempProject, relA);
+                string savedAText = System.IO.File.ReadAllText(fullA);
+                System.IO.File.Delete(fullA);
+                try
+                {
+                    Assert.False(EditorSession.CanStartDirectPlayFromEditMode(out var deletedProblem, out _, previousPrepared: reusedStaged));
+                    Assert.Contains(relA, deletedProblem);
+                }
+                finally
+                {
+                    System.IO.File.WriteAllText(fullA, savedAText);
+                }
+                // Re-prepare after restoring file, then dirty stubStart and add a dirty additive scene relB so
+                // s_VirtualPlayerEditScenes diverges ([relA, relB]) from initialStaged ([relA]).
+                Assert.True(EditorSession.CanStartDirectPlayFromEditMode(out _, out initialStaged));
                 stubStart.IsDirty = true;
+                var extraDirty = scenes.Loaded("AddB", relB);
+                extraDirty.IsDirty = true;
                 EditorSession.RememberInitialVirtualPlayerEditScenes();
                 EditorSession.EndEditModeStart(stubStart, initialStaged);
                 Assert.False(EditorSession.PlaysStartSceneAsOpened);
@@ -762,6 +787,9 @@ namespace UnityEngine.Tests
                 EditorSession.Request(false);
                 EditorSession.ApplyRequest();
                 Assert.False(EditorSession.IsPlaying);
+                Assert.Equal(1, UnityEngine.SceneManagement.SceneManager.sceneCount);
+                Assert.Equal(relA, UnityEngine.SceneManagement.SceneManager.GetSceneAt(0).path);
+                SceneLoader.DocumentReader = _ => new List<YDocument>();
 
                 // 2e. OpenPreparedSceneSetup(playModeEntry: true) on a firstPrepared untitled scene detaches
                 // HideFlags.DontSaveInEditor roots to SceneRegistry.Detached while keeping normal roots.
