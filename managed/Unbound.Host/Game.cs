@@ -442,7 +442,7 @@ public static unsafe class Game
         ProjectInfo.BuildScenes.Clear();
         foreach (var s in c.BuildScenes) ProjectInfo.BuildScenes.Add((s.Path, s.Guid));
         TagManager.SetProjectTags(c.Tags);
-        for (int i = 0; i < c.Layers.Count && i < 32; i++) TagManager.Layers[i] = c.Layers[i];
+        TagManager.SetProjectLayers(c.Layers);
         if (c.FixedDeltaTimeTicks) Time.SetFixedClock(c.FixedDeltaTime);
         else Time.SetFixedDeltaTime((float)c.FixedDeltaTime);
         Time.s_MaximumDeltaTime = c.MaximumDeltaTime;

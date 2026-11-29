@@ -494,6 +494,34 @@ namespace Unbound.Runtime
 
         internal static string[] DefaultLayers() => new[] { "Default", "TransparentFX", "Ignore Raycast", "", "Water", "UI", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "" };
 
+        internal static string[] NormalizeLayerNames(IEnumerable<string> authored)
+        {
+            var names = DefaultLayers();
+            int index = 0;
+            foreach (var name in authored)
+            {
+                if (index >= names.Length) break;
+                if (names[index].Length == 0) names[index] = name;
+                index++;
+            }
+            return names;
+        }
+
+        internal static void SetProjectLayers(IEnumerable<string> authored)
+        {
+            if (Compat.TagManagerScalarLayoutMeasured)
+            {
+                NormalizeLayerNames(authored).CopyTo(Layers, 0);
+                return;
+            }
+            int index = 0;
+            foreach (var name in authored)
+            {
+                if (index >= Layers.Length) break;
+                Layers[index++] = name;
+            }
+        }
+
         static readonly string[] s_Builtin = { "Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController" };
         static readonly List<string> s_Ordered = new List<string>(s_Builtin);
 
