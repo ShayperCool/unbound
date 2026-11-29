@@ -71,7 +71,9 @@ public class MaterialVariantTests
         richVar.renderQueue = 2350;
         richVar.enableInstancing = true;
         richVar.doubleSidedGI = true;
-        richVar.globalIlluminationFlags = MaterialGlobalIlluminationFlags.RealtimeEmissive;
+        // Keep EmissiveIsBlack set on the Standard variant so StandardShaderGUI validation does
+        // not synthesize _EMISSION across subsequent edits (RealtimeEmissive is covered on bitGI).
+        richVar.globalIlluminationFlags = MaterialGlobalIlluminationFlags.BakedEmissive | MaterialGlobalIlluminationFlags.EmissiveIsBlack;
         richVar.EnableKeyword("CUSTOM_KW");
         richVar.SetShaderPassEnabled("ShadowCaster", false);
         richVar.SetPropertyLock("_Glossiness", true);
