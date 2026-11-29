@@ -458,7 +458,8 @@ namespace Unbound.Runtime
 
         internal static YText SortingLayerProperty(YText value)
         {
-            if (value != null && (value.Kind != YKind.Seq || value.Items.Count != 0)) return value;
+            if (value is { Kind: YKind.Seq, Items.Count: > 0 } || IsUnparsedLayerList(value?.ToNode()))
+                return value;
             var layers = YText.Seq();
             layers.Items.Add(SerializeSortingLayer("Default", 0, false));
             return layers;

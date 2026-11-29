@@ -319,6 +319,22 @@ fn tag_manager_flow_recovers_empty_items_and_reads_tight_mapping_values() {
 }
 
 #[test]
+fn tag_manager_recovers_discarded_lists_at_the_measured_boundary() {
+    for (tag_field, retains_rendering) in [
+        ("tags:\t\n  - Ordinary", true),
+        ("tags:  \n  # note before tags\n  - Ordinary", false),
+    ] {
+        let text = format!(
+            "--- !u!78 &1\nTagManager:\n  {tag_field}\n  m_RenderingLayers: [Default, ~]\n"
+        );
+        let documents = super::parse_documents_with(&text, true).unwrap();
+        let body = &documents[0].body;
+        assert!(body.get("tags").unwrap().as_seq().unwrap().is_empty());
+        assert_eq!(body.get("m_RenderingLayers").is_some(), retains_rendering);
+    }
+}
+
+#[test]
 fn tag_manager_flow_mapping_items_do_not_erase_following_names() {
     for (flow, expected) in [
         ("[Default, A:  B, After]", vec!["Default", "", "After"]),

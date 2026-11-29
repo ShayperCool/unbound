@@ -151,11 +151,18 @@ impl<'a> Parser<'a> {
                 }
                 break;
             }
-            if self.tag_manager_lines.is_some()
-                && let Some((key, _)) = line.text.split_once(":\t")
-                && matches!(key, "tags" | "layers" | "m_SortingLayers" | "m_RenderingLayers")
+            if let Some(raw) = self.tag_manager_lines.as_ref().map(|lines| lines[self.pos])
+                && let Some((key, _)) = raw.trim_start_matches(' ').split_once(":\t")
+                && is_tag_manager_list(key)
             {
                 self.pos += 1;
+                // A tab after the key discards an inline value and any following list body.
+                while let Some(next) = self.peek_content() {
+                    if next.indent < indent || (next.indent == indent && !next.is_seq_item()) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
                 map.0.push((key.to_owned(), Value::Seq(Vec::new())));
                 continue;
             }
@@ -168,7 +175,16 @@ impl<'a> Parser<'a> {
             };
             self.pos += 1;
             let value = if rest.is_empty() {
-                match self.peek_content() {
+                let interrupted_list = self.tag_manager_lines.is_some()
+                    && is_tag_manager_list(&key)
+                    && self.lines[self.pos..].iter().find(|next| !next.is_blank())
+                        .is_some_and(|next| next.indent == indent && next.comment);
+                let next = self.peek_content();
+                if interrupted_list && next.is_some_and(|next| next.indent == indent && next.is_seq_item()) {
+                    map.0.push((key, Value::Seq(Vec::new())));
+                    break;
+                }
+                match next {
                     Some(next) if next.indent > indent => self.parse_block(next.indent)?,
                     Some(next) if next.indent == indent && next.is_seq_item() => {
                         self.parse_seq(indent)?
@@ -422,6 +438,10 @@ fn scalar_or_null(text: String, literal_strings: bool) -> Value {
         "~" | "null" if !literal_strings => Value::Null,
         _ => Value::Scalar(text),
     }
+}
+
+fn is_tag_manager_list(key: &str) -> bool {
+    matches!(key, "tags" | "layers" | "m_SortingLayers" | "m_RenderingLayers")
 }
 
 /// `key: value` or `key:`; quoted keys are unquoted. Plain scalars on a mapping line never start
