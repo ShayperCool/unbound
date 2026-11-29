@@ -1,0 +1,20 @@
+{
+  "commands": [
+    "python3 tests/projects/editoruserbuildsettings/run.py gate"
+  ],
+  "summary": "editoruserbuildsettings: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabaseQueries.cs",
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "managed/UnityEngine/Editor/EditorPrefs.cs",
+    "managed/UnityEngine/Editor/EditorUserBuildSettingsEnums.cs",
+    "managed/UnityEngine/Editor/EditorUserBuildSettingsRest.cs",
+    "managed/UnityEngine/Editor/EditorUserSettings.cs",
+    "managed/UnityEngine/Editor/PlayerSettingsRest.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/editoruserbuildsettings/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
