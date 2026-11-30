@@ -4,6 +4,10 @@ Unbound is a Unity-API-compatible engine built on Bevy (Rust) with game code run
 It runs Unity projects straight from their sources (scenes, prefabs, `.meta`, C# code) without the
 Unity Editor and without building a player. See `docs/ARCHITECTURE.md` for the design.
 
+## Local project guidance
+
+If `~/.codex/projects/unbound/AGENTS.md` exists, read and follow it before starting work.
+
 ## Commits
 
 - All work in progress is committed as it goes, in small steps, with
@@ -100,6 +104,46 @@ Unity Editor and without building a player. See `docs/ARCHITECTURE.md` for the d
   debug check, not named in Git) are the evidence. Probe when the resulting values, objects, order,
   callbacks or log lines, or the object's creation, are in doubt; value, visual, timing and order
   differences always need an Editor reference.
+
+## Engineering quality bar
+
+Changes must preserve behaviour on real game projects as well as pass parity probes. Include
+these requirements in each worker and reviewer brief.
+
+### Workers
+
+- Preserve support for ordinary content, including degenerate or zero-area faces, coincident
+  vertices, Blender sharp edges, huge meshes, NaN, and mono or other layouts. Measure whether
+  Unity accepts, skips, or rejects the affected data. Reserve a hard error for genuinely
+  unsupported features.
+- Find a general rule that explains the captures. Gate behaviour on conditions that affect it.
+  When only part of a feature is understood, scope support to the measured context, fail
+  explicitly outside it, and record the follow-up.
+- Use Compat or `unbound-compat` for release-specific behaviour. Keep shader and asset names out
+  of release checks. Minimize exact-release flags by reusing one per mechanism, and document
+  known fallback discrepancies in the compatibility gap table.
+- Keep per-frame, per-draw, per-particle, and audio-thread paths free of allocations, LINQ, string
+  building, version parsing, and per-call GPU buffer or pass creation. Cache, pool, and reuse
+  resources. Avoid quadratic work in instance, particle, or vertex counts.
+- Bump the affected cache format version in the same commit as any change to importer or cache
+  output.
+- Share common logic between features, remove replaced paths, and give constants meaningful names
+  and a source. Run `cargo fmt` on the Rust files you touched.
+- Assert behaviour on relevant edge cases and include a control outside the parity probe setup.
+  For each documented Unity guarantee you implement or rely on, record a control in the Editor
+  where applying the guarantee changes the result. For example, let the transform diverge from
+  `nextPosition` before testing what happens when `updatePosition` is re-enabled.
+
+### Reviewers
+
+- Review design, robustness, tolerances, and reference captures against the worker requirements.
+- Treat regressions on previously working content, importer or cache output changes without a
+  cache version bump, and unrelated conditions used to fit a probe as P1. Treat hot-path
+  allocations or quadratic work, release-specific behaviour outside Compat, duplicated logic,
+  and retained replaced paths as P2.
+- Check that each documented guarantee has a control where it changes the result. A missing
+  control is P2, and an implementation that contradicts the documentation is P1 unless an Editor
+  capture demonstrates the behaviour.
 
 ## Multi-agent work
 
