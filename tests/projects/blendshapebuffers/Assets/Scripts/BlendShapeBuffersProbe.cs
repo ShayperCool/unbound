@@ -217,7 +217,7 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
         var wRange = RunOnWorker(() => shaped.GetBlendShapeBufferRange(0));
         Record("worker.getRange", wRange != null ? wRange.GetType().Name + ": " + wRange.Message : "none");
 
-        // 7b. Small-delta sparsity threshold controls (-0.0f, 1e-7f..1e-4f, normal/tangent)
+        // 7b. Small-delta sparsity threshold controls (-0.0f, 1e-7f..1e-4f, diagonal, split pos+norm, normal/tangent)
         var small = MakeBaseMesh("SmallDeltaMesh");
         small.AddBlendShapeFrame("NegZero", 100f, new[] { new Vector3(-0.0f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
         small.AddBlendShapeFrame("E7", 100f, new[] { new Vector3(1e-7f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
@@ -226,15 +226,21 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
         small.AddBlendShapeFrame("E5_11", 100f, new[] { new Vector3(1.1e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
         small.AddBlendShapeFrame("E5_50", 100f, new[] { new Vector3(5e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
         small.AddBlendShapeFrame("E4", 100f, new[] { new Vector3(1e-4f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("Diag", 100f, new[] { new Vector3(7.5e-6f, 7.5e-6f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("SplitPN", 100f, new[] { new Vector3(8e-6f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, new[] { new Vector3(8e-6f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null);
         small.AddBlendShapeFrame("NormE6", 100f, new Vector3[4], new[] { new Vector3(1e-6f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null);
+        small.AddBlendShapeFrame("NormE5", 100f, new Vector3[4], new[] { new Vector3(1e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null);
+        small.AddBlendShapeFrame("NormE5_11", 100f, new Vector3[4], new[] { new Vector3(1.1e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null);
         small.AddBlendShapeFrame("NormE4", 100f, new Vector3[4], new[] { new Vector3(1e-4f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null);
         small.AddBlendShapeFrame("TanE6", 100f, new Vector3[4], null, new[] { new Vector3(1e-6f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero });
+        small.AddBlendShapeFrame("TanE5", 100f, new Vector3[4], null, new[] { new Vector3(1e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero });
+        small.AddBlendShapeFrame("TanE5_11", 100f, new Vector3[4], null, new[] { new Vector3(1.1e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero });
         small.AddBlendShapeFrame("TanE4", 100f, new Vector3[4], null, new[] { new Vector3(1e-4f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero });
         using (var sb = small.GetBlendShapeBuffer(BlendShapeBufferLayout.PerShape))
         {
             Record("small.perShape.count", sb != null ? sb.count : -1);
         }
-        for (int idx = 0; idx < 11; idx++)
+        for (int idx = 0; idx < 17; idx++)
         {
             var r = small.GetBlendShapeBufferRange(idx);
             Record($"small.range.{idx}.val", $"{r.startIndex}..{r.endIndex}");
@@ -249,8 +255,9 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
         smr.sharedMesh = shaped;
         var clampEdge = MakeBaseMesh("ClampEdgeMesh");
         clampEdge.AddBlendShapeFrame("NegOnly", -50f, new[] { new Vector3(2f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        // Non-collinear deltas (-2 at -50, +6 at +100) distinguish direct linear interpolation from zero-rest-pose interpolation.
         clampEdge.AddBlendShapeFrame("NegPos", -50f, new[] { Vector3.zero, new Vector3(-2f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
-        clampEdge.AddBlendShapeFrame("NegPos", 100f, new[] { Vector3.zero, new Vector3(4f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
+        clampEdge.AddBlendShapeFrame("NegPos", 100f, new[] { Vector3.zero, new Vector3(6f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
         clampEdge.AddBlendShapeFrame("Sub100", 50f, new[] { Vector3.zero, Vector3.zero, new Vector3(2f, 0f, 0f), Vector3.zero }, null, null);
         try
         {

@@ -295,7 +295,7 @@ namespace UnityEngine
             m_BlendShapeWeights[index] = value;
         }
 
-        bool HasShapes => m_Mesh != null && m_Mesh.blendShapeCount > 0 && m_BlendShapeWeights.Exists(w => w != 0f);
+        bool HasShapes => m_Mesh != null && m_Mesh.HasActiveBlendShapes(m_BlendShapeWeights);
 
         bool IsSkinned => m_Mesh != null && m_Mesh.m_BoneWeights != null && m_Mesh.m_BoneWeights.Length == m_Mesh.vertexCount
             && m_Mesh.HasBindposes && (m_Bones.Length > 0 || SkeletonSkin() != null);
