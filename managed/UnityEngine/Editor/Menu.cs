@@ -5,6 +5,26 @@ using Unbound.Runtime;
 
 namespace UnityEditor
 {
+    /// <summary>Menu item descriptor returned by <see cref="Menu.GetMenuItems"/> (matches Unity
+    /// 6000.0.71f1, <c>tests/projects/editorsnapmenu</c> <c>smi.*</c> and <c>menu.getItems.*</c>).</summary>
+    internal partial struct ScriptingMenuItem
+    {
+        string m_Path;
+        bool m_IsSeparator;
+        int m_Priority;
+
+        public string path => m_Path;
+        public bool isSeparator => m_IsSeparator;
+        public int priority => m_Priority;
+
+        public ScriptingMenuItem(string path, int priority = -1, bool isSeparator = false)
+        {
+            m_Path = path;
+            m_Priority = priority;
+            m_IsSeparator = isSeparator;
+        }
+    }
+
     public sealed partial class Menu
     {
         sealed class Item
@@ -14,6 +34,12 @@ namespace UnityEditor
             internal bool Checked;
             internal bool Supported = true;
             internal bool Builtin;
+            internal bool IsSubmenu;
+            internal bool IsSeparator;
+            internal int Priority = 1000;
+            internal bool HasPriority;
+            internal string Hotkey = "";
+            internal string DefaultHotkey = "";
         }
         static Dictionary<string, Item> s_Items = new Dictionary<string, Item>(StringComparer.Ordinal);
         static object s_Assemblies;
@@ -28,6 +54,13 @@ namespace UnityEditor
             s_AssemblyCount = 0;
         }
         internal static event Action menuChanged;
+
+        static bool SnapMenuMeasured(string member)
+        {
+            if (Compat.EditorSnapMenuMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.Menu." + member);
+            return false;
+        }
 
         public static void SetChecked(string menuPath, bool isChecked)
         {
@@ -80,28 +113,163 @@ namespace UnityEditor
             MainThreadCheck.Check("AddMenuItem");
             EnsureItems();
             if (string.IsNullOrEmpty(name)) return;
-            if (s_Items.TryGetValue(name, out var existing)) { existing.Checked = @checked; return; }
-            AddParents(name);
-            s_Items[name] = new Item { Execute = execute, Validate = validate, Checked = @checked };
+            string normalized = NormalizeItemPath(name);
+            string hk = !string.IsNullOrEmpty(shortcut) ? shortcut : ExtractHotkey(name);
+            if (s_Items.TryGetValue(normalized, out var existing))
+            {
+                existing.Checked = @checked;
+                if (!string.IsNullOrEmpty(hk)) existing.Hotkey = hk;
+                return;
+            }
+            AddParents(normalized, priority);
+            s_Items[normalized] = new Item
+            {
+                Execute = execute,
+                Validate = validate,
+                Checked = @checked,
+                Priority = priority,
+                HasPriority = true,
+                Hotkey = hk,
+                DefaultHotkey = hk,
+            };
         }
         internal static void RemoveMenuItem(string name)
         {
             MainThreadCheck.Check("RemoveMenuItem");
             EnsureItems();
             if (name == null) return;
+            string normalized = NormalizeItemPath(name);
             var removed = new List<string>();
             foreach (var path in s_Items.Keys)
-                if (path == name || path.StartsWith(name + "/", StringComparison.Ordinal)) removed.Add(path);
+                if (path == normalized || path.StartsWith(normalized + "/", StringComparison.Ordinal)) removed.Add(path);
             foreach (var path in removed) s_Items.Remove(path);
         }
-        static void AddParents(string path, Dictionary<string, Item> items = null)
+
+        internal static void AddSeparator(string name, int priority)
+        {
+            if (!SnapMenuMeasured(nameof(AddSeparator))) return;
+            MainThreadCheck.Check("AddSeparator");
+            EnsureItems();
+            if (string.IsNullOrEmpty(name)) return;
+            string trimmed = name.TrimEnd('/');
+            if (trimmed.Length > 0) AddParents(trimmed + "/_", priority);
+        }
+
+        internal static void RebuildAllMenus()
+        {
+            if (!SnapMenuMeasured(nameof(RebuildAllMenus))) return;
+            MainThreadCheck.Check("RebuildAllMenus");
+            s_Assemblies = null;
+            EnsureItems();
+            menuChanged?.Invoke();
+        }
+
+        internal static bool MenuItemExists(string menuPath)
+        {
+            if (!SnapMenuMeasured(nameof(MenuItemExists))) return false;
+            MainThreadCheck.Check("MenuItemExists");
+            if (string.IsNullOrEmpty(menuPath)) return false;
+            EnsureItems();
+            return s_Items.ContainsKey(NormalizeItemPath(menuPath));
+        }
+
+        internal static int FindHotkeyStartIndex(string menuPath)
+        {
+            if (!SnapMenuMeasured(nameof(FindHotkeyStartIndex))) return 0;
+            return FindHotkeyStartIndexUnchecked(menuPath);
+        }
+
+        internal static string GetHotkey(string menuPath)
+        {
+            if (!SnapMenuMeasured(nameof(GetHotkey))) return null;
+            MainThreadCheck.Check("GetHotkey");
+            if (string.IsNullOrEmpty(menuPath)) return string.Empty;
+            EnsureItems();
+            return s_Items.TryGetValue(NormalizeItemPath(menuPath), out var item) ? (item.Hotkey ?? string.Empty) : string.Empty;
+        }
+
+        internal static void SetHotkey(string menuPath, string hotkey)
+        {
+            if (!SnapMenuMeasured(nameof(SetHotkey))) return;
+            MainThreadCheck.Check("SetHotkey");
+            if (string.IsNullOrEmpty(menuPath)) return;
+            EnsureItems();
+            if (s_Items.TryGetValue(NormalizeItemPath(menuPath), out var item))
+                item.Hotkey = hotkey ?? string.Empty;
+        }
+
+        internal static string[] ExtractSubmenus(string menuPath)
+        {
+            if (!SnapMenuMeasured(nameof(ExtractSubmenus))) return Array.Empty<string>();
+            var items = GetMenuItems(menuPath, false, false);
+            var paths = new string[items.Length];
+            for (int i = 0; i < items.Length; i++) paths[i] = items[i].path;
+            return paths;
+        }
+
+        internal static ScriptingMenuItem[] GetMenuItems(string menuPath, bool includeSeparators, bool localized)
+        {
+            if (!SnapMenuMeasured(nameof(GetMenuItems))) return Array.Empty<ScriptingMenuItem>();
+            MainThreadCheck.Check("GetMenuItems");
+            EnsureItems();
+            if (menuPath == null) return Array.Empty<ScriptingMenuItem>();
+            string prefix = menuPath.Length == 0 ? string.Empty : (menuPath.EndsWith("/", StringComparison.Ordinal) ? menuPath : menuPath + "/");
+            var results = new List<ScriptingMenuItem>();
+            foreach (var entry in s_Items)
+            {
+                if (prefix.Length > 0 && !entry.Key.StartsWith(prefix, StringComparison.Ordinal))
+                    continue;
+                var item = entry.Value;
+                if (item.IsSubmenu)
+                {
+                    if (includeSeparators)
+                        results.Add(new ScriptingMenuItem(entry.Key, item.Priority, isSeparator: true));
+                    continue;
+                }
+                if (item.IsSeparator)
+                {
+                    if (includeSeparators)
+                        results.Add(new ScriptingMenuItem(entry.Key, item.Priority, isSeparator: true));
+                    continue;
+                }
+                results.Add(new ScriptingMenuItem(entry.Key, item.Priority, isSeparator: false));
+            }
+            return results.ToArray();
+        }
+
+        internal static void GetMenuItemDefaultShortcuts(List<string> outItemNames, List<string> outItemDefaultShortcuts)
+        {
+            if (!SnapMenuMeasured(nameof(GetMenuItemDefaultShortcuts))) return;
+            MainThreadCheck.Check("GetMenuItemDefaultShortcuts");
+            if (outItemNames == null || outItemDefaultShortcuts == null) return;
+            EnsureItems();
+            outItemNames.Clear();
+            outItemDefaultShortcuts.Clear();
+            foreach (var entry in s_Items)
+            {
+                var item = entry.Value;
+                if (item.IsSubmenu || item.IsSeparator) continue;
+                outItemNames.Add(entry.Key);
+                outItemDefaultShortcuts.Add(item.DefaultHotkey ?? string.Empty);
+            }
+        }
+
+        static void AddParents(string path, int childPriority = 1000, Dictionary<string, Item> items = null)
         {
             items ??= s_Items;
             int slash = path.IndexOf('/');
             while (slash >= 0)
             {
                 string parent = path.Substring(0, slash);
-                if (!items.ContainsKey(parent)) items[parent] = new Item();
+                if (!items.TryGetValue(parent, out var existing))
+                {
+                    items[parent] = new Item { IsSubmenu = true, Priority = childPriority, HasPriority = true };
+                }
+                else if (existing.IsSubmenu && (!existing.HasPriority || childPriority < existing.Priority))
+                {
+                    existing.Priority = childPriority;
+                    existing.HasPriority = true;
+                }
                 slash = path.IndexOf('/', slash + 1);
             }
         }
@@ -110,25 +278,39 @@ namespace UnityEditor
             var assemblies = GameDomain.Assemblies();
             if (ReferenceEquals(assemblies, s_Assemblies) && s_Generation == GameDomain.Generation && s_AssemblyCount == assemblies.Count) return;
             var items = new Dictionary<string, Item>(StringComparer.Ordinal);
-            AddParents("Edit/Play", items);
+            AddParents("Edit/Play", 1000, items);
             items.Add("Edit/Play", new Item { Builtin = true });
             items.Add("Edit/Pause", new Item { Builtin = true });
             items.Add("Edit/Step", new Item { Builtin = true });
             var validators = new Dictionary<string, MethodInfo>(StringComparer.Ordinal);
-            var commands = new Dictionary<string, MethodInfo>(StringComparer.Ordinal);
+            var commands = new Dictionary<string, (MethodInfo Method, int Priority)>(StringComparer.Ordinal);
             foreach (var method in TypeCache.GetMethodsWithAttribute<MenuItem>())
                 foreach (MenuItem annotation in method.GetCustomAttributes(typeof(MenuItem), true))
                 {
                     if (!method.IsStatic || method.ContainsGenericParameters || annotation.menuItem == null) continue;
-                    var destination = annotation.validate ? validators : commands;
-                    if (!destination.ContainsKey(annotation.menuItem)) destination.Add(annotation.menuItem, method);
+                    if (annotation.validate)
+                    {
+                        if (!validators.ContainsKey(annotation.menuItem)) validators.Add(annotation.menuItem, method);
+                    }
+                    else
+                    {
+                        if (!commands.ContainsKey(annotation.menuItem)) commands.Add(annotation.menuItem, (method, annotation.priority));
+                    }
                 }
             foreach (var command in commands)
             {
                 string path = NormalizeItemPath(command.Key);
-                AddParents(path, items);
-                var item = new Item();
-                var method = command.Value;
+                string hk = ExtractHotkey(command.Key);
+                int priority = command.Value.Priority;
+                AddParents(path, priority, items);
+                var item = new Item
+                {
+                    Priority = priority,
+                    HasPriority = true,
+                    Hotkey = hk,
+                    DefaultHotkey = hk,
+                };
+                var method = command.Value.Method;
                 item.Supported = TakesCommand(method, out bool withCommand);
                 if (item.Supported)
                 {
@@ -181,12 +363,27 @@ namespace UnityEditor
         /// (tests/projects/menucommand), a new one each call.</summary>
         static MenuCommand PathCommand() => new MenuCommand(null, 0);
 
+        static int FindHotkeyStartIndexUnchecked(string menuPath)
+        {
+            if (string.IsNullOrEmpty(menuPath)) return 0;
+            int space = menuPath.LastIndexOf(' ');
+            if (space >= 0 && space + 1 < menuPath.Length && "_%#&".IndexOf(menuPath[space + 1]) >= 0)
+                return space + 1;
+            return menuPath.Length;
+        }
+
+        static string ExtractHotkey(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return string.Empty;
+            int start = FindHotkeyStartIndexUnchecked(name);
+            return start < name.Length ? name.Substring(start) : string.Empty;
+        }
+
         internal static string NormalizeItemPath(string name)
         {
-            int space = name.LastIndexOf(' ');
-            if (space >= 0 && space + 1 < name.Length && "_%#&".IndexOf(name[space + 1]) >= 0)
-                return name.Substring(0, space);
-            return name;
+            if (string.IsNullOrEmpty(name)) return name;
+            int start = FindHotkeyStartIndexUnchecked(name);
+            return start < name.Length ? name.Substring(0, start - 1) : name;
         }
     }
 }

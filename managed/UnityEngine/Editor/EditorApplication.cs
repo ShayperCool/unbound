@@ -212,7 +212,7 @@ namespace UnityEditor
 
         static void Internal_ProjectWasLoaded() => projectWasLoaded?.Invoke();
 
-        static void Internal_CallHierarchyHasChanged()
+        internal static void Internal_CallHierarchyHasChanged()
         {
 #pragma warning disable 618
             hierarchyWindowChanged?.Invoke();

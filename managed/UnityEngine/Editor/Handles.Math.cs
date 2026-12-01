@@ -454,6 +454,43 @@ namespace UnityEditor
             Vector3 closest = start + dir * t;
             return (closest - point).magnitude;
         }
+
+        /// <summary>Snaps each transform's world position to <see cref="EditorSnapSettings.move"/>
+        /// along <paramref name="axis"/> (matches Unity 6000.0.71f1, tests/projects/editorsnapmenu).</summary>
+        [Unbound.ImplementedIn(Compat.EditorSnapMenuFamily)]
+        public static void SnapToGrid(Transform[] transforms, SnapAxis axis = SnapAxis.All)
+        {
+            if (!Compat.EditorSnapMenuMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Handles.SnapToGrid");
+                return;
+            }
+            if (transforms == null) return;
+            var snap = EditorSnapSettings.move;
+            for (int i = 0; i < transforms.Length; i++)
+            {
+                var t = transforms[i];
+                if (t != null)
+                    t.position = Snapping.Snap(t.position, snap, axis);
+            }
+        }
+
+        /// <summary>Snaps each position in <paramref name="positions"/> in place to
+        /// <see cref="EditorSnapSettings.move"/> along <paramref name="axis"/> (matches Unity
+        /// 6000.0.71f1, tests/projects/editorsnapmenu).</summary>
+        [Unbound.ImplementedIn(Compat.EditorSnapMenuFamily)]
+        public static void SnapToGrid(Vector3[] positions, SnapAxis axis = SnapAxis.All)
+        {
+            if (!Compat.EditorSnapMenuMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Handles.SnapToGrid");
+                return;
+            }
+            if (positions == null) return;
+            var snap = EditorSnapSettings.move;
+            for (int i = 0; i < positions.Length; i++)
+                positions[i] = Snapping.Snap(positions[i], snap, axis);
+        }
     }
 
     /// <summary>
