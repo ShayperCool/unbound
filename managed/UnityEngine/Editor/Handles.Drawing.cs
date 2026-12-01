@@ -91,6 +91,8 @@ namespace UnityEditor
                 Stubs.Ignored(diagnosticKey + ".2D", "draws nothing without a Camera.current (2D handle drawing is not measured)");
                 return false;
             }
+            if (EditorGUIUtility.pixelsPerPoint != 1f)
+                Stubs.Ignored(diagnosticKey + ".PixelsPerPoint", diagnosticKey + " with EditorGUIUtility.pixelsPerPoint != 1 is not measured");
             return true;
         }
 
@@ -290,12 +292,18 @@ namespace UnityEditor
             float u = 0.5f * texelW;
             float v0 = 0.5f * texelH;
             float v1 = lineTex != null ? 1f - v0 : 2.5f * texelH;
-            float halfW = width * 0.5f;
+            float halfW = width * 0.5f * EditorGUIUtility.pixelsPerPoint;
 
             var cam = Camera.current;
             try
             {
                 ProjectPointsToScreen(cam, matrix, points, n, s_AaScreenPoints);
+                bool ortho = cam != null && cam.orthographic;
+                if (!ortho)
+                {
+                    for (int i = 0; i < n; i++)
+                        if (s_AaScreenPoints[i].z <= 0f) return;
+                }
                 s_AaStripVerts.Clear();
                 s_AaStripUvs.Clear();
                 s_AaStripColors.Clear();
@@ -320,6 +328,7 @@ namespace UnityEditor
                 float startLen = dStart.magnitude;
                 Vector2 nStart = startLen > 0f ? new Vector2(dStart.y / startLen, -dStart.x / startLen) : Vector2.zero;
                 Vector2 off0 = nStart * halfW;
+                // Per-vertex colors multiply only defaultColor, ignoring Handles.color (matches Unity 6000.0.71f1, tests/projects/handlesvisual).
                 Color c0 = usePerVertexColor ? colors[0] * defaultColor : default;
                 PushPair(new Vector3(sp0.x + off0.x, sp0.y + off0.y, sp0.z),
                          new Vector3(sp0.x - off0.x, sp0.y - off0.y, sp0.z), c0);
@@ -391,12 +400,19 @@ namespace UnityEditor
             float u = 0.5f * texelW;
             float vOut = 0.5f * texelH;
             float vIn = 1.5f * texelH;
+            float aaHalf = 0.5f * EditorGUIUtility.pixelsPerPoint;
 
             var cam = Camera.current;
             try
             {
                 int n = points.Length;
                 ProjectPointsToScreen(cam, matrix, points, n, s_AaScreenPoints);
+                bool ortho = cam != null && cam.orthographic;
+                if (!ortho)
+                {
+                    for (int i = 0; i < n; i++)
+                        if (s_AaScreenPoints[i].z <= 0f) return;
+                }
                 // Compute signed 2D screen area so outward normals always point outside the polygon.
                 float area2 = 0f;
                 for (int i = 0; i < n; i++)
@@ -410,6 +426,7 @@ namespace UnityEditor
                 s_AaInnerPoints.Clear();
                 s_AaStripVerts.Clear();
                 s_AaStripUvs.Clear();
+                float maxInnerOff = aaHalf * kMiterBevelRatio;
                 for (int i = 0; i < n; i++)
                 {
                     Vector3 prev = s_AaScreenPoints[(i + n - 1) % n];
@@ -423,13 +440,19 @@ namespace UnityEditor
                     bool has1 = l1 > 0f;
                     Vector2 n0 = has0 ? new Vector2(d0.y / l0, -d0.x / l0) * sign : Vector2.zero;
                     Vector2 n1 = has1 ? new Vector2(d1.y / l1, -d1.x / l1) * sign : Vector2.zero;
-                    Vector2 off = ComputeMiterOffset(n0, has0, n1, has1, 0.5f, out bool bevel);
-                    Vector3 innerWorld = UnprojectFromScreen(cam, new Vector3(curr.x - off.x, curr.y - off.y, curr.z));
+                    Vector2 off = ComputeMiterOffset(n0, has0, n1, has1, aaHalf, out bool bevel);
+                    Vector2 innerOff = off;
+                    if (bevel)
+                    {
+                        float mag = innerOff.magnitude;
+                        if (mag > maxInnerOff) innerOff *= maxInnerOff / mag;
+                    }
+                    Vector3 innerWorld = UnprojectFromScreen(cam, new Vector3(curr.x - innerOff.x, curr.y - innerOff.y, curr.z));
                     s_AaInnerPoints.Add(innerWorld);
                     if (bevel)
                     {
-                        Vector3 outA = UnprojectFromScreen(cam, new Vector3(curr.x + n0.x * 0.5f, curr.y + n0.y * 0.5f, curr.z));
-                        Vector3 outB = UnprojectFromScreen(cam, new Vector3(curr.x + n1.x * 0.5f, curr.y + n1.y * 0.5f, curr.z));
+                        Vector3 outA = UnprojectFromScreen(cam, new Vector3(curr.x + n0.x * aaHalf, curr.y + n0.y * aaHalf, curr.z));
+                        Vector3 outB = UnprojectFromScreen(cam, new Vector3(curr.x + n1.x * aaHalf, curr.y + n1.y * aaHalf, curr.z));
                         s_AaStripVerts.Add(outA); s_AaStripUvs.Add(new Vector2(u, vOut));
                         s_AaStripVerts.Add(innerWorld); s_AaStripUvs.Add(new Vector2(u, vIn));
                         s_AaStripVerts.Add(outB); s_AaStripUvs.Add(new Vector2(u, vOut));

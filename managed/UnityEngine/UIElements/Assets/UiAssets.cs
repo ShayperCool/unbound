@@ -519,6 +519,14 @@ namespace Unbound.UIElements
                 else if (classId == 23) // MeshRenderer (m_IsPrefabAsset = true keeps it out of RenderRegistry)
                 {
                     go.AddComponent<MeshRenderer>();
+                    if (fields.TryGetProperty("m_Materials", out var mats) && mats.ValueKind == JsonValueKind.Array && mats.GetArrayLength() > 0)
+                    {
+                        bool anyRef = false;
+                        foreach (var m in mats.EnumerateArray())
+                            if (m.TryGetProperty("fileID", out var mfid) && mfid.GetInt64() != 0) { anyRef = true; break; }
+                        if (anyRef)
+                            Debug.LogWarning($"Unbound: editor resource MeshRenderer on '{go.name}' has serialized materials that are not loaded yet.");
+                    }
                 }
                 else
                 {
