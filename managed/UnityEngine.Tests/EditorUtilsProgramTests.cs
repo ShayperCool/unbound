@@ -45,8 +45,17 @@ namespace UnityEngine.Tests
 
         sealed class AwakeHideFlagsComponent : MonoBehaviour
         {
-            internal static HideFlags LastSeenFlags;
-            void Awake() => LastSeenFlags = gameObject.hideFlags;
+            internal static HideFlags LastSeenGoFlags;
+            internal static HideFlags LastSeenTransformFlags;
+            internal static HideFlags LastSeenCompFlags;
+            internal static bool LastSeenSceneValid;
+            void Awake()
+            {
+                LastSeenGoFlags = gameObject.hideFlags;
+                LastSeenTransformFlags = transform.hideFlags;
+                LastSeenCompFlags = hideFlags;
+                LastSeenSceneValid = gameObject.scene.IsValid();
+            }
         }
 
         [Fact]
@@ -271,11 +280,53 @@ namespace UnityEngine.Tests
                 EditorUtility.UnloadUnusedAssets();
                 EditorUtility.UnloadUnusedAssetsIgnoreManagedReferences();
 
-                // activePlayModeTint: Edit mode -> Color.white, Play mode -> (0.8, 0.8, 0.8, 1)
-                EditorSession.IsPlaying = false;
-                Assert.Equal(Color.white, EditorUtility.activePlayModeTint);
-                EditorSession.IsPlaying = true;
-                Assert.Equal(new Color(0.8f, 0.8f, 0.8f, 1f), EditorUtility.activePlayModeTint);
+                // activePlayModeTint & PlayModeTintResolver: Edit -> white, Play -> PrefColor("Playmode tint")
+                bool hadTint = EditorPrefs.HasKey("Playmode tint");
+                string oldTint = EditorPrefs.GetString("Playmode tint", "");
+                try
+                {
+                    EditorPrefs.DeleteKey("Playmode tint");
+                    EditorSession.IsPlaying = false;
+                    PlayModeTintResolver.ResetForTests();
+                    Assert.Equal(Color.white, EditorUtility.activePlayModeTint);
+                    Assert.Equal(Color.white, PlayModeTintResolver.activePlayModeTint);
+
+                    var tintEvents = new List<Color>();
+                    Action<Color> onTint = c => tintEvents.Add(c);
+                    PlayModeTintResolver.activePlayModeTintChanged += onTint;
+                    try
+                    {
+                        EditorSession.IsPlaying = true;
+                        // Reading activePlayModeTint before playModeStateChanged must not swallow the event.
+                        Assert.Equal(Color.white, EditorUtility.activePlayModeTint);
+                        EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.EnteredPlayMode);
+                        Assert.Equal(new Color(0.8f, 0.8f, 0.8f, 1f), EditorUtility.activePlayModeTint);
+                        Assert.Equal(new Color(0.8f, 0.8f, 0.8f, 1f), PlayModeTintResolver.activePlayModeTint);
+                        Assert.Contains(new Color(0.8f, 0.8f, 0.8f, 1f), tintEvents);
+
+                        EditorSession.IsPlaying = false;
+                        EditorApplication.Internal_PlayModeStateChanged(PlayModeStateChange.EnteredEditMode);
+                        Assert.Equal(Color.white, EditorUtility.activePlayModeTint);
+                        Assert.Equal(Color.white, tintEvents[tintEvents.Count - 1]);
+                    }
+                    finally
+                    {
+                        PlayModeTintResolver.activePlayModeTintChanged -= onTint;
+                    }
+
+                    // Pre-configured "Playmode tint" EditorPref is respected via PrefColor
+                    EditorPrefs.SetString("Playmode tint", "Playmode tint;0.5;0.25;0.75;1");
+                    EditorSession.IsPlaying = true;
+                    PlayModeTintResolver.ResetForTests();
+                    Assert.Equal(new Color(0.5f, 0.25f, 0.75f, 1f), EditorUtility.activePlayModeTint);
+                    Assert.Equal(new Color(0.5f, 0.25f, 0.75f, 1f), PlayModeTintResolver.activePlayModeTint);
+                }
+                finally
+                {
+                    if (hadTint) EditorPrefs.SetString("Playmode tint", oldTint);
+                    else EditorPrefs.DeleteKey("Playmode tint");
+                    PlayModeTintResolver.ResetForTests();
+                }
             }
             finally
             {
@@ -290,9 +341,15 @@ namespace UnityEngine.Tests
         {
             using var release = TestRelease.Pin(TestRelease.Measured);
 
-            // Internal_CreateGameObjectWithHideFlags creates a bare GO without Transform
+            // Internal_CreateGameObjectWithHideFlags creates a bare GO without Transform or scene
             var raw = EditorUtility.Internal_CreateGameObjectWithHideFlags("BareGo", HideFlags.DontSaveInEditor);
-            var withAwake = EditorUtility.CreateGameObjectWithHideFlags("AwakeGo", HideFlags.DontSaveInEditor, typeof(AwakeHideFlagsComponent));
+            var rawDestroy = EditorUtility.Internal_CreateGameObjectWithHideFlags("BareDestroyGo", HideFlags.None);
+            AwakeHideFlagsComponent.LastSeenGoFlags = HideFlags.None;
+            AwakeHideFlagsComponent.LastSeenTransformFlags = HideFlags.None;
+            AwakeHideFlagsComponent.LastSeenCompFlags = HideFlags.None;
+            AwakeHideFlagsComponent.LastSeenSceneValid = true;
+            var hdsGo = EditorUtility.CreateGameObjectWithHideFlags("AwakeHdsGo", HideFlags.HideAndDontSave, typeof(MeshFilter), typeof(AwakeHideFlagsComponent));
+            var hiGo = EditorUtility.CreateGameObjectWithHideFlags("AwakeHiGo", HideFlags.HideInInspector, typeof(MeshFilter));
             var g2 = new GameObject("Item2");
             var g10 = new GameObject("Item10");
             var hiddenGo = new GameObject("HiddenGo") { hideFlags = HideFlags.HideInInspector };
@@ -314,10 +371,33 @@ namespace UnityEngine.Tests
                 Assert.Equal(HideFlags.DontSaveInEditor, raw.hideFlags);
                 Assert.Empty(raw.GetComponents<Component>());
                 Assert.Null(raw.GetComponent<Transform>());
+                Assert.False(raw.scene.IsValid());
+                Assert.Null(GameObject.Find("BareGo"));
+
+                // Destroying a bare GO without ever adding Transform must not throw
+                Object.DestroyImmediate(rawDestroy);
+                Assert.True(rawDestroy == null);
+
                 Assert.NotNull(raw.AddComponent<Transform>());
                 Assert.NotNull(raw.GetComponent<Transform>());
+                Assert.Equal(HideFlags.DontSaveInEditor, raw.transform.hideFlags);
+                Assert.True(raw.scene.IsValid());
+                Assert.Same(raw, GameObject.Find("BareGo"));
 
-                Assert.Equal(HideFlags.DontSaveInEditor, AwakeHideFlagsComponent.LastSeenFlags);
+                // HideAndDontSave propagates to Transform + components before Awake and detaches from active scene
+                Assert.Equal(HideFlags.HideAndDontSave, AwakeHideFlagsComponent.LastSeenGoFlags);
+                Assert.Equal(HideFlags.HideAndDontSave, AwakeHideFlagsComponent.LastSeenTransformFlags);
+                Assert.Equal(HideFlags.HideAndDontSave, AwakeHideFlagsComponent.LastSeenCompFlags);
+                Assert.False(AwakeHideFlagsComponent.LastSeenSceneValid);
+                Assert.Equal(HideFlags.HideAndDontSave, hdsGo.transform.hideFlags);
+                Assert.Equal(HideFlags.HideAndDontSave, hdsGo.GetComponent<MeshFilter>().hideFlags);
+                Assert.False(hdsGo.scene.IsValid());
+
+                // HideInInspector propagates to Transform + components and stays in active scene
+                Assert.Equal(HideFlags.HideInInspector, hiGo.transform.hideFlags);
+                Assert.Equal(HideFlags.HideInInspector, hiGo.GetComponent<MeshFilter>().hideFlags);
+                Assert.True(EditorUtility.IsHiddenInInspector(hiGo.GetComponent<MeshFilter>()));
+                Assert.True(hiGo.scene.IsValid());
 
                 Assert.True(EditorUtility.NaturalCompareObjectNames(g2, g10) < 0);
                 Assert.True(EditorUtility.NaturalCompareObjectNames(g10, g2) > 0);
@@ -343,7 +423,11 @@ namespace UnityEngine.Tests
                 normalEd.hideInspector = true;
                 Assert.True(EditorUtility.IsHiddenInInspector(normalEd));
                 normalEd.hideInspector = false;
+                var so1 = hiddenEd.serializedObject;
+                hiddenEd.inspectorMode = InspectorMode.Normal;
+                Assert.Same(so1, hiddenEd.serializedObject);
                 hiddenEd.inspectorMode = InspectorMode.Debug;
+                Assert.NotSame(so1, hiddenEd.serializedObject);
                 Assert.False(EditorUtility.IsHiddenInInspector(hiddenEd));
 
                 // SceneView.GetDefaultParentObjectIfSet + GameObjectUtility helpers
@@ -396,7 +480,9 @@ namespace UnityEngine.Tests
                 if (normalEd != null) Object.DestroyImmediate(normalEd);
                 if (hiddenEd != null) Object.DestroyImmediate(hiddenEd);
                 Object.DestroyImmediate(raw);
-                Object.DestroyImmediate(withAwake);
+                if (rawDestroy != null) Object.DestroyImmediate(rawDestroy);
+                Object.DestroyImmediate(hdsGo);
+                Object.DestroyImmediate(hiGo);
                 Object.DestroyImmediate(g2);
                 Object.DestroyImmediate(g10);
                 Object.DestroyImmediate(hiddenGo);
@@ -443,6 +529,10 @@ namespace UnityEngine.Tests
             int svBefore = StubHits("UnityEditor.SceneView.GetDefaultParentObjectIfSet");
             Assert.Null(SceneView.GetDefaultParentObjectIfSet());
             Assert.True(StubHits("UnityEditor.SceneView.GetDefaultParentObjectIfSet") > svBefore);
+
+            int tintBefore = StubHits("UnityEditor.PlayModeTintResolver.activePlayModeTint");
+            Assert.Equal(default(Color), PlayModeTintResolver.activePlayModeTint);
+            Assert.True(StubHits("UnityEditor.PlayModeTintResolver.activePlayModeTint") > tintBefore);
         }
     }
 }

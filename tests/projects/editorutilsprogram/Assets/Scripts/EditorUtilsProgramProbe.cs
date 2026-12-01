@@ -24,8 +24,19 @@ public static class EditorUtilsProgramProbe
 
     sealed class AwakeFlagsRecorder : MonoBehaviour
     {
-        public static HideFlags LastAwakeFlags;
-        void Awake() => LastAwakeFlags = gameObject.hideFlags;
+        public static HideFlags LastAwakeGoFlags;
+        public static HideFlags LastAwakeTransformFlags;
+        public static HideFlags LastAwakeCompFlags;
+        public static bool LastAwakeSceneValid;
+        public static string LastAwakeSceneName;
+        void Awake()
+        {
+            LastAwakeGoFlags = gameObject.hideFlags;
+            LastAwakeTransformFlags = transform.hideFlags;
+            LastAwakeCompFlags = hideFlags;
+            LastAwakeSceneValid = gameObject.scene.IsValid();
+            LastAwakeSceneName = gameObject.scene.name;
+        }
     }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -473,8 +484,10 @@ public static class EditorUtilsProgramProbe
         Row("util.unloadUnused", CaptureLogs(() => EditorUtility.UnloadUnusedAssets()));
         Row("util.unloadUnusedIgnore", CaptureLogs(() => EditorUtility.UnloadUnusedAssetsIgnoreManagedReferences()));
 
-        // Internal_CreateGameObjectWithHideFlags
+        // Internal_CreateGameObjectWithHideFlags (bare GO lifecycle, root membership, Find, DestroyImmediate without Transform)
         var internalCreate = typeof(EditorUtility).GetMethod("Internal_CreateGameObjectWithHideFlags", k_AnyStatic);
+        var activeScene = SceneManager.GetActiveScene();
+        int rootsBeforeBare = activeScene.rootCount;
         var rawGo = (GameObject)internalCreate.Invoke(null, new object[] { "RawHideGo", HideFlags.DontSaveInEditor });
         try
         {
@@ -482,24 +495,66 @@ public static class EditorUtilsProgramProbe
             Row("util.internalCreateGo.flags", rawGo.hideFlags.ToString());
             Row("util.internalCreateGo.compCount", rawGo.GetComponents<Component>().Length);
             Row("util.internalCreateGo.hasTransformBefore", rawGo.GetComponent<Transform>() != null);
+            Row("util.internalCreateGo.sceneValidBefore", rawGo.scene.IsValid());
+            Row("util.internalCreateGo.inRootsBefore", activeScene.GetRootGameObjects().Contains(rawGo));
+            Row("util.internalCreateGo.rootDeltaBefore", activeScene.rootCount - rootsBeforeBare);
+            Row("util.internalCreateGo.findBefore", GameObject.Find("RawHideGo") != null);
             rawGo.AddComponent<Transform>();
             Row("util.internalCreateGo.hasTransformAfter", rawGo.GetComponent<Transform>() != null);
+            Row("util.internalCreateGo.transformFlagsAfter", rawGo.transform.hideFlags.ToString());
+            Row("util.internalCreateGo.sceneValidAfter", rawGo.scene.IsValid());
+            Row("util.internalCreateGo.inRootsAfter", activeScene.GetRootGameObjects().Contains(rawGo));
+            Row("util.internalCreateGo.findAfter", GameObject.Find("RawHideGo") == rawGo);
         }
         finally
         {
             Object.DestroyImmediate(rawGo);
         }
 
-        // CreateGameObjectWithHideFlags sets hideFlags before component Awake
-        AwakeFlagsRecorder.LastAwakeFlags = HideFlags.None;
-        var createdWithFlags = EditorUtility.CreateGameObjectWithHideFlags("AwakeFlagsGo", HideFlags.DontSaveInEditor, typeof(AwakeFlagsRecorder));
+        // DestroyImmediate on a bare GO without ever adding Transform
+        var rawDestroyGo = (GameObject)internalCreate.Invoke(null, new object[] { "RawDestroyGo", HideFlags.None });
+        Object.DestroyImmediate(rawDestroyGo);
+        Row("util.internalCreateGo.destroyWithoutTransform", rawDestroyGo == null);
+
+        // CreateGameObjectWithHideFlags: HideAndDontSave + HideInInspector propagation, scene detachment, and Awake visibility
+        AwakeFlagsRecorder.LastAwakeGoFlags = HideFlags.None;
+        AwakeFlagsRecorder.LastAwakeTransformFlags = HideFlags.None;
+        AwakeFlagsRecorder.LastAwakeCompFlags = HideFlags.None;
+        AwakeFlagsRecorder.LastAwakeSceneValid = true;
+        AwakeFlagsRecorder.LastAwakeSceneName = "unset";
+        var hdsGo = EditorUtility.CreateGameObjectWithHideFlags("AwakeHdsGo", HideFlags.HideAndDontSave, typeof(MeshFilter), typeof(AwakeFlagsRecorder));
         try
         {
-            Row("util.createGoHideFlags.seenInAwake", AwakeFlagsRecorder.LastAwakeFlags.ToString());
+            var hdsComp = hdsGo.GetComponent<MeshFilter>();
+            Row("util.createGoHideFlags.hds.awakeGo", AwakeFlagsRecorder.LastAwakeGoFlags.ToString());
+            Row("util.createGoHideFlags.hds.awakeTransform", AwakeFlagsRecorder.LastAwakeTransformFlags.ToString());
+            Row("util.createGoHideFlags.hds.awakeComp", AwakeFlagsRecorder.LastAwakeCompFlags.ToString());
+            Row("util.createGoHideFlags.hds.awakeSceneValid", AwakeFlagsRecorder.LastAwakeSceneValid);
+            Row("util.createGoHideFlags.hds.awakeSceneName", AwakeFlagsRecorder.LastAwakeSceneName);
+            Row("util.createGoHideFlags.hds.transformFlags", hdsGo.transform.hideFlags.ToString());
+            Row("util.createGoHideFlags.hds.compFlags", hdsComp.hideFlags.ToString());
+            Row("util.createGoHideFlags.hds.sceneValid", hdsGo.scene.IsValid());
+            Row("util.createGoHideFlags.hds.sceneName", hdsGo.scene.name);
+            Row("util.createGoHideFlags.hds.inActiveRoots", activeScene.GetRootGameObjects().Contains(hdsGo));
         }
         finally
         {
-            Object.DestroyImmediate(createdWithFlags);
+            Object.DestroyImmediate(hdsGo);
+        }
+
+        var hiGo = EditorUtility.CreateGameObjectWithHideFlags("AwakeHiGo", HideFlags.HideInInspector, typeof(MeshFilter));
+        try
+        {
+            var hiComp = hiGo.GetComponent<MeshFilter>();
+            var isHiddenObjMiLocal = typeof(EditorUtility).GetMethod("IsHiddenInInspector", k_AnyStatic, null, new[] { typeof(Object) }, null);
+            Row("util.createGoHideFlags.hi.transformFlags", hiGo.transform.hideFlags.ToString());
+            Row("util.createGoHideFlags.hi.compFlags", hiComp.hideFlags.ToString());
+            Row("util.createGoHideFlags.hi.compHidden", (bool)isHiddenObjMiLocal.Invoke(null, new object[] { hiComp }));
+            Row("util.createGoHideFlags.hi.sceneValid", hiGo.scene.IsValid());
+        }
+        finally
+        {
+            Object.DestroyImmediate(hiGo);
         }
 
         // NaturalCompareObjectNames (Unity dereferences both Object pointers natively without null check)
@@ -548,9 +603,13 @@ public static class EditorUtilsProgramProbe
             if (hadModeKey) EditorPrefs.SetInt("kAutoRefreshMode", oldModeVal); else EditorPrefs.DeleteKey("kAutoRefreshMode");
         }
 
-        // activePlayModeTint (Play mode; Edit mode is Color.white, unit-tested separately)
+        // activePlayModeTint & PlayModeTintResolver.activePlayModeTint (Play mode; Edit mode is Color.white, unit-tested separately)
         Color tint = EditorUtility.activePlayModeTint;
         Row("util.playModeTint.playMode", string.Format(CultureInfo.InvariantCulture, "{0:0.###},{1:0.###},{2:0.###},{3:0.###}", tint.r, tint.g, tint.b, tint.a));
+        var resolverType = s_EditorAsm.GetType("UnityEditor.PlayModeTintResolver");
+        var resolverProp = resolverType?.GetProperty("activePlayModeTint", k_AnyStatic);
+        Color resolverTint = resolverProp != null ? (Color)resolverProp.GetValue(null) : Color.clear;
+        Row("util.playModeTint.resolverMatch", resolverTint == tint);
 
         // SceneView.GetDefaultParentObjectIfSet (returns null when no default parent is set in batch mode)
         var getDefParentMi = typeof(SceneView).GetMethod("GetDefaultParentObjectIfSet", k_AnyStatic);
@@ -647,8 +706,15 @@ public static class EditorUtilsProgramProbe
             }
             if (inspModeProp != null && inspModeProp.CanWrite)
             {
+                var normalVal = Enum.ToObject(inspModeProp.PropertyType, 0); // InspectorMode.Normal
                 var debugVal = Enum.ToObject(inspModeProp.PropertyType, 1); // InspectorMode.Debug
+                var so1 = hiddenEd.serializedObject;
+                inspModeProp.SetValue(hiddenEd, normalVal);
+                var soSame = hiddenEd.serializedObject;
+                Row("util.hiddenEd.modeSameKeepsSo", ReferenceEquals(so1, soSame));
                 inspModeProp.SetValue(hiddenEd, debugVal);
+                var soDiff = hiddenEd.serializedObject;
+                Row("util.hiddenEd.modeChangeInvalidatesSo", !ReferenceEquals(so1, soDiff));
                 Row("util.hiddenEd.debugMode", (bool)isHiddenEdMi.Invoke(null, new object[] { hiddenEd }));
             }
         }

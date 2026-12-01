@@ -43,6 +43,8 @@ namespace Unbound.Runtime
                 t_Creating--;
             }
             c.m_GameObject = go;
+            if (!deserializing && go != null && go.HideFlagsNoThrow != HideFlags.None && Compat.EditorUtilsProgramMeasured)
+                c.SetHideFlagsQuietly(go.HideFlagsNoThrow);
             if (deserializing) t_Deserializing++;
             try { c.OnAttached(); }
             finally
@@ -104,6 +106,14 @@ namespace Unbound.Runtime
                 if (go.m_Transform == null)
                 {
                     var added = go.AddTransform(type);
+                    if (!go.m_IsPrefabAsset)
+                    {
+                        var targetScene = SceneRegistry.IsDetachedRootFlags(go.HideFlagsNoThrow)
+                            ? SceneRegistry.Detached
+                            : SceneRegistry.DefaultCreationScene();
+                        go.m_Scene = targetScene.Handle;
+                        SceneRegistry.AddRoot(go);
+                    }
                     beforeLifecycle?.Invoke(added);
                     return added;
                 }

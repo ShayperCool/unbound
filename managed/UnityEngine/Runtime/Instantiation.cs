@@ -550,8 +550,9 @@ namespace Unbound.Runtime
             if (!(obj is GameObject go)) return false;
             foreach (var c in go.m_Components)
                 if (c is Rigidbody2D || c is Collider2D) return true;
-            foreach (var child in go.m_Transform.m_Children)
-                if (HasPhysics2D(child.m_GameObject)) return true;
+            if (go.m_Transform != null)
+                foreach (var child in go.m_Transform.m_Children)
+                    if (HasPhysics2D(child.m_GameObject)) return true;
             return false;
         }
 
@@ -597,11 +598,12 @@ namespace Unbound.Runtime
         static void DestroyGameObject(GameObject root)
         {
             var all = new List<GameObject>();
-            Collect(root.m_Transform, all);
+            if (root.m_Transform != null) Collect(root.m_Transform, all);
+            else all.Add(root);
             if (root.activeInHierarchy)
             {
                 var active = new List<Component>();
-                if (Compat.DestroyPhasesMeasured) Lifecycle.CollectActivePostOrder(root.m_Transform, active, includeRoot: true);
+                if (Compat.DestroyPhasesMeasured && root.m_Transform != null) Lifecycle.CollectActivePostOrder(root.m_Transform, active, includeRoot: true);
                 else
                     foreach (var go in all)
                         if (go.activeInHierarchy)
@@ -613,7 +615,7 @@ namespace Unbound.Runtime
                 foreach (var c in go.m_Components.ToArray())
                     if (!c.m_Destroyed) Lifecycle.OnComponentDestroyed(c);
 
-            var parent = root.m_Transform.m_Parent;
+            var parent = root.m_Transform?.m_Parent;
             if (parent != null)
             {
                 parent.m_Children.Remove(root.m_Transform);
@@ -623,7 +625,7 @@ namespace Unbound.Runtime
                 // The notification can still see and move the removed wrappers. Each one has
                 // already lost its packed hierarchy, independently of the links it retains.
                 if (Compat.TransformHierarchyStorageMeasured)
-                    foreach (var go in all) go.m_Transform.ReleaseHierarchyStorage();
+                    foreach (var go in all) go.m_Transform?.ReleaseHierarchyStorage();
                 parent.OnHierarchyChanged();
                 Messaging.SendFast(parent.m_GameObject, "OnTransformChildrenChanged");
             }

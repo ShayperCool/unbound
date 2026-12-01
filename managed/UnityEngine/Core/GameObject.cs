@@ -63,9 +63,10 @@ namespace UnityEngine
             return go;
         }
 
-        /// <summary>Creates a GameObject with <paramref name="flags"/> set and no Transform yet,
-        /// matching <c>EditorUtility.Internal_CreateGameObjectWithHideFlags</c> in Unity 6000.0.71f1
-        /// (<c>tests/projects/editorutilsprogram</c>).</summary>
+        /// <summary>Creates a GameObject with <paramref name="flags"/> set and no Transform or
+        /// scene membership yet, matching <c>EditorUtility.Internal_CreateGameObjectWithHideFlags</c>
+        /// in Unity 6000.0.71f1 (<c>tests/projects/editorutilsprogram</c>). Scene ownership is
+        /// assigned when a <see cref="Transform"/> is attached.</summary>
         internal static GameObject CreateBareWithHideFlags(string name, HideFlags flags)
         {
             var go = new GameObject(name, bare: true);
@@ -76,10 +77,8 @@ namespace UnityEngine
                 go.m_IsPrefabAsset = true;
                 return go;
             }
-            go.m_Scene = SceneRegistry.DefaultCreationScene().Handle;
             if (Compat.GameObjectComponentMemoryMeasured)
                 go.m_ProfilerComponentCapacity = 1;
-            SceneRegistry.AddRoot(go);
             return go;
         }
 
@@ -625,7 +624,8 @@ namespace UnityEngine
         internal override void OnEngineDestroyRequested()
         {
             foreach (var component in m_Components) component.NotifyEngineDestroyRequested();
-            foreach (var child in m_Transform.m_Children) child.m_GameObject.NotifyEngineDestroyRequested();
+            if (m_Transform != null)
+                foreach (var child in m_Transform.m_Children) child.m_GameObject.NotifyEngineDestroyRequested();
         }
 
         internal override void OnEngineDestroy()

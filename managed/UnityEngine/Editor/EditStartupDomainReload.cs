@@ -63,6 +63,7 @@ namespace UnityEditor
             typeof(Lightmapping),
             typeof(SceneView),
             typeof(EditorWindow),
+            typeof(PlayModeTintResolver),
             typeof(EditorBuildSettings),
             typeof(EditorUserBuildSettings),
             typeof(EditorUtility),

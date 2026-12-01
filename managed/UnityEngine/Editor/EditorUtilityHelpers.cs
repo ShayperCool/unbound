@@ -7,14 +7,103 @@ using Object = UnityEngine.Object;
 namespace UnityEditor
 {
     /// <summary>
+    /// Resolves the active Play-mode UI tint from <see cref="PrefColor"/> <c>"Playmode tint"</c>
+    /// (default <c>(0.8, 0.8, 0.8, 1)</c> in Play mode, <see cref="Color.white"/> in Edit mode),
+    /// matching Unity 6000.0.71f1 (<c>tests/projects/editorutilsprogram</c>).
+    /// </summary>
+    [InitializeOnLoad]
+    internal static partial class PlayModeTintResolver
+    {
+        const string k_PlayModeTintPrefKey = "Playmode tint";
+        static PrefColor s_PlayModeTintPref = new PrefColor(k_PlayModeTintPrefKey, 0.8f, 0.8f, 0.8f, 1f);
+        static Color s_ActiveTint = Color.white;
+        static bool s_Subscribed;
+        static Action<Color> s_ActivePlayModeTintChanged;
+
+        static void EnsureSubscribed()
+        {
+            if (s_Subscribed || !Compat.EditorUtilsProgramMeasured) return;
+            s_Subscribed = true;
+            s_ActiveTint = ComputeTint();
+            EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+            EditorPrefs.onValueWasUpdated += OnEditorPrefChanged;
+        }
+
+        public static Color activePlayModeTint
+        {
+            get
+            {
+                if (!Compat.EditorUtilsProgramMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.PlayModeTintResolver.activePlayModeTint");
+                    return default;
+                }
+                EnsureSubscribed();
+                return s_ActiveTint;
+            }
+            private set
+            {
+                if (s_ActiveTint != value)
+                {
+                    s_ActiveTint = value;
+                    s_ActivePlayModeTintChanged?.Invoke(value);
+                }
+            }
+        }
+
+        public static event Action<Color> activePlayModeTintChanged
+        {
+            add
+            {
+                if (!Compat.EditorUtilsProgramMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.PlayModeTintResolver.activePlayModeTintChanged");
+                    return;
+                }
+                EnsureSubscribed();
+                s_ActivePlayModeTintChanged += value;
+            }
+            remove
+            {
+                if (!Compat.EditorUtilsProgramMeasured) return;
+                s_ActivePlayModeTintChanged -= value;
+            }
+        }
+
+        static void OnPlayModeStateChanged(PlayModeStateChange state)
+        {
+            Color newTint = state switch
+            {
+                PlayModeStateChange.ExitingEditMode => s_PlayModeTintPref.Color,
+                PlayModeStateChange.EnteredPlayMode => s_PlayModeTintPref.Color,
+                _ => Color.white,
+            };
+            activePlayModeTint = newTint;
+        }
+
+        static void OnEditorPrefChanged(string key)
+        {
+            if (key == k_PlayModeTintPrefKey)
+                activePlayModeTint = ComputeTint();
+        }
+
+        static Color ComputeTint() =>
+            EditorApplication.isPlayingOrWillChangePlaymode ? s_PlayModeTintPref.Color : Color.white;
+
+        internal static void ResetForTests()
+        {
+            s_PlayModeTintPref = new PrefColor(k_PlayModeTintPrefKey, 0.8f, 0.8f, 0.8f, 1f);
+            s_ActiveTint = ComputeTint();
+        }
+    }
+
+    /// <summary>
     /// Additional <see cref="EditorUtility"/> helpers measured on Unity 6000.0.71f1
     /// (<c>tests/projects/editorutilsprogram</c>): asset/prefab wrappers, inspector visibility,
     /// batch-mode auto-refresh state, and active play-mode tint.
     /// </summary>
     public partial class EditorUtility
     {
-        static readonly Color s_DefaultPlayModeTint = new Color(0.8f, 0.8f, 0.8f, 1f);
-
         public static Color activePlayModeTint
         {
             get
@@ -24,7 +113,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.EditorUtility.activePlayModeTint");
                     return default;
                 }
-                return EditorApplication.isPlayingOrWillChangePlaymode ? s_DefaultPlayModeTint : Color.white;
+                return PlayModeTintResolver.activePlayModeTint;
             }
         }
 
