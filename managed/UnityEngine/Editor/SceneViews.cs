@@ -8,8 +8,8 @@ namespace UnityEditor
     /// <summary>A window with a search field (Scene, Hierarchy, Project).</summary>
     public partial class SearchableEditorWindow : EditorWindow
     {
-        [Unbound.EditorFaithful("no Editor search windows are shown in this host; SceneView overrides OnEnable to set defaults")]
-        public virtual void OnEnable() { }
+        [global::Unbound.Stub]
+        public virtual void OnEnable() => Stubs.NotImplemented("UnityEditor.SearchableEditorWindow.OnEnable");
     }
 
     /// <summary>
@@ -28,9 +28,9 @@ namespace UnityEditor
                 depthBufferBits = 32;
         }
 
+        [Unbound.ImplementedIn("6000.0")]
         public override void OnEnable()
         {
-            base.OnEnable();
             if (!Compat.DefaultConstructorStateMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.SceneView.OnEnable");
@@ -94,6 +94,7 @@ namespace UnityEditor
                 autoRepaintOnSceneChange = true;
         }
 
+        [Unbound.ImplementedIn("6000.0")]
         public void OnEnable()
         {
             if (!Compat.DefaultConstructorStateMeasured)

@@ -66,7 +66,8 @@ namespace UnityEngine.Tests
                 Assert.Equal("Custom Title", titled.text);
                 Assert.Null(titled.image);
 
-                // Mutating one returned GUIContent does not pollute subsequent calls or EditorGUIUtility's cache.
+                // Intentional Unbound defensive isolation: returning a fresh GUIContent avoids caller
+                // mutations of window.titleContent polluting EditorGUIUtility's shared TrTextContent cache.
                 titled.text = "Mutated";
                 Assert.Equal("Custom Title", EditorWindow.GetLocalizedTitleContentFromType(typeof(TitleOnlyWindow)).text);
 
@@ -192,7 +193,10 @@ namespace UnityEngine.Tests
             Unbound.Runtime.Stubs.Forget("UnityEditor.GameView.OnEnable");
             Unbound.Runtime.Stubs.Forget("UnityEditor.InspectorWindow.OnEnable");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.OnEnable");
-            Unbound.Runtime.Stubs.Forget("UnityEditor.EditorGUIUtility.LoadIcon");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.PropertyEditor.OnEnable");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SearchableEditorWindow.OnEnable");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.EditorWindow.GetLocalizedTitleContent");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.EditorWindow.GetLocalizedTitleContentFromType");
             var prevHandler = Debug.unityLogger.logHandler;
             var capture = new CapturingLogHandler();
             Debug.unityLogger.logHandler = capture;
@@ -200,12 +204,17 @@ namespace UnityEngine.Tests
             GameView game = null;
             InspectorWindow inspector = null;
             SceneView scene = null;
+            PropertyEditor propEditor = null;
+            SearchableEditorWindow searchable = null;
+            ConsoleWindow openedConsole = null;
             try
             {
                 console = ScriptableObject.CreateInstance<ConsoleWindow>();
                 game = ScriptableObject.CreateInstance<GameView>();
                 inspector = ScriptableObject.CreateInstance<InspectorWindow>();
                 scene = ScriptableObject.CreateInstance<SceneView>();
+                propEditor = ScriptableObject.CreateInstance<PropertyEditor>();
+                searchable = ScriptableObject.CreateInstance<SearchableEditorWindow>();
 
                 Assert.Equal(new Rect(100f, 100f, 400f, 300f), console.position);
                 Assert.Equal("", console.titleContent.text);
@@ -229,18 +238,29 @@ namespace UnityEngine.Tests
                 Assert.False(scene.wantsMouseMove);
                 Assert.False(scene.wantsMouseEnterLeaveWindow);
 
-                // Calling GetLocalizedTitleContentFromType on an icon-bearing type still surfaces LoadIcon's stub notice.
-                _ = EditorWindow.GetLocalizedTitleContentFromType(typeof(ExplicitIconWindow));
+                // Non-icon GetLocalizedTitleContent* calls return default and emit stub notices on unmeasured families.
+                Assert.Null(console.GetLocalizedTitleContent());
+                Assert.Null(EditorWindow.GetLocalizedTitleContentFromType(typeof(TitleOnlyWindow)));
+
+                // EditorWindow.Create retains prior type.Name fallback on unmeasured families.
+                openedConsole = EditorWindow.GetWindow<ConsoleWindow>();
+                Assert.Equal(nameof(ConsoleWindow), openedConsole.titleContent.text);
 
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.ConsoleWindow.OnEnable", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GameView.OnEnable", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.InspectorWindow.OnEnable", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.OnEnable", StringComparison.Ordinal));
-                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.EditorGUIUtility.LoadIcon", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.PropertyEditor.OnEnable", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SearchableEditorWindow.OnEnable", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.EditorWindow.GetLocalizedTitleContent", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.EditorWindow.GetLocalizedTitleContentFromType", StringComparison.Ordinal));
             }
             finally
             {
                 Debug.unityLogger.logHandler = prevHandler;
+                if (openedConsole != null) openedConsole.Close();
+                if (searchable != null) Object.DestroyImmediate(searchable);
+                if (propEditor != null) Object.DestroyImmediate(propEditor);
                 if (scene != null) Object.DestroyImmediate(scene);
                 if (inspector != null) Object.DestroyImmediate(inspector);
                 if (game != null) Object.DestroyImmediate(game);

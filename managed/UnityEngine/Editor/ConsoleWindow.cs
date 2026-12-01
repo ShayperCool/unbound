@@ -128,6 +128,7 @@ namespace UnityEditor
                 position = new Rect(200f, 200f, 800f, 400f);
         }
 
+        [Unbound.ImplementedIn("6000.0")]
         internal void OnEnable()
         {
             if (!Compat.DefaultConstructorStateMeasured)
