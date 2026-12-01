@@ -235,8 +235,8 @@ namespace Unbound.Runtime
                 if (dependent?.Guid == null || string.Equals(dependent.Guid, written.Guid, StringComparison.OrdinalIgnoreCase)) continue;
                 if (dependent.MainObject is not GameObject root || root == null) continue;
                 if (dependent.Path == null || !dependent.Path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) continue;
-                if (PrefabContents.HasOpen(dependent)) continue;
                 if (!ChainOf(dependent.Guid).Contains(written.Guid)) continue;
+                if (!CanReloadFromDisk(dependent, written, ChainOf)) continue;
                 if (PrefabInstances.InstancesOf(dependent.Guid).Count == 0) continue;
                 var filePath = FilePathOf(dependent.Guid);
                 if (filePath == null || !File.Exists(filePath)) continue;

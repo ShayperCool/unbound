@@ -302,6 +302,27 @@ namespace Unbound.Runtime
 
             var keptGos = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
             var duplicateClones = new List<GameObject>();
+            var reorderedParents = new List<(GameObject Go, GameObject SourceGo)>();
+            var reorderedSeen = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+            void MarkReordered(GameObject go, GameObject sourceGo)
+            {
+                if (reorderedSeen.Add(go)) reorderedParents.Add((go, sourceGo));
+            }
+            static void ReparentInInstance(GameObject existing, Transform newParent, bool isAsset)
+            {
+                var childTr = existing.transform;
+                var oldParent = childTr.m_Parent;
+                if (ReferenceEquals(oldParent, newParent)) return;
+                bool wasActive = !isAsset && existing.ActiveInHierarchyNoThrow;
+                childTr.SetParentRaw(newParent);
+                if (isAsset) return;
+                PhysicsWorld.ArticulationHierarchyChanged(childTr, oldParent);
+                CanvasSystem.ReleaseDepths(childTr);
+                UnityEngine.Rendering.SortingGroup.ParentChanged(childTr, newParent);
+                bool isActive = existing.ActiveInHierarchyNoThrow;
+                if (wasActive != isActive)
+                    Lifecycle.OnHierarchyActiveChanged(existing, isActive);
+            }
             void SyncInstance(GameObject go, GameObject sourceGo)
             {
                 if (!keptGos.Add(go)) return;
@@ -329,8 +350,8 @@ namespace Unbound.Runtime
                         var childTr = existing.transform;
                         if (!ReferenceEquals(childTr.m_Parent, go.transform))
                         {
-                            childTr.SetParentRaw(go.transform);
-                            childTr.SetSiblingIndex(i);
+                            ReparentInInstance(existing, go.transform, go.m_IsPrefabAsset);
+                            MarkReordered(go, sourceGo);
                         }
                         SyncInstance(existing, sourceChild);
                         continue;
@@ -343,8 +364,11 @@ namespace Unbound.Runtime
                             {
                                 if (existingBySource.ContainsKey(srcDesc))
                                 {
-                                    // Mark throwaway duplicate's non-Transform components destroyed before
-                                    // Activate so Awake/OnEnable never fire on it while new children still activate.
+                                    // Mark throwaway duplicate inactive and its non-Transform components destroyed
+                                    // before Activate so Awake/OnEnable never fire on it or its cloned descendants;
+                                    // SyncInstance moves any new descendants onto existing via ReparentInInstance
+                                    // (which activates them iff existing is activeInHierarchy) and Pass 3 fixes order.
+                                    clonedDesc.m_IsActive = false;
                                     foreach (var c in clonedDesc.m_Components)
                                         if (c != null && c is not Transform) c.MarkDestroyed();
                                     duplicateClones.Add(clonedDesc);
@@ -354,6 +378,7 @@ namespace Unbound.Runtime
                             }
                     });
                     clone.transform.SetSiblingIndex(i);
+                    MarkReordered(go, sourceGo);
                     SyncInstance(clone, sourceChild);
                 }
             }
@@ -374,6 +399,38 @@ namespace Unbound.Runtime
                 if (o is GameObject go && go != null && !go.m_Destroyed && !keptGos.Contains(go)
                     && PrefabLinks.Source(go) is not GameObject)
                     Object.DestroyImmediate(go);
+            // Reconcile linked-child sibling order on parents that gained reparented/cloned children
+            // now that duplicate clones and removed GameObjects are gone (preserving unlinked user children).
+            foreach (var (go, sourceGo) in reorderedParents)
+            {
+                if (go == null || go.m_Destroyed || sourceGo == null || sourceGo.m_Destroyed) continue;
+                var children = go.transform.m_Children;
+                var desired = new List<Transform>();
+                var desiredSet = new HashSet<Transform>(ReferenceEqualityComparer.Instance);
+                foreach (var sc in sourceGo.transform.m_Children)
+                    if (existingBySource.TryGetValue(sc.m_GameObject, out var inst)
+                        && inst != null && !inst.m_Destroyed && ReferenceEquals(inst.transform.m_Parent, go.transform)
+                        && desiredSet.Add(inst.transform))
+                        desired.Add(inst.transform);
+                if (desired.Count <= 1) continue;
+                int next = 0;
+                bool changed = false;
+                for (int idx = 0; idx < children.Count && next < desired.Count; idx++)
+                {
+                    if (!desiredSet.Contains(children[idx])) continue;
+                    if (!ReferenceEquals(children[idx], desired[next]))
+                    {
+                        children[idx] = desired[next];
+                        changed = true;
+                    }
+                    next++;
+                }
+                if (changed)
+                {
+                    Messaging.SendFast(go, "OnTransformChildrenChanged");
+                    go.transform.OnHierarchyChanged();
+                }
+            }
 
             var locations = new AssetDatabaseRuntime.Locations();
             var counterparts = new Dictionary<(string, long), Object>();

@@ -29,6 +29,17 @@ namespace UnityEngine.Tests
         void OnValidate() => validateCount++;
     }
 
+    [ExecuteAlways]
+    public class PrefabMergeLifecycleSpy : MonoBehaviour
+    {
+        public static readonly List<int> AwakeGameObjectIds = new List<int>();
+        [NonSerialized] internal int enableCount;
+        [NonSerialized] internal int disableCount;
+        void Awake() => AwakeGameObjectIds.Add(gameObject.GetInstanceID());
+        void OnEnable() => enableCount++;
+        void OnDisable() => disableCount++;
+    }
+
     /// <summary>
     /// Prefab writes as the Unity 6000.0.71f1 Editor does them (tests/projects/scenesave
     /// prefab-writes, prefab-api): overrides applied to the prefab's file and merged into every
@@ -2351,8 +2362,10 @@ namespace UnityEngine.Tests
             long trFid = PrefabAssets.IdOf(depFile, depRoot.transform);
             long holderFid = PrefabAssets.IdOf(depFile, depRoot.GetComponent<PrefabTestHolder>());
 
-            // Add existing AudioSource (non-Writable engine component) and A(0)->MoveX, B(1) hierarchy.
+            // Add existing AudioSource (non-Writable engine component), OffMeshLink (ReadSerialized without CopyFrom),
+            // and A(0)->MoveX, B(1) hierarchy.
             AudioSource depAudio;
+            UnityEngine.AI.OffMeshLink depLink;
             GameObject depA, depB, depMoveX;
             using (ObjectRegistry.AsAssets())
             {
@@ -2363,6 +2376,10 @@ namespace UnityEngine.Tests
                 depAudio.m_Loop = false;
                 depAudio.m_Enabled = false;
                 depRoot.m_Components.Add(depAudio);
+
+                depLink = (UnityEngine.AI.OffMeshLink)ComponentFactory.Create(typeof(UnityEngine.AI.OffMeshLink), depRoot, deserializing: true);
+                depLink.IsPersistentAsset = true;
+                depRoot.m_Components.Add(depLink);
 
                 depA = new GameObject("A", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
                 var trA = (Transform)ComponentFactory.Create(typeof(Transform), depA, deserializing: true);
@@ -2383,6 +2400,7 @@ namespace UnityEngine.Tests
                 trB.SetParentRaw(depRoot.transform);
             }
             depFile.Objects[8001] = depAudio;
+            depFile.Objects[8011] = depLink;
             depFile.Objects[8002] = depA; depFile.Objects[8003] = depA.transform;
             depFile.Objects[8004] = depMoveX; depFile.Objects[8005] = depMoveX.transform;
             depFile.Objects[8006] = depB; depFile.Objects[8007] = depB.transform;
@@ -2407,6 +2425,10 @@ namespace UnityEngine.Tests
                 fAudio.IsPersistentAsset = true;
                 fAudio.m_Pitch = 1.25f; fAudio.m_Volume = 0.4f; fAudio.m_Loop = true; fAudio.m_Enabled = true;
                 fRoot.m_Components.Add(fAudio);
+
+                var fLink = (UnityEngine.AI.OffMeshLink)ComponentFactory.Create(typeof(UnityEngine.AI.OffMeshLink), fRoot, deserializing: true);
+                fLink.IsPersistentAsset = true;
+                fRoot.m_Components.Add(fLink);
 
                 var fA = new GameObject("A", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
                 var fTrA = (Transform)ComponentFactory.Create(typeof(Transform), fA, deserializing: true);
@@ -2439,20 +2461,23 @@ namespace UnityEngine.Tests
                 fresh.Objects[trFid] = fTr;
                 fresh.Objects[holderFid] = fHolder;
                 fresh.Objects[8001] = fAudio;
+                fresh.Objects[8011] = fLink;
                 fresh.Objects[8002] = fA; fresh.Objects[8003] = fTrA;
                 fresh.Objects[8004] = fMoveX; fresh.Objects[8005] = fTrX;
                 fresh.Objects[8006] = fB; fresh.Objects[8007] = fTrB;
                 fresh.Objects[8008] = fSfx; fresh.Objects[8009] = fTrSfx; fresh.Objects[8010] = fSfxAudio;
             }
 
+            List<string> warnings;
             try
             {
-                Assert.True(PrefabAssets.ApplyReloadedFile(depFile, fresh));
+                warnings = CaptureWarnings(() => Assert.True(PrefabAssets.ApplyReloadedFile(depFile, fresh)));
             }
             finally
             {
                 Object.DestroyImmediate(fRoot, true);
             }
+            Assert.Contains(warnings, w => w.Contains("OffMeshLink has no CopyFrom override"));
 
             // Kept AudioSource reverted all fields + enabled while preserving InstanceID.
             Assert.Equal(audioId, depAudio.GetInstanceID());
@@ -2559,13 +2584,15 @@ namespace UnityEngine.Tests
             Assert.True(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
         }
 
-        /// <summary>R2 finding #3 regression: PrefabInstances.Merge reparents existing linked scene
-        /// instance children in source pre-order without duplicating them or losing their InstanceID
-        /// or overrides, both for sibling-to-sibling moves (A(0)->B(1)) and moves into a newly added
-        /// parent while the old parent is destroyed.</summary>
+        /// <summary>R2 #3, R3 #4, R4 #1 &amp; #2 regressions: PrefabInstances.Merge reparents existing
+        /// linked scene instance children in source pre-order without duplicating them or firing Awake
+        /// on throwaway duplicate clones, preserves InstanceID, overrides, and sibling order across
+        /// new/shrunk containers, and runs activeInHierarchy lifecycle callbacks when crossing active
+        /// and inactive parents.</summary>
         [Fact]
         public void MergeReparentsExistingSceneInstanceChildWithoutDuplicating()
         {
+            PrefabMergeLifecycleSpy.AwakeGameObjectIds.Clear();
             GameObject holderA, moveX, holderB;
             PrefabTestHolder moveXHolder;
             using (ObjectRegistry.AsAssets())
@@ -2574,6 +2601,8 @@ namespace UnityEngine.Tests
                 moveX = AssetObject("MoveX", holderA.transform, 310);
                 moveXHolder = (PrefabTestHolder)AssetComponent(moveX, typeof(PrefabTestHolder), 312);
                 moveXHolder.count = 10;
+                var moveXSpy = (PrefabMergeLifecycleSpy)AssetComponent(moveX, typeof(PrefabMergeLifecycleSpy), 313);
+                moveXSpy.m_Enabled = true;
                 holderB = AssetObject("HolderB", m_Asset.transform, 320);
             }
             Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
@@ -2582,10 +2611,16 @@ namespace UnityEngine.Tests
             var data = PrefabLinks.Of(inst).Instance;
             var instMoveX = inst.transform.Find("HolderA/MoveX").gameObject;
             int instMoveXId = instMoveX.GetInstanceID();
+            var spy = instMoveX.GetComponent<PrefabMergeLifecycleSpy>();
             instMoveX.GetComponent<PrefabTestHolder>().count = 88;
             PrefabUtility.RecordPrefabInstancePropertyModifications(instMoveX.GetComponent<PrefabTestHolder>());
+            PrefabMergeLifecycleSpy.AwakeGameObjectIds.Clear();
 
-            // Move 1: HolderA(0)/MoveX -> HolderB(1)/MoveX
+            // Move 1: HolderA(0)/MoveX -> HolderB(1)/MoveX (inactive HolderB triggers OnDisable; back triggers OnEnable)
+            var instHolderB = inst.transform.Find("HolderB").gameObject;
+            instHolderB.SetActive(false);
+            int disablesBefore = spy.disableCount;
+            int enablesBefore = spy.enableCount;
             var snapshot1 = PrefabInstances.Capture(data, new ValueReferences());
             moveX.transform.SetParentRaw(holderB.transform);
             PrefabInstances.Merge(data, snapshot1);
@@ -2596,8 +2631,11 @@ namespace UnityEngine.Tests
             Assert.Equal(instMoveXId, moved1.GetInstanceID());
             Assert.Equal(88, moved1.GetComponent<PrefabTestHolder>().count);
             Assert.Equal(1, CountNamed(inst.transform, "MoveX"));
+            Assert.False(moved1.activeInHierarchy);
+            Assert.Equal(disablesBefore + 1, spy.disableCount);
 
-            // Move 2: move MoveX into a newly added HolderC while destroying old parent HolderB
+            // Move 2: move MoveX into a newly added active HolderC while destroying old parent HolderB
+            // (must reactivate instMoveX via OnEnable and must NOT invoke Awake on throwaway duplicate clone).
             var snapshot2 = PrefabInstances.Capture(data, new ValueReferences());
             GameObject holderC;
             using (ObjectRegistry.AsAssets())
@@ -2614,6 +2652,53 @@ namespace UnityEngine.Tests
             Assert.Equal(instMoveXId, moved2.GetInstanceID());
             Assert.Equal(88, moved2.GetComponent<PrefabTestHolder>().count);
             Assert.Equal(1, CountNamed(inst.transform, "MoveX"));
+            Assert.True(moved2.activeInHierarchy);
+            Assert.Equal(enablesBefore + 1, spy.enableCount);
+            Assert.Empty(PrefabMergeLifecycleSpy.AwakeGameObjectIds);
+
+            // Move 3 (R4 #1): new container HolderD with [Move1(0), NewMid(1), Move2(2)] where Move1/Move2
+            // are existing linked children, AND existing container HolderE with [OldChild(0), KeptChild(1)]
+            // where OldChild is deleted and Move1 moves after KeptChild -> exact sibling order preserved.
+            GameObject move1, move2, holderE, oldChild, keptChild;
+            using (ObjectRegistry.AsAssets())
+            {
+                move1 = AssetObject("Move1", m_Asset.transform, 340);
+                move2 = AssetObject("Move2", m_Asset.transform, 342);
+                holderE = AssetObject("HolderE", m_Asset.transform, 344);
+                oldChild = AssetObject("OldChild", holderE.transform, 346);
+                keptChild = AssetObject("KeptChild", holderE.transform, 348);
+            }
+            Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
+            int instMove1Id = inst.transform.Find("Move1").gameObject.GetInstanceID();
+            int instMove2Id = inst.transform.Find("Move2").gameObject.GetInstanceID();
+
+            using (ObjectRegistry.AsAssets())
+            {
+                var holderD = AssetObject("HolderD", m_Asset.transform, 350);
+                move1.transform.SetParentRaw(holderD.transform);
+                AssetObject("NewMid", holderD.transform, 352);
+                move2.transform.SetParentRaw(holderD.transform);
+            }
+            Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
+            var instHolderD = inst.transform.Find("HolderD");
+            Assert.NotNull(instHolderD);
+            Assert.Equal(3, instHolderD.childCount);
+            Assert.Equal(new[] { "Move1", "NewMid", "Move2" },
+                new[] { instHolderD.GetChild(0).name, instHolderD.GetChild(1).name, instHolderD.GetChild(2).name });
+            Assert.Equal(instMove1Id, instHolderD.GetChild(0).gameObject.GetInstanceID());
+            Assert.Equal(instMove2Id, instHolderD.GetChild(2).gameObject.GetInstanceID());
+
+            m_File.Objects.Remove(346);
+            m_File.Objects.Remove(347);
+            Object.DestroyImmediate(oldChild, true);
+            move1.transform.SetParentRaw(holderE.transform);
+            Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
+            var instHolderE = inst.transform.Find("HolderE");
+            Assert.NotNull(instHolderE);
+            Assert.Equal(2, instHolderE.childCount);
+            Assert.Equal(new[] { "KeptChild", "Move1" },
+                new[] { instHolderE.GetChild(0).name, instHolderE.GetChild(1).name });
+            Assert.Equal(instMove1Id, instHolderE.GetChild(1).gameObject.GetInstanceID());
 
             static int CountNamed(Transform t, string name)
             {
