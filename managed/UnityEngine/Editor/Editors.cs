@@ -87,18 +87,18 @@ namespace UnityEditor
         {
             if (m_SerializedObject == null)
             {
-                var t = m_Targets;
-                if (t == null || t.Length == 0)
-                    m_SerializedObject = SerializedObject.CreateEmpty(m_Context);
-                else if (Array.TrueForAll(t, o => o != null))
-                    m_SerializedObject = new SerializedObject(t, m_Context);
-                else
-                    return null;
                 try
                 {
+                    var t = m_Targets;
+                    if (t == null || t.Length == 0)
+                        m_SerializedObject = SerializedObject.CreateEmpty(m_Context);
+                    else if (Array.TrueForAll(t, o => o != null))
+                        m_SerializedObject = new SerializedObject(t, m_Context);
+                    else
+                        return null;
                     PostSerializedObjectCreation();
                 }
-                catch
+                catch (ArgumentException)
                 {
                     m_SerializedObject = null;
                     throw;
@@ -118,9 +118,13 @@ namespace UnityEditor
         /// <summary>Drops the editor's changes: the base class only has none left.</summary>
         public virtual void DiscardChanges() => hasUnsavedChanges = false;
 
-        public void Initialize(Object[] targets)
+        [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]
+        public void Initialize(Object[] targets) =>
+            throw new InvalidOperationException("You shouldn't call Initialize for Editors");
+
+        internal void InternalSetTargets(Object[] t)
         {
-            m_Targets = targets;
+            m_Targets = t;
             m_SerializedObject = null;
         }
 
@@ -150,7 +154,7 @@ namespace UnityEditor
         /// <summary>Keeps the previous editor when it inspects the same objects with the same class.</summary>
         public static void CreateCachedEditorWithContext(Object[] targetObjects, Object context, Type editorType, ref Editor previousEditor)
         {
-            if (previousEditor != null && previousEditor.m_Targets != null && previousEditor.m_Targets.SequenceEqual(targetObjects) && previousEditor.m_Context == context
+            if (previousEditor != null && previousEditor.m_Targets != null && targetObjects != null && previousEditor.m_Targets.SequenceEqual(targetObjects) && previousEditor.m_Context == context
                 && (editorType == null || previousEditor.GetType() == editorType))
                 return;
             if (previousEditor != null) DestroyImmediate(previousEditor);
@@ -320,6 +324,9 @@ namespace UnityEditor
 
         [Unbound.EditorFaithful("the built-in inspector only prepares its drawing (previews, header), which no window does")]
         public void OnEnable() { }
+
+        [Unbound.EditorFaithful("header drawing properties only; no inspector window draws them")]
+        internal override void PostSerializedObjectCreation() { }
 
         internal void OnDisable() { }
     }

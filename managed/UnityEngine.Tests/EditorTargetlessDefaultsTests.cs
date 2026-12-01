@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
 using UnityEditor;
 using UnityEditor.AssetImporters;
+using UnityEditor.UIElements;
 using UnityEngine;
+using UnityEngine.UIElements;
 using Xunit;
 using Object = UnityEngine.Object;
 
@@ -9,47 +12,68 @@ namespace UnityEngine.Tests
 {
     public class EditorTargetlessDefaultsTests
     {
-        [Fact]
-        public void TargetlessEditorsMatchUnityDefaultTargetTargetsAndSerializedObject()
+        sealed class CapturingLogHandler : ILogHandler
         {
-            var types = new[]
-            {
-                typeof(Editor),
-                typeof(GameObjectInspector),
-                typeof(GenericInspector),
-                typeof(MaterialEditor),
-                typeof(TransformInspector),
-                typeof(ScriptedImporterEditor),
-            };
+            public readonly List<(LogType Type, string Message)> Logs = new();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Logs.Add((logType, string.Format(format, args)));
+            public void LogException(Exception exception, Object context) =>
+                Logs.Add((LogType.Exception, exception.ToString()));
+        }
 
-            foreach (var type in types)
+        [Fact]
+        public void TargetlessEditorsMatchUnityDefaultTargetTargetsAndSerializedObjectWithoutStubWarnings()
+        {
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            try
             {
-                var editor = (Editor)ScriptableObject.CreateInstance(type);
-                try
+                var types = new[]
                 {
-                    Assert.Null(editor.targets);
-                    Assert.Throws<NullReferenceException>(() => _ = editor.target);
-                    Assert.Throws<InvalidOperationException>(() => editor.target = null);
+                    typeof(Editor),
+                    typeof(GameObjectInspector),
+                    typeof(GenericInspector),
+                    typeof(MaterialEditor),
+                    typeof(TransformInspector),
+                    typeof(ScriptedImporterEditor),
+                };
 
-                    var so = editor.serializedObject;
-                    Assert.NotNull(so);
-                    Assert.Null(so.targetObject);
-                    Assert.Empty(so.targetObjects);
-                    Assert.Null(so.context);
-                    Assert.False(so.forceChildVisibility);
-                    Assert.False(so.hasModifiedProperties);
-                    Assert.False(so.isEditingMultipleObjects);
-                    Assert.Equal(64, so.maxArraySizeForMultiEditing);
-                    Assert.False(so.isValid);
-                    // Subsequent update on an empty SerializedObject stays safe and empty.
-                    so.Update();
-                    Assert.Null(so.targetObject);
-                    Assert.Empty(so.targetObjects);
-                }
-                finally
+                foreach (var type in types)
                 {
-                    Object.DestroyImmediate(editor);
+                    var editor = (Editor)ScriptableObject.CreateInstance(type);
+                    try
+                    {
+                        Assert.Null(editor.targets);
+                        Assert.Throws<NullReferenceException>(() => _ = editor.target);
+                        Assert.Throws<InvalidOperationException>(() => editor.target = null);
+
+                        var so = editor.serializedObject;
+                        Assert.NotNull(so);
+                        Assert.Null(so.targetObject);
+                        Assert.Empty(so.targetObjects);
+                        Assert.Null(so.context);
+                        Assert.False(so.forceChildVisibility);
+                        Assert.False(so.hasModifiedProperties);
+                        Assert.False(so.isEditingMultipleObjects);
+                        Assert.Equal(64, so.maxArraySizeForMultiEditing);
+                        Assert.False(so.isValid);
+                        so.Update();
+                        Assert.Null(so.targetObject);
+                        Assert.Empty(so.targetObjects);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(editor);
+                    }
                 }
+
+                // Zero Unbound stub warnings should be emitted when creating serializedObject for built-in inspectors.
+                Assert.DoesNotContain(capture.Logs, entry => entry.Message.Contains("Unbound:", StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
             }
         }
 
@@ -59,6 +83,7 @@ namespace UnityEngine.Tests
             using var pin = TestRelease.Pin(TestRelease.Measured);
             var matEditor = ScriptableObject.CreateInstance<MaterialEditor>();
             var texInspector = (TextureImporterInspector)ScriptableObject.CreateInstance(typeof(TextureImporterInspector));
+            var emptyTexInspector = (TextureImporterInspector)ScriptableObject.CreateInstance(typeof(TextureImporterInspector));
             try
             {
                 Assert.Throws<NullReferenceException>(() => _ = matEditor.isVisible);
@@ -66,25 +91,36 @@ namespace UnityEngine.Tests
                 Assert.Null(texInspector.targets);
                 Assert.Throws<NullReferenceException>(() => _ = texInspector.target);
                 Assert.Throws<NullReferenceException>(() => _ = texInspector.serializedObject);
-                // Exception in PostSerializedObjectCreation leaves m_SerializedObject unset so repeat access still throws.
-                Assert.Throws<NullReferenceException>(() => _ = texInspector.serializedObject);
+                // Matches Unity 6000.0 Editor.cs:704-722: only ArgumentException clears m_SerializedObject.
+                Assert.NotNull(texInspector.serializedObject);
+
+                // Empty targets also fails PostSerializedObjectCreation (TextureImporterInspector.cs:679).
+                emptyTexInspector.InternalSetTargets(Array.Empty<Object>());
+                Assert.Throws<NullReferenceException>(() => _ = emptyTexInspector.serializedObject);
             }
             finally
             {
                 Object.DestroyImmediate(matEditor);
                 Object.DestroyImmediate(texInspector);
+                Object.DestroyImmediate(emptyTexInspector);
             }
         }
 
         [Fact]
-        public void CreateEditorAndInitializeProvideLiveTargetsAndDefaultMaxArraySize64()
+        public void CreateEditorInitializeInternalSetTargetsAndInspectorElementNullTargetsControl()
         {
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
             var go = new GameObject("TargetControl");
+            var otherGo = new GameObject("OtherTargetControl");
             Editor editor = null;
+            Editor cached = null;
             try
             {
                 editor = Editor.CreateEditor(go);
                 Assert.NotNull(editor);
+                Assert.IsType<GameObjectInspector>(editor);
                 Assert.Same(go, editor.target);
                 Assert.Single(editor.targets, go);
                 var so = editor.serializedObject;
@@ -92,9 +128,15 @@ namespace UnityEngine.Tests
                 Assert.True(so.isValid);
                 Assert.Same(go, so.targetObject);
                 Assert.Equal(64, so.maxArraySizeForMultiEditing);
+                Assert.DoesNotContain(capture.Logs, entry => entry.Message.Contains("Unbound:", StringComparison.Ordinal));
 
-                // Divergent control: Initialize(null) resets back to targetless state.
-                editor.Initialize(null);
+                // Public Editor.Initialize matches Unity 6000.0 Editor.cs:1487-1490.
+                Assert.Throws<InvalidOperationException>(() => editor.Initialize(new Object[] { otherGo }));
+
+                // Create InspectorElement while editor has live targets, then clear targets via
+                // InternalSetTargets(null) and verify InspectorElement.Bind + CreateCachedEditorWithContext stay safe.
+                var inspectorElement = new InspectorElement(editor);
+                editor.InternalSetTargets(null);
                 Assert.Null(editor.targets);
                 Assert.Throws<NullReferenceException>(() => _ = editor.target);
                 var emptySo = editor.serializedObject;
@@ -102,10 +144,21 @@ namespace UnityEngine.Tests
                 Assert.False(emptySo.isValid);
                 Assert.Null(emptySo.targetObject);
                 Assert.Empty(emptySo.targetObjects);
+
+                inspectorElement.Bind(new SerializedObject(otherGo));
+                Assert.NotNull(inspectorElement.editor);
+                Assert.Same(otherGo, inspectorElement.editor.target);
+
+                cached = ScriptableObject.CreateInstance<GameObjectInspector>();
+                Editor.CreateCachedEditorWithContext((Object[])null, null, null, ref cached);
+                Assert.Null(cached);
             }
             finally
             {
+                Debug.unityLogger.logHandler = prevHandler;
+                if (cached != null) Object.DestroyImmediate(cached);
                 if (editor != null) Object.DestroyImmediate(editor);
+                Object.DestroyImmediate(otherGo);
                 Object.DestroyImmediate(go);
             }
         }

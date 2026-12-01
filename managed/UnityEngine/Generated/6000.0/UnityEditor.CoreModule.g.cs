@@ -6886,7 +6886,6 @@ namespace UnityEditor
         bool global::UnityEditor.IToolModeOwner.areToolModesAvailable { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.areToolModesAvailable"); return default; } }
         [global::Unbound.Stub] internal void CleanupPropertyEditor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.CleanupPropertyEditor"); }
         [global::Unbound.Stub] internal static void AssignCachedProperties<T>(T self, global::UnityEditor.SerializedProperty root) where T : class { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.AssignCachedProperties"); }
-        [global::Unbound.Stub] internal void InternalSetTargets(global::UnityEngine.Object[] t) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.InternalSetTargets"); }
         [global::Unbound.Stub] internal void InternalSetHidden(bool hidden) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.InternalSetHidden"); }
         [global::Unbound.Stub] internal void InternalSetContextObject(global::UnityEngine.Object context) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.InternalSetContextObject"); }
         [global::Unbound.Stub] global::UnityEngine.Bounds global::UnityEditor.IToolModeOwner.GetWorldBoundsOfTargets() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.GetWorldBoundsOfTargets"); return default; }
@@ -8826,7 +8825,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] public global::UnityEngine.GameObject m_DragObject;
         [global::Unbound.Stub] internal static bool s_CyclicNestingDetected;
-        [global::Unbound.Stub] internal override void PostSerializedObjectCreation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectInspector.PostSerializedObjectCreation"); }
         [global::Unbound.Stub] internal void SetSelectedObjectCountLabelContent() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectInspector.SetSelectedObjectCountLabelContent"); }
         [global::Unbound.Stub] internal override void OnForceReloadInspector() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectInspector.OnForceReloadInspector"); }
         [global::Unbound.Stub] public override bool UseDefaultMargins() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameObjectInspector.UseDefaultMargins"); return default; }
