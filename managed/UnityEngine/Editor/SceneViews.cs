@@ -31,6 +31,11 @@ namespace UnityEditor
         public override void OnEnable()
         {
             base.OnEnable();
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.OnEnable");
+                return;
+            }
             titleContent = GetLocalizedTitleContent();
             autoRepaintOnSceneChange = true;
             wantsMouseMove = true;
@@ -91,6 +96,11 @@ namespace UnityEditor
 
         public void OnEnable()
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GameView.OnEnable");
+                return;
+            }
             wantsLessLayoutEvents = true;
             titleContent = GetLocalizedTitleContent();
         }

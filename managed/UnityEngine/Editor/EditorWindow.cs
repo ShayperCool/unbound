@@ -128,7 +128,7 @@ namespace UnityEditor
                     iconName = t.ToString();
 
                 var titleText = L10n.Tr(attr.title);
-                if (!string.IsNullOrEmpty(iconName) && Compat.EditorGuiHelpersMeasured)
+                if (!string.IsNullOrEmpty(iconName))
                 {
                     var icon = EditorGUIUtility.LoadIcon(iconName);
                     if (icon != null)
@@ -145,8 +145,8 @@ namespace UnityEditor
         {
             foreach (object attr in t.GetCustomAttributes(true))
             {
-                if (attr is EditorWindowTitleAttribute titleAttr)
-                    return titleAttr;
+                if (attr is Attribute realAttr && (Type)realAttr.TypeId == typeof(EditorWindowTitleAttribute))
+                    return (EditorWindowTitleAttribute)attr;
             }
             return null;
         }
@@ -298,13 +298,20 @@ namespace UnityEditor
             {
                 window.titleContent = new GUIContent(title);
             }
-            else if (window.titleContent.image == null
-                && string.IsNullOrEmpty(window.titleContent.tooltip)
-                && (Compat.DefaultConstructorStateMeasured
-                    ? window.titleContent.text == type.ToString()
-                    : string.IsNullOrEmpty(window.titleContent.text)))
+            else
             {
-                window.titleContent = GetLocalizedTitleContentFromType(type);
+                var localized = GetLocalizedTitleContentFromType(type);
+                bool defaultText = Compat.DefaultConstructorStateMeasured
+                    ? window.titleContent.text == type.ToString()
+                    : string.IsNullOrEmpty(window.titleContent.text);
+                bool fillImage = window.titleContent.image == null && localized.image != null;
+                if (defaultText || fillImage)
+                {
+                    window.titleContent = new GUIContent(
+                        defaultText ? localized.text : window.titleContent.text,
+                        fillImage ? localized.image : window.titleContent.image,
+                        window.titleContent.tooltip);
+                }
             }
             return window;
         }

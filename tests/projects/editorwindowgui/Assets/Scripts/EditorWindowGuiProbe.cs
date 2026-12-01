@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using UnityEditor;
+using UnityEditor.UIElements;
 using UnityEditorInternal;
 using UnityEngine;
 using UnityEngine.UIElements;
@@ -230,6 +231,25 @@ public sealed class EditorWindowGuiProbe : MonoBehaviour
         Put("window/withRectNew", created.minSize == rect.size, created.maxSize == rect.size, created.position.size == rect.size,
             created.titleContent.text, created.Events.ToArray());
         created.Close();
+
+        // Title assignment controls with title == null and partial OnEnable edits.
+        var plain = EditorWindow.GetWindow<EditorWindowGuiProbeNs.PlainNullTitleProbeWindow>();
+        var tipOnly = EditorWindow.GetWindow<EditorWindowGuiProbeNs.TooltipOnlyProbeWindow>();
+        var onEnableTitle = EditorWindow.GetWindow<EditorWindowGuiProbeNs.OnEnableTitleProbeWindow>();
+        var explicitTitle = EditorWindow.CreateWindow<EditorWindowGuiProbeNs.OnEnableTitleProbeWindow>("ExplicitTitle");
+        var inspectorType = Type.GetType("UnityEditor.InspectorWindow, UnityEditor");
+        var inspector = inspectorType != null ? (EditorWindow)ScriptableObject.CreateInstance(inspectorType) : null;
+        Put("window/titleAssign",
+            plain.titleContent.text, plain.titleContent.tooltip,
+            tipOnly.titleContent.text, tipOnly.titleContent.tooltip,
+            onEnableTitle.titleContent.text, onEnableTitle.titleContent.tooltip,
+            explicitTitle.titleContent.text, explicitTitle.titleContent.tooltip,
+            inspector != null ? inspector.GetAntiAliasing() : -1);
+        if (inspector != null) DestroyImmediate(inspector);
+        explicitTitle.Close();
+        onEnableTitle.Close();
+        tipOnly.Close();
+        plain.Close();
     }
 
     void RecordCursorRectOutsideGui()

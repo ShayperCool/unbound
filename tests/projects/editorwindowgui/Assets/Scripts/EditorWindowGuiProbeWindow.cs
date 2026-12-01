@@ -24,3 +24,18 @@ public sealed class EditorWindowGuiProbeWindow : EditorWindow
         }
     }
 }
+
+namespace EditorWindowGuiProbeNs
+{
+    public sealed class PlainNullTitleProbeWindow : EditorWindow { }
+
+    public sealed class TooltipOnlyProbeWindow : EditorWindow
+    {
+        void OnEnable() => titleContent.tooltip = "Tip";
+    }
+
+    public sealed class OnEnableTitleProbeWindow : EditorWindow
+    {
+        void OnEnable() => titleContent = new UnityEngine.GUIContent("FromOnEnable", "EnableTip");
+    }
+}

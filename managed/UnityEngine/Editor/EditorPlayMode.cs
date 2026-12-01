@@ -63,6 +63,12 @@ namespace UnityEditor
         protected override void OnEnable()
         {
             base.OnEnable();
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.OnEnable");
+                return;
+            }
+            antiAliasing = 4;
             titleContent = GetLocalizedTitleContent();
         }
 
