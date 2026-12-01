@@ -436,7 +436,7 @@ public static class EditorSnapMenuProbe
             int hierCount = 0;
             Action onHier = () => hierCount++;
             EditorApplication.hierarchyChanged += onHier;
-            GameObject dirtyGo1 = null, dirtyGo2 = null;
+            GameObject dirtyGo1 = null, dirtyGo2 = null, parentGo = null, instRoot = null, instChild = null;
             try
             {
                 logs.Clear();
@@ -459,10 +459,54 @@ public static class EditorSnapMenuProbe
                 Row("unsup.flushDirty.hier_after_flush", hierCount);
                 tickHierM.Invoke(null, null);
                 Row("unsup.flushDirty.hier_after_tick", hierCount);
+
+                // Additional hierarchy mutation controls: Instantiate (root & child), SetActive, SetParent,
+                // SetSiblingIndex, go.name, transform.name, DestroyImmediate (child & root).
+                parentGo = new GameObject("Slice12Parent");
+                tickHierM.Invoke(null, null);
+
+                int TickDelta()
+                {
+                    int before = hierCount;
+                    tickHierM.Invoke(null, null);
+                    return hierCount - before;
+                }
+
+                instRoot = UnityEngine.Object.Instantiate(dirtyGo1);
+                Row("unsup.tickHier.inst_root", TickDelta());
+
+                instChild = UnityEngine.Object.Instantiate(dirtyGo1, parentGo.transform);
+                Row("unsup.tickHier.inst_child", TickDelta());
+
+                instChild.SetActive(false);
+                Row("unsup.tickHier.set_active", TickDelta());
+
+                instRoot.transform.SetParent(parentGo.transform);
+                Row("unsup.tickHier.set_parent", TickDelta());
+
+                instRoot.transform.SetSiblingIndex(0);
+                Row("unsup.tickHier.set_sibling", TickDelta());
+
+                instChild.name = "Slice12RenamedGo";
+                Row("unsup.tickHier.rename_go", TickDelta());
+
+                instChild.transform.name = "Slice12RenamedTransform";
+                Row("unsup.tickHier.rename_transform", TickDelta());
+
+                UnityEngine.Object.DestroyImmediate(instChild);
+                instChild = null;
+                Row("unsup.tickHier.destroy_child", TickDelta());
+
+                UnityEngine.Object.DestroyImmediate(dirtyGo2);
+                dirtyGo2 = null;
+                Row("unsup.tickHier.destroy_root", TickDelta());
             }
             finally
             {
                 EditorApplication.hierarchyChanged -= onHier;
+                if (instChild != null) UnityEngine.Object.DestroyImmediate(instChild);
+                if (instRoot != null) UnityEngine.Object.DestroyImmediate(instRoot);
+                if (parentGo != null) UnityEngine.Object.DestroyImmediate(parentGo);
                 if (dirtyGo1 != null) UnityEngine.Object.DestroyImmediate(dirtyGo1);
                 if (dirtyGo2 != null) UnityEngine.Object.DestroyImmediate(dirtyGo2);
                 tickHierM.Invoke(null, null);
@@ -640,6 +684,28 @@ public static class EditorSnapMenuProbe
         Row("menu.embHk.after_exec_getHk", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/EmbHk" }) ?? "<null>");
         removeItemM.Invoke(null, new object[] { "Slice12Menu/EmbHk" });
         removeItemM.Invoke(null, new object[] { "Slice12Menu/EmbHk _e" });
+
+        // Embedded hotkey + GetMenuItems before ExecuteMenuItem, unrelated ExecuteMenuItem, and collision.
+        addItemM.Invoke(null, new object[] { "Slice12Col/Item _e", "", false, 10, (Action)(() => { }), null });
+        Row("menu.col.items_before_exec", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Col", false, false })));
+        EditorApplication.ExecuteMenuItem("Slice12Col/NoSuchItem");
+        Row("menu.col.exists_after_unrelated", (bool)existsM.Invoke(null, new object[] { "Slice12Col/Item" }));
+        Row("menu.col.items_after_unrelated", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Col", false, false })));
+        addItemM.Invoke(null, new object[] { "Slice12Col/Item", "_a", false, 10, (Action)(() => { }), null });
+        Row("menu.col.items_after_dup", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Col", false, false })));
+        Row("menu.col.hk_after_dup", (string)getHkM.Invoke(null, new object[] { "Slice12Col/Item" }) ?? "<null>");
+        removeItemM.Invoke(null, new object[] { "Slice12Col" });
+
+        // RemoveMenuItem priority recalculation & empty submenu retention/pruning.
+        addItemM.Invoke(null, new object[] { "Slice12Rem/Sub/Low", "", false, 10, (Action)(() => { }), null });
+        addItemM.Invoke(null, new object[] { "Slice12Rem/Sub/High", "", false, 50, (Action)(() => { }), null });
+        addItemM.Invoke(null, new object[] { "Slice12Rem/Mid", "", false, 20, (Action)(() => { }), null });
+        removeItemM.Invoke(null, new object[] { "Slice12Rem/Sub/Low" });
+        Row("menu.rem.after_low", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Rem", true, false })));
+        removeItemM.Invoke(null, new object[] { "Slice12Rem/Sub/High" });
+        Row("menu.rem.empty_sub_exists", (bool)existsM.Invoke(null, new object[] { "Slice12Rem/Sub" }));
+        Row("menu.rem.after_all_children", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Rem", true, false })));
+        removeItemM.Invoke(null, new object[] { "Slice12Rem" });
 
         // Duplicate AddMenuItem on a clean path (no embedded hotkey): does shortcut update?
         int dupCalls = 0;

@@ -187,7 +187,10 @@ namespace UnityEditor
             return false;
         }
 
-        public SnapSettings() { }
+        public SnapSettings()
+        {
+            Measured("ctor");
+        }
 
         public bool snapToGrid
         {
@@ -228,8 +231,28 @@ namespace UnityEditor
         internal static Action<float> rotateChanged;
         internal static Action<float> scaleChanged;
 
-        public static event Action gridSnapEnabledChanged;
-        public static event Action snapEnabledChanged;
+        static Action s_GridSnapEnabledChanged;
+        static Action s_SnapEnabledChanged;
+
+        public static event Action gridSnapEnabledChanged
+        {
+            add
+            {
+                if (!Measured(nameof(gridSnapEnabledChanged))) return;
+                s_GridSnapEnabledChanged += value;
+            }
+            remove => s_GridSnapEnabledChanged -= value;
+        }
+
+        public static event Action snapEnabledChanged
+        {
+            add
+            {
+                if (!Measured(nameof(snapEnabledChanged))) return;
+                s_SnapEnabledChanged += value;
+            }
+            remove => s_SnapEnabledChanged -= value;
+        }
 
         internal static bool activeToolGridSnapEnabled
         {
@@ -252,7 +275,7 @@ namespace UnityEditor
             {
                 if (!Measured(nameof(gridSnapEnabled))) return;
                 Settings.snapToGrid = value;
-                gridSnapEnabledChanged?.Invoke();
+                s_GridSnapEnabledChanged?.Invoke();
             }
         }
 
@@ -271,7 +294,7 @@ namespace UnityEditor
                 if (snapEnabled != value)
                 {
                     s_SnapEnabled = value;
-                    snapEnabledChanged?.Invoke();
+                    s_SnapEnabledChanged?.Invoke();
                 }
             }
         }
@@ -404,7 +427,17 @@ namespace UnityEditor
             }
         }
 
-        internal static event Action<Vector3> sizeChanged;
+        static Action<Vector3> s_SizeChanged;
+
+        internal static event Action<Vector3> sizeChanged
+        {
+            add
+            {
+                if (!Measured(nameof(sizeChanged))) return;
+                s_SizeChanged += value;
+            }
+            remove => s_SizeChanged -= value;
+        }
 
         internal static bool linked =>
             Measured(nameof(linked)) && Mathf.Approximately(size.x, size.y) && Mathf.Approximately(size.x, size.z);
@@ -426,7 +459,7 @@ namespace UnityEditor
                 s_GridSizeX.value = Mathf.Min(k_GridSizeMax, Mathf.Max(k_GridSizeMin, value.x));
                 s_GridSizeY.value = Mathf.Min(k_GridSizeMax, Mathf.Max(k_GridSizeMin, value.y));
                 s_GridSizeZ.value = Mathf.Min(k_GridSizeMax, Mathf.Max(k_GridSizeMin, value.z));
-                sizeChanged?.Invoke(size);
+                s_SizeChanged?.Invoke(size);
             }
         }
 
@@ -443,7 +476,7 @@ namespace UnityEditor
                 if (!Measured(nameof(sizeMultiplier))) return;
                 EnsurePrefs();
                 s_GridMultiplier.value = value;
-                sizeChanged?.Invoke(size);
+                s_SizeChanged?.Invoke(size);
             }
         }
 

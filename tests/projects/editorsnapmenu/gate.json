@@ -4,7 +4,6 @@
   ],
   "summary": "editorsnapmenu: [0-9]+/[0-9]+ values match.*",
   "engine_paths": [
-    "managed/UnityEngine/Core/GameObject.cs",
     "managed/UnityEngine/Core/Object.cs",
     "managed/UnityEngine/Core/Transform.cs",
     "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
@@ -16,6 +15,8 @@
     "managed/UnityEngine/Editor/Menu.cs",
     "managed/UnityEngine/Editor/SceneTools.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/Components.cs",
+    "managed/UnityEngine/Runtime/Instantiation.cs",
     "managed/UnityEngine/Runtime/SceneRegistry.cs",
     "tests/projects/editorsnapmenu/",
     "tests/projects/analyticssession/Packages/",

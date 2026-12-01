@@ -303,9 +303,11 @@ namespace UnityEngine.Tests
                 Assert.Equal(new Vector3(1.5f, 2f, -1f), vecs[0]);
                 Assert.Equal(new Vector3(0f, 4f, 4f), vecs[1]);
 
-                // Null arrays and null entries do not throw.
+                // Null and empty arrays and null entries do not throw.
                 Handles.SnapToGrid((Vector3[])null, SnapAxis.All);
                 Handles.SnapToGrid((Transform[])null, SnapAxis.All);
+                Handles.SnapToGrid(Array.Empty<Vector3>(), SnapAxis.All);
+                Handles.SnapToGrid(Array.Empty<Transform>(), SnapAxis.All);
                 Handles.SnapToGrid(new Transform[] { null }, SnapAxis.All);
 
                 go.transform.position = new Vector3(1.3f, 2.7f, -0.6f);
@@ -378,22 +380,63 @@ namespace UnityEngine.Tests
 
                 Unsupported.SceneTrackerFlushDirty();
                 Unsupported.ClearSkinCache();
-                // Drain prior dirty state, then verify TickHierarchyHasChanged only fires once per hierarchy change.
+                // Drain prior dirty state, then verify TickHierarchyHasChanged fires once per structural/rename change.
                 Unsupported.TickHierarchyHasChanged();
                 hierHits = 0;
                 Unsupported.TickHierarchyHasChanged();
                 Assert.Equal(0, hierHits);
-                var dirtyGo = new GameObject("DirtyHierUnit");
+                GameObject dirtyGo = null, parentGo = null, instRoot = null, instChild = null;
                 try
                 {
-                    Unsupported.TickHierarchyHasChanged();
-                    Assert.Equal(1, hierHits);
-                    Unsupported.TickHierarchyHasChanged();
-                    Assert.Equal(1, hierHits);
+                    int TickDelta()
+                    {
+                        int before = hierHits;
+                        Unsupported.TickHierarchyHasChanged();
+                        return hierHits - before;
+                    }
+                    dirtyGo = new GameObject("DirtyHierUnit");
+                    Assert.Equal(1, TickDelta());
+                    Assert.Equal(0, TickDelta());
+
+                    parentGo = new GameObject("DirtyParentUnit");
+                    Assert.Equal(1, TickDelta());
+
+                    instRoot = Object.Instantiate(dirtyGo);
+                    Assert.Equal(1, TickDelta());
+
+                    instChild = Object.Instantiate(dirtyGo, parentGo.transform);
+                    Assert.Equal(1, TickDelta());
+
+                    // SetActive does not mark hierarchy dirty (measured in editorsnapmenu unsup.tickHier.set_active == 0).
+                    instChild.SetActive(false);
+                    Assert.Equal(0, TickDelta());
+
+                    instRoot.transform.SetParent(parentGo.transform);
+                    Assert.Equal(1, TickDelta());
+
+                    instRoot.transform.SetSiblingIndex(0);
+                    Assert.Equal(1, TickDelta());
+
+                    instChild.name = "RenamedGo";
+                    Assert.Equal(1, TickDelta());
+
+                    instChild.transform.name = "RenamedTransform";
+                    Assert.Equal(1, TickDelta());
+
+                    Object.DestroyImmediate(instChild);
+                    instChild = null;
+                    Assert.Equal(1, TickDelta());
+
+                    Object.DestroyImmediate(dirtyGo);
+                    dirtyGo = null;
+                    Assert.Equal(1, TickDelta());
                 }
                 finally
                 {
-                    Object.DestroyImmediate(dirtyGo);
+                    if (instChild != null) Object.DestroyImmediate(instChild);
+                    if (instRoot != null) Object.DestroyImmediate(instRoot);
+                    if (parentGo != null) Object.DestroyImmediate(parentGo);
+                    if (dirtyGo != null) Object.DestroyImmediate(dirtyGo);
                     Unsupported.TickHierarchyHasChanged();
                 }
 
@@ -500,6 +543,30 @@ namespace UnityEngine.Tests
                 Menu.RemoveMenuItem("UnitMenu/ItemA");
                 Assert.False(Menu.MenuItemExists("UnitMenu/ItemA"));
 
+                // Removing lowest-priority child keeps submenu priority; removing all children hides submenu from GetMenuItems while MenuItemExists stays true.
+                Menu.AddMenuItem("UnitRem/Sub/Low", "", false, 10, () => { }, null);
+                Menu.AddMenuItem("UnitRem/Sub/High", "", false, 50, () => { }, null);
+                Menu.AddMenuItem("UnitRem/Mid", "", false, 20, () => { }, null);
+                Menu.RemoveMenuItem("UnitRem/Sub/Low");
+                var afterLow = Menu.GetMenuItems("UnitRem", true, false);
+                Assert.Equal(new[] { ("UnitRem/Sub", true, 10), ("UnitRem/Sub/High", false, 50), ("UnitRem/Mid", false, 20) },
+                    afterLow.Select(i => (i.path, i.isSeparator, i.priority)).ToArray());
+                Menu.RemoveMenuItem("UnitRem/Sub/High");
+                Assert.True(Menu.MenuItemExists("UnitRem/Sub"));
+                Assert.Equal(new[] { "UnitRem/Mid" }, Menu.GetMenuItems("UnitRem", true, false).Select(i => i.path).ToArray());
+
+                // Embedded-hotkey collision reconciliation & non-leaf modifier preservation ("Group #1/Open").
+                Menu.AddMenuItem("UnitCol/Item _e", "", false, 10, () => { }, null);
+                Menu.AddMenuItem("UnitCol/Item", "_a", false, 10, () => { }, null);
+                Menu.AddMenuItem("UnitCol/Group #1/Open", "", false, 20, () => { }, null);
+                var colItems = Menu.GetMenuItems("UnitCol", false, false);
+                Assert.Equal(new[] { "UnitCol/Item", "UnitCol/Group #1/Open" }, colItems.Select(i => i.path).ToArray());
+
+                // Mixed leaf + submenu path preserves both leaf and child.
+                Menu.AddMenuItem("UnitMix/Foo", "", false, 10, () => { }, null);
+                Menu.AddMenuItem("UnitMix/Foo/Bar", "", false, 20, () => { }, null);
+                Assert.Equal(new[] { "UnitMix/Foo", "UnitMix/Foo/Bar" }, Menu.GetMenuItems("UnitMix", false, false).Select(i => i.path).ToArray());
+
                 Menu.RebuildAllMenus();
                 Assert.Equal(1, menuChangedHits);
             }
@@ -522,23 +589,37 @@ namespace UnityEngine.Tests
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
 
             Stubs.Forget("UnityEditor.EditorSnapSettings.gridSnapEnabled");
+            Stubs.Forget("UnityEditor.EditorSnapSettings.gridSnapEnabledChanged");
+            Stubs.Forget("UnityEditor.EditorSnapSettings.snapEnabledChanged");
             Stubs.Forget("UnityEditor.SavedBool.ctor");
             Stubs.Forget("UnityEditor.SavedBool.value");
             Stubs.Forget("UnityEditor.SavedFloat.ctor");
             Stubs.Forget("UnityEditor.SavedFloat.value");
             Stubs.Forget("UnityEditor.SavedInt.ctor");
             Stubs.Forget("UnityEditor.SavedInt.value");
+            Stubs.Forget("UnityEditor.SnapSettings.ctor");
             Stubs.Forget("UnityEditor.SnapSettings.rotation");
             Stubs.Forget("UnityEditor.GridSettings.size");
             Stubs.Forget("UnityEditor.GridSettings.sizeMultiplier");
+            Stubs.Forget("UnityEditor.GridSettings.sizeChanged");
             Stubs.Forget("UnityEditor.GridSnapping.Snap");
             Stubs.Forget("UnityEditor.GridSnapping.SnapSelectionToGrid");
             Stubs.Forget("UnityEditor.Handles.SnapToGrid");
             Stubs.Forget("UnityEditor.Unsupported.useScriptableRenderPipeline");
             Stubs.Forget("UnityEditor.Menu.MenuItemExists");
+            Stubs.Forget("UnityEditor.ScriptingMenuItem.ctor");
+            Stubs.Forget("UnityEditor.ScriptingMenuItem.path");
+            Stubs.Forget("UnityEditor.ScriptingMenuItem.priority");
+            Stubs.Forget("UnityEditor.ScriptingMenuItem.isSeparator");
 
             Assert.False(EditorSnapSettings.gridSnapEnabled);
             Assert.True(StubHits("UnityEditor.EditorSnapSettings.gridSnapEnabled") > 0);
+            Action noop = () => { };
+            Action<Vector3> noopV = _ => { };
+            EditorSnapSettings.gridSnapEnabledChanged += noop;
+            EditorSnapSettings.snapEnabledChanged += noop;
+            Assert.True(StubHits("UnityEditor.EditorSnapSettings.gridSnapEnabledChanged") > 0);
+            Assert.True(StubHits("UnityEditor.EditorSnapSettings.snapEnabledChanged") > 0);
 
             var sb = new SavedBool("Unmeasured.Bool", true);
             Assert.False(sb.value);
@@ -557,12 +638,15 @@ namespace UnityEngine.Tests
 
             var ss = new SnapSettings();
             Assert.Equal(0f, ss.rotation);
+            Assert.True(StubHits("UnityEditor.SnapSettings.ctor") > 0);
             Assert.True(StubHits("UnityEditor.SnapSettings.rotation") > 0);
 
             Assert.Equal(Vector3.zero, GridSettings.size);
             Assert.True(StubHits("UnityEditor.GridSettings.size") > 0);
             GridSettings.sizeMultiplier = 2;
             Assert.True(StubHits("UnityEditor.GridSettings.sizeMultiplier") > 0);
+            GridSettings.sizeChanged += noopV;
+            Assert.True(StubHits("UnityEditor.GridSettings.sizeChanged") > 0);
 
             Assert.Equal(Vector3.zero, GridSnapping.Snap(new Vector3(1f, 2f, 3f)));
             Assert.True(StubHits("UnityEditor.GridSnapping.Snap") > 0);
@@ -579,6 +663,15 @@ namespace UnityEngine.Tests
 
             Assert.False(Menu.MenuItemExists("Edit/Play"));
             Assert.True(StubHits("UnityEditor.Menu.MenuItemExists") > 0);
+
+            var smi = new ScriptingMenuItem("A/B", 10, true);
+            Assert.Null(smi.path);
+            Assert.Equal(0, smi.priority);
+            Assert.False(smi.isSeparator);
+            Assert.True(StubHits("UnityEditor.ScriptingMenuItem.ctor") > 0);
+            Assert.True(StubHits("UnityEditor.ScriptingMenuItem.path") > 0);
+            Assert.True(StubHits("UnityEditor.ScriptingMenuItem.priority") > 0);
+            Assert.True(StubHits("UnityEditor.ScriptingMenuItem.isSeparator") > 0);
         }
     }
 }
