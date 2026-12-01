@@ -57,11 +57,14 @@ namespace UnityEngine.Tests
         {
             public static bool SawValidScene;
             public static PrefabStage SawByGo;
+            public static bool SawContentsRootThrew;
             void Awake()
             {
                 var cur = PrefabStageUtility.GetCurrentPrefabStage();
                 SawValidScene = cur != null && cur.scene.IsValid();
                 SawByGo = PrefabStageUtility.GetPrefabStage(gameObject);
+                try { _ = cur.prefabContentsRoot; }
+                catch (InvalidOperationException) { SawContentsRootThrew = true; }
             }
         }
 
@@ -74,6 +77,7 @@ namespace UnityEngine.Tests
             GameObject assetRoot = null;
             ProbeAwakeStageObserver.SawValidScene = false;
             ProbeAwakeStageObserver.SawByGo = null;
+            ProbeAwakeStageObserver.SawContentsRootThrew = false;
             try
             {
                 Directory.CreateDirectory(Path.Combine(project, "Assets"));
@@ -96,6 +100,11 @@ namespace UnityEngine.Tests
                 Assert.NotNull(opened);
                 Assert.True(ProbeAwakeStageObserver.SawValidScene);
                 Assert.Same(opened, ProbeAwakeStageObserver.SawByGo);
+                Assert.True(ProbeAwakeStageObserver.SawContentsRootThrew);
+                Assert.NotNull(opened.prefabContentsRoot);
+
+                StageUtility.GoToMainStage();
+                Assert.Throws<InvalidOperationException>(() => _ = opened.prefabContentsRoot);
             }
             finally
             {
@@ -451,10 +460,27 @@ namespace UnityEngine.Tests
                             StageUtility.GoToMainStage();
                             Assert.Equal(baseMask, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfInst));
                             Assert.Equal(baseMask, GameObjectUtility.ModifyMaskIfGameObjectIsHiddenForPrefabModeInContext(baseMask, pfChild));
+                            Assert.Equal(0, StageUtility.HiddenForInContextEditingCount);
+
+                            // Switching from an isolation PrefabStage to an in-context PrefabStage destroys the isolation stage;
+                            // GetContextStage() must check Unity Object liveness and return the new stage rather than the destroyed one.
+                            var stIso = PrefabStageUtility.OpenPrefab(pfPath);
+                            Assert.NotNull(stIso);
+                            var stCtx = PrefabStageUtility.OpenPrefab(pfPath, pfInst);
+                            Assert.NotNull(stCtx);
+                            Assert.True(stIso == null);
+                            Assert.Same(stCtx, stCtx.GetContextStage());
+                            Assert.Equal(1, StageUtility.HiddenForInContextEditingCount);
+
+                            // Destroying pfInst before closing the in-context stage (as OpenScene(..., Single) does before
+                            // sceneOpened triggers GoToMainStage) must still evict pfInst from the hidden set.
+                            Object.DestroyImmediate(pfInst);
+                            StageUtility.GoToMainStage();
+                            Assert.Equal(0, StageUtility.HiddenForInContextEditingCount);
                         }
                         finally
                         {
-                            Object.DestroyImmediate(pfInst);
+                            if (pfInst != null) Object.DestroyImmediate(pfInst);
                         }
                     }
 

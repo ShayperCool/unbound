@@ -218,7 +218,15 @@ namespace UnityEditor.SceneManagement
             InContext = 1,
         }
 
-        public GameObject prefabContentsRoot => m_ContentsRoot;
+        public GameObject prefabContentsRoot
+        {
+            get
+            {
+                if (m_ContentsRoot == null)
+                    throw new InvalidOperationException("Requesting 'prefabContentsRoot' from Awake and OnEnable is not supported");
+                return m_ContentsRoot;
+            }
+        }
 
         public GameObject openedFromInstanceObject => m_OpenedFromInstanceObject;
 
@@ -271,7 +279,7 @@ namespace UnityEditor.SceneManagement
             return 0;
         }
 
-        internal override Stage GetContextStage() => m_ContextStage ?? this;
+        internal override Stage GetContextStage() => m_ContextStage != null ? m_ContextStage : this;
 
         internal static PrefabStage CreatePrefabStage(string prefabAssetPath, GameObject openedFromInstanceObject, Mode prefabStageMode, Stage contextStage)
         {
@@ -363,7 +371,7 @@ namespace UnityEditor.SceneManagement
             }
             finally
             {
-                if (m_Mode == Mode.InContext && m_OpenedFromInstanceRoot != null)
+                if (m_Mode == Mode.InContext && !ReferenceEquals(m_OpenedFromInstanceRoot, null))
                     StageUtility.SetPrefabInstanceHiddenForInContextEditing(m_OpenedFromInstanceRoot, false);
                 if (m_ContentsRoot != null && (!scene.IsValid() || m_ContentsRoot.scene != scene))
                     DestroyImmediate(m_ContentsRoot);

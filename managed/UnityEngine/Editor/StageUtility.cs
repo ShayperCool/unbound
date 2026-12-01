@@ -18,11 +18,18 @@ namespace UnityEditor.SceneManagement
             Hidden = 2,
         }
 
+        internal static int HiddenForInContextEditingCount => s_HiddenForInContextEditing.Count;
+
         internal static void SetPrefabInstanceHiddenForInContextEditing(GameObject gameObject, bool hide)
         {
-            if (gameObject == null) return;
-            if (hide) s_HiddenForInContextEditing.Add(gameObject);
-            else s_HiddenForInContextEditing.Remove(gameObject);
+            if (hide)
+            {
+                if (gameObject != null) s_HiddenForInContextEditing.Add(gameObject);
+            }
+            else if (!ReferenceEquals(gameObject, null))
+            {
+                s_HiddenForInContextEditing.Remove(gameObject);
+            }
         }
 
         internal static bool IsPrefabInstanceHiddenForInContextEditing(GameObject gameObject)
