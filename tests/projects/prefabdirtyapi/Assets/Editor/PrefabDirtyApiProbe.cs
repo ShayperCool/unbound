@@ -126,6 +126,10 @@ public static class PrefabDirtyApiProbe
         EditorUtility.ClearDirty(aud);
         aud.volume = 2f;
         bool audClamp = EditorUtility.IsDirty(aud);
+        aud.pitch = 3f;
+        EditorUtility.ClearDirty(aud);
+        aud.pitch = 5f;
+        bool audPitchClamp = EditorUtility.IsDirty(aud);
         cam.fieldOfView = 179f;
         EditorUtility.ClearDirty(cam);
         cam.fieldOfView = 200f;
@@ -137,7 +141,7 @@ public static class PrefabDirtyApiProbe
         EditorUtility.ClearDirty(aud);
         EditorUtility.ClearDirty(cam);
         EditorUtility.ClearDirty(rb);
-        Write("clamped.same", $"audVol={audClamp} camFov={camClamp} rbMass={rbClamp}");
+        Write("clamped.same", $"audVol={audClamp} audPitch={audPitchClamp} camFov={camClamp} rbMass={rbClamp}");
 
         // GameObject
         CheckSetter("go.layer", go, () => go.layer, () => go.layer = go.layer, () => go.layer = 5);
@@ -204,6 +208,22 @@ public static class PrefabDirtyApiProbe
         AssetDatabase.ImportAsset("Assets/Probe/Other.prefab");
         bool ap3ZImp = EditorUtility.IsDirty(rt);
         Write("rect.anchoredPosition3D.zOnly", $"imm={ap3ZImm} afterImport={ap3ZImp}");
+
+        // Consecutive anchoredPosition writes and combined XYZ anchoredPosition3D write
+        AssetDatabase.ImportAsset("Assets/Probe/Other.prefab");
+        EditorUtility.ClearDirty(rt);
+        int consC0 = EditorUtility.GetDirtyCount(rt);
+        rt.anchoredPosition = new Vector2(31, 41);
+        rt.anchoredPosition = new Vector2(51, 61);
+        int consCnt = EditorUtility.GetDirtyCount(rt) - consC0;
+        Write("rect.anchoredPosition.consecutive", consCnt);
+
+        AssetDatabase.ImportAsset("Assets/Probe/Other.prefab");
+        EditorUtility.ClearDirty(rt);
+        int xyzC0 = EditorUtility.GetDirtyCount(rt);
+        rt.anchoredPosition3D = new Vector3(71, 81, 13f);
+        int xyzCnt = EditorUtility.GetDirtyCount(rt) - xyzC0;
+        Write("rect.anchoredPosition3D.xyz", xyzCnt);
 
         // RectTransform.localPosition (same after anchoredPosition, and diff)
         rt.anchoredPosition = new Vector2(7, 8);

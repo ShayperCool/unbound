@@ -5,17 +5,18 @@ and prefab saving when engine component, `GameObject`, `RectTransform`, and `Tra
 set through their C# APIs on prefab assets and clean-scene objects in Unity 6000.0.71f1 (Edit mode,
 batch mode, no graphics).
 
-Covers (72 values):
+Covers (74 values):
 - Value-change-gated immediate dirtying: `BoxCollider` (`size`, `center`, `isTrigger`, `enabled`),
   `SphereCollider` (`radius`, `center`), `CapsuleCollider` (`height`, `radius`, `center`, `direction`),
   `Rigidbody` (`mass`, `useGravity`, `isKinematic`, `linearDamping`, `angularDamping`),
   `MeshRenderer.enabled`, `Light.enabled`, `Camera` (`fieldOfView`, `nearClipPlane`, `farClipPlane`,
   `orthographicSize`, `depth`, `enabled`), `AudioSource` (`volume`, `pitch`, `loop`, `mute`, `enabled`),
   `GameObject` (`layer`, `SetActive`), `RectTransform` (`sizeDelta`, `anchorMin`, `anchorMax`, `pivot`,
-  `anchoredPosition` +2, `offsetMin` +3, `offsetMax` +3, `SetInsetAndSizeFromParentEdge` +5,
-  `SetSizeWithCurrentAnchors` +1, `anchoredPosition3D` same/XY/Z-only, `1e-6` small-delta epsilon),
-  clamped-same checks (`AudioSource.volume`, `Camera.fieldOfView`, `Rigidbody.mass`), plus saving a
-  prefab changed solely through `BoxCollider.size` via `SaveAssets`.
+  `anchoredPosition` +1 immediate + 1 coalesced deferred, consecutive `anchoredPosition` +3,
+  `offsetMin` +3, `offsetMax` +3, `SetInsetAndSizeFromParentEdge` +5,
+  `SetSizeWithCurrentAnchors` +1, `anchoredPosition3D` same/XY/XYZ/Z-only, `1e-6` small-delta epsilon),
+  clamped-same checks (`AudioSource.volume`, `AudioSource.pitch`, `Camera.fieldOfView`,
+  `Rigidbody.mass`), plus saving a prefab changed solely through `BoxCollider.size` via `SaveAssets`.
 - Unconditional immediate dirtying: `MeshRenderer.receiveShadows`, `Light` (`intensity`, `range`,
   `color`), `GameObject` (`tag`, `isStatic`), `GameObjectUtility.SetStaticEditorFlags`.
 - `Transform` (and `RectTransform.localPosition` / Z-only `anchoredPosition3D`) deferred dirtying:
