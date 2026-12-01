@@ -1,0 +1,20 @@
+{
+  "commands": ["python3 tests/projects/blendshapebuffers/run.py gate --release \"$UNBOUND_PROBE_UNITY_VERSION\""],
+  "summary": "blendshapebuffers: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/MeshBlendShapes.cs",
+    "managed/UnityEngine/Graphics/MeshBlendShapeBuffers.cs",
+    "managed/UnityEngine/Graphics/Mesh.cs",
+    "managed/UnityEngine/Graphics/MeshFromModel.cs",
+    "managed/UnityEngine/Graphics/MeshGraphicsBuffers.cs",
+    "managed/UnityEngine/Graphics/Buffers.cs",
+    "managed/UnityEngine/Graphics/SkinnedMeshRenderer.cs",
+    "managed/UnityEngine/Editor/PlayerSettingsValues.cs",
+    "managed/UnityEngine/Editor/SettingsAssets.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/formatmapping/Assets/Scenes/",
+    "tests/projects/formatmapping/Assets/Scenes.meta",
+    "tests/projects/formatmapping/Packages/",
+    "tests/projects/formatmapping/ProjectSettings/"
+  ]
+}

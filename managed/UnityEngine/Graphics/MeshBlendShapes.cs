@@ -53,6 +53,7 @@ namespace UnityEngine
         public void ClearBlendShapes()
         {
             m_BlendShapes.Clear();
+            InvalidateBlendShapeBuffers();
             Changed(false, false);
         }
 
@@ -109,6 +110,7 @@ namespace UnityEngine
                 Normals = (Vector3[])deltaNormals?.Clone(),
                 Tangents = (Vector3[])deltaTangents?.Clone(),
             });
+            InvalidateBlendShapeBuffers();
             Changed(false, false);
         }
 
@@ -121,18 +123,22 @@ namespace UnityEngine
                 foreach (var f in s.Frames) copy.Frames.Add(f.Clone());
                 m_BlendShapes.Add(copy);
             }
+            InvalidateBlendShapeBuffers();
         }
 
         /// <summary>Adds the shapes at the weights (a shape's weight in percent, as the
         /// SkinnedMeshRenderer keeps them) to copies of the vertices, normals and tangents: below the
         /// first frame its deltas scaled by weight / its weight (negative weights too); between two
         /// frames the two interpolated; past the last frame the last frame's deltas scaled by where
-        /// the weight lies past the frame before it (measured: tests/projects/blendshapes).</summary>
+        /// the weight lies past the frame before it (measured: tests/projects/blendshapes). When
+        /// <see cref="UnityEditor.PlayerSettings.legacyClampBlendShapeWeights"/> is enabled on the
+        /// measured release, each weight is clamped to [0, 100].</summary>
         internal void AddBlendShapes(IReadOnlyList<float> weights, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
         {
+            bool clampWeights = Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
             for (int s = 0; s < m_BlendShapes.Count && s < weights.Count; s++)
             {
-                float w = weights[s];
+                float w = clampWeights ? Mathf.Clamp(weights[s], 0f, 100f) : weights[s];
                 var frames = m_BlendShapes[s].Frames;
                 if (w == 0f || frames.Count == 0 || frames[0].Vertices.Length != vertices.Length) continue;
                 var first = frames[0];
@@ -176,6 +182,7 @@ namespace UnityEngine
         void ReadBlendShapes(YNode shapes, int count)
         {
             m_BlendShapes.Clear();
+            InvalidateBlendShapeBuffers();
             if (shapes == null) return;
             var deltas = new List<YNode>(shapes.Get("vertices")?.Seq() ?? Array.Empty<YNode>());
             var frames = new List<YNode>(shapes.Get("shapes")?.Seq() ?? Array.Empty<YNode>());

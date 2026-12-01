@@ -228,6 +228,7 @@ namespace Unbound.Runtime
             PlayerSettings.iOS.s_BuildNumberSet = false;
             PlayerSettings.ResetSessionOnlyState();
             PlayerSettings.ResetFallbackSettings();
+            PlayerSettings.ResetLegacyClampBlendShapeWeightsCache();
             ProjectSettingsText.Invalidate();
         }
 

@@ -1010,6 +1010,7 @@ namespace UnityEngine
             m_BoneWeights = keepWeights ? Array.Empty<BoneWeight>() : null;
             DropRuntimeBoneWeights(keepWeights);
             m_BlendShapes.Clear();
+            InvalidateBlendShapeBuffers();
             foreach (var s in m_SubMeshes)
             {
                 s.Indices = Array.Empty<int>();
@@ -1637,6 +1638,7 @@ namespace UnityEngine
             EndBindposeViews();
             InvalidateBoneWeightArrays();
             ReleaseBoneWeightBuffers();
+            ReleaseBlendShapeBuffers();
             ReleaseGraphicsBufferOwner();
             Native.ReleaseMesh(m_Handle);
             m_Handle = 0;

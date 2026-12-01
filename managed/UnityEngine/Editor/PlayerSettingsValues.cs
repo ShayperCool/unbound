@@ -173,6 +173,39 @@ namespace UnityEditor
             set => Store("playModeTestRunnerEnabled", value ? 1 : 0);
         }
 
+        static bool? s_LegacyClampBlendShapeWeights;
+
+        internal static void ResetLegacyClampBlendShapeWeightsCache() => s_LegacyClampBlendShapeWeights = null;
+
+        /// <summary>Zero-allocation cached read for per-frame SkinnedMeshRenderer blend shape evaluation.</summary>
+        internal static bool LegacyClampBlendShapeWeightsFast =>
+            s_LegacyClampBlendShapeWeights ??= StoredInt("legacyClampBlendShapeWeights", 0) != 0;
+
+        public static bool legacyClampBlendShapeWeights
+        {
+            [Unbound.ImplementedIn(Compat.BlendShapeBuffersFamily)]
+            get
+            {
+                if (!Compat.BlendShapeBuffersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.PlayerSettings.legacyClampBlendShapeWeights");
+                    return false;
+                }
+                return LegacyClampBlendShapeWeightsFast;
+            }
+            [Unbound.ImplementedIn(Compat.BlendShapeBuffersFamily)]
+            set
+            {
+                if (!Compat.BlendShapeBuffersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.PlayerSettings.legacyClampBlendShapeWeights");
+                    return;
+                }
+                s_LegacyClampBlendShapeWeights = value;
+                Store("legacyClampBlendShapeWeights", value ? 1 : 0);
+            }
+        }
+
         public static bool resizableWindow
         {
             get => StoredInt("resizableWindow", 0) != 0;
