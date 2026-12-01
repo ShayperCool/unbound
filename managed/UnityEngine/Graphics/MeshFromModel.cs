@@ -208,6 +208,7 @@ namespace UnityEngine
             m_IndexFormat = saved.m_IndexFormat;
             ClearPackedChannels(false);
             m_BlendShapes.Clear();
+            InvalidateBlendShapeBuffers();
             m_DeferredModel = true;
             m_ModelGuid = saved.m_ModelGuid;
             m_ModelMeshIndex = saved.m_ModelMeshIndex;

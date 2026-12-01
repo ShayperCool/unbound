@@ -719,6 +719,13 @@ namespace Unbound.Runtime
         internal static bool EditorHandlesMathMeasured => Family == ReleaseFamily.Unity6000_0;
         internal static bool EditorHandlesVisualMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Mesh blend-shape GPU buffers (<see cref="UnityEngine.Mesh.GetBlendShapeBuffer"/>,
+        /// <see cref="UnityEngine.Mesh.GetBlendShapeBufferRange"/>) and
+        /// <see cref="UnityEditor.PlayerSettings.legacyClampBlendShapeWeights"/> measured on Unity
+        /// 6000.0.71f1 (tests/projects/blendshapebuffers).</summary>
+        internal const string BlendShapeBuffersFamily = "6000.0";
+        internal static bool BlendShapeBuffersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Non-visual Editor GUI helpers (ShaderGUI, L10n, EditorGUIUtility icon/content/lock,
         /// SplitterState/SplitterGUILayout, EditorGUIExt.FromToRect, IMGUIContainer.cullingEnabled)
         /// measured by tests/projects/editorguihelpers on Unity 6000.0.71f1.</summary>
