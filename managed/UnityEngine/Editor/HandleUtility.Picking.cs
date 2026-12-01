@@ -233,6 +233,9 @@ namespace UnityEditor
             if (EditorGUIUtility.pixelsPerPoint != 1f)
                 Stubs.Ignored("HandleUtility.PickRectObjects.PixelsPerPoint",
                     "HandleUtility.PickRectObjects with EditorGUIUtility.pixelsPerPoint != 1 is not measured");
+            if (cam.orthographic)
+                Stubs.Ignored("HandleUtility.PickRectObjects.Orthographic",
+                    "HandleUtility.PickRectObjects with an orthographic camera is not measured");
 
             Rect px = EditorGUIUtility.PointsToPixels(rect);
             float w = Mathf.Max(1f, cam.pixelWidth);
@@ -248,77 +251,76 @@ namespace UnityEditor
             GeometryUtility.CalculateFrustumPlanes(cam, s_FrustumPlanes);
             s_RectSeen.Clear();
             s_RectResults.Clear();
-
-            // 1. Renderers (frustum-culled, no depth occlusion — matches Unity 6000.0 PickRectObjects).
-            foreach (var renderer in RenderRegistry.Renderers)
-            {
-                if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
-                var go = renderer.gameObject;
-                if ((cam.cullingMask & (1 << go.layer)) == 0) continue;
-                if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
-                if (!GeometryUtility.TestPlanesAABB(s_FrustumPlanes, renderer.bounds)) continue;
-                if (RendererIntersectsViewportRect(cam, renderer, xMin, xMax, yMin, yMax))
-                    AddPickedRectObject(go, selectPrefabRootsOnly);
-            }
-
-            // 2. Built-in gizmo components (Camera, Light, AudioSource) in a zero-allocation loaded-scene walk.
-            float farClip = cam.farClipPlane;
-            int cullingMask = cam.cullingMask;
-            void VisitScene(SceneData scene)
-            {
-                if (scene == null) return;
-                var roots = scene.Roots;
-                for (int r = 0; r < roots.Count; r++)
-                {
-                    var root = roots[r];
-                    if (root == null || root.m_Destroyed) continue;
-                    s_WalkStack.Push(root.m_Transform);
-                    while (s_WalkStack.Count > 0)
-                    {
-                        var tr = s_WalkStack.Pop();
-                        var go = tr.m_GameObject;
-                        if (go == null || go.m_Destroyed || !go.m_IsActive || go.m_AwaitingSceneAwake) continue;
-                        var children = tr.m_Children;
-                        for (int ci = children.Count - 1; ci >= 0; ci--)
-                            s_WalkStack.Push(children[ci]);
-                        if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
-                        if ((cullingMask & (1 << go.layer)) == 0) continue;
-                        if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
-                        bool hasGizmo = false;
-                        var comps = go.m_Components;
-                        for (int i = 0; i < comps.Count; i++)
-                        {
-                            var c = comps[i];
-                            if (c == null || c.m_Destroyed) continue;
-                            if (c is Camera || c is Light || c is AudioSource)
-                                hasGizmo = true;
-                            else if (c is RectTransform)
-                                Stubs.Ignored("HandleUtility.PickRectObjects.RectTransform",
-                                    "RectTransform rect picking in HandleUtility.PickRectObjects is not measured");
-                        }
-                        if (!hasGizmo) continue;
-                        Vector3 vp = cam.WorldToViewportPoint(tr.position);
-                        if (vp.z >= 0f && vp.z <= farClip && vp.x >= xMin && vp.x < xMax && vp.y >= yMin && vp.y < yMax)
-                            AddPickedRectObject(go, selectPrefabRootsOnly);
-                    }
-                }
-            }
             s_WalkStack.Clear();
             try
             {
+                // 1. Renderers (frustum-culled, no depth occlusion — matches Unity 6000.0 PickRectObjects).
+                foreach (var renderer in RenderRegistry.Renderers)
+                {
+                    if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
+                    var go = renderer.gameObject;
+                    if ((cam.cullingMask & (1 << go.layer)) == 0) continue;
+                    if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
+                    if (!GeometryUtility.TestPlanesAABB(s_FrustumPlanes, renderer.bounds)) continue;
+                    if (RendererIntersectsViewportRect(cam, renderer, xMin, xMax, yMin, yMax))
+                        AddPickedRectObject(go, selectPrefabRootsOnly);
+                }
+
+                // 2. Built-in gizmo components (Camera, Light, AudioSource) in a zero-allocation loaded-scene walk.
+                float minZ = cam.orthographic ? cam.nearClipPlane : 0f;
+                float farClip = cam.farClipPlane;
+                int cullingMask = cam.cullingMask;
+                void VisitScene(SceneData scene)
+                {
+                    if (scene == null) return;
+                    var roots = scene.Roots;
+                    for (int r = 0; r < roots.Count; r++)
+                    {
+                        var root = roots[r];
+                        if (root == null || root.m_Destroyed) continue;
+                        s_WalkStack.Push(root.m_Transform);
+                        while (s_WalkStack.Count > 0)
+                        {
+                            var tr = s_WalkStack.Pop();
+                            var go = tr.m_GameObject;
+                            if (go == null || go.m_Destroyed || !go.m_IsActive || go.m_AwaitingSceneAwake) continue;
+                            var children = tr.m_Children;
+                            for (int ci = children.Count - 1; ci >= 0; ci--)
+                                s_WalkStack.Push(children[ci]);
+                            if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                            if ((cullingMask & (1 << go.layer)) == 0) continue;
+                            if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
+                            bool hasGizmo = false;
+                            var comps = go.m_Components;
+                            for (int i = 0; i < comps.Count; i++)
+                            {
+                                var c = comps[i];
+                                if (c == null || c.m_Destroyed) continue;
+                                if (c is Camera || c is Light || c is AudioSource)
+                                    hasGizmo = true;
+                                else if (c is RectTransform)
+                                    Stubs.Ignored("HandleUtility.PickRectObjects.RectTransform",
+                                        "RectTransform rect picking in HandleUtility.PickRectObjects is not measured");
+                            }
+                            if (!hasGizmo) continue;
+                            Vector3 vp = cam.WorldToViewportPoint(tr.position);
+                            if (vp.z >= minZ && vp.z <= farClip && vp.x >= xMin && vp.x < xMax && vp.y >= yMin && vp.y < yMax)
+                                AddPickedRectObject(go, selectPrefabRootsOnly);
+                        }
+                    }
+                }
                 var loaded = SceneRegistry.Loaded;
                 for (int si = 0; si < loaded.Count; si++) VisitScene(loaded[si]);
                 VisitScene(SceneRegistry.ExistingDontDestroyOnLoad);
+
+                return s_RectResults.ToArray();
             }
             finally
             {
                 s_WalkStack.Clear();
+                s_RectSeen.Clear();
+                s_RectResults.Clear();
             }
-
-            var array = s_RectResults.ToArray();
-            s_RectSeen.Clear();
-            s_RectResults.Clear();
-            return array;
         }
 
         static bool RendererIntersectsViewportRect(Camera cam, Renderer renderer, float xMin, float xMax, float yMin, float yMax)
@@ -348,11 +350,12 @@ namespace UnityEditor
             // Match Unity 6000.0.71f1 PickRectObjects (tests/projects/handlesvisual pick.rectHalfFront,
             // pick.rectSpanningQuad, pick.rectFarClipped, pick.rectDiagonalMiss):
             // all mesh vertices must project inside the marquee rect (in front of camera and within far clip).
+            float minZ = cam.orthographic ? cam.nearClipPlane : 0f;
             float farClip = cam.farClipPlane;
             for (int i = 0; i < verts.Length; i++)
             {
                 Vector3 vp = cam.WorldToViewportPoint(l2w.MultiplyPoint3x4(verts[i]));
-                if (vp.z < 0f || vp.z > farClip) return false;
+                if (vp.z < minZ || vp.z > farClip) return false;
                 if (vp.x < xMin || vp.x >= xMax || vp.y < yMin || vp.y >= yMax) return false;
             }
             return true;
@@ -365,77 +368,88 @@ namespace UnityEditor
 
             EnsurePickTargets(width, height);
             s_IgnoreSet.Clear();
-            if (ignore != null)
-                for (int i = 0; i < ignore.Length; i++)
-                    if (ignore[i] != null) s_IgnoreSet.Add(ignore[i]);
-
             s_FilterSet.Clear();
-            if (filter != null)
-                for (int i = 0; i < filter.Length; i++)
-                    if (filter[i] != null) s_FilterSet.Add(filter[i]);
-            bool hasFilter = s_FilterSet.Count > 0;
-
             s_PickEntries.Clear();
-            GeometryUtility.CalculateFrustumPlanes(cam, s_FrustumPlanes);
-            var sv = SceneVisibilityManager.instance;
-
             s_PickCmd ??= new CommandBuffer { name = "HandleUtility.Pick" };
-            s_PickCmd.Clear();
-            s_PickCmd.SetRenderTarget(s_PickRT);
-            s_PickCmd.ClearRenderTarget(true, true, Color.clear);
-            s_PickCmd.SetViewport(new Rect(0f, 0f, width, height));
-            s_PickCmd.SetViewProjectionMatrices(cam.worldToCameraMatrix, cam.projectionMatrix);
-
-            int nextId = 1;
-            foreach (var renderer in RenderRegistry.Renderers)
+            bool ok = false;
+            try
             {
-                if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
-                var go = renderer.gameObject;
-                if ((cam.cullingMask & (1 << go.layer)) == 0) continue;
-                if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
-                if (s_IgnoreSet.Contains(go)) continue;
-                if (hasFilter && !s_FilterSet.Contains(go)) continue;
-                Mesh mesh = null;
-                if (renderer is MeshRenderer && renderer.TryGetComponent<MeshFilter>(out var mf))
-                    mesh = mf.sharedMesh;
-                else if (renderer is SkinnedMeshRenderer smr)
-                    mesh = smr.sharedMesh;
-                else
-                {
-                    Stubs.Ignored("HandleUtility.PickGameObject." + renderer.GetType().Name,
-                        "does not pick " + renderer.GetType().Name + " (only MeshRenderer and SkinnedMeshRenderer are picked)");
-                    continue;
-                }
-                if (mesh == null) continue;
-                if (!GeometryUtility.TestPlanesAABB(s_FrustumPlanes, renderer.bounds)) continue;
+                if (ignore != null)
+                    for (int i = 0; i < ignore.Length; i++)
+                        if (ignore[i] != null) s_IgnoreSet.Add(ignore[i]);
 
-                int matCount = renderer.m_Materials?.Length ?? 0;
-                int submeshes = Math.Max(1, Math.Min(mesh.subMeshCount, matCount));
-                for (int sub = 0; sub < submeshes; sub++)
+                if (filter != null)
+                    for (int i = 0; i < filter.Length; i++)
+                        if (filter[i] != null) s_FilterSet.Add(filter[i]);
+                bool hasFilter = s_FilterSet.Count > 0;
+
+                GeometryUtility.CalculateFrustumPlanes(cam, s_FrustumPlanes);
+                var sv = SceneVisibilityManager.instance;
+
+                s_PickCmd.Clear();
+                s_PickCmd.SetRenderTarget(s_PickRT);
+                s_PickCmd.ClearRenderTarget(true, true, Color.clear);
+                s_PickCmd.SetViewport(new Rect(0f, 0f, width, height));
+                s_PickCmd.SetViewProjectionMatrices(cam.worldToCameraMatrix, cam.projectionMatrix);
+
+                int nextId = 1;
+                foreach (var renderer in RenderRegistry.Renderers)
                 {
-                    int id = nextId++;
-                    s_PickEntries.Add((renderer, sub));
-                    while (s_PickMaterials.Count < id) s_PickMaterials.Add(null);
-                    var mat = s_PickMaterials[id - 1];
-                    if (mat == null || mat.shader != shader)
+                    if (renderer == null || !renderer.enabled || !renderer.gameObject.activeInHierarchy) continue;
+                    var go = renderer.gameObject;
+                    if ((cam.cullingMask & (1 << go.layer)) == 0) continue;
+                    if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
+                    if (s_IgnoreSet.Contains(go)) continue;
+                    if (hasFilter && !s_FilterSet.Contains(go)) continue;
+                    Mesh mesh = null;
+                    if (renderer is MeshRenderer)
                     {
-                        if (mat != null) UnityEngine.Object.DestroyImmediate(mat);
-                        s_PickMaterials[id - 1] = mat = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+                        if (renderer.TryGetComponent<MeshFilter>(out var mf))
+                            mesh = mf.sharedMesh;
                     }
-                    mat.SetVector(s_SelectionIdProp, EncodeSelectionId(id));
-                    s_PickCmd.DrawRenderer(renderer, mat, sub, 0);
+                    else if (renderer is SkinnedMeshRenderer smr)
+                    {
+                        mesh = smr.sharedMesh;
+                    }
+                    else
+                    {
+                        Stubs.Ignored("HandleUtility.PickGameObject." + renderer.GetType().Name,
+                            "does not pick " + renderer.GetType().Name + " (only MeshRenderer and SkinnedMeshRenderer are picked)");
+                        continue;
+                    }
+                    if (mesh == null) continue;
+                    if (!GeometryUtility.TestPlanesAABB(s_FrustumPlanes, renderer.bounds)) continue;
+
+                    int matCount = renderer.m_Materials?.Length ?? 0;
+                    int submeshes = Math.Max(1, Math.Min(mesh.subMeshCount, matCount));
+                    for (int sub = 0; sub < submeshes; sub++)
+                    {
+                        int id = nextId++;
+                        s_PickEntries.Add((renderer, sub));
+                        while (s_PickMaterials.Count < id) s_PickMaterials.Add(null);
+                        var mat = s_PickMaterials[id - 1];
+                        if (mat == null || mat.shader != shader)
+                        {
+                            if (mat != null) UnityEngine.Object.DestroyImmediate(mat);
+                            s_PickMaterials[id - 1] = mat = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+                        }
+                        mat.SetVector(s_SelectionIdProp, EncodeSelectionId(id));
+                        s_PickCmd.DrawRenderer(renderer, mat, sub, 0);
+                    }
                 }
+                var savedStream = GfxStream.Current;
+                try { Graphics.ExecuteCommandBuffer(s_PickCmd); }
+                finally { GfxStream.Restore(savedStream); }
+                ok = true;
+                return true;
             }
-            var savedStream = GfxStream.Current;
-            try { Graphics.ExecuteCommandBuffer(s_PickCmd); }
             finally
             {
-                GfxStream.Restore(savedStream);
                 s_PickCmd.Clear();
                 s_IgnoreSet.Clear();
                 s_FilterSet.Clear();
+                if (!ok) s_PickEntries.Clear();
             }
-            return true;
         }
 
         static void EnsurePickTargets(int width, int height)
