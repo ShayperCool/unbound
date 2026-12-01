@@ -1666,6 +1666,37 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
             }
         }"#,
     );
+    scratch.write(
+        "Assets/FixedFunc.shader",
+        r#"Shader "Tests/S7FixedFunc" {
+            SubShader {
+                Pass {
+                    SetTexture [_MainTex] { combine texture }
+                }
+            }
+        }"#,
+    );
+    scratch.write(
+        "Assets/MixedDrop.shader",
+        r#"Shader "Tests/S7MixedDrop" {
+            SubShader {
+                Tags { "Custom"="Mixed" }
+                Pass {
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+                Pass {
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
     let provider2 = Provider::new(inputs(
         &scratch,
         scratch.0.join("CGIncludes"),
@@ -1676,13 +1707,29 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
     ));
     let use_surf = ask(&provider2, "Tests/S7UseSurf");
     assert_eq!(use_surf["subshaders_known"], true, "{use_surf}");
-    assert_eq!(
-        use_surf["subshaders"][0]["passes"][0]["stages"].as_u64(),
-        Some(
-            (unbound_shaders::keywords::STAGE_VERTEX | unbound_shaders::keywords::STAGE_FRAGMENT)
-                as u64
-        ),
+    assert!(
+        use_surf["subshaders"][0]["passes"][0]["stages"].is_null(),
         "{use_surf}"
+    );
+    let fixed_func = ask(&provider2, "Tests/S7FixedFunc");
+    assert_eq!(fixed_func["subshaders_known"], true, "{fixed_func}");
+    assert!(
+        fixed_func["subshaders"][0]["passes"][0]["stages"].is_null(),
+        "{fixed_func}"
+    );
+    let mixed_drop = ask(&provider2, "Tests/S7MixedDrop");
+    assert_eq!(mixed_drop["subshaders_known"], true, "{mixed_drop}");
+    assert_eq!(
+        mixed_drop["serialized_subshaders_known"], false,
+        "{mixed_drop}"
+    );
+    assert!(
+        mixed_drop["serialized_subshaders"].is_null(),
+        "{mixed_drop}"
+    );
+    assert!(
+        !mixed_drop["reason"].as_str().unwrap_or("").is_empty(),
+        "{mixed_drop}"
     );
     let bad_unsup = ask(&provider2, "Tests/S7BadUnsup");
     assert_eq!(bad_unsup["subshaders_known"], true, "{bad_unsup}");

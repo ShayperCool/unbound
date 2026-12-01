@@ -413,7 +413,7 @@ namespace UnityEditor
 
         static void WarnUnknownSubShaders(ShaderDeclarations d, string api, string answer)
         {
-            if (!d.SubShadersKnown && string.IsNullOrEmpty(d.Reason))
+            if (!d.SubShadersKnown && !d.ReasonLogged)
                 Stubs.Ignored(api, $"shader SubShader declarations are not known; {answer}");
         }
 
@@ -521,7 +521,7 @@ namespace UnityEditor
             var d = ShaderDeclarations.Of(shader);
             if (!d.SerializedSubShadersKnown)
             {
-                if (string.IsNullOrEmpty(d.Reason))
+                if (!d.ReasonLogged)
                     Stubs.Ignored("ShaderUtil.FindSerializedSubShaderTagValue", "serialized SubShader declarations are not known; returns 0");
                 return 0;
             }
@@ -588,7 +588,7 @@ namespace UnityEditor
             var d = ShaderDeclarations.Of(s);
             if (!d.SerializedSubShadersKnown)
             {
-                if (string.IsNullOrEmpty(d.Reason))
+                if (!d.ReasonLogged)
                     Stubs.Ignored(api, "shader serialized SubShader declarations are not known; answers empty/false");
                 return false;
             }

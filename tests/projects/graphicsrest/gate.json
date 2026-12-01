@@ -7,10 +7,14 @@
     "managed/UnityEngine/Editor/ShaderUtil.cs",
     "managed/UnityEngine/Editor/ShaderData.cs",
     "managed/UnityEngine/Editor/LightmapEditorSettings.cs",
+    "managed/UnityEngine/Graphics/LightingSettings.cs",
     "managed/UnityEngine/Graphics/ShaderDeclarations.cs",
     "managed/UnityEngine/Graphics/ShaderPasses.cs",
+    "managed/UnityEngine/Graphics/Srp/SrpData.cs",
     "crates/unbound/src/declarations.rs",
     "crates/unbound-assets/src/builtin_shaders.rs",
+    "crates/unbound-runtime/src/shader_declarations.rs",
+    "crates/unbound-shaders/src/keywords.rs",
     "tests/projects/graphicsrest/"
   ]
 }

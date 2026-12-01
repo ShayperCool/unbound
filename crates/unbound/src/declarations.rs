@@ -676,9 +676,17 @@ impl State {
                 keywords: Err(why),
             };
         };
+        let has_mixed_dropped = lab
+            .subshaders
+            .iter()
+            .any(|sub| !sub.dropped.is_empty() && !sub.passes.is_empty());
         let has_unsupported = lab.subshaders.iter().any(|sub| sub.unsupported);
         let serialized_count = Some(lab.subshaders.len());
-        let serialized_subshaders = if has_unsupported {
+        let serialized_subshaders = if has_mixed_dropped {
+            Some(Err(Unknown::fixed(
+                "serialized SubShader passes with mixed supported and renderer-excluded passes are not measured",
+            )))
+        } else if has_unsupported {
             Some(self.subshader_list(inputs, lab, true))
         } else {
             None
@@ -1154,7 +1162,7 @@ impl State {
                     "fixed-function variant choices are not read",
                 )),
                 None,
-                Some(0),
+                None,
                 None,
             );
         };
@@ -1163,10 +1171,7 @@ impl State {
             return (
                 Err(Unknown::fixed("surface variant choices are not read")),
                 None,
-                Some(
-                    unbound_shaders::keywords::STAGE_VERTEX
-                        | unbound_shaders::keywords::STAGE_FRAGMENT,
-                ),
+                None,
                 source_code,
             );
         }
