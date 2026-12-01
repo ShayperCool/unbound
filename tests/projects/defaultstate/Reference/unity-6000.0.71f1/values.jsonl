@@ -3237,6 +3237,9 @@
 {"key":"UnityEngine.BillboardRenderer/Property/UnityEngine.Renderer/staticShadowCaster","status":"value","value":"false"}
 {"key":"UnityEngine.BillboardRenderer/Property/UnityEngine.Renderer/useLightProbes","status":"value","value":"false"}
 {"key":"UnityEngine.BillboardRenderer/Property/UnityEngine.Renderer/worldToLocalMatrix","status":"value","value":"UnityEngine.Matrix4x4{m00=1;m10=0;m20=0;m30=0;m01=0;m11=1;m21=0;m31=0;m02=0;m12=0;m22=1;m32=0;m03=0;m13=0;m23=0;m33=1}"}
+{"key":"UnityEngine.BlendShapeBufferRange/@factory","status":"value","value":"struct"}
+{"key":"UnityEngine.BlendShapeBufferRange/Property/UnityEngine.BlendShapeBufferRange/endIndex","status":"value","value":"0"}
+{"key":"UnityEngine.BlendShapeBufferRange/Property/UnityEngine.BlendShapeBufferRange/startIndex","status":"value","value":"0"}
 {"key":"UnityEngine.BoneWeight/@factory","status":"value","value":"struct"}
 {"key":"UnityEngine.BoneWeight/Property/UnityEngine.BoneWeight/boneIndex0","status":"value","value":"0"}
 {"key":"UnityEngine.BoneWeight/Property/UnityEngine.BoneWeight/boneIndex1","status":"value","value":"0"}
