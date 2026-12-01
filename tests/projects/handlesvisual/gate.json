@@ -9,6 +9,7 @@
     "managed/UnityEngine/Editor/HandleUtility.Picking.cs",
     "managed/UnityEngine/Editor/Editors.cs",
     "managed/UnityEngine/Graphics/Mesh.cs",
+    "managed/UnityEngine/Runtime/SceneRegistry.cs",
     "managed/UnityEngine/UIElements/Assets/UiAssets.cs",
     "tests/projects/handlesvisual/",
     "tests/projects/imguiskin/",

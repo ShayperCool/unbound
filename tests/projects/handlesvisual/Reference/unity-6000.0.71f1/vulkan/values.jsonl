@@ -32,6 +32,8 @@
 {"k":"pick.submesh1SelectBase.matIndex","v":0}
 {"k":"pick.rectAll","v":"BackCube,FrontCube,HandlesVisualCam,SideChild,SubmeshQuad"}
 {"k":"pick.rectRight","v":"SideChild"}
+{"k":"pick.rectHalfFront","v":false}
+{"k":"pick.rectSpanningQuad","v":false}
 {"k":"vertex.hit","v":true}
 {"k":"vertex.hitPos","v":"0.600,0.600,-0.250"}
 {"k":"vertex.ignoreFront","v":true}
