@@ -212,13 +212,18 @@ namespace UnityEditor
 
             public CameraSettings()
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.ctor");
+                    return;
+                }
                 m_Speed = 1f;
                 m_SpeedNormalized = 0.5f;
                 m_SpeedMin = 0.01f;
                 m_SpeedMax = 2f;
                 m_EasingEnabled = true;
                 m_EasingDuration = defaultEasingDuration;
-                fieldOfView = kDefaultPerspectiveFov;
+                m_FieldOfViewHorizontalOrVertical = kDefaultPerspectiveFov;
                 m_DynamicClip = true;
                 m_OcclusionCulling = false;
                 m_NearClip = 0.03f;
@@ -228,13 +233,18 @@ namespace UnityEditor
 
             internal CameraSettings(CameraSettings other)
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.ctor");
+                    return;
+                }
                 m_Speed = other.m_Speed;
                 m_SpeedNormalized = other.m_SpeedNormalized;
                 m_SpeedMin = other.m_SpeedMin;
                 m_SpeedMax = other.m_SpeedMax;
                 m_EasingEnabled = other.m_EasingEnabled;
                 m_EasingDuration = other.m_EasingDuration;
-                fieldOfView = other.fieldOfView;
+                m_FieldOfViewHorizontalOrVertical = other.m_FieldOfViewHorizontalOrVertical;
                 m_DynamicClip = other.m_DynamicClip;
                 m_OcclusionCulling = other.m_OcclusionCulling;
                 m_NearClip = other.m_NearClip;
@@ -244,15 +254,32 @@ namespace UnityEditor
 
             public float speed
             {
-                get => m_Speed;
-                set => speedNormalized = Mathf.InverseLerp(m_SpeedMin, m_SpeedMax, value);
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.speed"); return default; }
+                    return m_Speed;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.speed"); return; }
+                    speedNormalized = Mathf.InverseLerp(m_SpeedMin, m_SpeedMax, value);
+                }
             }
 
             public float speedNormalized
             {
-                get => m_SpeedNormalized;
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.speedNormalized"); return default; }
+                    return m_SpeedNormalized;
+                }
+                [Unbound.ImplementedIn("6000.0")]
                 set
                 {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.speedNormalized"); return; }
                     m_SpeedNormalized = Mathf.Clamp01(value);
                     m_Speed = Mathf.Lerp(m_SpeedMin, m_SpeedMax, m_SpeedNormalized);
                 }
@@ -260,36 +287,92 @@ namespace UnityEditor
 
             public float speedMin
             {
-                get => m_SpeedMin;
-                set => SetSpeedMinMax(value, m_SpeedMax);
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.speedMin"); return default; }
+                    return m_SpeedMin;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.speedMin"); return; }
+                    SetSpeedMinMax(value, m_SpeedMax);
+                }
             }
 
             public float speedMax
             {
-                get => m_SpeedMax;
-                set => SetSpeedMinMax(m_SpeedMin, value);
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.speedMax"); return default; }
+                    return m_SpeedMax;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.speedMax"); return; }
+                    SetSpeedMinMax(m_SpeedMin, value);
+                }
             }
 
             public bool easingEnabled
             {
-                get => m_EasingEnabled;
-                set => m_EasingEnabled = value;
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.easingEnabled"); return default; }
+                    return m_EasingEnabled;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.easingEnabled"); return; }
+                    m_EasingEnabled = value;
+                }
             }
 
             public float easingDuration
             {
-                get => m_EasingDuration;
-                set => m_EasingDuration = (float)Math.Round(Mathf.Clamp(value, kAbsoluteEasingDurationMin, kAbsoluteEasingDurationMax), 1);
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.easingDuration"); return default; }
+                    return m_EasingDuration;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.easingDuration"); return; }
+                    m_EasingDuration = (float)Math.Round(Mathf.Clamp(value, kAbsoluteEasingDurationMin, kAbsoluteEasingDurationMax), 1);
+                }
             }
 
             public bool accelerationEnabled
             {
-                get => m_AccelerationEnabled;
-                set => m_AccelerationEnabled = value;
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.accelerationEnabled"); return default; }
+                    return m_AccelerationEnabled;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.accelerationEnabled"); return; }
+                    m_AccelerationEnabled = value;
+                }
             }
 
+            [Unbound.ImplementedIn("6000.0")]
             internal float RoundSpeedToNearestSignificantDecimal(float value)
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.RoundSpeedToNearestSignificantDecimal");
+                    return default;
+                }
                 if (value <= speedMin) return speedMin;
                 if (value >= speedMax) return speedMax;
                 float rng = speedMax - speedMin;
@@ -298,8 +381,14 @@ namespace UnityEditor
                 return (float)Math.Round(value, Mathf.Max(minRnd, rngRnd));
             }
 
+            [Unbound.ImplementedIn("6000.0")]
             internal void SetSpeedMinMax(float min, float max)
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.SetSpeedMinMax");
+                    return;
+                }
                 float minRange = min < 0.001f ? 0.0001f : min < 0.01f ? 0.001f : min < 0.1f ? 0.01f : min < 1f ? 0.1f : 1f;
                 min = Mathf.Clamp(min, kAbsoluteSpeedMin, kAbsoluteSpeedMax - minRange);
                 max = Mathf.Clamp(max, min + minRange, kAbsoluteSpeedMax);
@@ -308,44 +397,107 @@ namespace UnityEditor
                 speed = m_Speed;
             }
 
+            [Unbound.ImplementedIn("6000.0")]
             internal void SetClipPlanes(float near, float far)
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.SetClipPlanes");
+                    return;
+                }
                 farClip = Mathf.Clamp(far, float.Epsilon, k_MaxCameraFarClip);
                 nearClip = Mathf.Max(k_MinCameraNearClip, near);
             }
 
             public float fieldOfView
             {
-                get => m_FieldOfViewHorizontalOrVertical;
-                set => m_FieldOfViewHorizontalOrVertical = value;
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.fieldOfView"); return default; }
+                    return m_FieldOfViewHorizontalOrVertical;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.fieldOfView"); return; }
+                    m_FieldOfViewHorizontalOrVertical = value;
+                }
             }
 
             public float nearClip
             {
-                get => m_NearClip;
-                set => m_NearClip = value;
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.nearClip"); return default; }
+                    return m_NearClip;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.nearClip"); return; }
+                    m_NearClip = value;
+                }
             }
 
             public float farClip
             {
-                get => m_FarClip;
-                set => m_FarClip = value;
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.farClip"); return default; }
+                    return m_FarClip;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.farClip"); return; }
+                    m_FarClip = value;
+                }
             }
 
             public bool dynamicClip
             {
-                get => m_DynamicClip;
-                set => m_DynamicClip = value;
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.dynamicClip"); return default; }
+                    return m_DynamicClip;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.dynamicClip"); return; }
+                    m_DynamicClip = value;
+                }
             }
 
             public bool occlusionCulling
             {
-                get => m_OcclusionCulling;
-                set => m_OcclusionCulling = value;
+                [Unbound.ImplementedIn("6000.0")]
+                get
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.occlusionCulling"); return default; }
+                    return m_OcclusionCulling;
+                }
+                [Unbound.ImplementedIn("6000.0")]
+                set
+                {
+                    if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.CameraSettings.occlusionCulling"); return; }
+                    m_OcclusionCulling = value;
+                }
             }
         }
 
         [SerializeField] CameraSettings m_CameraSettings;
+
+        internal override void PrepareCreationCallbacks()
+        {
+            base.PrepareCreationCallbacks();
+            if (Compat.DefaultConstructorStateMeasured)
+                m_CameraSettings ??= new CameraSettings();
+        }
 
         public CameraSettings cameraSettings
         {
@@ -357,7 +509,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.cameraSettings");
                     return default;
                 }
-                return m_CameraSettings ??= new CameraSettings();
+                return m_CameraSettings;
             }
             [Unbound.ImplementedIn("6000.0")]
             set

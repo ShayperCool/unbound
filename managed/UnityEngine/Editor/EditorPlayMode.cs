@@ -50,6 +50,11 @@ namespace UnityEditor
 
         public EditorDragging(IPropertyView inspectorWindow)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorDragging.ctor");
+                return;
+            }
             m_InspectorWindow = inspectorWindow;
         }
     }
