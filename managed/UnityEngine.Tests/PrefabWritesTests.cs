@@ -1652,6 +1652,80 @@ namespace UnityEngine.Tests
             Assert.Equal("RenamedVar", varRoot.name);
             Assert.False(EditorUtility.IsDirty(varRoot));
             Assert.Equal(varYaml, File.ReadAllText(varDisk));
+
+            // Variant prefab WITH m_AddedGameObjects child (whose m_Father is a stripped Transform):
+            // RenameMainObject must NOT corrupt the added child's m_Name on disk.
+            var varAddedGuid = Guid.NewGuid().ToString("N");
+            var varAddedPath = "Assets/RenamedAddedVar.prefab";
+            var varAddedDisk = Path.Combine(m_Project, varAddedPath);
+            const string varAddedYaml =
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n"
+                + "--- !u!1 &150584435658824689\nGameObject:\n  m_Name: Extra\n"
+                + "--- !u!4 &8603067573836771030\nTransform:\n  m_GameObject: {fileID: 150584435658824689}\n  m_Father: {fileID: 4869037490772719495}\n"
+                + "--- !u!1001 &5378915781794108824\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications:\n    - target: {fileID: 100, guid: 11111111111111111111111111111111, type: 3}\n      propertyPath: m_Name\n      value: OuterVariant\n      objectReference: {fileID: 0}\n    m_AddedGameObjects:\n    - targetCorrespondingSourceObject: {fileID: 200, guid: 11111111111111111111111111111111, type: 3}\n      insertIndex: -1\n      addedObject: {fileID: 8603067573836771030}\n"
+                + "--- !u!4 &4869037490772719495 stripped\nTransform:\n  m_PrefabInstance: {fileID: 5378915781794108824}\n";
+            File.WriteAllText(varAddedDisk, varAddedYaml);
+            File.WriteAllText(varAddedDisk + ".meta",
+                $"fileFormatVersion: 2\nguid: {varAddedGuid}\nPrefabImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
+            AssetDatabase.RenameMainObject(varAddedPath, "Assets/OuterVariant.prefab");
+            Assert.Equal(varAddedYaml, File.ReadAllText(varAddedDisk));
+
+            // Plain prefab with a nested PrefabInstance that has an m_AddedGameObjects child
+            // appearing BEFORE the real root in YAML document order: RenameMainObject rewrites
+            // only the real root's m_Name and leaves the added child's m_Name intact.
+            var plainAddedGuid = Guid.NewGuid().ToString("N");
+            var plainAddedPath = "Assets/RenamedOuter.prefab";
+            var plainAddedDisk = Path.Combine(m_Project, plainAddedPath);
+            const string plainAddedYaml =
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n"
+                + "--- !u!1 &691620144932554769\nGameObject:\n  m_Name: Hat\n"
+                + "--- !u!4 &4283853422280558029\nTransform:\n  m_GameObject: {fileID: 691620144932554769}\n  m_Father: {fileID: 5501099740160324644}\n"
+                + "--- !u!1 &5728403644173197432\nGameObject:\n  m_Name: OuterValidate\n"
+                + "--- !u!4 &2747430207545555218\nTransform:\n  m_GameObject: {fileID: 5728403644173197432}\n  m_Father: {fileID: 0}\n"
+                + "--- !u!1001 &4643191072516766392\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 2747430207545555218}\n    m_AddedGameObjects:\n    - targetCorrespondingSourceObject: {fileID: 300, guid: 22222222222222222222222222222222, type: 3}\n      insertIndex: -1\n      addedObject: {fileID: 4283853422280558029}\n"
+                + "--- !u!4 &5501099740160324644 stripped\nTransform:\n  m_PrefabInstance: {fileID: 4643191072516766392}\n";
+            File.WriteAllText(plainAddedDisk, plainAddedYaml);
+            File.WriteAllText(plainAddedDisk + ".meta",
+                $"fileFormatVersion: 2\nguid: {plainAddedGuid}\nPrefabImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
+            AssetDatabase.RenameMainObject(plainAddedPath, "Assets/OuterValidate.prefab");
+            var plainAddedAfter = File.ReadAllText(plainAddedDisk);
+            Assert.Contains("  m_Name: Hat\n", plainAddedAfter);
+            Assert.Contains("  m_Name: RenamedOuter\n", plainAddedAfter);
+            Assert.DoesNotContain("  m_Name: OuterValidate", plainAddedAfter);
+
+            // GUID-only .prefab.meta (no PrefabImporter: section): still treated as PrefabImporter.
+            var guidOnlyGuid = Guid.NewGuid().ToString("N");
+            var guidOnlyPath = "Assets/TemplateRenamed.prefab";
+            var guidOnlyDisk = Path.Combine(m_Project, guidOnlyPath);
+            const string guidOnlyYaml =
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n"
+                + "--- !u!1 &100\nGameObject:\n  m_Name: TemplateA\n"
+                + "--- !u!4 &200\nTransform:\n  m_GameObject: {fileID: 100}\n  m_Father: {fileID: 0}\n";
+            File.WriteAllText(guidOnlyDisk, guidOnlyYaml);
+            File.WriteAllText(guidOnlyDisk + ".meta", $"fileFormatVersion: 2\nguid: {guidOnlyGuid}\n");
+            var guidOnlyFile = new LoadedFile { Path = guidOnlyPath, Guid = guidOnlyGuid };
+            GameObject guidOnlyRoot;
+            using (ObjectRegistry.AsAssets())
+            {
+                guidOnlyRoot = new GameObject("Template", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var t = (Transform)ComponentFactory.Create(typeof(Transform), guidOnlyRoot, deserializing: true);
+                t.IsPersistentAsset = true;
+                guidOnlyRoot.m_Transform = t;
+                guidOnlyRoot.m_Components.Add(t);
+                guidOnlyFile.Objects[100] = guidOnlyRoot;
+                guidOnlyFile.Objects[200] = t;
+            }
+            guidOnlyFile.MainObject = guidOnlyRoot;
+            guidOnlyFile.Roots.Add(guidOnlyRoot);
+            m_Made.Add(guidOnlyRoot);
+            m_Dependents.Add(guidOnlyFile);
+            AssetDatabaseRuntime.AddLoaded(guidOnlyFile);
+            EditorUtility.ClearDirty(guidOnlyRoot);
+            AssetDatabase.RenameMainObject(guidOnlyPath, "Assets/Template.prefab");
+            Assert.Equal("TemplateRenamed", guidOnlyRoot.name);
+            Assert.False(EditorUtility.IsDirty(guidOnlyRoot));
+            Assert.Contains("  m_Name: TemplateRenamed", File.ReadAllText(guidOnlyDisk));
+            Assert.DoesNotContain("  m_Name: TemplateA", File.ReadAllText(guidOnlyDisk));
         }
     }
 }

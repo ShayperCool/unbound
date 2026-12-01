@@ -692,7 +692,9 @@ namespace UnityEditor
                     path.StartsWith("Assets/WebPlayerTemplates/", StringComparison.OrdinalIgnoreCase);
                 bool hasOverride = s_ImporterOverride.IsMatch(meta);
                 bool isTextAsset = !isNative && !isSpecialDefaultFolder && !hasOverride && s_TextScriptImporter.IsMatch(meta);
-                bool isPrefab = !isNative && !isSpecialDefaultFolder && !hasOverride && s_PrefabImporter.IsMatch(meta);
+                bool isPrefab = !isNative && !isSpecialDefaultFolder && !hasOverride
+                    && (s_PrefabImporter.IsMatch(meta)
+                        || (path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) && !AssetPaths.HasImporterSection(meta)));
                 if (!isNative && !isTextAsset && !isPrefab) return;
                 name = Path.GetFileNameWithoutExtension(path);
                 if (isPrefab)
@@ -735,13 +737,28 @@ namespace UnityEditor
             rootGameObjectId = 0;
             if (!text.StartsWith("%YAML", StringComparison.Ordinal)) return false;
             var docs = UnityYamlText.Parse(text);
-            var transformIds = new HashSet<long>();
             var gameObjectIds = new HashSet<long>();
+            var addedTransformIds = new HashSet<long>();
             foreach (var doc in docs)
             {
                 if (doc.Header.EndsWith(" stripped", StringComparison.Ordinal)) continue;
-                if (doc.ClassId == 4 || doc.ClassId == 224) transformIds.Add(doc.FileId);
-                else if (doc.ClassId == 1) gameObjectIds.Add(doc.FileId);
+                if (doc.ClassId == 1001)
+                {
+                    var modification = doc.Body.Get("m_Modification");
+                    if (SceneFiles.ParseFileId(modification?.Get("m_TransformParent")) == 0)
+                        return false;
+                    var added = modification?.Get("m_AddedGameObjects")?.Items;
+                    if (added != null)
+                        foreach (var entry in added)
+                        {
+                            long addedId = SceneFiles.ParseFileId(entry.Get("addedObject"));
+                            if (addedId != 0) addedTransformIds.Add(addedId);
+                        }
+                }
+                else if (doc.ClassId == 1)
+                {
+                    gameObjectIds.Add(doc.FileId);
+                }
             }
             if (gameObjectIds.Count == 0) return false;
             long bestOrder = long.MaxValue;
@@ -753,7 +770,7 @@ namespace UnityEditor
                 if (doc.ClassId != 4 && doc.ClassId != 224) continue;
                 long goId = SceneFiles.ParseFileId(doc.Body.Get("m_GameObject"));
                 long fatherId = SceneFiles.ParseFileId(doc.Body.Get("m_Father"));
-                if (fatherId != 0 && transformIds.Contains(fatherId))
+                if (fatherId != 0 || addedTransformIds.Contains(doc.FileId))
                 {
                     nonRootGos.Add(goId);
                     continue;
