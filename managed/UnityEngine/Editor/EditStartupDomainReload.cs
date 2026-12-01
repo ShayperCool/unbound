@@ -276,7 +276,7 @@ namespace UnityEditor
             Undo.ClearForDomainReload();
             Selection.EvictDomainObjects(oldContext);
             EditorWindow.ClearDomainState(oldContext);
-            SceneView.ClearUserDefinedCameraModes();
+            SceneView.ClearDomainState();
             UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
             ObjectRegistry.UnregisterDomainObjects(oldContext);
 

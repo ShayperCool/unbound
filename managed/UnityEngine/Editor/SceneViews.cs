@@ -77,6 +77,7 @@ namespace UnityEditor
 
         static readonly List<CameraMode> s_UserDefinedModes = new List<CameraMode>();
 
+        [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]
         [global::System.Obsolete("m_SceneLighting has been deprecated. Use sceneLighting instead (UnityUpgradable) -> UnityEditor.SceneView.sceneLighting", true)]
         public bool m_SceneLighting = Compat.DefaultConstructorStateMeasured;
 
@@ -84,13 +85,21 @@ namespace UnityEditor
         [SerializeField] bool m_Gizmos;
         bool m_ShowGrid;
         [SerializeField] bool m_2DMode;
-        bool m_Orthographic;
-        Vector3 m_PivotValue;
-        Quaternion m_RotationValue;
-        float m_SizeValue;
+        [SerializeField] internal AnimatedValues.AnimVector3 m_Position;
+        [SerializeField] internal AnimatedValues.AnimQuaternion m_Rotation;
+        [SerializeField] AnimatedValues.AnimFloat m_Size;
+        [SerializeField] internal AnimatedValues.AnimBool m_Ortho;
+        [SerializeField] Quaternion m_LastSceneViewRotation;
+        [SerializeField] bool m_LastSceneViewOrtho;
         [SerializeField] CameraMode m_CameraMode;
         [SerializeField] SceneViewState m_SceneViewState;
         VisualElement m_CameraViewVisualElement;
+
+        Action<CameraMode> m_OnCameraModeChanged;
+        Action<bool> m_GridVisibilityChanged;
+        Action<bool> m_SceneLightingChanged;
+        Action<bool> m_DrawGizmosChanged;
+        Action<bool> m_ModeChanged2D;
 
         public SceneView()
         {
@@ -99,19 +108,40 @@ namespace UnityEditor
             m_SceneIsLit = true;
             m_Gizmos = true;
             m_ShowGrid = true;
-            m_SizeValue = kDefaultViewSize;
-            m_SceneViewState = new SceneViewState();
+            m_Position = new AnimatedValues.AnimVector3(Vector3.zero);
+            m_Rotation = new AnimatedValues.AnimQuaternion(kDefaultRotation);
+            m_Size = new AnimatedValues.AnimFloat(kDefaultViewSize);
+            m_Ortho = new AnimatedValues.AnimBool();
+        }
+
+        void EnsureAnimFields()
+        {
+            m_Position ??= new AnimatedValues.AnimVector3(Vector3.zero);
+            m_Rotation ??= new AnimatedValues.AnimQuaternion(kDefaultRotation);
+            m_Size ??= new AnimatedValues.AnimFloat(kDefaultViewSize);
+            m_Ortho ??= new AnimatedValues.AnimBool();
+        }
+
+        internal void Awake()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.Awake");
+                return;
+            }
+            EnsureAnimFields();
+            m_SceneViewState ??= new SceneViewState();
             if (EditorSettings.defaultBehaviorMode == EditorBehaviorMode.Mode2D)
             {
                 m_2DMode = true;
-                m_Orthographic = true;
-                m_RotationValue = Quaternion.identity;
-            }
-            else
-            {
-                m_RotationValue = kDefaultRotation;
+                m_LastSceneViewRotation = kDefaultRotation;
+                m_LastSceneViewOrtho = false;
+                m_Rotation.value = Quaternion.identity;
+                m_Ortho.value = true;
             }
         }
+
+        internal static void ClearDomainState() => s_UserDefinedModes.Clear();
 
         internal static List<CameraMode> userDefinedModes
         {
@@ -201,7 +231,7 @@ namespace UnityEditor
                 }
                 if (m_SceneIsLit == value) return;
                 m_SceneIsLit = value;
-                sceneLightingChanged?.Invoke(value);
+                m_SceneLightingChanged?.Invoke(value);
             }
         }
 
@@ -225,7 +255,7 @@ namespace UnityEditor
                 }
                 if (m_Gizmos == value) return;
                 m_Gizmos = value;
-                drawGizmosChanged?.Invoke(value);
+                m_DrawGizmosChanged?.Invoke(value);
             }
         }
 
@@ -249,8 +279,14 @@ namespace UnityEditor
                 }
                 if (m_ShowGrid == value) return;
                 m_ShowGrid = value;
-                gridVisibilityChanged?.Invoke(value);
+                m_GridVisibilityChanged?.Invoke(value);
             }
+        }
+
+        internal bool showGlobalGrid
+        {
+            get => showGrid;
+            set => showGrid = value;
         }
 
         public bool in2DMode
@@ -273,7 +309,21 @@ namespace UnityEditor
                 }
                 if (m_2DMode == value) return;
                 m_2DMode = value;
-                modeChanged2D?.Invoke(value);
+                EnsureAnimFields();
+                if (m_2DMode)
+                {
+                    m_LastSceneViewRotation = m_Rotation.value;
+                    m_LastSceneViewOrtho = m_Ortho.value;
+                    m_Rotation.value = Quaternion.identity;
+                    m_Ortho.value = true;
+                }
+                else
+                {
+                    m_Rotation.value = m_LastSceneViewRotation;
+                    m_Ortho.value = m_LastSceneViewOrtho;
+                }
+                Stubs.Ignored("UnityEditor.SceneView.On2DModeChange.tools", "SceneView 2D mode transition does not update Tools or animate LookAt");
+                m_ModeChanged2D?.Invoke(value);
             }
         }
 
@@ -286,7 +336,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.orthographic");
                     return default;
                 }
-                return m_Orthographic;
+                EnsureAnimFields();
+                return m_Ortho.value;
             }
             set
             {
@@ -295,7 +346,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.orthographic");
                     return;
                 }
-                m_Orthographic = value;
+                EnsureAnimFields();
+                m_Ortho.value = value;
             }
         }
 
@@ -308,7 +360,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.pivot");
                     return default;
                 }
-                return m_PivotValue;
+                EnsureAnimFields();
+                return m_Position.value;
             }
             set
             {
@@ -317,7 +370,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.pivot");
                     return;
                 }
-                m_PivotValue = value;
+                EnsureAnimFields();
+                m_Position.value = value;
             }
         }
 
@@ -330,7 +384,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.rotation");
                     return default;
                 }
-                return m_2DMode ? Quaternion.identity : m_RotationValue;
+                EnsureAnimFields();
+                return m_2DMode ? Quaternion.identity : m_Rotation.value;
             }
             set
             {
@@ -340,9 +395,14 @@ namespace UnityEditor
                     return;
                 }
                 if (m_2DMode)
+                {
                     Debug.LogWarning("SceneView rotation is fixed to identity when in 2D mode. This will be an error in future versions of Unity.");
+                }
                 else
-                    m_RotationValue = value;
+                {
+                    EnsureAnimFields();
+                    m_Rotation.value = value;
+                }
             }
         }
 
@@ -363,7 +423,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.size");
                     return default;
                 }
-                return m_SizeValue;
+                EnsureAnimFields();
+                return m_Size.value;
             }
             set
             {
@@ -372,7 +433,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.size");
                     return;
                 }
-                m_SizeValue = ValidateSceneSize(value);
+                EnsureAnimFields();
+                m_Size.value = ValidateSceneSize(value);
             }
         }
 
@@ -390,8 +452,9 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.cameraDistance");
                     return default;
                 }
+                EnsureAnimFields();
                 float res;
-                if (!m_Orthographic)
+                if (!m_Ortho.value)
                 {
                     res = size / Mathf.Sin(kDefaultPerspectiveFov * 0.5f * Mathf.Deg2Rad);
                 }
@@ -452,7 +515,7 @@ namespace UnityEditor
                 if (!IsValidCameraMode(value))
                     throw new ArgumentException($"The provided camera mode {value} is not registered!");
                 m_CameraMode = value;
-                onCameraModeChanged?.Invoke(m_CameraMode);
+                m_OnCameraModeChanged?.Invoke(m_CameraMode);
             }
         }
 
@@ -517,11 +580,75 @@ namespace UnityEditor
             }
         }
 
-        public event Action<CameraMode> onCameraModeChanged;
-        public event Action<bool> gridVisibilityChanged;
-        internal event Action<bool> sceneLightingChanged;
-        internal event Action<bool> drawGizmosChanged;
-        internal event Action<bool> modeChanged2D;
+        public event Action<CameraMode> onCameraModeChanged
+        {
+            add
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.onCameraModeChanged"); return; }
+                m_OnCameraModeChanged += value;
+            }
+            remove
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.onCameraModeChanged"); return; }
+                m_OnCameraModeChanged -= value;
+            }
+        }
+
+        public event Action<bool> gridVisibilityChanged
+        {
+            add
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.gridVisibilityChanged"); return; }
+                m_GridVisibilityChanged += value;
+            }
+            remove
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.gridVisibilityChanged"); return; }
+                m_GridVisibilityChanged -= value;
+            }
+        }
+
+        internal event Action<bool> sceneLightingChanged
+        {
+            add
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.sceneLightingChanged"); return; }
+                m_SceneLightingChanged += value;
+            }
+            remove
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.sceneLightingChanged"); return; }
+                m_SceneLightingChanged -= value;
+            }
+        }
+
+        internal event Action<bool> drawGizmosChanged
+        {
+            add
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.drawGizmosChanged"); return; }
+                m_DrawGizmosChanged += value;
+            }
+            remove
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.drawGizmosChanged"); return; }
+                m_DrawGizmosChanged -= value;
+            }
+        }
+
+        internal event Action<bool> modeChanged2D
+        {
+            add
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.modeChanged2D"); return; }
+                m_ModeChanged2D += value;
+            }
+            remove
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.modeChanged2D"); return; }
+                m_ModeChanged2D -= value;
+            }
+        }
 
         public SceneView()
         {
