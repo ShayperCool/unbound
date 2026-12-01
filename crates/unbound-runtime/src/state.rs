@@ -203,6 +203,9 @@ impl RuntimeState {
         let resources = entries
             .iter()
             .any(|(path, _)| !resources_keys(path).is_empty());
+        let prefabs = entries
+            .iter()
+            .any(|(path, _)| path.to_ascii_lowercase().ends_with(".prefab"));
         self.update_db(resources, |db| {
             for (path, asset) in entries {
                 db.remove_path(&path);
@@ -211,6 +214,9 @@ impl RuntimeState {
                 }
             }
         });
+        if prefabs {
+            self.loader.invalidate(None);
+        }
         found
     }
 

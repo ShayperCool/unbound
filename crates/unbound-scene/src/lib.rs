@@ -127,6 +127,7 @@ where
             return Err(MissingPrefab(format!("no asset has guid {guid}")).into());
         };
         let synthesized = self.synthesize.as_ref().and_then(|s| s(guid, &file));
+        let is_prefab = synthesized.is_none() && is_prefab_file(&file);
         let docs = match synthesized {
             Some(docs) => docs.with_context(|| format!("importing {}", file.display()))?,
             None => read_documents(&file)?,
@@ -134,7 +135,10 @@ where
         stack.push(guid);
         let expanded = flatten(&docs, self, stack);
         stack.pop();
-        let expanded = expanded.with_context(|| format!("expanding {}", file.display()))?;
+        let mut expanded = expanded.with_context(|| format!("expanding {}", file.display()))?;
+        if is_prefab && !root_is_missing_prefab(&expanded) {
+            name_prefab_root(&mut expanded, &file);
+        }
         Ok((file, expanded))
     }
 
@@ -148,17 +152,18 @@ where
     pub fn load(&self, file: &std::path::Path) -> Result<Vec<Document>> {
         let docs = read_documents(file)?;
         let mut stack = Vec::new();
-        let expanded = flatten(&docs, self, &mut stack)
+        let mut expanded = flatten(&docs, self, &mut stack)
             .with_context(|| format!("expanding {}", file.display()))?;
-        let prefab = file
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("prefab"));
+        let prefab = is_prefab_file(file);
         if prefab && root_is_missing_prefab(&expanded) {
             tracing::warn!(
                 "{}: the prefab's root is an instance of a missing prefab; it has no objects",
                 file.display()
             );
             return Ok(Vec::new());
+        }
+        if prefab {
+            name_prefab_root(&mut expanded, file);
         }
         Ok(expanded)
     }
@@ -209,10 +214,90 @@ where
         {
             expanded =
                 postprocessed.with_context(|| format!("postprocessing {}", file.display()))?;
+            if is_prefab_file(&file) {
+                name_prefab_root(&mut expanded, &file);
+            }
         }
         let expanded = Arc::new(expanded);
         self.prefabs.lock().unwrap().insert(guid, expanded.clone());
         Ok(expanded)
+    }
+}
+
+fn is_prefab_file(file: &std::path::Path) -> bool {
+    file.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("prefab"))
+}
+
+/// Names a `.prefab` asset's root `GameObject` after the asset file's stem, matching how the
+/// Unity 6000.0.71f1 Editor's PrefabImporter names the imported main object (tests/projects/prefabrootname,
+/// tests/projects/scenesave prefab-dirty-saves).
+fn name_prefab_root(docs: &mut [Document], file: &std::path::Path) {
+    let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    if stem.is_empty() {
+        return;
+    }
+    let transform_ids: std::collections::HashSet<i64> = docs
+        .iter()
+        .filter(|d| !d.stripped && (d.class_id == 4 || d.class_id == 224))
+        .map(|d| d.file_id)
+        .collect();
+    let game_object_ids: std::collections::HashSet<i64> = docs
+        .iter()
+        .filter(|d| !d.stripped && d.class_id == 1)
+        .map(|d| d.file_id)
+        .collect();
+    let mut best_root: Option<(i64, usize, i64)> = None;
+    let mut non_root_gos = std::collections::HashSet::new();
+    for (idx, doc) in docs.iter().enumerate() {
+        if doc.stripped || (doc.class_id != 4 && doc.class_id != 224) {
+            continue;
+        }
+        let go_id = doc
+            .body
+            .get("m_GameObject")
+            .and_then(|v| v.get("fileID"))
+            .and_then(unbound_yaml::Value::as_i64)
+            .unwrap_or(0);
+        let father_id = doc
+            .body
+            .get("m_Father")
+            .and_then(|v| v.get("fileID"))
+            .and_then(unbound_yaml::Value::as_i64)
+            .unwrap_or(0);
+        if father_id != 0 && transform_ids.contains(&father_id) {
+            non_root_gos.insert(go_id);
+            continue;
+        }
+        if !game_object_ids.contains(&go_id) {
+            continue;
+        }
+        let order = doc
+            .body
+            .get("m_RootOrder")
+            .and_then(unbound_yaml::Value::as_i64)
+            .unwrap_or(0);
+        let candidate = (order, idx, go_id);
+        if best_root.is_none_or(|b| (candidate.0, candidate.1) < (b.0, b.1)) {
+            best_root = Some(candidate);
+        }
+    }
+    let root_go_id = best_root.map(|(_, _, id)| id).or_else(|| {
+        docs.iter()
+            .find(|d| !d.stripped && d.class_id == 1 && !non_root_gos.contains(&d.file_id))
+            .map(|d| d.file_id)
+    });
+    let Some(root_go_id) = root_go_id else {
+        return;
+    };
+    if let Some(root_doc) = docs
+        .iter_mut()
+        .find(|d| !d.stripped && d.class_id == 1 && d.file_id == root_go_id)
+        && let Some(map) = root_doc.body.as_map_mut()
+    {
+        map.insert("m_Name", unbound_yaml::Value::Scalar(stem.to_string()));
     }
 }
 
@@ -261,5 +346,181 @@ mod cache_tests {
         cache.insert(guid(4), docs(PREFAB_CACHE_BYTES * 2));
         assert!(cache.get(&guid(4)).is_some());
         assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn prefab_root_is_named_after_file_stem_on_load_expand_and_postprocess() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-prefab-root-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let plain_yaml = "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Component:
+  - component: {fileID: 200}
+  m_Name: OriginalRoot
+--- !u!4 &200
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children:
+  - {fileID: 201}
+  m_Father: {fileID: 0}
+--- !u!1 &101
+GameObject:
+  m_Component:
+  - component: {fileID: 201}
+  m_Name: ChildObj
+--- !u!4 &201
+Transform:
+  m_GameObject: {fileID: 101}
+  m_Children: []
+  m_Father: {fileID: 200}
+";
+        let plain_path = dir.join("Dot.Space Name.prefab");
+        std::fs::write(&plain_path, plain_yaml).unwrap();
+
+        let plain_guid = Guid::parse("11111111111111111111111111111101").unwrap();
+        let variant_guid = Guid::parse("11111111111111111111111111111102").unwrap();
+        let variant_yaml = format!(
+            "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1001 &500
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: 100, guid: {plain_guid}, type: 3}}
+      propertyPath: m_Name
+      value: OldVariantName
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {plain_guid}, type: 3}}
+"
+        );
+        let variant_path = dir.join("RenamedVariant.prefab");
+        std::fs::write(&variant_path, &variant_yaml).unwrap();
+
+        let scene_yaml = format!(
+            "\
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &10
+GameObject:
+  m_Component:
+  - component: {{fileID: 20}}
+  m_Name: SceneOwnRoot
+--- !u!4 &20
+Transform:
+  m_GameObject: {{fileID: 10}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!1001 &600
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {plain_guid}, type: 3}}
+--- !u!1001 &601
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications: []
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {variant_guid}, type: 3}}
+--- !u!1001 &602
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {{fileID: 0}}
+    m_Modifications:
+    - target: {{fileID: 100, guid: {plain_guid}, type: 3}}
+      propertyPath: m_Name
+      value: ExplicitSceneName
+      objectReference: {{fileID: 0}}
+    m_RemovedComponents: []
+    m_RemovedGameObjects: []
+    m_AddedGameObjects: []
+    m_AddedComponents: []
+  m_SourcePrefab: {{fileID: 100100000, guid: {plain_guid}, type: 3}}
+"
+        );
+        let scene_path = dir.join("TestScene.unity");
+        std::fs::write(&scene_path, &scene_yaml).unwrap();
+
+        let p_plain = plain_path.clone();
+        let p_var = variant_path.clone();
+        let loader = DocumentLoader::new(move |g| {
+            if g == plain_guid {
+                Some(p_plain.clone())
+            } else if g == variant_guid {
+                Some(p_var.clone())
+            } else {
+                None
+            }
+        })
+        .with_postprocessor(Box::new(|_guid, _path, expanded| {
+            let mut changed = expanded.to_vec();
+            for doc in &mut changed {
+                if doc.class_id == 1
+                    && let Some(map) = doc.body.as_map_mut()
+                    && map.get("m_Name").and_then(Value::as_str) == Some("Dot.Space Name")
+                {
+                    map.insert("m_Name", Value::Scalar("PostRenamed".into()));
+                }
+            }
+            Some(Ok(changed))
+        }));
+
+        // Direct load of plain prefab renames root only, leaves child untouched.
+        let loaded = loader.load(&plain_path).unwrap();
+        let names: HashMap<i64, &str> = loaded
+            .iter()
+            .filter(|d| d.class_id == 1)
+            .map(|d| (d.file_id, d.body.get("m_Name").unwrap().as_str().unwrap()))
+            .collect();
+        assert_eq!(names[&100], "Dot.Space Name");
+        assert_eq!(names[&101], "ChildObj");
+
+        // Variant load renames expanded root to variant's file stem.
+        let variant_loaded = loader.load(&variant_path).unwrap();
+        let v_root = variant_loaded
+            .iter()
+            .find(|d| d.class_id == 1 && d.file_id == (500 ^ 100))
+            .unwrap();
+        assert_eq!(
+            v_root.body.get("m_Name").and_then(Value::as_str),
+            Some("RenamedVariant")
+        );
+
+        // Scene load keeps its own root name, inherits renamed prefab & variant roots when
+        // unoverridden (even if postprocess renamed the root), and honors explicit m_Name mods.
+        let scene_loaded = loader.load(&scene_path).unwrap();
+        let scene_go_names: Vec<&str> = scene_loaded
+            .iter()
+            .filter(|d| d.class_id == 1)
+            .filter_map(|d| d.body.get("m_Name").and_then(Value::as_str))
+            .collect();
+        assert!(scene_go_names.contains(&"SceneOwnRoot"));
+        assert!(scene_go_names.contains(&"Dot.Space Name"));
+        assert!(scene_go_names.contains(&"RenamedVariant"));
+        assert!(scene_go_names.contains(&"ExplicitSceneName"));
+        assert!(!scene_go_names.contains(&"OriginalRoot"));
+        assert!(!scene_go_names.contains(&"PostRenamed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

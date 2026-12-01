@@ -1587,5 +1587,71 @@ namespace UnityEngine.Tests
                 Assert.StartsWith("ReloadScene cannot be used with a scene that haven't been saved yet: ", e.InnerException.Message);
             }
         }
+
+        [Fact]
+        public void PrefabFileValuesUsesFileStemForRootAndRenameMainObjectHandlesPlainAndVariantPrefabs()
+        {
+            // FileValues returns the file's stem for the prefab root even when the disk YAML holds a
+            // different m_Name (e.g. a copied prefab whose root m_Name has not been rewritten).
+            var diskPath = Path.Combine(m_Project, AssetPath);
+            var disk = File.ReadAllText(diskPath).Replace("  m_Name: Thing", "  m_Name: DifferentOnDisk");
+            File.WriteAllText(diskPath, disk);
+            var values = PrefabAssets.FileValues(m_File)(m_Asset);
+            Assert.Equal("Thing", values["m_Name"].Text);
+
+            // RenameMainObject: plain prefab with changed stem rewrites disk root m_Name and updates
+            // loaded in-memory root name without dirtying; same stem leaves disk untouched.
+            var metaPath = diskPath + ".meta";
+            File.WriteAllText(metaPath,
+                $"fileFormatVersion: 2\nguid: {m_Guid}\nPrefabImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
+            EditorUtility.ClearDirty(m_Asset);
+            AssetDatabase.RenameMainObject(AssetPath, "Assets/Sub/Thing.prefab");
+            Assert.Contains("  m_Name: DifferentOnDisk", File.ReadAllText(diskPath));
+            Assert.Equal("Thing", m_Asset.name);
+            Assert.False(EditorUtility.IsDirty(m_Asset));
+
+            var movedPath = Path.Combine(m_Project, "Assets/RenamedThing.prefab");
+            File.Move(diskPath, movedPath);
+            File.Move(metaPath, movedPath + ".meta");
+            m_File.Path = "Assets/RenamedThing.prefab";
+            AssetDatabase.RenameMainObject("Assets/RenamedThing.prefab", AssetPath);
+            Assert.Contains("  m_Name: RenamedThing", File.ReadAllText(movedPath));
+            Assert.DoesNotContain("  m_Name: DifferentOnDisk", File.ReadAllText(movedPath));
+            Assert.Equal("RenamedThing", m_Asset.name);
+            Assert.False(EditorUtility.IsDirty(m_Asset));
+
+            // Variant prefab (root comes from a PrefabInstance, no direct GameObject document):
+            // RenameMainObject updates loaded root name without dirtying and leaves disk YAML untouched.
+            var varGuid = Guid.NewGuid().ToString("N");
+            var varPath = "Assets/RenamedVar.prefab";
+            var varDisk = Path.Combine(m_Project, varPath);
+            const string varYaml =
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &500\nPrefabInstance:\n  m_Modification:\n    m_Modifications:\n    - target: {fileID: 100, guid: 11111111111111111111111111111111, type: 3}\n      propertyPath: m_Name\n      value: OrigVar\n      objectReference: {fileID: 0}\n";
+            File.WriteAllText(varDisk, varYaml);
+            File.WriteAllText(varDisk + ".meta",
+                $"fileFormatVersion: 2\nguid: {varGuid}\nPrefabImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
+            var varFile = new LoadedFile { Path = varPath, Guid = varGuid };
+            GameObject varRoot;
+            using (ObjectRegistry.AsAssets())
+            {
+                varRoot = new GameObject("OrigVar", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var t = (Transform)ComponentFactory.Create(typeof(Transform), varRoot, deserializing: true);
+                t.IsPersistentAsset = true;
+                varRoot.m_Transform = t;
+                varRoot.m_Components.Add(t);
+                varFile.Objects[100] = varRoot;
+                varFile.Objects[101] = t;
+            }
+            varFile.MainObject = varRoot;
+            varFile.Roots.Add(varRoot);
+            m_Made.Add(varRoot);
+            m_Dependents.Add(varFile);
+            AssetDatabaseRuntime.AddLoaded(varFile);
+            EditorUtility.ClearDirty(varRoot);
+            AssetDatabase.RenameMainObject(varPath, "Assets/OrigVar.prefab");
+            Assert.Equal("RenamedVar", varRoot.name);
+            Assert.False(EditorUtility.IsDirty(varRoot));
+            Assert.Equal(varYaml, File.ReadAllText(varDisk));
+        }
     }
 }
