@@ -2888,5 +2888,41 @@ namespace UnityEngine.Tests
             var warnings = CaptureWarnings(() => PrefabInstances.Merge(data, snapshot3));
             Assert.Contains(warnings, w => w.Contains("OffMeshLink has no CopyFrom override"));
         }
+
+        /// <summary>R7 finding #1 regression: merging a newly added AnchoredJoint2D (HingeJoint2D)
+        /// into an active scene prefab instance whose connected Rigidbody2D is rotated 90° must
+        /// reset m_ReferenceConfigured in AnchoredJoint2D.CopyFrom so OnEngineEnable recomputes
+        /// referenceAngle from the remapped connected body instead of keeping 0°.</summary>
+        [Fact]
+        public void MergeAddedHingeJoint2DRecomputesReferenceAngleFromRemappedConnectedBody()
+        {
+            var inst = (GameObject)PrefabUtility.InstantiatePrefab(m_Asset);
+            m_Made.Add(inst);
+            inst.transform.position = Vector3.zero;
+            inst.transform.rotation = Quaternion.identity;
+            var instPart = inst.transform.Find("Part").gameObject;
+            instPart.transform.localRotation = Quaternion.Euler(0f, 0f, 90f);
+            Assert.True(inst.activeInHierarchy);
+            var data = PrefabLinks.Of(inst).Instance;
+
+            var snapshot = PrefabInstances.Capture(data, new ValueReferences());
+            using (ObjectRegistry.AsAssets())
+            {
+                AssetComponent(m_Asset, typeof(Rigidbody2D), 370);
+                var assetPartBody = (Rigidbody2D)AssetComponent(m_AssetPart, typeof(Rigidbody2D), 371);
+                var assetHinge = (HingeJoint2D)AssetComponent(m_Asset, typeof(HingeJoint2D), 372);
+                assetHinge.m_ConnectedBody = assetPartBody;
+            }
+            AssetDatabaseRuntime.RefreshObjects(m_File, new List<long>());
+            PrefabInstances.Merge(data, snapshot);
+
+            var instPartBody = instPart.GetComponent<Rigidbody2D>();
+            var instHinge = inst.GetComponent<HingeJoint2D>();
+            Assert.NotNull(instPartBody);
+            Assert.NotNull(instHinge);
+            Assert.True(instHinge.isActiveAndEnabled);
+            Assert.Same(instPartBody, instHinge.connectedBody);
+            Assert.InRange(instHinge.referenceAngle, 89.9f, 90.1f);
+        }
     }
 }
