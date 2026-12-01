@@ -114,6 +114,43 @@ namespace UnityEditor
             set => m_TitleContent = new GUIContent(value);
         }
 
+        internal GUIContent GetLocalizedTitleContent() => GetLocalizedTitleContentFromType(GetType());
+
+        internal static GUIContent GetLocalizedTitleContentFromType(Type t)
+        {
+            var attr = GetEditorWindowTitleAttribute(t);
+            if (attr != null)
+            {
+                string iconName = "";
+                if (!string.IsNullOrEmpty(attr.icon))
+                    iconName = attr.icon;
+                else if (attr.useTypeNameAsIconName)
+                    iconName = t.ToString();
+
+                var titleText = L10n.Tr(attr.title);
+                if (!string.IsNullOrEmpty(iconName) && Compat.EditorGuiHelpersMeasured)
+                {
+                    var icon = EditorGUIUtility.LoadIcon(iconName);
+                    if (icon != null)
+                        return new GUIContent(titleText, icon);
+                }
+
+                return new GUIContent(titleText);
+            }
+
+            return new GUIContent(t.Name);
+        }
+
+        static EditorWindowTitleAttribute GetEditorWindowTitleAttribute(Type t)
+        {
+            foreach (object attr in t.GetCustomAttributes(true))
+            {
+                if (attr is EditorWindowTitleAttribute titleAttr)
+                    return titleAttr;
+            }
+            return null;
+        }
+
         public bool wantsMouseMove { get; set; }
         public bool wantsMouseEnterLeaveWindow { get; set; }
         public bool wantsLessLayoutEvents { get; set; }
@@ -257,7 +294,18 @@ namespace UnityEditor
         static EditorWindow Create(Type type, string title)
         {
             var window = (EditorWindow)CreateInstance(type);
-            window.titleContent = new GUIContent(title ?? type.Name);
+            if (title != null)
+            {
+                window.titleContent = new GUIContent(title);
+            }
+            else if (window.titleContent.image == null
+                && string.IsNullOrEmpty(window.titleContent.tooltip)
+                && (Compat.DefaultConstructorStateMeasured
+                    ? window.titleContent.text == type.ToString()
+                    : string.IsNullOrEmpty(window.titleContent.text)))
+            {
+                window.titleContent = GetLocalizedTitleContentFromType(type);
+            }
             return window;
         }
 

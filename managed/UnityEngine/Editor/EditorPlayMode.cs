@@ -52,11 +52,20 @@ namespace UnityEditor
                 minSize = new Vector2(Compat.PropertyEditorMinimumWidth, minSize.y);
         }
 
+        [Unbound.EditorFaithful("base PropertyEditor.OnEnable attaches to Editor layout/inspector hosts that do not exist in Unbound")]
+        protected virtual void OnEnable() { }
+
         [global::Unbound.Stub] public virtual void AddItemsToMenu(GenericMenu menu) { Stubs.NotImplemented("UnityEditor.PropertyEditor.AddItemsToMenu"); }
     }
     [EditorWindowTitle(title = "Inspector", useTypeNameAsIconName = true)]
     internal partial class InspectorWindow : PropertyEditor, IPropertyView, IHasCustomMenu
     {
+        protected override void OnEnable()
+        {
+            base.OnEnable();
+            titleContent = GetLocalizedTitleContent();
+        }
+
         // EditorWindow.Repaint has no drawing work while this host runs a game.
         internal static void RepaintAllInspectors() { }
 

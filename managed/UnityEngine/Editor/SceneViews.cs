@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using Unbound.Runtime;
 using UnityEngine;
 
 namespace UnityEditor
@@ -7,6 +8,8 @@ namespace UnityEditor
     /// <summary>A window with a search field (Scene, Hierarchy, Project).</summary>
     public partial class SearchableEditorWindow : EditorWindow
     {
+        [Unbound.EditorFaithful("no Editor search windows are shown in this host; SceneView overrides OnEnable to set defaults")]
+        public virtual void OnEnable() { }
     }
 
     /// <summary>
@@ -18,6 +21,22 @@ namespace UnityEditor
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Scene", useTypeNameAsIconName = true)] public partial class SceneView : SearchableEditorWindow
     {
         static readonly ArrayList s_SceneViews = new ArrayList();
+
+        public SceneView()
+        {
+            if (Compat.DefaultConstructorStateMeasured)
+                depthBufferBits = 32;
+        }
+
+        public override void OnEnable()
+        {
+            base.OnEnable();
+            titleContent = GetLocalizedTitleContent();
+            autoRepaintOnSceneChange = true;
+            wantsMouseMove = true;
+            wantsLessLayoutEvents = true;
+            wantsMouseEnterLeaveWindow = true;
+        }
 
         public static Action<SceneView, SceneView> lastActiveSceneViewChanged;
 
@@ -64,7 +83,18 @@ namespace UnityEditor
 
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Game", useTypeNameAsIconName = true)] internal partial class GameView : PlayModeView
     {
-        public GameView() { }
+        public GameView()
+        {
+            if (Compat.DefaultConstructorStateMeasured)
+                autoRepaintOnSceneChange = true;
+        }
+
+        public void OnEnable()
+        {
+            wantsLessLayoutEvents = true;
+            titleContent = GetLocalizedTitleContent();
+        }
+
         internal bool m_Gizmos;
         internal bool drawGizmos { get => m_Gizmos; set { m_Gizmos = value; UnityEngine.Gizmos.GameViewEnabled = value; } }
     }
