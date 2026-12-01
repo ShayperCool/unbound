@@ -303,6 +303,39 @@ namespace UnityEngine.Tests
                     Xunit.Assert.Empty(ShaderUtil.GetPassKeywords(unknownSerShader, new PassIdentifier(0, 0)));
                     Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.FindSerializedSubShaderTagValue", StringComparison.Ordinal));
                     Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.GetPassKeywords", StringComparison.Ordinal));
+
+                    // Unnamed shader (ShaderDeclarations.Of returns s_None silently with Reason="not asked")
+                    // must still emit loud Stubs.Ignored diagnostics across ShaderUtil query APIs.
+                    var unnamedShader = ShaderUtil.CreateShaderAsset("SubShader { Pass { } }");
+                    var unnamedSd = ShaderUtil.GetShaderData(unnamedShader);
+                    capturedLogs.Clear();
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.GetShaderActiveSubshaderIndex");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.FindSerializedSubShaderTagValue");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.GetPassKeywords");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.IsGrabPass");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.GetShaderPassName");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.GetShaderPassSourceCode");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.FindPassTagValue");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.PassHasShaderStage");
+                    Unbound.Runtime.Stubs.Forget("ShaderUtil.GetShaderTotalPassCount");
+                    _ = unnamedSd.ActiveSubshaderIndex;
+                    _ = unnamedSd.GetSerializedSubshader(0).FindTagValue(new ShaderTagId("Custom"));
+                    _ = ShaderUtil.GetPassKeywords(unnamedShader, new PassIdentifier(0, 0));
+                    _ = unnamedSd.GetSubshader(0).GetPass(0).IsGrabPass;
+                    _ = unnamedSd.GetSubshader(0).GetPass(0).Name;
+                    _ = unnamedSd.GetSubshader(0).GetPass(0).SourceCode;
+                    _ = unnamedSd.GetSubshader(0).GetPass(0).FindTagValue(new ShaderTagId("LightMode"));
+                    _ = unnamedSd.GetSubshader(0).GetPass(0).HasShaderStage(ShaderType.Vertex);
+                    _ = unnamedSd.GetSubshader(0).PassCount;
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.GetShaderActiveSubshaderIndex", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.FindSerializedSubShaderTagValue", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.GetPassKeywords", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.IsGrabPass", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.GetShaderPassName", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.GetShaderPassSourceCode", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.FindPassTagValue", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.PassHasShaderStage", StringComparison.Ordinal));
+                    Xunit.Assert.Contains(capturedLogs, m => m.Contains("ShaderUtil.GetShaderTotalPassCount", StringComparison.Ordinal));
                 }
                 finally
                 {

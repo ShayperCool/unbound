@@ -124,6 +124,8 @@ namespace Unbound.Runtime
 
         /// <summary>The answer when nothing can be asked (no host yet, no name): everything unknown.</summary>
         static readonly ShaderDeclarations s_None = new ShaderDeclarations { Reason = "not asked" };
+        /// <summary>True only when <see cref="Get"/> actually emitted a <see cref="Stubs.Ignored"/> notice for <see cref="Reason"/>.</summary>
+        internal bool ReasonLogged;
 
         static readonly object s_Lock = new object();
         /// <summary>Answers whose every part is known, or unknown for a reason that does not pass
@@ -203,8 +205,11 @@ namespace Unbound.Runtime
                 d = new ShaderDeclarations { Transient = true, Reason = "an answer could not be read: " + e.Message };
             }
             if (d.Reason.Length > 0)
+            {
+                d.ReasonLogged = true;
                 Stubs.Ignored("ShaderDeclarations: " + d.Reason,
                     d.Transient ? "(asked again later; name-based answers meanwhile)" : "(name-based answers are used)");
+            }
             bool first = false;
             lock (s_Lock)
             {
