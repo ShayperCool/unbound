@@ -85,8 +85,8 @@ about its origin. A BillboardRenderer's materials are none, and its material is 
 the default material put in its slot, also over a material set (Unbound does not do the latter:
 a residual).
 
-`residuals.json` lists the differences still open: collider geometry holders (the measured rule is
-in the entry), terrain textures and a billboard's material over a material set.
+`residuals.json` lists the differences still open: terrain textures and a billboard's material
+over a material set.
 
 Record and gate:
 

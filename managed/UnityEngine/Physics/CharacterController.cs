@@ -34,6 +34,8 @@ namespace UnityEngine
         bool m_EnableOverlapRecovery = true;
 
         internal ulong m_Controller;
+        float m_SyncedRadius;
+        float m_SyncedCylinder;
         Vector3 m_Velocity;
         CollisionFlags m_CollisionFlags;
         /// <summary>SimpleMove's own velocity: the speed taken on the ground, gravity added each call.</summary>
@@ -46,9 +48,23 @@ namespace UnityEngine
         {
             // Measured in Unity 6000.0.71f1 (tests/projects/defaultcontrols geom.controller*):
             // matches PhysX PxCapsuleController's kinematic actor scaled by k_ScaleCoeff (0.8).
-            Geometry(transform.localToWorldMatrix, out _, out float r, out float cylinder);
-            return LowLevelPhysics.GeometryHolder.Create(
-                new LowLevelPhysics.CapsuleGeometry(r * k_ScaleCoeff, Mathf.Max(5e-6f, cylinder * 0.5f * k_ScaleCoeff)));
+            float r, cylinder;
+            if (m_Controller != 0)
+            {
+                r = m_SyncedRadius;
+                cylinder = m_SyncedCylinder;
+            }
+            else
+            {
+                Geometry(transform.localToWorldMatrix, out _, out r, out cylinder);
+            }
+            if (cylinder <= 0f)
+            {
+                Stubs.Ignored("UnityEngine.CharacterController.GeometryHolder (height <= 2 * radius)",
+                    "Unity's short CharacterController halfLength clamp is unmeasured; using PhysX proxy minimum 1e-4f * 0.5f * 0.8f");
+            }
+            float half = 0.5f * Mathf.Max(1e-4f, cylinder) * k_ScaleCoeff;
+            return LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.CapsuleGeometry(r * k_ScaleCoeff, half));
         }
 
         // ------------------------------------------------------------------ moving
@@ -212,6 +228,8 @@ namespace UnityEngine
         {
             DestroyController();
             Geometry(matrix, out var centre, out float r, out float cylinder);
+            m_SyncedRadius = r;
+            m_SyncedCylinder = cylinder;
             var def = new B3.ControllerDef
             {
                 Position = centre,
@@ -244,6 +262,8 @@ namespace UnityEngine
             if (m_Controller != 0) B3.ua3_cct_destroy(m_Controller);
             m_Controller = 0;
             m_Shape = 0;
+            m_SyncedRadius = 0f;
+            m_SyncedCylinder = 0f;
         }
 
         internal void SetFilter(ulong category, ulong mask, int layerFlags)
@@ -258,6 +278,8 @@ namespace UnityEngine
             W.CompleteQueryJobs();
             if (m_Controller == 0) return;
             Geometry(transform.localToWorldMatrix, out var centre, out float r, out float cylinder);
+            m_SyncedRadius = r;
+            m_SyncedCylinder = cylinder;
             B3.ua3_cct_configure(m_Controller, r, cylinder, Mathf.Max(1e-4f, m_SkinWidth), StepOffsetFor(r, cylinder), SlopeCosine);
             B3.ua3_cct_set_position(m_Controller, centre);
         }
