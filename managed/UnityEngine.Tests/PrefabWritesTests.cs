@@ -23,6 +23,12 @@ namespace UnityEngine.Tests
         public int[] layers = new[] { -77406459 };
     }
 
+    public class PrefabValidateSpy : MonoBehaviour
+    {
+        public int validateCount;
+        void OnValidate() => validateCount++;
+    }
+
     /// <summary>
     /// Prefab writes as the Unity 6000.0.71f1 Editor does them (tests/projects/scenesave
     /// prefab-writes, prefab-api): overrides applied to the prefab's file and merged into every
@@ -2511,6 +2517,141 @@ namespace UnityEngine.Tests
             }
             Assert.Contains("count: 61", FileText());
             Assert.Equal(beforeOther, TextOf(otherFile));
+        }
+
+        /// <summary>R2 findings #1 and #2 regressions: CanReloadFromDisk refuses open PrefabContents
+        /// sessions (so saving a held base prefab keeps s_StaleSince set and PrefabContents.Save
+        /// refuses loudly) and refuses unmeasured release families (6000.3.0f1).</summary>
+        [Fact]
+        public void CanReloadFromDiskGatesOpenPrefabContentsAndUnmeasuredFamily()
+        {
+            var (depFile, depRoot) = Dependent(NewDependentFile("OpenContentsDep"), m_File, m_Asset, null, 7300);
+            Loaded(depFile);
+            string beforeDep = TextOf(depFile);
+
+            Assert.True(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
+
+            // Unmeasured release family must not reload from disk (falls back to Refresh + refusal).
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+                Assert.False(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
+
+            // Open LoadPrefabContents session must block disk reload so s_StaleSince stays set
+            // and PrefabContents.Save refuses loudly instead of overwriting with stale contents.
+            var contentsRoot = PrefabContents.Load(depFile, depFile.Path);
+            try
+            {
+                var contents = PrefabContents.Of(contentsRoot);
+                Assert.False(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
+
+                m_Asset.GetComponent<PrefabTestHolder>().count = 91;
+                Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
+                Assert.NotNull(PrefabAssets.Refusal(depFile));
+
+                contentsRoot.GetComponent<PrefabTestHolder>().count = 55;
+                var warnings = CaptureWarnings(() => Assert.False(PrefabContents.Save(contents)));
+                Assert.Contains(warnings, w => w.Contains("is not saved"));
+                Assert.Equal(beforeDep, TextOf(depFile));
+            }
+            finally
+            {
+                PrefabContents.Unload(contentsRoot);
+            }
+            Assert.True(PrefabAssets.CanReloadFromDisk(depFile, m_File, _ => new HashSet<string>()));
+        }
+
+        /// <summary>R2 finding #3 regression: PrefabInstances.Merge reparents existing linked scene
+        /// instance children in source pre-order without duplicating them or losing their InstanceID
+        /// or overrides, both for sibling-to-sibling moves (A(0)->B(1)) and moves into a newly added
+        /// parent while the old parent is destroyed.</summary>
+        [Fact]
+        public void MergeReparentsExistingSceneInstanceChildWithoutDuplicating()
+        {
+            GameObject holderA, moveX, holderB;
+            PrefabTestHolder moveXHolder;
+            using (ObjectRegistry.AsAssets())
+            {
+                holderA = AssetObject("HolderA", m_Asset.transform, 300);
+                moveX = AssetObject("MoveX", holderA.transform, 310);
+                moveXHolder = (PrefabTestHolder)AssetComponent(moveX, typeof(PrefabTestHolder), 312);
+                moveXHolder.count = 10;
+                holderB = AssetObject("HolderB", m_Asset.transform, 320);
+            }
+            Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
+
+            var inst = Instance();
+            var data = PrefabLinks.Of(inst).Instance;
+            var instMoveX = inst.transform.Find("HolderA/MoveX").gameObject;
+            int instMoveXId = instMoveX.GetInstanceID();
+            instMoveX.GetComponent<PrefabTestHolder>().count = 88;
+            PrefabUtility.RecordPrefabInstancePropertyModifications(instMoveX.GetComponent<PrefabTestHolder>());
+
+            // Move 1: HolderA(0)/MoveX -> HolderB(1)/MoveX
+            var snapshot1 = PrefabInstances.Capture(data, new ValueReferences());
+            moveX.transform.SetParentRaw(holderB.transform);
+            PrefabInstances.Merge(data, snapshot1);
+
+            Assert.Null(inst.transform.Find("HolderA/MoveX"));
+            var moved1 = inst.transform.Find("HolderB/MoveX")?.gameObject;
+            Assert.NotNull(moved1);
+            Assert.Equal(instMoveXId, moved1.GetInstanceID());
+            Assert.Equal(88, moved1.GetComponent<PrefabTestHolder>().count);
+            Assert.Equal(1, CountNamed(inst.transform, "MoveX"));
+
+            // Move 2: move MoveX into a newly added HolderC while destroying old parent HolderB
+            var snapshot2 = PrefabInstances.Capture(data, new ValueReferences());
+            GameObject holderC;
+            using (ObjectRegistry.AsAssets())
+                holderC = AssetObject("HolderC", m_Asset.transform, 330);
+            moveX.transform.SetParentRaw(holderC.transform);
+            m_File.Objects.Remove(320);
+            m_File.Objects.Remove(321);
+            Object.DestroyImmediate(holderB, true);
+            PrefabInstances.Merge(data, snapshot2);
+
+            Assert.Null(inst.transform.Find("HolderB"));
+            var moved2 = inst.transform.Find("HolderC/MoveX")?.gameObject;
+            Assert.NotNull(moved2);
+            Assert.Equal(instMoveXId, moved2.GetInstanceID());
+            Assert.Equal(88, moved2.GetComponent<PrefabTestHolder>().count);
+            Assert.Equal(1, CountNamed(inst.transform, "MoveX"));
+
+            static int CountNamed(Transform t, string name)
+            {
+                int n = t.gameObject.name == name ? 1 : 0;
+                foreach (var c in t.m_Children) n += CountNamed(c, name);
+                return n;
+            }
+        }
+
+        /// <summary>R2 finding #4 regression: SuppressLoadCallbacksScope (used by ReadFileAgain with
+        /// suppressCallbacks: true) prevents RunPostLoadCallbacks and NotifyFileRead from invoking
+        /// MonoBehaviour.OnValidate or AssetDatabaseRuntime.FileRead on throwaway copies.</summary>
+        [Fact]
+        public void SuppressLoadCallbacksSkipsOnValidateAndFileRead()
+        {
+            var spy = (PrefabValidateSpy)AssetComponent(m_Asset, typeof(PrefabValidateSpy), 350);
+            int fileReadCount = 0;
+            Action<LoadedFile> onFileRead = _ => fileReadCount++;
+            AssetDatabaseRuntime.FileRead += onFileRead;
+            try
+            {
+                using (AssetDatabaseRuntime.SuppressLoadCallbacksScope())
+                {
+                    AssetDatabaseRuntime.RunPostLoadCallbacks(m_File, "prefab");
+                    AssetDatabaseRuntime.NotifyFileRead(m_File);
+                }
+                Assert.Equal(0, spy.validateCount);
+                Assert.Equal(0, fileReadCount);
+
+                AssetDatabaseRuntime.RunPostLoadCallbacks(m_File, "prefab");
+                AssetDatabaseRuntime.NotifyFileRead(m_File);
+                Assert.Equal(1, spy.validateCount);
+                Assert.Equal(1, fileReadCount);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.FileRead -= onFileRead;
+            }
         }
     }
 }

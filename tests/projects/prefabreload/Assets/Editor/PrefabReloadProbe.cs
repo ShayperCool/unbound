@@ -135,6 +135,10 @@ public static class PrefabReloadProbe
         var outerSubGo = outerNestedGo.transform.Find("Sub").gameObject;
         var outerMoveXGo = outerNestedGo.transform.Find("HolderA/MoveX").gameObject;
         int outerMoveXId = outerMoveXGo.GetInstanceID();
+        var sceneOuterMoveXGo = sceneOuter.transform.GetChild(0).Find("HolderA/MoveX").gameObject;
+        int sceneOuterMoveXId = sceneOuterMoveXGo.GetInstanceID();
+        var sceneVar1MoveXGo = sceneVar1.transform.Find("HolderA/MoveX").gameObject;
+        int sceneVar1MoveXId = sceneVar1MoveXGo.GetInstanceID();
         int var1Id = var1Asset.GetInstanceID();
         int grandVarId = grandVarAsset.GetInstanceID();
         int outerRemId = outerRemAsset.GetInstanceID();
@@ -215,8 +219,10 @@ public static class PrefabReloadProbe
         var outerNestedAfter = outerAsset.transform.GetChild(0);
         var sceneNestedAfter = sceneOuter.transform.GetChild(0);
         var movedOuterX = outerNestedAfter.Find("HolderB/MoveX");
+        var movedSceneOuterX = sceneNestedAfter.Find("HolderB/MoveX");
+        var movedSceneVar1X = sceneVar1.transform.Find("HolderB/MoveX");
         Write("base.structure", $"outerSubNull={outerSubGo == null} outerHasSub={outerNestedAfter.Find("Sub") != null} outerHasExtra={outerNestedAfter.Find("Extra") != null} var1HasSub={var1Asset.transform.Find("Sub") != null} var1HasExtra={var1Asset.transform.Find("Extra") != null} grandVarHasExtra={grandVarAsset.transform.Find("Extra") != null} sceneHasSub={sceneNestedAfter.Find("Sub") != null} sceneHasExtra={sceneNestedAfter.Find("Extra") != null}");
-        Write("base.reparent", $"outerMoveXAlive={outerMoveXGo != null} underB={movedOuterX != null} underA={outerNestedAfter.Find("HolderA/MoveX") != null} sameId={movedOuterX != null && movedOuterX.gameObject.GetInstanceID() == outerMoveXId}");
+        Write("base.reparent", $"outerMoveXAlive={outerMoveXGo != null} underB={movedOuterX != null} underA={outerNestedAfter.Find("HolderA/MoveX") != null} sameId={movedOuterX != null && movedOuterX.gameObject.GetInstanceID() == outerMoveXId} sceneOuterAlive={sceneOuterMoveXGo != null} sceneOuterB={movedSceneOuterX != null} sceneOuterA={sceneNestedAfter.Find("HolderA/MoveX") != null} sceneOuterSameId={movedSceneOuterX != null && movedSceneOuterX.gameObject.GetInstanceID() == sceneOuterMoveXId} sceneVar1Alive={sceneVar1MoveXGo != null} sceneVar1B={movedSceneVar1X != null} sceneVar1A={sceneVar1.transform.Find("HolderA/MoveX") != null} sceneVar1SameId={movedSceneVar1X != null && movedSceneVar1X.gameObject.GetInstanceID() == sceneVar1MoveXId}");
 
         writer.WriteLine("{\"k\":\"complete\",\"v\":true}");
         writer.Flush();

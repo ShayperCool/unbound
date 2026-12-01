@@ -292,14 +292,19 @@ namespace Unbound.Runtime
         internal static void Merge(PrefabInstanceData data, Snapshot snapshot, GameObject root = null)
         {
             var refs = snapshot.Refs;
-            foreach (var o in root != null ? ObjectsOf(data, root) : ObjectsOf(data))
+            var initialObjects = root != null ? ObjectsOf(data, root) : ObjectsOf(data);
+            var existingBySource = new Dictionary<GameObject, GameObject>(ReferenceEqualityComparer.Instance);
+            foreach (var o in initialObjects)
+                if (o is GameObject go && go != null && !go.m_Destroyed
+                    && PrefabLinks.Of(go)?.Instance == data
+                    && PrefabLinks.Source(go) is GameObject sgo)
+                    existingBySource[sgo] = go;
+
+            var keptGos = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+            var duplicateClones = new List<GameObject>();
+            void SyncInstance(GameObject go, GameObject sourceGo)
             {
-                if (o is not GameObject go || go == null) continue;
-                if (PrefabLinks.Source(go) is not GameObject sourceGo)
-                {
-                    Object.DestroyImmediate(go);
-                    continue;
-                }
+                if (!keptGos.Add(go)) return;
                 for (int i = 0; i < sourceGo.m_Components.Count; i++)
                 {
                     var sc = sourceGo.m_Components[i];
@@ -319,14 +324,55 @@ namespace Unbound.Runtime
                 for (int i = 0; i < sourceChildren.Count; i++)
                 {
                     var sourceChild = sourceChildren[i].m_GameObject;
-                    bool present = false;
-                    foreach (var child in go.transform.m_Children)
-                        if (PrefabLinks.Of(child.m_GameObject)?.Instance == data && ReferenceEquals(PrefabLinks.Source(child.m_GameObject), sourceChild)) present = true;
-                    if (present) continue;
-                    var clone = Instantiation.CloneLinked(sourceChild, go.transform, null, map => LinkClones(map, data));
+                    if (existingBySource.TryGetValue(sourceChild, out var existing) && existing != null && !existing.m_Destroyed)
+                    {
+                        var childTr = existing.transform;
+                        if (!ReferenceEquals(childTr.m_Parent, go.transform))
+                        {
+                            childTr.SetParentRaw(go.transform);
+                            childTr.SetSiblingIndex(i);
+                        }
+                        SyncInstance(existing, sourceChild);
+                        continue;
+                    }
+                    Dictionary<Object, Object> cloneMap = null;
+                    var clone = Instantiation.CloneLinked(sourceChild, go.transform, null, map =>
+                    {
+                        cloneMap = map;
+                        LinkClones(map, data);
+                    });
                     clone.transform.SetSiblingIndex(i);
+                    if (cloneMap != null)
+                    {
+                        foreach (var pair in cloneMap)
+                            if (pair.Key is GameObject srcDesc && pair.Value is GameObject clonedDesc)
+                            {
+                                if (existingBySource.ContainsKey(srcDesc))
+                                    duplicateClones.Add(clonedDesc);
+                                else
+                                    existingBySource[srcDesc] = clonedDesc;
+                            }
+                    }
+                    SyncInstance(clone, sourceChild);
                 }
             }
+
+            var instanceRoot = root ?? RootOf(data);
+            if (instanceRoot != null && !instanceRoot.m_Destroyed
+                && PrefabLinks.Source(instanceRoot) is GameObject rootSource)
+                SyncInstance(instanceRoot, rootSource);
+            // Sync any surviving linked objects not reachable from instanceRoot (defensive),
+            // then destroy duplicate clones and GameObjects whose source is gone.
+            foreach (var o in initialObjects)
+                if (o is GameObject go && go != null && !go.m_Destroyed && !keptGos.Contains(go)
+                    && PrefabLinks.Source(go) is GameObject sgo)
+                    SyncInstance(go, sgo);
+            foreach (var dup in duplicateClones)
+                if (dup != null && !dup.m_Destroyed) Object.DestroyImmediate(dup);
+            foreach (var o in initialObjects)
+                if (o is GameObject go && go != null && !go.m_Destroyed && !keptGos.Contains(go)
+                    && PrefabLinks.Source(go) is not GameObject)
+                    Object.DestroyImmediate(go);
 
             var locations = new AssetDatabaseRuntime.Locations();
             var counterparts = new Dictionary<(string, long), Object>();
