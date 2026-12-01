@@ -340,7 +340,7 @@ namespace UnityEngine
         int m_QueueTried = -1;
         /// <summary>An engine variant of another shader (see <see cref="VertexLit"/>,
         /// <see cref="Replacement"/>): no declared shader, it keeps the queue it was made with.</summary>
-        bool m_Variant;
+        internal bool m_Variant;
 
         // The selected SubShader's queue (null: unknown), for the inputs it was found under. A
         // declarations answer that is not transient does not change in the session (edits need a

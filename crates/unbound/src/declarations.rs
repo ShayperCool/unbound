@@ -114,7 +114,7 @@ fn pass_json(
 /// (using `unbound_shaders::keywords::STAGE_*` bits).
 fn stages_from_pragmas(pragmas: &[unbound_shaders::preprocess::Pragma]) -> u8 {
     use unbound_shaders::keywords::{
-        STAGE_DOMAIN, STAGE_FRAGMENT, STAGE_GEOMETRY, STAGE_HULL, STAGE_VERTEX,
+        STAGE_DOMAIN, STAGE_FRAGMENT, STAGE_GEOMETRY, STAGE_HULL, STAGE_RAYTRACING, STAGE_VERTEX,
     };
     let mut mask = 0u8;
     for p in pragmas {
@@ -124,6 +124,7 @@ fn stages_from_pragmas(pragmas: &[unbound_shaders::preprocess::Pragma]) -> u8 {
             Some("geometry") => mask |= STAGE_GEOMETRY,
             Some("hull") => mask |= STAGE_HULL,
             Some("domain") => mask |= STAGE_DOMAIN,
+            Some("raytracing") => mask |= STAGE_RAYTRACING,
             _ => {}
         }
     }
@@ -676,10 +677,19 @@ impl State {
                 keywords: Err(why),
             };
         };
-        let has_mixed_dropped = lab
-            .subshaders
-            .iter()
-            .any(|sub| !sub.dropped.is_empty() && !sub.passes.is_empty());
+        let has_mixed_dropped = lab.subshaders.iter().any(|sub| {
+            let dropped_use_pass = sub
+                .passes
+                .iter()
+                .filter(|pass| {
+                    pass.use_pass
+                        .as_deref()
+                        .is_some_and(|target| self.use_pass_dropped(inputs, target))
+                })
+                .count();
+            let kept_passes = sub.passes.len() - dropped_use_pass;
+            (!sub.dropped.is_empty() || dropped_use_pass > 0) && kept_passes > 0
+        });
         let has_unsupported = lab.subshaders.iter().any(|sub| sub.unsupported);
         let serialized_count = Some(lab.subshaders.len());
         let serialized_subshaders = if has_mixed_dropped {
@@ -1068,11 +1078,8 @@ impl State {
                                 procedural_instancing(&program.code),
                                 surface_instancing,
                                 false,
-                                Some(&program.code),
-                                Some(
-                                    unbound_shaders::keywords::STAGE_VERTEX
-                                        | unbound_shaders::keywords::STAGE_FRAGMENT,
-                                ),
+                                None,
+                                None,
                                 None,
                             ));
                         }
@@ -1166,15 +1173,15 @@ impl State {
                 None,
             );
         };
-        let source_code = Some(program.code.clone());
         if program.surface {
             return (
                 Err(Unknown::fixed("surface variant choices are not read")),
                 None,
                 None,
-                source_code,
+                None,
             );
         }
+        let source_code = Some(program.code.clone());
         let p = unbound_shaders::Program {
             file: program.file.clone(),
             source: program.code.clone(),
