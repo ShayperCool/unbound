@@ -588,6 +588,7 @@ namespace UnityEngine.Tests
                 EditorApplication.playModeStateChanged -= BakeFromDomainLoad.OnPlayModeState;
                 BakeFromDomainLoad.Active = false;
                 if (added) assemblies.Remove(own);
+                ScriptedImports.ClearDomainCache();
             }
             Assert.Equal(new[] { "load:True:SC", "exiting:True:SC", "reload:True:SC" }, BakeFromDomainLoad.Results);
             Assert.False(EditorInitialization.PlayModeDomainLoading);
