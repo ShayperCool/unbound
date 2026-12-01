@@ -1649,6 +1649,13 @@ namespace Unbound.Runtime
         /// the earlier overlay-only renderOrder and draw ordering.</summary>
         internal static bool CanvasRenderOrderMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Per-object light and reflection probe index lists on CullingResults
+        /// (lightIndexCount, reflectionProbeIndexCount, lightAndReflectionProbeIndexCount,
+        /// FillLightAndReflectionProbeIndices, SetReflectionProbeIndexMap, and unity_LightData.x
+        /// per-object light index offsets) measured on Unity 6000.0.71f1
+        /// (tests/projects/cullindexlists). Other release families keep reporting Stubs.Ignored.</summary>
+        internal static bool CullingIndexListsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>The keywords of a shader's keyword space whose type is built-in (the four stereo
         /// keywords every space starts with; canonical *.space.keywords, 6000.0.71f1). Null for a
         /// release whose types are not measured: every keyword is then user-defined.</summary>

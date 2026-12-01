@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/cullindexlists/run.py gate"
+  ],
+  "summary": "cullindexlists: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/Srp/SrpContext.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.cs",
+    "managed/UnityEngine/Graphics/LightImportance.cs",
+    "managed/UnityEngine/Graphics/ReflectionProbe.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/cloth/Assets/Scenes/",
+    "tests/projects/cloth/Assets/Scenes.meta",
+    "tests/projects/cloth/Packages/",
+    "tests/projects/cloth/ProjectSettings/"
+  ]
+}
