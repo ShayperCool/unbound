@@ -886,19 +886,6 @@
       }
     },
     {
-      "key": "UnityEditor.SceneManagement.PrefabStage/Property/UnityEditor.SceneManagement.PrefabStage/prefabContentsRoot",
-      "module": "UnityEditor.CoreModule",
-      "reason": "The stage wrapper lacks its preview-scene and prefab context. Base-window construction does not initialize a stage; a valid opened-stage control remains needed.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.InvalidOperationException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
       "key": "UnityEditor.SceneView/Field/UnityEditor.SceneView/m_SceneLighting",
       "module": "UnityEditor.CoreModule",
       "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
