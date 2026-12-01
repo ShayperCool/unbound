@@ -347,7 +347,18 @@ namespace UnityEngine.Video
                 }
             }
         }
-        public VideoRenderMode renderMode { get => m_RenderMode; set => m_RenderMode = value; }
+        public VideoRenderMode renderMode
+        {
+            get => m_RenderMode;
+            set
+            {
+                if (m_RenderMode != value)
+                {
+                    m_RenderMode = value;
+                    if (m_Frame >= 0) m_RenderModePending = true;
+                }
+            }
+        }
         public Camera targetCamera { get => m_TargetCamera; set => m_TargetCamera = value; }
         public RenderTexture targetTexture { get => m_TargetTexture; set => m_TargetTexture = value; }
         public Renderer targetMaterialRenderer { get => m_TargetMaterialRenderer; set => m_TargetMaterialRenderer = value; }
@@ -676,6 +687,7 @@ namespace UnityEngine.Video
                 m_Decoder = 0;
             }
             m_Prepared = m_Preparing = false;
+            m_RenderModePending = false;
             m_Frame = -1;
             m_Time = 0;
         }
@@ -753,9 +765,12 @@ namespace UnityEngine.Video
             Graphics.Blit(m_Planes[0], m_Texture, s_Decode, m_SourceAlpha ? 1 : 0);
         }
 
+        bool m_RenderModePending;
+
         /// <summary>The current frame in the render target or the renderer's material property.</summary>
         void Present()
         {
+            m_RenderModePending = false;
             switch (m_RenderMode)
             {
                 case VideoRenderMode.RenderTexture when m_TargetTexture != null:
@@ -774,31 +789,34 @@ namespace UnityEngine.Video
                 case VideoRenderMode.CameraFarPlane:
                 case VideoRenderMode.CameraNearPlane:
                     if (GraphicsSettings.currentRenderPipeline != null)
-                        Warn($"VideoPlayer render mode {m_RenderMode} is not supported under a render pipeline asset yet; use RenderTexture or MaterialOverride (video '{m_Name}').");
+                    {
+                        if (Compat.RenderingMeasured)
+                        {
+                            if (FrameBuilder.SrpCameraPlanes == null)
+                                FrameBuilder.SrpCameraPlanes = CollectSrpCameraPlanes;
+                        }
+                        else
+                        {
+                            Warn($"VideoPlayer render mode {m_RenderMode} is not supported under a render pipeline asset yet; use RenderTexture or MaterialOverride (video '{m_Name}').");
+                        }
+                    }
                     else if (FrameBuilder.CameraPlanes == null)
+                    {
                         FrameBuilder.CameraPlanes = DrawCameraPlanes;
+                    }
                     break;
             }
         }
 
+        const float kNearPlaneOffset = 0.00005f;
+        const float kFarPlaneOffset = 0.01f;
+        static readonly int s_MainTexProp = Shader.PropertyToID("_MainTex");
+        static readonly int s_AlphaParamProp = Shader.PropertyToID("_AlphaParam");
+        static readonly int s_RightEyeUVOffsetProp = Shader.PropertyToID("_RightEyeUVOffset");
         static Mesh s_Quad;
         Material m_Composite;
 
-        /// <summary>The players showing on a camera's far or near plane: their frames on a quad there
-        /// (Hidden/VideoComposite: blended by targetCameraAlpha, writing depth), placed and sized as
-        /// the aspect ratio mode fits the frame to the view (the space around shows the scene).</summary>
-        static void DrawCameraPlanes(Camera camera, bool near)
-        {
-            var mode = near ? VideoRenderMode.CameraNearPlane : VideoRenderMode.CameraFarPlane;
-            foreach (var player in s_Active)
-            {
-                if (!player || player.m_RenderMode != mode || player.m_TargetCamera != camera || player.m_Frame < 0 || player.m_Texture == null) continue;
-                if (!player.isActiveAndEnabled) continue;
-                player.DrawOn(camera, near);
-            }
-        }
-
-        void DrawOn(Camera camera, bool near)
+        static Mesh EnsureQuad()
         {
             if (s_Quad == null)
             {
@@ -811,18 +829,132 @@ namespace UnityEngine.Video
                         triangles = new[] { 0, 2, 1, 0, 3, 2 },
                     };
             }
-            m_Composite ??= new Material(Shader.Find("Hidden/VideoComposite")) { hideFlags = HideFlags.HideAndDontSave };
-            m_Composite.SetTexture("_MainTex", m_Texture);
-            m_Composite.SetFloat("_AlphaParam", m_TargetCameraAlpha);
-            // Just inside the plane, so the depth test keeps it (the far plane: behind everything).
-            float distance = near ? camera.nearClipPlane * 1.001f : camera.farClipPlane * 0.999f;
-            float viewHeight = camera.orthographic ? 2f * camera.orthographicSize : 2f * distance * Mathf.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            return s_Quad;
+        }
+
+        Material PrepareCompositeMaterial()
+        {
+            if (m_TargetCamera3DLayout != Video3DLayout.No3D)
+                Stubs.Ignored("VideoPlayer.targetCamera3DLayout", "stereoscopic 3D video layout is not measured");
+            if (m_Composite == null)
+            {
+                var shader = Shader.Find("Hidden/VideoComposite");
+                if (shader == null) return null;
+                m_Composite = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+            }
+            m_Composite.SetTexture(s_MainTexProp, m_Texture);
+            m_Composite.SetFloat(s_AlphaParamProp, m_TargetCameraAlpha);
+            m_Composite.SetVector(s_RightEyeUVOffsetProp, Vector4.zero);
+            return m_Composite;
+        }
+
+        internal Matrix4x4 ComputeCameraPlaneModel(Camera camera, bool near, out Vector3 worldCenter, out Vector3 worldSize)
+        {
+            float range = camera.farClipPlane - camera.nearClipPlane;
+            float distance = near
+                ? camera.nearClipPlane + range * kNearPlaneOffset
+                : camera.farClipPlane - range * kFarPlaneOffset;
+            float viewHeight = camera.orthographic
+                ? 2f * camera.orthographicSize
+                : 2f * distance * Mathf.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
             float viewWidth = viewHeight * camera.aspect;
-            var scale = AspectScale(viewWidth, viewHeight);
+            float destW, destH;
+            if (camera.targetTexture != null)
+            {
+                destW = Math.Max(1, camera.targetTexture.width);
+                destH = Math.Max(1, camera.targetTexture.height);
+            }
+            else
+            {
+                var pr = camera.pixelRect;
+                destW = Math.Max(1f, pr.width);
+                destH = Math.Max(1f, pr.height);
+            }
+            var scale = AspectScale(destW, destH);
+            float quadW = viewWidth * scale.x;
+            float quadH = viewHeight * scale.y;
             var transform = camera.transform;
             var model = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one)
-                * Matrix4x4.TRS(new Vector3(0f, 0f, distance), Quaternion.identity, new Vector3(viewWidth * scale.x, viewHeight * scale.y, 1f));
-            GfxStream.Draw(s_Quad.Sync(), 0, m_Composite.Sync(), 0, model, Color.white);
+                * Matrix4x4.TRS(new Vector3(0f, 0f, distance), Quaternion.identity, new Vector3(quadW, quadH, 1f));
+            worldCenter = model.MultiplyPoint3x4(Vector3.zero);
+            worldSize = new Vector3(quadW, quadH, 0.01f);
+            return model;
+        }
+
+        /// <summary>The players showing on a camera's far or near plane: their frames on a quad there
+        /// (Hidden/VideoComposite: blended by targetCameraAlpha, writing depth), placed and sized as
+        /// the aspect ratio mode fits the frame to the view (the space around shows the scene).</summary>
+        static void DrawCameraPlanes(Camera camera, bool near)
+        {
+            var mode = near ? VideoRenderMode.CameraNearPlane : VideoRenderMode.CameraFarPlane;
+            for (int i = 0; i < s_Active.Count; i++)
+            {
+                var player = s_Active[i];
+                if (!player || player.m_RenderMode != mode || player.m_TargetCamera != camera || player.m_Frame < 0 || player.m_Texture == null) continue;
+                if (!player.isActiveAndEnabled) continue;
+                player.DrawOn(camera, near);
+            }
+        }
+
+        /// <summary>Collects camera-aligned video quads into SRP renderer lists (URP Transparent pass),
+        /// respecting camera cullingMask, list layerMask, renderQueueRange, and emitted canvas copies
+        /// (matches Unity 6000.0.71f1, tests/projects/videourp).</summary>
+        static void CollectSrpCameraPlanes(FrameBuilder.CameraContext context, FilteringSettings filtering, List<FrameBuilder.DrawItem> into)
+        {
+            if (!Compat.RenderingMeasured || context.CanvasCopies <= 0 || context.Camera == null) return;
+            var camera = context.Camera;
+            int camMask = camera.cullingMask;
+            int filterMask = filtering.layerMask;
+            var queueRange = filtering.renderQueueRange;
+            for (int i = 0; i < s_Active.Count; i++)
+            {
+                var player = s_Active[i];
+                if (!player || !player.isActiveAndEnabled || player.m_TargetCamera != camera || player.m_Frame < 0 || player.m_Texture == null || player.m_RenderModePending) continue;
+                bool near;
+                if (player.m_RenderMode == VideoRenderMode.CameraFarPlane) near = false;
+                else if (player.m_RenderMode == VideoRenderMode.CameraNearPlane) near = true;
+                else continue;
+                int layer = player.m_GameObject.m_Layer;
+                int layerBit = 1 << layer;
+                if ((camMask & layerBit) == 0 || (filterMask & layerBit) == 0) continue;
+                var mat = player.PrepareCompositeMaterial();
+                if (mat == null) continue;
+                int queue = mat.QueueForDraw();
+                if (queue < queueRange.lowerBound || queue > queueRange.upperBound) continue;
+                var quad = EnsureQuad();
+                ulong meshHandle = quad.Sync();
+                var model = player.ComputeCameraPlaneModel(camera, near, out var center, out var size);
+                float distance = FrameBuilder.Distance(context, center);
+                var bounds = new Bounds(center, size);
+                for (int copy = 0; copy < context.CanvasCopies; copy++)
+                {
+                    into.Add(new FrameBuilder.DrawItem
+                    {
+                        Mesh = meshHandle,
+                        Submesh = 0,
+                        Material = mat,
+                        Model = model,
+                        Color = Color.white,
+                        Queue = queue,
+                        SortingLayer = 0,
+                        SortingOrder = 0,
+                        Distance = distance,
+                        Sequence = FrameBuilder.NextSequence(),
+                        Bounds = bounds,
+                        CullBounds = bounds,
+                        Layer = layer,
+                    });
+                }
+            }
+        }
+
+        void DrawOn(Camera camera, bool near)
+        {
+            var mat = PrepareCompositeMaterial();
+            if (mat == null) return;
+            var quad = EnsureQuad();
+            var model = ComputeCameraPlaneModel(camera, near, out _, out _);
+            GfxStream.Draw(quad.Sync(), 0, mat.Sync(), 0, model, Color.white);
         }
 
         /// <summary>The frame into the target as the aspect ratio mode places it (black around it).</summary>
@@ -939,6 +1071,7 @@ namespace UnityEngine.Video
                     }
                 }
             }
+            if (m_Prepared && m_Frame >= 0 && m_RenderModePending) Present();
             UpdateAudio();
             if (m_Pending.Count > 0)
             {

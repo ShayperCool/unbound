@@ -1,0 +1,80 @@
+{
+  "cam_both_planes.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_far_half.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_far_inside.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_far_opaque.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_far_ortho.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_far_sky.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_layer_culled.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_near_half.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_near_inside.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_near_noscaling.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_near_stretch.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_trans_far.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  },
+  "cam_trans_near.png": {
+    "mean": 0.0,
+    "worst": 0,
+    "over8": 0,
+    "reason": "Pixel-exact match with Unity 6000.0.71f1 OpenGLCore NVIDIA reference."
+  }
+}
