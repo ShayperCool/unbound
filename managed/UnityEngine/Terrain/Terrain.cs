@@ -427,7 +427,7 @@ namespace UnityEngine
         public TerrainCollider() { }
 
         internal override LowLevelPhysics.GeometryHolder BuildGeometryHolder() =>
-            m_TerrainData != null
+            m_TerrainData != null && (m_Registered || attachedRigidbody == null)
                 ? LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.TerrainGeometry())
                 : LowLevelPhysics.GeometryHolder.Invalid;
 

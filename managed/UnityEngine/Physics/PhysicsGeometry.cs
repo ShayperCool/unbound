@@ -152,6 +152,11 @@ namespace UnityEngine.LowLevelPhysics
         public GeometryType GeometryType => GeometryType.Terrain;
     }
 
+    // Intentional layout deviation: Unbound stores an 8-byte header (m_Type + m_Reserved) plus
+    // 48-byte inline payload (56 bytes total) instead of Unity's 48-byte overlapping layout so
+    // GeometryHolder.Create/As can copy ConvexMeshGeometry/TriangleMeshGeometry cleanly without
+    // overlapping m_Type. Revisit if/when ImmediatePhysics.GenerateContacts marshals GeometryHolder
+    // directly across native boundaries.
     [StructLayout(LayoutKind.Sequential)]
     public unsafe partial struct GeometryHolder
     {
