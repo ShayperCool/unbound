@@ -74,6 +74,9 @@
 {"k":"ctx.switch_same.events","v":"0"}
 {"k":"ctx.switch_null.events","v":"CustomCtx.OnWillBeDeactivated,TM.ctxChanging,TM.toolChanging,CtxMove.OnWillBeDeactivated,TM.toolChanged,TM.ctxChanged"}
 {"k":"ctx.switch_null.state","v":"Move|UnityEditor.MoveTool|UnityEditor.EditorTools.GameObjectToolContext"}
+{"k":"ctx.additional_cache_contains_extra","v":"false"}
+{"k":"ctx.additional_active","v":"Custom|EditorToolsManagerProbe+ProbeContextExtraTool"}
+{"k":"ctx.additional_after_exit","v":"Custom|EditorToolsManagerProbe+ProbeContextExtraTool|UnityEditor.EditorTools.GameObjectToolContext"}
 {"k":"ctx.null_move_fallback","v":"Rotate|UnityEditor.RotateTool|EditorToolsManagerProbe+ProbeNullMoveContext"}
 {"k":"ctx.all_null_fallback","v":"None|UnityEditor.NoneTool|EditorToolsManagerProbe+ProbeAllNullContext"}
 {"k":"ctx.set.abstract","v":"ex:ArgumentException:context"}
@@ -104,6 +107,20 @@
 {"k":"util.variantsB","v":"EditorToolsManagerProbe+ProbeGlobalToolB,EditorToolsManagerProbe+ProbeGlobalToolB2"}
 {"k":"prefs.get","v":"EditorToolsManagerProbe+ProbeGlobalToolB2"}
 {"k":"prefs.missing","v":"null"}
+{"k":"prefs.roundtrip","v":"EditorToolsManagerProbe+ProbeGlobalToolB2"}
+{"k":"util.globalCtxs.has_gameObject","v":"true"}
+{"k":"util.toolContextsInProject.gte2","v":"true"}
+{"k":"shortcutCtx.active.batch","v":"false"}
+{"k":"tracker.fallback_nonnull","v":"true"}
+{"k":"util.icon.sculpt","v":"Sc|Sculpt|False"}
+{"k":"util.icon.myTool","v":"To|My Tool|False"}
+{"k":"util.icon.brush","v":"br|Brush|False"}
+{"k":"util.icon.globalA","v":"PG|Global Tool A|False"}
+{"k":"util.icon.goCtx","v":"|Game Object|True"}
+{"k":"util.toolbarIcon.move","v":"Move Tool|Move Tool|True"}
+{"k":"util.toolbarIcon.null","v":"ET|Editor Tool|False"}
+{"k":"tm.cycle.leaves_go","v":"true"}
+{"k":"tm.exit.returns_go","v":"true"}
 {"k":"mgr.tryPop.move_go","v":"false"}
 {"k":"mgr.tryPop.custom_to_move","v":"True|Move|UnityEditor.MoveTool"}
 {"k":"mgr.tryPop.customCtx_to_go","v":"True|UnityEditor.EditorTools.GameObjectToolContext|UnityEditor.MoveTool"}

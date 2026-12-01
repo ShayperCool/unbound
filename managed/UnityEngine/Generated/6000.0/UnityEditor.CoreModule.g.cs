@@ -26268,8 +26268,7 @@ namespace UnityEditor.EditorTools
         protected internal override global::UnityEditor.Overlays.Layout supportedLayouts { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorTools.EditorToolSettingsOverlay.supportedLayouts"); return default; } }
         public global::System.Collections.Generic.IEnumerable<string> toolbarElements { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorTools.EditorToolSettingsOverlay.toolbarElements"); return global::System.Array.Empty<string>(); } }
     }
-    [global::Unbound.Stub]
-    public unsafe sealed partial class GameObjectToolContext : global::UnityEditor.EditorTools.EditorToolContext
+    unsafe partial class GameObjectToolContext
     {
         [global::Unbound.Stub] public override void PopulateMenu(global::UnityEngine.UIElements.DropdownMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorTools.GameObjectToolContext.PopulateMenu"); }
     }

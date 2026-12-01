@@ -1,3 +1,4 @@
+#define UNITY_EDITOR
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -421,6 +422,14 @@ namespace UnityEditor.EditorTools
         }
     }
 
+    [EditorToolContext, Icon(k_IconPath)]
+    public sealed partial class GameObjectToolContext : EditorToolContext
+    {
+        const string k_IconPath = "GameObject Icon";
+
+        GameObjectToolContext() { }
+    }
+
     [EditorBrowsable(EditorBrowsableState.Never)]
     [Obsolete("EditorTools has been deprecated. Use ToolManager instead (UnityUpgradable) -> ToolManager")]
     public static partial class EditorTools
@@ -510,6 +519,11 @@ namespace UnityEditor.EditorTools
 
     internal partial class ToolShortcutContext : UnityEditor.ShortcutManagement.IShortcutContext
     {
+        static Type s_SceneHierarchyWindowType;
+
+        static Type SceneHierarchyWindowType =>
+            s_SceneHierarchyWindowType ??= typeof(EditorWindow).Assembly.GetType("UnityEditor.SceneHierarchyWindow");
+
         public ToolShortcutContext()
         {
             if (!Compat.EditorToolsManagerMeasured)
@@ -525,7 +539,11 @@ namespace UnityEditor.EditorTools
                     Stubs.NotImplemented("UnityEditor.EditorTools.ToolShortcutContext.active");
                     return false;
                 }
-                return true;
+                var focus = EditorWindow.focusedWindow;
+                if (focus == null) return false;
+                if (focus is SceneView) return true;
+                var hierType = SceneHierarchyWindowType;
+                return hierType != null && hierType.IsInstanceOfType(focus);
             }
         }
     }
@@ -591,14 +609,7 @@ namespace UnityEditor.EditorTools
         static ToolAttribute FindToolAttribute(Type editor, Type attributeType)
         {
             if (editor == null || attributeType == null) return null;
-            if (attributeType == typeof(EditorToolAttribute))
-                return editor.GetCustomAttributes(typeof(EditorToolAttribute), false).FirstOrDefault() as ToolAttribute;
-            if (attributeType == typeof(EditorToolContextAttribute))
-                return editor.GetCustomAttributes(typeof(EditorToolContextAttribute), false).FirstOrDefault() as ToolAttribute;
-            foreach (var attr in editor.GetCustomAttributes(typeof(ToolAttribute), true))
-                if (attributeType.IsInstanceOfType(attr))
-                    return attr as ToolAttribute;
-            return null;
+            return EditorToolUtility.GetDirectToolAttribute(editor, attributeType);
         }
 
         public EditorTypeAssociation(Type editor, Type attributeType)
@@ -731,9 +742,11 @@ namespace UnityEditor.EditorTools
         {
             if (!Measured(nameof(InstantiateEditor))) return null;
             var toolType = editorType;
-            m_Editor = ScriptableObject.CreateInstance(toolType);
+            m_Editor = ScriptableObject.CreateInstanceWithoutCallbacks(toolType);
+            if (m_Editor == null) return null;
             ((IEditor)m_Editor).SetTargets(targets);
             ((IEditor)m_Editor).SetTarget(target);
+            m_Editor.RunCreationCallbacks();
             m_Editor.hideFlags = HideFlags.DontSave;
 
             if (m_Editor is EditorToolContext)
@@ -847,7 +860,7 @@ namespace UnityEditor.EditorTools
                     continue;
 
                 var eligible = GetEditorsForTargetType(target.GetType());
-                var activeContextType = ctx == null ? EditorToolManager.GameObjectToolContextType : ctx.GetType();
+                var activeContextType = ctx == null ? typeof(GameObjectToolContext) : ctx.GetType();
                 foreach (var association in eligible)
                 {
                     if (association.targetContext != null && association.targetContext != activeContextType)
@@ -1025,6 +1038,7 @@ namespace UnityEditor.EditorTools
     {
         static readonly Regex k_NewLine = new Regex(@"\r|\n", RegexOptions.Compiled | RegexOptions.Multiline);
         static readonly Regex k_TrailingForwardSlashOrWhiteSpace = new Regex(@"[/|\s]*\Z", RegexOptions.Compiled);
+        static readonly Regex k_SignificantLetters = new Regex(@"[A-Z][^A-Z]*", RegexOptions.Compiled);
 
         static EditorToolCache s_ToolCache;
         static EditorToolCache s_ContextCache;
@@ -1078,16 +1092,36 @@ namespace UnityEditor.EditorTools
             return k_NewLine.Replace(path, " ").Trim();
         }
 
+        internal static ToolAttribute GetDirectToolAttribute(Type type, Type attributeType = null)
+        {
+            if (type == null) return null;
+            if (attributeType == typeof(EditorToolAttribute))
+                return type.GetCustomAttributes(typeof(EditorToolAttribute), false).FirstOrDefault() as ToolAttribute;
+            if (attributeType == typeof(EditorToolContextAttribute))
+                return type.GetCustomAttributes(typeof(EditorToolContextAttribute), false).FirstOrDefault() as ToolAttribute;
+            foreach (var attr in type.GetCustomAttributes(typeof(ToolAttribute), true))
+            {
+                if (attr is ToolAttribute ta && (attributeType == null || attributeType.IsInstanceOfType(ta)))
+                {
+                    var attrType = ta.GetType();
+                    foreach (var data in type.CustomAttributes)
+                        if (data.AttributeType == attrType)
+                            return ta;
+                }
+            }
+            return null;
+        }
+
         internal static string GetToolMenuPath(Type tool)
         {
             if (!Measured(nameof(GetToolMenuPath))) return null;
             if (tool == null) return string.Empty;
             if (typeof(EditorTool).IsAssignableFrom(tool) || typeof(EditorToolContext).IsAssignableFrom(tool))
             {
-                var toolAttribute = tool.GetCustomAttributes(typeof(ToolAttribute), true).FirstOrDefault();
-                if (toolAttribute is ToolAttribute attrib && !string.IsNullOrEmpty(attrib.displayName))
+                var toolAttribute = GetDirectToolAttribute(tool);
+                if (toolAttribute != null && !string.IsNullOrEmpty(toolAttribute.displayName))
                 {
-                    string path = SanitizeToolPath(attrib.displayName);
+                    string path = SanitizeToolPath(toolAttribute.displayName);
                     if (!string.IsNullOrEmpty(path))
                         return L10n.Tr(path);
                 }
@@ -1116,9 +1150,8 @@ namespace UnityEditor.EditorTools
         internal static bool IsComponentEditor(Type type)
         {
             if (!Measured(nameof(IsComponentEditor))) return false;
-            if (type != null && type.GetCustomAttributes(typeof(ToolAttribute), true).FirstOrDefault() is ToolAttribute attrib)
-                return attrib.targetType != null;
-            return false;
+            var attrib = GetDirectToolAttribute(type);
+            return attrib != null && attrib.targetType != null;
         }
 
         public static void InstantiateComponentContexts(List<ComponentEditor> editors)
@@ -1241,17 +1274,30 @@ namespace UnityEditor.EditorTools
             return GetIcon(obj.GetType());
         }
 
-        static string SignificantLetters(string name)
+        static string SignificantLetters(string s)
         {
-            if (string.IsNullOrEmpty(name)) return string.Empty;
-            var chars = new char[2];
-            int count = 0;
-            for (int i = 0; i < name.Length && count < 2; i++)
+            if (string.IsNullOrEmpty(s))
+                return string.Empty;
+
+            var folders = s.Split('/');
+            var last = folders[folders.Length - 1];
+            if (string.IsNullOrEmpty(last))
+                return string.Empty;
+
+            var words = last.Trim().Split(' ');
+            if (words.Length == 1)
             {
-                char c = name[i];
-                if (i == 0 || char.IsUpper(c)) chars[count++] = c;
+                var matches = k_SignificantLetters.Matches(words[0]);
+                if (matches == null || matches.Count == 0)
+                    return words[0].Length > 1 ? words[0].Substring(0, 2) : words[0][0].ToString();
+
+                if (matches.Count == 1)
+                    return matches[0].Length > 1 ? matches[0].Value.Substring(0, 2) : matches[0].Value[0].ToString();
+
+                return matches[0].Value.Substring(0, 1) + matches[1].Value.Substring(0, 1);
             }
-            return count == 0 ? string.Empty : new string(chars, 0, count);
+
+            return words[0].Substring(0, 1) + words[1].Substring(0, 1);
         }
 
         internal static GUIContent GetIcon(Type editorToolType, bool forceReload = false)
@@ -1288,13 +1334,9 @@ namespace UnityEditor.EditorTools
     internal sealed partial class EditorToolManager : ScriptableSingleton<EditorToolManager>
     {
         static EditorToolManager s_CreatedInstance;
-        static Type s_GameObjectToolContextType;
-
-        internal static Type GameObjectToolContextType =>
-            s_GameObjectToolContextType ??= typeof(EditorToolContext).Assembly.GetType("UnityEditor.EditorTools.GameObjectToolContext");
 
         internal static EditorToolContext GetDefaultContext() =>
-            GetSingleton(GameObjectToolContextType) as EditorToolContext;
+            GetSingleton<GameObjectToolContext>();
 
         [SerializeField]
         List<ScriptableObject> m_SingletonObjects = new List<ScriptableObject>();
@@ -1402,25 +1444,31 @@ namespace UnityEditor.EditorTools
             return false;
         }
 
+        bool m_Subscribed;
+
         EditorToolManager() { }
 
         void OnEnable()
         {
+            if (!Compat.EditorToolsManagerMeasured) return;
             s_CreatedInstance ??= this;
+            m_Subscribed = true;
             Undo.undoRedoEvent += UndoRedoPerformed;
             ActiveEditorTracker.editorTrackerRebuilt += TrackerRebuilt;
             Selection.selectedObjectWasDestroyed += SelectedObjectWasDestroyed;
             AssemblyReloadEvents.beforeAssemblyReload += BeforeAssemblyReload;
 
-            if (m_ActiveTool != null)
-                EditorApplication.delayCall += m_ActiveTool.Activate;
-            if (m_ActiveToolContext != null)
-                EditorApplication.delayCall += m_ActiveToolContext.Activate;
+            if (activeTool != null)
+                EditorApplication.delayCall += activeTool.Activate;
+            if (activeToolContext != null)
+                EditorApplication.delayCall += activeToolContext.Activate;
         }
 
         void OnDisable()
         {
             if (ReferenceEquals(s_CreatedInstance, this)) s_CreatedInstance = null;
+            if (!m_Subscribed) return;
+            m_Subscribed = false;
             Undo.undoRedoEvent -= UndoRedoPerformed;
             ActiveEditorTracker.editorTrackerRebuilt -= TrackerRebuilt;
             Selection.selectedObjectWasDestroyed -= SelectedObjectWasDestroyed;
@@ -1509,7 +1557,6 @@ namespace UnityEditor.EditorTools
                 if (instance.m_ActiveToolContext == null)
                 {
                     instance.m_ActiveToolContext = GetDefaultContext();
-                    additionalContextToolTypesCache = instance.m_ActiveToolContext.GetAdditionalToolTypes().ToArray();
                     ToolManager.ActiveContextDidChange();
                     instance.m_ActiveToolContext.Activate();
                 }
@@ -1544,7 +1591,6 @@ namespace UnityEditor.EditorTools
                     ctx.Activate();
 
                     instance.RebuildAvailableTools();
-                    additionalContextToolTypesCache = instance.m_ActiveToolContext.GetAdditionalToolTypes().ToArray();
 
                     var active = instance.m_ActiveTool;
                     if (EditorToolUtility.IsManipulationTool(tool) || active == null || active is NoneTool)
@@ -1798,9 +1844,9 @@ namespace UnityEditor.EditorTools
                 RestorePreviousPersistentTool();
                 return true;
             }
-            if (ToolManager.activeContextType != GameObjectToolContextType)
+            if (ToolManager.activeContextType != typeof(GameObjectToolContext))
             {
-                ToolManager.SetActiveContext(GameObjectToolContextType);
+                ToolManager.SetActiveContext<GameObjectToolContext>();
                 return true;
             }
             return false;
@@ -1824,7 +1870,7 @@ namespace UnityEditor.EditorTools
             EditorToolUtility.IsComponentTool(tool != null ? tool.GetType() : null);
 
         static bool IsCustomToolContext(EditorToolContext context) =>
-            context != null && context.GetType() != GameObjectToolContextType;
+            context != null && context.GetType() != typeof(GameObjectToolContext);
 
         void RebuildAvailableContexts()
         {
