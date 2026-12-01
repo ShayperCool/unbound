@@ -458,6 +458,25 @@ namespace UnityEngine.Tests
 #pragma warning restore 0618
         }
 
+        [Fact]
+        public void GetAllShaderInfoSkipsSyntheticEngineVariantShaders()
+        {
+            var baseShader = ShaderUtil.CreateShaderAsset("Shader \"Tests/SyntheticVariantBase\" { SubShader { Pass { } } }");
+            var variant = Shader.VertexLit(baseShader);
+            try
+            {
+                Xunit.Assert.True(variant.m_Variant);
+                var all = ShaderUtil.GetAllShaderInfo();
+                Xunit.Assert.Contains(all, s => s.name == "Tests/SyntheticVariantBase");
+                Xunit.Assert.DoesNotContain(all, s => s.name == variant.name);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(variant);
+                UnityEngine.Object.DestroyImmediate(baseShader);
+            }
+        }
+
         sealed class CapturingLogHandler : ILogHandler
         {
             readonly System.Collections.Generic.List<string> m_Messages;

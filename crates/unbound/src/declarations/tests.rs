@@ -1622,7 +1622,7 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
 
     // Unsupported SubShader failing to resolve (unmeasured surface option inside a renderer-excluded SubShader)
     // sets serialized_subshaders_known=false rather than silently copying runtime SubShaders;
-    // UsePass targeting a surface shader reports V|F stages.
+    // direct and UsePass surface shaders report null stages and source_code (unmeasured).
     scratch.write(
         "Assets/SurfTarget.shader",
         r#"Shader "Tests/S7SurfTarget" {
@@ -1697,6 +1697,48 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
             }
         }"#,
     );
+    scratch.write(
+        "Assets/D3dTarget.shader",
+        r#"Shader "Tests/S7D3dTarget" {
+            SubShader {
+                Pass {
+                    Name "D3D_ONLY"
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    scratch.write(
+        "Assets/MixedUsePassDrop.shader",
+        r#"Shader "Tests/S7MixedUsePassDrop" {
+            SubShader {
+                UsePass "Tests/S7D3dTarget/D3D_ONLY"
+                Pass {
+                    Name "GL"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    scratch.write(
+        "Assets/RayTracing.shader",
+        r#"Shader "Tests/S7RayTracing" {
+            SubShader {
+                Pass {
+                    HLSLPROGRAM
+                    #pragma raytracing test
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
     let provider2 = Provider::new(inputs(
         &scratch,
         scratch.0.join("CGIncludes"),
@@ -1705,10 +1747,24 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     ));
+    let surf_target = ask(&provider2, "Tests/S7SurfTarget");
+    assert_eq!(surf_target["subshaders_known"], true, "{surf_target}");
+    assert!(
+        surf_target["subshaders"][0]["passes"][0]["stages"].is_null(),
+        "{surf_target}"
+    );
+    assert!(
+        surf_target["subshaders"][0]["passes"][0]["source_code"].is_null(),
+        "{surf_target}"
+    );
     let use_surf = ask(&provider2, "Tests/S7UseSurf");
     assert_eq!(use_surf["subshaders_known"], true, "{use_surf}");
     assert!(
         use_surf["subshaders"][0]["passes"][0]["stages"].is_null(),
+        "{use_surf}"
+    );
+    assert!(
+        use_surf["subshaders"][0]["passes"][0]["source_code"].is_null(),
         "{use_surf}"
     );
     let fixed_func = ask(&provider2, "Tests/S7FixedFunc");
@@ -1730,6 +1786,33 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
     assert!(
         !mixed_drop["reason"].as_str().unwrap_or("").is_empty(),
         "{mixed_drop}"
+    );
+    let mixed_use_pass_drop = ask(&provider2, "Tests/S7MixedUsePassDrop");
+    assert_eq!(
+        mixed_use_pass_drop["subshaders_known"], true,
+        "{mixed_use_pass_drop}"
+    );
+    assert_eq!(
+        mixed_use_pass_drop["serialized_subshaders_known"], false,
+        "{mixed_use_pass_drop}"
+    );
+    assert!(
+        mixed_use_pass_drop["serialized_subshaders"].is_null(),
+        "{mixed_use_pass_drop}"
+    );
+    assert!(
+        !mixed_use_pass_drop["reason"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "{mixed_use_pass_drop}"
+    );
+    let raytracing = ask(&provider2, "Tests/S7RayTracing");
+    assert_eq!(raytracing["subshaders_known"], true, "{raytracing}");
+    assert_eq!(
+        raytracing["subshaders"][0]["passes"][0]["stages"],
+        unbound_shaders::keywords::STAGE_RAYTRACING,
+        "{raytracing}"
     );
     let bad_unsup = ask(&provider2, "Tests/S7BadUnsup");
     assert_eq!(bad_unsup["subshaders_known"], true, "{bad_unsup}");

@@ -399,7 +399,7 @@ namespace UnityEditor
             }
             foreach (var shader in Resources.FindObjectsOfTypeAll<Shader>())
             {
-                if (shader == null || string.IsNullOrEmpty(shader.name) || !seen.Add(shader.name)) continue;
+                if (shader == null || shader.m_Variant || string.IsNullOrEmpty(shader.name) || !seen.Add(shader.name)) continue;
                 list.Add(new ShaderInfo
                 {
                     m_Name = shader.name,
@@ -511,7 +511,7 @@ namespace UnityEditor
             if (src != null) return src;
             bool isGrab = passId < sub.IsGrabPass.Count && sub.IsGrabPass[passId];
             if (!isGrab)
-                Stubs.Ignored("ShaderUtil.GetShaderPassSourceCode", "source code is not available for this pass (built-in, fixed-function, or GLSL); returns empty string");
+                Stubs.Ignored("ShaderUtil.GetShaderPassSourceCode", "source code is not available for this pass (built-in, surface, fixed-function, or GLSL); returns empty string");
             return "";
         }
 
@@ -576,7 +576,7 @@ namespace UnityEditor
             var sub = d.SubShaders[subshaderIndex];
             if (passIndex < 0 || passIndex >= sub.Stages.Count) return false;
             if (sub.Stages[passIndex] is byte mask) return (mask & StageMaskOf(shaderType)) != 0;
-            Stubs.Ignored("ShaderUtil.PassHasShaderStage", "stage metadata is not known for this pass (built-in or GLSL pass); answers false");
+            Stubs.Ignored("ShaderUtil.PassHasShaderStage", "stage metadata is not known for this pass (built-in, surface, fixed-function, or GLSL pass); answers false");
             return false;
         }
 
