@@ -396,6 +396,7 @@ namespace UnityEngine.Tests
                     KeptSceneEnterPlayMode.Active = false;
                     KeptSceneCounter.Calls.Clear();
                     if (addedAssembly) assemblies.Remove(ownAssembly);
+                    ScriptedImports.ClearDomainCache();
                     EditorApplication.playModeStateChanged -= onPlayChange;
                     AssemblyReloadEvents.afterAssemblyReload -= onAfterReload;
                 }
