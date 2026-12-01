@@ -1350,6 +1350,7 @@ namespace Unbound.Runtime
             data.CanvasCopies = TakeCanvasCopies(camera);
             uint mask = parameters.cullingMask;
             // As in the built-in pipeline's culling (not measured in a scriptable pipeline).
+            if (Compat.TerrainAutoConnectMeasured && (camera == null || !camera.m_EnvironmentCapture)) Terrain.ConnectTiles();
             CullingGroup.EvaluateForCamera(camera);
             Renderer.SendWillRenderObject(camera != null ? camera.projectionMatrix * camera.worldToCameraMatrix : Matrix4x4.zero, (int)mask);
             Transform.SyncJobs();

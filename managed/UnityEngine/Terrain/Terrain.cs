@@ -72,9 +72,10 @@ namespace UnityEngine
         {
             s_Active.Remove(this);
             s_TilesChanged = true;
-            // A terrain that leaves the active set keeps no auto-connect links (Unbound's choice,
-            // unmeasured: the pass only reaches active terrains).
-            if (m_AllowAutoConnect) m_Left = m_Top = m_Right = m_Bottom = null;
+            // On Unity 6000.0 (tests/projects/terrainautoconnect), disabled terrains leave the
+            // active set without clearing their own links because ClearConnectivity only iterates
+            // activeTerrains. Unmeasured releases keep the prior eager clear.
+            if (!Compat.TerrainAutoConnectMeasured && m_AllowAutoConnect) m_Left = m_Top = m_Right = m_Bottom = null;
             m_Renderer?.OnEngineDisable();
         }
 
@@ -169,8 +170,26 @@ namespace UnityEngine
         public ReflectionProbeUsage reflectionProbeUsage { get => m_ReflectionProbeUsage; set => m_ReflectionProbeUsage = value; }
         public Material materialTemplate { get => m_MaterialTemplate; set => m_MaterialTemplate = value; }
         public bool drawHeightmap { get => m_DrawHeightmap; set => m_DrawHeightmap = value; }
-        public bool allowAutoConnect { get => m_AllowAutoConnect; set => m_AllowAutoConnect = value; }
-        public int groupingID { get => m_GroupingID; set => m_GroupingID = value; }
+        public bool allowAutoConnect
+        {
+            get => m_AllowAutoConnect;
+            set
+            {
+                if (m_AllowAutoConnect == value) return;
+                m_AllowAutoConnect = value;
+                if (Compat.TerrainAutoConnectMeasured) s_TilesChanged = true;
+            }
+        }
+        public int groupingID
+        {
+            get => m_GroupingID;
+            set
+            {
+                if (m_GroupingID == value) return;
+                m_GroupingID = value;
+                if (Compat.TerrainAutoConnectMeasured) s_TilesChanged = true;
+            }
+        }
         public bool drawInstanced { get => m_DrawInstanced; set => SetDrawInstanced(value); }
         public bool enableHeightmapRayTracing { get => m_EnableHeightmapRayTracing; set => m_EnableHeightmapRayTracing = value; }
         public bool drawTreesAndFoliage { get => m_DrawTreesAndFoliage; set => m_DrawTreesAndFoliage = value; }
@@ -209,43 +228,42 @@ namespace UnityEngine
         public static GraphicsFormat compressedHolesFormat => GraphicsFormat.RGBA_DXT1_UNorm;
         public static TextureFormat compressedHolesTextureFormat => TextureFormat.DXT1;
 
-        public Terrain leftNeighbor { get { ConnectTiles(); return m_Left; } }
-        public Terrain rightNeighbor { get { ConnectTiles(); return m_Right; } }
-        public Terrain topNeighbor { get { ConnectTiles(); return m_Top; } }
-        public Terrain bottomNeighbor { get { ConnectTiles(); return m_Bottom; } }
+        public Terrain leftNeighbor { get { if (!Compat.TerrainAutoConnectMeasured) ConnectTiles(); return m_Left != null ? m_Left : null; } }
+        public Terrain rightNeighbor { get { if (!Compat.TerrainAutoConnectMeasured) ConnectTiles(); return m_Right != null ? m_Right : null; } }
+        public Terrain topNeighbor { get { if (!Compat.TerrainAutoConnectMeasured) ConnectTiles(); return m_Top != null ? m_Top : null; } }
+        public Terrain bottomNeighbor { get { if (!Compat.TerrainAutoConnectMeasured) ConnectTiles(); return m_Bottom != null ? m_Bottom : null; } }
 
         /// <summary>
         /// Sets this tile's four links; the other tiles keep theirs (the Scripting API: "it isn't
         /// enough to call this function on one Terrain; you need to set the neighbors of each
-        /// Terrain"). A pending auto-connect pass runs first so it cannot overwrite these links
-        /// later; the next pass after the connectivity is marked dirty again reassigns all four links
-        /// of an auto-connect tile (Unbound's choice, unmeasured).
+        /// Terrain"). On Unity 6000.0 (tests/projects/terrainautoconnect), links persist across
+        /// frames until connectivity is next marked dirty and a camera renders (or
+        /// TerrainUtility.AutoConnect is called).
         /// </summary>
         public void SetNeighbors(Terrain left, Terrain top, Terrain right, Terrain bottom)
         {
-            ConnectTiles();
+            if (!Compat.TerrainAutoConnectMeasured) ConnectTiles();
             m_Left = left;
             m_Top = top;
             m_Right = right;
             m_Bottom = bottom;
         }
 
-        /// <summary>Marks the connectivity invalid; the tiles are reconnected when a neighbour is
-        /// next read or set.</summary>
+        /// <summary>Marks the connectivity invalid; the tiles are reconnected on the next camera
+        /// render (measured on Unity 6000.0.71f1, tests/projects/terrainautoconnect).</summary>
         public static void SetConnectivityDirty() => s_TilesChanged = true;
 
         // ------------------------------------------------------------ auto-connect
         //
-        // Documented (6000.0 Scripting API and Manual): tiles that allow auto-connect and share a
-        // grouping ID connect to their adjacent tiles; neighbours lie left = -X, right = +X,
-        // top = +Z, bottom = -Z; SetConnectivityDirty marks the connectivity invalid after tiles are
-        // added or removed. A pass, as Unity's own TerrainUtility.AutoConnect makes it: every
-        // active terrain that allows auto-connect loses its four links, then each grouping ID's
-        // TerrainMap.CreateFromPlacement (the group's terrains that allow auto-connect, on the grid
-        // of the first one placed) gives every tile its four neighbours on that map. Unbound's
-        // choices (unmeasured): the connectivity is also marked dirty when a terrain is enabled,
-        // disabled or destroyed, and a pass runs lazily, on the next neighbour read or SetNeighbors
-        // call.
+        // Measured on Unity 6000.0.71f1 (tests/projects/terrainautoconnect): tiles that allow
+        // auto-connect and share a grouping ID connect to their adjacent tiles (left = -X,
+        // right = +X, top = +Z, bottom = -Z) on the group's TerrainMap.CreateFromPlacement grid.
+        // Connectivity is marked dirty by SetConnectivityDirty, enabling/disabling/destroying a
+        // Terrain, and changing allowAutoConnect or groupingID (same-value sets, transform moves,
+        // and terrainData reassignment do not mark dirty). Reconnection runs on camera render
+        // (Camera.Render or automatic frame rendering; not lazily in neighbor getters and not on a
+        // frame with no enabled camera), or synchronously via TerrainUtility.AutoConnect().
+        // Unmeasured release families keep the prior lazy getter/SetNeighbors rebuild.
 
         static bool s_TilesChanged;
 

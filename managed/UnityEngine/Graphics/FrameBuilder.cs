@@ -1648,6 +1648,7 @@ namespace Unbound.Runtime
                     if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(camera);
                 }
                 var context = CullCamera(camera);
+                if (Compat.TerrainAutoConnectMeasured && messages) Terrain.ConnectTiles();
                 s_Items.Clear();
                 int mask = camera.cullingMask;
                 var culling = Culler.ForCamera(camera, context.Position, context.Forward);

@@ -761,6 +761,11 @@ namespace Unbound.Runtime
         /// settings measured by tests/projects/clothintercollision on Unity 6000.0.71f1.</summary>
         internal static bool ClothInterCollisionMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Terrain auto-connect render-time rebuild, allowAutoConnect/groupingID dirty
+        /// tracking, and disabled-tile link retention measured by tests/projects/terrainautoconnect
+        /// on Unity 6000.0.71f1. Other release families keep the prior lazy getter rebuild.</summary>
+        internal static bool TerrainAutoConnectMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Non-visual MaterialEditor, MaterialProperty, ShaderUtil custom editor,
         /// and EditorMaterialUtility behaviour measured by tests/projects/materialeditor
         /// on Unity 6000.0.71f1.</summary>

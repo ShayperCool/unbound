@@ -233,7 +233,7 @@ namespace UnityEngine.Tests
             Assert.DoesNotContain(second, map.terrainTiles.Values);
             Assert.Empty(capture.Warnings);
 
-            Terrain.SetConnectivityDirty();
+            TerrainUtility.AutoConnect();
             Assert.Same(nearly, origin.topNeighbor);
             Assert.Same(raised, origin.leftNeighbor);
             Assert.Null(origin.bottomNeighbor);
@@ -300,7 +300,7 @@ namespace UnityEngine.Tests
             var northWest = tiles.Add("NW", 0f, k_Size, group: 78);
             var northEast = tiles.Add("NE", k_Size, k_Size, group: 78);
             var far = tiles.Add("Far", 3f * k_Size, 0f, group: 78);
-            Terrain.SetConnectivityDirty();
+            TerrainUtility.AutoConnect();
 
             // Documented: the origin is tile (0,0); the map holds the neighbours connected to it.
             var map = TerrainMap.CreateFromConnectedNeighbors(northEast);
@@ -385,7 +385,7 @@ namespace UnityEngine.Tests
             var below = tiles.Add("Below", 0f, -k_Size + 0.3f * k_Size, group: 83);
 
             using var capture = new WarningCapture();
-            Terrain.SetConnectivityDirty();
+            TerrainUtility.AutoConnect();
             Assert.Same(first, origin.rightNeighbor);
             Assert.Same(origin, first.leftNeighbor);
             Assert.Null(second.leftNeighbor);
