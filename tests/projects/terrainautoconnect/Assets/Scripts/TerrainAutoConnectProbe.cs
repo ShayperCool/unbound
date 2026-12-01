@@ -4,7 +4,44 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.TerrainUtils;
+
+public sealed class TerrainAutoConnectSrpAsset : RenderPipelineAsset<TerrainAutoConnectSrp>
+{
+    protected override RenderPipeline CreatePipeline() => new TerrainAutoConnectSrp();
+}
+
+public sealed class TerrainAutoConnectSrp : RenderPipeline
+{
+    public static Action<ScriptableRenderContext, Camera> OnRender;
+
+    protected override void Render(ScriptableRenderContext context, Camera[] cameras)
+    {
+        for (int i = 0; i < cameras.Length; i++)
+            OnRender?.Invoke(context, cameras[i]);
+    }
+
+    protected override void Render(ScriptableRenderContext context, List<Camera> cameras)
+    {
+        for (int i = 0; i < cameras.Count; i++)
+            OnRender?.Invoke(context, cameras[i]);
+    }
+}
+
+public sealed class TerrainAutoConnectCamCallbacks : MonoBehaviour
+{
+    public Action OnPreCullCb;
+    public Action OnPreRenderCb;
+    void OnPreCull() => OnPreCullCb?.Invoke();
+    void OnPreRender() => OnPreRenderCb?.Invoke();
+}
+
+public sealed class TerrainAutoConnectWillRender : MonoBehaviour
+{
+    public Action OnWillRenderCb;
+    void OnWillRenderObject() => OnWillRenderCb?.Invoke();
+}
 
 public sealed class TerrainAutoConnectProbe : MonoBehaviour
 {
@@ -348,6 +385,95 @@ public sealed class TerrainAutoConnectProbe : MonoBehaviour
             Rec("explicit.before", PairLinks(a, b));
             TerrainUtility.AutoConnect();
             Rec("explicit.after", PairLinks(a, b));
+            ClearTiles();
+            yield return null;
+        }
+
+        // 11. SetNeighbors while connectivity is dirty (before first render)
+        {
+            var west = AddTile("DirtyWest", 0f, 0f);
+            var east = AddTile("DirtyEast", k_Size, 0f);
+            var manual = AddTile("DirtyManual", 0f, 5f * k_Size, autoConnect: false);
+            west.SetNeighbors(manual, null, null, null);
+            Rec("dirtySetNeighbors.immediate", Links(west) + ";" + Links(east));
+            m_Cam.Render();
+            Rec("dirtySetNeighbors.afterRender", Links(west) + ";" + Links(east));
+            ClearTiles();
+            yield return null;
+        }
+
+        // 12. Built-in RP callback ordering (OnPreCull vs OnWillRenderObject vs OnPreRender)
+        {
+            var camCb = camGo.AddComponent<TerrainAutoConnectCamCallbacks>();
+            var markerGo = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            markerGo.transform.position = Vector3.zero;
+            var willCb = markerGo.AddComponent<TerrainAutoConnectWillRender>();
+
+            var west = AddTile("CbWest", 0f, 0f);
+            var east = AddTile("CbEast", k_Size, 0f);
+            string preCull = "none", willRender = "none", preRender = "none";
+            camCb.OnPreCullCb = () => { if (preCull == "none") preCull = PairLinks(west, east); };
+            willCb.OnWillRenderCb = () => { if (willRender == "none") willRender = PairLinks(west, east); };
+            camCb.OnPreRenderCb = () => { if (preRender == "none") preRender = PairLinks(west, east); };
+            m_Cam.Render();
+            Rec("cbOrder.onPreCull", preCull);
+            Rec("cbOrder.onWillRender", willRender);
+            Rec("cbOrder.onPreRender", preRender);
+            Rec("cbOrder.afterRender", PairLinks(west, east));
+
+            camCb.OnPreCullCb = null;
+            willCb.OnWillRenderCb = null;
+            camCb.OnPreRenderCb = null;
+            DestroyImmediate(markerGo);
+            DestroyImmediate(camCb);
+            ClearTiles();
+            yield return null;
+        }
+
+        // 13. Custom SRP auto-connect timing (before Cull, after Cull, after Submit)
+        {
+            var prevRp = GraphicsSettings.defaultRenderPipeline;
+            var srpAsset = ScriptableObject.CreateInstance<TerrainAutoConnectSrpAsset>();
+            GraphicsSettings.defaultRenderPipeline = srpAsset;
+
+            var west = AddTile("SrpWest", 0f, 0f);
+            var east = AddTile("SrpEast", k_Size, 0f);
+            string beforeCull = "none", afterCull = "none", afterSubmit = "none";
+            TerrainAutoConnectSrp.OnRender = (ctx, cam) =>
+            {
+                if (cam != m_Cam) return;
+                beforeCull = PairLinks(west, east);
+                if (cam.TryGetCullingParameters(out var p))
+                    ctx.Cull(ref p);
+                afterCull = PairLinks(west, east);
+                ctx.Submit();
+                afterSubmit = PairLinks(west, east);
+            };
+            m_Cam.Render();
+            TerrainAutoConnectSrp.OnRender = null;
+            Rec("srp.beforeCull", beforeCull);
+            Rec("srp.afterCull", afterCull);
+            Rec("srp.afterSubmit", afterSubmit);
+            Rec("srp.afterRender", PairLinks(west, east));
+
+            // Also test SRP render WITHOUT calling Cull()
+            ClearTiles();
+            var west2 = AddTile("SrpNoCullW", 0f, 0f);
+            var east2 = AddTile("SrpNoCullE", k_Size, 0f);
+            string noCullInRender = "none";
+            TerrainAutoConnectSrp.OnRender = (ctx, cam) =>
+            {
+                if (cam != m_Cam) return;
+                noCullInRender = PairLinks(west2, east2);
+                ctx.Submit();
+            };
+            m_Cam.Render();
+            TerrainAutoConnectSrp.OnRender = null;
+            Rec("srp.noCullInRender", noCullInRender);
+            Rec("srp.noCullAfterRender", PairLinks(west2, east2));
+
+            GraphicsSettings.defaultRenderPipeline = prevRp;
+            DestroyImmediate(srpAsset);
             ClearTiles();
         }
 
