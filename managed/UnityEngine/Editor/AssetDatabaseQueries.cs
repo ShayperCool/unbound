@@ -18,6 +18,160 @@ namespace UnityEditor
         /// ".meta").</summary>
         public static string GetTextMetaFilePathFromAssetPath(string path) => (path ?? "").TrimEnd('/') + ".meta";
 
+        /// <summary>Strips a trailing <c>.meta</c> suffix (case-insensitive) from <paramref name="path"/>
+        /// without touching slashes or checking the filesystem (matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbhelpers fromMeta.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static string GetAssetPathFromTextMetaFilePath(string path)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.GetAssetPathFromTextMetaFilePath");
+                return null;
+            }
+            if (string.IsNullOrEmpty(path)) return "";
+            return path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)
+                ? path.Substring(0, path.Length - 5)
+                : path;
+        }
+
+        internal static string assetFolderGUID
+        {
+            [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+            get
+            {
+                if (!Compat.AssetDbHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.AssetDatabase.assetFolderGUID");
+                    return null;
+                }
+                return "00000000000000001000000000000000";
+            }
+        }
+
+        /// <summary>Returns the instance ID of the main asset at <paramref name="assetPath"/> without
+        /// loading it when its fileID is known from metadata (matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbhelpers mainId.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        internal static int GetMainAssetInstanceID(string assetPath)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.GetMainAssetInstanceID");
+                return 0;
+            }
+            if (string.IsNullOrEmpty(assetPath)) return 0;
+            string normalized = assetPath.Replace('\\', '/');
+            if (normalized.EndsWith("/", StringComparison.Ordinal)) return 0;
+            if (SettingsAssets.AtPath(normalized) is SettingsFile settings)
+                return settings.Object.GetInstanceID();
+            _ = Entries;
+            return s_ByPath.TryGetValue(normalized, out var e)
+                ? AssetDatabaseRuntime.GetOrReserveMainInstanceId(e.Guid)
+                : 0;
+        }
+
+        /// <summary>Loads the first asset object of <paramref name="type"/> from the asset identified
+        /// by <paramref name="assetGUID"/> (matches Unity 6000.0.71f1, tests/projects/assetdbhelpers
+        /// loadGuid.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static UnityEngine.Object LoadAssetByGUID(GUID assetGUID, Type type)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.LoadAssetByGUID");
+                return null;
+            }
+            if (type == null || assetGUID.Empty()) return null;
+            string path = GUIDToAssetPath(assetGUID);
+            return string.IsNullOrEmpty(path) ? null : LoadAssetAtPath(path, type);
+        }
+
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static T LoadAssetByGUID<T>(GUID assetGUID) where T : UnityEngine.Object
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.LoadAssetByGUID");
+                return null;
+            }
+            return LoadAssetByGUID(assetGUID, typeof(T)) as T;
+        }
+
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        internal static UnityEngine.Object LoadMainAssetAtGUID(GUID assetGUID)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.LoadMainAssetAtGUID");
+                return null;
+            }
+            if (assetGUID.Empty()) return null;
+            string path = GUIDToAssetPath(assetGUID);
+            return string.IsNullOrEmpty(path) ? null : LoadMainAssetAtPath(path);
+        }
+
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        internal static string GUIDToAssetPath_Internal(GUID guid)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.GUIDToAssetPath_Internal");
+                return null;
+            }
+            return GUIDToAssetPath(guid);
+        }
+
+        static readonly Dictionary<string, Hash128> s_CustomDependencies = new Dictionary<string, Hash128>(StringComparer.Ordinal);
+
+        /// <summary>Registers or updates a custom import dependency hash; an invalid (all-zero) hash
+        /// removes any existing entry for <paramref name="dependency"/> (matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbhelpers customDep.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static void RegisterCustomDependency(string dependency, Hash128 hashOfValue)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.RegisterCustomDependency");
+                return;
+            }
+            string key = dependency ?? "";
+            if (!hashOfValue.isValid)
+                s_CustomDependencies.Remove(key);
+            else
+                s_CustomDependencies[key] = hashOfValue;
+        }
+
+        /// <summary>Removes all custom dependencies whose names start with <paramref name="prefixFilter"/>
+        /// (ordinal; null treated as empty prefix) and returns the number removed (matches Unity
+        /// 6000.0.71f1, tests/projects/assetdbhelpers customDep.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static uint UnregisterCustomDependencyPrefixFilter(string prefixFilter)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.UnregisterCustomDependencyPrefixFilter");
+                return 0;
+            }
+            string prefix = prefixFilter ?? "";
+            if (prefix.Length == 0)
+            {
+                uint all = (uint)s_CustomDependencies.Count;
+                s_CustomDependencies.Clear();
+                return all;
+            }
+            List<string> toRemove = null;
+            foreach (var key in s_CustomDependencies.Keys)
+            {
+                if (key.StartsWith(prefix, StringComparison.Ordinal))
+                    (toRemove ??= new List<string>()).Add(key);
+            }
+            if (toRemove == null) return 0;
+            for (int i = 0; i < toRemove.Count; i++)
+                s_CustomDependencies.Remove(toRemove[i]);
+            return (uint)toRemove.Count;
+        }
+
         /// <summary>Whether the database has an asset at the path, as it names it: a backslash
         /// reads as <c>/</c> and case does not count; a trailing <c>/</c>, <c>./</c> or a space is
         /// no asset's path; an absolute path is none, said (assetqueries exists.*).</summary>

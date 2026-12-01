@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using Unbound.Runtime;
+using Unity.Collections;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -375,13 +376,54 @@ namespace UnityEditor
         public static bool Contains(int instanceID) =>
             Contains(ObjectRegistry.FindById(instanceID)) || AssetDatabaseRuntime.HasPersistentId(instanceID);
 
-        public static bool IsMainAsset(Object obj) => obj != null && AssetDatabaseRuntime.TryGetLocation(obj, out var guid, out _) && AssetDatabaseRuntime.LoadMain(guid, null) == obj;
+        public static bool IsMainAsset(Object obj) =>
+            obj != null
+            && ((Compat.AssetDbHelpersMeasured && SettingsAssets.Of(obj) != null)
+                || (AssetDatabaseRuntime.TryGetLocation(obj, out var guid, out _) && AssetDatabaseRuntime.LoadMain(guid, null) == obj));
+
+        /// <summary>Whether the object identified by <paramref name="instanceID"/> is a main asset,
+        /// without loading an unloaded persistent asset (matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbhelpers idFlags.*, mainId.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static bool IsMainAsset(int instanceID)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.IsMainAsset");
+                return false;
+            }
+            var live = ObjectRegistry.FindById(instanceID);
+            if (live != null && !(live is TextAsset { Unloaded: true })) return IsMainAsset(live);
+            return AssetDatabaseRuntime.TryGetPersistentLocation(instanceID, out _, out _)
+                && AssetDatabaseRuntime.IsKnownMainAssetId(instanceID);
+        }
 
         /// <summary>A visible object of an asset file other than its main one; objects hidden in
-        /// the hierarchy (a controller's state machines, states, transitions, behaviours) are not
-        /// sub-assets (Unity 6000.0.71f1, tests/projects/animatorapi; measured for a controller's
-        /// objects, applied to every asset file's hidden objects).</summary>
-        public static bool IsSubAsset(Object obj) => obj != null && obj.IsPersistentAsset && !IsMainAsset(obj) && (obj.hideFlags & HideFlags.HideInHierarchy) == 0 && !AddedUnsaved(obj);
+        /// the hierarchy (a controller's state machines, states, transitions, behaviours) and
+        /// prefab components / child GameObjects are not sub-assets (Unity 6000.0.71f1,
+        /// tests/projects/animatorapi, tests/projects/assetdbhelpers idFlags.*).</summary>
+        public static bool IsSubAsset(Object obj) =>
+            obj != null
+            && obj.IsPersistentAsset
+            && !IsMainAsset(obj)
+            && (obj.hideFlags & HideFlags.HideInHierarchy) == 0
+            && !AddedUnsaved(obj)
+            && (!Compat.AssetDbHelpersMeasured || (obj is not Component && (obj is not GameObject go || !go.m_IsPrefabAsset)));
+
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static bool IsSubAsset(int instanceID)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.IsSubAsset");
+                return false;
+            }
+            var live = ObjectRegistry.FindById(instanceID);
+            if (live != null && !(live is TextAsset { Unloaded: true })) return IsSubAsset(live);
+            return AssetDatabaseRuntime.TryGetPersistentLocation(instanceID, out _, out _)
+                && !AssetDatabaseRuntime.IsKnownMainAssetId(instanceID)
+                && !AssetDatabaseRuntime.IsNonSubAssetId(instanceID);
+        }
 
         /// <summary>Whether the object is stored in a file of the Editor's own format: a project
         /// settings file or an asset of the NativeFormatImporter, whatever its kind and whether it
@@ -394,6 +436,28 @@ namespace UnityEditor
             return ImporterOf(GetAssetPath(obj)) == "NativeFormatImporter";
         }
 
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static bool IsNativeAsset(int instanceID)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.IsNativeAsset");
+                return false;
+            }
+            var live = ObjectRegistry.FindById(instanceID);
+            if (live != null)
+            {
+                if (SettingsAssets.Of(live) != null) return true;
+                return live.IsPersistentAsset && IsNativeAsset(live);
+            }
+            if (AssetDatabaseRuntime.TryGetPersistentLocation(instanceID, out var guid, out _))
+            {
+                if (SettingsAssets.ByGuid(guid) != null) return true;
+                return ImporterOf(GUIDToAssetPath(guid)) == "NativeFormatImporter";
+            }
+            return false;
+        }
+
         /// <summary>Whether the object is an asset imported from a file of another format: any
         /// asset but a native one and a folder (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/defaultasset native.*).</summary>
@@ -403,6 +467,26 @@ namespace UnityEditor
             if (!obj.IsPersistentAsset || IsNativeAsset(obj)) return false;
             var path = GetAssetPath(obj);
             return path.Length > 0 && !IsValidFolder(path);
+        }
+
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static bool IsForeignAsset(int instanceID)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.IsForeignAsset");
+                return false;
+            }
+            var live = ObjectRegistry.FindById(instanceID);
+            if (live != null)
+                return live.IsPersistentAsset && SettingsAssets.Of(live) == null && IsForeignAsset(live);
+            if (AssetDatabaseRuntime.TryGetPersistentLocation(instanceID, out var guid, out _))
+            {
+                if (SettingsAssets.ByGuid(guid) != null) return false;
+                var path = GUIDToAssetPath(guid);
+                return path.Length > 0 && ImporterOf(path) != "NativeFormatImporter" && !IsValidFolder(path);
+            }
+            return false;
         }
 
         /// <summary>The importer of a listed asset, by its path; null for one the database does not list.</summary>
@@ -429,6 +513,52 @@ namespace UnityEditor
             guid = "";
             localId = 0;
             return false;
+        }
+
+        /// <summary>Resolves a <see cref="LazyLoadReference{T}"/> to its GUID and local file ID
+        /// without loading an unloaded persistent asset; returns the all-zero GUID string and 0
+        /// on failure (matches Unity 6000.0.71f1, tests/projects/assetdbhelpers lazy.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static bool TryGetGUIDAndLocalFileIdentifier<T>(LazyLoadReference<T> assetRef, out string guid, out long localId) where T : Object
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                guid = default;
+                localId = default;
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.TryGetGUIDAndLocalFileIdentifier");
+                return false;
+            }
+            if (assetRef.instanceID != 0 && TryGetGUIDAndLocalFileIdentifier(assetRef.instanceID, out var foundGuid, out localId))
+            {
+                guid = foundGuid;
+                return true;
+            }
+            guid = default(GUID).ToString();
+            localId = 0;
+            return false;
+        }
+
+        /// <summary>Maps each instance ID in <paramref name="instanceIDs"/> to its asset
+        /// <see cref="GUID"/> (all-zero for non-persistent/invalid IDs); throws
+        /// <see cref="ArgumentException"/> on length mismatch (matches Unity 6000.0.71f1,
+        /// tests/projects/assetdbhelpers idsToGuids.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static void InstanceIDsToGUIDs(NativeArray<int> instanceIDs, NativeArray<GUID> guidsOut)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.InstanceIDsToGUIDs");
+                return;
+            }
+            if (instanceIDs.Length != guidsOut.Length)
+                throw new ArgumentException("instanceIDs and guidsOut size mismatch!");
+            for (int i = 0; i < instanceIDs.Length; i++)
+            {
+                int id = instanceIDs[i];
+                guidsOut[i] = id != 0 && TryGetGUIDAndLocalFileIdentifier(id, out var g, out _) && !string.IsNullOrEmpty(g)
+                    ? new GUID(g)
+                    : default;
+            }
         }
 
         public static string[] FindAssets(string filter) => FindAssets(filter, null);
@@ -557,6 +687,23 @@ namespace UnityEditor
 
         /// <summary>The labels the asset's .meta lists.</summary>
         public static string[] GetLabels(Object obj) => (string[])(EntryOf(obj)?.Labels ?? Array.Empty<string>()).Clone();
+
+        /// <summary>The labels assigned to the asset identified by <paramref name="guid"/>
+        /// (matches Unity 6000.0.71f1, tests/projects/assetdbhelpers labels.*).</summary>
+        [Unbound.ImplementedIn(Compat.AssetDbHelpersFamily)]
+        public static string[] GetLabels(GUID guid)
+        {
+            if (!Compat.AssetDbHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.GetLabels");
+                return Array.Empty<string>();
+            }
+            if (guid.Empty()) return Array.Empty<string>();
+            _ = Entries;
+            return s_ByGuid.TryGetValue(guid.ToString(), out var e) && e.Labels != null
+                ? (string[])e.Labels.Clone()
+                : Array.Empty<string>();
+        }
 
         /// <summary>Writes edited settings assets (in Edit mode, as the Editor) and the files of
         /// dirty assets, in both modes (<see cref="AssetFiles"/>).</summary>

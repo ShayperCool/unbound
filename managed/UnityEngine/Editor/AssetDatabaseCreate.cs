@@ -372,6 +372,7 @@ namespace UnityEditor
                 else main = file.MainObject;
             }
             file.MainObject = mainRemoved ? null : main;
+            AssetDatabaseRuntime.RecordFileRoles(file);
             var created = new CreatedAsset
             {
                 Path = path,
@@ -427,6 +428,7 @@ namespace UnityEditor
                 }
                 Main = left;
                 File.MainObject = left;
+                AssetDatabaseRuntime.RecordFileRoles(File);
                 MainRemoved = false;
                 var fileName = System.IO.Path.GetFileNameWithoutExtension(Path);
                 if (left.name != fileName) Debug.LogWarning($"Main Object Name '{left.name}' does not match filename '{fileName}'");

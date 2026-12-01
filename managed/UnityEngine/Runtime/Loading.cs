@@ -1269,6 +1269,8 @@ namespace Unbound.Runtime
         /// Unity 6000.0.71f1, tests/projects/assetloaded).</summary>
         static readonly Dictionary<(string, long), int> s_AssetIds = new Dictionary<(string, long), int>();
         static readonly Dictionary<int, (string Guid, long FileId)> s_IdLocations = new Dictionary<int, (string, long)>();
+        static readonly HashSet<int> s_MainAssetIds = new HashSet<int>();
+        static readonly HashSet<int> s_NonSubAssetIds = new HashSet<int>();
         static readonly HashSet<string> s_Loading = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         /// <summary>Assets whose import is calling its postprocessors (<see cref="ImportCallbacks"/>).</summary>
         static readonly HashSet<string> s_InImportCallbacks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1495,7 +1497,10 @@ namespace Unbound.Runtime
         /// <summary>Whether the asset's file has been read and its main object is still alive (not
         /// unloaded or destroyed).</summary>
         internal static bool IsMainLoaded(string guid) =>
-            s_Files.TryGetValue(guid, out var f) && f != null && f.MainObject != null;
+            s_Files.TryGetValue(guid, out var f)
+            && f != null
+            && f.MainObject != null
+            && !(Compat.AssetDbHelpersMeasured && f.MainObject is TextAsset { Unloaded: true });
 
         /// <summary>The assets imported (or imported again) since Unbound started: an import of
         /// one of them is Play mode's, its messages Play mode's too; any other asset the Editor
@@ -1572,6 +1577,7 @@ namespace Unbound.Runtime
                     f.Guid = guid;
                     f.Path = info.Path;
                     foreach (var pair in f.Objects) RegisterObject(guid, pair.Key, pair.Value);
+                    RecordFileRoles(f);
                     s_Files[guid] = f;
                 }
                 switch (info.Kind)
@@ -1666,6 +1672,7 @@ namespace Unbound.Runtime
                         if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !(pair.Value is UnityEditor.DefaultAsset))
                             pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(info.Path);
                     }
+                    RecordFileRoles(file);
                 }
                 s_Files[guid] = file;
                 RunPostLoadCallbacks(file, info.Kind);
@@ -1781,7 +1788,9 @@ namespace Unbound.Runtime
                 case AudioClip clip:
                     return clip.ReloadImported();
                 case TextAsset text when UnloadsLazily(text):
-                    return text.UnloadData();
+                    if (!text.UnloadData()) return false;
+                    if (Compat.AssetDbHelpersMeasured) text.Unloaded = true;
+                    return true;
                 default:
                     return false;
             }
@@ -2355,6 +2364,8 @@ namespace Unbound.Runtime
         {
             if (obj is null || IsUnloading(obj)) return;
             int id = obj.m_InstanceID;
+            s_MainAssetIds.Remove(id);
+            s_NonSubAssetIds.Remove(id);
             if (!s_IdLocations.Remove(id, out var loc)) return;
             if (s_AssetIds.TryGetValue(loc, out int mapped) && mapped == id)
                 s_AssetIds.Remove(loc);
@@ -2401,6 +2412,116 @@ namespace Unbound.Runtime
         internal static bool HasPersistentId(int instanceId) =>
             TryGetPersistentLocation(instanceId, out _, out _);
 
+        internal static bool IsKnownMainAssetId(int instanceId) => s_MainAssetIds.Contains(instanceId);
+
+        internal static bool IsNonSubAssetId(int instanceId) => s_NonSubAssetIds.Contains(instanceId);
+
+        internal static void RecordFileRoles(LoadedFile file)
+        {
+            if (file == null) return;
+            foreach (var obj in file.Objects.Values)
+            {
+                if (obj == null || obj.m_InstanceID == 0) continue;
+                if (ReferenceEquals(obj, file.MainObject))
+                {
+                    s_MainAssetIds.Add(obj.m_InstanceID);
+                    s_NonSubAssetIds.Remove(obj.m_InstanceID);
+                }
+                else
+                {
+                    s_MainAssetIds.Remove(obj.m_InstanceID);
+                    if (obj is Component || (obj is GameObject go && go.m_IsPrefabAsset) || (obj.hideFlags & HideFlags.HideInHierarchy) != 0)
+                        s_NonSubAssetIds.Add(obj.m_InstanceID);
+                    else
+                        s_NonSubAssetIds.Remove(obj.m_InstanceID);
+                }
+            }
+        }
+
+        /// <summary>Returns the main asset's instance ID for <paramref name="guid"/>, reserving a
+        /// stable asset ID without loading the file whenever the main object's fileID is known from
+        /// metadata (matches Unity 6000.0.71f1, tests/projects/assetdbhelpers mainId.*).</summary>
+        internal static int GetOrReserveMainInstanceId(string guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return 0;
+            if (s_Files.TryGetValue(guid, out var loaded))
+                return loaded?.MainObject != null && !loaded.MainObject.m_Destroyed ? loaded.MainObject.GetInstanceID() : 0;
+            AssetInfo info;
+            try { info = Info(guid); }
+            catch (Exception) { return 0; }
+            if (info == null) return 0;
+            long mainFileId = UnloadedMainFileId(info);
+            if (Compat.PersistentAssetInstanceIdsMeasured && mainFileId != 0)
+            {
+                var key = (guid, mainFileId);
+                if (!s_AssetIds.TryGetValue(key, out int id))
+                {
+                    id = ObjectRegistry.ReserveAssetId();
+                    s_AssetIds[key] = id;
+                    s_IdLocations[id] = key;
+                }
+                s_MainAssetIds.Add(id);
+                s_NonSubAssetIds.Remove(id);
+                return id;
+            }
+            return LoadMain(guid, null)?.GetInstanceID() ?? 0;
+        }
+
+        static long UnloadedMainFileId(AssetInfo info)
+        {
+            string kind = info.Kind;
+            if (kind == "scripted" && !ScriptedImports.ImportsAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
+                kind = info.ListedKind;
+            switch (kind)
+            {
+                case "yaml":
+                    return info.MainFileId;
+                case "texture":
+                    if (UnityEditor.AssetImporter.GetAtPath(info.Path) is UnityEditor.TextureImporter ti)
+                    {
+                        return ti.textureShape switch
+                        {
+                            UnityEditor.TextureImporterShape.TextureCube => AssetImporters.CubemapFileId,
+                            UnityEditor.TextureImporterShape.Texture3D => AssetImporters.Texture3DFileId,
+                            UnityEditor.TextureImporterShape.Texture2DArray => AssetImporters.Texture2DArrayFileId,
+                            _ => AssetImporters.Texture2DFileId,
+                        };
+                    }
+                    return AssetImporters.Texture2DFileId;
+                case "text":
+                    return UnityEditor.AssetDatabase.ImporterOf(info.Path) == "PackageManifestImporter"
+                        ? UnityEditorInternal.PackageManifest.FileId
+                        : AssetImporters.TextAssetFileId;
+                case "shader":
+                    return AssetImporters.ShaderFileId;
+                case "script":
+                    return AssetImporters.MonoScriptFileId;
+                case "folder":
+                case "scene":
+                case "default":
+                case "plugin":
+                    return UnityEditor.DefaultAsset.FileId;
+                case "audio":
+                    return AudioClipImporter.AudioClipFileId;
+                case "font":
+                    return FontImporter.FontFileId;
+                case "video":
+                    return 32900000L;
+                case "uxml":
+                    return Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId;
+                case "uss":
+                    return info.Path != null && info.Path.EndsWith(".tss", StringComparison.OrdinalIgnoreCase)
+                        ? Unbound.UIElements.UiImporters.ThemeStyleSheetFileId
+                        : Unbound.UIElements.UiImporters.StyleSheetFileId;
+                case "compute":
+                    return ComputeShaderImporter.FileId;
+                case "raytracing":
+                    return Compat.RayTracingShaderFileId;
+                default:
+                    return 0;
+            }
+        }
+
         internal static Object FindOrReloadById(int instanceId)
         {
             var live = ObjectRegistry.FindById(instanceId);
@@ -2418,7 +2539,11 @@ namespace Unbound.Runtime
             foreach (var key in keys)
             {
                 if (s_AssetIds.Remove(key, out int id))
+                {
                     s_IdLocations.Remove(id);
+                    s_MainAssetIds.Remove(id);
+                    s_NonSubAssetIds.Remove(id);
+                }
             }
         }
 
@@ -2429,12 +2554,15 @@ namespace Unbound.Runtime
             s_Objects.Clear();
             s_AssetIds.Clear();
             s_IdLocations.Clear();
+            s_MainAssetIds.Clear();
+            s_NonSubAssetIds.Clear();
         }
 
         /// <summary>Makes an already built file and its objects loaded, as reading it would (tests).</summary>
         internal static void AddLoaded(LoadedFile file)
         {
             foreach (var pair in file.Objects) RegisterObject(file.Guid, pair.Key, pair.Value);
+            RecordFileRoles(file);
             s_Files[file.Guid] = file;
         }
 
@@ -2450,6 +2578,7 @@ namespace Unbound.Runtime
                 f.Guid = guid;
                 f.Path = path;
                 foreach (var pair in f.Objects) RegisterObject(guid, pair.Key, pair.Value);
+                RecordFileRoles(f);
                 s_Files[guid] = f;
             }
             var file = ObjectGraphBuilder.Build(documents, path, guid, ObjectGraphBuilder.Kind.Asset, null, Publish);
@@ -2464,6 +2593,7 @@ namespace Unbound.Runtime
                 if (string.IsNullOrEmpty(pair.Value.m_Name) && pair.Value == file.MainObject && !(pair.Value is UnityEditor.DefaultAsset))
                     pair.Value.m_Name = System.IO.Path.GetFileNameWithoutExtension(path);
             }
+            RecordFileRoles(file);
             s_Files[guid] = file;
             MaterialValidation.ValidateLoaded(file);
             return file;
@@ -2478,9 +2608,15 @@ namespace Unbound.Runtime
                 {
                     var key = (file.Guid, id);
                     s_Objects.Remove(key);
-                    if (!IsReadingAgain(file.Guid) && s_AssetIds.Remove(key, out int instanceId)) s_IdLocations.Remove(instanceId);
+                    if (!IsReadingAgain(file.Guid) && s_AssetIds.Remove(key, out int instanceId))
+                    {
+                        s_IdLocations.Remove(instanceId);
+                        s_MainAssetIds.Remove(instanceId);
+                        s_NonSubAssetIds.Remove(instanceId);
+                    }
                 }
             foreach (var pair in file.Objects) RegisterObject(file.Guid, pair.Key, pair.Value);
+            RecordFileRoles(file);
         }
 
         /// <summary>An asset an editor API wrote from live objects (AssetDatabase.CreateAsset): its
@@ -2491,6 +2627,7 @@ namespace Unbound.Runtime
             var file = new LoadedFile { Guid = guid, Path = path, MainObject = main };
             s_Files[guid] = file;
             AddObject(file, main, mainFileId);
+            RecordFileRoles(file);
             return file;
         }
 
@@ -2500,6 +2637,7 @@ namespace Unbound.Runtime
             file.Objects[fileId] = o;
             RegisterObject(file.Guid, fileId, o);
             o.IsPersistentAsset = true;
+            RecordFileRoles(file);
         }
 
         /// <summary>A live object taken out of a loaded asset file again
@@ -2509,7 +2647,12 @@ namespace Unbound.Runtime
             file.Objects.Remove(fileId);
             var key = (file.Guid, fileId);
             s_Objects.Remove(key);
-            if (s_AssetIds.Remove(key, out int id)) s_IdLocations.Remove(id);
+            if (s_AssetIds.Remove(key, out int id))
+            {
+                s_IdLocations.Remove(id);
+                s_MainAssetIds.Remove(id);
+                s_NonSubAssetIds.Remove(id);
+            }
             if (ReferenceEquals(file.MainObject, o)) file.MainObject = null;
             o.IsPersistentAsset = false;
         }
