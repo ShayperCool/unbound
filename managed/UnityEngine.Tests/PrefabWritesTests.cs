@@ -2623,35 +2623,111 @@ namespace UnityEngine.Tests
             }
         }
 
-        /// <summary>R2 finding #4 regression: SuppressLoadCallbacksScope (used by ReadFileAgain with
-        /// suppressCallbacks: true) prevents RunPostLoadCallbacks and NotifyFileRead from invoking
-        /// MonoBehaviour.OnValidate or AssetDatabaseRuntime.FileRead on throwaway copies.</summary>
+        /// <summary>R2 finding #4 &amp; R3 finding #1 regressions: SuppressLoadCallbacksScope(guid)
+        /// suppresses RunPostLoadCallbacks and NotifyFileRead for the target GUID only, leaving
+        /// callbacks for unrelated external assets resolved during reload intact.</summary>
         [Fact]
         public void SuppressLoadCallbacksSkipsOnValidateAndFileRead()
         {
             var spy = (PrefabValidateSpy)AssetComponent(m_Asset, typeof(PrefabValidateSpy), 350);
-            int fileReadCount = 0;
-            Action<LoadedFile> onFileRead = _ => fileReadCount++;
+            var otherGuid = Guid.NewGuid().ToString("N");
+            var otherGo = new GameObject("ExternalAsset");
+            m_Made.Add(otherGo);
+            var otherSpy = otherGo.AddComponent<PrefabValidateSpy>();
+            otherSpy.validateCount = 0;
+            var otherFile = new LoadedFile { Path = "Assets/External.prefab", Guid = otherGuid, MainObject = otherGo };
+            otherFile.Objects[1] = otherGo;
+            otherFile.Objects[2] = otherSpy;
+
+            var fileReadGuids = new List<string>();
+            Action<LoadedFile> onFileRead = f => fileReadGuids.Add(f.Guid);
             AssetDatabaseRuntime.FileRead += onFileRead;
             try
             {
-                using (AssetDatabaseRuntime.SuppressLoadCallbacksScope())
+                using (AssetDatabaseRuntime.SuppressLoadCallbacksScope(m_File.Guid))
                 {
                     AssetDatabaseRuntime.RunPostLoadCallbacks(m_File, "prefab");
                     AssetDatabaseRuntime.NotifyFileRead(m_File);
+                    AssetDatabaseRuntime.RunPostLoadCallbacks(otherFile, "prefab");
+                    AssetDatabaseRuntime.NotifyFileRead(otherFile);
                 }
                 Assert.Equal(0, spy.validateCount);
-                Assert.Equal(0, fileReadCount);
+                Assert.Equal(1, otherSpy.validateCount);
+                Assert.Equal(new[] { otherGuid }, fileReadGuids);
 
                 AssetDatabaseRuntime.RunPostLoadCallbacks(m_File, "prefab");
                 AssetDatabaseRuntime.NotifyFileRead(m_File);
                 Assert.Equal(1, spy.validateCount);
-                Assert.Equal(1, fileReadCount);
+                Assert.Equal(new[] { otherGuid, m_File.Guid }, fileReadGuids);
             }
             finally
             {
                 AssetDatabaseRuntime.FileRead -= onFileRead;
             }
+        }
+
+        /// <summary>R3 finding #2 regression: ApplyReloadedFile refuses prefabs containing embedded
+        /// non-GameObject/non-Component sub-assets (existing or newly introduced in fresh) without
+        /// mutating the dependent or clearing its dirty/stale state.</summary>
+        [Fact]
+        public void ApplyReloadedFileRefusesEmbeddedNonHierarchySubAssets()
+        {
+            var (depFile, depRoot) = Dependent(NewDependentFile("EmbeddedSubAssetDep"), m_File, m_Asset, null, 7400);
+            Loaded(depFile);
+            long rootFid = PrefabAssets.IdOf(depFile, depRoot);
+            long trFid = PrefabAssets.IdOf(depFile, depRoot.transform);
+            EditorUtility.SetDirty(depRoot);
+            PrefabAssets.MarkStaleForTests(depFile, AssetPath);
+
+            LoadedFile MakeFresh(Object embedded = null)
+            {
+                var f = new LoadedFile { Path = depFile.Path, Guid = depFile.Guid };
+                using (ObjectRegistry.AsAssets())
+                {
+                    var fr = new GameObject("EmbeddedSubAssetDep", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    var ftr = (Transform)ComponentFactory.Create(typeof(Transform), fr, deserializing: true);
+                    ftr.IsPersistentAsset = true;
+                    fr.m_Transform = ftr;
+                    fr.m_Components.Add(ftr);
+                    f.MainObject = fr;
+                    f.Roots.Add(fr);
+                    f.Objects[rootFid] = fr;
+                    f.Objects[trFid] = ftr;
+                    if (embedded != null) f.Objects[9500] = embedded;
+                }
+                return f;
+            }
+
+            // Case 1: fresh introduces a new embedded non-hierarchy sub-asset (Mesh).
+            var newSub = new Mesh { name = "EmbeddedNew", IsPersistentAsset = true };
+            m_Made.Add(newSub);
+            var freshWithSub = MakeFresh(newSub);
+            try
+            {
+                Assert.False(PrefabAssets.ApplyReloadedFile(depFile, freshWithSub));
+            }
+            finally
+            {
+                Object.DestroyImmediate(freshWithSub.MainObject, true);
+            }
+            Assert.True(EditorUtility.IsDirty(depRoot));
+            Assert.NotNull(PrefabAssets.Refusal(depFile));
+
+            // Case 2: dependent already holds an embedded non-hierarchy sub-asset.
+            var existingSub = new Mesh { name = "EmbeddedExisting", IsPersistentAsset = true };
+            m_Made.Add(existingSub);
+            depFile.Objects[9400] = existingSub;
+            var freshPlain = MakeFresh();
+            try
+            {
+                Assert.False(PrefabAssets.ApplyReloadedFile(depFile, freshPlain));
+            }
+            finally
+            {
+                Object.DestroyImmediate(freshPlain.MainObject, true);
+            }
+            Assert.True(EditorUtility.IsDirty(depRoot));
+            Assert.NotNull(PrefabAssets.Refusal(depFile));
         }
     }
 }

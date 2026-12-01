@@ -1689,7 +1689,7 @@ namespace Unbound.Runtime
 
         internal static void RunPostLoadCallbacks(LoadedFile file, string kind)
         {
-            if (s_SuppressLoadCallbacks) return;
+            if (file != null && IsSuppressingLoadCallbacks(file.Guid)) return;
             // As the Editor: the materials of a loaded material or prefab file are validated by
             // their shaders' editors (a model's, as it imports: ModelMaterialImport).
             if (kind == "prefab" || kind == "yaml")
@@ -1709,7 +1709,7 @@ namespace Unbound.Runtime
 
         internal static void NotifyFileRead(LoadedFile done)
         {
-            if (!s_SuppressLoadCallbacks && done != null) FileRead?.Invoke(done);
+            if (done != null && !IsSuppressingLoadCallbacks(done.Guid)) FileRead?.Invoke(done);
         }
 
         /// <summary>Told of each file once it is read whole, its load's own work done
@@ -2281,13 +2281,12 @@ namespace Unbound.Runtime
             var objects = new Dictionary<(string, long), Object>();
             foreach (var pair in s_Objects) if (string.Equals(pair.Key.Item1, guid, StringComparison.OrdinalIgnoreCase)) objects[pair.Key] = pair.Value;
             s_Files.Remove(guid);
-            bool wasReadingAgain = s_ReadingAgain;
-            s_ReadingAgain = true;
-            using var _ = suppressCallbacks ? SuppressLoadCallbacksScope() : null;
+            bool addedReadingAgain = !string.IsNullOrEmpty(guid) && s_ReadingAgainGuids.Add(guid);
+            using var _ = suppressCallbacks ? SuppressLoadCallbacksScope(guid) : null;
             try { return (LoadFile(guid), objects); }
             finally
             {
-                s_ReadingAgain = wasReadingAgain;
+                if (addedReadingAgain) s_ReadingAgainGuids.Remove(guid);
                 s_Files[guid] = loaded;
                 var added = new List<(string, long)>();
                 foreach (var key in s_Objects.Keys)
@@ -2298,32 +2297,34 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static IDisposable SuppressLoadCallbacksScope()
+        internal static IDisposable SuppressLoadCallbacksScope(string guid)
         {
-            bool previous = s_SuppressLoadCallbacks;
-            s_SuppressLoadCallbacks = true;
-            return new CallbackScope(previous);
+            bool added = !string.IsNullOrEmpty(guid) && s_SuppressLoadCallbackGuids.Add(guid);
+            return new CallbackScope(added ? guid : null);
         }
 
         sealed class CallbackScope : IDisposable
         {
-            readonly bool m_Previous;
-            internal CallbackScope(bool previous) => m_Previous = previous;
-            public void Dispose() => s_SuppressLoadCallbacks = m_Previous;
+            readonly string m_Guid;
+            internal CallbackScope(string guid) => m_Guid = guid;
+            public void Dispose() { if (m_Guid != null) s_SuppressLoadCallbackGuids.Remove(m_Guid); }
         }
+
+        static bool IsReadingAgain(string guid) => !string.IsNullOrEmpty(guid) && s_ReadingAgainGuids.Contains(guid);
+        static bool IsSuppressingLoadCallbacks(string guid) => !string.IsNullOrEmpty(guid) && s_SuppressLoadCallbackGuids.Contains(guid);
 
         static Object s_UnloadingAsset;
 
         internal static bool IsUnloading(Object obj) => ReferenceEquals(obj, s_UnloadingAsset);
-        static bool s_ReadingAgain;
-        static bool s_SuppressLoadCallbacks;
+        static readonly HashSet<string> s_ReadingAgainGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        static readonly HashSet<string> s_SuppressLoadCallbackGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         internal static Func<string, bool> AssetExistsOverride;
 
         static void RegisterObject(string guid, long fileId, Object obj)
         {
             var key = (guid, fileId);
             s_Objects[key] = obj;
-            if (s_ReadingAgain || obj.m_InstanceID == 0) return;
+            if (IsReadingAgain(guid) || obj.m_InstanceID == 0) return;
             if (Compat.PersistentAssetInstanceIdsMeasured && s_AssetIds.TryGetValue(key, out int stableId))
             {
                 if (obj.m_InstanceID != stableId)
@@ -2477,7 +2478,7 @@ namespace Unbound.Runtime
                 {
                     var key = (file.Guid, id);
                     s_Objects.Remove(key);
-                    if (!s_ReadingAgain && s_AssetIds.Remove(key, out int instanceId)) s_IdLocations.Remove(instanceId);
+                    if (!IsReadingAgain(file.Guid) && s_AssetIds.Remove(key, out int instanceId)) s_IdLocations.Remove(instanceId);
                 }
             foreach (var pair in file.Objects) RegisterObject(file.Guid, pair.Key, pair.Value);
         }

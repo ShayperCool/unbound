@@ -335,24 +335,25 @@ namespace Unbound.Runtime
                         SyncInstance(existing, sourceChild);
                         continue;
                     }
-                    Dictionary<Object, Object> cloneMap = null;
                     var clone = Instantiation.CloneLinked(sourceChild, go.transform, null, map =>
                     {
-                        cloneMap = map;
                         LinkClones(map, data);
-                    });
-                    clone.transform.SetSiblingIndex(i);
-                    if (cloneMap != null)
-                    {
-                        foreach (var pair in cloneMap)
+                        foreach (var pair in map)
                             if (pair.Key is GameObject srcDesc && pair.Value is GameObject clonedDesc)
                             {
                                 if (existingBySource.ContainsKey(srcDesc))
+                                {
+                                    // Mark throwaway duplicate's non-Transform components destroyed before
+                                    // Activate so Awake/OnEnable never fire on it while new children still activate.
+                                    foreach (var c in clonedDesc.m_Components)
+                                        if (c != null && c is not Transform) c.MarkDestroyed();
                                     duplicateClones.Add(clonedDesc);
+                                }
                                 else
                                     existingBySource[srcDesc] = clonedDesc;
                             }
-                    }
+                    });
+                    clone.transform.SetSiblingIndex(i);
                     SyncInstance(clone, sourceChild);
                 }
             }
