@@ -1899,6 +1899,146 @@ namespace UnityEngine.Tests
                 Assert.False(EditorUtility.IsDirty(tr));
             }
             EditorUtility.ClearDirty(tr);
+
+            // R2 finding 2: RectTransform.SetLocalPositionAndRotation with rotation-only change queues deferred dirty.
+            EditorUtility.ClearDirty(rt);
+            rt.SetLocalPositionAndRotation(rt.localPosition, Quaternion.Euler(0f, 0f, 45f));
+            Assert.False(EditorUtility.IsDirty(rt));
+            Transform.FlushAllPendingDirty();
+            Assert.True(EditorUtility.IsDirty(rt));
+
+            // R2 finding 3: parented RectTransform with non-zero AnchorReference round-trips same localPosition cleanly.
+            var parentUiGo = new GameObject("ParentUi");
+            m_Made.Add(parentUiGo);
+            var parentRt = parentUiGo.AddComponent<RectTransform>();
+            parentRt.sizeDelta = new Vector2(200f, 200f);
+            parentRt.pivot = new Vector2(0.5f, 0.5f);
+            var childUiGo = new GameObject("ChildUi");
+            m_Made.Add(childUiGo);
+            var childRt = childUiGo.AddComponent<RectTransform>();
+            childRt.SetParent(parentRt, false);
+            childRt.anchorMin = new Vector2(1f, 0.5f);
+            childRt.anchorMax = new Vector2(1f, 0.5f);
+            childRt.anchoredPosition = new Vector2(0.1f, 0f);
+            EditorUtility.ClearDirty(childRt);
+            childRt.localPosition = childRt.localPosition;
+            Assert.Equal(0.1f, childRt.anchoredPosition.x);
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(childRt));
+            childRt.anchoredPosition3D = childRt.anchoredPosition3D;
+            Assert.Equal(0.1f, childRt.anchoredPosition.x);
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(childRt));
+
+            // R2 finding 4: SerializedObject.ApplyModifiedProperties dirties once and leaves no pending Transform dirty.
+            EditorUtility.ClearDirty(bc);
+            using (var soBc = new SerializedObject(bc))
+            {
+                soBc.FindProperty("m_Size").vector3Value = new Vector3(11f, 12f, 13f);
+                soBc.FindProperty("m_Center").vector3Value = new Vector3(1f, 2f, 3f);
+                soBc.ApplyModifiedProperties();
+            }
+            Assert.Equal(1, EditorUtility.GetDirtyCount(bc));
+            EditorUtility.ClearDirty(tr);
+            using (var soTr = new SerializedObject(tr))
+            {
+                soTr.FindProperty("m_LocalPosition").vector3Value = new Vector3(21f, 22f, 23f);
+                soTr.ApplyModifiedProperties();
+            }
+            Assert.Equal(1, EditorUtility.GetDirtyCount(tr));
+            Transform.FlushAllPendingDirty();
+            Assert.Equal(1, EditorUtility.GetDirtyCount(tr));
+
+            // R2 finding 5: AnimationMode.StopAnimationMode reverts GameObject, Renderer, Transform without dirtying.
+            var animGo = new GameObject("AnimObj");
+            m_Made.Add(animGo);
+            var animMr = animGo.AddComponent<MeshRenderer>();
+            var clip = new AnimationClip();
+            m_Made.Add(clip);
+            clip.SetCurve("", typeof(Transform), "m_LocalPosition.x", AnimationCurve.Constant(0f, 1f, 5f));
+            clip.SetCurve("", typeof(GameObject), "m_IsActive", AnimationCurve.Constant(0f, 1f, 0f));
+            clip.SetCurve("", typeof(MeshRenderer), "m_Enabled", AnimationCurve.Constant(0f, 1f, 0f));
+            EditorUtility.ClearDirty(animGo);
+            EditorUtility.ClearDirty(animMr);
+            EditorUtility.ClearDirty(animGo.transform);
+            AnimationMode.StartAnimationMode();
+            AnimationMode.SampleAnimationClip(animGo, clip, 0.5f);
+            EditorUtility.ClearDirty(animGo);
+            EditorUtility.ClearDirty(animMr);
+            EditorUtility.ClearDirty(animGo.transform);
+            AnimationMode.StopAnimationMode();
+            Assert.False(EditorUtility.IsDirty(animGo));
+            Assert.False(EditorUtility.IsDirty(animMr));
+            Assert.False(EditorUtility.IsDirty(animGo.transform));
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(animGo.transform));
+
+            // R2 finding 1: ObjectGraphBuilder.Build with Optimize Game Objects leaves loaded transforms clean.
+            var optDocs = Unbound.Tests.UnityYaml.Parse("""
+                %YAML 1.1
+                %TAG !u! tag:unity3d.com,2011:
+                --- !u!1 &10
+                GameObject:
+                  m_Name: OptRoot
+                  m_Component:
+                  - component: {fileID: 11}
+                  - component: {fileID: 12}
+                  m_IsActive: 1
+                --- !u!4 &11
+                Transform:
+                  m_GameObject: {fileID: 10}
+                  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+                  m_LocalPosition: {x: 0, y: 0, z: 0}
+                  m_LocalScale: {x: 1, y: 1, z: 1}
+                  m_Children:
+                  - {fileID: 21}
+                  m_Father: {fileID: 0}
+                --- !u!95 &12
+                Animator:
+                  m_GameObject: {fileID: 10}
+                  m_Enabled: 1
+                  m_OptimizeGameObjects: 1
+                  m_ExtraExposedTransformPaths:
+                  - BoneA/BoneB
+                --- !u!1 &20
+                GameObject:
+                  m_Name: BoneA
+                  m_Component:
+                  - component: {fileID: 21}
+                  m_IsActive: 1
+                --- !u!4 &21
+                Transform:
+                  m_GameObject: {fileID: 20}
+                  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+                  m_LocalPosition: {x: 1, y: 2, z: 3}
+                  m_LocalScale: {x: 1, y: 1, z: 1}
+                  m_Children:
+                  - {fileID: 31}
+                  m_Father: {fileID: 11}
+                --- !u!1 &30
+                GameObject:
+                  m_Name: BoneB
+                  m_Component:
+                  - component: {fileID: 31}
+                  m_IsActive: 1
+                --- !u!4 &31
+                Transform:
+                  m_GameObject: {fileID: 30}
+                  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}
+                  m_LocalPosition: {x: 4, y: 5, z: 6}
+                  m_LocalScale: {x: 1, y: 1, z: 1}
+                  m_Children: []
+                  m_Father: {fileID: 21}
+                """);
+            var optFile = ObjectGraphBuilder.Build(optDocs, "Assets/Opt.prefab", "optguid", ObjectGraphBuilder.Kind.PrefabAsset, null);
+            var optRoot = (GameObject)optFile.MainObject;
+            m_Made.Add(optRoot);
+            Assert.False(EditorUtility.IsDirty(optRoot.transform));
+            Assert.Equal(1, optRoot.transform.childCount);
+            Assert.False(EditorUtility.IsDirty(optRoot.transform.GetChild(0)));
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(optRoot.transform));
+            Assert.False(EditorUtility.IsDirty(optRoot.transform.GetChild(0)));
         }
     }
 }
