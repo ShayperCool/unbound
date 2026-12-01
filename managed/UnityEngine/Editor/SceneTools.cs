@@ -70,9 +70,25 @@ namespace UnityEditor
 
         public static Tool current
         {
-            get => ToolManager.Current;
-            set => ToolManager.Select(value);
+            get => Compat.EditorToolsManagerMeasured
+                ? EditorToolUtility.GetEnumWithEditorTool(EditorToolManager.GetActiveTool())
+                : ToolManager.Current;
+            set
+            {
+                if (Compat.EditorToolsManagerMeasured)
+                {
+                    var tool = EditorToolUtility.GetEditorToolWithEnum(value);
+                    if (value != Tool.None && tool is NoneTool)
+                        return;
+                    EditorToolManager.activeTool = tool;
+                    return;
+                }
+                ToolManager.Select(value);
+            }
         }
+
+        [Unbound.EditorFaithful("headless/batch Unbound has no tool views to repaint")]
+        internal static void SyncToolEnum() { }
 
         /// <summary>Raised when the pivot mode changes to another value.</summary>
         public static event Action pivotModeChanged;
@@ -254,12 +270,28 @@ namespace UnityEditor.EditorTools
     {
         static Tool s_Current = Tool.Move;
         static bool s_ToolStarted, s_ContextStarted;
+        static Action s_ActiveContextChanging;
+
+        static bool Measured(string member)
+        {
+            if (Compat.EditorToolsManagerMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.EditorTools.ToolManager." + member);
+            return false;
+        }
 
         /// <summary>Raised before the active tool changes.</summary>
         public static event Action activeToolChanging;
 
         /// <summary>Raised after the active tool changed.</summary>
         public static event Action activeToolChanged;
+
+        /// <summary>Raised before the active tool context changes.</summary>
+        public static event Action activeContextChanging
+        {
+            [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+            add { if (Measured(nameof(activeContextChanging))) s_ActiveContextChanging += value; }
+            remove => s_ActiveContextChanging -= value;
+        }
 
         /// <summary>Raised when the tool context changes: when the first query starts it.</summary>
         public static event Action activeContextChanged;
@@ -269,6 +301,11 @@ namespace UnityEditor.EditorTools
         {
             get
             {
+                if (Compat.EditorToolsManagerMeasured)
+                {
+                    var tool = EditorToolManager.activeTool;
+                    return tool != null ? tool.GetType() : null;
+                }
                 if (!s_ToolStarted) return null;
                 return EditorType(s_Current switch
                 {
@@ -287,9 +324,190 @@ namespace UnityEditor.EditorTools
         {
             get
             {
+                if (Compat.EditorToolsManagerMeasured)
+                    return EditorToolManager.activeToolContext.GetType();
                 StartContext();
                 return EditorType("UnityEditor.EditorTools.GameObjectToolContext");
             }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static void SetActiveContext(Type context)
+        {
+            if (!Measured(nameof(SetActiveContext))) return;
+            if (context != null && (!typeof(EditorToolContext).IsAssignableFrom(context) || context.IsAbstract))
+                throw new ArgumentException("Type must be assignable to EditorToolContext, and not abstract.", "context");
+
+            var ctx = context != null ? context : EditorToolManager.GameObjectToolContextType;
+            if (EditorToolUtility.IsComponentEditor(ctx))
+            {
+                var inst = EditorToolManager.GetComponentContext(ctx, true);
+                if (inst == null)
+                    throw new InvalidOperationException("The current selection does not contain any objects editable " +
+                        $"by the component tool of type: {context}");
+                EditorToolManager.activeToolContext = inst;
+            }
+            else
+            {
+                EditorToolManager.activeToolContext = EditorToolManager.GetSingleton(ctx) as EditorToolContext;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static void SetActiveContext<T>() where T : EditorToolContext
+        {
+            if (!Measured(nameof(SetActiveContext))) return;
+            SetActiveContext(typeof(T));
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static void SetActiveTool<T>() where T : EditorTool
+        {
+            if (!Measured(nameof(SetActiveTool))) return;
+            SetActiveTool(typeof(T));
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static void SetActiveTool(Type type)
+        {
+            if (!Measured(nameof(SetActiveTool))) return;
+            if (type == null || !typeof(EditorTool).IsAssignableFrom(type) || type.IsAbstract)
+                throw new ArgumentException("Type must be assignable to EditorTool, and not abstract.");
+
+            if (EditorToolUtility.IsComponentEditor(type))
+            {
+                var tool = EditorToolManager.GetComponentTool(type);
+                if (tool == null)
+                    throw new InvalidOperationException("The current selection does not contain any objects editable " +
+                        $"by the component tool of type: {type}");
+                if (!tool.IsAvailable())
+                    throw new InvalidOperationException($"Cannot activate {type} tool because it is currently not available (the tool's IsAvailable() method returned false).");
+                SetActiveTool(tool);
+                return;
+            }
+
+            SetActiveTool((EditorTool)EditorToolManager.GetSingleton(type));
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static void SetActiveTool(EditorTool tool)
+        {
+            if (!Measured(nameof(SetActiveTool))) return;
+            EditorToolManager.activeTool = tool;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static void RestorePreviousTool()
+        {
+            if (!Measured(nameof(RestorePreviousTool))) return;
+            var prev = EditorToolUtility.GetEditorToolWithEnum(EditorToolManager.previousTool);
+            if (!(prev is NoneTool))
+                EditorToolManager.activeTool = prev;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static void RestorePreviousPersistentTool()
+        {
+            if (!Measured(nameof(RestorePreviousPersistentTool))) return;
+            EditorToolManager.RestorePreviousPersistentTool();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static bool IsActiveTool(EditorTool tool) =>
+            Measured(nameof(IsActiveTool)) && EditorToolManager.activeTool == tool;
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        public static bool IsActiveContext(EditorToolContext context) =>
+            Measured(nameof(IsActiveContext)) && EditorToolManager.activeToolContext == context;
+
+        [Unbound.ImplementedIn(Compat.EditorToolsManagerFamily)]
+        [Unbound.EditorFaithful("headless/batch Unbound has no SceneView transform-tools overlay to rebuild")]
+        public static void RefreshAvailableTools()
+        {
+            Measured(nameof(RefreshAvailableTools));
+        }
+
+        internal static void ActiveToolWillChange()
+        {
+            if (!Measured(nameof(ActiveToolWillChange))) return;
+            activeToolChanging?.Invoke();
+#pragma warning disable 618
+            EditorTools.ActiveToolWillChange();
+#pragma warning restore 618
+        }
+
+        internal static void ActiveToolDidChange()
+        {
+            if (!Measured(nameof(ActiveToolDidChange))) return;
+            activeToolChanged?.Invoke();
+#pragma warning disable 618
+            EditorTools.ActiveToolDidChange();
+#pragma warning restore 618
+        }
+
+        internal static void ActiveContextWillChange()
+        {
+            if (!Measured(nameof(ActiveContextWillChange))) return;
+            s_ActiveContextChanging?.Invoke();
+        }
+
+        internal static void ActiveContextDidChange()
+        {
+            if (!Measured(nameof(ActiveContextDidChange))) return;
+            activeContextChanged?.Invoke();
+        }
+
+        internal static System.Collections.Generic.IEnumerable<Type> allContextsExceptGameObject
+        {
+            get
+            {
+                if (!Measured(nameof(allContextsExceptGameObject))) yield break;
+                foreach (var ctx in EditorToolManager.componentContexts)
+                    yield return ctx.editorType;
+                foreach (var ctx in EditorToolUtility.availableGlobalToolContexts)
+                    if (ctx.editor != EditorToolManager.GameObjectToolContextType)
+                        yield return ctx.editor;
+            }
+        }
+
+        [UnityEditor.ShortcutManagement.Shortcut("Tools/Enter GameObject Mode", typeof(ToolShortcutContext))]
+        internal static void ExitToolContext()
+        {
+            if (!Measured(nameof(ExitToolContext))) return;
+            SetActiveContext(EditorToolManager.GameObjectToolContextType);
+        }
+
+        [UnityEditor.ShortcutManagement.Shortcut("Tools/Cycle Tool Modes", typeof(ToolShortcutContext), KeyCode.G)]
+        internal static void CycleToolContexts()
+        {
+            if (!Measured(nameof(CycleToolContexts))) return;
+            if (EditorToolUtility.toolContextsInProject < 2)
+                return;
+
+            var active = EditorToolManager.activeToolContext;
+            using var all = allContextsExceptGameObject.GetEnumerator();
+            if (!all.MoveNext())
+                return;
+
+            if (active != null && active.GetType() == EditorToolManager.GameObjectToolContextType)
+            {
+                SetActiveContext(all.Current);
+                return;
+            }
+
+            while (all.Current != active.GetType())
+            {
+                if (!all.MoveNext())
+                {
+                    SetActiveContext(all.Current);
+                    return;
+                }
+            }
+
+            if (all.MoveNext())
+                SetActiveContext(all.Current);
+            else
+                SetActiveContext(EditorToolManager.GameObjectToolContextType);
         }
 
         internal static Tool Current

@@ -809,6 +809,13 @@ namespace Unbound.Runtime
         internal const string EditorSnapMenuFamily = "6000.0";
         internal static bool EditorSnapMenuMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>UnityEditor.EditorTools (ToolAttribute, EditorToolAttribute, EditorToolContextAttribute,
+        /// EditorTool, EditorToolContext, ToolManager, EditorTools, internal manager/utility/cache) and
+        /// LocalizationAttribute / L10n internal helpers measured by tests/projects/editortoolsmanager on
+        /// Unity 6000.0.71f1. Other families keep their unmeasured answers (not implemented, said once).</summary>
+        internal const string EditorToolsManagerFamily = "6000.0";
+        internal static bool EditorToolsManagerMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>EditorGUI's texture previews (DrawPreviewTexture, DrawTextureAlpha,
         /// DrawTextureTransparent), measured by tests/projects/editorpreviewtexture on Unity
         /// 6000.0.71f1. Other families keep their unmeasured answer (not implemented, said once).</summary>

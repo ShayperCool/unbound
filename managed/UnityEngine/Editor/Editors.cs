@@ -251,8 +251,15 @@ namespace UnityEditor
     public sealed partial class ActiveEditorTracker
     {
         static ActiveEditorTracker s_Shared;
+        static ActiveEditorTracker s_Fallback;
         Object[] m_FocusedTargets;
         bool m_IsLocked;
+
+        internal static event Action editorTrackerRebuilt;
+
+        internal static void NotifyTrackerRebuilt() => editorTrackerRebuilt?.Invoke();
+
+        internal bool IsLockedNoStub => m_FocusedTargets != null && m_IsLocked;
 
         public ActiveEditorTracker() { }
 
@@ -298,6 +305,8 @@ namespace UnityEditor
         public Editor[] activeEditors => Array.Empty<Editor>();
 
         public static ActiveEditorTracker sharedTracker => s_Shared ??= new ActiveEditorTracker();
+
+        internal static ActiveEditorTracker fallbackTracker => s_Fallback ??= new ActiveEditorTracker();
 
         public void ForceRebuild()
         {

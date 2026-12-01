@@ -259,6 +259,11 @@ namespace UnityEditor
             get
             {
                 if (!Measured(nameof(activeToolGridSnapEnabled))) return default;
+                if (Compat.EditorToolsManagerMeasured)
+                {
+                    var active = EditorToolManager.activeTool;
+                    return active != null && active.gridSnapEnabled;
+                }
                 if (ToolManager.activeToolType == null) return false;
                 if (Tools.pivotRotation != PivotRotation.Global) return false;
                 var current = Tools.current;

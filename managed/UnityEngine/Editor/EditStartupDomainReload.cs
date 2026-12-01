@@ -79,6 +79,9 @@ namespace UnityEditor
             typeof(GridSettings),
             typeof(GridSnapping),
             typeof(UnityEditor.EditorTools.ToolManager),
+            typeof(UnityEditor.EditorTools.EditorTools),
+            typeof(UnityEditor.EditorTools.EditorToolManager),
+            typeof(ActiveEditorTracker),
             typeof(UnityEditor.Analytics.AnalyticsSettings),
             typeof(ClipboardUtility),
             typeof(SpriteUtilityWindow),
@@ -278,6 +281,9 @@ namespace UnityEditor
             EditorWindow.ClearDomainState(oldContext);
             SceneView.ClearDomainState();
             UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
+            UnityEditor.EditorTools.EditorToolManager.ClearDomainState(oldContext);
+            UnityEditor.EditorTools.EditorToolUtility.ClearDomainCaches();
+            L10n.ClearDomainCaches();
             ObjectRegistry.UnregisterDomainObjects(oldContext);
 
             AssetPostprocessing.ClearDomainCaches(oldContext);
