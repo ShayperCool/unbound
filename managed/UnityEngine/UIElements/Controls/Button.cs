@@ -327,6 +327,19 @@ namespace UnityEngine.UIElements
             m_UV = new Rect(0f, 0f, 1f, 1f);
             requireMeasureFunction = true;
             RegisterCallback<CustomStyleResolvedEvent>(OnCustomStyleResolved);
+            generateVisualContent += OnGenerateVisualContent;
+        }
+
+        void OnGenerateVisualContent(MeshGenerationContext mgc)
+        {
+            var texture = image;
+            var s = sprite;
+            var v = vectorImage;
+            if (texture == null && s == null && v == null) return;
+            var rect = GUIUtility.AlignRectToDevice(contentRect);
+            if (texture != null) mgc.UaDrawTexturedRect(rect, uv, texture, scaleMode, tintColor);
+            else if (s != null) mgc.UaDrawSprite(rect, uv, s, scaleMode, tintColor);
+            else mgc.UaDrawVectorImage(rect, uv, v, scaleMode, tintColor);
         }
 
         static Vector2 GetTextureDisplaySize(Texture texture)

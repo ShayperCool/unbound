@@ -198,9 +198,9 @@ namespace UnityEngine.UIElements
 
         internal static TextSettings GetTextSettingsFrom(VisualElement ve)
         {
-            if (ve.panel is RuntimePanel runtime && runtime.ownerObject is PanelSettings panelSettings)
-                return panelSettings.textSettings != null ? panelSettings.textSettings : PanelTextSettings.defaultPanelTextSettings;
-            return PanelTextSettings.defaultPanelTextSettings;
+            if (ve.panel is RuntimePanel runtime)
+                return (runtime.ownerObject as PanelSettings)?.textSettings ?? PanelTextSettings.defaultPanelTextSettings;
+            return UnityEditor.EditorTextSettings.defaultTextSettings;
         }
     }
 }

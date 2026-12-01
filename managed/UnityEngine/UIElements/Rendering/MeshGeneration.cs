@@ -155,6 +155,11 @@ namespace UnityEngine.UIElements
         internal void UaDrawSprite(Rect rect, Rect subRect, Sprite sprite, ScaleMode scaleMode, Color tint) =>
             uaPainter.DrawSprite(rect, subRect, sprite, scaleMode, tint);
 
+        /// <summary>A VectorImage fitted into <paramref name="rect"/> by <paramref name="scaleMode"/>,
+        /// showing its <paramref name="uv"/> part, tinted.</summary>
+        internal void UaDrawVectorImage(Rect rect, Rect uv, VectorImage vectorImage, ScaleMode scaleMode, Color tint) =>
+            uaPainter.DrawVectorImage(rect, uv, vectorImage, scaleMode, tint);
+
         /// <summary>A solid rectangle (MeshGenerator.RectangleParams.MakeSolid then DrawRectangle).</summary>
         internal void UaDrawSolidRect(Rect rect, Color color) => uaPainter.DrawSolidRect(rect, color);
 
