@@ -751,6 +751,10 @@ namespace Unbound.Runtime
         internal const string FileIconFamily = "6000.0";
         internal static bool FileIconMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Cloth inter-collision filter, Physics.clothGravity, and DynamicsManager cloth
+        /// settings measured by tests/projects/clothintercollision on Unity 6000.0.71f1.</summary>
+        internal static bool ClothInterCollisionMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Non-visual MaterialEditor, MaterialProperty, ShaderUtil custom editor,
         /// and EditorMaterialUtility behaviour measured by tests/projects/materialeditor
         /// on Unity 6000.0.71f1.</summary>

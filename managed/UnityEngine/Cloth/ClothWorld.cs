@@ -13,10 +13,11 @@ namespace Unbound.Runtime
     internal static class ClothWorld
     {
         static readonly List<Cloth> s_Cloths = new List<Cloth>();
+        static readonly List<Cloth> s_StepCloths = new List<Cloth>();
         static bool s_Registered;
         static int s_Steps;
 
-        static void EnsureRegistered()
+        internal static void EnsureRegistered()
         {
             if (s_Registered) return;
             s_Registered = true;
@@ -47,39 +48,61 @@ namespace Unbound.Runtime
             s_Steps = 0;
         }
 
-        static void Step()
+        static unsafe void Step()
         {
             int steps = s_Steps;
             s_Steps = 0;
             if (steps == 0 || s_Cloths.Count == 0) return;
             float dt = Time.fixedDeltaTime;
-            ClothNative.uac_inter_collision(Physics.interCollisionDistance, Physics.interCollisionStiffness, Physics.interCollisionSettingsToggle ? 1 : 0);
-            var cloths = s_Cloths.ToArray();
-            for (int k = 0; k < steps; k++)
+            if (Compat.ClothInterCollisionMeasured)
             {
-                bool any = false;
-                foreach (var cloth in cloths)
+                Physics.EnsureSettings();
+                fixed (int* matrix = Physics.s_LayerCollisionMatrix)
+                    ClothNative.uac_set_layer_collision_matrix(matrix);
+                ClothNative.uac_inter_collision(Physics.interCollisionDistance, Physics.interCollisionStiffness, Physics.interCollisionSettingsToggle ? 1 : 0);
+            }
+            else
+            {
+                if (Physics.interCollisionSettingsToggle)
+                    Stubs.Ignored("UnityEngine.Physics.interCollisionSettingsToggle", "cloth inter-collision is unmeasured for this Unity release family");
+                ClothNative.uac_inter_collision(0f, 0f, 0);
+            }
+            s_StepCloths.Clear();
+            s_StepCloths.AddRange(s_Cloths);
+            try
+            {
+                for (int k = 0; k < steps; k++)
                 {
-                    if (cloth.m_SetupPending && cloth.ShouldSimulate) cloth.Setup();
-                    bool simulate = cloth.m_Native != 0 && cloth.ShouldSimulate;
-                    ClothNative.uac_cloth_set_simulated(cloth.m_Native, simulate ? 1 : 0);
-                    if (!simulate) continue;
-                    cloth.BeforeStep();
-                    any = true;
-                }
-                if (!any) return;
-                ClothNative.uac_simulate(dt);
-                foreach (var cloth in cloths)
-                {
-                    if (cloth.m_Native == 0 || !cloth.ShouldSimulate) continue;
-                    cloth.Fade(dt);
-                    cloth.AfterStep();
-                    if (cloth.m_FadedOut)
+                    bool any = false;
+                    for (int i = 0; i < s_StepCloths.Count; i++)
                     {
-                        cloth.m_FadedOut = false;
-                        cloth.enabled = false;
+                        var cloth = s_StepCloths[i];
+                        if (cloth.m_SetupPending && cloth.ShouldSimulate) cloth.Setup();
+                        bool simulate = cloth.m_Native != 0 && cloth.ShouldSimulate;
+                        ClothNative.uac_cloth_set_simulated(cloth.m_Native, simulate ? 1 : 0);
+                        if (!simulate) continue;
+                        cloth.BeforeStep();
+                        any = true;
+                    }
+                    if (!any) return;
+                    ClothNative.uac_simulate(dt);
+                    for (int i = 0; i < s_StepCloths.Count; i++)
+                    {
+                        var cloth = s_StepCloths[i];
+                        if (cloth.m_Native == 0 || !cloth.ShouldSimulate) continue;
+                        cloth.Fade(dt);
+                        cloth.AfterStep();
+                        if (cloth.m_FadedOut)
+                        {
+                            cloth.m_FadedOut = false;
+                            cloth.enabled = false;
+                        }
                     }
                 }
+            }
+            finally
+            {
+                s_StepCloths.Clear();
             }
         }
     }
@@ -130,6 +153,8 @@ namespace Unbound.Runtime
         [LibraryImport(Library)] internal static partial int uac_cloth_particles(ulong cloth, float* output, int capacity);
         [LibraryImport(Library)] internal static partial void uac_cloth_set_simulated(ulong cloth, int simulated);
         [LibraryImport(Library)] internal static partial void uac_simulate(float dt);
+        [LibraryImport(Library)] internal static partial void uac_cloth_set_layer(ulong cloth, int layer);
+        [LibraryImport(Library)] internal static partial void uac_set_layer_collision_matrix(int* matrix);
         [LibraryImport(Library)] internal static partial void uac_inter_collision(float distance, float stiffness, int iterations);
     }
 }

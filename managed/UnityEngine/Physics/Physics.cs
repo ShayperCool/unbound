@@ -143,6 +143,13 @@ namespace UnityEngine
             s_DefaultMaterialRef = body.Ref("m_DefaultMaterial");
             s_DefaultMaterialResolved = s_DefaultMaterialRef.IsNull;
             s_DefaultMaterial = null;
+            if (Compat.ClothInterCollisionMeasured)
+            {
+                s_InterCollisionDistance = body.Float("m_ClothInterCollisionDistance", s_InterCollisionDistance);
+                s_InterCollisionStiffness = body.Float("m_ClothInterCollisionStiffness", s_InterCollisionStiffness);
+                s_InterCollisionSettingsToggle = body.Bool("m_ClothInterCollisionSettingsToggle", s_InterCollisionSettingsToggle);
+                if (body.Get("m_ClothGravity") != null) s_ClothGravity = body.Vector3("m_ClothGravity");
+            }
         }
 
         /// <summary>The material a collider's shape uses: its own or the project's default.</summary>
@@ -293,13 +300,29 @@ namespace UnityEngine
             set { EnsureSettings(); s_ImprovedPatchFriction = value; W.SetImprovedPatchFriction(value); }
         }
 
-        public static float interCollisionDistance { get => s_InterCollisionDistance; set => s_InterCollisionDistance = value; }
+        public static float interCollisionDistance
+        {
+            get { EnsureSettings(); return s_InterCollisionDistance; }
+            set { EnsureSettings(); s_InterCollisionDistance = value; }
+        }
 
-        public static float interCollisionStiffness { get => s_InterCollisionStiffness; set => s_InterCollisionStiffness = value; }
+        public static float interCollisionStiffness
+        {
+            get { EnsureSettings(); return s_InterCollisionStiffness; }
+            set { EnsureSettings(); s_InterCollisionStiffness = value; }
+        }
 
-        public static bool interCollisionSettingsToggle { get => s_InterCollisionSettingsToggle; set => s_InterCollisionSettingsToggle = value; }
+        public static bool interCollisionSettingsToggle
+        {
+            get { EnsureSettings(); return s_InterCollisionSettingsToggle; }
+            set { EnsureSettings(); s_InterCollisionSettingsToggle = value; }
+        }
 
-        public static Vector3 clothGravity { get => s_ClothGravity; set => s_ClothGravity = value; }
+        public static Vector3 clothGravity
+        {
+            get { EnsureSettings(); return s_ClothGravity; }
+            set { EnsureSettings(); s_ClothGravity = value; }
+        }
 
         // ------------------------------------------------------------------ layers and pairs
 

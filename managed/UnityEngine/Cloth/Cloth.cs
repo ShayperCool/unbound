@@ -496,6 +496,7 @@ namespace UnityEngine
             }
             var t = Frame;
             ClothNative.uac_cloth_set_frame(m_Native, t.position, t.rotation);
+            ClothNative.uac_cloth_set_layer(m_Native, gameObject != null ? gameObject.layer : 0);
             ClothNative.uac_cloth_clear_inertia(m_Native);
             m_Positions = (Vector3[])m_Targets.Clone();
             m_Normals = (Vector3[])m_TargetNormals.Clone();
@@ -530,6 +531,7 @@ namespace UnityEngine
             }
             var t = Frame;
             ClothNative.uac_cloth_set_frame(m_Native, t.position, t.rotation);
+            ClothNative.uac_cloth_set_layer(m_Native, gameObject != null ? gameObject.layer : 0);
             if (renderer != null && renderer.IsBoneSkinned)
             {
                 UpdateTargets();
@@ -563,7 +565,7 @@ namespace UnityEngine
         unsafe void Configure()
         {
             m_Dirty = false;
-            var gravity = m_UseGravity ? Physics.gravity : Vector3.zero;
+            var gravity = m_UseGravity ? (Compat.ClothInterCollisionMeasured ? Physics.clothGravity : Physics.gravity) : Vector3.zero;
             gravity += m_ExternalAcceleration;
             if (m_RandomAcceleration != Vector3.zero)
                 gravity += Vector3.Scale(m_RandomAcceleration, new Vector3(UnityEngine.Random.Range(-1f, 1f), UnityEngine.Random.Range(-1f, 1f), UnityEngine.Random.Range(-1f, 1f)));
