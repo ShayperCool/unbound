@@ -145,7 +145,7 @@ namespace UnityEditor
                 if (!IsProjectSettings()) Undo.RecordApply(m_Targets, befores, ChangedPaths(), UndoName(befores));
                 if (Undo.postprocessModifications != null) Undo.QueueModifications(Modifications(changes));
             }
-            using (Unbound.Runtime.PrefabRecordTiming.QuietScope.Begin())
+            using (EditorUtility.SuppressSetterDirtyScope.Begin())
             {
                 for (int i = 0; i < m_Targets.Length; i++)
                 {
@@ -264,7 +264,7 @@ namespace UnityEditor
                 var root = ReadRoot(target);
                 var node = SerializedTree.Find(root, path);
                 if (node == null || !SerializedTree.SetValue(node, values[i], force: true)) continue;
-                WriteRoot(target, root);
+                using (EditorUtility.SuppressSetterDirtyScope.Begin()) WriteRoot(target, root);
                 if (Unbound.Runtime.SettingsAssets.Of(target) == null) EditorUtility.SetDirty(target);
                 if (Unbound.Runtime.PrefabLinks.Of(target) != null) Unbound.Runtime.PrefabRecords.Record(target);
                 ObjectChangeEvents.NoteProperties(target);

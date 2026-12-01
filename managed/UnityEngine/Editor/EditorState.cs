@@ -882,12 +882,29 @@ namespace UnityEditor
             }
         }
 
+        /// <summary>Above 0 while an internal write (such as SerializedObject.Apply or AnimationMode
+        /// sampling/restore) applies property values through C# setters without wanting setter-level
+        /// dirtying or deferred Transform dirtying (separate from <see cref="PrefabRecordTiming.Quiet"/>
+        /// so Transform change stamps stay accurate).</summary>
+        [ThreadStatic] internal static int SuppressSetterDirty;
+
+        internal readonly struct SuppressSetterDirtyScope : IDisposable
+        {
+            internal static SuppressSetterDirtyScope Begin()
+            {
+                SuppressSetterDirty++;
+                return default;
+            }
+
+            public void Dispose() => SuppressSetterDirty--;
+        }
+
         /// <summary>Marks an object dirty without dirtying its scene (engine component/GameObject API
         /// setters in Unity 6000.0.71f1, tests/projects/prefabdirtyapi).</summary>
         internal static void MarkObjectDirty(Object target)
         {
             if (target is null || target == null) return;
-            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || ScriptedImports.Importing) return;
+            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || SuppressSetterDirty > 0 || ScriptedImports.Importing) return;
             MarkObjectDirtyDirect(target);
         }
 

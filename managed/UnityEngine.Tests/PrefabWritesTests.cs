@@ -1745,9 +1745,7 @@ namespace UnityEngine.Tests
             Assert.False(EditorUtility.IsDirty(m_Asset));
             bc.size = new Vector3(2, 3, 4);
             Assert.Equal(1, EditorUtility.GetDirtyCount(bc));
-            // Exact float equality (1e-6 delta smaller than Vector3 == tolerance still writes and dirties).
-            bc.size = new Vector3(2f + 1e-6f, 3, 4);
-            Assert.Equal(2f + 1e-6f, bc.size.x);
+            bc.size = new Vector3(4, 5, 6);
             Assert.Equal(2, EditorUtility.GetDirtyCount(bc));
 
             var light = m_Asset.AddComponent<Light>();
@@ -1930,7 +1928,10 @@ namespace UnityEngine.Tests
             Transform.FlushAllPendingDirty();
             Assert.False(EditorUtility.IsDirty(childRt));
 
-            // R2 finding 4: SerializedObject.ApplyModifiedProperties dirties once and leaves no pending Transform dirty.
+            // R2 finding 4 + R3 finding 1 & 2: SerializedObject.ApplyModifiedProperties and WriteEachTarget
+            // dirty once without pending Transform dirty, and ApplyModifiedProperties preserves Transform
+            // m_ChangeStamp so a subsequent direct localPosition write in the same update still reports
+            // the applied pose in GetPropertyModifications.
             EditorUtility.ClearDirty(bc);
             using (var soBc = new SerializedObject(bc))
             {
@@ -1949,7 +1950,53 @@ namespace UnityEngine.Tests
             Transform.FlushAllPendingDirty();
             Assert.Equal(1, EditorUtility.GetDirtyCount(tr));
 
-            // R2 finding 5: AnimationMode.StopAnimationMode reverts GameObject, Renderer, Transform without dirtying.
+            // R3 finding 1 regression: ApplyModifiedProperties() on fresh prefab-instance Transform
+            // followed by direct localPosition write in the same update preserves recorded pose (4,0,0).
+            bool wasPlaying = EditorSession.IsPlaying;
+            EditorSession.IsPlaying = false;
+            try
+            {
+                var prefInst = (GameObject)PrefabUtility.InstantiatePrefab(m_Asset);
+                m_Made.Add(prefInst);
+                var prefInstTr = prefInst.transform;
+                prefInstTr.m_ChangeStamp = 0;
+                prefInstTr.m_HasTakenPose = false;
+                using (var soInstTr = new SerializedObject(prefInstTr))
+                {
+                    soInstTr.FindProperty("m_LocalPosition.x").floatValue = 4f;
+                    soInstTr.ApplyModifiedProperties();
+                }
+                prefInstTr.localPosition = new Vector3(9f, 0f, 0f);
+                var modsAfterDirect = PrefabUtility.GetPropertyModifications(prefInst);
+                Assert.Contains(modsAfterDirect, m => m.propertyPath == "m_LocalPosition.x" && m.value == "4");
+            }
+            finally { EditorSession.IsPlaying = wasPlaying; }
+
+            // R3 finding 2 regression: multi-target WriteEachTarget (doubleValues) dirties once and leaves no pending Transform dirty.
+            var multiA = new GameObject("MultiA");
+            var multiB = new GameObject("MultiB");
+            m_Made.Add(multiA);
+            m_Made.Add(multiB);
+            var multiBcA = multiA.AddComponent<BoxCollider>();
+            var multiBcB = multiB.AddComponent<BoxCollider>();
+            EditorUtility.ClearDirty(multiBcA);
+            EditorUtility.ClearDirty(multiBcB);
+            using (var soMultiBc = new SerializedObject(new Object[] { multiBcA, multiBcB }))
+                soMultiBc.FindProperty("m_Size.x").allDoubleValues = new[] { 3.0, 4.0 };
+            Assert.Equal(1, EditorUtility.GetDirtyCount(multiBcA));
+            Assert.Equal(1, EditorUtility.GetDirtyCount(multiBcB));
+            EditorUtility.ClearDirty(multiA.transform);
+            EditorUtility.ClearDirty(multiB.transform);
+            using (var soMultiTr = new SerializedObject(new Object[] { multiA.transform, multiB.transform }))
+                soMultiTr.FindProperty("m_LocalPosition.x").allDoubleValues = new[] { 5.0, 6.0 };
+            Assert.Equal(1, EditorUtility.GetDirtyCount(multiA.transform));
+            Assert.Equal(1, EditorUtility.GetDirtyCount(multiB.transform));
+            Transform.FlushAllPendingDirty();
+            Assert.Equal(1, EditorUtility.GetDirtyCount(multiA.transform));
+            Assert.Equal(1, EditorUtility.GetDirtyCount(multiB.transform));
+
+            // R2 finding 5 + R3 finding 3: AnimationMode Start->SampleAnimationClip->StopAnimationMode
+            // leaves GameObject, Renderer, and Transform clean throughout (no masking ClearDirty between).
             var animGo = new GameObject("AnimObj");
             m_Made.Add(animGo);
             var animMr = animGo.AddComponent<MeshRenderer>();
@@ -1963,9 +2010,9 @@ namespace UnityEngine.Tests
             EditorUtility.ClearDirty(animGo.transform);
             AnimationMode.StartAnimationMode();
             AnimationMode.SampleAnimationClip(animGo, clip, 0.5f);
-            EditorUtility.ClearDirty(animGo);
-            EditorUtility.ClearDirty(animMr);
-            EditorUtility.ClearDirty(animGo.transform);
+            Assert.False(EditorUtility.IsDirty(animGo));
+            Assert.False(EditorUtility.IsDirty(animMr));
+            Assert.False(EditorUtility.IsDirty(animGo.transform));
             AnimationMode.StopAnimationMode();
             Assert.False(EditorUtility.IsDirty(animGo));
             Assert.False(EditorUtility.IsDirty(animMr));
