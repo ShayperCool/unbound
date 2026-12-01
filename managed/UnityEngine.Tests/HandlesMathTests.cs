@@ -821,9 +821,19 @@ namespace UnityEngine.Tests
             using var engine = Unbound.Runtime.MainThreadCheck.Engine();
             var prevCam = Camera.current;
             var prevHandler = Debug.unityLogger.logHandler;
+            var prevPpp = GUIUtility.pixelsPerPoint;
             var capture = new Capture();
             Debug.unityLogger.logHandler = capture;
-            Unbound.Runtime.Stubs.Forget("HandleUtility.PickRectObjects.LineRenderer");
+            string[] ignoredKeys =
+            {
+                "HandleUtility.PickRectObjects.LineRenderer",
+                "HandleUtility.PickRectObjects.Orthographic",
+                "HandleUtility.PickGameObject.PixelsPerPoint",
+                "HandleUtility.PickRectObjects.PixelsPerPoint",
+                "HandleUtility.FindNearestVertex.PixelsPerPoint",
+                "HandleUtility.PickGameObject.MeshRenderer",
+            };
+            foreach (var k in ignoredKeys) Unbound.Runtime.Stubs.Forget(k);
 
             var rt = new RenderTexture(128, 128, 16, RenderTextureFormat.ARGB32);
             var camGo = new GameObject("OrthoPickCam");
@@ -876,16 +886,36 @@ namespace UnityEngine.Tests
                 Assert.DoesNotContain(lineGo, all);
                 Assert.Contains(wideGo, all);
                 Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickRectObjects.LineRenderer"));
+                Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickRectObjects.Orthographic"));
+
+                // Orthographic negative nearClipPlane includes objects at vp.z in [nearClipPlane, 0).
+                cam.nearClipPlane = -50f;
+                behindLight.transform.position = new Vector3(0f, 0f, -15f); // vp.z = -10 >= -50
+                var negNear = HandleUtility.PickRectObjects(new Rect(0f, 0f, 128f, 128f));
+                Assert.Contains(behindLight, negNear);
+                cam.nearClipPlane = 0.1f;
 
                 // Partial overlap: left half rect covers x in [-5, 0), splitting wideGo [-2, 2].
                 var half = HandleUtility.PickRectObjects(new Rect(0f, 0f, 64f, 128f));
                 Assert.DoesNotContain(wideGo, half);
+
+                // HiDPI pixelsPerPoint != 1f emits Stubs.Ignored on PickGameObject, PickRectObjects, and FindNearestVertex.
+                capture.Lines.Clear();
+                GUIUtility.pixelsPerPoint = 2f;
+                HandleUtility.PickGameObject(Vector2.zero, false);
+                HandleUtility.PickRectObjects(new Rect(0f, 0f, 10f, 10f));
+                HandleUtility.FindNearestVertex(Vector2.zero, out _);
+                Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickGameObject.PixelsPerPoint"));
+                Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickRectObjects.PixelsPerPoint"));
+                Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.FindNearestVertex.PixelsPerPoint"));
+                Assert.DoesNotContain(capture.Lines, l => l.Contains("HandleUtility.PickGameObject.MeshRenderer"));
             }
             finally
             {
+                GUIUtility.pixelsPerPoint = prevPpp;
                 Camera.Internal_SetCurrent(prevCam);
                 Debug.unityLogger.logHandler = prevHandler;
-                Unbound.Runtime.Stubs.Forget("HandleUtility.PickRectObjects.LineRenderer");
+                foreach (var k in ignoredKeys) Unbound.Runtime.Stubs.Forget(k);
                 Object.DestroyImmediate(quad);
                 Object.DestroyImmediate(wideGo);
                 Object.DestroyImmediate(lineGo);
