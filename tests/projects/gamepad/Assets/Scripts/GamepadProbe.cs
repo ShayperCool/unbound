@@ -271,7 +271,7 @@ public class GamepadProbe : MonoBehaviour
 
             var penCount = InputSystem.devices.Count(d => d is Pen);
             var stylusDevs = InputSystem.devices
-                .Where(d => d is Pen || d.description.product.Contains("Stylus") || d.name.Contains("Stylus"))
+                .Where(d => d is Pen || (d.description.product?.Contains("Stylus") ?? false) || (d.name?.Contains("Stylus") ?? false))
                 .Select(d => $"{{\"name\":{J(d.name)},\"layout\":{J(d.layout)},\"interface\":{J(d.description.interfaceName)},\"product\":{J(d.description.product)}}}");
             var joyNames = Input.GetJoystickNames();
             var extra = "";

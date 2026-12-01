@@ -32,15 +32,18 @@ namespace UnityEngine
         public Vector2 deltaPos;
     }
 
-    /// <summary>Pen input of the legacy Input Manager. On Linux Unity 6000.0.71f1
-    /// (<c>tests/projects/gamepad</c> <c>linux_pen.py</c>), Unity does not read pen/stylus
-    /// devices: <c>penEventCount</c> is 0, <c>GetPenEvent</c> throws
+    /// <summary>Pen input of the legacy Input Manager. On Linux Unity 6000.0.71f1 with the legacy
+    /// Input Manager enabled (<c>tests/projects/gamepad</c> <c>linux_pen.py</c>), Unity does not
+    /// read pen/stylus devices: <c>penEventCount</c> is 0, <c>GetPenEvent</c> throws
     /// <see cref="ArgumentException"/>, <c>GetLastPenContactEvent</c> returns default,
     /// <c>ResetPenEvents</c>/<c>ClearLastPenContactEvent</c> are silent no-ops, and all five
-    /// enforce the main thread. Other platforms and release families remain unmeasured and keep
-    /// the diagnostic warnings.</summary>
+    /// enforce the main thread. Projects with <c>activeInputHandler == 1</c> (legacy Input Manager
+    /// disabled), other platforms, and other release families remain unmeasured and keep the
+    /// diagnostic warnings.</summary>
     public partial class Input
     {
+        static bool LinuxPenActive => Compat.LinuxPenMeasured && !s_InputManagerDisabled;
+
         /// <summary>The last pen contact, for the engine's own UI input (which must not warn).</summary>
         internal static PenData LastPenContact => default;
 
@@ -48,7 +51,7 @@ namespace UnityEngine
         {
             get
             {
-                if (Compat.LinuxPenMeasured)
+                if (LinuxPenActive)
                 {
                     MainThreadCheck.Check("get_penEventCount");
                     return 0;
@@ -60,7 +63,7 @@ namespace UnityEngine
 
         public static PenData GetPenEvent(int index)
         {
-            if (Compat.LinuxPenMeasured)
+            if (LinuxPenActive)
             {
                 MainThreadCheck.Check("GetPenEvent");
                 throw new ArgumentException("Invalid pen event index.");
@@ -71,7 +74,7 @@ namespace UnityEngine
 
         public static PenData GetLastPenContactEvent()
         {
-            if (Compat.LinuxPenMeasured)
+            if (LinuxPenActive)
             {
                 MainThreadCheck.Check("GetLastPenContactEvent");
                 return LastPenContact;
@@ -82,7 +85,7 @@ namespace UnityEngine
 
         public static void ResetPenEvents()
         {
-            if (Compat.LinuxPenMeasured)
+            if (LinuxPenActive)
             {
                 MainThreadCheck.Check("ResetPenEvents");
                 return;
@@ -92,7 +95,7 @@ namespace UnityEngine
 
         public static void ClearLastPenContactEvent()
         {
-            if (Compat.LinuxPenMeasured)
+            if (LinuxPenActive)
             {
                 MainThreadCheck.Check("ClearLastPenContactEvent");
                 return;

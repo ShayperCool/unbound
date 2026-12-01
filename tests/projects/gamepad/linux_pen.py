@@ -68,10 +68,13 @@ def main():
     parser.add_argument("labels", nargs="*")
     args = parser.parse_args()
     if args.mode == "publish":
-        if len(args.labels) != 2:
-            parser.error("publish requires two capture labels")
+        if len(args.labels) != 2 or args.labels[0] == args.labels[1]:
+            parser.error("publish requires two distinct capture labels")
         p1 = run_root(ROOT, f"linux-pen-{args.labels[0]}") / "linux-pen.jsonl"
         p2 = run_root(ROOT, f"linux-pen-{args.labels[1]}") / "linux-pen.jsonl"
+        for p in (p1, p2):
+            if problem := editor_runner.result_problem(p.parent, gpu=True):
+                raise SystemExit(f"{p.parent.name}: {problem}; not publishing")
         r1, r2 = load(p1), load(p2)
         if compare("repeat", r1, r2):
             return 1
