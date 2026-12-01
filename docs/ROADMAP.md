@@ -294,8 +294,10 @@ In dependency order; each item ends with an Editor-reference probe.
       machine's ffmpeg, colours from Unity's VideoDecode shader, into a RenderTexture, a material
       property or a camera's far or near plane (built-in RP): prepare, play, pause, seek, step,
       loop, events and states as the Editor (`tests/projects/video`: every record and frame
-      matches, camera planes within 0.6/255). Left: camera plane modes under a render pipeline
-      asset. Network URL sources prepare asynchronously with the Editor's errors
+      matches, camera planes within 0.6/255), and under URP (`tests/projects/videourp`,
+      CameraFarPlane/CameraNearPlane with alpha, skybox, aspect ratios including NoScaling,
+      orthographic cameras, cullingMask, and transparent sorting). Network URL sources prepare
+      asynchronously with the Editor's errors
       (`tests/projects/videourl`, Q841). VP8 alpha decodes with the pictures
       (`tests/projects/videoalpha`, Q841). Audio output (AudioSource and
       Direct) plays through ffmpeg and the mixer (`tests/projects/videoaudio`, Q841); API Only output is left.
