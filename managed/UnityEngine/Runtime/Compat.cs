@@ -183,6 +183,15 @@ namespace Unbound.Runtime
         /// Other families keep reporting Stubs.NotImplemented.</summary>
         internal static bool EditorGuiPrefsHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Selection metadata/setters/events/modes (SetSelectionWithActiveObject,
+        /// SetSelectionWithActiveInstanceID, SetFullSelection, SetFullSelectionByID, SetSelection,
+        /// UpdateSelectionMetaData, dataModeHint, activeContextInstanceID, postProcessSelectionMetadata,
+        /// selectedObjectWasDestroyed, nonSelectedObjectWasDestroyed, GetObjectsMode, assetGUIDsDeepSelection)
+        /// and EditorApplication callback/query/obsolete-scene helpers measured on Unity 6000.0.71f1
+        /// (tests/projects/editorappselection). Other families keep reporting Stubs.NotImplemented or
+        /// retain their pre-measurement behavior.</summary>
+        internal static bool EditorAppSelectionHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>VersionControlSettings.mode validation and persistence, EditorSettings unified
         /// enterPlayModeOptionsEnabled/enterPlayModeOptions and persistence after leaving Play mode,
         /// and PlayerSettings runInBackground/defaultScreenWidth/defaultScreenHeight/allowUnsafeCode/
