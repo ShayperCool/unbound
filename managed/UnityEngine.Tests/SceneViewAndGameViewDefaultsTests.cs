@@ -71,24 +71,56 @@ namespace UnityEngine.Tests
                 Assert.True(float.IsNaN(viewport.width));
                 Assert.True(float.IsNaN(viewport.height));
 
-                // 3D rotation and pivot writes stick.
+                // 3D rotation and pivot writes stick and match the backing Anim* fields.
+                Assert.NotNull(view.m_Position);
+                Assert.NotNull(view.m_Rotation);
+                Assert.NotNull(view.m_Ortho);
                 view.pivot = new Vector3(1f, 2f, 3f);
                 Assert.Equal(new Vector3(1f, 2f, 3f), view.pivot);
+                Assert.Equal(view.pivot, view.m_Position.value);
                 var customRot = Quaternion.Euler(15f, 30f, 45f);
                 view.rotation = customRot;
                 Assert.Equal(customRot, view.rotation);
+                Assert.Equal(customRot, view.m_Rotation.value);
 
-                // 2D mode forces identity rotation, logs Unity's warning on writes, and preserves stored 3D rotation.
+                // Cloning and JSON serialization preserve serialized Anim* view state.
+                view.size = 25f;
+                view.orthographic = true;
+                var json = EditorJsonUtility.ToJson(view);
+                Assert.Contains("m_Position", json, StringComparison.Ordinal);
+                Assert.Contains("m_Rotation", json, StringComparison.Ordinal);
+                Assert.Contains("m_Ortho", json, StringComparison.Ordinal);
+                var clone = Object.Instantiate(view);
+                try
+                {
+                    Assert.Equal(view.pivot, clone.pivot);
+                    Assert.Equal(view.rotation, clone.rotation);
+                    Assert.Equal(25f, clone.size);
+                    Assert.True(clone.orthographic);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(clone);
+                }
+                view.orthographic = false;
+                view.size = 10f;
+
+                // 2D mode transitions orthographic/rotation, logs Unity's warning on writes, and restores 3D state on exit.
+                Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.On2DModeChange.tools");
                 int mode2dCount = 0;
                 view.modeChanged2D += _ => mode2dCount++;
                 view.in2DMode = true;
                 view.in2DMode = true; // idempotent write must not re-fire
                 Assert.Equal(1, mode2dCount);
+                Assert.True(view.orthographic);
+                Assert.True(view.m_Ortho.value);
                 Assert.Equal(Quaternion.identity, view.rotation);
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.On2DModeChange.tools", StringComparison.Ordinal));
                 view.rotation = Quaternion.Euler(10f, 20f, 30f);
                 Assert.Contains(capture.Logs, e => e.Type == LogType.Warning && e.Message.Contains("SceneView rotation is fixed to identity when in 2D mode", StringComparison.Ordinal));
                 view.in2DMode = false;
                 Assert.Equal(2, mode2dCount);
+                Assert.False(view.orthographic);
                 Assert.Equal(customRot, view.rotation);
 
                 // ValidateSceneSize and cameraDistance clamping.
@@ -123,9 +155,12 @@ namespace UnityEngine.Tests
                 view.drawGizmos = false;
                 view.showGrid = false;
                 view.showGrid = false;
+                Assert.False(view.showGlobalGrid);
+                view.showGlobalGrid = true;
+                Assert.True(view.showGrid);
                 Assert.Equal(1, lightingCalls);
                 Assert.Equal(1, gizmoCalls);
-                Assert.Equal(1, gridCalls);
+                Assert.Equal(2, gridCalls);
 
                 // renderMode setter (Normal -> Textured, Wireframe, UserDefined throws) and GetBuiltinCameraMode invalid throws.
 #pragma warning disable CS0618
@@ -193,6 +228,12 @@ namespace UnityEngine.Tests
                 Assert.True(view.in2DMode);
                 Assert.True(view.orthographic);
                 Assert.Equal(Quaternion.identity, view.rotation);
+
+                // Leaving 2D mode on a 2D-default SceneView restores the default 3D rotation and perspective projection.
+                view.in2DMode = false;
+                Assert.False(view.in2DMode);
+                Assert.False(view.orthographic);
+                Assert.Equal(Quaternion.LookRotation(new Vector3(-1f, -0.7f, -1f)), view.rotation);
             }
             finally
             {
@@ -209,9 +250,13 @@ namespace UnityEngine.Tests
             using var pin = TestRelease.Pin(TestRelease.Measured);
             var prevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
             var prevGroup = EditorUserBuildSettingsInfo.ActiveGroup;
+            var prevPpp = GUIUtility.pixelsPerPoint;
             var game = ScriptableObject.CreateInstance<GameView>();
+            GameView hiDpiGame = null;
+            GameView subScaleGame = null;
             try
             {
+                GUIUtility.pixelsPerPoint = 1f;
                 EditorUserBuildSettingsInfo.SetTargetGroup("Standalone");
                 Assert.True(game.forceLowResolutionAspectRatios);
                 Assert.True(game.lowResolutionForAspectRatios);
@@ -232,11 +277,27 @@ namespace UnityEngine.Tests
 
                 EditorUserBuildSettingsInfo.SetTargetGroup("iOS");
                 Assert.False(game.lowResolutionForAspectRatios);
+
+                // HiDPI (2x): forceLowResolutionAspectRatios is false and Standalone defaults to false.
+                GUIUtility.pixelsPerPoint = 2f;
+                EditorUserBuildSettingsInfo.SetTargetGroup("Standalone");
+                hiDpiGame = ScriptableObject.CreateInstance<GameView>();
+                Assert.False(hiDpiGame.forceLowResolutionAspectRatios);
+                Assert.False(hiDpiGame.lowResolutionForAspectRatios);
+
+                // Sub-1x (0.5x): forceLowResolutionAspectRatios is false (not == 1f) while Standalone defaults to true (<= 1f).
+                GUIUtility.pixelsPerPoint = 0.5f;
+                subScaleGame = ScriptableObject.CreateInstance<GameView>();
+                Assert.False(subScaleGame.forceLowResolutionAspectRatios);
+                Assert.True(subScaleGame.lowResolutionForAspectRatios);
             }
             finally
             {
+                GUIUtility.pixelsPerPoint = prevPpp;
                 EditorUserBuildSettingsInfo.ActiveBuildTarget = prevTarget;
                 EditorUserBuildSettingsInfo.ActiveGroup = prevGroup;
+                if (subScaleGame != null) Object.DestroyImmediate(subScaleGame);
+                if (hiDpiGame != null) Object.DestroyImmediate(hiDpiGame);
                 Object.DestroyImmediate(game);
             }
         }
@@ -245,9 +306,13 @@ namespace UnityEngine.Tests
         public void UnmeasuredReleasePreservesStubDefaultsAndEmitsNotices()
         {
             using var pin = TestRelease.Pin(TestRelease.Unmeasured);
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.Awake");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.size");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.sceneLighting");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.cameraViewport");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.onCameraModeChanged");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.gridVisibilityChanged");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.ClearUserDefinedCameraModes");
             Unbound.Runtime.Stubs.Forget("UnityEditor.GameView.lowResolutionForAspectRatios");
             var prevHandler = Debug.unityLogger.logHandler;
             var capture = new CapturingLogHandler();
@@ -257,6 +322,9 @@ namespace UnityEngine.Tests
             try
             {
                 Assert.Equal(false, typeof(SceneView).GetField("m_SceneLighting").GetValue(scene));
+                Assert.Null(scene.m_Position);
+                Assert.Null(scene.m_Rotation);
+                Assert.Null(scene.m_Ortho);
                 Assert.Equal(0f, scene.size);
                 Assert.False(scene.sceneLighting);
                 Assert.Null(scene.sceneViewState);
@@ -264,9 +332,21 @@ namespace UnityEngine.Tests
                 Assert.False(game.forceLowResolutionAspectRatios);
                 Assert.False(game.lowResolutionForAspectRatios);
 
+                Action<SceneView.CameraMode> modeHandler = _ => { };
+                Action<bool> gridHandler = _ => { };
+                scene.onCameraModeChanged += modeHandler;
+                scene.gridVisibilityChanged += gridHandler;
+
+                // Domain reload cleanup must not emit spurious Stubs.NotImplemented on unmeasured releases.
+                EditStartupDomainReload.ClearDomainState(null);
+                Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.ClearUserDefinedCameraModes", StringComparison.Ordinal));
+
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.Awake", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.size", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.sceneLighting", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.cameraViewport", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.onCameraModeChanged", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.gridVisibilityChanged", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GameView.lowResolutionForAspectRatios", StringComparison.Ordinal));
             }
             finally

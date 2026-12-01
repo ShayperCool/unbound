@@ -150,6 +150,8 @@ namespace UnityEditor.AnimatedValues
     {
         [SerializeField] float m_Value;
 
+        AnimFloat() : base(0f) { }
+
         public AnimFloat(float value) : base(value) { }
 
         public AnimFloat(float value, UnityAction callback) : base(value, callback) { }
@@ -217,6 +219,8 @@ namespace UnityEditor.AnimatedValues
     public partial class AnimQuaternion : BaseAnimValueNonAlloc<Quaternion>
     {
         [SerializeField] Quaternion m_Value;
+
+        AnimQuaternion() : base(Quaternion.identity) { }
 
         public AnimQuaternion(Quaternion value) : base(value) { }
 

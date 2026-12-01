@@ -18573,12 +18573,9 @@ namespace UnityEditor
         internal const float k_MinCameraNearClip = 1E-05f;
         [global::Unbound.Stub] internal bool m_WasFocused;
         [global::System.Obsolete("m_AudioPlay has been deprecated. Use audioPlay instead (UnityUpgradable) -> audioPlay")] [global::Unbound.Stub] public bool m_AudioPlay;
-        [global::Unbound.Stub] internal global::UnityEditor.AnimatedValues.AnimVector3 m_Position;
         [global::System.Obsolete("Use cameraMode instead")] [global::Unbound.Stub] public global::UnityEditor.DrawCameraMode m_RenderMode;
         [global::Unbound.Stub] internal global::SceneOrientationGizmo m_OrientationGizmo;
         [global::System.Obsolete("m_ValidateTrueMetals has been deprecated. Use validateTrueMetals instead (UnityUpgradable) -> validateTrueMetals")] [global::Unbound.Stub] public bool m_ValidateTrueMetals;
-        [global::Unbound.Stub] internal global::UnityEditor.AnimatedValues.AnimQuaternion m_Rotation;
-        [global::Unbound.Stub] internal global::UnityEditor.AnimatedValues.AnimBool m_Ortho;
         [global::Unbound.Stub] internal bool m_ShowSceneViewWindows;
         [global::Unbound.Stub] internal global::UnityEditor.EditorCache m_DragEditorCache;
         [global::Unbound.Stub] internal static global::UnityEditor.DrawCameraMode[] GetInteractiveDrawCameraModeValues() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.GetInteractiveDrawCameraModeValues"); return global::System.Array.Empty<global::UnityEditor.DrawCameraMode>(); }
@@ -18597,7 +18594,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal void OnLostFocus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnLostFocus"); }
         [global::Unbound.Stub] internal void OnAddedAsTab() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnAddedAsTab"); }
         [global::Unbound.Stub] protected virtual bool SupportsStageHandling() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SupportsStageHandling"); return default; }
-        [global::Unbound.Stub] internal void Awake() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.Awake"); }
         [global::Unbound.Stub] internal static void PlaceGameObjectInFrontOfSceneView(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.PlaceGameObjectInFrontOfSceneView"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Camera GetLastActiveSceneViewCamera() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.GetLastActiveSceneViewCamera"); return default; }
         [global::Unbound.Stub] public override void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnDisable"); }
@@ -18694,7 +18690,6 @@ namespace UnityEditor
         public bool validateTrueMetals { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.validateTrueMetals"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.validateTrueMetals"); } }
         public global::UnityEditor.SceneView.CameraSettings cameraSettings { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.cameraSettings"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.cameraSettings"); } }
         internal global::UnityEditor.SceneViewGrid sceneViewGrids { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.sceneViewGrids"); return default; } }
-        internal bool showGlobalGrid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.showGlobalGrid"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.showGlobalGrid"); } }
         public global::UnityEngine.Quaternion lastSceneViewRotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.lastSceneViewRotation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.lastSceneViewRotation"); } }
         internal global::UnityEditor.RectSelection rectSelection { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.rectSelection"); return default; } }
         internal global::UnityEditor.SceneViewMotion sceneViewMotion { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.sceneViewMotion"); return default; } }
