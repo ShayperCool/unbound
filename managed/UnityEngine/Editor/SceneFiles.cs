@@ -65,12 +65,14 @@ namespace Unbound.Runtime
             // A linked file is written where it links to; the temporary file's leading dot keeps the
             // Editor's asset database from importing it.
             if (File.Exists(file) && new FileInfo(file).ResolveLinkTarget(true) is FileSystemInfo target) file = target.FullName;
+            bool bytesChanged = !File.Exists(file) || !AssetFiles.Unchanged(File.ReadAllText(file), text);
             var temporary = Path.Combine(Path.GetDirectoryName(file), "." + Path.GetFileName(file) + ".unbound-save");
             try
             {
                 File.WriteAllText(temporary, text);
                 File.Move(temporary, file, overwrite: true);
                 UnityEditor.ProjectImports.Wrote(file);
+                if (bytesChanged) UnityEditor.SessionImports.NoteBytesChanged();
                 // The Editor imports what it saves.
                 UnityEditor.SessionImports.ImportedFile(file);
             }

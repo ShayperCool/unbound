@@ -28,6 +28,11 @@ namespace UnityEditor
         static readonly List<string> s_Moved = new List<string>();
         static readonly List<string> s_MovedFrom = new List<string>();
         static int s_Depth;
+        static bool s_BytesChanged;
+
+        /// <summary>Records that a write changed file bytes on disk so deferred Transform dirtying
+        /// flushes when the write scope finishes (matches Unity 6000.0.71f1, tests/projects/prefabdirtyapi).</summary>
+        internal static void NoteBytesChanged() => s_BytesChanged = true;
 
         sealed class Scope : IDisposable
         {
@@ -173,13 +178,17 @@ namespace UnityEditor
 
         static void FlushRounds()
         {
+            bool flushTransforms = s_BytesChanged;
+            s_BytesChanged = false;
+            bool anyReported = false;
             for (int round = 0; s_Imported.Count > 0 || s_Deleted.Count > 0 || s_Moved.Count > 0; round++)
             {
+                anyReported = true;
                 if (round == MaxRounds)
                 {
                     UnityEngine.Debug.LogError($"Unbound: OnPostprocessAllAssets callbacks wrote assets at each of {MaxRounds} rounds; what they wrote last is not reported to them ({string.Join(", ", s_Imported)}).");
                     Clear();
-                    return;
+                    break;
                 }
                 var imported = s_Imported.ToArray();
                 var deleted = s_Deleted.ToArray();
@@ -187,7 +196,13 @@ namespace UnityEditor
                 var movedFrom = s_MovedFrom.ToArray();
                 Clear();
                 Report(imported, deleted, moved, movedFrom);
+                if (s_BytesChanged)
+                {
+                    flushTransforms = true;
+                    s_BytesChanged = false;
+                }
             }
+            if (flushTransforms && anyReported) UnityEngine.Transform.FlushAllPendingDirty();
         }
 
         static void Clear()

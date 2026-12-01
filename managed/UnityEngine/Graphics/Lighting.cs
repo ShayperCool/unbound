@@ -74,10 +74,10 @@ namespace UnityEngine
         }
 
         public LightType type { get => m_Type; set => m_Type = value; }
-        public Color color { get => m_Color; set => m_Color = value; }
-        public float intensity { get => m_Intensity; set => m_Intensity = Mathf.Max(0f, value); }
+        public Color color { get => m_Color; set { m_Color = value; UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+        public float intensity { get => m_Intensity; set { m_Intensity = Mathf.Max(0f, value); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
         public float bounceIntensity { get => m_BounceIntensity; set => m_BounceIntensity = value; }
-        public float range { get => m_Range; set => m_Range = value; }
+        public float range { get => m_Range; set { m_Range = value; UnityEditor.EditorUtility.MarkObjectDirty(this); } }
         /// <summary>The range within which an area light lights a point (Light.dilatedRange): a
         /// rectangle light's range plus half its diagonal, a disc light's plus half its
         /// areaSize.x; any other light's range (matches the Unity 6000.0.71f1 Editor,

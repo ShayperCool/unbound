@@ -143,6 +143,7 @@ namespace UnityEngine
                 }
                 if (m_Layer == value) return;
                 m_Layer = value;
+                UnityEditor.EditorUtility.MarkObjectDirty(this);
                 // A renderer's layer is its own data (GPU-driven rendering filters by it).
                 for (int i = 0; i < m_Components.Count; i++)
                     if (m_Components[i] is Renderer renderer) renderer.Dirty();
@@ -168,6 +169,7 @@ namespace UnityEngine
                     return;
                 }
                 m_Tag = value;
+                UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
 
@@ -217,7 +219,11 @@ namespace UnityEngine
         public bool isStatic
         {
             get => m_StaticEditorFlags != 0;
-            set => m_StaticEditorFlags = value ? int.MaxValue : 0u;
+            set
+            {
+                m_StaticEditorFlags = value ? int.MaxValue : 0u;
+                UnityEditor.EditorUtility.MarkObjectDirty(this);
+            }
         }
 
         public Scene scene
@@ -256,6 +262,7 @@ namespace UnityEngine
             }
             bool wasActive = ActiveInHierarchyNoThrow;
             m_IsActive = value;
+            UnityEditor.EditorUtility.MarkObjectDirty(this);
             bool isActive = ActiveInHierarchyNoThrow;
             if (wasActive != isActive)
                 Lifecycle.OnHierarchyActiveChanged(this, isActive);

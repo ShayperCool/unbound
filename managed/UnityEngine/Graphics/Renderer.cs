@@ -71,6 +71,7 @@ namespace UnityEngine
             { MainThreadCheck.Check("set_enabled");
                 if (m_Enabled == value) return;
                 m_Enabled = value;
+                UnityEditor.EditorUtility.MarkObjectDirty(this);
                 if (m_GameObject != null && m_GameObject.activeInHierarchy)
                 {
                     if (value) OnEngineEnable();
@@ -182,7 +183,7 @@ namespace UnityEngine
         public ShadowCastingMode shadowCastingMode
         { get { MainThreadCheck.Check("get_shadowCastingMode"); return m_CastShadows; } set { MainThreadCheck.Check("set_shadowCastingMode"); m_CastShadows = value; Dirty(); } }
         public bool receiveShadows
-        { get { MainThreadCheck.Check("get_receiveShadows"); return m_ReceiveShadows; } set { MainThreadCheck.Check("set_receiveShadows"); m_ReceiveShadows = value; Dirty(); } }
+        { get { MainThreadCheck.Check("get_receiveShadows"); return m_ReceiveShadows; } set { MainThreadCheck.Check("set_receiveShadows"); m_ReceiveShadows = value; Dirty(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
         bool m_StaticShadowCaster;
         public bool staticShadowCaster
         {

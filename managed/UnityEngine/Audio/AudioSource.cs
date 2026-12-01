@@ -103,7 +103,15 @@ namespace UnityEngine
         public float volume
         {
             get { MainThreadCheck.Check("get_volume"); return m_Volume; }
-            set { MainThreadCheck.Check("set_volume"); m_Volume = Mathf.Clamp01(value); m_Dirty = true; }
+            set
+            {
+                MainThreadCheck.Check("set_volume");
+                float clamped = Mathf.Clamp01(value);
+                bool changed = m_Volume != clamped;
+                m_Volume = clamped;
+                m_Dirty = true;
+                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
+            }
         }
 
         public float pitch
@@ -116,8 +124,11 @@ namespace UnityEngine
                     Debug.LogWarning("Attempt to set pitch to an invalid value", this);
                     return;
                 }
-                m_Pitch = Mathf.Clamp(value, -3f, 3f);
+                float clamped = Mathf.Clamp(value, -3f, 3f);
+                bool changed = m_Pitch != clamped;
+                m_Pitch = clamped;
                 m_Dirty = true;
+                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
 
@@ -221,7 +232,7 @@ namespace UnityEngine
         public bool loop
         {
             get { MainThreadCheck.Check("get_loop"); return m_Loop; }
-            set { MainThreadCheck.Check("set_loop"); m_Loop = value; m_Dirty = true; }
+            set { MainThreadCheck.Check("set_loop"); bool changed = m_Loop != value; m_Loop = value; m_Dirty = true; if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
         }
 
         public bool ignoreListenerVolume
@@ -351,7 +362,7 @@ namespace UnityEngine
         public bool mute
         {
             get { MainThreadCheck.Check("get_mute"); return m_Mute; }
-            set { MainThreadCheck.Check("set_mute"); m_Mute = value; m_Dirty = true; }
+            set { MainThreadCheck.Check("set_mute"); bool changed = m_Mute != value; m_Mute = value; m_Dirty = true; if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
         }
 
         public float minDistance

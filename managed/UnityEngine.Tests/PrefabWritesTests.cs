@@ -1727,5 +1727,95 @@ namespace UnityEngine.Tests
             Assert.Contains("  m_Name: TemplateRenamed", File.ReadAllText(guidOnlyDisk));
             Assert.DoesNotContain("  m_Name: TemplateA", File.ReadAllText(guidOnlyDisk));
         }
+
+        [Fact]
+        public void ComponentAndTransformSettersDirtyObjectsWithoutDirtyingSceneAndFlushDeferredTransformState()
+        {
+            // Value-change-gated vs unconditional component setters on prefab asset and scene objects.
+            var bc = m_Asset.AddComponent<BoxCollider>();
+            m_File.Objects[300] = bc;
+            EditorUtility.ClearDirty(m_Asset);
+            EditorUtility.ClearDirty(bc);
+            bc.size = bc.size;
+            Assert.False(EditorUtility.IsDirty(bc));
+            Assert.Equal(0, EditorUtility.GetDirtyCount(bc));
+            bc.size = new Vector3(2, 3, 4);
+            Assert.True(EditorUtility.IsDirty(bc));
+            Assert.Equal(1, EditorUtility.GetDirtyCount(bc));
+            Assert.False(EditorUtility.IsDirty(m_Asset));
+            bc.size = new Vector3(2, 3, 4);
+            Assert.Equal(1, EditorUtility.GetDirtyCount(bc));
+            // Exact float equality (1e-6 delta smaller than Vector3 == tolerance still writes and dirties).
+            bc.size = new Vector3(2f + 1e-6f, 3, 4);
+            Assert.Equal(2f + 1e-6f, bc.size.x);
+            Assert.Equal(2, EditorUtility.GetDirtyCount(bc));
+
+            var light = m_Asset.AddComponent<Light>();
+            EditorUtility.ClearDirty(light);
+            light.intensity = light.intensity;
+            Assert.True(EditorUtility.IsDirty(light));
+            Assert.Equal(1, EditorUtility.GetDirtyCount(light));
+
+            // Quiet scope suppresses component and Transform dirtying.
+            EditorUtility.ClearDirty(bc);
+            EditorUtility.ClearDirty(m_Asset.transform);
+            using (PrefabRecordTiming.QuietScope.Begin())
+            {
+                bc.size = new Vector3(9, 9, 9);
+                m_Asset.transform.localPosition = new Vector3(1, 2, 3);
+            }
+            Assert.False(EditorUtility.IsDirty(bc));
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(m_Asset.transform));
+
+            // Transform deferred dirtying: same value stays clean, diff queues pending, GetDirtyCount(other)
+            // does not flush tr, GetDirtyCount(tr.GetInstanceID()) flushes tr, ClearDirty cancels pending.
+            var other = new GameObject("Other");
+            m_Made.Add(other);
+            var tr = m_Asset.transform;
+            EditorUtility.ClearDirty(tr);
+            tr.localPosition = tr.localPosition;
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(tr));
+
+            tr.localPosition = new Vector3(10, 20, 30);
+            Assert.False(EditorUtility.IsDirty(tr));
+            _ = EditorUtility.GetDirtyCount(other);
+            Assert.False(EditorUtility.IsDirty(tr));
+            Assert.Equal(1, EditorUtility.GetDirtyCount(tr.GetInstanceID()));
+            Assert.True(EditorUtility.IsDirty(tr));
+
+            EditorUtility.ClearDirty(tr);
+            tr.localPosition = new Vector3(40, 50, 60);
+            Assert.False(EditorUtility.IsDirty(tr));
+            EditorUtility.ClearDirty(tr);
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(tr));
+
+            // LoadCallbacks suppresses pending Transform dirtying created during asset load callbacks.
+            EditorUtility.ClearDirty(tr);
+            EditorUtility.LoadCallbacks(new Object[] { m_Asset, tr }, () => tr.localPosition = new Vector3(70, 80, 90));
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(tr));
+
+            // Clean scene control: setters dirty the object without marking Scene.isDirty.
+            var scene = UnityEditor.SceneManagement.EditorSceneManager.NewScene(
+                UnityEditor.SceneManagement.NewSceneSetup.EmptyScene,
+                UnityEditor.SceneManagement.NewSceneMode.Single);
+            var sceneGo = new GameObject("SceneObj");
+            m_Made.Add(sceneGo);
+            var sceneBc = sceneGo.AddComponent<BoxCollider>();
+            scene.Data.IsDirty = false;
+            EditorUtility.ClearDirty(sceneBc);
+            EditorUtility.ClearDirty(sceneGo.transform);
+            sceneBc.size = new Vector3(5, 6, 7);
+            Assert.True(EditorUtility.IsDirty(sceneBc));
+            Assert.False(scene.isDirty);
+            sceneGo.transform.localPosition = new Vector3(3, 4, 5);
+            Assert.False(EditorUtility.IsDirty(sceneGo.transform));
+            Transform.FlushAllPendingDirty();
+            Assert.True(EditorUtility.IsDirty(sceneGo.transform));
+            Assert.False(scene.isDirty);
+        }
     }
 }

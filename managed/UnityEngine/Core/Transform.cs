@@ -427,8 +427,69 @@ namespace UnityEngine
             m_PoseAfterChange = CurrentPose();
         }
 
+        /// <summary>Whether a pose setter queued deferred dirtying on this Transform (flushed by
+        /// EditorUtility.GetDirtyCount on this Transform, AssetDatabase.ImportAsset, or a changed-file
+        /// save; matches Unity 6000.0.71f1, tests/projects/prefabdirtyapi).</summary>
+        internal bool m_PendingDirty;
+        static readonly List<int> s_PendingDirtyIds = new List<int>();
+        static int s_PendingCleared;
+
+        internal static bool HasPendingDirty => s_PendingDirtyIds.Count > 0;
+
+        internal void QueuePendingDirty()
+        {
+            if (m_PendingDirty || m_Destroyed) return;
+            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || ScriptedImports.Importing) return;
+            m_PendingDirty = true;
+            s_PendingDirtyIds.Add(GetInstanceID());
+        }
+
+        internal void ClearPendingDirty()
+        {
+            if (!m_PendingDirty) return;
+            m_PendingDirty = false;
+            if (++s_PendingCleared >= 1024 && s_PendingCleared * 2 >= s_PendingDirtyIds.Count)
+                CompactPendingDirty();
+        }
+
+        static void CompactPendingDirty()
+        {
+            int write = 0;
+            for (int i = 0; i < s_PendingDirtyIds.Count; i++)
+            {
+                int id = s_PendingDirtyIds[i];
+                if (ObjectRegistry.FindById(id) is Transform tr && tr.m_PendingDirty && !tr.m_Destroyed)
+                    s_PendingDirtyIds[write++] = id;
+            }
+            if (write < s_PendingDirtyIds.Count)
+                s_PendingDirtyIds.RemoveRange(write, s_PendingDirtyIds.Count - write);
+            s_PendingCleared = 0;
+        }
+
+        internal void FlushPendingDirty()
+        {
+            if (!m_PendingDirty) return;
+            ClearPendingDirty();
+            if (!m_Destroyed) UnityEditor.EditorUtility.MarkObjectDirtyDirect(this);
+        }
+
+        internal static void FlushAllPendingDirty()
+        {
+            if (s_PendingDirtyIds.Count == 0) return;
+            for (int i = 0; i < s_PendingDirtyIds.Count; i++)
+            {
+                if (ObjectRegistry.FindById(s_PendingDirtyIds[i]) is Transform tr && tr.m_PendingDirty)
+                {
+                    tr.m_PendingDirty = false;
+                    if (!tr.m_Destroyed) UnityEditor.EditorUtility.MarkObjectDirtyDirect(tr);
+                }
+            }
+            s_PendingDirtyIds.Clear();
+            s_PendingCleared = 0;
+        }
+
         /// <summary>This transform changed: it and every descendant must recompute their world state.</summary>
-        internal void MarkChanged(bool layoutChanged = false)
+        internal void MarkChanged(bool layoutChanged = false, bool deferDirty = true)
         {
             if (s_AnimatedPhysicsStamp != 0) m_AnimatedPhysicsStamp = s_AnimatedPhysicsStamp;
             if (Unbound.Runtime.PrefabRecordTiming.Quiet == 0)
@@ -444,13 +505,18 @@ namespace UnityEngine
                 m_ChangeStamp = Unbound.Runtime.PrefabRecordTiming.Stamp;
             }
             var pose = CurrentPose();
-            bool poseChanged = layoutChanged || !ReferenceEquals(m_PoseParent, m_Parent)
+            bool sameParent = ReferenceEquals(m_PoseParent, m_Parent);
+            bool poseChanged = layoutChanged || !sameParent
                 || !pose.Position.Equals(m_PoseAfterChange.Position)
                 || !pose.Rotation.Equals(m_PoseAfterChange.Rotation)
                 || !pose.Scale.Equals(m_PoseAfterChange.Scale);
             m_PoseParent = m_Parent;
             m_PoseAfterChange = pose;
-            if (poseChanged) m_PoseVersion++;
+            if (poseChanged)
+            {
+                m_PoseVersion++;
+                if (deferDirty && sameParent) QueuePendingDirty();
+            }
             m_HasChanged = true;
             m_Version++;
             m_WorldDirty = true;
@@ -490,6 +556,7 @@ namespace UnityEngine
             m_LocalScale = body.Vector3("m_LocalScale", Vector3.one);
             m_ConstrainProportionsScale = body.Bool("m_ConstrainProportionsScale");
             m_LocalEulerAnglesHint = body.Vector3("m_LocalEulerAnglesHint");
+            InitializePoseSnapshot();
         }
 
         internal override void WriteSerialized(UnityYamlWriter.Writer w)

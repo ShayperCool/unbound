@@ -882,6 +882,25 @@ namespace UnityEditor
             }
         }
 
+        /// <summary>Marks an object dirty without dirtying its scene (engine component/GameObject API
+        /// setters in Unity 6000.0.71f1, tests/projects/prefabdirtyapi).</summary>
+        internal static void MarkObjectDirty(Object target)
+        {
+            if (target is null || target == null) return;
+            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || ScriptedImports.Importing) return;
+            MarkObjectDirtyDirect(target);
+        }
+
+        /// <summary>Marks an object dirty without dirtying its scene or checking deserialization guards
+        /// (used when flushing a Transform's deferred dirty state).</summary>
+        internal static void MarkObjectDirtyDirect(Object target)
+        {
+            if (target is null || target == null) return;
+            int id = target.GetInstanceID();
+            s_DirtyCounts[id] = (s_DirtyCounts.TryGetValue(id, out var n) ? n : 0) + 1;
+            s_Dirty.Add(id);
+        }
+
         static readonly HashSet<int> s_Dirty = new HashSet<int>();
 
         /// <summary>The instance IDs of the dirty objects.</summary>
@@ -895,6 +914,7 @@ namespace UnityEditor
         {
             if (target is null) throw new ArgumentNullException(nameof(target));
             if (target == null) return;
+            if (target is Transform tr) tr.ClearPendingDirty();
             s_Dirty.Remove(target.GetInstanceID());
             s_DirtyCounts.Remove(target.GetInstanceID());
         }
@@ -906,6 +926,7 @@ namespace UnityEditor
         internal static void RestoreDirtyState(Object target, bool dirty, int dirtyCount)
         {
             if (target is null) return;
+            if (!dirty && target is Transform tr) tr.ClearPendingDirty();
             int id = target.GetInstanceID();
             if (dirty) s_Dirty.Add(id);
             else s_Dirty.Remove(id);
@@ -934,20 +955,41 @@ namespace UnityEditor
         /// serialized files read and forgotten, a VFX graph's models), which are treated alike.</summary>
         internal static void LoadCallbacks(ICollection<Object> objects, Action callbacks)
         {
-            var before = new Dictionary<Object, (bool Dirty, int Count)>(objects.Count, ReferenceEqualityComparer.Instance);
+            var before = new Dictionary<Object, (bool Dirty, int Count, bool Pending)>(objects.Count, ReferenceEqualityComparer.Instance);
             foreach (var o in objects)
-                if (o is not null) before[o] = (IsDirty(o.GetInstanceID()), GetDirtyCount(o.GetInstanceID()));
+                if (o is not null)
+                {
+                    int id = o.GetInstanceID();
+                    bool pending = o is Transform tr && tr.m_PendingDirty;
+                    before[o] = (IsDirty(id), s_DirtyCounts.TryGetValue(id, out var c) ? c : 0, pending);
+                }
             try { callbacks(); }
             finally
             {
                 foreach (var (o, state) in before)
-                    if (o != null && !state.Dirty && GetDirtyCount(o.GetInstanceID()) > state.Count) RestoreClean(o, state.Count);
+                {
+                    if (o == null || state.Dirty) continue;
+                    int id = o.GetInstanceID();
+                    int nowCount = s_DirtyCounts.TryGetValue(id, out var c) ? c : 0;
+                    if (nowCount > state.Count) RestoreClean(o, state.Count);
+                    else if (!state.Pending && o is Transform tr && tr.m_PendingDirty) tr.ClearPendingDirty();
+                }
             }
         }
 
-        public static int GetDirtyCount(int instanceID) => s_DirtyCounts.TryGetValue(instanceID, out var n) ? n : 0;
+        public static int GetDirtyCount(int instanceID)
+        {
+            if (Transform.HasPendingDirty && ObjectRegistry.FindById(instanceID) is Transform tr)
+                tr.FlushPendingDirty();
+            return s_DirtyCounts.TryGetValue(instanceID, out var n) ? n : 0;
+        }
 
-        public static int GetDirtyCount(Object target) => target != null ? GetDirtyCount(target.GetInstanceID()) : 0;
+        public static int GetDirtyCount(Object target)
+        {
+            if (target == null) return 0;
+            if (target is Transform tr) tr.FlushPendingDirty();
+            return s_DirtyCounts.TryGetValue(target.GetInstanceID(), out var n) ? n : 0;
+        }
 
         /// <summary>Script compilation succeeded: the game would not run otherwise.</summary>
         [Unbound.EditorFaithful("measured: tests/projects/editor env.scriptCompilationFailed")]
