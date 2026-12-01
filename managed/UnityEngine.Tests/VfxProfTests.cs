@@ -116,6 +116,7 @@ namespace UnityEngine.Tests
 
                 // Bound-asset VisualEffect profiling, RecreateData, and marker queries emit loud Stubs.NotImplemented.
                 capture.Messages.Clear();
+                Stubs.Forget("UnityEngine.VFX.VisualEffect.IsRegisteredForProfiling");
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.RegisterForProfiling");
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.UnregisterForProfiling");
                 Stubs.Forget("UnityEngine.VFX.VisualEffect.RecreateData");
@@ -132,6 +133,7 @@ namespace UnityEngine.Tests
                 _ = vfx.GetCPUEffectMarkerName(VisualEffect.VFXCPUEffectMarkers.FullUpdate);
                 _ = vfx.GetCPUSystemMarkerName("SysA");
                 _ = vfx.GetGPUTaskMarkerName("SysA", 0);
+                Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.IsRegisteredForProfiling", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.RegisterForProfiling", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.UnregisterForProfiling", StringComparison.Ordinal));
                 Assert.Contains(capture.Messages, m => m.Contains("VisualEffect.RecreateData", StringComparison.Ordinal));
