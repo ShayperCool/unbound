@@ -580,16 +580,19 @@ namespace UnityEngine
             /// serialized form.</summary>
             internal void ReadEngineObject(Object target, JsonNode node)
             {
-                foreach (var field in SerializedTree.NativeFields(target))
+                using (UnityEditor.EditorUtility.SuppressSetterDirtyScope.Begin())
                 {
-                    // Hierarchy-link arrays remain the object graph loader's responsibility.
-                    if (field.ReadOnly || field.Set == null || field.ElementType != null) continue;
-                    var value = node.Get(field.Name);
-                    if (value == null) continue;
-                    try { field.Set(target, ReadValue(value, field.Type, field.Shape, null, 1)); }
-                    catch (InvalidCastException) { }
-                    catch (FormatException) { }
-                    catch (OverflowException) { }
+                    foreach (var field in SerializedTree.NativeFields(target))
+                    {
+                        // Hierarchy-link arrays remain the object graph loader's responsibility.
+                        if (field.ReadOnly || field.Set == null || field.ElementType != null) continue;
+                        var value = node.Get(field.Name);
+                        if (value == null) continue;
+                        try { field.Set(target, ReadValue(value, field.Type, field.Shape, null, 1)); }
+                        catch (InvalidCastException) { }
+                        catch (FormatException) { }
+                        catch (OverflowException) { }
+                    }
                 }
                 if (SerializedTree.IsScript(target)) ReadFields(target, target.GetType(), node, 0);
                 else if (target is ISerializationCallbackReceiver receiver) m_Callbacks.Add(receiver);

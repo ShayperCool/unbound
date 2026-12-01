@@ -772,14 +772,14 @@ namespace UnityEditor
             public override void Undo()
             {
                 if (Target == null) return;
-                Target.SetParent(Before, false);
+                using (EditorUtility.SuppressSetterDirtyScope.Begin()) Target.SetParent(Before, false);
                 State.Undo();
             }
 
             public override void Redo()
             {
                 if (Target == null) return;
-                Target.SetParent(After, false);
+                using (EditorUtility.SuppressSetterDirtyScope.Begin()) Target.SetParent(After, false);
                 State.Redo();
             }
 

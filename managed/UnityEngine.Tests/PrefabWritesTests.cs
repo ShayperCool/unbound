@@ -2031,6 +2031,40 @@ namespace UnityEngine.Tests
             EditorUtility.ClearDirty(undoGo);
             Undo.PerformUndo();
             Assert.Equal(0, EditorUtility.GetDirtyCount(undoGo));
+
+            // R5 finding 1 regression: Undo.SetTransformParent undo/redo does not dirty child or parents.
+            var p1 = new GameObject("UndoParent1");
+            var p2 = new GameObject("UndoParent2");
+            var pc = new GameObject("UndoChild");
+            m_Made.Add(p1);
+            m_Made.Add(p2);
+            m_Made.Add(pc);
+            pc.transform.SetParent(p1.transform, false);
+            Undo.IncrementCurrentGroup();
+            Undo.SetTransformParent(pc.transform, p2.transform, "Reparent");
+            EditorUtility.ClearDirty(pc.transform);
+            EditorUtility.ClearDirty(p1.transform);
+            EditorUtility.ClearDirty(p2.transform);
+            Undo.PerformUndo();
+            Assert.Equal(0, EditorUtility.GetDirtyCount(pc.transform));
+            Assert.Equal(0, EditorUtility.GetDirtyCount(p1.transform));
+            Assert.Equal(0, EditorUtility.GetDirtyCount(p2.transform));
+            Undo.PerformRedo();
+            Assert.Equal(0, EditorUtility.GetDirtyCount(pc.transform));
+            Assert.Equal(0, EditorUtility.GetDirtyCount(p1.transform));
+            Assert.Equal(0, EditorUtility.GetDirtyCount(p2.transform));
+            Transform.FlushAllPendingDirty();
+            Assert.Equal(0, EditorUtility.GetDirtyCount(pc.transform));
+
+            // EditorJsonUtility.FromJsonOverwrite does not leak native setter dirtying.
+            var jsonGo = new GameObject("JsonGo");
+            m_Made.Add(jsonGo);
+            var jsonBc = jsonGo.AddComponent<BoxCollider>();
+            string bcJson = EditorJsonUtility.ToJson(jsonBc);
+            jsonBc.size = new Vector3(4f, 5f, 6f);
+            EditorUtility.ClearDirty(jsonBc);
+            EditorJsonUtility.FromJsonOverwrite(bcJson, jsonBc);
+            Assert.Equal(0, EditorUtility.GetDirtyCount(jsonBc));
             Undo.ClearAll();
 
             // R2 finding 5 + R3 finding 3: AnimationMode Start->SampleAnimationClip->StopAnimationMode
