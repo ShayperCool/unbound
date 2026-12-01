@@ -134,8 +134,8 @@ namespace UnityEngine.VFX
         // Measured in Unity 6000.0.71f1 (tests/projects/vfxprof): a newly created asset-less
         // VisualEffect starts with IsRegisteredForProfiling() == true, UnregisterForProfiling()
         // clears it to false, and RegisterForProfiling() leaves it false (does not re-register
-        // without an active profiling session). On a bound asset, IsRegisteredForProfiling()
-        // returns false and live profiling registration is not implemented yet.
+        // without an active profiling session). On a bound asset, live profiling registration
+        // and queries are not implemented yet and emit Stubs.NotImplemented.
         bool m_RegisteredForProfiling = true;
 
         internal enum VFXCPUEffectMarkers
@@ -164,7 +164,15 @@ namespace UnityEngine.VFX
                 Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.UnregisterForProfiling");
         }
 
-        internal bool IsRegisteredForProfiling() => m_Asset == null && m_RegisteredForProfiling;
+        internal bool IsRegisteredForProfiling()
+        {
+            if (m_Asset != null)
+            {
+                Stubs.NotImplemented("UnityEngine.VFX.VisualEffect.IsRegisteredForProfiling");
+                return false;
+            }
+            return m_RegisteredForProfiling;
+        }
 
         internal string GetCPUEffectMarkerName(int markerIndex)
         {
