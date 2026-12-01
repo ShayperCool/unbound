@@ -125,7 +125,7 @@ public sealed class CullIndexListsProbe : MonoBehaviour
             yield return null;
         }
 
-        // 3. Two renderers, default + mapped + remapped twice + error/size checks
+        // 3. Two renderers, default + mapped + all-dropped + error/size checks
         {
             AddRenderer("R0", new Vector3(-2.5f, 0f, 0f), ReflectionProbeUsage.BlendProbes);
             AddRenderer("R1", new Vector3(2.5f, 0f, 0f), ReflectionProbeUsage.BlendProbes);
@@ -186,6 +186,12 @@ public sealed class CullIndexListsProbe : MonoBehaviour
                     RecordExOrErr("err.tinyGraphics", () => cull.FillLightAndReflectionProbeIndices(tinyG));
                 using (var exactStride8 = new ComputeBuffer(2, 8))
                     RecordExOrErr("err.exactStride8", () => cull.FillLightAndReflectionProbeIndices(exactStride8));
+                var dispCb = new ComputeBuffer(8, 4);
+                dispCb.Dispose();
+                RecordExOrErr("err.disposedCompute", () => cull.FillLightAndReflectionProbeIndices(dispCb));
+                var dispGb = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 8, 4);
+                dispGb.Dispose();
+                RecordExOrErr("err.disposedGraphics", () => cull.FillLightAndReflectionProbeIndices(dispGb));
             });
 
             // Fresh cull where all lights and probes are mapped to -1
@@ -352,6 +358,109 @@ public sealed class CullIndexListsProbe : MonoBehaviour
             });
             ClearScene();
             yield return null;
+
+            // 7. Two-directional-light controls for default mainLightIndex == -1
+            // 7a. Brighter unshadowed masked (layer 8) vs dimmer shadowed unmasked
+            {
+                AddRenderer("R_Dir0", Vector3.zero, ReflectionProbeUsage.Off).gameObject.layer = 0;
+                var lBright = AddLight("DirBright", LightType.Directional, Vector3.zero, 0f, 2f);
+                lBright.shadows = LightShadows.None;
+                lBright.cullingMask = 1 << 8;
+                var lShadow = AddLight("DirShadow", LightType.Directional, Vector3.zero, 0f, 1f);
+                lShadow.shadows = LightShadows.Soft;
+                lShadow.cullingMask = ~0;
+                yield return null;
+                RunCull((ctx, cam, cull) =>
+                {
+                    DrawAndReadNamed("twoDirShadow", ctx, cam, cull, PerObjectData.LightData | PerObjectData.LightIndices, -1, new[] { (32, 32) });
+                });
+                ClearScene();
+                yield return null;
+            }
+
+            // 7b. Luminance weights: Red (1.965) masked vs Green (1.0) unmasked
+            {
+                AddRenderer("R_Dir1", Vector3.zero, ReflectionProbeUsage.Off).gameObject.layer = 0;
+                var lRed = AddLight("DirRed", LightType.Directional, Vector3.zero, 0f, 1.965f);
+                lRed.color = new Color(1f, 0f, 0f);
+                lRed.shadows = LightShadows.None;
+                lRed.cullingMask = 1 << 8;
+                var lGreen = AddLight("DirGreen", LightType.Directional, Vector3.zero, 0f, 1.0f);
+                lGreen.color = new Color(0f, 1f, 0f);
+                lGreen.shadows = LightShadows.None;
+                lGreen.cullingMask = ~0;
+                yield return null;
+                RunCull((ctx, cam, cull) =>
+                {
+                    DrawAndReadNamed("twoDirLuma", ctx, cam, cull, PerObjectData.LightData | PerObjectData.LightIndices, -1, new[] { (32, 32) });
+                });
+                ClearScene();
+                yield return null;
+            }
+
+            // 7c. RenderSettings.sun dimmer unmasked vs brighter masked
+            {
+                var prevSun = RenderSettings.sun;
+                AddRenderer("R_Dir2", Vector3.zero, ReflectionProbeUsage.Off).gameObject.layer = 0;
+                var lBright = AddLight("DirBright", LightType.Directional, Vector3.zero, 0f, 3f);
+                lBright.shadows = LightShadows.None;
+                lBright.cullingMask = 1 << 8;
+                var lSun = AddLight("DirSun", LightType.Directional, Vector3.zero, 0f, 0.5f);
+                lSun.shadows = LightShadows.None;
+                lSun.cullingMask = ~0;
+                RenderSettings.sun = lSun;
+                yield return null;
+                RunCull((ctx, cam, cull) =>
+                {
+                    DrawAndReadNamed("twoDirSun", ctx, cam, cull, PerObjectData.LightData | PerObjectData.LightIndices, -1, new[] { (32, 32) });
+                });
+                RenderSettings.sun = prevSun;
+                ClearScene();
+                yield return null;
+            }
+
+            // 8. Rotated reflection probe: OBB vs AABB (probe size (1,4,6) rotated 45 deg around Y)
+            {
+                var probe = AddProbe("ProbeRot", Vector3.zero, new Vector3(1f, 4f, 6f), 1);
+                probe.transform.rotation = Quaternion.Euler(0f, 45f, 0f);
+                var rInObb = AddRenderer("R_InObb", new Vector3(2f, 0f, 2f), ReflectionProbeUsage.BlendProbes);
+                rInObb.transform.localScale = Vector3.one * 0.1f;
+                yield return null;
+                RunCull((ctx, cam, cull) =>
+                {
+                    RecCounts("probeRot.inObb", cull);
+                    RecBuffersNamed("probeRot.inObb", cull);
+                });
+                var inObbGo = rInObb.gameObject;
+                m_Objects.Remove(inObbGo);
+                DestroyImmediate(inObbGo);
+
+                var rOutObbInAabb = AddRenderer("R_OutObb", new Vector3(-1.5f, 0f, 1.5f), ReflectionProbeUsage.BlendProbes);
+                rOutObbInAabb.transform.localScale = Vector3.one * 0.1f;
+                yield return null;
+                RunCull((ctx, cam, cull) =>
+                {
+                    RecCounts("probeRot.outObbInAabb", cull);
+                    RecBuffersNamed("probeRot.outObbInAabb", cull);
+                });
+                ClearScene();
+                yield return null;
+            }
+
+            // 9. Queued Graphics.DrawMesh with 0 scene renderers, 1 point light, 1 probe
+            {
+                AddLight("PtQ", LightType.Point, Vector3.zero, 5f, 1f);
+                AddProbe("ProbeQ", Vector3.zero, new Vector3(6f, 6f, 6f), 1);
+                yield return null;
+                Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Mat, 0, m_Cam);
+                RunCull((ctx, cam, cull) =>
+                {
+                    RecCounts("queuedDraw", cull);
+                    RecBuffersNamed("queuedDraw", cull);
+                });
+                ClearScene();
+                yield return null;
+            }
         }
 
         m_Out.Append("{\"k\":\"complete\",\"v\":true}\n");

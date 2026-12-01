@@ -111,6 +111,9 @@ namespace Unbound.Runtime
             internal int SortingOrder;
             internal float Distance;
             internal long Sequence;
+            /// <summary>1-based index into <see cref="CullingData.QueuedVisible"/> for a queued draw
+            /// emitted by <see cref="DrawRendererList"/> (0 otherwise).</summary>
+            internal int QueuedVisibleSlot;
             /// <summary>The enclosing sorting groups, outermost first; null when there are none.</summary>
             internal SortLevel[] Groups;
             /// <summary>Per-draw properties (a Graphics.DrawMesh property block); null when none.</summary>
@@ -1067,8 +1070,10 @@ namespace Unbound.Runtime
             finally { s_CollectingList = null; }
             // Graphics.DrawMesh draws (default sorting layer), filtered as renderers are.
             bool defaultSortingLayer = allLayers || (layers.lowerBound <= 0 && layers.upperBound >= 0);
-            foreach (var q in shadows.HasValue ? data.Queued : data.QueuedVisible)
+            var queuedList = shadows.HasValue ? data.Queued : data.QueuedVisible;
+            for (int qIdx = 0; qIdx < queuedList.Count; qIdx++)
             {
+                var q = queuedList[qIdx];
                 var casting = q.Lighting.Cast;
                 if (shadows.HasValue ? casting == ShadowCastingMode.Off : casting == ShadowCastingMode.ShadowsOnly) continue;
                 if ((filtering.layerMask & (1 << q.Layer)) == 0) continue;
@@ -1082,7 +1087,9 @@ namespace Unbound.Runtime
                     if (q.Material != null && !OutsideList(q.Material, q.Material.QueueForDraw(), range, s_PassTagScratch)) ProceduralMeshes.RefusesIndirect(MeshTopology.Quads);
                     continue;
                 }
-                s_Items.Add(QueuedItem(context, q));
+                var queuedItem = QueuedItem(context, q);
+                if (!shadows.HasValue) queuedItem.QueuedVisibleSlot = qIdx + 1;
+                s_Items.Add(queuedItem);
             }
             // BatchRendererGroup draw commands (default sorting layer): a shadow caster list takes
             // its light culling's.
@@ -1372,8 +1379,8 @@ namespace Unbound.Runtime
 
         static readonly Dictionary<(Renderer Renderer, Dictionary<int, object> Own, MaterialPropertyBlock Block), Dictionary<int, object>> s_RendererLights =
             new Dictionary<(Renderer, Dictionary<int, object>, MaterialPropertyBlock), Dictionary<int, object>>();
-        static readonly Dictionary<(Dictionary<int, object> Own, Bounds Bounds), Dictionary<int, object>> s_QueuedLights =
-            new Dictionary<(Dictionary<int, object>, Bounds), Dictionary<int, object>>();
+        static readonly Dictionary<(Dictionary<int, object> Own, Bounds Bounds, int QueuedSlot), Dictionary<int, object>> s_QueuedLights =
+            new Dictionary<(Dictionary<int, object>, Bounds, int), Dictionary<int, object>>();
 
         /// <summary>
         /// The per-object lights of a renderer list's draws, added to their properties: a
@@ -1410,8 +1417,13 @@ namespace Unbound.Runtime
                     if (!s_RendererLights.TryGetValue(key, out var merged))
                     {
                         bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
-                        int lightOffset = measuredIndices ? Culling.RendererLightOffset(data, r) : 0;
-                        merged = OverOwnValues(PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight, lightOffset), item.Properties);
+                        Dictionary<int, object> perObject;
+                        if (measuredIndices && !lightmapped && Culling.TryGetRendererLights(data, r, out int offset, out int count))
+                            perObject = PerObjectLightsFromSlice(data, r.m_GameObject.m_Layer, lightmapped: false, mainLight, offset, count);
+                        else
+                            perObject = PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight,
+                                measuredIndices ? Culling.RendererLightOffset(data, r) : 0);
+                        merged = OverOwnValues(perObject, item.Properties);
                         if (block != null)
                             foreach (int id in s_PerObjectLightIds)
                                 if (block.m_Values.TryGetValue(id, out var value)) merged[id] = value;
@@ -1422,10 +1434,15 @@ namespace Unbound.Runtime
                 else if (item.Lighting != null && item.Dots == null)
                 {
                     // (A BatchRendererGroup draw's lights are in its header.)
-                    var key = (item.Properties, item.CullBounds);
+                    var key = (item.Properties, item.CullBounds, item.QueuedVisibleSlot);
                     if (!s_QueuedLights.TryGetValue(key, out var merged))
                     {
-                        merged = OverOwnValues(PerObjectLights(data, item.CullBounds, item.Layer, false, mainLight, 0), item.Properties);
+                        Dictionary<int, object> perObject;
+                        if (measuredIndices && item.QueuedVisibleSlot > 0 && Culling.TryGetQueuedLights(data, item.QueuedVisibleSlot - 1, out int qOffset, out int qCount))
+                            perObject = PerObjectLightsFromSlice(data, item.Layer, lightmapped: false, mainLight, qOffset, qCount);
+                        else
+                            perObject = PerObjectLights(data, item.CullBounds, item.Layer, false, mainLight, 0);
+                        merged = OverOwnValues(perObject, item.Properties);
                         s_QueuedLights[key] = merged;
                     }
                     item.Properties = merged;
@@ -1474,24 +1491,35 @@ namespace Unbound.Runtime
             LightImportance.Sort(candidates);
         }
 
+        static float MainLightWeight(CullingData data, int layer, bool lightmapped, int mainLight)
+        {
+            int resolvedMain = Culling.ResolveMainLightIndex(data, mainLight);
+            if (resolvedMain >= 0)
+            {
+                var main = data.Lights[resolvedMain].light;
+                if (main != null && (main.cullingMask & (1 << layer)) != 0 && !(lightmapped && InLightmap(main))) return 1f;
+            }
+            return 0f;
+        }
+
+        static Dictionary<int, object> PerObjectLightsFromSlice(CullingData data, int layer, bool lightmapped, int mainLight, int offset, int count)
+        {
+            float mainLit = MainLightWeight(data, layer, lightmapped, mainLight);
+            Span<float> indices = stackalloc float[MaxPerObjectLights];
+            int copy = Math.Min(count, MaxPerObjectLights);
+            var list = data.LightIndices;
+            for (int k = 0; k < copy; k++) indices[k] = list[offset + k];
+            var lights = DrawPropertyPool.Copy(null);
+            lights[s_LightDataId] = new Vector4(offset, count, mainLit, 0f);
+            lights[s_LightIndicesId] = new[] { new Vector4(indices[0], indices[1], indices[2], indices[3]), new Vector4(indices[4], indices[5], indices[6], indices[7]) };
+            return lights;
+        }
+
         internal static Dictionary<int, object> PerObjectLights(CullingData data, Bounds bounds, int layer, bool lightmapped, int mainLight, int lightOffset = 0)
         {
             var candidates = s_LightCandidates;
             CollectLightCandidates(data, bounds, layer, lightmapped, candidates);
-            // The main light lights the object unless there is none, its culling mask leaves out
-            // the layer (tests/projects/urp light-order.jsonl) or, the object lightmapped, the
-            // lightmap holds its light. With the default DrawingSettings.mainLightIndex (-1),
-            // Unity 6000.0.71f1 still checks the first directional light (tests/projects/cullindexlists
-            // single.drawDefaultMain, maskAndShadow.draw, dirMasked.defaultMain).
-            int resolvedMain = mainLight;
-            if (resolvedMain < 0 && Compat.CullingIndexListsMeasured && data.Lights.Length > 0 && data.Lights[0].lightType == LightType.Directional)
-                resolvedMain = 0;
-            float mainLit = 0f;
-            if (resolvedMain >= 0 && resolvedMain < data.Lights.Length)
-            {
-                var main = data.Lights[resolvedMain].light;
-                if (main != null && (main.cullingMask & (1 << layer)) != 0 && !(lightmapped && InLightmap(main))) mainLit = 1f;
-            }
+            float mainLit = MainLightWeight(data, layer, lightmapped, mainLight);
             Span<float> indices = stackalloc float[MaxPerObjectLights];
             int count = 0;
             foreach (var candidate in candidates)

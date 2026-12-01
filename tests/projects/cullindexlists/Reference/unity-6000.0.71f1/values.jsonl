@@ -48,6 +48,8 @@
 {"k":"err.tinyCompute","v":"log:Error:FillLightAndReflectionProbeIndices GraphicsBuffer size must be big enough to hold the full light and reflection probe index count. Size was: 4 bytes, size required: 16 bytes (light count: 3, probe count: 1)"}
 {"k":"err.tinyGraphics","v":"log:Error:FillLightAndReflectionProbeIndices GraphicsBuffer size must be big enough to hold the full light and reflection probe index count. Size was: 12 bytes, size required: 16 bytes (light count: 3, probe count: 1)"}
 {"k":"err.exactStride8","v":"ok"}
+{"k":"err.disposedCompute","v":"log:Error:FillLightAndReflectionProbeIndices GraphicsBuffer size must be big enough to hold the full light and reflection probe index count. Size was: 0 bytes, size required: 16 bytes (light count: 3, probe count: 1)"}
+{"k":"err.disposedGraphics","v":"log:Error:FillLightAndReflectionProbeIndices GraphicsBuffer size must be big enough to hold the full light and reflection probe index count. Size was: 0 bytes, size required: 16 bytes (light count: 3, probe count: 1)"}
 {"k":"two.allDropped.lightIndexCount","v":0}
 {"k":"two.allDropped.reflectionProbeIndexCount","v":0}
 {"k":"two.allDropped.totalIndexCount","v":0}
@@ -130,4 +132,28 @@
 {"k":"dirMasked.defaultMain.m1.s0","v":"0,0,0,0"}
 {"k":"dirMasked.explicitMain.m0.s0","v":"0,0,0,0"}
 {"k":"dirMasked.explicitMain.m1.s0","v":"0,0,0,0"}
+{"k":"twoDirShadow.m0.s0","v":"0,1,1,0"}
+{"k":"twoDirShadow.m1.s0","v":"DirShadow,-,-,-"}
+{"k":"twoDirLuma.m0.s0","v":"0,1,1,0"}
+{"k":"twoDirLuma.m1.s0","v":"DirGreen,-,-,-"}
+{"k":"twoDirSun.m0.s0","v":"0,1,0,0"}
+{"k":"twoDirSun.m1.s0","v":"DirSun,-,-,-"}
+{"k":"probeRot.inObb.lightIndexCount","v":0}
+{"k":"probeRot.inObb.reflectionProbeIndexCount","v":0}
+{"k":"probeRot.inObb.totalIndexCount","v":0}
+{"k":"probeRot.inObb.visibleLights","v":0}
+{"k":"probeRot.inObb.visibleProbes","v":1}
+{"k":"probeRot.inObb.namedBuf","v":""}
+{"k":"probeRot.outObbInAabb.lightIndexCount","v":0}
+{"k":"probeRot.outObbInAabb.reflectionProbeIndexCount","v":0}
+{"k":"probeRot.outObbInAabb.totalIndexCount","v":0}
+{"k":"probeRot.outObbInAabb.visibleLights","v":0}
+{"k":"probeRot.outObbInAabb.visibleProbes","v":1}
+{"k":"probeRot.outObbInAabb.namedBuf","v":""}
+{"k":"queuedDraw.lightIndexCount","v":1}
+{"k":"queuedDraw.reflectionProbeIndexCount","v":0}
+{"k":"queuedDraw.totalIndexCount","v":1}
+{"k":"queuedDraw.visibleLights","v":1}
+{"k":"queuedDraw.visibleProbes","v":1}
+{"k":"queuedDraw.namedBuf","v":"L:PtQ"}
 {"k":"complete","v":true}

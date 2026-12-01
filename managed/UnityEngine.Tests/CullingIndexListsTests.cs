@@ -317,6 +317,119 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void DefaultMainLightUsesSunRankAndRotatedProbesQueuedDrawsAndWarningsMatchReference()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var cam = MakeCamera();
+            int lightDataId = Shader.PropertyToID("unity_LightData");
+
+            // 1. Two directional lights: shadowed dimmer unmasked beats unshadowed brighter masked (SunRank)
+            var r0 = MakeRenderer("R0", Vector3.zero, ReflectionProbeUsage.Off);
+            r0.gameObject.layer = 0;
+            var lBright = MakeLight("DirBright", LightType.Directional, Vector3.zero, 0f, 2f);
+            lBright.shadows = LightShadows.None;
+            lBright.cullingMask = 1 << 8;
+            var lShadow = MakeLight("DirShadow", LightType.Directional, Vector3.zero, 0f, 1f);
+            lShadow.shadows = LightShadows.Soft;
+            lShadow.cullingMask = ~0;
+            var cullShadow = Cull(cam);
+            var resShadow = FrameBuilder.PerObjectLights(cullShadow.Data, r0.bounds, 0, false, -1, 0);
+            Assert.Equal(1f, ((Vector4)resShadow[lightDataId]).z);
+            Object.DestroyImmediate(lBright.gameObject);
+            Object.DestroyImmediate(lShadow.gameObject);
+            Culling.EndFrame();
+
+            // 2. Luminance weights (0.3r + 0.59g): Green (1.0 -> 0.59) beats Red (1.965 -> 0.5895)
+            var lRed = MakeLight("DirRed", LightType.Directional, Vector3.zero, 0f, 1.965f);
+            lRed.color = new Color(1f, 0f, 0f);
+            lRed.shadows = LightShadows.None;
+            lRed.cullingMask = 1 << 8;
+            var lGreen = MakeLight("DirGreen", LightType.Directional, Vector3.zero, 0f, 1.0f);
+            lGreen.color = new Color(0f, 1f, 0f);
+            lGreen.shadows = LightShadows.None;
+            lGreen.cullingMask = ~0;
+            var cullLuma = Cull(cam);
+            var resLuma = FrameBuilder.PerObjectLights(cullLuma.Data, r0.bounds, 0, false, -1, 0);
+            Assert.Equal(1f, ((Vector4)resLuma[lightDataId]).z);
+            Object.DestroyImmediate(lRed.gameObject);
+            Object.DestroyImmediate(lGreen.gameObject);
+            Culling.EndFrame();
+
+            // 3. RenderSettings.sun does NOT override brighter unshadowed directional light
+            var prevSun = RenderSettings.sun;
+            var lBright2 = MakeLight("DirBright2", LightType.Directional, Vector3.zero, 0f, 3f);
+            lBright2.shadows = LightShadows.None;
+            lBright2.cullingMask = 1 << 8;
+            var lSun = MakeLight("DirSun", LightType.Directional, Vector3.zero, 0f, 0.5f);
+            lSun.shadows = LightShadows.None;
+            lSun.cullingMask = ~0;
+            RenderSettings.sun = lSun;
+            try
+            {
+                var cullSun = Cull(cam);
+                var resSun = FrameBuilder.PerObjectLights(cullSun.Data, r0.bounds, 0, false, -1, 0);
+                Assert.Equal(0f, ((Vector4)resSun[lightDataId]).z);
+            }
+            finally
+            {
+                RenderSettings.sun = prevSun;
+                Object.DestroyImmediate(lBright2.gameObject);
+                Object.DestroyImmediate(lSun.gameObject);
+                Culling.EndFrame();
+            }
+
+            // 4. Rotated probe uses axis-aligned bounds (ignoring probe rotation)
+            Object.DestroyImmediate(r0.gameObject);
+            var probe = MakeProbe("ProbeRot", Vector3.zero, new Vector3(1f, 4f, 6f), 1);
+            probe.transform.rotation = Quaternion.Euler(0f, 45f, 0f);
+            var rInObb = MakeRenderer("RInObb", new Vector3(2f, 0f, 2f), ReflectionProbeUsage.BlendProbes);
+            rInObb.transform.localScale = Vector3.one * 0.1f;
+            var cullRot = Cull(cam);
+            Assert.Equal(0, cullRot.reflectionProbeIndexCount);
+            Object.DestroyImmediate(rInObb.gameObject);
+            Object.DestroyImmediate(probe.gameObject);
+            Culling.EndFrame();
+
+            // 5. Queued Graphics.DrawMesh contributes to lightIndexCount (0 probes), and light-only access does not build ProbeIndices
+            MakeLight("PtQ", LightType.Point, Vector3.zero, 5f, 1f);
+            MakeProbe("ProbeQ", Vector3.zero, new Vector3(6f, 6f, 6f), 1);
+            Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Material, 0, cam);
+            var cullQ = Cull(cam);
+            Assert.Equal(1, cullQ.lightIndexCount);
+            Assert.False(cullQ.Data.ProbeIndicesBuilt);
+            Assert.Equal(0, cullQ.reflectionProbeIndexCount);
+            Assert.True(cullQ.Data.ProbeIndicesBuilt);
+
+            // 6. Repeated SetLightIndexMap / SetReflectionProbeIndexMap on same CullingResults emits Stubs.Ignored once
+            Stubs.Forget("CullingResults.SetLightIndexMap(repeated)");
+            Stubs.Forget("CullingResults.SetReflectionProbeIndexMap(repeated)");
+            var logger = Debug.unityLogger;
+            var prevHandler = logger.logHandler;
+            var capture = new LogCapture();
+            logger.logHandler = capture;
+            try
+            {
+                var lm = cullQ.GetLightIndexMap(Allocator.Temp);
+                var pm = cullQ.GetReflectionProbeIndexMap(Allocator.Temp);
+                try
+                {
+                    cullQ.SetLightIndexMap(lm);
+                    cullQ.SetLightIndexMap(lm);
+                    cullQ.SetReflectionProbeIndexMap(pm);
+                    cullQ.SetReflectionProbeIndexMap(pm);
+                }
+                finally
+                {
+                    lm.Dispose();
+                    pm.Dispose();
+                }
+            }
+            finally { logger.logHandler = prevHandler; }
+            Assert.Contains(capture.Entries, e => e.Message.Contains("CullingResults.SetLightIndexMap(repeated)"));
+            Assert.Contains(capture.Entries, e => e.Message.Contains("CullingResults.SetReflectionProbeIndexMap(repeated)"));
+        }
+
+        [Fact]
         public void UnmeasuredReleaseKeepsStubsIgnoredAndZeroOffset()
         {
             using var _ = TestRelease.Pin(TestRelease.Unmeasured);
