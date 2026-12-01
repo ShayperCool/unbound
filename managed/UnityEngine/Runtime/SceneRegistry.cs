@@ -401,16 +401,18 @@ namespace Unbound.Runtime
         const HideFlags DetachedRootFlags = HideFlags.HideInHierarchy
             | HideFlags.DontSaveInEditor | HideFlags.DontSaveInBuild;
 
+        internal static bool IsDetachedRootFlags(HideFlags flags) => (flags & DetachedRootFlags) == DetachedRootFlags;
+
         internal static void UpdateRootHideFlags(GameObject go, HideFlags previous, HideFlags current)
         {
             if (go.m_Destroyed || go.m_IsPrefabAsset || go.IsPersistentAsset) return;
-            if ((current & DetachedRootFlags) == DetachedRootFlags)
+            if (IsDetachedRootFlags(current))
             {
                 if (Get(go.m_Scene) == null) return;
                 MoveToScene(go, Detached);
                 Lifecycle.OnSceneOwnershipDetached(go);
             }
-            else if ((previous & DetachedRootFlags) == DetachedRootFlags
+            else if (IsDetachedRootFlags(previous)
                 && s_Detached != null && go.m_Scene == s_Detached.Handle)
             {
                 MoveToScene(go, DefaultCreationScene());
@@ -419,6 +421,7 @@ namespace Unbound.Runtime
 
         internal static void SetSceneRecursive(Transform t, SceneHandle handle)
         {
+            if (t == null) return;
             t.m_GameObject.m_Scene = handle;
             foreach (var child in t.m_Children) SetSceneRecursive(child, handle);
         }
@@ -439,7 +442,7 @@ namespace Unbound.Runtime
                 var roots = scene.Roots.ToArray();
                 foreach (var root in roots)
                 {
-                    if (root.m_Destroyed) continue;
+                    if (root.m_Destroyed || root.m_Transform == null) continue;
                     stack.Push(root.m_Transform);
                     while (stack.Count > 0)
                     {

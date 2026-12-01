@@ -5,7 +5,8 @@ Measures `UnityEditor.Utils.Program`, `UnityEditor.Utils.ProcessOutputStreamRead
 helpers (dialog opt-out decisions and overloads, `DisplayDialogComplex` argument validation,
 `GetAssetPath`, `BuildResourceFile`, `CompileCSharp`, `UnloadUnusedAssets*`, obsolete prefab wrappers,
 `IsHiddenInInspector`, `Internal_CreateGameObjectWithHideFlags`, `NaturalCompareObjectNames`,
-`IsAutoRefreshEnabled`, `ClearDefaultParentObject`, `activePlayModeTint`, internal `DisplayCustomMenu*`),
+`IsAutoRefreshEnabled`, `activePlayModeTint`, `PlayModeTintResolver.activePlayModeTint`,
+internal `DisplayCustomMenu*`), `SceneView.GetDefaultParentObjectIfSet`,
 and `UnityEditor.GameObjectUtility` (`DisplayUpdateChildrenDialogIfNeeded`, `SetDefaultParentForNewObject`)
 against the Unity 6000.0.71f1 Editor in batch mode.
 

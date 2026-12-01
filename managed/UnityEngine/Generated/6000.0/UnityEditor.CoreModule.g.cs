@@ -14579,12 +14579,6 @@ namespace UnityEditor
             [global::Unbound.Stub] public bool TryGatherData(out global::UnityEngine.Analytics.IAnalytic.IData data, out global::System.Exception error) { data = default; error = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PlayModeAnalytics.Analytic.TryGatherData"); return default; }
         }
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class PlayModeTintResolver
-    {
-        public static global::UnityEngine.Color activePlayModeTint { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PlayModeTintResolver.activePlayModeTint"); return default; } }
-        public static event global::System.Action<global::UnityEngine.Color> activePlayModeTintChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PlayModeTintResolver.activePlayModeTintChanged"); } [global::Unbound.Stub] remove { } }
-    }
     unsafe partial class PlayModeView : global::UnityEngine.ISerializationCallbackReceiver
     {
         [global::Unbound.Stub] protected bool m_SwitchingPlayModeViewType;

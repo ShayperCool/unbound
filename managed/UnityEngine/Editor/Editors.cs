@@ -48,7 +48,11 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.Editor.inspectorMode");
                     return;
                 }
-                m_InspectorMode = value;
+                if (m_InspectorMode != value)
+                {
+                    m_InspectorMode = value;
+                    m_SerializedObject = null;
+                }
             }
         }
 

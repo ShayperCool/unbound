@@ -414,9 +414,11 @@ namespace Unbound.Runtime
                     if (Compat.DestroyPhasesMeasured)
                     {
                         CollectOwnBehaviours(go, scripts);
-                        foreach (var child in go.m_Transform.m_Children) CollectOwnBehaviours(child.m_GameObject, scripts);
+                        if (go.m_Transform != null)
+                            foreach (var child in go.m_Transform.m_Children) CollectOwnBehaviours(child.m_GameObject, scripts);
                     }
-                    else CollectScripts(go.m_Transform, scripts);
+                    else if (go.m_Transform != null) CollectScripts(go.m_Transform, scripts);
+                    else CollectOwnBehaviours(go, scripts);
                 }
                 else if (target is Behaviour single && (Compat.DestroyPhasesMeasured || single is MonoBehaviour)) scripts.Add(single);
                 foreach (var behaviour in scripts)
