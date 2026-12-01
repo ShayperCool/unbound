@@ -91,6 +91,8 @@ namespace UnityEditor
         {
             item = null;
             if (string.IsNullOrEmpty(menuPath)) return false;
+            if (!Compat.EditorSnapMenuMeasured)
+                return s_Items.TryGetValue(menuPath, out item);
             if (s_Items.TryGetValue(menuPath, out item) && !item.PendingEmbeddedHotkey) return true;
             string normalized = NormalizeItemPath(menuPath);
             if (string.Equals(normalized, menuPath, StringComparison.Ordinal))
@@ -143,7 +145,8 @@ namespace UnityEditor
         internal static bool TryExecute(string path, out bool result)
         {
             EnsureItems();
-            FlushPendingEmbeddedHotkeys();
+            if (Compat.EditorSnapMenuMeasured)
+                FlushPendingEmbeddedHotkeys();
             result = false;
             if (!TryFindItem(path, out var item) || item.Execute == null) return false;
             if (!Enabled(item)) return true;
@@ -156,9 +159,9 @@ namespace UnityEditor
             MainThreadCheck.Check("AddMenuItem");
             EnsureItems();
             if (string.IsNullOrEmpty(name)) return;
-            bool hasLeafHotkey = FindLeafHotkeyStartIndex(name) < name.Length;
-            bool hasEmbeddedHotkey = string.IsNullOrEmpty(shortcut) && hasLeafHotkey;
-            string key = hasEmbeddedHotkey ? name : NormalizeItemPath(name);
+            bool measured = Compat.EditorSnapMenuMeasured;
+            bool hasEmbeddedHotkey = measured && string.IsNullOrEmpty(shortcut) && FindLeafHotkeyStartIndex(name) < name.Length;
+            string key = !measured ? name : (hasEmbeddedHotkey ? name : NormalizeItemPath(name));
             string hk = !string.IsNullOrEmpty(shortcut) ? shortcut : string.Empty;
             if (s_Items.TryGetValue(key, out var existing))
             {
@@ -203,7 +206,7 @@ namespace UnityEditor
             MainThreadCheck.Check("RemoveMenuItem");
             EnsureItems();
             if (name == null) return;
-            if (!RemoveByPrefix(name))
+            if (!RemoveByPrefix(name) && Compat.EditorSnapMenuMeasured)
             {
                 string normalized = NormalizeItemPath(name);
                 if (!string.Equals(normalized, name, StringComparison.Ordinal)
@@ -495,6 +498,7 @@ namespace UnityEditor
                         Children = new List<Item>(),
                     };
                     items[parentPath] = existing;
+                    current.Children ??= new List<Item>();
                     current.Children.Add(existing);
                 }
                 else if (existing.IsSubmenu)
@@ -654,6 +658,13 @@ namespace UnityEditor
         internal static string NormalizeItemPath(string name)
         {
             if (string.IsNullOrEmpty(name)) return name;
+            if (!Compat.EditorSnapMenuMeasured)
+            {
+                int space = name.LastIndexOf(' ');
+                if (space >= 0 && space + 1 < name.Length && "_%#&".IndexOf(name[space + 1]) >= 0)
+                    return name.Substring(0, space);
+                return name;
+            }
             int start = FindLeafHotkeyStartIndex(name);
             return start < name.Length ? name.Substring(0, start - 1) : name;
         }

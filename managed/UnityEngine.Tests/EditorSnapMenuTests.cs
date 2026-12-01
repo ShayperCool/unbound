@@ -434,6 +434,7 @@ namespace UnityEngine.Tests
                     // Detached helper objects and prefab-asset objects must not dirty scene hierarchy.
                     GameObject detParent = GameObject.CreateDetached("DetParentUnit");
                     GameObject detChild = GameObject.CreateDetached("DetChildUnit");
+                    GameObject detClone = null;
                     try
                     {
                         Assert.Equal(0, TickDelta());
@@ -441,8 +442,14 @@ namespace UnityEngine.Tests
                         detChild.transform.name = "DetChildRenamed";
                         Assert.Equal(0, TickDelta());
                         detChild.transform.SetParent(detParent.transform);
+                        Assert.Same(detParent.transform, detChild.transform.parent);
                         detChild.transform.SetSiblingIndex(0);
                         Assert.Equal(0, TickDelta());
+                        detClone = Object.Instantiate(detChild, detParent.transform);
+                        Assert.Same(detParent.transform, detClone.transform.parent);
+                        Assert.Equal(0, TickDelta());
+                        Object.DestroyImmediate(detClone);
+                        detClone = null;
                         Object.DestroyImmediate(detChild);
                         detChild = null;
                         Object.DestroyImmediate(detParent);
@@ -451,27 +458,36 @@ namespace UnityEngine.Tests
                     }
                     finally
                     {
+                        if (detClone != null) Object.DestroyImmediate(detClone);
                         if (detChild != null) Object.DestroyImmediate(detChild);
                         if (detParent != null) Object.DestroyImmediate(detParent);
                     }
 
-                    GameObject assetParent = new GameObject("AssetParentUnit") { m_IsPrefabAsset = true };
-                    GameObject assetChild = new GameObject("AssetChildUnit") { m_IsPrefabAsset = true };
-                    // Drain creation dirtiness before flagging as prefab assets (simulating imported assets).
-                    Unsupported.TickHierarchyHasChanged();
+                    GameObject assetParent = null, assetChild = null;
+                    capture.Logs.Clear();
                     try
                     {
-                        assetParent.name = "AssetParentRenamed";
-                        assetChild.transform.name = "AssetChildRenamed";
-                        Assert.Equal(0, TickDelta());
-                        assetChild.transform.SetParent(assetParent.transform);
-                        assetChild.transform.SetSiblingIndex(0);
-                        Assert.Equal(0, TickDelta());
-                        Object.DestroyImmediate(assetChild);
-                        assetChild = null;
-                        Object.DestroyImmediate(assetParent);
-                        assetParent = null;
-                        Assert.Equal(0, TickDelta());
+                        using (ScriptedImports.Scope())
+                        {
+                            assetParent = new GameObject("AssetParentUnit");
+                            assetChild = new GameObject("AssetChildUnit");
+                            Assert.True(assetParent.m_IsPrefabAsset);
+                            Assert.True(assetChild.m_IsPrefabAsset);
+                            Assert.Equal(0, TickDelta());
+                            assetParent.name = "AssetParentRenamed";
+                            assetChild.transform.name = "AssetChildRenamed";
+                            Assert.Equal(0, TickDelta());
+                            assetChild.transform.SetParent(assetParent.transform);
+                            Assert.Same(assetParent.transform, assetChild.transform.parent);
+                            Assert.Empty(capture.Logs);
+                            assetChild.transform.SetSiblingIndex(0);
+                            Assert.Equal(0, TickDelta());
+                            Object.DestroyImmediate(assetChild);
+                            assetChild = null;
+                            Object.DestroyImmediate(assetParent);
+                            assetParent = null;
+                            Assert.Equal(0, TickDelta());
+                        }
                     }
                     finally
                     {
@@ -640,11 +656,11 @@ namespace UnityEngine.Tests
                 Menu.RemoveMenuItem("UnitRem2/Sub/Deep/Leaf");
                 Assert.Equal(new[] { "UnitRem2/Mid" }, Menu.GetMenuItems("UnitRem2", true, false).Select(i => i.path).ToArray());
 
-                // Mixed leaf + submenu path preserves both leaf and child in either insertion order,
+                // Mixed leaf + submenu path preserves both leaf and nested descendants in either insertion order,
                 // and reverse-order leaf promotion propagates lower priority to ancestor submenus.
                 Menu.AddMenuItem("UnitMix/Foo", "", false, 10, () => { }, null);
-                Menu.AddMenuItem("UnitMix/Foo/Bar", "", false, 20, () => { }, null);
-                Assert.Equal(new[] { "UnitMix/Foo", "UnitMix/Foo/Bar" }, Menu.GetMenuItems("UnitMix", false, false).Select(i => i.path).ToArray());
+                Menu.AddMenuItem("UnitMix/Foo/Bar/Baz", "", false, 20, () => { }, null);
+                Assert.Equal(new[] { "UnitMix/Foo", "UnitMix/Foo/Bar/Baz" }, Menu.GetMenuItems("UnitMix", false, false).Select(i => i.path).ToArray());
 
                 int revCalls = 0;
                 Menu.AddMenuItem("UnitMix2/Sub/Foo/Bar", "", false, 20, () => { }, null);
@@ -752,6 +768,19 @@ namespace UnityEngine.Tests
 
             Assert.False(Menu.MenuItemExists("Edit/Play"));
             Assert.True(StubHits("UnityEditor.Menu.MenuItemExists") > 0);
+
+            // Unmeasured release families keep exact-key Menu.AddMenuItem/GetChecked/RemoveMenuItem behavior.
+            try
+            {
+                Menu.AddMenuItem("UnitUnm/Cmd _g", "", true, 10, () => { }, null);
+                Assert.True(Menu.GetChecked("UnitUnm/Cmd _g"));
+                Menu.RemoveMenuItem("UnitUnm/Cmd _g");
+                Assert.False(Menu.GetChecked("UnitUnm/Cmd _g"));
+            }
+            finally
+            {
+                Menu.Clear();
+            }
 
             var smi = new ScriptingMenuItem("A/B", 10, true);
             Assert.Null(smi.path);
