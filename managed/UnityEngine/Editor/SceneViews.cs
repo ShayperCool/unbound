@@ -83,7 +83,7 @@ namespace UnityEditor
 
         [SerializeField] bool m_SceneIsLit;
         [SerializeField] bool m_Gizmos;
-        bool m_ShowGrid;
+        [SerializeField] bool m_ShowGrid;
         [SerializeField] bool m_2DMode;
         [SerializeField] internal AnimatedValues.AnimVector3 m_Position;
         [SerializeField] internal AnimatedValues.AnimQuaternion m_Rotation;
@@ -131,13 +131,17 @@ namespace UnityEditor
             }
             EnsureAnimFields();
             m_SceneViewState ??= new SceneViewState();
-            if (EditorSettings.defaultBehaviorMode == EditorBehaviorMode.Mode2D)
+            if (m_2DMode || EditorSettings.defaultBehaviorMode == EditorBehaviorMode.Mode2D)
             {
-                m_2DMode = true;
                 m_LastSceneViewRotation = kDefaultRotation;
                 m_LastSceneViewOrtho = false;
                 m_Rotation.value = Quaternion.identity;
                 m_Ortho.value = true;
+                if (!m_2DMode)
+                {
+                    m_2DMode = true;
+                    m_ModeChanged2D?.Invoke(true);
+                }
             }
         }
 
@@ -289,6 +293,30 @@ namespace UnityEditor
             set => showGrid = value;
         }
 
+        public Quaternion lastSceneViewRotation
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.lastSceneViewRotation");
+                    return default;
+                }
+                if (m_LastSceneViewRotation == new Quaternion(0f, 0f, 0f, 0f))
+                    m_LastSceneViewRotation = Quaternion.identity;
+                return m_LastSceneViewRotation;
+            }
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.lastSceneViewRotation");
+                    return;
+                }
+                m_LastSceneViewRotation = value;
+            }
+        }
+
         public bool in2DMode
         {
             get
@@ -312,7 +340,7 @@ namespace UnityEditor
                 EnsureAnimFields();
                 if (m_2DMode)
                 {
-                    m_LastSceneViewRotation = m_Rotation.value;
+                    m_LastSceneViewRotation = m_Rotation.target;
                     m_LastSceneViewOrtho = m_Ortho.value;
                     m_Rotation.value = Quaternion.identity;
                     m_Ortho.value = true;
@@ -456,7 +484,8 @@ namespace UnityEditor
                 float res;
                 if (!m_Ortho.value)
                 {
-                    res = size / Mathf.Sin(kDefaultPerspectiveFov * 0.5f * Mathf.Deg2Rad);
+                    float fov = m_Ortho.Fade(kDefaultPerspectiveFov, 0f);
+                    res = size / Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad);
                 }
                 else
                 {
@@ -464,6 +493,58 @@ namespace UnityEditor
                     res = size * 2f;
                 }
                 return Mathf.Clamp(res, -k_MaxSceneViewSize, k_MaxSceneViewSize);
+            }
+        }
+
+        internal float targetSize
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.targetSize");
+                    return default;
+                }
+                EnsureAnimFields();
+                return m_Size.target;
+            }
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.targetSize");
+                    return;
+                }
+                EnsureAnimFields();
+                m_Size.target = ValidateSceneSize(value);
+            }
+        }
+
+        internal Quaternion cameraTargetRotation
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraTargetRotation");
+                    return default;
+                }
+                EnsureAnimFields();
+                return m_Rotation.target;
+            }
+        }
+
+        internal Vector3 cameraTargetPosition
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraTargetPosition");
+                    return default;
+                }
+                EnsureAnimFields();
+                return m_Position.target + m_Rotation.target * new Vector3(0f, 0f, -cameraDistance);
             }
         }
 
@@ -716,12 +797,14 @@ namespace UnityEditor
 
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Game", useTypeNameAsIconName = true)] internal partial class GameView : PlayModeView
     {
+        const int kSizeGroupCount = 10;
+
         enum SizeGroupKey
         {
             Standalone = 0,
-            iOS = 1,
-            Android = 2,
-            HMD = 3,
+            iOS = 2,
+            Android = 3,
+            HMD = 9,
         }
 
         public GameView()
@@ -742,7 +825,7 @@ namespace UnityEditor
             titleContent = GetLocalizedTitleContent();
         }
         internal bool m_Gizmos;
-        Dictionary<SizeGroupKey, bool> m_LowResolutionByGroup;
+        [SerializeField] bool[] m_LowResolutionForAspectRatios = Array.Empty<bool>();
         internal bool drawGizmos { get => m_Gizmos; set { m_Gizmos = value; UnityEngine.Gizmos.GameViewEnabled = value; } }
 
         static SizeGroupKey CurrentSizeGroup()
@@ -757,8 +840,14 @@ namespace UnityEditor
             };
         }
 
-        static bool DefaultLowResolutionForGroup(SizeGroupKey group) =>
-            group == SizeGroupKey.Standalone && GUIUtility.pixelsPerPoint <= 1f;
+        void EnsureLowResolutionForAspectRatios()
+        {
+            if (m_LowResolutionForAspectRatios != null && m_LowResolutionForAspectRatios.Length == kSizeGroupCount)
+                return;
+            m_LowResolutionForAspectRatios = new bool[kSizeGroupCount];
+            bool standaloneDefault = GUIUtility.pixelsPerPoint <= 1f;
+            m_LowResolutionForAspectRatios[(int)SizeGroupKey.Standalone] = standaloneDefault;
+        }
 
         public bool forceLowResolutionAspectRatios
         {
@@ -782,14 +871,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.GameView.lowResolutionForAspectRatios");
                     return default;
                 }
-                var group = CurrentSizeGroup();
-                m_LowResolutionByGroup ??= new Dictionary<SizeGroupKey, bool>();
-                if (!m_LowResolutionByGroup.TryGetValue(group, out bool saved))
-                {
-                    saved = DefaultLowResolutionForGroup(group);
-                    m_LowResolutionByGroup[group] = saved;
-                }
-                return saved;
+                EnsureLowResolutionForAspectRatios();
+                return m_LowResolutionForAspectRatios[(int)CurrentSizeGroup()];
             }
             set
             {
@@ -798,7 +881,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.GameView.lowResolutionForAspectRatios");
                     return;
                 }
-                (m_LowResolutionByGroup ??= new Dictionary<SizeGroupKey, bool>())[CurrentSizeGroup()] = value;
+                EnsureLowResolutionForAspectRatios();
+                m_LowResolutionForAspectRatios[(int)CurrentSizeGroup()] = value;
             }
         }
     }
