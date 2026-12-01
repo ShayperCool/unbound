@@ -4,6 +4,15 @@ using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine.Rendering;
 
+namespace UnityEngine.Rendering
+{
+    public enum BlendShapeBufferLayout
+    {
+        PerShape = 0,
+        PerVertex = 1,
+    }
+}
+
 namespace UnityEngine
 {
     [Serializable]
@@ -62,6 +71,7 @@ namespace UnityEngine
                 Stubs.NotImplemented("UnityEngine.Mesh.GetBlendShapeBuffer");
                 return default;
             }
+            MainThreadCheck.Check("SupportsComputeShaders");
             if (!SystemInfo.supportsComputeShaders)
             {
                 Debug.LogError("Only possible to access Blend Shape buffer on platforms that supports compute shaders.");
@@ -71,21 +81,8 @@ namespace UnityEngine
         }
 
         [Unbound.ImplementedIn(Compat.BlendShapeBuffersFamily)]
-        public GraphicsBuffer GetBlendShapeBuffer()
-        {
-            if (this == null) throw new NullReferenceException();
-            if (!Compat.BlendShapeBuffersMeasured)
-            {
-                Stubs.NotImplemented("UnityEngine.Mesh.GetBlendShapeBuffer");
-                return default;
-            }
-            if (!SystemInfo.supportsComputeShaders)
-            {
-                Debug.LogError("Only possible to access Blend Shape buffer on platforms that supports compute shaders.");
-                return null;
-            }
-            return GetBlendShapeBufferImpl((int)BlendShapeBufferLayout.PerShape);
-        }
+        public GraphicsBuffer GetBlendShapeBuffer() =>
+            GetBlendShapeBuffer(BlendShapeBufferLayout.PerShape);
 
         [Unbound.ImplementedIn(Compat.BlendShapeBuffersFamily)]
         public BlendShapeBufferRange GetBlendShapeBufferRange(int blendShapeIndex)
@@ -95,7 +92,7 @@ namespace UnityEngine
                 Stubs.NotImplemented("UnityEngine.Mesh.GetBlendShapeBufferRange");
                 return default;
             }
-            MainThreadCheck.Check("GetBlendShapeChannelCount");
+            MainThreadCheck.Check("get_blendShapeCount");
             EnsureModelLoaded();
             ThrowIfDestroyed();
             if (blendShapeIndex < 0 || blendShapeIndex >= m_BlendShapes.Count)
@@ -121,17 +118,17 @@ namespace UnityEngine
             ThrowIfDestroyed();
             EnsurePackedBlendShapes();
             if (m_BlendShapes.Count == 0 || m_PackedPerShapeCount == 0)
-                throw new ArgumentException($"Blend shape buffer for Mesh '{name}' is null");
+                throw new ArgumentException($"Can not access blend shape buffer on {name}");
 
             int slot = layout == (int)BlendShapeBufferLayout.PerVertex ? 1 : 0;
             if (layout != (int)BlendShapeBufferLayout.PerShape && layout != (int)BlendShapeBufferLayout.PerVertex)
-                Log.Engine(LogType.Error, $"Unknown BlendShapeBufferLayout ({layout}) in GetBlendShapeBuffer", this);
+                Debug.LogAssertion("Invalid blend shape layout");
 
             m_BlendShapeBuffers ??= new BlendShapeBufferSlot[2];
             var buffer = m_BlendShapeBuffers[slot] ??= new BlendShapeBufferSlot();
             if (buffer.Dirty)
             {
-                var target = GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.Raw;
+                const GraphicsBuffer.Target target = GraphicsBuffer.Target.Structured;
                 if (slot == 0)
                 {
                     int words = checked(m_PackedPerShapeCount * BlendShapeVertexWords);
@@ -290,7 +287,7 @@ namespace UnityEngine
             foreach (var buffer in m_BlendShapeBuffers)
             {
                 if (buffer == null) continue;
-                buffer.Storage?.InvalidateMeshBuffer();
+                buffer.Storage?.AbandonMeshOwner();
                 buffer.Storage = null;
                 buffer.Dirty = true;
             }

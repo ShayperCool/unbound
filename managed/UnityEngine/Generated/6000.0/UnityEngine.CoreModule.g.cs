@@ -424,13 +424,6 @@ namespace UnityEngine
         public bool hasNormals { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.BlendShape.hasNormals"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.BlendShape.hasNormals"); } }
         public bool hasTangents { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.BlendShape.hasTangents"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.BlendShape.hasTangents"); } }
     }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe partial struct BlendShapeBufferRange
-    {
-        public uint startIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.BlendShapeBufferRange.startIndex"); return default; } [global::Unbound.Stub] internal set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.BlendShapeBufferRange.startIndex"); } }
-        public uint endIndex { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.BlendShapeBufferRange.endIndex"); return default; } [global::Unbound.Stub] internal set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.BlendShapeBufferRange.endIndex"); } }
-    }
     [global::Unbound.Stub]
     internal unsafe partial class BootConfigData
     {
@@ -1135,9 +1128,6 @@ namespace UnityEngine
         [global::Unbound.Stub] public global::System.IntPtr GetNativeIndexBufferPtr() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.GetNativeIndexBufferPtr"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Rendering.VertexAttribute GetUVChannel(int uvIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.GetUVChannel"); return default; }
         [global::Unbound.Stub] internal static int DefaultDimensionForChannel(global::UnityEngine.Rendering.VertexAttribute channel) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.DefaultDimensionForChannel"); return default; }
-        [global::Unbound.Stub] public global::UnityEngine.GraphicsBuffer GetBlendShapeBuffer(global::UnityEngine.Rendering.BlendShapeBufferLayout layout) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.GetBlendShapeBuffer"); return default; }
-        [global::Unbound.Stub] public global::UnityEngine.GraphicsBuffer GetBlendShapeBuffer() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.GetBlendShapeBuffer"); return default; }
-        [global::Unbound.Stub] public global::UnityEngine.BlendShapeBufferRange GetBlendShapeBufferRange(int blendShapeIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.GetBlendShapeBufferRange"); return default; }
         [global::Unbound.Stub] public void GetTriangles(global::System.Collections.Generic.List<ushort> triangles, int submesh, bool applyBaseVertex = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.GetTriangles"); }
         [global::Unbound.Stub] public void GetIndices(global::System.Collections.Generic.List<ushort> indices, int submesh, bool applyBaseVertex = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.GetIndices"); }
         [global::Unbound.Stub] public void SetTriangles(ushort[] triangles, int trianglesStart, int trianglesLength, int submesh, bool calculateBounds = true, int baseVertex = 0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Mesh.SetTriangles"); }
@@ -3135,11 +3125,6 @@ namespace UnityEngine.Rendering
         {
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.Rendering.BatchRendererGroup batchRendererGroup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.BatchRendererGroup.BindingsMarshaller.ConvertToNative"); return default; }
         }
-    }
-    public enum BlendShapeBufferLayout
-    {
-        PerShape = 0,
-        PerVertex = 1,
     }
     [global::Unbound.Stub]
     internal unsafe static partial class CameraEventUtils

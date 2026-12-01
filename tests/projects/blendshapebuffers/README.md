@@ -21,14 +21,16 @@ Measures `Mesh.GetBlendShapeBuffer(BlendShapeBufferLayout)`, `Mesh.GetBlendShape
 - `GetBlendShapeBufferRange`: compares `startIndex`, `endIndex`, and out-of-range error logs across
   empty, zero-delta, single-frame, and multi-frame meshes.
 - `PlayerSettings.legacyClampBlendShapeWeights`: compares `GetBlendShapeWeight` and baked vertices
-  at `-50`, `50`, and `150` with clamping off vs on (control: clamping changes baked vertices at
-  `-50` and `150` while leaving `50` unchanged).
+  at `-50`, `50`, `150`, and `250` across a `100`-weight shape, a two-frame (`25`/`100`) shape, and
+  an `Over100` (`200`-weight) shape with clamping off vs on (control: clamping changes baked
+  vertices at `-50` and above full frame weight while keeping `w=150` on the `200`-weight shape at
+  normalized scale `0.75` and clamping `w=250` to `1.0`).
 
 ## Usage
 
 ```bash
-python3 tests/projects/blendshapebuffers/run.py record --release 6000.0.71f1 --label run-a
-python3 tests/projects/blendshapebuffers/run.py record --release 6000.0.71f1 --label run-b
-python3 tests/projects/blendshapebuffers/run.py publish --release 6000.0.71f1 run-a run-b
-python3 tests/projects/blendshapebuffers/run.py gate --release 6000.0.71f1
+python3 tests/projects/blendshapebuffers/run.py record --label run-a
+python3 tests/projects/blendshapebuffers/run.py record --label run-b
+python3 tests/projects/blendshapebuffers/run.py publish run-a run-b
+python3 tests/projects/blendshapebuffers/run.py gate
 ```

@@ -49,6 +49,9 @@ namespace UnityEngine.Tests
             m.AddBlendShapeFrame("A", 100f,
                 new[] { Vector3.zero, new Vector3(2f, 0f, 0f), Vector3.zero },
                 null, null);
+            m.AddBlendShapeFrame("Over100", 200f,
+                new[] { Vector3.zero, Vector3.zero, new Vector3(0f, 0f, 2f) },
+                null, null);
             return m;
         }
 
@@ -77,26 +80,31 @@ namespace UnityEngine.Tests
                 smr.BakeMesh(bHighOff);
                 Assert.True(Mathf.Abs(bHighOff.vertices[1].x - 4f) < 1e-4f); // 1 + 2 * 1.5 = 4
 
-                // Control: enabling legacyClampBlendShapeWeights clamps -50 -> 0 and 150 -> 100.
+                // Control: enabling legacyClampBlendShapeWeights clamps negative weights to 0 and normalized
+                // frame scales to [0, 1] (so an Over100 frame at 200 reaches 0.75 at w=150 and clamps to 1.0 at w=250).
                 PlayerSettings.legacyClampBlendShapeWeights = true;
                 Assert.True(PlayerSettings.legacyClampBlendShapeWeights);
 
                 smr.SetBlendShapeWeight(0, -50f);
+                smr.SetBlendShapeWeight(1, 150f);
                 Assert.Equal(-50f, smr.GetBlendShapeWeight(0));
                 var bNegOn = new Mesh();
                 smr.BakeMesh(bNegOn);
                 Assert.True(Mathf.Abs(bNegOn.vertices[1].x - 1f) < 1e-4f); // clamped to 0
+                Assert.True(Mathf.Abs(bNegOn.vertices[2].z - 1.5f) < 1e-4f); // 150 / 200 = 0.75 -> 1.5
 
                 smr.SetBlendShapeWeight(0, 50f);
+                smr.SetBlendShapeWeight(1, 250f);
                 var bMidOn = new Mesh();
                 smr.BakeMesh(bMidOn);
                 Assert.True(Mathf.Abs(bMidOn.vertices[1].x - 2f) < 1e-4f); // unchanged at 50
+                Assert.True(Mathf.Abs(bMidOn.vertices[2].z - 2f) < 1e-4f); // min(250/200, 1) = 1.0 -> 2.0
 
                 smr.SetBlendShapeWeight(0, 150f);
                 Assert.Equal(150f, smr.GetBlendShapeWeight(0));
                 var bHighOn = new Mesh();
                 smr.BakeMesh(bHighOn);
-                Assert.True(Mathf.Abs(bHighOn.vertices[1].x - 3f) < 1e-4f); // clamped to 100
+                Assert.True(Mathf.Abs(bHighOn.vertices[1].x - 3f) < 1e-4f); // clamped to 1.0 -> 1 + 2 = 3
 
                 Object.DestroyImmediate(bNegOff);
                 Object.DestroyImmediate(bHighOff);
@@ -135,13 +143,15 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Lines, l => l.Contains("Incorrect index used to get blend shape buffer range"));
 
                 capture.Lines.Clear();
-                BlendShapeBufferRange badHigh = mesh.GetBlendShapeBufferRange(1);
+                BlendShapeBufferRange badHigh = mesh.GetBlendShapeBufferRange(2);
                 Assert.Equal(0u, badHigh.startIndex);
                 Assert.Equal(0u, badHigh.endIndex);
                 Assert.Contains(capture.Lines, l => l.Contains("Incorrect index used to get blend shape buffer range"));
 
                 var wBuf = Assert.IsType<UnityException>(RunOnWorker(() => mesh.GetBlendShapeBuffer(BlendShapeBufferLayout.PerShape)));
-                Assert.Contains("GetBlendShapeBufferImpl can only be called from the main thread.", wBuf.Message);
+                Assert.Contains("SupportsComputeShaders can only be called from the main thread.", wBuf.Message);
+                var wRange = Assert.IsType<UnityException>(RunOnWorker(() => mesh.GetBlendShapeBufferRange(0)));
+                Assert.Contains("get_blendShapeCount can only be called from the main thread.", wRange.Message);
             }
             finally
             {
