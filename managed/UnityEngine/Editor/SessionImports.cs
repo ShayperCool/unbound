@@ -30,10 +30,6 @@ namespace UnityEditor
         static int s_Depth;
         static bool s_BytesChanged;
 
-        /// <summary>Records that a write changed file bytes on disk so deferred Transform dirtying
-        /// flushes when the write scope finishes (matches Unity 6000.0.71f1, tests/projects/prefabdirtyapi).</summary>
-        internal static void NoteBytesChanged() => s_BytesChanged = true;
-
         sealed class Scope : IDisposable
         {
             internal static readonly Scope Instance = new Scope();
@@ -73,9 +69,10 @@ namespace UnityEditor
 
         static bool Reported => s_Muted == 0 && !EditorInitialization.DomainLoading;
 
-        internal static void Imported(string path)
+        internal static void Imported(string path, bool bytesChanged = false)
         {
             if (!Reported || string.IsNullOrEmpty(path) || IsScript(path)) return;
+            if (bytesChanged) s_BytesChanged = true;
             if (s_ImportedSet.Add(path)) s_Imported.Add(path);
             Ended();
         }
@@ -89,11 +86,11 @@ namespace UnityEditor
 
         /// <summary>A file of the project written (a .meta for its asset): its asset imported.
         /// Only assets (Assets/, Packages/) are reported.</summary>
-        internal static void ImportedFile(string file)
+        internal static void ImportedFile(string file, bool bytesChanged = false)
         {
             var path = ProjectImports.AssetPathOf(file);
             if (path != null && (path.StartsWith("Assets/", StringComparison.Ordinal) || path.StartsWith("Packages/", StringComparison.Ordinal)))
-                Imported(path);
+                Imported(path, bytesChanged);
         }
 
         internal static void Deleted(string path)

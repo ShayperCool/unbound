@@ -919,6 +919,13 @@ namespace UnityEditor
             s_DirtyCounts.Remove(target.GetInstanceID());
         }
 
+        /// <summary>Removes a destroyed object's instance ID from dirty tracking so dead IDs do not accumulate.</summary>
+        internal static void ForgetDestroyed(int instanceID)
+        {
+            s_Dirty.Remove(instanceID);
+            s_DirtyCounts.Remove(instanceID);
+        }
+
         /// <summary>Makes an object clean again with the dirty count it had (changes the Editor
         /// makes without dirtying the object).</summary>
         internal static void RestoreClean(Object target, int dirtyCount) => RestoreDirtyState(target, false, dirtyCount);

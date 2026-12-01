@@ -60,21 +60,35 @@ namespace UnityEngine
         public Vector2 anchoredPosition
         {
             get { MainThreadCheck.Check("get_anchoredPosition"); return m_AnchoredPosition; }
-            set { MainThreadCheck.Check("set_anchoredPosition"); if (m_AnchoredPosition != value) { m_AnchoredPosition = value; MarkChanged(layoutChanged: true, deferDirty: false); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
+            set
+            {
+                MainThreadCheck.Check("set_anchoredPosition");
+                if (m_AnchoredPosition != value)
+                {
+                    m_AnchoredPosition = value;
+                    MarkChanged(layoutChanged: true, deferDirty: false);
+                    // Unity 6000.0.71f1 increments RectTransform's dirty count twice on anchoredPosition
+                    // changes (measured: tests/projects/prefabdirtyapi rect.anchoredPosition, offsetMin,
+                    // offsetMax, setInsetAndSizeFromParentEdge, anchoredPosition3D.xy).
+                    UnityEditor.EditorUtility.MarkObjectDirty(this);
+                    UnityEditor.EditorUtility.MarkObjectDirty(this);
+                }
+            }
         }
 
         public Vector3 anchoredPosition3D
         {
-            get => new Vector3(m_AnchoredPosition.x, m_AnchoredPosition.y, m_LocalPosition.z);
+            get
+            {
+                Vector2 pos2 = anchoredPosition;
+                return new Vector3(pos2.x, pos2.y, localPosition.z);
+            }
             set
             {
-                var position = new Vector2(value.x, value.y);
-                bool layoutChanged = !position.Equals(m_AnchoredPosition);
-                bool zChanged = m_LocalPosition.z != value.z;
-                m_AnchoredPosition = position;
-                m_LocalPosition.z = value.z;
-                MarkChanged(layoutChanged, deferDirty: false);
-                if (layoutChanged || zChanged) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                anchoredPosition = new Vector2(value.x, value.y);
+                Vector3 pos3 = localPosition;
+                pos3.z = value.z;
+                localPosition = pos3;
             }
         }
 
@@ -92,29 +106,23 @@ namespace UnityEngine
 
         public Vector2 offsetMin
         {
-            get => m_AnchoredPosition - Vector2.Scale(m_SizeDelta, m_Pivot);
+            get => anchoredPosition - Vector2.Scale(sizeDelta, pivot);
             set
             {
-                var offset = value - (m_AnchoredPosition - Vector2.Scale(m_SizeDelta, m_Pivot));
-                bool changed = !offset.Equals(Vector2.zero);
-                m_SizeDelta -= offset;
-                m_AnchoredPosition += Vector2.Scale(offset, Vector2.one - m_Pivot);
-                DimensionsChanged(changed);
-                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Vector2 offset = value - (anchoredPosition - Vector2.Scale(sizeDelta, pivot));
+                sizeDelta -= offset;
+                anchoredPosition += Vector2.Scale(offset, Vector2.one - pivot);
             }
         }
 
         public Vector2 offsetMax
         {
-            get => m_AnchoredPosition + Vector2.Scale(m_SizeDelta, Vector2.one - m_Pivot);
+            get => anchoredPosition + Vector2.Scale(sizeDelta, Vector2.one - pivot);
             set
             {
-                var offset = value - (m_AnchoredPosition + Vector2.Scale(m_SizeDelta, Vector2.one - m_Pivot));
-                bool changed = !offset.Equals(Vector2.zero);
-                m_SizeDelta += offset;
-                m_AnchoredPosition += Vector2.Scale(offset, m_Pivot);
-                DimensionsChanged(changed);
-                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
+                Vector2 offset = value - (anchoredPosition + Vector2.Scale(sizeDelta, Vector2.one - pivot));
+                sizeDelta += offset;
+                anchoredPosition += Vector2.Scale(offset, pivot);
             }
         }
 
@@ -154,9 +162,10 @@ namespace UnityEngine
             var reference = AnchorReference();
             var position = new Vector2(value.x - reference.x, value.y - reference.y);
             bool layoutChanged = !position.Equals(m_AnchoredPosition);
+            bool zChanged = m_LocalPosition.z != value.z;
             m_AnchoredPosition = position;
             m_LocalPosition = value;
-            MarkChanged(layoutChanged);
+            MarkChanged(layoutChanged, deferDirty: layoutChanged || zChanged);
         }
 
         public void ForceUpdateRectTransforms() => EnsureWorld();
@@ -192,21 +201,18 @@ namespace UnityEngine
             int axis = edge == Edge.Top || edge == Edge.Bottom ? 1 : 0;
             bool end = edge == Edge.Top || edge == Edge.Right;
             float anchorValue = end ? 1f : 0f;
-            var min = m_AnchorMin;
-            var max = m_AnchorMax;
-            min[axis] = anchorValue;
-            max[axis] = anchorValue;
-            var sd = m_SizeDelta;
-            sd[axis] = size;
-            var pos = m_AnchoredPosition;
-            pos[axis] = end ? -inset - size * (1f - m_Pivot[axis]) : inset + size * m_Pivot[axis];
-            bool layoutChanged = !m_AnchorMin.Equals(min) || !m_AnchorMax.Equals(max)
-                || !m_SizeDelta.Equals(sd) || !m_AnchoredPosition.Equals(pos);
-            m_AnchorMin = min;
-            m_AnchorMax = max;
-            m_SizeDelta = sd;
-            m_AnchoredPosition = pos;
-            DimensionsChanged(layoutChanged);
+            Vector2 anchor = anchorMin;
+            anchor[axis] = anchorValue;
+            anchorMin = anchor;
+            anchor = anchorMax;
+            anchor[axis] = anchorValue;
+            anchorMax = anchor;
+            Vector2 sizeD = sizeDelta;
+            sizeD[axis] = size;
+            sizeDelta = sizeD;
+            Vector2 positionCopy = anchoredPosition;
+            positionCopy[axis] = end ? -inset - size * (1f - pivot[axis]) : inset + size * pivot[axis];
+            anchoredPosition = positionCopy;
         }
 
         public void SetSizeWithCurrentAnchors(Axis axis, float size)

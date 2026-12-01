@@ -367,9 +367,8 @@ namespace UnityEngine
             get { MainThreadCheck.Check("get_mass"); return m_Mass; }
             set
             { MainThreadCheck.Check("set_mass");
-                float clamped = Mathf.Max(1e-7f, value);
-                bool changed = m_Mass != clamped;
-                m_Mass = clamped;
+                bool changed = m_Mass != value;
+                m_Mass = Mathf.Max(1e-7f, value);
                 m_MassDirty = true;
                 if (m_Registered) W.MarkBodyDirty(this);
                 if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);

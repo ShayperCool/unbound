@@ -134,28 +134,32 @@ namespace Unbound.Runtime
             rect.m_DrivenProperties = DrivenTransformProperties.All;
             // The hierarchy below is marked changed only when a driven value changes: marking it
             // every frame re-ran every child rect's change test (most of an idle UI frame).
-            var before = (rect.m_AnchorMin, rect.m_AnchorMax, rect.m_Pivot, rect.m_SizeDelta, rect.m_LocalRotation, rect.m_LocalScale, rect.m_LocalPosition, rect.m_AnchoredPosition);
-            rect.anchorMin = Vector2.zero;
-            rect.anchorMax = Vector2.zero;
-            rect.pivot = new Vector2(0.5f, 0.5f);
-            rect.sizeDelta = size;
-            if (camera == null)
+            // Driven root-canvas layout updates must not dirty the RectTransform or queue deferred dirtying.
+            using (PrefabRecordTiming.QuietScope.Begin())
             {
-                SetWorldPose(rect, new Vector3(pixels.x + pixels.width / 2f, pixels.y + pixels.height / 2f, 0f),
-                    Quaternion.identity, scale);
+                var before = (rect.m_AnchorMin, rect.m_AnchorMax, rect.m_Pivot, rect.m_SizeDelta, rect.m_LocalRotation, rect.m_LocalScale, rect.m_LocalPosition, rect.m_AnchoredPosition);
+                rect.anchorMin = Vector2.zero;
+                rect.anchorMax = Vector2.zero;
+                rect.pivot = new Vector2(0.5f, 0.5f);
+                rect.sizeDelta = size;
+                if (camera == null)
+                {
+                    SetWorldPose(rect, new Vector3(pixels.x + pixels.width / 2f, pixels.y + pixels.height / 2f, 0f),
+                        Quaternion.identity, scale);
+                }
+                else
+                {
+                    var ct = camera.transform;
+                    float distance = canvas.m_PlaneDistance;
+                    float height = camera.orthographic
+                        ? camera.orthographicSize * 2f
+                        : 2f * distance * Mathf.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+                    float unit = height / size.y;
+                    SetWorldPose(rect, ct.position + ct.forward * distance, ct.rotation, unit);
+                }
+                var after = (rect.m_AnchorMin, rect.m_AnchorMax, rect.m_Pivot, rect.m_SizeDelta, rect.m_LocalRotation, rect.m_LocalScale, rect.m_LocalPosition, rect.m_AnchoredPosition);
+                if (!before.Equals(after)) rect.MarkChanged(layoutChanged: true, deferDirty: false);
             }
-            else
-            {
-                var ct = camera.transform;
-                float distance = canvas.m_PlaneDistance;
-                float height = camera.orthographic
-                    ? camera.orthographicSize * 2f
-                    : 2f * distance * Mathf.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
-                float unit = height / size.y;
-                SetWorldPose(rect, ct.position + ct.forward * distance, ct.rotation, unit);
-            }
-            var after = (rect.m_AnchorMin, rect.m_AnchorMax, rect.m_Pivot, rect.m_SizeDelta, rect.m_LocalRotation, rect.m_LocalScale, rect.m_LocalPosition, rect.m_AnchoredPosition);
-            if (!before.Equals(after)) rect.MarkChanged(layoutChanged: true);
             // A root update also releases the driver of canvases which have become nested.
             foreach (var nested in s_Canvases.ToArray())
                 if (nested != canvas && nested.rootCanvas == canvas) ReleaseNestedDriver(nested);

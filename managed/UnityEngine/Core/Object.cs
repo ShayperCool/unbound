@@ -502,6 +502,8 @@ namespace UnityEngine
         {
             if (m_Destroyed) return;
             m_Destroyed = true;
+            if (this is Transform tr) tr.ClearPendingDirty();
+            UnityEditor.EditorUtility.ForgetDestroyed(m_InstanceID);
             if (this is Texture) Texture.s_DestroyedEpoch++;
             var unloading = IsPersistentAsset && AssetDatabaseRuntime.IsUnloading(this);
             if (IsPersistentAsset) AssetDatabaseRuntime.OnAssetDestroyed(this);

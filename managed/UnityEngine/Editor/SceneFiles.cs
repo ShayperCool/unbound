@@ -72,9 +72,8 @@ namespace Unbound.Runtime
                 File.WriteAllText(temporary, text);
                 File.Move(temporary, file, overwrite: true);
                 UnityEditor.ProjectImports.Wrote(file);
-                if (bytesChanged) UnityEditor.SessionImports.NoteBytesChanged();
-                // The Editor imports what it saves.
-                UnityEditor.SessionImports.ImportedFile(file);
+                // The Editor imports what it saves (and flushes deferred Transform dirtying when bytes changed).
+                UnityEditor.SessionImports.ImportedFile(file, bytesChanged);
             }
             catch
             {

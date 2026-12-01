@@ -186,7 +186,8 @@ namespace Unbound.Runtime
             go.m_Components[0] = rect;
             go.m_Transform = rect;
             old.MarkDestroyed();
-            rect.MarkChanged();
+            rect.InitializePoseSnapshot();
+            rect.MarkChanged(deferDirty: false);
             return rect;
         }
 
@@ -422,6 +423,12 @@ namespace Unbound.Runtime
             t.RecordHierarchyParentChange(oldParent, parent);
             if (worldPositionStays) t.KeepWorldPose(worldPosition, worldRotation, worldScale, parent);
             else t.MarkChanged();
+            if (!ReferenceEquals(oldParent, parent))
+            {
+                UnityEditor.EditorUtility.MarkObjectDirty(t);
+                if (oldParent != null) UnityEditor.EditorUtility.MarkObjectDirty(oldParent);
+                if (parent != null) UnityEditor.EditorUtility.MarkObjectDirty(parent);
+            }
             // At its kept world pose, before its messages, its 2D bodies and colliders go to the new
             // scene's physics scene (the 3D ones move at the next physics access).
             if (sceneChanged) Unbound.Runtime.Physics2DWorld.SceneMembershipChanged();
