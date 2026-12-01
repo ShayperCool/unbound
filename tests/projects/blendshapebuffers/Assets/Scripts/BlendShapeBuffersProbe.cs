@@ -117,6 +117,10 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
         m.AddBlendShapeFrame("ZeroOnly", 100f,
             new[] { Vector3.zero, Vector3.zero, Vector3.zero, Vector3.zero },
             null, null);
+        // Shape 3 ("Over100"): 1 frame at weight 200 (distinguishes [0, 100] vs [0, lastFrameWeight] clamping).
+        m.AddBlendShapeFrame("Over100", 200f,
+            new[] { Vector3.zero, Vector3.zero, new Vector3(0f, 0f, 2f), Vector3.zero },
+            null, null);
         return m;
     }
 
@@ -155,8 +159,8 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
             Record("shaped.distinctWrappers", !ReferenceEquals(defBuf, psBuf));
             Record("shaped.perVertexDifferentPtr", psBuf.GetNativeBufferPtr() != pvBuf.GetNativeBufferPtr());
         }
-        // Check ranges for indices -1, 0, 1, 2, 3, 4 (note: 3 shapes, 4 total frames!)
-        for (int idx = -1; idx <= 4; idx++)
+        // Check ranges for indices -1..5 (4 shapes, 5 total frames)
+        for (int idx = -1; idx <= 5; idx++)
         {
             int captured = idx;
             ProbeCall($"shaped.range.{idx}", () =>
@@ -224,20 +228,26 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
             foreach (bool clamp in new[] { false, true })
             {
                 PlayerSettings.legacyClampBlendShapeWeights = clamp;
+                // Wait one frame for the updated PlayerSettings clamp setting to take effect.
+                yield return null;
                 string tag = clamp ? "clamp.on" : "clamp.off";
                 Record(tag + ".prop", PlayerSettings.legacyClampBlendShapeWeights);
-                foreach (float w in new[] { -50f, 50f, 150f })
+                foreach (float w in new[] { -50f, 50f, 150f, 250f })
                 {
+                    string ws = ((int)w).ToString(CultureInfo.InvariantCulture);
                     smr.SetBlendShapeWeight(0, w);
                     smr.SetBlendShapeWeight(1, w);
-                    Record($"{tag}.w{w}.get0", smr.GetBlendShapeWeight(0));
-                    Record($"{tag}.w{w}.get1", smr.GetBlendShapeWeight(1));
+                    smr.SetBlendShapeWeight(3, w);
+                    Record($"{tag}.w{ws}.get0", smr.GetBlendShapeWeight(0));
+                    Record($"{tag}.w{ws}.get1", smr.GetBlendShapeWeight(1));
+                    Record($"{tag}.w{ws}.get3", smr.GetBlendShapeWeight(3));
                     var baked = new Mesh();
                     smr.BakeMesh(baked);
                     var bv = baked.vertices;
-                    Record($"{tag}.w{w}.v0x", bv[0].x);
-                    Record($"{tag}.w{w}.v1x", bv[1].x);
-                    Record($"{tag}.w{w}.v3y", bv[3].y);
+                    Record($"{tag}.w{ws}.v0x", bv[0].x);
+                    Record($"{tag}.w{ws}.v1x", bv[1].x);
+                    Record($"{tag}.w{ws}.v2z", bv[2].z);
+                    Record($"{tag}.w{ws}.v3y", bv[3].y);
                     DestroyImmediate(baked);
                 }
             }
@@ -255,6 +265,7 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
         DestroyImmediate(nonRead);
 
         Application.logMessageReceived -= OnLog;
+        Record("complete", true);
         File.WriteAllText(Path.Combine(outDir, "values.jsonl"), m_Out.ToString());
 #if UNITY_EDITOR
         EditorApplication.Exit(0);

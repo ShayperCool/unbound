@@ -1,0 +1,140 @@
+{"k":"empty.default.ex","v":"ArgumentException: Can not access blend shape buffer on EmptyMesh"}
+{"k":"empty.default.logs","v":""}
+{"k":"empty.perShape.ex","v":"ArgumentException: Can not access blend shape buffer on EmptyMesh"}
+{"k":"empty.perShape.logs","v":""}
+{"k":"empty.perVertex.ex","v":"ArgumentException: Can not access blend shape buffer on EmptyMesh"}
+{"k":"empty.perVertex.logs","v":""}
+{"k":"empty.range0.val","v":"0..0"}
+{"k":"empty.range0.ex","v":""}
+{"k":"empty.range0.logs","v":"Error:Incorrect index used to get blend shape buffer range"}
+{"k":"zero.perShape.ex","v":"ArgumentException: Can not access blend shape buffer on ZeroMesh"}
+{"k":"zero.perShape.logs","v":""}
+{"k":"zero.perVertex.ex","v":"ArgumentException: Can not access blend shape buffer on ZeroMesh"}
+{"k":"zero.perVertex.logs","v":""}
+{"k":"zero.range0.val","v":"0..4294967295"}
+{"k":"zero.range0.ex","v":""}
+{"k":"zero.range0.logs","v":""}
+{"k":"shaped.default.null","v":false}
+{"k":"shaped.default.valid","v":true}
+{"k":"shaped.default.count","v":7}
+{"k":"shaped.default.stride","v":40}
+{"k":"shaped.default.target","v":16}
+{"k":"shaped.default.words","v":"00000001,3f000000,be800000,3f800000,3e000000,3e800000,bf000000,bf000000,3f400000,3e800000,00000002,00000000,00000000,00000000,00000000,3f800000,00000000,00000000,00000000,00000000,00000003,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,3f000000,00000000,3e800000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,3f800000,3f000000,00000000,00000000,3f000000,00000000,00000000,00000000,00000000,00000003,00000000,bf800000,3f000000,3e800000,00000000,00000000,00000000,00000000,00000000,00000002,00000000,00000000,40000000,00000000,00000000,00000000,00000000,00000000,00000000"}
+{"k":"shaped.perShape.null","v":false}
+{"k":"shaped.perShape.valid","v":true}
+{"k":"shaped.perShape.count","v":7}
+{"k":"shaped.perShape.stride","v":40}
+{"k":"shaped.perShape.target","v":16}
+{"k":"shaped.perShape.words","v":"00000001,3f000000,be800000,3f800000,3e000000,3e800000,bf000000,bf000000,3f400000,3e800000,00000002,00000000,00000000,00000000,00000000,3f800000,00000000,00000000,00000000,00000000,00000003,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,3f000000,00000000,3e800000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,3f800000,3f000000,00000000,00000000,3f000000,00000000,00000000,00000000,00000000,00000003,00000000,bf800000,3f000000,3e800000,00000000,00000000,00000000,00000000,00000000,00000002,00000000,00000000,40000000,00000000,00000000,00000000,00000000,00000000,00000000"}
+{"k":"shaped.perVertex.null","v":false}
+{"k":"shaped.perVertex.valid","v":true}
+{"k":"shaped.perVertex.count","v":75}
+{"k":"shaped.perVertex.stride","v":4}
+{"k":"shaped.perVertex.target","v":16}
+{"k":"shaped.perVertex.words","v":"00000005,00000019,00000023,00000037,0000004b,00000001,3e800000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000002,3f800000,3f000000,00000000,00000000,3f000000,00000000,00000000,00000000,00000000,00000000,3f000000,be800000,3f800000,3e000000,3e800000,bf000000,bf000000,3f400000,3e800000,00000000,00000000,00000000,00000000,00000000,3f800000,00000000,00000000,00000000,00000000,00000004,00000000,00000000,40000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,00000000,3f000000,00000002,00000000,bf800000,3f000000,3e800000,00000000,00000000,00000000,00000000,00000000"}
+{"k":"shaped.defaultSamePtr","v":true}
+{"k":"shaped.distinctWrappers","v":true}
+{"k":"shaped.perVertexDifferentPtr","v":true}
+{"k":"shaped.range.-1.val","v":"0..0"}
+{"k":"shaped.range.-1.ex","v":""}
+{"k":"shaped.range.-1.logs","v":"Error:Incorrect index used to get blend shape buffer range"}
+{"k":"shaped.range.0.val","v":"0..2"}
+{"k":"shaped.range.0.ex","v":""}
+{"k":"shaped.range.0.logs","v":""}
+{"k":"shaped.range.1.val","v":"3..3"}
+{"k":"shaped.range.1.ex","v":""}
+{"k":"shaped.range.1.logs","v":""}
+{"k":"shaped.range.2.val","v":"4..5"}
+{"k":"shaped.range.2.ex","v":""}
+{"k":"shaped.range.2.logs","v":""}
+{"k":"shaped.range.3.val","v":"6..5"}
+{"k":"shaped.range.3.ex","v":""}
+{"k":"shaped.range.3.logs","v":""}
+{"k":"shaped.range.4.val","v":"0..0"}
+{"k":"shaped.range.4.ex","v":""}
+{"k":"shaped.range.4.logs","v":"Error:Incorrect index used to get blend shape buffer range"}
+{"k":"shaped.range.5.val","v":"0..0"}
+{"k":"shaped.range.5.ex","v":""}
+{"k":"shaped.range.5.logs","v":"Error:Incorrect index used to get blend shape buffer range"}
+{"k":"shaped.invalidLayout.null","v":false}
+{"k":"shaped.invalidLayout.stride","v":40}
+{"k":"shaped.invalidLayout.count","v":7}
+{"k":"shaped.invalidLayout.ex","v":""}
+{"k":"shaped.invalidLayout.logs","v":"Assert:Invalid blend shape layout"}
+{"k":"mut.afterDisposeOne.v1Valid","v":false}
+{"k":"mut.afterDisposeOne.v2Valid","v":true}
+{"k":"mut.afterAdd.oldValid","v":true}
+{"k":"mut.afterAdd.newSamePtr","v":false}
+{"k":"mut.afterAdd.count","v":8}
+{"k":"mut.afterClear.oldValid","v":true}
+{"k":"mut.afterClear.get.ex","v":"ArgumentException: Can not access blend shape buffer on MutMesh"}
+{"k":"mut.afterClear.get.logs","v":""}
+{"k":"nonRead.isReadable","v":false}
+{"k":"nonRead.perShape.count","v":7}
+{"k":"nonRead.perShape.ex","v":""}
+{"k":"nonRead.perShape.logs","v":""}
+{"k":"nonRead.perVertex.count","v":75}
+{"k":"nonRead.perVertex.ex","v":""}
+{"k":"nonRead.perVertex.logs","v":""}
+{"k":"worker.getBuffer","v":"UnityException: SupportsComputeShaders can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"worker.getRange","v":"UnityException: get_blendShapeCount can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"clamp.initial","v":false}
+{"k":"clamp.off.prop","v":false}
+{"k":"clamp.off.w-50.get0","v":-50}
+{"k":"clamp.off.w-50.get1","v":-50}
+{"k":"clamp.off.w-50.get3","v":-50}
+{"k":"clamp.off.w-50.v0x","v":-0.5}
+{"k":"clamp.off.w-50.v1x","v":0.75}
+{"k":"clamp.off.w-50.v2z","v":-0.5}
+{"k":"clamp.off.w-50.v3y","v":1}
+{"k":"clamp.off.w50.get0","v":50}
+{"k":"clamp.off.w50.get1","v":50}
+{"k":"clamp.off.w50.get3","v":50}
+{"k":"clamp.off.w50.v0x","v":0.5}
+{"k":"clamp.off.w50.v1x","v":1.25}
+{"k":"clamp.off.w50.v2z","v":0.5}
+{"k":"clamp.off.w50.v3y","v":0.6666666}
+{"k":"clamp.off.w150.get0","v":150}
+{"k":"clamp.off.w150.get1","v":150}
+{"k":"clamp.off.w150.get3","v":150}
+{"k":"clamp.off.w150.v0x","v":1.66666663}
+{"k":"clamp.off.w150.v1x","v":1.75}
+{"k":"clamp.off.w150.v2z","v":1.5}
+{"k":"clamp.off.w150.v3y","v":-0.6666666}
+{"k":"clamp.off.w250.get0","v":250}
+{"k":"clamp.off.w250.get1","v":250}
+{"k":"clamp.off.w250.get3","v":250}
+{"k":"clamp.off.w250.v0x","v":3}
+{"k":"clamp.off.w250.v1x","v":2.25}
+{"k":"clamp.off.w250.v2z","v":2.5}
+{"k":"clamp.off.w250.v3y","v":-2}
+{"k":"clamp.on.prop","v":true}
+{"k":"clamp.on.w-50.get0","v":-50}
+{"k":"clamp.on.w-50.get1","v":-50}
+{"k":"clamp.on.w-50.get3","v":-50}
+{"k":"clamp.on.w-50.v0x","v":0}
+{"k":"clamp.on.w-50.v1x","v":1}
+{"k":"clamp.on.w-50.v2z","v":0}
+{"k":"clamp.on.w-50.v3y","v":1}
+{"k":"clamp.on.w50.get0","v":50}
+{"k":"clamp.on.w50.get1","v":50}
+{"k":"clamp.on.w50.get3","v":50}
+{"k":"clamp.on.w50.v0x","v":0.5}
+{"k":"clamp.on.w50.v1x","v":1.25}
+{"k":"clamp.on.w50.v2z","v":0.5}
+{"k":"clamp.on.w50.v3y","v":0.6666666}
+{"k":"clamp.on.w150.get0","v":150}
+{"k":"clamp.on.w150.get1","v":150}
+{"k":"clamp.on.w150.get3","v":150}
+{"k":"clamp.on.w150.v0x","v":1}
+{"k":"clamp.on.w150.v1x","v":1.5}
+{"k":"clamp.on.w150.v2z","v":1.5}
+{"k":"clamp.on.w150.v3y","v":0}
+{"k":"clamp.on.w250.get0","v":250}
+{"k":"clamp.on.w250.get1","v":250}
+{"k":"clamp.on.w250.get3","v":250}
+{"k":"clamp.on.w250.v0x","v":1}
+{"k":"clamp.on.w250.v1x","v":1.5}
+{"k":"clamp.on.w250.v2z","v":2}
+{"k":"clamp.on.w250.v3y","v":0}
+{"k":"complete","v":true}

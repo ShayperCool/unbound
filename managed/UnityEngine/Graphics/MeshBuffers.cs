@@ -245,7 +245,9 @@ namespace UnityEngine
                 if (old != null) Array.Copy(old, fresh, Math.Min(old.Length, vertexCount));
                 return fresh;
             }
+            bool resized = m_Vertices.Length != vertexCount;
             m_Vertices = Resize(m_Vertices, true);
+            if (resized) InvalidateBlendShapeBuffers();
             m_Normals = Resize(m_Normals, Has(VertexAttribute.Normal));
             m_Tangents = Resize(m_Tangents, Has(VertexAttribute.Tangent));
             m_Colors = Resize(m_Colors, Has(VertexAttribute.Color));

@@ -374,6 +374,7 @@ namespace UnityEngine
             EnsureModelLoaded();
             bool resized = m_Vertices.Length != value.Length;
             m_Vertices = value;
+            if (resized) InvalidateBlendShapeBuffers();
             m_HasPositionChannel = true;
             m_PositionsVersion++;
             if (m_Layout != null && !LayoutHas(VertexAttribute.Position))

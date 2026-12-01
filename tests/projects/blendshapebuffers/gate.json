@@ -1,10 +1,11 @@
 {
-  "commands": ["python3 tests/projects/blendshapebuffers/run.py gate --release \"$UNBOUND_PROBE_UNITY_VERSION\""],
+  "commands": ["python3 tests/projects/blendshapebuffers/run.py gate"],
   "summary": "blendshapebuffers: .*",
   "engine_paths": [
     "managed/UnityEngine/Graphics/MeshBlendShapes.cs",
     "managed/UnityEngine/Graphics/MeshBlendShapeBuffers.cs",
     "managed/UnityEngine/Graphics/Mesh.cs",
+    "managed/UnityEngine/Graphics/MeshBuffers.cs",
     "managed/UnityEngine/Graphics/MeshFromModel.cs",
     "managed/UnityEngine/Graphics/MeshGraphicsBuffers.cs",
     "managed/UnityEngine/Graphics/Buffers.cs",

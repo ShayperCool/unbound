@@ -509,6 +509,7 @@ namespace Unbound.Runtime
             PlayerSettings.RefreshApplicationIdentifier();
             PlayerSettings.SyncStackTraceTypesToApplication();
             PlayerSettings.SyncFromProjectSettings(body);
+            PlayerSettings.ResetLegacyClampBlendShapeWeightsCache();
             Application.Internal_SyncRunInBackground(body.Bool("runInBackground", true));
             ProjectSettingsText.Invalidate();
         }

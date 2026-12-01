@@ -132,32 +132,40 @@ namespace UnityEngine
         /// frames the two interpolated; past the last frame the last frame's deltas scaled by where
         /// the weight lies past the frame before it (measured: tests/projects/blendshapes). When
         /// <see cref="UnityEditor.PlayerSettings.legacyClampBlendShapeWeights"/> is enabled on the
-        /// measured release, each weight is clamped to [0, 100].</summary>
+        /// measured release, negative weights clamp to 0 and normalized frame scales clamp to [0, 1]
+        /// (measured: tests/projects/blendshapebuffers).</summary>
         internal void AddBlendShapes(IReadOnlyList<float> weights, Vector3[] vertices, Vector3[] normals, Vector4[] tangents)
         {
             bool clampWeights = Compat.BlendShapeBuffersMeasured && UnityEditor.PlayerSettings.LegacyClampBlendShapeWeightsFast;
             for (int s = 0; s < m_BlendShapes.Count && s < weights.Count; s++)
             {
-                float w = clampWeights ? Mathf.Clamp(weights[s], 0f, 100f) : weights[s];
+                float w = clampWeights ? Mathf.Max(weights[s], 0f) : weights[s];
                 var frames = m_BlendShapes[s].Frames;
                 if (w == 0f || frames.Count == 0 || frames[0].Vertices.Length != vertices.Length) continue;
                 var first = frames[0];
                 if (frames.Count == 1 || w <= first.Weight)
                 {
-                    if (first.Weight != 0f) Add(first, w / first.Weight, null, 0f);
+                    if (first.Weight != 0f)
+                    {
+                        float t = w / first.Weight;
+                        if (clampWeights) t = Mathf.Clamp01(t);
+                        Add(first, t, null, 0f);
+                    }
                     continue;
                 }
                 var last = frames[frames.Count - 1];
                 if (w >= last.Weight)
                 {
                     float before = frames[frames.Count - 2].Weight;
-                    Add(last, (w - before) / (last.Weight - before), null, 0f);
+                    float t = (w - before) / (last.Weight - before);
+                    if (clampWeights) t = Mathf.Min(t, 1f);
+                    Add(last, t, null, 0f);
                     continue;
                 }
                 int j = 0;
                 while (frames[j + 1].Weight < w) j++;
-                float t = (w - frames[j].Weight) / (frames[j + 1].Weight - frames[j].Weight);
-                Add(frames[j], 1f - t, frames[j + 1], t);
+                float u = (w - frames[j].Weight) / (frames[j + 1].Weight - frames[j].Weight);
+                Add(frames[j], 1f - u, frames[j + 1], u);
             }
 
             void Add(BlendShapeFrame a, float wa, BlendShapeFrame b, float wb)
