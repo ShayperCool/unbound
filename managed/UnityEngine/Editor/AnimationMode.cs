@@ -86,7 +86,7 @@ namespace UnityEditor
         {
             if (driver == null || !s_Drivers.Remove(driver) || s_Drivers.Count > 0) return;
             var transforms = new List<Transform>();
-            using (PrefabRecordTiming.QuietScope.Begin())
+            using (EditorUtility.SuppressSetterDirtyScope.Begin())
             {
                 foreach (var r in s_Recorded)
                 {
@@ -140,7 +140,8 @@ namespace UnityEditor
             }
             foreach (var binding in AnimationUtility.GetObjectReferenceCurveBindings(clip))
                 RecordBinding(AnimationUtility.GetAnimatedObject(gameObject, binding), binding, gameObject);
-            clip.SampleAnimation(gameObject, time);
+            using (EditorUtility.SuppressSetterDirtyScope.Begin())
+                clip.SampleAnimation(gameObject, time);
         }
 
         /// <summary>Records, for the revert when animation mode stops, every property the clip

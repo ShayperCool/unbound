@@ -439,7 +439,7 @@ namespace UnityEngine
         internal void QueuePendingDirty()
         {
             if (m_PendingDirty || m_Destroyed) return;
-            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || ScriptedImports.Importing) return;
+            if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || UnityEditor.EditorUtility.SuppressSetterDirty > 0 || ScriptedImports.Importing) return;
             m_PendingDirty = true;
             s_PendingDirtyIds.Add(GetInstanceID());
         }
