@@ -1471,6 +1471,12 @@
       "type": "UnityEditor.CustomPropertyDrawer"
     },
     {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.DataModeChangeEventArgs"
+    },
+    {
       "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "abstract",
@@ -2645,6 +2651,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.SceneView+CameraMode"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.SceneView+CameraSettings"
     },
     {
       "category": "class",
