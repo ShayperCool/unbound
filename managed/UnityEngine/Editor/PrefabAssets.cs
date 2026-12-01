@@ -215,26 +215,12 @@ namespace Unbound.Runtime
             return true;
         }
 
-        /// <summary>
-        /// The loaded prefabs whose nesting reaches <paramref name="written"/> through the files (its
-        /// variants, the prefabs nesting it, then theirs, by every path, the prefabs between loaded or
-        /// not) take it as it was written for what is read of them, as the Editor loads them again
-        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/scenesave prefab-dirty-saves
-        /// dependent.*, dependentOwn.*, nesting.*, chain.*, diamond.*, own6.*): each of their
-        /// instances that holds it takes the modifications its file has now and its source's values
-        /// (a prefab between them not loaded is loaded from the new files), their unsaved changes to
-        /// those instances dropped, and the prefab is no longer dirty; their scene instances follow.
-        /// What the refresh cannot give as the Editor's load from the file would is kept and said:
-        /// an instance whose objects no longer match its source keeps its objects; objects added
-        /// and not saved stay; unsaved changes elsewhere in the prefab stay. None of them is written
-        /// again in the session (<see cref="Save"/>, with a warning): the Editor writes them
-        /// unchanged after such a load (dependent.file, nesting.file, chain2.file, middle5.file).
-        /// </summary>
         /// <summary>Before <paramref name="written"/> is overwritten on disk, captures live scene
         /// instances of loaded dependent prefabs against each dependent's pre-save disk expansion so
         /// unsaved edits on stripped variant/nested objects cannot create phantom scene overrides.</summary>
         static Dictionary<LoadedFile, Change> CaptureDependentInstanceChanges(LoadedFile written)
         {
+            if (!Compat.DependentPrefabReloadMeasured) return null;
             if (!Native.IsReady || string.IsNullOrEmpty(written?.Guid)) return null;
             if (s_NotExpandedAgain.Contains(written.Guid) || HierarchyPostprocessing.Prefabs) return null;
             var chains = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
@@ -249,11 +235,12 @@ namespace Unbound.Runtime
                 if (dependent?.Guid == null || string.Equals(dependent.Guid, written.Guid, StringComparison.OrdinalIgnoreCase)) continue;
                 if (dependent.MainObject is not GameObject root || root == null) continue;
                 if (dependent.Path == null || !dependent.Path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) continue;
+                if (PrefabContents.HasOpen(dependent)) continue;
                 if (!ChainOf(dependent.Guid).Contains(written.Guid)) continue;
                 if (PrefabInstances.InstancesOf(dependent.Guid).Count == 0) continue;
                 var filePath = FilePathOf(dependent.Guid);
                 if (filePath == null || !File.Exists(filePath)) continue;
-                var (preFresh, registered) = AssetDatabaseRuntime.ReadFileAgain(dependent.Guid);
+                var (preFresh, registered) = AssetDatabaseRuntime.ReadFileAgain(dependent.Guid, suppressCallbacks: true);
                 if (preFresh == null) continue;
                 try
                 {
@@ -291,6 +278,16 @@ namespace Unbound.Runtime
             };
         }
 
+        /// <summary>
+        /// The loaded prefabs whose nesting reaches <paramref name="written"/> through the files (its
+        /// variants, the prefabs nesting it, then theirs, by every path, the prefabs between loaded or
+        /// not) take it as it was written for what is read of them, as the Editor loads them again
+        /// (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabreload and
+        /// tests/projects/scenesave prefab-dirty-saves): on measured families they reload from disk
+        /// into their kept objects; when disk reload is unavailable or unmeasured, each of their
+        /// instances that holds it takes the modifications its file has now and its source's values
+        /// with a stale-refusal fallback (<see cref="Save"/>, with a warning).
+        /// </summary>
         static void RefreshDependents(LoadedFile written, Dictionary<LoadedFile, Change> preCaptured = null)
         {
             if (written.Guid == null) return;
@@ -326,6 +323,31 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Whether <paramref name="dependent"/> is eligible for in-place disk reload on
+        /// the current release family and session state (false for unmeasured families, open
+        /// <see cref="PrefabContents"/> sessions, active <c>OnPostprocessPrefab</c> hooks, or
+        /// non-re-expanded sources, which fall back to <see cref="Refresh"/> with loud refusal).</summary>
+        internal static bool CanReloadFromDisk(LoadedFile dependent, LoadedFile written, Func<string, HashSet<string>> chainOf)
+        {
+            if (!Compat.DependentPrefabReloadMeasured)
+                return false;
+            if (dependent == null || string.IsNullOrEmpty(dependent.Guid) || string.IsNullOrEmpty(dependent.Path))
+                return false;
+            // Open LoadPrefabContents / PrefabStage saved after a nested/base prefab save is
+            // unmeasured: keep fallback refresh so s_StaleSince stays set and PrefabContents.Save refuses loudly.
+            if (PrefabContents.HasOpen(dependent))
+                return false;
+            // OnPostprocessPrefab during dependent reload is unmeasured: keep fallback refresh + warning.
+            if (HierarchyPostprocessing.Prefabs)
+                return false;
+            if (written?.Guid != null && s_NotExpandedAgain.Contains(written.Guid))
+                return false;
+            if (chainOf != null)
+                foreach (var g in chainOf(dependent.Guid))
+                    if (s_NotExpandedAgain.Contains(g)) return false;
+            return true;
+        }
+
         /// <summary>Reloads a loaded dependent prefab from its file on disk after a prefab it nests
         /// or derives from was saved (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/prefabreload, tests/projects/scenesave prefab-dirty-saves): file-id-matched
@@ -334,22 +356,15 @@ namespace Unbound.Runtime
         /// instances merge while preserving their own overrides, and the dependent remains saveable.</summary>
         static bool TryReloadFromDisk(LoadedFile dependent, LoadedFile written, Func<string, HashSet<string>> chainOf, Change preCaptured = null)
         {
-            if (!Native.IsReady || string.IsNullOrEmpty(dependent.Guid) || string.IsNullOrEmpty(dependent.Path))
+            if (!CanReloadFromDisk(dependent, written, chainOf) || !Native.IsReady)
                 return false;
-            // OnPostprocessPrefab during dependent reload is unmeasured: keep fallback refresh + warning.
-            if (HierarchyPostprocessing.Prefabs)
-                return false;
-            if (written.Guid != null && s_NotExpandedAgain.Contains(written.Guid))
-                return false;
-            foreach (var g in chainOf(dependent.Guid))
-                if (s_NotExpandedAgain.Contains(g)) return false;
             var filePath = FilePathOf(dependent.Guid);
             if (filePath == null || !File.Exists(filePath))
                 return false;
             if (dependent.MainObject is not GameObject root || root == null)
                 return false;
 
-            var (fresh, registered) = AssetDatabaseRuntime.ReadFileAgain(dependent.Guid);
+            var (fresh, registered) = AssetDatabaseRuntime.ReadFileAgain(dependent.Guid, suppressCallbacks: true);
             if (fresh == null) return false;
             try
             {
@@ -445,14 +460,15 @@ namespace Unbound.Runtime
             }
 
             // Update dependent.Objects and AssetDatabaseRuntime registrations.
-            var removed = new List<long>();
-            foreach (var id in dependent.Objects.Keys)
-                if (!fresh.Objects.ContainsKey(id)) removed.Add(id);
+            var oldIds = new List<long>(dependent.Objects.Keys);
             dependent.Objects.Clear();
             foreach (var pair in fresh.Objects)
                 if (pair.Value != null && map.TryGetValue(pair.Value, out var target)
                     && target != null && !target.m_Destroyed)
                     dependent.Objects[pair.Key] = target;
+            var removed = new List<long>();
+            foreach (var id in oldIds)
+                if (!dependent.Objects.ContainsKey(id)) removed.Add(id);
             AssetDatabaseRuntime.RefreshObjects(dependent, removed);
             s_Stripped.Remove(dependent);
             if (dependent.Guid != null) s_Nesting.Remove(dependent.Guid);
@@ -1021,6 +1037,13 @@ namespace Unbound.Runtime
         {
             foreach (var c in s_Loaded) if (ReferenceEquals(c.Root, root)) return c;
             return null;
+        }
+
+        internal static bool HasOpen(LoadedFile file)
+        {
+            if (file == null) return false;
+            foreach (var c in s_Loaded) if (ReferenceEquals(c.File, file)) return true;
+            return false;
         }
 
         /// <summary>The contents of the prefab at a project path, in a preview scene named after

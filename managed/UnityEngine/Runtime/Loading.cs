@@ -1668,21 +1668,7 @@ namespace Unbound.Runtime
                     }
                 }
                 s_Files[guid] = file;
-                // As the Editor: the materials of a loaded material or prefab file are validated by
-                // their shaders' editors (a model's, as it imports: ModelMaterialImport).
-                if (info.Kind == "prefab" || info.Kind == "yaml")
-                    MaterialValidation.ValidateLoaded(file);
-                // As the Editor: a loaded asset's behaviours and scriptable objects get OnValidate;
-                // what it marks dirty in the file is no change (tests/projects/urprendererwrites, also a prefab's
-                // behaviour).
-                if (file != null && (info.Kind == "prefab" || info.Kind == "yaml"))
-                {
-                    var objects = new List<Object>(file.Objects.Values);
-                    UnityEditor.EditorUtility.LoadCallbacks(objects, () =>
-                    {
-                        foreach (var o in objects) ScriptMessages.Validate(o);
-                    });
-                }
+                RunPostLoadCallbacks(file, info.Kind);
                 read = true;
                 return file;
             }
@@ -1697,8 +1683,33 @@ namespace Unbound.Runtime
                         try { action(); }
                         catch (Exception e) { Debug.LogException(e); }
                     }
-                if (read && s_Files.TryGetValue(guid, out var done) && done != null) FileRead?.Invoke(done);
+                if (read && s_Files.TryGetValue(guid, out var done) && done != null) NotifyFileRead(done);
             }
+        }
+
+        internal static void RunPostLoadCallbacks(LoadedFile file, string kind)
+        {
+            if (s_SuppressLoadCallbacks) return;
+            // As the Editor: the materials of a loaded material or prefab file are validated by
+            // their shaders' editors (a model's, as it imports: ModelMaterialImport).
+            if (kind == "prefab" || kind == "yaml")
+                MaterialValidation.ValidateLoaded(file);
+            // As the Editor: a loaded asset's behaviours and scriptable objects get OnValidate;
+            // what it marks dirty in the file is no change (tests/projects/urprendererwrites, also a prefab's
+            // behaviour).
+            if (file != null && (kind == "prefab" || kind == "yaml"))
+            {
+                var objects = new List<Object>(file.Objects.Values);
+                UnityEditor.EditorUtility.LoadCallbacks(objects, () =>
+                {
+                    foreach (var o in objects) ScriptMessages.Validate(o);
+                });
+            }
+        }
+
+        internal static void NotifyFileRead(LoadedFile done)
+        {
+            if (!s_SuppressLoadCallbacks && done != null) FileRead?.Invoke(done);
         }
 
         /// <summary>Told of each file once it is read whole, its load's own work done
@@ -2261,8 +2272,10 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The file read again as a new import whose objects are not the asset's (the
-        /// loaded file and its registered objects, also returned, stay registered).</summary>
-        internal static (LoadedFile Fresh, Dictionary<(string, long), Object> Registered) ReadFileAgain(string guid)
+        /// loaded file and its registered objects, also returned, stay registered). When
+        /// <paramref name="suppressCallbacks"/> is true, load-time validation, <c>OnValidate</c>,
+        /// and <see cref="FileRead"/> are skipped on the temporary copy.</summary>
+        internal static (LoadedFile Fresh, Dictionary<(string, long), Object> Registered) ReadFileAgain(string guid, bool suppressCallbacks = false)
         {
             var loaded = s_Files[guid];
             var objects = new Dictionary<(string, long), Object>();
@@ -2270,6 +2283,7 @@ namespace Unbound.Runtime
             s_Files.Remove(guid);
             bool wasReadingAgain = s_ReadingAgain;
             s_ReadingAgain = true;
+            using var _ = suppressCallbacks ? SuppressLoadCallbacksScope() : null;
             try { return (LoadFile(guid), objects); }
             finally
             {
@@ -2284,10 +2298,25 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static IDisposable SuppressLoadCallbacksScope()
+        {
+            bool previous = s_SuppressLoadCallbacks;
+            s_SuppressLoadCallbacks = true;
+            return new CallbackScope(previous);
+        }
+
+        sealed class CallbackScope : IDisposable
+        {
+            readonly bool m_Previous;
+            internal CallbackScope(bool previous) => m_Previous = previous;
+            public void Dispose() => s_SuppressLoadCallbacks = m_Previous;
+        }
+
         static Object s_UnloadingAsset;
 
         internal static bool IsUnloading(Object obj) => ReferenceEquals(obj, s_UnloadingAsset);
         static bool s_ReadingAgain;
+        static bool s_SuppressLoadCallbacks;
         internal static Func<string, bool> AssetExistsOverride;
 
         static void RegisterObject(string guid, long fileId, Object obj)

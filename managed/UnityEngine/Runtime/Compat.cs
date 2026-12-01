@@ -257,6 +257,12 @@ namespace Unbound.Runtime
         /// The virtual-player workflow is measured on Unity 6000.0.71f1 with MPPM 1.5.0.</summary>
         internal static bool VirtualPlayerPlayModeMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Loaded dependent prefabs reload in place from disk when a held prefab is saved,
+        /// preserving surviving object identities and clearing stale refusal (measured on 6000.0.71f1:
+        /// tests/projects/prefabreload, tests/projects/scenesave). Other release families keep the
+        /// previous in-place refresh with loud stale refusal.</summary>
+        internal static bool DependentPrefabReloadMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Service-owned preference retention measured by editorservices and analyticssession on 6000.0.71f1.
         /// Other releases keep their previous complete DeleteAll behavior, unmeasured.</summary>
         internal static bool ServicePreferencesPreserved => Family == ReleaseFamily.Unity6000_0;
