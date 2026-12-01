@@ -71,6 +71,22 @@ namespace UnityEngine.Tests
                 Assert.True(float.IsNaN(viewport.width));
                 Assert.True(float.IsNaN(viewport.height));
 
+                // Cloning a default 3D SceneView (where kDefaultRotation.w < 0) keeps m_Rotation settled (not animating) and preserves showGrid.
+                Assert.Equal(new Quaternion(0f, 0f, 0f, 0f), view.lastSceneViewRotation);
+                view.showGrid = false;
+                var defaultClone = Object.Instantiate(view);
+                try
+                {
+                    Assert.Equal(view.rotation, defaultClone.rotation);
+                    Assert.False(defaultClone.m_Rotation.isAnimating);
+                    Assert.False(defaultClone.showGrid);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(defaultClone);
+                }
+                view.showGrid = true;
+
                 // 3D rotation and pivot writes stick and match the backing Anim* fields.
                 Assert.NotNull(view.m_Position);
                 Assert.NotNull(view.m_Rotation);
@@ -82,9 +98,12 @@ namespace UnityEngine.Tests
                 view.rotation = customRot;
                 Assert.Equal(customRot, view.rotation);
                 Assert.Equal(customRot, view.m_Rotation.value);
+                Assert.Equal(customRot, view.cameraTargetRotation);
+                Assert.Equal(view.pivot + customRot * new Vector3(0f, 0f, -view.cameraDistance), view.cameraTargetPosition);
 
                 // Cloning and JSON serialization preserve serialized Anim* view state.
                 view.size = 25f;
+                Assert.Equal(25f, view.targetSize);
                 view.orthographic = true;
                 var json = EditorJsonUtility.ToJson(view);
                 Assert.Contains("m_Position", json, StringComparison.Ordinal);
@@ -95,6 +114,7 @@ namespace UnityEngine.Tests
                 {
                     Assert.Equal(view.pivot, clone.pivot);
                     Assert.Equal(view.rotation, clone.rotation);
+                    Assert.False(clone.m_Rotation.isAnimating);
                     Assert.Equal(25f, clone.size);
                     Assert.True(clone.orthographic);
                 }
@@ -105,7 +125,7 @@ namespace UnityEngine.Tests
                 view.orthographic = false;
                 view.size = 10f;
 
-                // 2D mode transitions orthographic/rotation, logs Unity's warning on writes, and restores 3D state on exit.
+                // 2D mode transitions orthographic/rotation, updates lastSceneViewRotation, logs warnings, and restores 3D state on exit.
                 Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.On2DModeChange.tools");
                 int mode2dCount = 0;
                 view.modeChanged2D += _ => mode2dCount++;
@@ -115,13 +135,34 @@ namespace UnityEngine.Tests
                 Assert.True(view.orthographic);
                 Assert.True(view.m_Ortho.value);
                 Assert.Equal(Quaternion.identity, view.rotation);
+                Assert.Equal(customRot, view.lastSceneViewRotation);
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.On2DModeChange.tools", StringComparison.Ordinal));
                 view.rotation = Quaternion.Euler(10f, 20f, 30f);
                 Assert.Contains(capture.Logs, e => e.Type == LogType.Warning && e.Message.Contains("SceneView rotation is fixed to identity when in 2D mode", StringComparison.Ordinal));
+
+                // Cloning a 2D SceneView under Mode3D runs Awake()'s m_2DMode reset (restores kDefaultRotation on exiting 2D).
+                var clone2D = Object.Instantiate(view);
+                try
+                {
+                    Assert.True(clone2D.in2DMode);
+                    Assert.True(clone2D.orthographic);
+                    Assert.Equal(Quaternion.LookRotation(new Vector3(-1f, -0.7f, -1f)), clone2D.lastSceneViewRotation);
+                    clone2D.in2DMode = false;
+                    Assert.False(clone2D.orthographic);
+                    Assert.Equal(Quaternion.LookRotation(new Vector3(-1f, -0.7f, -1f)), clone2D.rotation);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(clone2D);
+                }
+
+                // Writing lastSceneViewRotation while in 2D controls the rotation restored on exit.
+                var overrideRot = Quaternion.Euler(0f, 90f, 0f);
+                view.lastSceneViewRotation = overrideRot;
                 view.in2DMode = false;
                 Assert.Equal(2, mode2dCount);
                 Assert.False(view.orthographic);
-                Assert.Equal(customRot, view.rotation);
+                Assert.Equal(overrideRot, view.rotation);
 
                 // ValidateSceneSize and cameraDistance clamping.
                 view.size = 0f;
@@ -278,11 +319,28 @@ namespace UnityEngine.Tests
                 EditorUserBuildSettingsInfo.SetTargetGroup("iOS");
                 Assert.False(game.lowResolutionForAspectRatios);
 
-                // HiDPI (2x): forceLowResolutionAspectRatios is false and Standalone defaults to false.
-                GUIUtility.pixelsPerPoint = 2f;
+                // Cloning a GameView preserves serialized m_LowResolutionForAspectRatios across groups.
                 EditorUserBuildSettingsInfo.SetTargetGroup("Standalone");
+                var gameClone = Object.Instantiate(game);
+                try
+                {
+                    Assert.False(gameClone.lowResolutionForAspectRatios);
+                    EditorUserBuildSettingsInfo.SetTargetGroup("Android");
+                    Assert.True(gameClone.lowResolutionForAspectRatios);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(gameClone);
+                }
+
+                // HiDPI (2x): first access on Android eagerly populates Standalone as false even if DPI later drops to 1x.
+                GUIUtility.pixelsPerPoint = 2f;
+                EditorUserBuildSettingsInfo.SetTargetGroup("Android");
                 hiDpiGame = ScriptableObject.CreateInstance<GameView>();
                 Assert.False(hiDpiGame.forceLowResolutionAspectRatios);
+                Assert.False(hiDpiGame.lowResolutionForAspectRatios);
+                GUIUtility.pixelsPerPoint = 1f;
+                EditorUserBuildSettingsInfo.SetTargetGroup("Standalone");
                 Assert.False(hiDpiGame.lowResolutionForAspectRatios);
 
                 // Sub-1x (0.5x): forceLowResolutionAspectRatios is false (not == 1f) while Standalone defaults to true (<= 1f).

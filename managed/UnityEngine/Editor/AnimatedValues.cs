@@ -127,6 +127,8 @@ namespace UnityEditor.AnimatedValues
 
         void ISerializationCallbackReceiver.OnAfterDeserialize()
         {
+            if (m_LerpPosition >= 1.0)
+                m_Start = m_Target;
             if (!GetValue().Equals(target) && !m_Animating)
             {
                 Subscribe();
