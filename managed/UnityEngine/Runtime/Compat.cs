@@ -732,6 +732,10 @@ namespace Unbound.Runtime
         internal const string BlendShapeBuffersFamily = "6000.0";
         internal static bool BlendShapeBuffersMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.TerrainCallbacks"/> events and dirty-region sync callbacks
+        /// measured on Unity 6000.0.71f1 (tests/projects/terraincallbacks).</summary>
+        internal static bool TerrainCallbacksMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Non-visual Editor GUI helpers (ShaderGUI, L10n, EditorGUIUtility icon/content/lock,
         /// SplitterState/SplitterGUILayout, EditorGUIExt.FromToRect, IMGUIContainer.cullingEnabled)
         /// measured by tests/projects/editorguihelpers on Unity 6000.0.71f1.</summary>
