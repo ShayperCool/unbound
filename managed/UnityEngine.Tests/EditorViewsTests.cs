@@ -87,6 +87,13 @@ namespace UnityEngine.Tests
                     Object.DestroyImmediate(clonedChild);
                 }
 
+                // EditorJsonUtility.FromJsonOverwrite updates [SerializeField] m_Position, preserves omitted fields, and leaves [NonSerialized] m_Parent intact.
+                EditorJsonUtility.FromJsonOverwrite("{\"MonoBehaviour\":{\"m_Position\":{\"x\":5.0,\"y\":6.0,\"width\":70.0,\"height\":80.0},\"m_Parent\":{\"instanceID\":0}}}", childA);
+                Assert.Equal(new Rect(5f, 6f, 70f, 80f), childA.position);
+                Assert.Equal(new Vector2(40f, 20f), childA.minSize);
+                Assert.Equal(new Vector2(800f, 600f), childA.maxSize);
+                Assert.Same(root, childA.parent);
+
                 // Removing a view that is not a direct child logs Unity's error.
                 root.RemoveChild(grandChild);
                 Assert.Contains(capture.Logs, e => e.Type == LogType.Error && e.Message.Contains("Unable to remove child - it's not IN the view", StringComparison.Ordinal));
@@ -122,9 +129,17 @@ namespace UnityEngine.Tests
             var prevHandler = Debug.unityLogger.logHandler;
             var capture = new CapturingLogHandler();
             Debug.unityLogger.logHandler = capture;
+            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.eventInterests.backend");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.wantsMouseMove.native");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.wantsMouseEnterLeaveWindow.native");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.autoRepaintOnSceneChange.native");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.resetPanelRenderingOnAssetChange.backend");
             Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.SetPosition.backend");
             Unbound.Runtime.Stubs.Forget("UnityEditor.GUIView.OnDestroy.close");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.MainView.Awake.wantsToQuit");
             Unbound.Runtime.Stubs.Forget("UnityEditor.MainView.OnDestroy.wantsToQuit");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.Toolbar.OnEnable.backend");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.Toolbar.OnDisable.backend");
 
             var mainField = typeof(MainView).GetField("s_Main", BindingFlags.Static | BindingFlags.NonPublic);
             var prevMain = (MainView)mainField.GetValue(null);
@@ -137,6 +152,10 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector2(875f, 300f), openedToolbar.parent.minSize);
             Assert.Equal(new Vector2(10000f, 10000f), openedToolbar.parent.maxSize);
             Assert.True(openedToolbar.eventInterests.wantsLessLayoutEvents);
+            // MainView.Open() uses internal helpers so startup emits no GUIView setter or MainView.Awake warnings.
+            Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.eventInterests.backend", StringComparison.Ordinal));
+            Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.SetPosition.backend", StringComparison.Ordinal));
+            Assert.DoesNotContain(capture.Logs, e => e.Message.Contains("UnityEditor.MainView.Awake.wantsToQuit", StringComparison.Ordinal));
 
             var guiView = ScriptableObject.CreateInstance<GUIView>();
             var mainView = ScriptableObject.CreateInstance<MainView>();
@@ -157,15 +176,27 @@ namespace UnityEngine.Tests
                 Assert.False(guiView.eventInterests.wantsLessLayoutEvents);
                 Assert.Equal(new View[] { guiView }, guiView.allChildren);
 
+                guiView.eventInterests = new EventInterests { wantsLessLayoutEvents = true };
+                Assert.True(guiView.eventInterests.wantsLessLayoutEvents);
                 guiView.wantsMouseMove = true;
                 Assert.True(guiView.eventInterests.wantsMouseMove);
                 guiView.wantsMouseEnterLeaveWindow = true;
                 Assert.True(guiView.eventInterests.wantsMouseEnterLeaveWindow);
+                guiView.autoRepaintOnSceneChange = true;
+                Assert.True(guiView.autoRepaintOnSceneChange);
+                guiView.resetPanelRenderingOnAssetChange = false;
+                Assert.False(guiView.resetPanelRenderingOnAssetChange);
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.eventInterests.backend", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.wantsMouseMove.native", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.wantsMouseEnterLeaveWindow.native", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.autoRepaintOnSceneChange.native", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.resetPanelRenderingOnAssetChange.backend", StringComparison.Ordinal));
 
                 // GUIView.SetPosition updates position and emits loud backend/positionChanged notice when windowPosition changes.
                 guiView.position = new Rect(0f, 0f, 300f, 200f);
                 Assert.Equal(new Rect(0f, 0f, 300f, 200f), guiView.position);
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GUIView.SetPosition.backend", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.MainView.Awake.wantsToQuit", StringComparison.Ordinal));
 
                 Assert.Equal(HideFlags.DontSave, mainView.hideFlags);
                 Assert.True(mainView.useTopView);
@@ -194,8 +225,46 @@ namespace UnityEngine.Tests
                 var hostTree = new VisualElement();
                 hostTree.Add(toolbarRoot);
                 Assert.Same(hostTree, toolbarRoot.parent);
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.OnEnable.backend", StringComparison.Ordinal));
                 typeof(Toolbar).GetMethod("OnDisable", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(toolbar, null);
                 Assert.Null(toolbarRoot.parent);
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.Toolbar.OnDisable.backend", StringComparison.Ordinal));
+
+                // MainView 1-child and 2-child SetPosition & ChildrenMinMaxChanged branches match Unity 6000.0 MainView.cs.
+                var layoutMain = ScriptableObject.CreateInstance<MainView>();
+                var layoutTop = ScriptableObject.CreateInstance<Toolbar>();
+                var layoutBody = ScriptableObject.CreateInstance<View>();
+                var layoutBottom = ScriptableObject.CreateInstance<View>();
+                try
+                {
+                    layoutMain.AddChild(layoutBody);
+                    layoutMain.position = new Rect(0f, 0f, 900f, 500f);
+                    Assert.Equal(new Rect(0f, 0f, 900f, 500f), layoutBody.position);
+
+                    // 2 children with useBottomView == true: children[0] fills above children[1]; ChildrenMinMaxChanged uses bottomViewHeight + child1.minSize.y.
+                    layoutBottom.position = new Rect(0f, 0f, 100f, 25f);
+                    layoutMain.AddChild(layoutBottom);
+                    layoutBottom.SetMinMaxSizes(new Vector2(100f, 100f), new Vector2(1000f, 1000f));
+                    Assert.Equal(new Vector2(875f, 300f), layoutMain.minSize);
+                    layoutBottom.SetMinMaxSizes(new Vector2(100f, 400f), new Vector2(1000f, 1000f));
+                    Assert.Equal(new Vector2(875f, 420f), layoutMain.minSize);
+                    layoutMain.position = new Rect(0f, 0f, 900f, 500f);
+                    Assert.Equal(new Rect(0f, 0f, 900f, 475f), layoutBody.position);
+                    Assert.Equal(new Rect(0f, 475f, 900f, 25f), layoutBottom.position);
+
+                    // 2 children with useBottomView == false && useTopView == true: Toolbar on top, body below.
+                    layoutMain.RemoveChild(layoutBottom);
+                    layoutMain.AddChild(layoutTop, 0);
+                    layoutMain.useBottomView = false;
+                    layoutMain.position = new Rect(0f, 0f, 900f, 500f);
+                    Assert.Equal(new Rect(0f, 0f, 900f, 36f), layoutTop.position);
+                    Assert.Equal(new Rect(0f, 36f, 900f, 464f), layoutBody.position);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(layoutBottom);
+                    Object.DestroyImmediate(layoutMain);
+                }
 
                 // MainView 3-child layout and ChildrenMinMaxChanged match Unity 6000.0 MainView.cs.
                 statusView.position = new Rect(0f, 0f, 100f, 20f);

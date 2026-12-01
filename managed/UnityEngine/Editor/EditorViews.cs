@@ -311,6 +311,8 @@ namespace UnityEditor
             }
         }
 
+        internal void SetEventInterestsInternal(EventInterests value) => m_EventInterests = value;
+
         public EventInterests eventInterests
         {
             [Unbound.ImplementedIn("6000.0")]
@@ -332,6 +334,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests = value;
+                Stubs.Ignored("UnityEditor.GUIView.eventInterests.backend", "GUIView has no windowBackend; EventInterestsChanged is not notified");
             }
         }
 
@@ -356,6 +359,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests.wantsMouseMove = value;
+                Stubs.Ignored("UnityEditor.GUIView.wantsMouseMove.native", "GUIView has no native view; Internal_SetWantsMouseMove is not called");
             }
         }
 
@@ -380,6 +384,7 @@ namespace UnityEditor
                     return;
                 }
                 m_EventInterests.wantsMouseEnterLeaveWindow = value;
+                Stubs.Ignored("UnityEditor.GUIView.wantsMouseEnterLeaveWindow.native", "GUIView has no native view; Internal_SetWantsMouseEnterLeaveWindow is not called");
             }
         }
 
@@ -404,6 +409,7 @@ namespace UnityEditor
                     return;
                 }
                 m_AutoRepaintOnSceneChange = value;
+                Stubs.Ignored("UnityEditor.GUIView.autoRepaintOnSceneChange.native", "GUIView has no native view; Internal_SetAutoRepaint is not called");
             }
         }
 
@@ -501,6 +507,7 @@ namespace UnityEditor
                     return;
                 }
                 m_ResetPanelRenderingOnAssetChange = value;
+                Stubs.Ignored("UnityEditor.GUIView.resetPanelRenderingOnAssetChange.backend", "GUIView has no windowBackend; ResetPanelRenderingOnAssetChangeChanged is not notified");
             }
         }
 
@@ -708,6 +715,17 @@ namespace UnityEditor
         }
 
         [Unbound.ImplementedIn("6000.0")]
+        void Awake()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.MainView.Awake");
+                return;
+            }
+            Stubs.Ignored("UnityEditor.MainView.Awake.wantsToQuit", "MainView does not register EditorApplication.wantsToQuit");
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
         protected override void OnDestroy()
         {
             if (!Compat.DefaultConstructorStateMeasured)
@@ -757,7 +775,7 @@ namespace UnityEditor
                     s_Main.SetMinMaxSizes(kMinSize, kMaxSize);
                     var interests = toolbar.eventInterests;
                     interests.wantsLessLayoutEvents = true;
-                    toolbar.eventInterests = interests;
+                    toolbar.SetEventInterestsInternal(interests);
                 }
                 s_Main.SetPositionInternal(new Rect(0f, 0f, Screen.width, Screen.height));
                 toolbar.SetPositionInternal(new Rect(0f, 0f, Screen.width, kToolbarHeight));
@@ -798,7 +816,7 @@ namespace UnityEditor
             get = this;
             m_EventInterests.wantsLessLayoutEvents = true;
             CreateContents();
-            Stubs.Ignored("UnityEditor.Toolbar.OnEnable.modifierKeysChanged", "Toolbar.OnEnable does not subscribe to EditorApplication.modifierKeysChanged");
+            Stubs.Ignored("UnityEditor.Toolbar.OnEnable.backend", "Toolbar.OnEnable does not attach a windowBackend or subscribe to EditorApplication.modifierKeysChanged");
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -810,6 +828,7 @@ namespace UnityEditor
                 return;
             }
             m_Root?.RemoveFromHierarchy();
+            Stubs.Ignored("UnityEditor.Toolbar.OnDisable.backend", "Toolbar.OnDisable does not detach a windowBackend or unsubscribe from EditorApplication.modifierKeysChanged");
         }
 
         [Unbound.ImplementedIn("6000.0")]
