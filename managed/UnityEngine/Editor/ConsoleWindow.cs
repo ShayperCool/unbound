@@ -130,6 +130,11 @@ namespace UnityEditor
 
         internal void OnEnable()
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ConsoleWindow.OnEnable");
+                return;
+            }
             wantsLessLayoutEvents = true;
             titleContent = GetLocalizedTitleContent();
         }

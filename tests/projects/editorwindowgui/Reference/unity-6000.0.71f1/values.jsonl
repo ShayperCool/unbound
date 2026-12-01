@@ -21,6 +21,7 @@
 {"k":"window/withRectOpenNoFocus","v":[true,true,false,true,false,true,false,true,[]]}
 {"k":"window/withRectTypeOpen","v":[true,true,false,true,false,true,false,true,[]]}
 {"k":"window/withRectNew","v":[true,true,true,"NewWithRect",["OnEnable","CreateGUI","OnFocus","OnFocus"]]}
+{"k":"window/titleAssign","v":["PlainNullTitleProbeWindow","","TooltipOnlyProbeWindow","Tip","FromOnEnable","EnableTip","ExplicitTitle","",4]}
 {"k":"cursor/layout","v":[null,0,null,0,false]}
 {"k":"handles/layout/aaPoly","v":[null,null,null,null,null,null,null]}
 {"k":"handles/layout/aaPolyEdges","v":[null,null,null,null,null,null,null]}
