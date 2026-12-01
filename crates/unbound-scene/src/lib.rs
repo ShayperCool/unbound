@@ -119,10 +119,10 @@ where
     /// nests have theirs): what the postprocessors are given. Not kept.
     pub fn prefab_unprocessed(&self, guid: Guid) -> Result<Vec<Document>> {
         let mut stack = Vec::new();
-        self.expand(guid, &mut stack).map(|(_, docs)| docs)
+        self.expand(guid, &mut stack).map(|(_, docs, _)| docs)
     }
 
-    fn expand(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<(PathBuf, Vec<Document>)> {
+    fn expand(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<(PathBuf, Vec<Document>, bool)> {
         let Some(file) = (self.locate)(guid) else {
             return Err(MissingPrefab(format!("no asset has guid {guid}")).into());
         };
@@ -139,7 +139,7 @@ where
         if is_prefab && !root_is_missing_prefab(&expanded) {
             name_prefab_root(&mut expanded, &file);
         }
-        Ok((file, expanded))
+        Ok((file, expanded, is_prefab))
     }
 
     /// Prefab sources that are not YAML files (models) come from `synthesize`.
@@ -198,7 +198,7 @@ where
                 return Err(MissingPrefab(format!("prefab {guid} is missing")).into());
             }
         }
-        let (file, mut expanded) = self.expand(guid, stack)?;
+        let (file, mut expanded, is_prefab) = self.expand(guid, stack)?;
         if root_is_missing_prefab(&expanded) {
             self.prefabs.lock().unwrap().missing.insert(guid);
             return Err(MissingPrefab(format!(
@@ -207,14 +207,15 @@ where
             ))
             .into());
         }
-        if let Some(postprocessed) = self
-            .postprocess
-            .as_ref()
-            .and_then(|p| p(guid, &file, &expanded))
+        if (is_prefab || !is_prefab_file(&file))
+            && let Some(postprocessed) = self
+                .postprocess
+                .as_ref()
+                .and_then(|p| p(guid, &file, &expanded))
         {
             expanded =
                 postprocessed.with_context(|| format!("postprocessing {}", file.display()))?;
-            if is_prefab_file(&file) {
+            if is_prefab {
                 name_prefab_root(&mut expanded, &file);
             }
         }
@@ -520,6 +521,37 @@ PrefabInstance:
         assert!(scene_go_names.contains(&"ExplicitSceneName"));
         assert!(!scene_go_names.contains(&"OriginalRoot"));
         assert!(!scene_go_names.contains(&"PostRenamed"));
+
+        // A .prefab file overridden by a ScriptedImporter (synthesized) keeps its custom root name
+        // even when a prefab postprocessor is registered.
+        let custom_guid = Guid::parse("cccccccccccccccccccccccccccccccc").unwrap();
+        let custom_path = dir.join("CustomOverride.prefab");
+        let p_custom = custom_path.clone();
+        let synth_loader = DocumentLoader::new(move |g| {
+            if g == custom_guid {
+                Some(p_custom.clone())
+            } else {
+                None
+            }
+        })
+        .with_synthesizer(Box::new(|_guid, _path| {
+            let docs = unbound_yaml::parse_documents(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n\
+                 --- !u!1 &100\nGameObject:\n  m_Name: CustomImporterName\n\
+                 --- !u!4 &200\nTransform:\n  m_GameObject: {fileID: 100}\n  m_Children: []\n  m_Father: {fileID: 0}\n",
+            )
+            .unwrap();
+            Some(Ok(docs))
+        }))
+        .with_postprocessor(Box::new(|_guid, _path, expanded| {
+            Some(Ok(expanded.to_vec()))
+        }));
+        let synth_docs = synth_loader.prefab(custom_guid, &mut Vec::new()).unwrap();
+        let synth_root = synth_docs.iter().find(|d| d.class_id == 1).unwrap();
+        assert_eq!(
+            synth_root.body.get("m_Name").and_then(Value::as_str),
+            Some("CustomImporterName")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

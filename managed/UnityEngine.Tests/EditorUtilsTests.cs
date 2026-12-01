@@ -313,7 +313,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void RenameMainObjectUpdatesFoldersAndTextAssetsWithoutOverwritingShadersPluginsPrefabsOrScriptedImporters()
+        public void RenameMainObjectUpdatesFoldersTextAssetsAndPlainPrefabsWithoutOverwritingShadersPluginsOrScriptedImporters()
         {
             var project = Path.Combine(Path.GetTempPath(), "unbound-rename-main-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(Path.Combine(project, "Assets"));
