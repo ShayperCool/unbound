@@ -1,7 +1,9 @@
 using System;
 using System.Text;
+using Unbound.Runtime;
 using Unity.Collections;
 using Unity.Collections.LowLevel.Unsafe;
+using UnityEngine;
 
 namespace UnityEngine
 {
@@ -120,6 +122,18 @@ namespace UnityEditor
 
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Console", useTypeNameAsIconName = true)] internal partial class ConsoleWindow : EditorWindow
     {
+        public ConsoleWindow()
+        {
+            if (Compat.DefaultConstructorStateMeasured)
+                position = new Rect(200f, 200f, 800f, 400f);
+        }
+
+        internal void OnEnable()
+        {
+            wantsLessLayoutEvents = true;
+            titleContent = GetLocalizedTitleContent();
+        }
+
         internal static unsafe void AddMessages(NativeArray<LogEntryStruct> messages) =>
             LogEntries.AddMessagesImpl(messages.GetUnsafeReadOnlyPtr(), messages.Length);
 

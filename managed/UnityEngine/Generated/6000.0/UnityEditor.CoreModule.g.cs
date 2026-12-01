@@ -5675,7 +5675,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static void ShowConsoleWindow(bool immediate) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ConsoleWindow.ShowConsoleWindow"); }
         [global::Unbound.Stub] internal static void LoadIcons() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ConsoleWindow.LoadIcons"); }
         [global::Unbound.Stub] public static void LogChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ConsoleWindow.LogChanged"); }
-        [global::Unbound.Stub] internal void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ConsoleWindow.OnEnable"); }
         [global::Unbound.Stub] internal void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ConsoleWindow.OnDisable"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Texture2D GetIconForErrorMode(int mode, bool large) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ConsoleWindow.GetIconForErrorMode"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.GUIStyle GetStyleForErrorMode(int mode, bool isIcon, bool isSmall) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ConsoleWindow.GetStyleForErrorMode"); return default; }
@@ -7793,8 +7792,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal virtual void OnBackgroundViewResized(global::UnityEngine.Rect pos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.OnBackgroundViewResized"); }
         [global::Unbound.Stub] internal void CheckForWindowRepaint() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.CheckForWindowRepaint"); }
         [global::Unbound.Stub] internal global::UnityEngine.CustomYieldInstruction WaitUntilPresented() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.WaitUntilPresented"); return default; }
-        [global::Unbound.Stub] internal global::UnityEngine.GUIContent GetLocalizedTitleContent() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.GetLocalizedTitleContent"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.GUIContent GetLocalizedTitleContentFromType(global::System.Type t) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.GetLocalizedTitleContentFromType"); return default; }
         [global::Unbound.Stub] internal void DrawNotification() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.DrawNotification"); }
         [global::Unbound.Stub] internal virtual void OnMaximized() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.OnMaximized"); }
         [global::Unbound.Stub] internal virtual bool CanMaximize() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.CanMaximize"); return default; }
@@ -8965,7 +8962,6 @@ namespace UnityEditor
     unsafe partial class GameView : global::UnityEditor.IHasCustomMenu, global::UnityEditor.IGameViewSizeMenuUser
     {
         [global::Unbound.Stub] internal void SetTargetDisplay(int id) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameView.SetTargetDisplay"); }
-        [global::Unbound.Stub] public void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameView.OnEnable"); }
         [global::Unbound.Stub] public void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameView.OnDisable"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Vector2 GetSizeOfMainGameView() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameView.GetSizeOfMainGameView"); return default; }
         [global::Unbound.Stub] protected void AllowCursorLockAndHide(bool enable) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GameView.AllowCursorLockAndHide"); }
@@ -10879,7 +10875,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] internal void Awake() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.Awake"); }
         [global::Unbound.Stub] protected override void OnDestroy() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.OnDestroy"); }
-        [global::Unbound.Stub] protected override void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.OnEnable"); }
         [global::Unbound.Stub] protected override void OnUpdateSupportedDataModes(global::System.Collections.Generic.List<global::UnityEditor.DataMode> supportedModes) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.OnUpdateSupportedDataModes"); }
         [global::Unbound.Stub] protected override void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.OnDisable"); }
         [global::Unbound.Stub] internal static global::System.Collections.Generic.List<global::UnityEditor.InspectorWindow> GetInspectors() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetInspectors"); return new global::System.Collections.Generic.List<global::UnityEditor.InspectorWindow>(); }
@@ -17498,7 +17493,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal global::UnityEditor.PreviewRootElement previewRootElement;
         [global::Unbound.Stub] protected virtual void OnDestroy() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDestroy"); }
         [global::Unbound.Stub] protected virtual void OnFocusChanged(bool focus) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnFocusChanged"); }
-        [global::Unbound.Stub] protected virtual void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnEnable"); }
         [global::Unbound.Stub] protected virtual void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDisable"); }
         [global::Unbound.Stub] protected virtual void OnLostFocus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnLostFocus"); }
         [global::Unbound.Stub] protected virtual bool CloseIfEmpty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.CloseIfEmpty"); return default; }
@@ -18606,7 +18600,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal override void SetSearchFilter(string searchFilter, global::UnityEditor.SearchableEditorWindow.SearchMode mode, bool setAll, bool delayed) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SetSearchFilter"); }
         [global::Unbound.Stub] internal void OnLostFocus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnLostFocus"); }
         [global::Unbound.Stub] internal void OnAddedAsTab() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnAddedAsTab"); }
-        [global::Unbound.Stub] public override void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnEnable"); }
         [global::Unbound.Stub] protected virtual bool SupportsStageHandling() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SupportsStageHandling"); return default; }
         [global::Unbound.Stub] internal void Awake() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.Awake"); }
         [global::Unbound.Stub] internal static void PlaceGameObjectInFrontOfSceneView(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.PlaceGameObjectInFrontOfSceneView"); }
@@ -19424,7 +19417,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal bool m_SyncSearch;
         [global::Unbound.Stub] internal string m_OldSearch;
         [global::Unbound.Stub] internal static global::UnityEditor.SearchFilter CreateFilter(string searchString, global::UnityEditor.SearchableEditorWindow.SearchMode searchMode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SearchableEditorWindow.CreateFilter"); return default; }
-        [global::Unbound.Stub] public virtual void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SearchableEditorWindow.OnEnable"); }
         [global::Unbound.Stub] public virtual void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SearchableEditorWindow.OnDisable"); }
         [global::Unbound.Stub] internal static void SearchForReferencesInProject(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SearchableEditorWindow.SearchForReferencesInProject"); }
         [global::Unbound.Stub] internal static void SearchForReferencesToInstanceID(int instanceID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SearchableEditorWindow.SearchForReferencesToInstanceID"); }
