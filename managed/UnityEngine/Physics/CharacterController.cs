@@ -34,6 +34,7 @@ namespace UnityEngine
         bool m_EnableOverlapRecovery = true;
 
         internal ulong m_Controller;
+        float m_SyncedRawRadius;
         float m_SyncedRadius;
         float m_SyncedCylinder;
         Vector3 m_Velocity;
@@ -48,19 +49,25 @@ namespace UnityEngine
         {
             // Measured in Unity 6000.0.71f1 (tests/projects/defaultcontrols geom.controller*):
             // matches PhysX PxCapsuleController's kinematic actor scaled by k_ScaleCoeff (0.8).
-            float r, cylinder;
+            float rawRadius, r, cylinder;
             if (m_Controller != 0)
             {
+                rawRadius = m_SyncedRawRadius;
                 r = m_SyncedRadius;
                 cylinder = m_SyncedCylinder;
             }
             else
             {
-                Geometry(transform.localToWorldMatrix, out _, out r, out cylinder);
+                Geometry(transform.localToWorldMatrix, out _, out rawRadius, out r, out cylinder);
             }
-            if (cylinder <= 0f)
+            if (rawRadius < 1e-4f)
             {
-                Stubs.Ignored("UnityEngine.CharacterController.GeometryHolder (height <= 2 * radius)",
+                Stubs.Ignored("UnityEngine.CharacterController.GeometryHolder (radius < 1e-4f)",
+                    "Unity's tiny-radius CharacterController minimum radius is unmeasured; clamping to 1e-4f * 0.8f");
+            }
+            if (cylinder < 1e-4f)
+            {
+                Stubs.Ignored("UnityEngine.CharacterController.GeometryHolder (cylinder < 1e-4f)",
                     "Unity's short CharacterController halfLength clamp is unmeasured; using PhysX proxy minimum 1e-4f * 0.5f * 0.8f");
             }
             float half = 0.5f * Mathf.Max(1e-4f, cylinder) * k_ScaleCoeff;
@@ -212,10 +219,14 @@ namespace UnityEngine
 
         /// <summary>The capsule in the world from a transform matrix: its centre, radius (by the
         /// larger horizontal scale) and the height between the caps' centres (by the vertical one).</summary>
-        void Geometry(Matrix4x4 m, out Vector3 centre, out float radius, out float cylinder)
+        void Geometry(Matrix4x4 m, out Vector3 centre, out float radius, out float cylinder) =>
+            Geometry(m, out centre, out _, out radius, out cylinder);
+
+        void Geometry(Matrix4x4 m, out Vector3 centre, out float rawRadius, out float radius, out float cylinder)
         {
             var s = AxisScales(m);
-            radius = Mathf.Max(1e-4f, Mathf.Abs(m_Radius) * Mathf.Max(s.x, s.z));
+            rawRadius = Mathf.Abs(m_Radius) * Mathf.Max(s.x, s.z);
+            radius = Mathf.Max(1e-4f, rawRadius);
             cylinder = Mathf.Max(0f, Mathf.Abs(m_Height) * s.y - 2f * radius);
             centre = m.MultiplyPoint3x4(m_Center);
         }
@@ -227,7 +238,8 @@ namespace UnityEngine
         internal void Build(in B3.ShapeDef shape, Matrix4x4 matrix)
         {
             DestroyController();
-            Geometry(matrix, out var centre, out float r, out float cylinder);
+            Geometry(matrix, out var centre, out float rawRadius, out float r, out float cylinder);
+            m_SyncedRawRadius = rawRadius;
             m_SyncedRadius = r;
             m_SyncedCylinder = cylinder;
             var def = new B3.ControllerDef
@@ -262,6 +274,7 @@ namespace UnityEngine
             if (m_Controller != 0) B3.ua3_cct_destroy(m_Controller);
             m_Controller = 0;
             m_Shape = 0;
+            m_SyncedRawRadius = 0f;
             m_SyncedRadius = 0f;
             m_SyncedCylinder = 0f;
         }
@@ -277,7 +290,8 @@ namespace UnityEngine
         {
             W.CompleteQueryJobs();
             if (m_Controller == 0) return;
-            Geometry(transform.localToWorldMatrix, out var centre, out float r, out float cylinder);
+            Geometry(transform.localToWorldMatrix, out var centre, out float rawRadius, out float r, out float cylinder);
+            m_SyncedRawRadius = rawRadius;
             m_SyncedRadius = r;
             m_SyncedCylinder = cylinder;
             B3.ua3_cct_configure(m_Controller, r, cylinder, Mathf.Max(1e-4f, m_SkinWidth), StepOffsetFor(r, cylinder), SlopeCosine);
