@@ -114,10 +114,25 @@ namespace UnityEditor
             set => m_TitleContent = new GUIContent(value);
         }
 
-        internal GUIContent GetLocalizedTitleContent() => GetLocalizedTitleContentFromType(GetType());
+        [Unbound.ImplementedIn("6000.0")]
+        internal GUIContent GetLocalizedTitleContent()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.GetLocalizedTitleContent");
+                return default;
+            }
+            return GetLocalizedTitleContentFromType(GetType());
+        }
 
+        [Unbound.ImplementedIn("6000.0")]
         internal static GUIContent GetLocalizedTitleContentFromType(Type t)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.GetLocalizedTitleContentFromType");
+                return default;
+            }
             var attr = GetEditorWindowTitleAttribute(t);
             if (attr != null)
             {
@@ -294,16 +309,14 @@ namespace UnityEditor
         static EditorWindow Create(Type type, string title)
         {
             var window = (EditorWindow)CreateInstance(type);
-            if (title != null)
+            if (title != null || !Compat.DefaultConstructorStateMeasured)
             {
-                window.titleContent = new GUIContent(title);
+                window.titleContent = new GUIContent(title ?? type.Name);
             }
             else
             {
                 var localized = GetLocalizedTitleContentFromType(type);
-                bool defaultText = Compat.DefaultConstructorStateMeasured
-                    ? window.titleContent.text == type.ToString()
-                    : string.IsNullOrEmpty(window.titleContent.text);
+                bool defaultText = window.titleContent.text == type.ToString();
                 bool fillImage = window.titleContent.image == null && localized.image != null;
                 if (defaultText || fillImage)
                 {
