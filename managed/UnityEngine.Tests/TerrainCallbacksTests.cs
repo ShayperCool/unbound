@@ -66,11 +66,34 @@ namespace UnityEngine.Tests
                     Assert.Equal(new[] { "H:T_A:20,20,2,2:0", "H:T_A:16,16,17,17:1" }, events);
                     events.Clear();
 
+                    // Far-edge (32,32), shared border (16,20), and xMax=16 patch alignment match Unity 6000.0.
+                    td.SetHeightsDelayLOD(32, 32, new float[1, 1]);
+                    td.SyncHeightmap();
+                    Assert.Equal(new[] { "H:T_A:32,32,1,1:0", "H:T_A:16,16,17,17:1" }, events);
+                    events.Clear();
+
+                    td.SetHeightsDelayLOD(16, 20, new float[2, 1]);
+                    td.SyncHeightmap();
+                    Assert.Equal(new[] { "H:T_A:16,20,1,2:0", "H:T_A:0,16,33,17:1" }, events);
+                    events.Clear();
+
+                    td.SetHeightsDelayLOD(14, 14, new float[2, 2]);
+                    td.SyncHeightmap();
+                    Assert.Equal(new[] { "H:T_A:14,14,2,2:0", "H:T_A:0,0,33,33:1" }, events);
+                    events.Clear();
+
+                    // Mixed delayed + immediate heightmap edit preserves pending delayed patch.
+                    td.SetHeightsDelayLOD(20, 20, new float[2, 2]);
+                    td.SetHeights(1, 1, new float[2, 2]);
+                    td.SyncHeightmap();
+                    Assert.Equal(new[] { "H:T_A:20,20,2,2:0", "H:T_A:1,1,2,2:1", "H:T_A:16,16,17,17:1" }, events);
+                    events.Clear();
+
                     // Clean SyncHeightmap does not fire.
                     td.SyncHeightmap();
                     Assert.Empty(events);
 
-                    // Disjoint delayed alphamap regions union exactly on SyncTexture.
+                    // Disjoint delayed alphamap regions union on SyncTexture and on immediate DirtyTextureRegion.
                     td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(1, 2, 2, 2), true);
                     td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(8, 9, 2, 3), true);
                     td.SyncTexture(TerrainData.AlphamapTextureName);
@@ -82,16 +105,78 @@ namespace UnityEngine.Tests
                     }, events);
                     events.Clear();
 
-                    // Unknown texture names throw ArgumentException.
+                    td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(1, 2, 2, 2), true);
+                    td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(8, 9, 2, 3), false);
+                    td.SyncTexture(TerrainData.AlphamapTextureName);
+                    Assert.Equal(new[]
+                    {
+                        "T:T_A:alphamap:1,2,2,2:0",
+                        "T:T_A:alphamap:1,2,9,10:1",
+                    }, events);
+                    events.Clear();
+
+                    // Mixed delayed + immediate DirtyTextureRegion("holes") unions and syncs patch-aligned.
+                    td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(20, 20, 2, 2), true);
+                    td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(1, 1, 2, 2), false);
+                    td.SyncTexture(TerrainData.HolesTextureName);
+                    Assert.Equal(new[]
+                    {
+                        "T:T_A:holes:20,20,2,2:0",
+                        "T:T_A:holes:0,0,32,32:1",
+                    }, events);
+                    events.Clear();
+
+                    // Managed validation matches Unity TerrainData.GPUCopy.cs.
+                    Assert.Throws<ArgumentOutOfRangeException>(() => td.DirtyHeightmapRegion(new RectInt(-1, 0, 2, 2), TerrainHeightmapSyncControl.HeightAndLod));
+                    Assert.Throws<ArgumentOutOfRangeException>(() => td.DirtyHeightmapRegion(new RectInt(0, 0, 0, 2), TerrainHeightmapSyncControl.HeightAndLod));
+                    Assert.Throws<ArgumentNullException>(() => td.DirtyTextureRegion(null, new RectInt(0, 0, 1, 1), false));
+                    Assert.Throws<ArgumentNullException>(() => td.DirtyTextureRegion("", new RectInt(0, 0, 1, 1), false));
+                    Assert.Throws<ArgumentOutOfRangeException>(() => td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(0, 0, 0, 1), false));
+                    Assert.Throws<ArgumentNullException>(() => td.SyncTexture(null));
+                    Assert.Throws<ArgumentNullException>(() => td.SyncTexture(""));
                     Assert.Throws<ArgumentException>(() => td.DirtyTextureRegion("nope", new RectInt(0, 0, 1, 1), false));
                     Assert.Throws<ArgumentException>(() => td.SyncTexture("nope"));
                     Assert.Empty(events);
+
+                    // Patches are touched before SetHeightsDelayLOD invokes heightmapChanged.
+                    float observedMax = -1f, observedErr = -1f;
+                    TerrainCallbacks.HeightmapChangedCallback onPatchCheck = (t, r, s) =>
+                    {
+                        observedMax = t.terrainData.GetPatchMinMaxHeights()[0].max;
+                        observedErr = t.terrainData.GetMaximumHeightError()[0];
+                    };
+                    TerrainCallbacks.heightmapChanged += onPatchCheck;
+                    try { td.SetHeightsDelayLOD(5, 5, new float[,] { { 0.9f } }); }
+                    finally { TerrainCallbacks.heightmapChanged -= onPatchCheck; }
+                    Assert.True(observedMax > 0.85f);
+                    Assert.True(float.IsPositiveInfinity(observedErr));
+                    td.SyncHeightmap();
+                    events.Clear();
+
+                    // Destroying a sibling Terrain during callback dispatch must not throw MissingReferenceException.
+                    var goB = new GameObject("T_B");
+                    var tB = goB.AddComponent<Terrain>();
+                    tB.terrainData = td;
+                    TerrainCallbacks.HeightmapChangedCallback onDestroySibling = (t, r, s) =>
+                    {
+                        if (t == tA && tB != null) Object.DestroyImmediate(goB);
+                    };
+                    TerrainCallbacks.heightmapChanged += onDestroySibling;
+                    try { td.SetHeights(0, 0, new float[1, 1]); }
+                    finally
+                    {
+                        TerrainCallbacks.heightmapChanged -= onDestroySibling;
+                        if (goB != null) Object.DestroyImmediate(goB);
+                    }
+                    Assert.Equal(new[] { "H:T_A:0,0,1,1:1" }, events);
+                    events.Clear();
 
                     TerrainCallbacks.heightmapChanged -= onHeight;
                     TerrainCallbacks.textureChanged -= onTex;
                 }
 
-                // Unmeasured release emits loud Stubs.Ignored on subscription and does not fire callbacks.
+                // Unmeasured release emits loud Stubs.Ignored on subscription, suppresses callbacks,
+                // and preserves pre-change TerrainData dirty/LOD behavior.
                 capture.Lines.Clear();
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
@@ -100,6 +185,11 @@ namespace UnityEngine.Tests
                     Assert.Contains(capture.Lines, l => l.Contains("UnityEngine.TerrainCallbacks.heightmapChanged"));
                     Assert.Contains(capture.Lines, l => l.Contains("UnityEngine.TerrainCallbacks.textureChanged"));
 
+                    int lodBefore = td.m_LodVersion;
+                    td.DirtyHeightmapRegion(new RectInt(0, 0, 2, 2), TerrainHeightmapSyncControl.HeightOnly);
+                    Assert.Equal(lodBefore + 1, td.m_LodVersion);
+                    td.SetHolesDelayLOD(0, 0, new bool[2, 2]);
+                    Assert.Equal(lodBefore + 2, td.m_LodVersion);
                     td.SetHeights(0, 0, new float[2, 2]);
                     td.SetAlphamaps(0, 0, new float[2, 2, 2]);
                     td.DirtyTextureRegion("nope", new RectInt(0, 0, 1, 1), false);

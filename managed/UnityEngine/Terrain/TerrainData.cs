@@ -68,13 +68,26 @@ namespace UnityEngine
                 }
             }
             public RectInt Exact() => new RectInt(MinX, MinY, MaxX - MinX, MaxY - MinY);
-            public RectInt PatchAligned(int limit, bool includeBorderVertex)
+            public RectInt HeightmapPatchAligned(int resolution)
+            {
+                const int cell = PatchHeights.Cells;
+                int side = Math.Max(1, (resolution - 1) / cell);
+                int px0 = Math.Min(side - 1, Math.Max(0, (MinX - 1) / cell));
+                int py0 = Math.Min(side - 1, Math.Max(0, (MinY - 1) / cell));
+                int px1 = Math.Min(side - 1, MaxX / cell);
+                int py1 = Math.Min(side - 1, MaxY / cell);
+                int x0 = px0 * cell, y0 = py0 * cell;
+                int x1 = Math.Min(resolution, (px1 + 1) * cell + 1);
+                int y1 = Math.Min(resolution, (py1 + 1) * cell + 1);
+                return new RectInt(x0, y0, Math.Max(0, x1 - x0), Math.Max(0, y1 - y0));
+            }
+            public RectInt HolesPatchAligned(int holesResolution)
             {
                 const int cell = PatchHeights.Cells;
                 int px0 = (MinX / cell) * cell;
                 int py0 = (MinY / cell) * cell;
-                int px1 = Math.Min(limit, (((MaxX - 1) / cell) + 1) * cell + (includeBorderVertex ? 1 : 0));
-                int py1 = Math.Min(limit, (((MaxY - 1) / cell) + 1) * cell + (includeBorderVertex ? 1 : 0));
+                int px1 = Math.Min(holesResolution, (((MaxX - 1) / cell) + 1) * cell);
+                int py1 = Math.Min(holesResolution, (((MaxY - 1) / cell) + 1) * cell);
                 return new RectInt(px0, py0, Math.Max(0, px1 - px0), Math.Max(0, py1 - py0));
             }
         }
@@ -236,11 +249,15 @@ namespace UnityEngine
                     m_Heights[(yBase + y) * m_Resolution + xBase + x] = (ushort)Mathf.RoundToInt(Mathf.Clamp01(heights[y, x]) * MaxHeight);
             bool synched = m_DelayingLod == 0;
             var region = new RectInt(xBase, yBase, width, height);
-            if (synched) m_DirtyHeightmap.Clear();
-            else m_DirtyHeightmap.Add(region, m_Resolution);
+            if (Compat.TerrainCallbacksMeasured && !synched)
+                m_DirtyHeightmap.Add(region, m_Resolution);
             HeightsChanged(synched);
+            if (!synched && m_PendingDelayPatches != null && heights.Length > 0)
+                m_PendingDelayPatches.Touch(this, xBase, yBase, xBase + width - 1, yBase + height - 1);
             TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, synched);
         }
+
+        PatchHeights m_PendingDelayPatches;
 
         /// <summary>SetHeights without working out the levels of detail again: the patches the
         /// heights touch take an endless error (drawn at their finest) until SyncHeightmap, their
@@ -248,28 +265,48 @@ namespace UnityEngine
         /// tests/projects/terrainlod).</summary>
         public void SetHeightsDelayLOD(int xBase, int yBase, float[,] heights)
         {
-            var patches = heights != null ? Patches() : null;
+            var prev = m_PendingDelayPatches;
+            m_PendingDelayPatches = heights != null ? Patches() : null;
             m_DelayingLod++;
             try { SetHeights(xBase, yBase, heights); }
-            finally { m_DelayingLod--; }
-            if (patches != null && heights.Length > 0)
-                patches.Touch(this, xBase, yBase, xBase + heights.GetLength(1) - 1, yBase + heights.GetLength(0) - 1);
+            finally
+            {
+                m_DelayingLod--;
+                m_PendingDelayPatches = prev;
+            }
+        }
+
+        static void ValidateRegion(RectInt region, int resolution)
+        {
+            if (region.x < 0 || region.x >= resolution)
+                throw new ArgumentOutOfRangeException("region.x");
+            if (region.width <= 0 || region.xMax > resolution)
+                throw new ArgumentOutOfRangeException("region.width");
+            if (region.y < 0 || region.y >= resolution)
+                throw new ArgumentOutOfRangeException("region.y");
+            if (region.height <= 0 || region.yMax > resolution)
+                throw new ArgumentOutOfRangeException("region.height");
         }
 
         public void SyncHeightmap()
         {
             HeightsChanged();
-            if (!m_DirtyHeightmap.Has) return;
-            var region = m_DirtyHeightmap.PatchAligned(m_Resolution, true);
+            if (!Compat.TerrainCallbacksMeasured || !m_DirtyHeightmap.Has) return;
+            var region = m_DirtyHeightmap.HeightmapPatchAligned(m_Resolution);
             m_DirtyHeightmap.Clear();
             TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, true);
         }
 
         public void DirtyHeightmapRegion(RectInt region, TerrainHeightmapSyncControl syncControl)
         {
+            if (!Compat.TerrainCallbacksMeasured)
+            {
+                HeightsChanged(syncControl != TerrainHeightmapSyncControl.None);
+                return;
+            }
+            ValidateRegion(region, m_Resolution);
             bool synched = syncControl == TerrainHeightmapSyncControl.HeightAndLod;
-            if (synched) m_DirtyHeightmap.Clear();
-            else m_DirtyHeightmap.Add(region, m_Resolution);
+            if (!synched) m_DirtyHeightmap.Add(region, m_Resolution);
             HeightsChanged(synched);
             TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, synched);
         }
@@ -488,14 +525,25 @@ namespace UnityEngine
                     m_Solid[(yBase + y) * n + xBase + x] = holes[y, x];
             bool synched = m_DelayingHoles == 0;
             var region = new RectInt(xBase, yBase, width, height);
-            if (synched) m_DirtyHoles.Clear();
-            else m_DirtyHoles.Add(region, holesResolution);
-            HeightsChanged(synched);
-            TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, synched);
+            if (Compat.TerrainCallbacksMeasured)
+            {
+                if (!synched) m_DirtyHoles.Add(region, holesResolution);
+                HeightsChanged(synched);
+                TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, synched);
+            }
+            else
+            {
+                HeightsChanged();
+            }
         }
 
         public void SetHolesDelayLOD(int xBase, int yBase, bool[,] holes)
         {
+            if (!Compat.TerrainCallbacksMeasured)
+            {
+                SetHoles(xBase, yBase, holes);
+                return;
+            }
             m_DelayingHoles++;
             try { SetHoles(xBase, yBase, holes); }
             finally { m_DelayingHoles--; }
@@ -693,6 +741,8 @@ namespace UnityEngine
                 m_SplatVersion++;
                 return;
             }
+            if (string.IsNullOrEmpty(textureName))
+                throw new ArgumentNullException("textureName");
             if (textureName == AlphamapTextureName)
             {
                 m_SplatVersion++;
@@ -706,12 +756,12 @@ namespace UnityEngine
             {
                 HeightsChanged();
                 if (!m_DirtyHoles.Has) return;
-                var region = m_DirtyHoles.PatchAligned(holesResolution, false);
+                var region = m_DirtyHoles.HolesPatchAligned(holesResolution);
                 m_DirtyHoles.Clear();
                 TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, true);
                 return;
             }
-            throw new ArgumentException($"Unknown terrain texture name '{textureName}'.", nameof(textureName));
+            throw new ArgumentException($"Unrecognized terrain texture name: \"{textureName}\"");
         }
 
         public void DirtyTextureRegion(string textureName, RectInt region, bool allowDelayedCPUSync)
@@ -721,24 +771,36 @@ namespace UnityEngine
                 m_SplatVersion++;
                 return;
             }
-            bool synched = !allowDelayedCPUSync;
+            if (string.IsNullOrEmpty(textureName))
+                throw new ArgumentNullException("textureName");
+            int resolution;
             if (textureName == AlphamapTextureName)
-            {
-                if (synched) m_DirtyAlphamap.Clear();
-                else m_DirtyAlphamap.Add(region, m_AlphamapResolution);
-                m_SplatVersion++;
-                TerrainCallbacks.InvokeTextureChangedCallback(this, AlphamapTextureName, region, synched);
-                return;
-            }
+                resolution = m_AlphamapResolution;
+            else if (textureName == HolesTextureName)
+                resolution = holesResolution;
+            else
+                throw new ArgumentException($"Unrecognized terrain texture name: \"{textureName}\"");
+            ValidateRegion(region, resolution);
             if (textureName == HolesTextureName)
             {
-                if (synched) m_DirtyHoles.Clear();
-                else m_DirtyHoles.Add(region, holesResolution);
-                HeightsChanged(synched);
-                TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, synched);
+                m_DirtyHoles.Add(region, holesResolution);
+                if (!allowDelayedCPUSync)
+                    SyncTexture(textureName);
+                else
+                {
+                    HeightsChanged(false);
+                    TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, false);
+                }
                 return;
             }
-            throw new ArgumentException($"Unknown terrain texture name '{textureName}'.", nameof(textureName));
+            m_DirtyAlphamap.Add(region, m_AlphamapResolution);
+            if (!allowDelayedCPUSync)
+                SyncTexture(textureName);
+            else
+            {
+                m_SplatVersion++;
+                TerrainCallbacks.InvokeTextureChangedCallback(this, AlphamapTextureName, region, false);
+            }
         }
 
         public void CopyActiveRenderTextureToTexture(string textureName, int textureIndex, RectInt sourceRect, Vector2Int dest, bool allowDelayedCPUSync) =>

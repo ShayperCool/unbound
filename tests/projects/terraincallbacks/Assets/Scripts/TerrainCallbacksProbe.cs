@@ -41,6 +41,19 @@ public sealed class TerrainCallbacksProbe : MonoBehaviour
         m_Events.Add($"T:{tName}:{textureName ?? "<null>"}:{FmtRect(region)}:{(synched ? "1" : "0")}");
     }
 
+    void RecordException(string key, Action action)
+    {
+        try
+        {
+            action();
+            Record(key, false);
+        }
+        catch (Exception e)
+        {
+            Record(key, e.GetType().Name);
+        }
+    }
+
     void Flush(string key)
     {
         Record(key, string.Join("|", m_Events));
@@ -158,6 +171,40 @@ public sealed class TerrainCallbacksProbe : MonoBehaviour
         td.SyncHeightmap();
         Flush("single.syncSpanPatches");
 
+        // Boundary DelayLOD cases on res=33: far edge (32,32), shared border (16,20), exact patch (0..17), xMax=16
+        td.SetHeightsDelayLOD(32, 32, new float[1, 1]);
+        Flush("single.delayFarEdge");
+        td.SyncHeightmap();
+        Flush("single.syncFarEdge");
+
+        td.SetHeightsDelayLOD(16, 20, new float[2, 1]);
+        Flush("single.delaySharedBorder");
+        td.SyncHeightmap();
+        Flush("single.syncSharedBorder");
+
+        td.SetHeightsDelayLOD(0, 0, new float[17, 17]);
+        Flush("single.delayExactPatch0");
+        td.SyncHeightmap();
+        Flush("single.syncExactPatch0");
+
+        td.SetHeightsDelayLOD(14, 14, new float[2, 2]);
+        Flush("single.delayXMax16");
+        td.SyncHeightmap();
+        Flush("single.syncXMax16");
+
+        // Mixed delayed + immediate heightmap edits
+        td.SetHeightsDelayLOD(20, 20, new float[2, 2]);
+        td.SetHeights(1, 1, new float[2, 2]);
+        Flush("single.mixedDelayThenImmediateHeight");
+        td.SyncHeightmap();
+        Flush("single.syncAfterMixedHeight");
+
+        td.DirtyHeightmapRegion(new RectInt(20, 20, 2, 2), TerrainHeightmapSyncControl.None);
+        td.DirtyHeightmapRegion(new RectInt(1, 1, 2, 2), TerrainHeightmapSyncControl.HeightAndLod);
+        Flush("single.mixedDirtyNoneThenHeightAndLod");
+        td.SyncHeightmap();
+        Flush("single.syncAfterMixedDirtyHeight");
+
         // DirtyHeightmapRegion sync controls
         td.DirtyHeightmapRegion(new RectInt(5, 7, 3, 4), TerrainHeightmapSyncControl.None);
         Flush("single.dirtyHeightNone");
@@ -191,6 +238,13 @@ public sealed class TerrainCallbacksProbe : MonoBehaviour
         td.heightmapResolution = 65;
         Flush("single.setHeightmapResolution");
 
+        // Disjoint patches on res=65 with untouched middle patch
+        td.SetHeightsDelayLOD(2, 2, new float[2, 2]);
+        td.SetHeightsDelayLOD(50, 50, new float[2, 2]);
+        Flush("single.delayDisjointPatches65");
+        td.SyncHeightmap();
+        Flush("single.syncDisjointPatches65");
+
         // Holes: SetHoles, SetHolesDelayLOD, SyncTexture(HolesTextureName)
         td.SetHoles(2, 3, new bool[4, 5]);
         Flush("single.setHoles");
@@ -206,6 +260,33 @@ public sealed class TerrainCallbacksProbe : MonoBehaviour
         Flush("single.setHolesDelayPatch11");
         td.SyncTexture(TerrainData.HolesTextureName);
         Flush("single.syncHolesPatch11");
+
+        // Holes boundary & disjoint patches on holesRes=64
+        td.SetHolesDelayLOD(63, 63, new bool[1, 1]);
+        td.SyncTexture(TerrainData.HolesTextureName);
+        Flush("single.syncHolesFarEdge");
+
+        td.SetHolesDelayLOD(16, 16, new bool[1, 1]);
+        td.SyncTexture(TerrainData.HolesTextureName);
+        Flush("single.syncHolesBorder16");
+
+        td.SetHolesDelayLOD(2, 2, new bool[2, 2]);
+        td.SetHolesDelayLOD(50, 50, new bool[2, 2]);
+        td.SyncTexture(TerrainData.HolesTextureName);
+        Flush("single.syncHolesDisjoint64");
+
+        // Mixed delayed + immediate holes edits
+        td.SetHolesDelayLOD(20, 20, new bool[2, 2]);
+        td.SetHoles(1, 1, new bool[2, 2]);
+        Flush("single.mixedDelayThenImmediateHoles");
+        td.SyncTexture(TerrainData.HolesTextureName);
+        Flush("single.syncAfterMixedHoles");
+
+        td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(20, 20, 2, 2), true);
+        td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(1, 1, 2, 2), false);
+        Flush("single.mixedDirtyHolesDelayedThenImmediate");
+        td.SyncTexture(TerrainData.HolesTextureName);
+        Flush("single.syncAfterMixedDirtyHoles");
 
         // Clean SyncTexture(HolesTextureName)
         td.SyncTexture(TerrainData.HolesTextureName);
@@ -234,11 +315,38 @@ public sealed class TerrainCallbacksProbe : MonoBehaviour
         td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(1, 1, 2, 3), false);
         Flush("single.dirtyAlphaImmediate");
 
+        // Mixed delayed + immediate alphamap edits
+        td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(1, 2, 2, 2), true);
+        td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(8, 9, 2, 3), false);
+        Flush("single.mixedDirtyAlphaDelayedThenImmediate");
+        td.SyncTexture(TerrainData.AlphamapTextureName);
+        Flush("single.syncAfterMixedDirtyAlpha");
+
+        var alpha2 = new float[2, 2, 2];
+        for (int y = 0; y < 2; y++)
+            for (int x = 0; x < 2; x++)
+                alpha2[y, x, 0] = 1f;
+        td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(1, 2, 2, 2), true);
+        td.SetAlphamaps(8, 9, alpha2);
+        Flush("single.mixedDirtyAlphaThenSetAlphamaps");
+        td.SyncTexture(TerrainData.AlphamapTextureName);
+        Flush("single.syncAfterMixedSetAlphamaps");
+
         // DirtyTextureRegion + SyncTexture for holes
         td.DirtyTextureRegion(TerrainData.HolesTextureName, new RectInt(2, 2, 3, 4), true);
         Flush("single.dirtyHolesDelayed");
         td.SyncTexture(TerrainData.HolesTextureName);
         Flush("single.syncHolesAfterDelayed");
+
+        // Validation controls: out-of-range regions and null/empty/unknown texture names
+        RecordException("single.dirtyHeightNegXThrew", () => td.DirtyHeightmapRegion(new RectInt(-1, 0, 2, 2), TerrainHeightmapSyncControl.HeightAndLod));
+        RecordException("single.dirtyHeightZeroWThrew", () => td.DirtyHeightmapRegion(new RectInt(0, 0, 0, 2), TerrainHeightmapSyncControl.HeightAndLod));
+        RecordException("single.dirtyTexNullThrew", () => td.DirtyTextureRegion(null, new RectInt(0, 0, 1, 1), false));
+        RecordException("single.dirtyTexEmptyThrew", () => td.DirtyTextureRegion("", new RectInt(0, 0, 1, 1), false));
+        RecordException("single.dirtyTexZeroWThrew", () => td.DirtyTextureRegion(TerrainData.AlphamapTextureName, new RectInt(0, 0, 0, 1), false));
+        RecordException("single.syncTexNullThrew", () => td.SyncTexture(null));
+        RecordException("single.syncTexEmptyThrew", () => td.SyncTexture(""));
+        Flush("single.validationEvents");
 
         // Unknown textureName
         try
