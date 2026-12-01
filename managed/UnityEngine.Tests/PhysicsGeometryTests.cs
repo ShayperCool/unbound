@@ -88,14 +88,21 @@ namespace UnityEngine.Tests
                 Physics.SyncTransforms();
                 Assert.Equal(new Vector3(2f, 5f, 9f), box.GetGeometry<BoxGeometry>().HalfExtents);
 
-                // Zero dimension logs Stubs.Ignored and clamps to 1e-4f (matching CreateShape).
-                int boxZeroBefore = StubHits("UnityEngine.BoxCollider.GeometryHolder (zero dimension)");
-                box.size = new Vector3(0f, 2f, 3f);
+                // Zero and tiny (< 1e-4f) dimensions log Stubs.Ignored and clamp to 1e-4f (matching CreateShape).
+                int boxTinyBefore = StubHits("UnityEngine.BoxCollider.GeometryHolder (dimension < 1e-4f)");
+                box.size = new Vector3(0f, 1e-6f, 3f);
                 var clampedBox = box.GetGeometry<BoxGeometry>().HalfExtents;
                 Assert.Equal(1e-4f, clampedBox.x, 7);
-                Assert.Equal(5f, clampedBox.y, 5);
+                Assert.Equal(1e-4f, clampedBox.y, 7);
                 Assert.Equal(9f, clampedBox.z, 5);
-                Assert.Equal(boxZeroBefore + 1, StubHits("UnityEngine.BoxCollider.GeometryHolder (zero dimension)"));
+                Assert.Equal(boxTinyBefore + 1, StubHits("UnityEngine.BoxCollider.GeometryHolder (dimension < 1e-4f)"));
+
+                box.size = new Vector3(1f, 1e-6f, 3f);
+                var tinyBox = box.GetGeometry<BoxGeometry>().HalfExtents;
+                Assert.Equal(2f, tinyBox.x, 5);
+                Assert.Equal(1e-4f, tinyBox.y, 7);
+                Assert.Equal(9f, tinyBox.z, 5);
+                Assert.Equal(boxTinyBefore + 2, StubHits("UnityEngine.BoxCollider.GeometryHolder (dimension < 1e-4f)"));
 
                 box.enabled = false;
                 Assert.Equal(GeometryType.Invalid, box.GeometryHolder.Type);
@@ -108,10 +115,13 @@ namespace UnityEngine.Tests
                 Assert.Equal(GeometryType.Sphere, sphere.GeometryHolder.Type);
                 Assert.Equal(2.8f, sphere.GetGeometry<SphereGeometry>().Radius, 5);
 
-                int sphereZeroBefore = StubHits("UnityEngine.SphereCollider.GeometryHolder (zero radius)");
+                int sphereTinyBefore = StubHits("UnityEngine.SphereCollider.GeometryHolder (radius < 1e-4f)");
                 sphere.radius = 0f;
                 Assert.Equal(1e-4f, sphere.GetGeometry<SphereGeometry>().Radius, 7);
-                Assert.Equal(sphereZeroBefore + 1, StubHits("UnityEngine.SphereCollider.GeometryHolder (zero radius)"));
+                Assert.Equal(sphereTinyBefore + 1, StubHits("UnityEngine.SphereCollider.GeometryHolder (radius < 1e-4f)"));
+                sphere.radius = 1e-6f;
+                Assert.Equal(1e-4f, sphere.GetGeometry<SphereGeometry>().Radius, 7);
+                Assert.Equal(sphereTinyBefore + 2, StubHits("UnityEngine.SphereCollider.GeometryHolder (radius < 1e-4f)"));
 
                 go.SetActive(false);
                 Assert.Equal(GeometryType.Invalid, box.GeometryHolder.Type);
@@ -157,11 +167,14 @@ namespace UnityEngine.Tests
                 cap.height = 0.5f;
                 Assert.Equal(5e-6f, cap.GetGeometry<CapsuleGeometry>().HalfLength, 8);
 
-                // Zero radius logs Stubs.Ignored and clamps to 1e-4f.
-                int capZeroBefore = StubHits("UnityEngine.CapsuleCollider.GeometryHolder (zero radius)");
+                // Zero and tiny (< 1e-4f) radius log Stubs.Ignored and clamp to 1e-4f.
+                int capTinyBefore = StubHits("UnityEngine.CapsuleCollider.GeometryHolder (radius < 1e-4f)");
                 cap.radius = 0f;
                 Assert.Equal(1e-4f, cap.GetGeometry<CapsuleGeometry>().Radius, 7);
-                Assert.Equal(capZeroBefore + 1, StubHits("UnityEngine.CapsuleCollider.GeometryHolder (zero radius)"));
+                Assert.Equal(capTinyBefore + 1, StubHits("UnityEngine.CapsuleCollider.GeometryHolder (radius < 1e-4f)"));
+                cap.radius = 1e-6f;
+                Assert.Equal(1e-4f, cap.GetGeometry<CapsuleGeometry>().Radius, 7);
+                Assert.Equal(capTinyBefore + 2, StubHits("UnityEngine.CapsuleCollider.GeometryHolder (radius < 1e-4f)"));
 
                 // CharacterController scales capsule by 0.8f (k_ScaleCoeff) and tracks synced scale.
                 var ccGo = new GameObject("CharacterControllerTest");
@@ -189,8 +202,8 @@ namespace UnityEngine.Tests
                     Assert.Equal(1.2f, ccNonUniform.Radius, 5);
                     Assert.Equal(1.2f, ccNonUniform.HalfLength, 5);
 
-                    // Short CharacterController (height <= 2*radius) reports Stubs.Ignored and uses PhysX proxy clamp 4e-5f.
-                    int ccShortBefore = StubHits("UnityEngine.CharacterController.GeometryHolder (height <= 2 * radius)");
+                    // Short/tiny CharacterController (cylinder < 1e-4f) reports Stubs.Ignored and uses PhysX proxy clamp 4e-5f.
+                    int ccCylBefore = StubHits("UnityEngine.CharacterController.GeometryHolder (cylinder < 1e-4f)");
                     ccGo.transform.localScale = Vector3.one;
                     cc.radius = 1f;
                     cc.height = 1f;
@@ -198,7 +211,25 @@ namespace UnityEngine.Tests
                     var ccShort = cc.GetGeometry<CapsuleGeometry>();
                     Assert.Equal(0.8f, ccShort.Radius, 5);
                     Assert.Equal(4e-5f, ccShort.HalfLength, 8);
-                    Assert.Equal(ccShortBefore + 1, StubHits("UnityEngine.CharacterController.GeometryHolder (height <= 2 * radius)"));
+                    Assert.Equal(ccCylBefore + 1, StubHits("UnityEngine.CharacterController.GeometryHolder (cylinder < 1e-4f)"));
+
+                    // Sub-threshold positive cylinder (5e-5f in (0, 1e-4f)) also reports Stubs.Ignored.
+                    cc.radius = 0.5f;
+                    cc.height = 1.00005f;
+                    Physics.SyncTransforms();
+                    var ccSubThreshold = cc.GetGeometry<CapsuleGeometry>();
+                    Assert.Equal(0.4f, ccSubThreshold.Radius, 5);
+                    Assert.Equal(4e-5f, ccSubThreshold.HalfLength, 8);
+                    Assert.Equal(ccCylBefore + 2, StubHits("UnityEngine.CharacterController.GeometryHolder (cylinder < 1e-4f)"));
+
+                    // Zero-radius CharacterController reports Stubs.Ignored for radius < 1e-4f.
+                    int ccRadBefore = StubHits("UnityEngine.CharacterController.GeometryHolder (radius < 1e-4f)");
+                    cc.radius = 0f;
+                    cc.height = 2f;
+                    Physics.SyncTransforms();
+                    var ccZeroRad = cc.GetGeometry<CapsuleGeometry>();
+                    Assert.Equal(8e-5f, ccZeroRad.Radius, 8);
+                    Assert.Equal(ccRadBefore + 1, StubHits("UnityEngine.CharacterController.GeometryHolder (radius < 1e-4f)"));
                 }
                 finally
                 {
@@ -220,6 +251,9 @@ namespace UnityEngine.Tests
             var artGo = new GameObject("ArticulationMeshTest");
             var degenGo = new GameObject("DegenerateMeshTest");
             var mirrorGo = new GameObject("MirroredMeshTest");
+            var evenMirrorGo = new GameObject("EvenMirroredMeshTest");
+            var shearParent = new GameObject("ShearParent");
+            var shearChild = new GameObject("ShearChild");
             var terrainStaticGo = new GameObject("TerrainStaticTest");
             var terrainBodyGo = new GameObject("TerrainBodyTest");
             Mesh mesh = null;
@@ -272,13 +306,27 @@ namespace UnityEngine.Tests
                 degenMc.sharedMesh = degenerateMesh;
                 Assert.Equal(GeometryType.Invalid, degenMc.GeometryHolder.Type);
 
-                // Mirrored MeshCollider logs Stubs.Ignored because decomposition is unmeasured.
+                // Mirrored (1 or 2 negative axes) and sheared MeshColliders log Stubs.Ignored.
                 int mirrorBefore = StubHits("UnityEngine.MeshCollider.GeometryHolder (mirrored or sheared scale)");
                 mirrorGo.transform.localScale = new Vector3(-2f, 3f, 4f);
                 var mirrorMc = mirrorGo.AddComponent<MeshCollider>();
                 mirrorMc.sharedMesh = mesh;
                 Assert.Equal(GeometryType.TriangleMesh, mirrorMc.GeometryHolder.Type);
                 Assert.Equal(mirrorBefore + 1, StubHits("UnityEngine.MeshCollider.GeometryHolder (mirrored or sheared scale)"));
+
+                evenMirrorGo.transform.localScale = new Vector3(-2f, -3f, 4f);
+                var evenMirrorMc = evenMirrorGo.AddComponent<MeshCollider>();
+                evenMirrorMc.sharedMesh = mesh;
+                Assert.Equal(GeometryType.TriangleMesh, evenMirrorMc.GeometryHolder.Type);
+                Assert.Equal(mirrorBefore + 2, StubHits("UnityEngine.MeshCollider.GeometryHolder (mirrored or sheared scale)"));
+
+                shearParent.transform.localScale = new Vector3(1f, 3f, 1f);
+                shearChild.transform.SetParent(shearParent.transform, false);
+                shearChild.transform.localRotation = Quaternion.Euler(0f, 0f, 45f);
+                var shearMc = shearChild.AddComponent<MeshCollider>();
+                shearMc.sharedMesh = mesh;
+                Assert.Equal(GeometryType.TriangleMesh, shearMc.GeometryHolder.Type);
+                Assert.Equal(mirrorBefore + 3, StubHits("UnityEngine.MeshCollider.GeometryHolder (mirrored or sheared scale)"));
 
                 // TerrainCollider succeeds on a static GameObject, and returns Invalid on a Rigidbody.
                 var tcStatic = terrainStaticGo.AddComponent<TerrainCollider>();
@@ -301,6 +349,9 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(artGo);
                 Object.DestroyImmediate(degenGo);
                 Object.DestroyImmediate(mirrorGo);
+                Object.DestroyImmediate(evenMirrorGo);
+                Object.DestroyImmediate(shearChild);
+                Object.DestroyImmediate(shearParent);
                 Object.DestroyImmediate(terrainStaticGo);
                 Object.DestroyImmediate(terrainBodyGo);
                 if (mesh != null) Object.DestroyImmediate(mesh);
@@ -317,10 +368,15 @@ namespace UnityEngine.Tests
             try
             {
                 var box = go.AddComponent<BoxCollider>();
-                int before = StubHits("UnityEngine.Collider.GeometryHolder");
+                int holderBefore = StubHits("UnityEngine.Collider.GeometryHolder");
                 var holder = box.GeometryHolder;
                 Assert.Equal(default(GeometryHolder), holder);
-                Assert.Equal(before + 1, StubHits("UnityEngine.Collider.GeometryHolder"));
+                Assert.Equal(holderBefore + 1, StubHits("UnityEngine.Collider.GeometryHolder"));
+
+                int getBefore = StubHits("UnityEngine.Collider.GetGeometry");
+                var boxGeom = box.GetGeometry<BoxGeometry>();
+                Assert.Equal(default(BoxGeometry), boxGeom);
+                Assert.Equal(getBefore + 1, StubHits("UnityEngine.Collider.GetGeometry"));
             }
             finally
             {

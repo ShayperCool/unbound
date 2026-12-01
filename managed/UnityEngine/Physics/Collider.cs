@@ -139,7 +139,17 @@ namespace UnityEngine
             }
         }
 
-        public T GetGeometry<T>() where T : struct, LowLevelPhysics.IGeometry => GeometryHolder.As<T>();
+        public T GetGeometry<T>() where T : struct, LowLevelPhysics.IGeometry
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                MainThreadCheck.Check("get_GeometryHolder");
+                ThrowIfDestroyed();
+                Stubs.NotImplemented("UnityEngine.Collider.GetGeometry");
+                return default;
+            }
+            return GeometryHolder.As<T>();
+        }
 
         internal virtual LowLevelPhysics.GeometryHolder BuildGeometryHolder() => LowLevelPhysics.GeometryHolder.Invalid;
 
@@ -464,10 +474,10 @@ namespace UnityEngine
                 Mathf.Abs(m_Size.x) * s.x * 0.5f,
                 Mathf.Abs(m_Size.y) * s.y * 0.5f,
                 Mathf.Abs(m_Size.z) * s.z * 0.5f);
-            if (half.x <= 0f || half.y <= 0f || half.z <= 0f)
+            if (half.x < 1e-4f || half.y < 1e-4f || half.z < 1e-4f)
             {
-                Stubs.Ignored("UnityEngine.BoxCollider.GeometryHolder (zero dimension)",
-                    "Unity's zero-dimension BoxCollider minimum half-extent is unmeasured; clamping to 1e-4f");
+                Stubs.Ignored("UnityEngine.BoxCollider.GeometryHolder (dimension < 1e-4f)",
+                    "Unity's tiny-dimension BoxCollider minimum half-extent is unmeasured; clamping to 1e-4f");
                 half = Vector3.Max(half, new Vector3(1e-4f, 1e-4f, 1e-4f));
             }
             return LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.BoxGeometry(half));
@@ -529,10 +539,10 @@ namespace UnityEngine
         {
             var s = AxisScales(m_Registered ? m_ShapeMatrix : transform.localToWorldMatrix);
             float r = Mathf.Abs(m_Radius) * Mathf.Max(s.x, Mathf.Max(s.y, s.z));
-            if (r <= 0f)
+            if (r < 1e-4f)
             {
-                Stubs.Ignored("UnityEngine.SphereCollider.GeometryHolder (zero radius)",
-                    "Unity's zero-radius SphereCollider minimum radius is unmeasured; clamping to 1e-4f");
+                Stubs.Ignored("UnityEngine.SphereCollider.GeometryHolder (radius < 1e-4f)",
+                    "Unity's tiny-radius SphereCollider minimum radius is unmeasured; clamping to 1e-4f");
                 r = 1e-4f;
             }
             return LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.SphereGeometry(r));
@@ -645,10 +655,10 @@ namespace UnityEngine
             // with minimum halfLength 5e-6.
             var s = AxisScales(m_Registered ? m_ShapeMatrix : transform.localToWorldMatrix);
             float r = Mathf.Abs(m_Radius) * Mathf.Max(s.x, s.z);
-            if (r <= 0f)
+            if (r < 1e-4f)
             {
-                Stubs.Ignored("UnityEngine.CapsuleCollider.GeometryHolder (zero radius)",
-                    "Unity's zero-radius CapsuleCollider minimum radius is unmeasured; clamping to 1e-4f");
+                Stubs.Ignored("UnityEngine.CapsuleCollider.GeometryHolder (radius < 1e-4f)",
+                    "Unity's tiny-radius CapsuleCollider minimum radius is unmeasured; clamping to 1e-4f");
                 r = 1e-4f;
             }
             float half = Mathf.Max(5e-6f, Mathf.Abs(m_Height) * s.y * 0.5f - r);
@@ -709,10 +719,17 @@ namespace UnityEngine
             var c2 = new Vector3(m.m02, m.m12, m.m22);
             var s = new Vector3(c0.magnitude, c1.magnitude, c2.magnitude);
             float det = Vector3.Dot(Vector3.Cross(c0, c1), c2);
+            var signed = m_Registered
+                ? new Vector3(
+                    Vector3.Dot(m_ShapeRotation * Vector3.right, c0),
+                    Vector3.Dot(m_ShapeRotation * Vector3.up, c1),
+                    Vector3.Dot(m_ShapeRotation * Vector3.forward, c2))
+                : transform.lossyScale;
+            bool mirrored = det < 0f || signed.x < 0f || signed.y < 0f || signed.z < 0f;
             bool sheared = Mathf.Abs(Vector3.Dot(c0, c1)) > 1e-4f * s.x * s.y
                 || Mathf.Abs(Vector3.Dot(c0, c2)) > 1e-4f * s.x * s.z
                 || Mathf.Abs(Vector3.Dot(c1, c2)) > 1e-4f * s.y * s.z;
-            if (det < 0f || sheared)
+            if (mirrored || sheared)
             {
                 Stubs.Ignored("UnityEngine.MeshCollider.GeometryHolder (mirrored or sheared scale)",
                     "Unity's Scale/ScaleAxisRotation decomposition for mirrored or sheared MeshColliders is unmeasured");
