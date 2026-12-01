@@ -1141,7 +1141,7 @@ namespace Unbound.Runtime
         static readonly Dictionary<Type, (bool CopyFrom, bool ReadSerialized)> s_ComponentCopySupport =
             new Dictionary<Type, (bool, bool)>();
 
-        static (bool CopyFrom, bool ReadSerialized) ComponentCopySupport(Type type)
+        internal static (bool CopyFrom, bool ReadSerialized) ComponentCopySupport(Type type)
         {
             if (s_ComponentCopySupport.TryGetValue(type, out var info)) return info;
             const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;

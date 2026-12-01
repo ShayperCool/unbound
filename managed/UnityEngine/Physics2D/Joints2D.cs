@@ -186,6 +186,7 @@ namespace UnityEngine
         {
             base.CopyFrom(source, remap); var s = (AnchoredJoint2D)source;
             m_Anchor = s.m_Anchor; m_ConnectedAnchor = s.m_ConnectedAnchor; m_AutoAnchor = s.m_AutoAnchor;
+            m_ReferenceConfigured = false;
         }
     }
 

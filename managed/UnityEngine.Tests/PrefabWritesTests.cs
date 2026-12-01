@@ -2825,5 +2825,68 @@ namespace UnityEngine.Tests
             Assert.True(EditorUtility.IsDirty(depRoot));
             Assert.NotNull(PrefabAssets.Refusal(depFile));
         }
+
+        /// <summary>R6 findings #1 &amp; #2 regressions: adding disabled and enabled non-Writable
+        /// components (BoxCollider2D) to a prefab and merging into an active scene instance must
+        /// unregister disabled components from Physics2DWorld, rebuild enabled Physics2DWorld
+        /// fixtures with the copied geometry, and log a warning when a ReadSerialized component
+        /// lacks CopyFrom (OffMeshLink).</summary>
+        [Fact]
+        public void MergeAddedNonWritableComponentsSyncPhysics2DAndWarnWithoutCopyFrom()
+        {
+            var inst = (GameObject)PrefabUtility.InstantiatePrefab(m_Asset);
+            m_Made.Add(inst);
+            inst.transform.position = Vector3.zero;
+            Assert.True(inst.activeInHierarchy);
+            Assert.Null(Physics2D.OverlapPoint(Vector2.zero));
+            var data = PrefabLinks.Of(inst).Instance;
+
+            // 1. Add a disabled BoxCollider2D (size = (4, 2), enabled = false): AddComponent
+            // registers it initially, so Merge must run OnEngineDisable before CopyFrom and leave
+            // it unregistered in Physics2DWorld.
+            var snapshot1 = PrefabInstances.Capture(data, new ValueReferences());
+            using (ObjectRegistry.AsAssets())
+            {
+                var disabledCol = (BoxCollider2D)AssetComponent(m_Asset, typeof(BoxCollider2D), 360);
+                disabledCol.size = new Vector2(4f, 2f);
+                disabledCol.m_Enabled = false;
+            }
+            AssetDatabaseRuntime.RefreshObjects(m_File, new List<long>());
+            PrefabInstances.Merge(data, snapshot1);
+            var colsAfterDisabled = inst.GetComponents<BoxCollider2D>();
+            Assert.Single(colsAfterDisabled);
+            Assert.False(colsAfterDisabled[0].enabled);
+            Assert.Equal(new Vector2(4f, 2f), colsAfterDisabled[0].size);
+            Assert.False(colsAfterDisabled[0].m_Registered);
+            Assert.Null(Physics2D.OverlapPoint(Vector2.zero));
+
+            // 2. Add an enabled BoxCollider2D (size = (6, 4), enabled = true): AddComponent builds
+            // a default (1, 1) Box2D fixture, so Merge must disable -> CopyFrom -> re-enable to
+            // rebuild the Box2D fixture at (6, 4) (overlapping (2.5, 0) outside default [-0.5, 0.5]).
+            var snapshot2 = PrefabInstances.Capture(data, new ValueReferences());
+            using (ObjectRegistry.AsAssets())
+            {
+                var enabledCol = (BoxCollider2D)AssetComponent(m_Asset, typeof(BoxCollider2D), 361);
+                enabledCol.size = new Vector2(6f, 4f);
+                enabledCol.m_Enabled = true;
+            }
+            AssetDatabaseRuntime.RefreshObjects(m_File, new List<long>());
+            PrefabInstances.Merge(data, snapshot2);
+            var colsAfterEnabled = inst.GetComponents<BoxCollider2D>();
+            Assert.Equal(2, colsAfterEnabled.Length);
+            Assert.False(colsAfterEnabled[0].m_Registered);
+            Assert.True(colsAfterEnabled[1].enabled);
+            Assert.Equal(new Vector2(6f, 4f), colsAfterEnabled[1].size);
+            Assert.True(colsAfterEnabled[1].m_Registered);
+            Assert.Same(colsAfterEnabled[1], Physics2D.OverlapPoint(new Vector2(2.5f, 0f)));
+
+            // 3. Add a ReadSerialized component without CopyFrom (OffMeshLink): logs loud warning.
+            var snapshot3 = PrefabInstances.Capture(data, new ValueReferences());
+            using (ObjectRegistry.AsAssets())
+                AssetComponent(m_Asset, typeof(UnityEngine.AI.OffMeshLink), 362);
+            AssetDatabaseRuntime.RefreshObjects(m_File, new List<long>());
+            var warnings = CaptureWarnings(() => PrefabInstances.Merge(data, snapshot3));
+            Assert.Contains(warnings, w => w.Contains("OffMeshLink has no CopyFrom override"));
+        }
     }
 }
