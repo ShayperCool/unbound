@@ -28,6 +28,8 @@
 {"k":"pick.submesh0.matIndex","v":0}
 {"k":"pick.submesh1.name","v":"SubmeshQuad"}
 {"k":"pick.submesh1.matIndex","v":1}
+{"k":"pick.submesh1SelectBase.name","v":"SubmeshQuad"}
+{"k":"pick.submesh1SelectBase.matIndex","v":0}
 {"k":"pick.rectAll","v":"BackCube,FrontCube,HandlesVisualCam,SideChild,SubmeshQuad"}
 {"k":"pick.rectRight","v":"SideChild"}
 {"k":"vertex.hit","v":true}
@@ -37,4 +39,7 @@
 {"k":"vertex.explicitList","v":true}
 {"k":"vertex.explicitListX","v":2.25}
 {"k":"vertex.emptyList","v":false}
+{"k":"pick.nullCam","v":"NullReferenceException"}
+{"k":"pick.rectNullCam","v":"NullReferenceException"}
+{"k":"vertex.nullCam","v":"NullReferenceException"}
 {"k":"complete","v":true}
