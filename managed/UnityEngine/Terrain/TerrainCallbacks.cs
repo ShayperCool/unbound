@@ -44,7 +44,7 @@ namespace UnityEngine
             if (cb == null) return;
             var terrains = terrainData.users;
             for (int i = 0; i < terrains.Length; i++)
-                if (terrains[i].isActiveAndEnabled)
+                if (terrains[i] != null && terrains[i].IsActiveAndEnabledNoThrow)
                     cb.Invoke(terrains[i], heightRegion, synched);
         }
 
@@ -55,7 +55,7 @@ namespace UnityEngine
             if (cb == null) return;
             var terrains = terrainData.users;
             for (int i = 0; i < terrains.Length; i++)
-                if (terrains[i].isActiveAndEnabled)
+                if (terrains[i] != null && terrains[i].IsActiveAndEnabledNoThrow)
                     cb.Invoke(terrains[i], textureName, texelRegion, synched);
         }
     }
