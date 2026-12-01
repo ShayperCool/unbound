@@ -27,6 +27,7 @@ namespace UnityEditor
         [NonSerialized] static readonly Quaternion kDefaultRotation = Quaternion.LookRotation(new Vector3(-1f, -0.7f, -1f));
         const float kDefaultViewSize = 10f;
         const float kDefaultPerspectiveFov = 60f;
+        const float kOrthoThresholdAngle = 3f;
         const string kCameraRectVisualElementName = "unity-scene-view-camera-rect";
 
         const string kShadingMode = "Shading Mode";
@@ -105,6 +106,7 @@ namespace UnityEditor
         {
             if (!Compat.DefaultConstructorStateMeasured)
                 return;
+            depthBufferBits = 32;
             m_SceneIsLit = true;
             m_Gizmos = true;
             m_ShowGrid = true;
@@ -142,6 +144,8 @@ namespace UnityEditor
                     m_2DMode = true;
                     m_ModeChanged2D?.Invoke(true);
                 }
+                if (Tools.current == Tool.Move)
+                    Tools.current = Tool.Rect;
             }
         }
 
@@ -481,10 +485,10 @@ namespace UnityEditor
                     return default;
                 }
                 EnsureAnimFields();
+                float fov = m_Ortho.Fade(kDefaultPerspectiveFov, 0f);
                 float res;
-                if (!m_Ortho.value)
+                if (fov > kOrthoThresholdAngle)
                 {
-                    float fov = m_Ortho.Fade(kDefaultPerspectiveFov, 0f);
                     res = size / Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad);
                 }
                 else
@@ -731,12 +735,6 @@ namespace UnityEditor
             }
         }
 
-        public SceneView()
-        {
-            if (Compat.DefaultConstructorStateMeasured)
-                depthBufferBits = 32;
-        }
-
         [Unbound.ImplementedIn("6000.0")]
         public override void OnEnable()
         {
@@ -842,11 +840,12 @@ namespace UnityEditor
 
         void EnsureLowResolutionForAspectRatios()
         {
-            if (m_LowResolutionForAspectRatios != null && m_LowResolutionForAspectRatios.Length == kSizeGroupCount)
+            int oldLen = m_LowResolutionForAspectRatios?.Length ?? 0;
+            if (oldLen >= kSizeGroupCount)
                 return;
-            m_LowResolutionForAspectRatios = new bool[kSizeGroupCount];
-            bool standaloneDefault = GUIUtility.pixelsPerPoint <= 1f;
-            m_LowResolutionForAspectRatios[(int)SizeGroupKey.Standalone] = standaloneDefault;
+            Array.Resize(ref m_LowResolutionForAspectRatios, kSizeGroupCount);
+            if (oldLen <= (int)SizeGroupKey.Standalone)
+                m_LowResolutionForAspectRatios[(int)SizeGroupKey.Standalone] = GUIUtility.pixelsPerPoint <= 1f;
         }
 
         public bool forceLowResolutionAspectRatios
