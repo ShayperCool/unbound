@@ -391,7 +391,8 @@ namespace UnityEditor
         }
 
         /// <summary>A selection change (the Editor records them as undoable).</summary>
-        internal static void RecordSelection(int[] before, int beforeActive, int[] after, int afterActive)
+        internal static void RecordSelection(int[] before, int beforeActive, int beforeContext, DataMode beforeDataMode,
+            int[] after, int afterActive, int afterContext, DataMode afterDataMode)
         {
             // Selection changes in one group make one operation, named by the latest.
             var group = Current(false);
@@ -399,12 +400,15 @@ namespace UnityEditor
             {
                 last.After = after;
                 last.AfterActive = afterActive;
+                last.AfterContext = afterContext;
+                last.AfterDataMode = afterDataMode;
                 last.Name = after.Length > 1 ? "Select Multiple from Project" : "Selection Change";
                 return;
             }
             Add(new SelectionOperation
             {
-                Before = before, BeforeActive = beforeActive, After = after, AfterActive = afterActive,
+                Before = before, BeforeActive = beforeActive, BeforeContext = beforeContext, BeforeDataMode = beforeDataMode,
+                After = after, AfterActive = afterActive, AfterContext = afterContext, AfterDataMode = afterDataMode,
                 Name = after.Length > 1 ? "Select Multiple from Project" : "Selection Change",
             });
         }
@@ -816,16 +820,18 @@ namespace UnityEditor
         {
             public int[] Before, After;
             public int BeforeActive, AfterActive;
+            public int BeforeContext, AfterContext;
+            public DataMode BeforeDataMode, AfterDataMode;
 
             public override void Undo()
             {
-                Selection.Restore(Before, BeforeActive);
+                Selection.Restore(Before, BeforeActive, BeforeContext, BeforeDataMode);
                 OnSelectionUndo(redo: false);
             }
 
             public override void Redo()
             {
-                Selection.Restore(After, AfterActive);
+                Selection.Restore(After, AfterActive, AfterContext, AfterDataMode);
                 OnSelectionUndo(redo: true);
             }
         }

@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Unbound.Runtime;
+using UnityEditor.SceneManagement;
 using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
 
 namespace UnityEditor
@@ -13,14 +17,36 @@ namespace UnityEditor
     {
         public delegate void CallbackFunction();
         public delegate void ProjectWindowItemCallback(string guid, Rect selectionRect);
+        public delegate void ProjectWindowItemInstanceCallback(int instanceID, Rect selectionRect);
         public delegate void HierarchyWindowItemCallback(int instanceID, Rect selectionRect);
+        public delegate void SerializedPropertyCallbackFunction(GenericMenu menu, SerializedProperty property);
+
+        internal static UnityAction projectWasLoaded;
+        internal static UnityAction editorApplicationQuit;
 
         public static CallbackFunction update;
         public static CallbackFunction delayCall;
         public static CallbackFunction searchChanged;
         public static CallbackFunction modifierKeysChanged;
         public static ProjectWindowItemCallback projectWindowItemOnGUI;
+        public static ProjectWindowItemInstanceCallback projectWindowItemInstanceOnGUI;
         public static HierarchyWindowItemCallback hierarchyWindowItemOnGUI;
+        internal static CallbackFunction refreshHierarchy;
+        internal static CallbackFunction dirtyHierarchySorting;
+        [Obsolete("Use EditorApplication.hierarchyChanged")]
+        public static CallbackFunction hierarchyWindowChanged;
+        [Obsolete("Use EditorApplication.projectChanged")]
+        public static CallbackFunction projectWindowChanged;
+        internal static CallbackFunction assetLabelsChanged;
+        internal static CallbackFunction assetBundleNameChanged;
+        internal static CallbackFunction fileMenuSaved;
+        [Obsolete("Use EditorApplication.playModeStateChanged and/or EditorApplication.pauseStateChanged")]
+        public static CallbackFunction playmodeStateChanged;
+        internal static CallbackFunction globalEventHandler;
+        internal static CallbackFunction shortcutHelperBarEventHandler;
+        internal static Func<bool> doPressedKeysTriggerAnyShortcut;
+        internal static CallbackFunction windowsReordered;
+        public static SerializedPropertyCallbackFunction contextualPropertyMenu;
 
         public static event Action<PlayModeStateChange> playModeStateChanged;
         public static event Action<PauseState> pauseStateChanged;
@@ -109,6 +135,154 @@ namespace UnityEditor
         [Unbound.EditorFaithful("Unbound runs its Editor updates every frame, so nothing waits for a signal")]
         internal static void SignalTick() { }
 
+        static void RunTickCallbacks()
+        {
+            var ticks = tick;
+            if (ticks == null) return;
+            foreach (CallbackFunction call in ticks.GetInvocationList())
+            {
+                try { call(); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+        }
+
+        static void RunUpdateCallbacks()
+        {
+            if (update == null) return;
+            foreach (CallbackFunction call in update.GetInvocationList())
+            {
+                long start = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                try { call(); }
+                catch (Exception e) { Debug.LogException(e); }
+                if (Trace.PerfOn) Trace.Perf("EditorApplication.update " + call.Method.DeclaringType?.FullName + "." + call.Method.Name, start);
+            }
+        }
+
+        static void RunDelayCallbacks()
+        {
+            var calls = delayCall;
+            delayCall = null;
+            if (calls == null) return;
+            foreach (CallbackFunction call in calls.GetInvocationList())
+            {
+                try { call(); }
+                catch (Exception e) { Debug.LogException(e); }
+            }
+        }
+
+        internal static void Internal_CallUpdateFunctions()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.Internal_CallUpdateFunctions");
+                return;
+            }
+            RunUpdateCallbacks();
+        }
+
+        internal static void Internal_InvokeTickEvents()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.Internal_InvokeTickEvents");
+                return;
+            }
+            RunTickCallbacks();
+        }
+
+        internal static void Internal_CallDelayFunctions()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.Internal_CallDelayFunctions");
+                return;
+            }
+            RunDelayCallbacks();
+        }
+
+        internal static void Internal_SwitchSkin()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.Internal_SwitchSkin");
+                return;
+            }
+            EditorGUIUtility.Internal_SwitchSkin();
+        }
+
+        static void Internal_ProjectWasLoaded() => projectWasLoaded?.Invoke();
+
+        static void Internal_CallHierarchyHasChanged()
+        {
+#pragma warning disable 618
+            hierarchyWindowChanged?.Invoke();
+#pragma warning restore 618
+            hierarchyChanged?.Invoke();
+        }
+
+        static void Internal_CallProjectHasChanged()
+        {
+#pragma warning disable 618
+            projectWindowChanged?.Invoke();
+#pragma warning restore 618
+            projectChanged?.Invoke();
+        }
+
+        internal static void Internal_CallSearchHasChanged()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.Internal_CallSearchHasChanged");
+                return;
+            }
+            searchChanged?.Invoke();
+        }
+
+        internal static void Internal_CallAssetLabelsHaveChanged()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.Internal_CallAssetLabelsHaveChanged");
+                return;
+            }
+            assetLabelsChanged?.Invoke();
+        }
+
+        internal static void Internal_CallAssetBundleNameChanged()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.Internal_CallAssetBundleNameChanged");
+                return;
+            }
+            assetBundleNameChanged?.Invoke();
+        }
+
+        internal static void Internal_FileMenuSaved()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.Internal_FileMenuSaved");
+                return;
+            }
+            fileMenuSaved?.Invoke();
+        }
+
+        static void Internal_CallWindowsReordered() => windowsReordered?.Invoke();
+
+        static bool DoPressedKeysTriggerAnyShortcutHandler() => doPressedKeysTriggerAnyShortcut != null && doPressedKeysTriggerAnyShortcut();
+
+        internal static void TogglePlaying()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.TogglePlaying");
+                return;
+            }
+            isPlaying = !isPlaying;
+            UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+        }
+
         static void RunEditorCallbacks()
         {
             // Each Editor update starts a frame: prefab instances take the changes made by script
@@ -120,37 +294,11 @@ namespace UnityEditor
             catch (Exception e) { Debug.LogException(e); }
             // The channel service's messages reach their handlers each update (channelmessages).
             UnityEditor.MPE.ChannelService.EditorUpdate();
-            var ticks = tick;
-            if (ticks != null)
-            {
-                foreach (CallbackFunction call in ticks.GetInvocationList())
-                {
-                    try { call(); }
-                    catch (Exception e) { Debug.LogException(e); }
-                }
-            }
-            if (update != null)
-            {
-                foreach (CallbackFunction call in update.GetInvocationList())
-                {
-                    long start = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    try { call(); }
-                    catch (Exception e) { Debug.LogException(e); }
-                    if (Trace.PerfOn) Trace.Perf("EditorApplication.update " + call.Method.DeclaringType?.FullName + "." + call.Method.Name, start);
-                }
-            }
+            RunTickCallbacks();
+            RunUpdateCallbacks();
             // delayCall runs after update: one registered by an update handler runs in the same
             // update (matches the Unity 6000.0.71f1 Editor, tests/projects/editorhooks frame1).
-            var calls = delayCall;
-            delayCall = null;
-            if (calls != null)
-            {
-                foreach (CallbackFunction call in calls.GetInvocationList())
-                {
-                    try { call(); }
-                    catch (Exception e) { Debug.LogException(e); }
-                }
-            }
+            RunDelayCallbacks();
         }
 
         public static bool isPlaying
@@ -172,7 +320,15 @@ namespace UnityEditor
                 bool playing = EditorSession.IsPlaying;
                 if (value && playing) Native.Log((int)LogType.Log, "[Unbound] Play mode paused: frames stop until EditorApplication.isPaused is false again (Ctrl+Shift+P in the window)");
                 if (playing || Compat.EditorPauseEventsMeasured)
+                {
+                    if (Compat.EditorAppSelectionHelpersMeasured)
+                    {
+#pragma warning disable 618
+                        playmodeStateChanged?.Invoke();
+#pragma warning restore 618
+                    }
                     pauseStateChanged?.Invoke(value ? PauseState.Paused : PauseState.Unpaused);
+                }
             }
         }
 
@@ -207,9 +363,327 @@ namespace UnityEditor
         public static string applicationPath => OperatingSystem.IsMacOS()
             ? System.IO.Path.GetDirectoryName(UnityInstallInfo.DataPath.TrimEnd('/'))
             : System.IO.Path.Combine(UnityInstallInfo.DataPath, "..", "Unity");
+
+        internal static string kLastOpenedScene
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.kLastOpenedScene");
+                    return default;
+                }
+                return "LastOpenedScene";
+            }
+        }
+
+        [Obsolete("ScriptingRuntimeVersion has been deprecated in 2019.3 due to the removal of legacy mono")]
+        public static ScriptingRuntimeVersion scriptingRuntimeVersion
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.scriptingRuntimeVersion");
+                    return default;
+                }
+                return ScriptingRuntimeVersion.Latest;
+            }
+        }
+
+        internal static bool isBuildingAnyResources
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.isBuildingAnyResources");
+                    return default;
+                }
+                return false;
+            }
+        }
+
+        internal static bool isPackageManagerDisabled
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.isPackageManagerDisabled");
+                    return default;
+                }
+                return false;
+            }
+        }
+
+        internal static Object tagManager
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.tagManager");
+                    return default;
+                }
+                return SettingsAssets.Singleton("TagManager");
+            }
+        }
+
+        internal static Object renderSettings
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.renderSettings");
+                    return default;
+                }
+                return RenderSettings.GetRenderSettings();
+            }
+        }
+
+        internal static GUID buildSessionGUID
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.buildSessionGUID");
+                    return default;
+                }
+                return default;
+            }
+        }
+
+        internal static bool IsInitialized()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.IsInitialized");
+                return default;
+            }
+            return true;
+        }
+
+        internal static string GetDefaultProjectName()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.GetDefaultProjectName");
+                return default;
+            }
+            if (isTemporaryProject) return PlayerSettings.productName;
+            string root = !string.IsNullOrEmpty(ProjectInfo.ProjectRootPath)
+                ? ProjectInfo.ProjectRootPath
+                : !string.IsNullOrEmpty(ProjectInfo.ProjectPath)
+                    ? ProjectInfo.ProjectPath
+                    : Path.GetDirectoryName(Application.dataPath);
+            return Path.GetFileName(root?.TrimEnd('/', '\\'));
+        }
+
+        internal static void RequestRepaintAllViews()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.RequestRepaintAllViews");
+                return;
+            }
+            foreach (GUIView view in Resources.FindObjectsOfTypeAll(typeof(GUIView)))
+                view.Repaint();
+        }
+
         [Obsolete("Use EditorSceneManager to see which scenes are currently loaded")]
         [Unbound.EditorFaithful("Unity's obsolete setter does nothing too")]
         public static string currentScene { get => UnityEngine.SceneManagement.SceneManager.GetActiveScene().path; set { } }
+
+        [Obsolete("Use Scene.isDirty instead. Use EditorSceneManager.GetScene API to get each open scene")]
+        public static bool isSceneDirty
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.isSceneDirty");
+                    return default;
+                }
+                return EditorSceneManager.GetActiveScene().isDirty;
+            }
+        }
+
+        [Obsolete("Use EditorSceneManager.LoadSceneInPlayMode instead.")]
+        public static void LoadLevelInPlayMode(string path)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.LoadLevelInPlayMode");
+                return;
+            }
+            EditorSceneManager.LoadSceneInPlayMode(path, new LoadSceneParameters { loadSceneMode = LoadSceneMode.Single });
+        }
+
+        [Obsolete("Use EditorSceneManager.LoadSceneInPlayMode instead.")]
+        public static void LoadLevelAdditiveInPlayMode(string path)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.LoadLevelAdditiveInPlayMode");
+                return;
+            }
+            EditorSceneManager.LoadSceneInPlayMode(path, new LoadSceneParameters { loadSceneMode = LoadSceneMode.Additive });
+        }
+
+        [Obsolete("Use EditorSceneManager.LoadSceneAsyncInPlayMode instead.")]
+        public static AsyncOperation LoadLevelAsyncInPlayMode(string path)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.LoadLevelAsyncInPlayMode");
+                return default;
+            }
+            return EditorSceneManager.LoadSceneAsyncInPlayMode(path, new LoadSceneParameters { loadSceneMode = LoadSceneMode.Single });
+        }
+
+        [Obsolete("Use EditorSceneManager.LoadSceneAsyncInPlayMode instead.")]
+        public static AsyncOperation LoadLevelAdditiveAsyncInPlayMode(string path)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.LoadLevelAdditiveAsyncInPlayMode");
+                return default;
+            }
+            return EditorSceneManager.LoadSceneAsyncInPlayMode(path, new LoadSceneParameters { loadSceneMode = LoadSceneMode.Additive });
+        }
+
+        [Obsolete("Use AssetDatabase.SaveAssets instead (UnityUpgradable) -> AssetDatabase.SaveAssets()", true)]
+        public static void SaveAssets()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.SaveAssets");
+            }
+        }
+
+        [Obsolete("Use EditorSceneManager.NewScene (NewSceneSetup.DefaultGameObjects)")]
+        public static void NewScene()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.NewScene");
+                return;
+            }
+            EditorSceneManager.NewScene(NewSceneSetup.DefaultGameObjects);
+        }
+
+        [Obsolete("Use EditorSceneManager.NewScene (NewSceneSetup.EmptyScene)")]
+        public static void NewEmptyScene()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.NewEmptyScene");
+                return;
+            }
+            EditorSceneManager.NewScene(NewSceneSetup.EmptyScene);
+        }
+
+        [Obsolete("Use EditorSceneManager.OpenScene")]
+        public static bool OpenScene(string path)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.OpenScene");
+                return default;
+            }
+            if (!isPlaying)
+                return EditorSceneManager.OpenScene(path).IsValid();
+            throw new InvalidOperationException("EditorApplication.OpenScene() cannot be called when in the Unity Editor is in play mode.");
+        }
+
+        [Obsolete("Use EditorSceneManager.OpenScene")]
+        public static void OpenSceneAdditive(string path)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.OpenSceneAdditive");
+                return;
+            }
+            if (Application.isPlaying)
+            {
+                Debug.LogWarning("Exiting playmode.\n" +
+                    "OpenSceneAdditive was called at a point where there was no active scene.\n" +
+                    "This usually means it was called in a PostprocessScene function during scene loading or it was called during playmode.\n" +
+                    "This is no longer allowed. Use SceneManager.LoadScene to load scenes at runtime or in playmode.");
+            }
+            var srcScene = EditorSceneManager.OpenScene(path, OpenSceneMode.Additive);
+            var dstScene = EditorSceneManager.GetActiveScene();
+            SceneManager.MergeScenes(srcScene, dstScene);
+        }
+
+        [Obsolete("Use EditorSceneManager.SaveScene")]
+        public static bool SaveScene()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.SaveScene");
+                return default;
+            }
+            return EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), "", false);
+        }
+
+        [Obsolete("Use EditorSceneManager.SaveScene")]
+        public static bool SaveScene(string path)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.SaveScene");
+                return default;
+            }
+            return EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), path, false);
+        }
+
+        [Obsolete("Use EditorSceneManager.SaveScene")]
+        public static bool SaveScene(string path, bool saveAsCopy)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.SaveScene");
+                return default;
+            }
+            return EditorSceneManager.SaveScene(EditorSceneManager.GetActiveScene(), path, saveAsCopy);
+        }
+
+        [Obsolete("Use EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo")]
+        public static bool SaveCurrentSceneIfUserWantsTo()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.SaveCurrentSceneIfUserWantsTo");
+                return default;
+            }
+            return EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo();
+        }
+
+        [Obsolete("This function is internal and no longer supported")]
+        internal static bool SaveCurrentSceneIfUserWantsToForce()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.SaveCurrentSceneIfUserWantsToForce");
+                return default;
+            }
+            return false;
+        }
+
+        [Obsolete("Use EditorSceneManager.MarkSceneDirty or EditorSceneManager.MarkAllScenesDirty")]
+        public static void MarkSceneDirty()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.MarkSceneDirty");
+                return;
+            }
+            EditorSceneManager.MarkSceneDirty(EditorSceneManager.GetActiveScene());
+        }
 
         public static void ExitPlaymode() => EditorSession.Request(false);
         public static void EnterPlaymode() => EditorSession.Request(true);
@@ -223,14 +697,43 @@ namespace UnityEditor
         public static void Beep() => Stubs.Ignored("EditorApplication.Beep", "plays no system sound");
         /// <summary>Requests an Edit mode script update even without a scene modification.</summary>
         public static void QueuePlayerLoopUpdate() => EditorSession.QueuePlayerLoopUpdate();
+
+        internal static void SetSceneRepaintDirty()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.SetSceneRepaintDirty");
+                return;
+            }
+            EditorSession.QueuePlayerLoopUpdate();
+        }
+
         [Unbound.EditorFaithful("no Hierarchy window is open (as the batch-mode Editor)")]
-        public static void RepaintHierarchyWindow() { }
+        public static void RepaintHierarchyWindow()
+        {
+            if (Compat.EditorAppSelectionHelpersMeasured) refreshHierarchy?.Invoke();
+        }
+
         [Unbound.EditorFaithful("no Project window is open (as the batch-mode Editor)")]
         public static void RepaintProjectWindow() { }
         [Unbound.EditorFaithful("no Animation window is open (as the batch-mode Editor)")]
         public static void RepaintAnimationWindow() { }
+
         [Unbound.EditorFaithful("no Hierarchy window is open (as the batch-mode Editor)")]
-        public static void DirtyHierarchyWindowSorting() { }
+        public static void DirtyHierarchyWindowSorting()
+        {
+            if (Compat.EditorAppSelectionHelpersMeasured) dirtyHierarchySorting?.Invoke();
+        }
+
+        internal static bool ValidateMenuItem(string menuItemPath)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.ValidateMenuItem");
+                return default;
+            }
+            return Menu.GetEnabled(menuItemPath);
+        }
 
         /// <summary>Runs a registered script or dynamic menu command after validation.</summary>
         public static bool ExecuteMenuItem(string menuItemPath)
@@ -294,6 +797,16 @@ namespace UnityEditor
             s_DeferredReload(optimized);
         }
 
+        internal static bool CanReloadAssemblies()
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.CanReloadAssemblies");
+                return default;
+            }
+            return s_ReloadLocks == 0;
+        }
+
         /// <summary>While the reload is locked, remembers a reload asked for, for the last unlock,
         /// and answers true; else false (the caller reloads now).</summary>
         internal static bool TryDeferReload(bool optimized)
@@ -318,13 +831,32 @@ namespace UnityEditor
         /// throws stops the ones after it); the exception is logged and the exit goes on.</summary>
         internal static void Internal_Quitting()
         {
-            try { quitting?.Invoke(); }
+            try
+            {
+                quitting?.Invoke();
+                if (Compat.EditorAppSelectionHelpersMeasured) editorApplicationQuit?.Invoke();
+            }
             catch (Exception e) { Debug.LogException(e); }
         }
 
         /// <summary>Each handler runs on its own: one that throws is logged and the others still run.</summary>
         internal static void Internal_PlayModeStateChanged(PlayModeStateChange state)
         {
+            if (Compat.EditorAppSelectionHelpersMeasured)
+            {
+#pragma warning disable 618
+                var legacy = playmodeStateChanged;
+#pragma warning restore 618
+                if (legacy != null)
+                {
+                    foreach (CallbackFunction handler in legacy.GetInvocationList())
+                    {
+                        try { handler(); }
+                        catch (TypeInitializationException e) { Debug.LogException(e.InnerException ?? e); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                }
+            }
             var handlers = playModeStateChanged;
             if (handlers == null) return;
             foreach (Action<PlayModeStateChange> handler in handlers.GetInvocationList())

@@ -371,8 +371,12 @@ namespace UnityEditor.SceneManagement
 
         public static bool SaveOpenScenes() => SaveScenes(SceneRegistry.Loaded.Where(s => s.IsLoaded).Select(s => new Scene(s.Handle)).ToArray());
 
-        public static bool SaveCurrentModifiedScenesIfUserWantsTo() =>
-            SaveModifiedScenesIfUserWantsTo(SceneRegistry.Loaded.Select(s => new Scene(s.Handle)).ToArray());
+        public static bool SaveCurrentModifiedScenesIfUserWantsTo()
+        {
+            if (Compat.EditorAppSelectionHelpersMeasured && UnityEngine.Application.isPlaying)
+                throw new InvalidOperationException(PlayModeRefusal);
+            return SaveModifiedScenesIfUserWantsTo(SceneRegistry.Loaded.Select(s => new Scene(s.Handle)).ToArray());
+        }
 
         /// <summary>With modified scenes, the dialog asking to save them is cancelled as the
         /// batch-mode Editor cancels it (its assertion measured in tests/projects/scenesave for one
@@ -380,6 +384,8 @@ namespace UnityEditor.SceneManagement
         /// false, to stop what asked.</summary>
         public static bool SaveModifiedScenesIfUserWantsTo(Scene[] scenes)
         {
+            if (Compat.EditorAppSelectionHelpersMeasured && UnityEngine.Application.isPlaying)
+                throw new InvalidOperationException(PlayModeRefusal);
             if (scenes == null) throw new ArgumentNullException(nameof(scenes));
             Undo.FlushDirtiness();
             var modified = new List<string>();

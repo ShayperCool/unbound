@@ -7,6 +7,15 @@ using Object = UnityEngine.Object;
 
 namespace UnityEditor
 {
+    [Serializable]
+    public enum DataMode
+    {
+        Disabled = 0,
+        Authoring = 1,
+        Mixed = 2,
+        Runtime = 3,
+    }
+
     /// <summary>
     /// The Editor's selection. Nothing is selected when Play mode starts; editor code may select
     /// objects, and <see cref="selectionChanged"/> fires on the Editor's next update, as the native
@@ -14,11 +23,17 @@ namespace UnityEditor
     /// </summary>
     public sealed partial class Selection
     {
+        static readonly int[] s_SingleSelectionCache = new int[1];
         static int[] s_Ids = Array.Empty<int>();
         static readonly HashSet<int> s_SelectedIds = new HashSet<int>();
         static int s_Active;
         static int s_Context;
+        static DataMode s_DataModeHint = DataMode.Disabled;
         static bool s_Changed;
+        static bool s_PostProcessMetadataPending;
+        static Action<int> s_SelectedObjectWasDestroyed;
+        static Action<int> s_NonSelectedObjectWasDestroyed;
+        static Action s_PostProcessSelectionMetadata;
 
         internal static void EvictDomainObjects(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
@@ -37,11 +52,73 @@ namespace UnityEditor
                 s_SelectedIds.Clear();
                 s_Active = 0;
                 s_Context = 0;
+                s_DataModeHint = DataMode.Disabled;
                 s_Changed = false;
+                s_PostProcessMetadataPending = false;
             }
         }
 
         public static Action selectionChanged;
+
+        internal static event Action<int> selectedObjectWasDestroyed
+        {
+            add
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Selection.selectedObjectWasDestroyed");
+                    return;
+                }
+                s_SelectedObjectWasDestroyed += value;
+            }
+            remove
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured) return;
+                s_SelectedObjectWasDestroyed -= value;
+            }
+        }
+
+        internal static event Action<int> nonSelectedObjectWasDestroyed
+        {
+            add
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Selection.nonSelectedObjectWasDestroyed");
+                    return;
+                }
+                s_NonSelectedObjectWasDestroyed += value;
+            }
+            remove
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured) return;
+                s_NonSelectedObjectWasDestroyed -= value;
+            }
+        }
+
+        internal static event Action postProcessSelectionMetadata
+        {
+            add
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Selection.postProcessSelectionMetadata");
+                    return;
+                }
+                s_PostProcessSelectionMetadata += value;
+            }
+            remove
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured) return;
+                s_PostProcessSelectionMetadata -= value;
+            }
+        }
+
+        static void Internal_SelectedObjectWasDestroyed(int instanceID) => s_SelectedObjectWasDestroyed?.Invoke(instanceID);
+
+        static void Internal_NonSelectedObjectWasDestroyed(int instanceID) => s_NonSelectedObjectWasDestroyed?.Invoke(instanceID);
+
+        static void Internal_PostProcessSelectionMetadata() => s_PostProcessSelectionMetadata?.Invoke();
 
         static Selection()
         {
@@ -51,6 +128,11 @@ namespace UnityEditor
 
         static void NotifyIfChanged()
         {
+            if (s_PostProcessMetadataPending)
+            {
+                s_PostProcessMetadataPending = false;
+                Internal_PostProcessSelectionMetadata();
+            }
             if (!s_Changed) return;
             s_Changed = false;
             selectionChanged?.Invoke();
@@ -65,47 +147,78 @@ namespace UnityEditor
             return s_Ids;
         }
 
-        static void SetSelection(int[] ids, int active, int context)
+        static void SetSelection(int[] ids, int active, int context, DataMode dataModeHint = DataMode.Disabled,
+            bool allowComponentActive = false, bool schedulePostMeta = true, bool recordUndo = true)
         {
             var measured = Compat.SelectionMutationsMeasured;
+            var helpersMeasured = Compat.EditorAppSelectionHelpersMeasured;
             var clean = (measured ? ids : ids.Where(id => id != 0)).Distinct().ToArray();
-            if (!measured && (active == 0 || Array.IndexOf(clean, active) < 0))
-                active = clean.Length > 0 ? clean[0] : 0;
+            if (!allowComponentActive)
+            {
+                if (clean.Length == 0)
+                    active = 0;
+                else if ((!measured || helpersMeasured) && (active == 0 || Array.IndexOf(clean, active) < 0))
+                    active = clean[0];
+            }
             // The active asset is resolved on assignment. Other IDs can stay unloaded.
             if (measured) _ = Find(active);
+            var effectiveDm = helpersMeasured ? dataModeHint : DataMode.Disabled;
             var previous = CurrentIds();
-            if (s_Active == active && s_Context == context && previous.SequenceEqual(clean)) return;
-            if (!Undo.isProcessing) Undo.RecordSelection(previous, s_Active, clean, active);
+            if (s_Active == active && s_Context == context && s_DataModeHint == effectiveDm && previous.SequenceEqual(clean)) return;
+            if (recordUndo && !Undo.isProcessing)
+                Undo.RecordSelection(previous, s_Active, s_Context, s_DataModeHint, clean, active, context, effectiveDm);
             s_Ids = clean;
             s_SelectedIds.Clear();
             s_SelectedIds.UnionWith(clean);
             s_Active = active;
             s_Context = context;
+            s_DataModeHint = effectiveDm;
             s_Changed = true;
+            if (helpersMeasured && schedulePostMeta) s_PostProcessMetadataPending = true;
         }
 
         static void OnObjectUnavailable(int instanceID, bool destroyed)
         {
             var wasActive = s_Active == instanceID;
-            var lostContext = destroyed && s_Context == instanceID;
-            if (!wasActive && !lostContext && !s_SelectedIds.Contains(instanceID)) return;
-            if (!Compat.SelectionMutationsMeasured) return;
-            var wasSelected = s_SelectedIds.Remove(instanceID);
-            if (wasActive) s_Active = 0;
-            if (lostContext) s_Context = 0;
-            if (wasActive || wasSelected) s_Changed = true;
+            var wasSelected = s_SelectedIds.Contains(instanceID);
+            var helpersMeasured = Compat.EditorAppSelectionHelpersMeasured;
+            var lostContext = !helpersMeasured && destroyed && s_Context == instanceID;
+            if (Compat.SelectionMutationsMeasured && (wasActive || lostContext || wasSelected))
+            {
+                if (wasSelected) s_SelectedIds.Remove(instanceID);
+                if (wasActive) s_Active = 0;
+                if (lostContext) s_Context = 0;
+                if (wasActive || wasSelected) s_Changed = true;
+            }
+            if (helpersMeasured)
+            {
+                if (wasSelected || wasActive)
+                {
+                    if (s_SelectedObjectWasDestroyed != null) Internal_SelectedObjectWasDestroyed(instanceID);
+                }
+                else if (s_NonSelectedObjectWasDestroyed != null)
+                {
+                    Internal_NonSelectedObjectWasDestroyed(instanceID);
+                }
+            }
         }
 
-        static void SetActiveSelection(int id, int context)
+        static void SetActiveSelection(int id, int context, DataMode dataModeHint = DataMode.Disabled)
         {
             var selectedId = id;
             if (Compat.SelectionMutationsMeasured && Find(id) is Component component && component.gameObject != null)
                 selectedId = component.gameObject.GetInstanceID();
-            SetSelection(id == 0 ? Array.Empty<int>() : new[] { selectedId }, id, context);
+            SetSelection(id == 0 ? Array.Empty<int>() : new[] { selectedId }, id, context, dataModeHint, allowComponentActive: true);
         }
 
         /// <summary>Undo and redo put a recorded selection back.</summary>
-        internal static void Restore(int[] ids, int active) => SetSelection(ids, active, 0);
+        internal static void Restore(int[] ids, int active, int context = 0, DataMode dataModeHint = DataMode.Disabled)
+        {
+            bool helpersMeasured = Compat.EditorAppSelectionHelpersMeasured;
+            SetSelection(ids, active, helpersMeasured ? context : 0, helpersMeasured ? dataModeHint : DataMode.Disabled,
+                allowComponentActive: true, schedulePostMeta: false, recordUndo: false);
+            if (helpersMeasured) Internal_PostProcessSelectionMetadata();
+        }
 
         static Object Find(int id)
         {
@@ -148,6 +261,32 @@ namespace UnityEditor
 
         public static Object activeContext => Find(s_Context);
 
+        internal static int activeContextInstanceID
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Selection.activeContextInstanceID");
+                    return default;
+                }
+                return s_Context;
+            }
+        }
+
+        internal static DataMode dataModeHint
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Selection.dataModeHint");
+                    return default;
+                }
+                return s_DataModeHint;
+            }
+        }
+
         public static int activeInstanceID
         {
             get => Compat.SelectionMutationsMeasured || Find(s_Active) != null ? s_Active : 0;
@@ -155,10 +294,16 @@ namespace UnityEditor
             {
                 if (Compat.SelectionMutationsMeasured && value == s_Active)
                 {
+                    if (Compat.EditorAppSelectionHelpersMeasured)
+                    {
+                        if (s_Context == 0 && s_DataModeHint == DataMode.Disabled) return;
+                        SetActiveSelection(value, 0, DataMode.Disabled);
+                        return;
+                    }
                     if (s_Context != 0) SetSelection(CurrentIds(), value, 0);
                     return;
                 }
-                SetActiveSelection(value, 0);
+                SetActiveSelection(value, 0, DataMode.Disabled);
             }
         }
 
@@ -167,10 +312,13 @@ namespace UnityEditor
             get => Selected().ToArray();
             set
             {
-                var ids = (value ?? Array.Empty<Object>()).Where(o => o != null).Select(o => o.GetInstanceID()).ToArray();
-                SetSelection(ids, ids.Length > 0 ? ids[0] : 0, Compat.SelectionMutationsMeasured ? 0 : s_Context);
+                var ids = ExtractObjectIds(value);
+                SetSelection(ids, ids.Length > 0 ? ids[0] : 0, Compat.SelectionMutationsMeasured ? 0 : s_Context, DataMode.Disabled);
             }
         }
+
+        static int[] ExtractObjectIds(Object[] items) =>
+            (items ?? Array.Empty<Object>()).Where(o => o != null).Select(o => o.GetInstanceID()).ToArray();
 
         public static int[] instanceIDs
         {
@@ -181,8 +329,92 @@ namespace UnityEditor
                 var measured = Compat.SelectionMutationsMeasured;
                 if (measured && value == null) throw new ArgumentNullException(nameof(instanceIDs));
                 var ids = value ?? Array.Empty<int>();
-                SetSelection(ids, ids.Length > 0 ? ids[0] : 0, measured ? 0 : s_Context);
+                SetSelection(ids, ids.Length > 0 ? ids[0] : 0, measured ? 0 : s_Context, DataMode.Disabled);
             }
+        }
+
+        internal static void SetSelectionWithActiveObject(Object[] newSelection, Object activeObject)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Selection.SetSelectionWithActiveObject");
+                return;
+            }
+            var ids = ExtractObjectIds(newSelection);
+            int activeId = activeObject != null ? activeObject.GetInstanceID() : 0;
+            SetSelection(ids, activeId, 0, DataMode.Disabled);
+        }
+
+        internal static void SetSelectionWithActiveInstanceID(int[] newSelection, int activeObject)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Selection.SetSelectionWithActiveInstanceID");
+                return;
+            }
+            if (newSelection == null) throw new ArgumentNullException(nameof(newSelection));
+            SetSelection(newSelection, activeObject, 0, DataMode.Disabled);
+        }
+
+        internal static void SetFullSelection(Object[] newSelection, Object activeObject, Object context, DataMode dataModeHint)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Selection.SetFullSelection");
+                return;
+            }
+            var ids = ExtractObjectIds(newSelection);
+            int activeId = activeObject != null ? activeObject.GetInstanceID() : 0;
+            int contextId = context != null ? context.GetInstanceID() : 0;
+            SetSelection(ids, activeId, contextId, dataModeHint);
+        }
+
+        internal static void SetFullSelectionByID(int[] newSelection, int activeObjectInstanceID, int contextInstanceID, DataMode dataModeHint)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Selection.SetFullSelectionByID");
+                return;
+            }
+            if (newSelection == null) throw new ArgumentNullException(nameof(newSelection));
+            SetSelection(newSelection, activeObjectInstanceID, contextInstanceID, dataModeHint);
+        }
+
+        internal static void SetSelection(Object[] newSelection, Object newActiveObject = null, Object newActiveContext = null, DataMode newDataModeHint = default)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Selection.SetSelection");
+                return;
+            }
+            SetFullSelection(newSelection, newActiveObject, newActiveContext, newDataModeHint);
+        }
+
+        internal static void SetSelection(Object newActiveObject, Object newActiveContext = null, DataMode newDataModeHint = default)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Selection.SetSelection");
+                return;
+            }
+            int activeObjectId = newActiveObject != null ? newActiveObject.GetInstanceID() : 0;
+            int activeContextId = newActiveContext != null ? newActiveContext.GetInstanceID() : 0;
+            s_SingleSelectionCache[0] = activeObjectId;
+            SetFullSelectionByID(s_SingleSelectionCache, activeObjectId, activeContextId, newDataModeHint);
+        }
+
+        internal static void UpdateSelectionMetaData(Object context, DataMode dataModeHint)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Selection.UpdateSelectionMetaData");
+                return;
+            }
+            int contextId = context != null ? context.GetInstanceID() : 0;
+            if (s_Context == contextId && s_DataModeHint == dataModeHint) return;
+            s_Context = contextId;
+            s_DataModeHint = dataModeHint;
+            s_Changed = true;
         }
 
         public static GameObject[] gameObjects => Selected().OfType<GameObject>().ToArray();
@@ -190,6 +422,38 @@ namespace UnityEditor
         public static Transform[] transforms => GetTransforms(SelectionMode.Unfiltered);
 
         public static string[] assetGUIDs => CurrentIds().Select(AssignedAssetGuid).Where(guid => guid != null).Distinct().ToArray();
+
+        internal static string[] assetGUIDsDeepSelection
+        {
+            get
+            {
+                if (!Compat.EditorAppSelectionHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Selection.assetGUIDsDeepSelection");
+                    return Array.Empty<string>();
+                }
+                var guids = new List<string>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                string[] allPaths = null;
+                foreach (var id in CurrentIds())
+                {
+                    var guid = AssignedAssetGuid(id);
+                    if (string.IsNullOrEmpty(guid)) continue;
+                    if (seen.Add(guid)) guids.Add(guid);
+                    var path = AssetDatabase.GUIDToAssetPath(guid);
+                    if (string.IsNullOrEmpty(path) || !AssetDatabase.IsValidFolder(path)) continue;
+                    allPaths ??= AssetDatabase.GetAllAssetPaths();
+                    string prefix = path + "/";
+                    foreach (var childPath in allPaths)
+                    {
+                        if (!childPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        var childGuid = AssetDatabase.AssetPathToGUID(childPath);
+                        if (!string.IsNullOrEmpty(childGuid) && seen.Add(childGuid)) guids.Add(childGuid);
+                    }
+                }
+                return guids.ToArray();
+            }
+        }
 
         static string AssignedAssetGuid(int id)
         {
@@ -247,7 +511,7 @@ namespace UnityEditor
         public static void SetActiveObjectWithContext(Object obj, Object context)
         {
             int id = obj != null ? obj.GetInstanceID() : 0;
-            SetActiveSelection(id, context != null ? context.GetInstanceID() : 0);
+            SetActiveSelection(id, context != null ? context.GetInstanceID() : 0, DataMode.Disabled);
         }
 
         /// <summary>The selected scene objects' transforms (assets are not in the scene).</summary>
@@ -265,6 +529,60 @@ namespace UnityEditor
             return result.Distinct().ToArray();
         }
 
+        static bool IsObjectEditable(Object obj)
+        {
+            if ((obj.hideFlags & HideFlags.NotEditable) != 0) return false;
+            if (obj.IsPersistentAsset)
+            {
+                var path = AssetDatabase.GetAssetPath(obj);
+                if (!string.IsNullOrEmpty(path) && (AssetDatabase.IsValidFolder(path) || AssetDatabase.IsImmutablePackagePath(path)))
+                    return false;
+            }
+            return true;
+        }
+
+        internal static Object[] GetObjectsMode(SelectionMode mode)
+        {
+            if (!Compat.EditorAppSelectionHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Selection.GetObjectsMode");
+                return Array.Empty<Object>();
+            }
+            bool deepAssets = (mode & SelectionMode.DeepAssets) != 0;
+            bool assetsOnly = deepAssets || (mode & SelectionMode.Assets) != 0;
+            bool excludePrefab = (mode & SelectionMode.ExcludePrefab) != 0;
+            bool editableOnly = (mode & SelectionMode.Editable) != 0;
+
+            var result = new List<Object>();
+            var seen = new HashSet<Object>(ReferenceEqualityComparer.Instance);
+            string[] allPaths = null;
+
+            void TryAdd(Object candidate)
+            {
+                if (candidate == null) return;
+                if (excludePrefab && PrefabUtility.IsPartOfPrefabAsset(candidate)) return;
+                if (editableOnly && !IsObjectEditable(candidate)) return;
+                if (seen.Add(candidate)) result.Add(candidate);
+            }
+
+            foreach (var obj in Selected())
+            {
+                if (assetsOnly && !obj.IsPersistentAsset) continue;
+                TryAdd(obj);
+                if (!deepAssets || !obj.IsPersistentAsset) continue;
+                var folderPath = AssetDatabase.GetAssetPath(obj);
+                if (string.IsNullOrEmpty(folderPath) || !AssetDatabase.IsValidFolder(folderPath)) continue;
+                allPaths ??= AssetDatabase.GetAllAssetPaths();
+                string prefix = folderPath + "/";
+                foreach (var childPath in allPaths)
+                {
+                    if (!childPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    TryAdd(AssetDatabase.LoadMainAssetAtPath(childPath));
+                }
+            }
+            return result.ToArray();
+        }
+
         static IEnumerable<Object> Filtered(Type type, SelectionMode mode)
         {
             if (typeof(Component).IsAssignableFrom(type) || type.IsInterface)
@@ -278,7 +596,8 @@ namespace UnityEditor
                 foreach (var t in GetTransforms(mode)) yield return t.gameObject;
                 yield break;
             }
-            foreach (var o in Selected())
+            var source = Compat.EditorAppSelectionHelpersMeasured ? (IEnumerable<Object>)GetObjectsMode(mode) : Selected();
+            foreach (var o in source)
                 if (type.IsInstanceOfType(o)) yield return o;
         }
 
