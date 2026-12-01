@@ -102,7 +102,12 @@ namespace Unbound.Runtime
                     AssetDatabaseRuntime.PathOf(guid)?.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) == true ? PrefabAssets.Chain(guid) : null);
                 foreach (var guid in order)
                 {
-                    var pair = new KeyValuePair<string, List<Object>>(guid, byGuid[guid]);
+                    var list = byGuid[guid];
+                    var loaded = AssetDatabaseRuntime.LoadedOrNull(guid);
+                    bool staleRefusal = loaded != null && PrefabAssets.Refusal(loaded) != null;
+                    list.RemoveAll(o => o == null || o.m_Destroyed || (!staleRefusal && !EditorUtility.IsDirty(o)));
+                    if (list.Count == 0) continue;
+                    var pair = new KeyValuePair<string, List<Object>>(guid, list);
                     try { Save(pair.Key, pair.Value, unchangedStays, writePrefabs, exit); }
                     catch (Exception e) when (e is IOException || e is NotSupportedException || e is UnauthorizedAccessException)
                     {

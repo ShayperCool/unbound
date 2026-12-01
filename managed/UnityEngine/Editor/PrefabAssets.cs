@@ -96,6 +96,7 @@ namespace Unbound.Runtime
                 return false;
             }
             if (text == null) return false;
+            var preCaptured = CaptureDependentInstanceChanges(file);
             try { SceneFiles.WriteFile(Path.Combine(ProjectInfo.ProjectPath, file.Path), text); }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
@@ -129,7 +130,7 @@ namespace Unbound.Runtime
                 }
             }
             if (file.Guid != null) s_Nesting.Remove(file.Guid);
-            RefreshDependents(file);
+            RefreshDependents(file, preCaptured);
             return true;
         }
 
@@ -229,7 +230,68 @@ namespace Unbound.Runtime
         /// again in the session (<see cref="Save"/>, with a warning): the Editor writes them
         /// unchanged after such a load (dependent.file, nesting.file, chain2.file, middle5.file).
         /// </summary>
-        static void RefreshDependents(LoadedFile written)
+        /// <summary>Before <paramref name="written"/> is overwritten on disk, captures live scene
+        /// instances of loaded dependent prefabs against each dependent's pre-save disk expansion so
+        /// unsaved edits on stripped variant/nested objects cannot create phantom scene overrides.</summary>
+        static Dictionary<LoadedFile, Change> CaptureDependentInstanceChanges(LoadedFile written)
+        {
+            if (!Native.IsReady || string.IsNullOrEmpty(written?.Guid)) return null;
+            if (s_NotExpandedAgain.Contains(written.Guid) || HierarchyPostprocessing.Prefabs) return null;
+            var chains = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> ChainOf(string guid)
+            {
+                if (!chains.TryGetValue(guid, out var chain)) chains[guid] = chain = Chain(guid);
+                return chain;
+            }
+            Dictionary<LoadedFile, Change> captured = null;
+            foreach (var dependent in AssetDatabaseRuntime.LoadedFiles())
+            {
+                if (dependent?.Guid == null || string.Equals(dependent.Guid, written.Guid, StringComparison.OrdinalIgnoreCase)) continue;
+                if (dependent.MainObject is not GameObject root || root == null) continue;
+                if (dependent.Path == null || !dependent.Path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!ChainOf(dependent.Guid).Contains(written.Guid)) continue;
+                if (PrefabInstances.InstancesOf(dependent.Guid).Count == 0) continue;
+                var filePath = FilePathOf(dependent.Guid);
+                if (filePath == null || !File.Exists(filePath)) continue;
+                var (preFresh, registered) = AssetDatabaseRuntime.ReadFileAgain(dependent.Guid);
+                if (preFresh == null) continue;
+                try
+                {
+                    captured ??= new Dictionary<LoadedFile, Change>(ReferenceEqualityComparer.Instance);
+                    captured[dependent] = new Change(dependent, PreSaveValues(preFresh, dependent));
+                }
+                finally
+                {
+                    AssetDatabaseRuntime.DestroyFresh(preFresh, registered);
+                }
+            }
+            return captured;
+        }
+
+        /// <summary>Baseline values for a dependent prefab's live scene instances taken from its
+        /// pre-save disk expansion (remapping internal object references to the kept objects).</summary>
+        static Func<Object, ValueReferences, Dictionary<string, YText>> PreSaveValues(LoadedFile preFresh, LoadedFile dependent)
+        {
+            var fallback = FileValues(dependent);
+            var depToPre = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+            var preToDep = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+            foreach (var pair in dependent.Objects)
+                if (pair.Value != null && preFresh.Objects.TryGetValue(pair.Key, out var preObj)
+                    && preObj != null && !preObj.m_Destroyed && preObj.GetType() == pair.Value.GetType())
+                {
+                    depToPre[pair.Value] = preObj;
+                    preToDep[preObj] = pair.Value;
+                }
+            Object ToDep(Object x) => x != null && preToDep.TryGetValue(x, out var mapped) ? mapped : x;
+            return (source, refs) =>
+            {
+                if (depToPre.TryGetValue(source, out var preObj) && !preObj.m_Destroyed)
+                    return PrefabValues.ByPath(PrefabValues.Flatten(PrefabValues.Fields(preObj, ToDep, refs)));
+                return fallback(source);
+            };
+        }
+
+        static void RefreshDependents(LoadedFile written, Dictionary<LoadedFile, Change> preCaptured = null)
         {
             if (written.Guid == null) return;
             var chains = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
@@ -257,7 +319,9 @@ namespace Unbound.Runtime
             foreach (var guid in SourcesFirst(affected, ChainOf))
             {
                 var dependent = byGuid[guid];
-                if (!TryReloadFromDisk(dependent, written, ChainOf))
+                Change pre = null;
+                preCaptured?.TryGetValue(dependent, out pre);
+                if (!TryReloadFromDisk(dependent, written, ChainOf, pre))
                     Refresh(dependent, written, ChainOf);
             }
         }
@@ -268,15 +332,19 @@ namespace Unbound.Runtime
         /// objects keep their identity, unsaved edits and added components revert, structural changes
         /// in the saved prefab propagate, PrefabLinks are refreshed, dirty flags clear, live scene
         /// instances merge while preserving their own overrides, and the dependent remains saveable.</summary>
-        static bool TryReloadFromDisk(LoadedFile dependent, LoadedFile written, Func<string, HashSet<string>> chainOf)
+        static bool TryReloadFromDisk(LoadedFile dependent, LoadedFile written, Func<string, HashSet<string>> chainOf, Change preCaptured = null)
         {
             if (!Native.IsReady || string.IsNullOrEmpty(dependent.Guid) || string.IsNullOrEmpty(dependent.Path))
+                return false;
+            // OnPostprocessPrefab during dependent reload is unmeasured: keep fallback refresh + warning.
+            if (HierarchyPostprocessing.Prefabs)
                 return false;
             if (written.Guid != null && s_NotExpandedAgain.Contains(written.Guid))
                 return false;
             foreach (var g in chainOf(dependent.Guid))
                 if (s_NotExpandedAgain.Contains(g)) return false;
-            if (!File.Exists(Path.Combine(ProjectInfo.ProjectPath, dependent.Path)))
+            var filePath = FilePathOf(dependent.Guid);
+            if (filePath == null || !File.Exists(filePath))
                 return false;
             if (dependent.MainObject is not GameObject root || root == null)
                 return false;
@@ -285,7 +353,7 @@ namespace Unbound.Runtime
             if (fresh == null) return false;
             try
             {
-                return ApplyReloadedFile(dependent, fresh);
+                return ApplyReloadedFile(dependent, fresh, preCaptured);
             }
             finally
             {
@@ -298,7 +366,7 @@ namespace Unbound.Runtime
         /// propagates structural changes, remaps PrefabLinks and ConflictDroppedSources owners,
         /// updates AssetDatabaseRuntime object registrations, clears dirty flags and stale refusal,
         /// and merges live scene instances.</summary>
-        internal static bool ApplyReloadedFile(LoadedFile dependent, LoadedFile fresh)
+        internal static bool ApplyReloadedFile(LoadedFile dependent, LoadedFile fresh, Change preCaptured = null)
         {
             if (dependent?.MainObject is not GameObject root || root == null)
                 return false;
@@ -308,7 +376,7 @@ namespace Unbound.Runtime
                 || freshRoot.m_Transform.GetType() != root.m_Transform.GetType())
                 return false;
 
-            var change = new Change(dependent, FileValues(dependent));
+            var change = preCaptured ?? new Change(dependent, FileValues(dependent));
 
             var map = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
             foreach (var pair in fresh.Objects)
@@ -325,6 +393,8 @@ namespace Unbound.Runtime
                     map[freshObj] = oldObj;
                 }
             }
+            map[freshRoot] = root;
+            map[freshRoot.m_Transform] = root.m_Transform;
             // Drop mapped components whose owning GameObject did not map to their current owner.
             var drop = new List<Object>();
             foreach (var pair in map)
@@ -337,12 +407,15 @@ namespace Unbound.Runtime
                 }
             }
             foreach (var k in drop) map.Remove(k);
-            map[freshRoot] = root;
-            map[freshRoot.m_Transform] = root.m_Transform;
 
             using (PrefabRecordTiming.QuietScope.Begin())
             using (EditorUtility.SuppressSetterDirtyScope.Begin())
                 PrefabContents.Sync(freshRoot, root, map, change.Refs);
+
+            foreach (var pair in map)
+                if (pair.Key != null && pair.Value != null && !pair.Value.m_Destroyed)
+                    pair.Value.SetHideFlagsQuietly(pair.Key.HideFlagsNoThrow);
+            dependent.PostprocessAnswer = fresh.PostprocessAnswer;
 
             // Refresh PrefabLinks on the reloaded hierarchy from fresh (remapping ConflictDroppedSources owners).
             foreach (var o in HierarchyObjects(root)) PrefabLinks.Unlink(o);
@@ -848,6 +921,14 @@ namespace Unbound.Runtime
                     m_Instances.Add((data, root, PrefabInstances.Capture(data, Refs, baseline)));
             }
 
+            internal Change(LoadedFile file, Func<Object, ValueReferences, Dictionary<string, YText>> baseline)
+            {
+                File = file;
+                Func<Object, Dictionary<string, YText>> bound = baseline == null ? null : source => baseline(source, Refs);
+                foreach (var (data, root) in PrefabInstances.InstancesOf(file.Guid))
+                    m_Instances.Add((data, root, PrefabInstances.Capture(data, Refs, bound)));
+            }
+
             /// <summary>The overrides an instance is merged with: those given (an undo's) instead of
             /// those it had when the change began.</summary>
             internal void Replace(PrefabInstanceData data, PrefabInstances.Snapshot snapshot)
@@ -1026,20 +1107,42 @@ namespace Unbound.Runtime
             return made;
         }
 
+        static readonly Dictionary<Type, (bool CopyFrom, bool ReadSerialized)> s_ComponentCopySupport =
+            new Dictionary<Type, (bool, bool)>();
+
+        static (bool CopyFrom, bool ReadSerialized) ComponentCopySupport(Type type)
+        {
+            if (s_ComponentCopySupport.TryGetValue(type, out var info)) return info;
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var copyFrom = type.GetMethod(nameof(Component.CopyFrom), flags)?.DeclaringType != typeof(Component);
+            var readSer = type.GetMethod(nameof(Component.ReadSerialized), flags)?.DeclaringType != typeof(Component);
+            return s_ComponentCopySupport[type] = (copyFrom, readSer);
+        }
+
         /// <summary>Makes an asset hierarchy as another one is, objects matched by
         /// <paramref name="map"/> (which takes the new asset objects): matched objects take the
         /// values, unmatched ones are made in the asset, the asset's unmatched objects are destroyed.</summary>
         internal static void Sync(GameObject from, GameObject asset, Dictionary<Object, Object> map, ValueReferences refs)
         {
+            var allBefore = new List<GameObject>();
+            void CollectExisting(Transform t)
+            {
+                allBefore.Add(t.m_GameObject);
+                foreach (var child in t.m_Children) CollectExisting(child);
+            }
+            CollectExisting(asset.transform);
+
+            var keptGos = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
             void Structure(GameObject source, GameObject target)
             {
                 map[source] = target;
+                keptGos.Add(target);
                 var kept = new HashSet<Object>(ReferenceEqualityComparer.Instance);
                 var order = new List<Component>();
                 foreach (var c in source.m_Components)
                 {
                     if (c == null || c.m_Destroyed) continue;
-                    if (!map.TryGetValue(c, out var made) || made == null || ReferenceEquals(((Component)made).m_GameObject, target) == false)
+                    if (!map.TryGetValue(c, out var made) || made == null || made.m_Destroyed || ReferenceEquals(((Component)made).m_GameObject, target) == false)
                     {
                         if (c is Transform) made = target.m_Transform;
                         else
@@ -1063,7 +1166,7 @@ namespace Unbound.Runtime
                 foreach (var child in source.transform.m_Children)
                 {
                     var childGo = child.m_GameObject;
-                    if (!map.TryGetValue(childGo, out var existing) || existing == null)
+                    if (!map.TryGetValue(childGo, out var existing) || existing == null || existing.m_Destroyed)
                     {
                         var made = NewAssetGameObject(childGo.m_Name, child.GetType());
                         existing = made;
@@ -1076,12 +1179,18 @@ namespace Unbound.Runtime
                     children.Add(targetChild.m_Transform);
                     Structure(childGo, targetChild);
                 }
-                foreach (var child in target.m_Transform.m_Children.ToArray())
-                    if (!children.Contains(child)) Object.DestroyImmediate(child.m_GameObject, true);
+                // Detach remaining children without destroying yet so children reparented to a later
+                // sibling keep their identity; Pass 2 below destroys any unkept GameObjects.
+                foreach (var child in target.m_Transform.m_Children)
+                    if (!children.Contains(child)) child.m_Parent = null;
                 target.m_Transform.m_Children.Clear();
                 target.m_Transform.m_Children.AddRange(children);
             }
             Structure(from, asset);
+            foreach (var oldGo in allBefore)
+                if (oldGo != null && !oldGo.m_Destroyed && !keptGos.Contains(oldGo))
+                    Object.DestroyImmediate(oldGo, true);
+
             Object ToAsset(Object x)
             {
                 if (x is null) return null;
@@ -1090,8 +1199,18 @@ namespace Unbound.Runtime
                 return !x.IsPersistentAsset && (x is GameObject || x is Component) ? null : x;
             }
             foreach (var pair in map)
-                if (pair.Key != null && pair.Value != null)
-                    PrefabValues.Write(pair.Value, PrefabValues.Flatten(PrefabValues.Fields(pair.Key, ToAsset, refs)), refs);
+            {
+                if (pair.Key == null || pair.Value == null || pair.Value.m_Destroyed) continue;
+                if (pair.Key is Component src && pair.Value is Component dst
+                    && src is not MonoBehaviour && !SceneFiles.Writable(src.GetType()))
+                {
+                    var (hasCopyFrom, hasReadSer) = ComponentCopySupport(src.GetType());
+                    if (hasCopyFrom) dst.CopyFrom(src, ToAsset);
+                    else if (hasReadSer)
+                        Debug.LogWarning($"Unbound: {src.GetType().Name} has no CopyFrom override; syncing prefab asset keeps its existing fields.");
+                }
+                PrefabValues.Write(pair.Value, PrefabValues.Flatten(PrefabValues.Fields(pair.Key, ToAsset, refs)), refs);
+            }
         }
     }
 }
