@@ -21,8 +21,11 @@ EDIT_VAR = 'EDITOR_DIALOGS_TAGS_OUT'
 CYCLE_VAR = 'EDITOR_REMOVE_TAG_CYCLE_OUT'
 PROFILES = ('edit', 'cycle')
 EDIT_ENTRY = (
-    'using NUnit.Framework;\n'
-    'public static class EditorDialogsTagsEntry { [Test] public static void Run() { EditorDialogsTagsProbe.Record(); } }\n'
+    'using UnityEditor;\n'
+    'public static class EditorDialogsTagsEntry {\n'
+    '    [InitializeOnLoadMethod]\n'
+    '    static void Boot() => EditorApplication.delayCall += () => { try { EditorDialogsTagsProbe.Record(); } finally { EditorApplication.Exit(0); } };\n'
+    '}\n'
 )
 
 
@@ -79,7 +82,7 @@ def gate_profile(profile, label):
     if profile == 'edit':
         (project / 'Assets/Editor/EditorDialogsTagsEntry.cs').write_text(EDIT_ENTRY)
         cmd = [value_probe.engine_cli(), 'test', '-p', str(project), '--platform', 'EditMode',
-               '--filter', 'EditorDialogsTagsEntry.Run']
+               '--results', str(out / 'results.xml')]
         env[EDIT_VAR] = str(capture)
     else:
         cmd = [value_probe.engine_cli(), 'test', '-p', str(project), '--platform', 'EditMode',

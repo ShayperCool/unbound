@@ -1,0 +1,52 @@
+{"k":"dialog.default.machine","v":"False|hasKey=False"}
+{"k":"dialog.default.session","v":"False"}
+{"k":"dialog.setTrue.machine","v":"True|prefsHas=True|prefsBool=True|prefsInt=1|sessionSameKey=False"}
+{"k":"dialog.setFalse.machine","v":"False|prefsHas=True|prefsBool=False"}
+{"k":"dialog.setTrue.session","v":"True|sessionBool=True|machineSameKey=False"}
+{"k":"dialog.setFalse.session","v":"False|sessionBool=False"}
+{"k":"dialog.invalidEnum.get","v":"result=throws NotImplementedException:The DialogOptOut type named 99 has not been implemented.|logs=<none>"}
+{"k":"dialog.invalidEnum.set","v":"result=throws NotImplementedException:The DialogOptOut type named -1 has not been implemented.|logs=<none>"}
+{"k":"dialog.nullKey.machine.get","v":"result=False|logs=<none>"}
+{"k":"dialog.nullKey.machine.set","v":"result=ok|getNull=True|getEmpty=True|logs=<none>"}
+{"k":"dialog.nullKey.session.get","v":"result=False|logs=<none>"}
+{"k":"dialog.nullKey.session.set","v":"result=ok|getNull=True|getEmpty=True|logs=<none>"}
+{"k":"dialog.emptyKey.machine.setGet","v":"result=True|logs=<none>"}
+{"k":"dialog.emptyKey.session.setGet","v":"result=True|logs=<none>"}
+{"k":"dialog.display.optIn.3arg","v":"result=False|logs=<none>|afterOpt=False"}
+{"k":"dialog.display.optIn.4arg","v":"result=False|logs=<none>|afterOpt=False"}
+{"k":"dialog.display.optIn.emptyText","v":"result=throws ArgumentException:Both 'title' and 'message' strings are null or empty|logs=<none>"}
+{"k":"dialog.display.optIn.emptyButtons","v":"result=False|logs=<none>"}
+{"k":"dialog.display.invalidEnum","v":"result=throws NotImplementedException:The DialogOptOut type named 7 has not been implemented.|logs=<none>"}
+{"k":"dialog.display.optOut.session.3arg","v":"result=True|logs=<none>"}
+{"k":"dialog.display.optOut.session.4arg","v":"result=True|logs=<none>"}
+{"k":"dialog.display.optOut.emptyArgs","v":"result=True|logs=<none>"}
+{"k":"dialog.display.optOut.machine.4arg","v":"result=True|logs=<none>"}
+{"k":"dialog.complex.normal","v":"result=1|logs=<none>"}
+{"k":"dialog.complex.emptyButtons","v":"result=throws ArgumentException:All three 'ok', 'cancel' and 'alt' strings are null or empty|logs=<none>"}
+{"k":"dialog.complex.emptyText","v":"result=throws ArgumentException:Both 'title' and 'message' strings are null or empty|logs=<none>"}
+{"k":"dialog.complex.onlyAlt","v":"result=1|logs=<none>"}
+{"k":"dialog.complex.onlyCancel","v":"result=1|logs=<none>"}
+{"k":"mobile.enumValues","v":"-2:NoTarget=0|-1:MetroPlayer=0|2:StandaloneOSX=0|3:StandaloneOSXUniversal=0|4:StandaloneOSXIntel=0|5:StandaloneWindows=0|6:WebPlayer=0|7:WebPlayerStreamed=0|9:iOS=1|10:PS3=0|11:XBOX360=0|13:Android=1|17:StandaloneLinux=0|19:StandaloneWindows64=0|20:WebGL=0|21:WSAPlayer=0|24:StandaloneLinux64=0|25:StandaloneLinuxUniversal=0|26:WP8Player=0|27:StandaloneOSXIntel64=0|28:BlackBerry=0|29:Tizen=0|30:PSP2=0|31:PS4=0|32:PSM=0|33:XboxOne=0|34:SamsungTV=0|35:N3DS=0|36:WiiU=0|37:tvOS=1|38:Switch=0|39:Lumin=0|40:Stadia=0|41:CloudRendering=0|42:GameCoreScarlett=0|43:GameCoreXboxOne=0|44:PS5=0|45:EmbeddedLinux=1|46:QNX=1|47:VisionOS=1|48:Switch2=0|49:Kepler=1"}
+{"k":"mobile.extraInts","v":"-99=0|-2=0|-1=0|0=0|1=0|50=0|9999=0"}
+{"k":"removetag.coldMissing","v":"dirty=False|sameFile=True|count=0"}
+{"k":"removetag.thread.value","v":"UnityException|RemoveTag can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"removetag.thread.null","v":"UnityException|RemoveTag can only be called from the main thread.\nConstructors and field initializers will be executed from the loading thread when loading a scene.\nDon't use this function in the constructor or field initializers, instead move initialization code to the Awake or Start function."}
+{"k":"removetag.thread.dirtyDelta","v":0}
+{"k":"removetag.seeded","v":"tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|Alpha|Beta|Gamma|Delta|Fancy: Cat|Hash\n#Tail|null|~|Tag💎|Tag |serCount=10|dirty=False"}
+{"k":"removetag.middle","v":"tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|Alpha|Gamma|Delta|Fancy: Cat|Hash\n#Tail|null|~|Tag💎|Tag |serBefore=10|serAfter=9|dirty=True|dirtyDelta=1|sameFile=True"}
+{"k":"removetag.neighbors.tags","v":"A=Alpha|B=Undefined|C=Gamma"}
+{"k":"removetag.removedGo.compare","v":"result=False|logs=Error:Tag: Beta is not defined."}
+{"k":"removetag.removedGo.find","v":"result=throws UnityException:Tag: Beta is not defined.|logs=<none>"}
+{"k":"removetag.removedGo.assignOther","v":"result=Untagged|logs=Error:Tag: Beta is not defined."}
+{"k":"removetag.missingAgain","v":"result=ok|logs=Log:Tag Beta not found.|dirtyDelta=0|dirty=True|serCount=9|sameFile=True|tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|Alpha|Gamma|Delta|Fancy: Cat|Hash\n#Tail|null|~|Tag💎|Tag "}
+{"k":"removetag.builtin.player","v":"result=ok|logs=<none>|dirtyDelta=1|dirty=True|serCount=9|sameFile=True|tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|GameController|Alpha|Gamma|Delta|Fancy: Cat|Hash\n#Tail|null|~|Tag💎|Tag "}
+{"k":"removetag.builtin.untagged","v":"result=ok|logs=<none>|dirtyDelta=1|dirty=True|serCount=9|sameFile=True|tags=Respawn|Finish|EditorOnly|MainCamera|GameController|Alpha|Gamma|Delta|Fancy: Cat|Hash\n#Tail|null|~|Tag💎|Tag "}
+{"k":"removetag.null","v":"result=ok|logs=<none>|dirtyDelta=0|dirty=True|serCount=9|sameFile=True|tags=Respawn|Finish|EditorOnly|MainCamera|GameController|Alpha|Gamma|Delta|Fancy: Cat|Hash\n#Tail|null|~|Tag💎|Tag "}
+{"k":"removetag.empty","v":"result=ok|logs=<none>|dirtyDelta=0|dirty=True|serCount=9|sameFile=True|tags=Respawn|Finish|EditorOnly|MainCamera|GameController|Alpha|Gamma|Delta|Fancy: Cat|Hash\n#Tail|null|~|Tag💎|Tag "}
+{"k":"removetag.caseMismatch","v":"result=ok|logs=Log:Tag alpha not found.|dirtyDelta=0|dirty=True|serCount=9|sameFile=True|tags=Respawn|Finish|EditorOnly|MainCamera|GameController|Alpha|Gamma|Delta|Fancy: Cat|Hash\n#Tail|null|~|Tag💎|Tag "}
+{"k":"removetag.beforeSpecialSave","v":"tags=Respawn|Finish|EditorOnly|MainCamera|GameController|Alpha|Gamma|Delta"}
+{"k":"removetag.afterSpecialSave","v":"tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|Alpha|Gamma|Delta|serCount=3|dirty=False|file=JVlBTUwgMS4xCiVUQUcgIXUhIHRhZzp1bml0eTNkLmNvbSwyMDExOgotLS0gIXUhNzggJjEKVGFnTWFuYWdlcjoKICBzZXJpYWxpemVkVmVyc2lvbjogMwogIHRhZ3M6CiAgLSBBbHBoYQogIC0gR2FtbWEKICAtIERlbHRhCiAgbGF5ZXJzOgogIC0gRGVmYXVsdAogIC0gVHJhbnNwYXJlbnRGWAogIC0gSWdub3JlIFJheWNhc3QKICAtIAogIC0gV2F0ZXIKICAtIFVJCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIG1fU29ydGluZ0xheWVyczoKICAtIG5hbWU6IERlZmF1bHQKICAgIHVuaXF1ZUlEOiAwCiAgICBsb2NrZWQ6IDAKICBtX1JlbmRlcmluZ0xheWVyczoKICAtIERlZmF1bHQK"}
+{"k":"removetag.allRemovedBeforeSave","v":"tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|serCount=0|dirty=True"}
+{"k":"removetag.allRemovedAfterSave","v":"tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|dirty=False|file=JVlBTUwgMS4xCiVUQUcgIXUhIHRhZzp1bml0eTNkLmNvbSwyMDExOgotLS0gIXUhNzggJjEKVGFnTWFuYWdlcjoKICBzZXJpYWxpemVkVmVyc2lvbjogMwogIHRhZ3M6IFtdCiAgbGF5ZXJzOgogIC0gRGVmYXVsdAogIC0gVHJhbnNwYXJlbnRGWAogIC0gSWdub3JlIFJheWNhc3QKICAtIAogIC0gV2F0ZXIKICAtIFVJCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIG1fU29ydGluZ0xheWVyczoKICAtIG5hbWU6IERlZmF1bHQKICAgIHVuaXF1ZUlEOiAwCiAgICBsb2NrZWQ6IDAKICBtX1JlbmRlcmluZ0xheWVyczoKICAtIERlZmF1bHQK"}
+{"k":"removetag.afterReAddSave","v":"tags=Untagged|Respawn|Finish|EditorOnly|MainCamera|Player|GameController|AfterEmpty|file=JVlBTUwgMS4xCiVUQUcgIXUhIHRhZzp1bml0eTNkLmNvbSwyMDExOgotLS0gIXUhNzggJjEKVGFnTWFuYWdlcjoKICBzZXJpYWxpemVkVmVyc2lvbjogMwogIHRhZ3M6CiAgLSBBZnRlckVtcHR5CiAgbGF5ZXJzOgogIC0gRGVmYXVsdAogIC0gVHJhbnNwYXJlbnRGWAogIC0gSWdub3JlIFJheWNhc3QKICAtIAogIC0gV2F0ZXIKICAtIFVJCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIC0gCiAgLSAKICAtIAogIG1fU29ydGluZ0xheWVyczoKICAtIG5hbWU6IERlZmF1bHQKICAgIHVuaXF1ZUlEOiAwCiAgICBsb2NrZWQ6IDAKICBtX1JlbmRlcmluZ0xheWVyczoKICAtIERlZmF1bHQK"}
+{"k":"complete","v":true}
