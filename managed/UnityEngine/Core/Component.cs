@@ -208,6 +208,7 @@ namespace UnityEngine
                 ThrowIfDestroyed();
                 if (m_Enabled == value) return;
                 m_Enabled = value;
+                UnityEditor.EditorUtility.MarkObjectDirty(this);
                 Lifecycle.OnBehaviourEnabledChanged(this, value);
             }
         }

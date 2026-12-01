@@ -614,6 +614,8 @@ namespace UnityEditor
             var existing = normalized;
             var guid = string.IsNullOrEmpty(existing) ? null : AssetPathToGUID(existing);
             if (string.IsNullOrEmpty(guid)) return;
+            if (Editing) s_PendingTransformFlush = true;
+            else Transform.FlushAllPendingDirty();
             bool force = (options & ImportAssetOptions.ForceUpdate) != 0;
             bool changed = ProjectImports.ChangedSinceSeen(existing);
             // What an import imports is the session's import, not the next start's.

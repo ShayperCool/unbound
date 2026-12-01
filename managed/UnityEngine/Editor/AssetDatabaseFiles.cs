@@ -341,6 +341,7 @@ namespace UnityEditor
         /// <summary>Changed assets ImportAsset was asked for while StartAssetEditing held imports
         /// back: imported again at the last StopAssetEditing.</summary>
         static readonly List<string> s_PendingReimports = new List<string>();
+        static bool s_PendingTransformFlush;
 
         /// <summary>How many assets wait for the last StopAssetEditing to be imported again, changed
         /// or not (tests).</summary>
@@ -441,6 +442,11 @@ namespace UnityEditor
                 {
                     s_PendingRefresh = false;
                     Refresh();
+                }
+                if (s_PendingTransformFlush)
+                {
+                    s_PendingTransformFlush = false;
+                    Transform.FlushAllPendingDirty();
                 }
             }
         }

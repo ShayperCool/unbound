@@ -48,19 +48,19 @@ namespace UnityEngine
         public Vector2 anchorMin
         {
             get { MainThreadCheck.Check("get_anchorMin"); return m_AnchorMin; }
-            set { MainThreadCheck.Check("set_anchorMin"); if (m_AnchorMin != value) { m_AnchorMin = value; DimensionsChanged(); } }
+            set { MainThreadCheck.Check("set_anchorMin"); if (m_AnchorMin != value) { m_AnchorMin = value; DimensionsChanged(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
         }
 
         public Vector2 anchorMax
         {
             get { MainThreadCheck.Check("get_anchorMax"); return m_AnchorMax; }
-            set { MainThreadCheck.Check("set_anchorMax"); if (m_AnchorMax != value) { m_AnchorMax = value; DimensionsChanged(); } }
+            set { MainThreadCheck.Check("set_anchorMax"); if (m_AnchorMax != value) { m_AnchorMax = value; DimensionsChanged(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
         }
 
         public Vector2 anchoredPosition
         {
             get { MainThreadCheck.Check("get_anchoredPosition"); return m_AnchoredPosition; }
-            set { MainThreadCheck.Check("set_anchoredPosition"); if (m_AnchoredPosition != value) { m_AnchoredPosition = value; MarkChanged(layoutChanged: true); } }
+            set { MainThreadCheck.Check("set_anchoredPosition"); if (m_AnchoredPosition != value) { m_AnchoredPosition = value; MarkChanged(layoutChanged: true, deferDirty: false); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
         }
 
         public Vector3 anchoredPosition3D
@@ -70,22 +70,24 @@ namespace UnityEngine
             {
                 var position = new Vector2(value.x, value.y);
                 bool layoutChanged = !position.Equals(m_AnchoredPosition);
+                bool zChanged = m_LocalPosition.z != value.z;
                 m_AnchoredPosition = position;
                 m_LocalPosition.z = value.z;
-                MarkChanged(layoutChanged);
+                MarkChanged(layoutChanged, deferDirty: false);
+                if (layoutChanged || zChanged) UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
 
         public Vector2 sizeDelta
         {
             get { MainThreadCheck.Check("get_sizeDelta"); return m_SizeDelta; }
-            set { MainThreadCheck.Check("set_sizeDelta"); if (m_SizeDelta != value) { m_SizeDelta = value; DimensionsChanged(); } }
+            set { MainThreadCheck.Check("set_sizeDelta"); if (m_SizeDelta != value) { m_SizeDelta = value; DimensionsChanged(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
         }
 
         public Vector2 pivot
         {
             get { MainThreadCheck.Check("get_pivot"); return m_Pivot; }
-            set { MainThreadCheck.Check("set_pivot"); if (m_Pivot != value) { m_Pivot = value; DimensionsChanged(); } }
+            set { MainThreadCheck.Check("set_pivot"); if (m_Pivot != value) { m_Pivot = value; DimensionsChanged(); UnityEditor.EditorUtility.MarkObjectDirty(this); } }
         }
 
         public Vector2 offsetMin
@@ -94,9 +96,11 @@ namespace UnityEngine
             set
             {
                 var offset = value - (m_AnchoredPosition - Vector2.Scale(m_SizeDelta, m_Pivot));
+                bool changed = !offset.Equals(Vector2.zero);
                 m_SizeDelta -= offset;
                 m_AnchoredPosition += Vector2.Scale(offset, Vector2.one - m_Pivot);
-                DimensionsChanged(!offset.Equals(Vector2.zero));
+                DimensionsChanged(changed);
+                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
 
@@ -106,9 +110,11 @@ namespace UnityEngine
             set
             {
                 var offset = value - (m_AnchoredPosition + Vector2.Scale(m_SizeDelta, Vector2.one - m_Pivot));
+                bool changed = !offset.Equals(Vector2.zero);
                 m_SizeDelta += offset;
                 m_AnchoredPosition += Vector2.Scale(offset, m_Pivot);
-                DimensionsChanged(!offset.Equals(Vector2.zero));
+                DimensionsChanged(changed);
+                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
 
@@ -216,7 +222,7 @@ namespace UnityEngine
         /// <summary>The rect may have changed: move dependents and tell the scripts whose rect did.</summary>
         void DimensionsChanged(bool layoutChanged = true)
         {
-            MarkChanged(layoutChanged);
+            MarkChanged(layoutChanged, deferDirty: false);
         }
 
         bool m_SkipActivationReapply;
@@ -281,6 +287,7 @@ namespace UnityEngine
             m_AnchoredPosition = body.Vector2("m_AnchoredPosition");
             m_SizeDelta = body.Vector2("m_SizeDelta");
             m_Pivot = body.Get("m_Pivot") != null ? body.Vector2("m_Pivot") : new Vector2(0.5f, 0.5f);
+            InitializePoseSnapshot();
         }
 
         /// <summary>The Transform's fields, then those <see cref="ReadSerialized"/> reads, as a

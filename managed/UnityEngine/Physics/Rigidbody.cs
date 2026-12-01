@@ -347,13 +347,13 @@ namespace UnityEngine
         public float linearDamping
         {
             get => m_LinearDamping;
-            set { m_LinearDamping = value; Changed(); }
+            set { bool changed = m_LinearDamping != value; m_LinearDamping = value; Changed(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
         }
 
         public float angularDamping
         {
             get => m_AngularDamping;
-            set { m_AngularDamping = value; Changed(); }
+            set { bool changed = m_AngularDamping != value; m_AngularDamping = value; Changed(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
         }
 
         [global::System.@ObsoleteAttribute("Please use Rigidbody.linearDamping instead. (UnityUpgradable) -> linearDamping")] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)]
@@ -367,9 +367,12 @@ namespace UnityEngine
             get { MainThreadCheck.Check("get_mass"); return m_Mass; }
             set
             { MainThreadCheck.Check("set_mass");
-                m_Mass = Mathf.Max(1e-7f, value);
+                float clamped = Mathf.Max(1e-7f, value);
+                bool changed = m_Mass != clamped;
+                m_Mass = clamped;
                 m_MassDirty = true;
                 if (m_Registered) W.MarkBodyDirty(this);
+                if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);
             }
         }
 
@@ -384,7 +387,7 @@ namespace UnityEngine
         public bool useGravity
         {
             get { MainThreadCheck.Check("get_useGravity"); return m_UseGravity; }
-            set { MainThreadCheck.Check("set_useGravity"); m_UseGravity = value; Changed(); }
+            set { MainThreadCheck.Check("set_useGravity"); bool changed = m_UseGravity != value; m_UseGravity = value; Changed(); if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this); }
         }
 
         public bool isKinematic
@@ -396,6 +399,7 @@ namespace UnityEngine
                 m_IsKinematic = value;
                 m_BodyTypeDirty = true;
                 Changed();
+                UnityEditor.EditorUtility.MarkObjectDirty(this);
                 // Existing bodies apply both native sleep/wake transitions even for a
                 // true/false sequence without simulation. New bodies keep their lazy
                 // creation order; the first native-backed read realizes the pending type.
