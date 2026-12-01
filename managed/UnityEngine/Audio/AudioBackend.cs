@@ -263,7 +263,7 @@ namespace Unbound.Runtime
         internal override void InstallCallback() =>
             Native.Api.AudioSetCallback((delegate* unmanaged<int, ulong, float*, int, int, long, void>)&AudioFilters.Invoke);
 
-        internal override bool MicrophoneSupported => OperatingSystem.IsLinux();
+        internal override bool MicrophoneSupported => OperatingSystem.IsLinux() || OperatingSystem.IsMacOS();
 
         internal override string[] MicrophoneDevices() =>
             JsonSerializer.Deserialize<string[]>(Native.Call("audio-mic-devices", "{}"), s_Json) ?? Array.Empty<string>();
