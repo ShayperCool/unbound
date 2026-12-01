@@ -4486,6 +4486,12 @@
       "category": "struct",
       "module": "UnityEngine.CoreModule",
       "status": "candidate",
+      "type": "UnityEngine.BlendShapeBufferRange"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.CoreModule",
+      "status": "candidate",
       "type": "UnityEngine.BoneWeight"
     },
     {
