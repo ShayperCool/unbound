@@ -361,6 +361,21 @@ namespace UnityEditor
             return true;
         }
 
+        internal static Mesh ResolvePickGameObjectMesh(Renderer renderer)
+        {
+            if (renderer is MeshRenderer)
+            {
+                return renderer.TryGetComponent<MeshFilter>(out var mf) ? mf.sharedMesh : null;
+            }
+            if (renderer is SkinnedMeshRenderer smr)
+            {
+                return smr.sharedMesh;
+            }
+            Stubs.Ignored("HandleUtility.PickGameObject." + renderer.GetType().Name,
+                "does not pick " + renderer.GetType().Name + " (only MeshRenderer and SkinnedMeshRenderer are picked)");
+            return null;
+        }
+
         static bool RenderPickBuffer(Camera cam, int width, int height, GameObject[] ignore, GameObject[] filter)
         {
             var shader = BuiltinShaders.Internal("Hidden/OpaqueSelection");
@@ -401,22 +416,7 @@ namespace UnityEditor
                     if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
                     if (s_IgnoreSet.Contains(go)) continue;
                     if (hasFilter && !s_FilterSet.Contains(go)) continue;
-                    Mesh mesh = null;
-                    if (renderer is MeshRenderer)
-                    {
-                        if (renderer.TryGetComponent<MeshFilter>(out var mf))
-                            mesh = mf.sharedMesh;
-                    }
-                    else if (renderer is SkinnedMeshRenderer smr)
-                    {
-                        mesh = smr.sharedMesh;
-                    }
-                    else
-                    {
-                        Stubs.Ignored("HandleUtility.PickGameObject." + renderer.GetType().Name,
-                            "does not pick " + renderer.GetType().Name + " (only MeshRenderer and SkinnedMeshRenderer are picked)");
-                        continue;
-                    }
+                    var mesh = ResolvePickGameObjectMesh(renderer);
                     if (mesh == null) continue;
                     if (!GeometryUtility.TestPlanesAABB(s_FrustumPlanes, renderer.bounds)) continue;
 
