@@ -549,6 +549,28 @@ namespace Unbound.Runtime
                 if (!string.IsNullOrEmpty(tag) && s_Tags.Add(tag)) s_Ordered.Add(tag);
         }
 
+        internal static bool RemoveTag(string tag)
+        {
+            if (string.IsNullOrEmpty(tag) || !s_Tags.Remove(tag)) return false;
+            s_Ordered.Remove(tag);
+            return true;
+        }
+
+        /// <summary>Re-inserts any built-in tags removed via RemoveTag in their canonical leading
+        /// order (matches TagManager save/consistency behaviour in Unity 6000.0.71f1,
+        /// tests/projects/editordialogstags removetag.afterSpecialSave).</summary>
+        internal static void RestoreBuiltinTags()
+        {
+            bool missing = false;
+            for (int i = 0; i < s_Builtin.Length; i++)
+                if (!s_Tags.Contains(s_Builtin[i])) { missing = true; break; }
+            if (!missing) return;
+            var custom = new List<string>(s_Ordered.Count);
+            for (int i = 0; i < s_Ordered.Count; i++)
+                if (Array.IndexOf(s_Builtin, s_Ordered[i]) < 0) custom.Add(s_Ordered[i]);
+            SetProjectTags(custom, replace: true);
+        }
+
         internal static bool IsDefined(string tag) => tag != null && s_Tags.Contains(tag);
     }
 }

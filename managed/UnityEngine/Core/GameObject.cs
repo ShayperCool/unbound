@@ -155,6 +155,8 @@ namespace UnityEngine
             get
             {
                 MainThreadCheck.Check("get_tag");
+                if (Compat.EditorDialogsTagsMeasured && !TagManager.IsDefined(m_Tag))
+                    return "Undefined";
                 return m_Tag;
             }
             set
@@ -272,11 +274,21 @@ namespace UnityEngine
         public void SetActiveRecursively(bool state) => SetActive(state);
 
         /// <summary>An undefined or empty tag is logged and compares false
-        /// (tests/projects/objecterrors).</summary>
+        /// (tests/projects/objecterrors, tests/projects/editordialogstags).</summary>
         public bool CompareTag(string tag)
         {
             MainThreadCheck.Check("CompareTag_Internal");
             ThrowIfDestroyed();
+            if (Compat.EditorDialogsTagsMeasured)
+            {
+                var err = ObjectErrors.TagError(tag);
+                if (err != null)
+                {
+                    Log.Engine(LogType.Error, err, this);
+                    return false;
+                }
+                return m_Tag == tag;
+            }
             if (m_Tag == tag && !string.IsNullOrEmpty(tag)) return true;
             var error = ObjectErrors.TagError(tag);
             if (error != null) Log.Engine(LogType.Error, error, this);

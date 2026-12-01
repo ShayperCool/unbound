@@ -6613,11 +6613,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public int platformId;
         [global::Unbound.Stub] public string name;
     }
-    public enum DialogOptOutDecisionType
-    {
-        ForThisMachine = 0,
-        ForThisSession = 1,
-    }
     [global::Unbound.Stub]
     internal unsafe partial class DirectorEditor : global::UnityEditor.Editor
     {
@@ -7737,10 +7732,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static global::UnityEngine.Texture GetIconInActiveState(global::UnityEngine.Texture icon) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.GetIconInActiveState"); return default; }
         [global::System.Obsolete("Use AssetDatabase.GetAssetPath")] [global::Unbound.Stub] public static string GetAssetPath(global::UnityEngine.Object asset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.GetAssetPath"); return default; }
         [global::System.Obsolete("Use BuildPipeline.BuildAssetBundle instead")] [global::Unbound.Stub] public static bool BuildResourceFile(global::UnityEngine.Object[] selection, string pathName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.BuildResourceFile"); return default; }
-        [global::Unbound.Stub] public static bool GetDialogOptOutDecision(global::UnityEditor.DialogOptOutDecisionType dialogOptOutDecisionType, string dialogOptOutDecisionStorageKey) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.GetDialogOptOutDecision"); return default; }
-        [global::Unbound.Stub] public static void SetDialogOptOutDecision(global::UnityEditor.DialogOptOutDecisionType dialogOptOutDecisionType, string dialogOptOutDecisionStorageKey, bool optOutDecision) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.SetDialogOptOutDecision"); }
-        [global::Unbound.Stub] public static bool DisplayDialog(string title, string message, string ok, global::UnityEditor.DialogOptOutDecisionType dialogOptOutDecisionType, string dialogOptOutDecisionStorageKey) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayDialog"); return default; }
-        [global::Unbound.Stub] public static bool DisplayDialog(string title, string message, string ok, string cancel, global::UnityEditor.DialogOptOutDecisionType dialogOptOutDecisionType, string dialogOptOutDecisionStorageKey) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayDialog"); return default; }
         [global::Unbound.Stub] public static void DisplayPopupMenu(global::UnityEngine.Rect position, string menuItemPath, global::UnityEditor.MenuCommand command) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayPopupMenu"); }
         [global::System.Obsolete("Use EditorUtility.SetSelectedRenderState")] [global::Unbound.Stub] public static void SetSelectedWireframeHidden(global::UnityEngine.Renderer renderer, bool enabled) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.SetSelectedWireframeHidden"); }
         [global::Unbound.Stub] internal static bool IsHiddenInInspector(global::UnityEditor.Editor editor) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.IsHiddenInInspector"); return default; }
@@ -44282,9 +44273,7 @@ namespace UnityEditorInternal
         [global::Unbound.Stub] public static bool HasEduLicense() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.HasEduLicense"); return default; }
         [global::Unbound.Stub] internal static bool HasUFSTLicense() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.HasUFSTLicense"); return default; }
         [global::Unbound.Stub] public static bool HasAdvancedLicenseOnBuildTarget(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.HasAdvancedLicenseOnBuildTarget"); return default; }
-        [global::Unbound.Stub] public static bool IsMobilePlatform(global::UnityEditor.BuildTarget target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.IsMobilePlatform"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.Rect GetBoundsOfDesktopAtPoint(global::UnityEngine.Vector2 pos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.GetBoundsOfDesktopAtPoint"); return default; }
-        [global::Unbound.Stub] public static void RemoveTag(string tag) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.RemoveTag"); }
         [global::Unbound.Stub] internal static bool CanRenameAsset(int instanceID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.CanRenameAsset"); return default; }
         [global::Unbound.Stub] public static bool TryOpenErrorFileFromConsole(string path, int line, int column) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.TryOpenErrorFileFromConsole"); return default; }
         [global::Unbound.Stub] internal static bool TryOpenErrorFileFromConsoleInternal(string path, int line, int column, bool isDryRun) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.TryOpenErrorFileFromConsoleInternal"); return default; }

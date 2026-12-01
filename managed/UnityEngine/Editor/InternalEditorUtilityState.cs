@@ -21,6 +21,20 @@ namespace UnityEditorInternal
         [Unbound.EditorFaithful("Unbound has no editor views to repaint (as the batch-mode Editor)")]
         public static void RepaintAllViews() { }
 
+        /// <summary>Whether <paramref name="target"/> is classified as a mobile/integrated-GPU
+        /// platform in Unity 6000.0.71f1 (tests/projects/editordialogstags mobile.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorDialogsTagsFamily)]
+        public static bool IsMobilePlatform(BuildTarget target)
+        {
+            if (!Compat.EditorDialogsTagsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.IsMobilePlatform");
+                return false;
+            }
+            return target is BuildTarget.iOS or BuildTarget.Android or BuildTarget.tvOS
+                or BuildTarget.EmbeddedLinux or BuildTarget.QNX or BuildTarget.VisionOS or BuildTarget.Kepler;
+        }
+
         internal static bool s_WarnedRevision;
 
         /// <summary>The release with its build revision, as the Editor of the release states it

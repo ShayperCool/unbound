@@ -1033,11 +1033,6 @@ namespace UnityEditor
             }
         }
 
-        /// <summary>A dialog nobody can answer: its cancel button (1), as the batch-mode Editor
-        /// answers (measured).</summary>
-        [Unbound.EditorFaithful("measured: tests/projects/editorui EditorUtility.DisplayDialogComplex")]
-        public static int DisplayDialogComplex(string title, string message, string ok, string cancel, string alt) => 1;
-
         /// <summary>An object's enabled state as its inspector toggle shows it: 1 or 0, or -1 when it
         /// has no toggle. A script's behaviour has one only when it (or a script base class) has
         /// Start (a coroutine too), Update, FixedUpdate, LateUpdate, OnGUI, OnEnable, OnDisable,
