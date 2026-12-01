@@ -31,6 +31,13 @@ python3 tests/projects/editordialogstags/run.py gate
 
 ## Reference
 
-`Reference/unity-6000.0.71f1/{edit,cycle}/values.jsonl`: two independent, byte-identical macOS batch
-captures per profile. Values compare exactly (tolerance 0). Windowed interactive opt-out dialog clicks
-are not recorded.
+- `Reference/unity-6000.0.71f1/edit/values.jsonl`: two independent, byte-identical Linux batch
+  captures. (`DisplayDialogComplex` logs `Assert:Cancelling DisplayDialog: ...` on macOS batch
+  mode, whereas the Linux batch-mode Editor logs nothing — matching `tests/projects/editorui` —
+  so Unbound follows the Linux reference per `AGENTS.md`.)
+- `Reference/unity-6000.0.71f1/cycle/values.jsonl`: two independent, byte-identical macOS batch
+  captures.
+
+Values compare exactly (tolerance 0). Windowed interactive opt-out dialog clicks, non-6000.0
+release families, `GameObject.CompareTag(TagHandle)` after `RemoveTag`, and re-adding a previously
+removed tag to an already-tagged `GameObject` are not recorded.
