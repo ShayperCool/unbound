@@ -24,11 +24,14 @@ on OpenGL Core and Vulkan.
   picking-disabled `[SelectionBase]` parent (`pick.sideBaseDisabled`), second click when the
   selection base is already active (`pick.sideSecondClick`), 2-submesh `materialIndex` (`0` and `1`,
   plus `selectPrefabRoot: true` resetting `materialIndex` to `0` on an unselected plain object),
-  `PickRectObjects` (unoccluded renderers + camera gizmo), `FindNearestVertex` (scene-wide, ignore
-  list, explicit search list, empty list), null `Camera.current` `NullReferenceException` controls
-  (`pick.nullCam`, `pick.rectNullCam`, `vertex.nullCam`), `Handles.SetCamera` effect on
-  `RenderTexture.active`, and `Handles.DrawAAPolyLine` short `colors` array diagnostic under
-  `Repaint`.
+  `PickRectObjects` (unoccluded renderers + camera gizmo, far-clipped cube `pick.rectFarClipped`,
+  diagonal corner miss `pick.rectDiagonalMiss`, partial-overlap `pick.rectHalfFront`, and spanning
+  quad `pick.rectSpanningQuad`), `FindNearestVertex` (scene-wide, ignore list, explicit search
+  list, empty list, and far-distance `vertex.farMiss`/`vertex.farMissGo`), null `Camera.current`
+  `NullReferenceException` controls (`pick.nullCam`, `pick.rectNullCam`, `vertex.nullCam`),
+  `Handles.SetCamera` effect on `RenderTexture.active`, `Handles.DrawAAPolyLine` short `colors`
+  array diagnostic under `Repaint`, and non-white `Handles.color` with per-vertex `colors`
+  (`aa.tintedMultiColorHasGreen`, `aa.tintedMultiColorHasRed`).
 - Image limits (`image_limits.json`): `caps_lit_unlit.png`, `discs_and_arcs.png`, `lines_basic.png`,
   and `ztest_depth.png` match within `0.1` mean / `2` worst / `0` pixels over 8 (observed `0.00`
   mean and `0..1` worst on both OpenGL Core and Vulkan). `aa_and_polys.png` matches pixel-for-pixel

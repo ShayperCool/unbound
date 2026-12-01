@@ -214,6 +214,8 @@ namespace Unbound.Runtime
             Get(handle) ?? (s_Detached != null && handle == s_Detached.Handle ? s_Detached : null);
 
         /// <summary>The scene of objects that survive scene loads; created on first use.</summary>
+        internal static SceneData ExistingDontDestroyOnLoad => s_DontDestroyOnLoad;
+
         internal static SceneData DontDestroyOnLoad
         {
             get

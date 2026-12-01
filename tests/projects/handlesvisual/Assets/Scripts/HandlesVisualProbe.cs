@@ -442,6 +442,25 @@ public sealed class HandlesVisualProbe : MonoBehaviour
             var rectRight = HandleUtility.PickRectObjects(new Rect(Size * 0.65f, 0f, Size * 0.35f, Size));
             Record("pick.rectRight", string.Join(",", rectRight.Select(g => g.name).OrderBy(n => n, StringComparer.Ordinal)));
 
+            // Partial-overlap control: left half of viewport covers half of FrontCube (vp.x in [0.39, 0.61]).
+            var rectHalfFront = HandleUtility.PickRectObjects(new Rect(0f, 0f, Size * 0.5f, Size));
+            Record("pick.rectHalfFront", rectHalfFront.Any(g => g == m_FrontCube));
+
+            // Spanning-quad control: large quad whose 4 corners all project outside a small central marquee rect.
+            var spanGo = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            spanGo.name = "SpanQuad";
+            spanGo.transform.position = new Vector3(0f, 0f, 0.5f);
+            spanGo.transform.localScale = new Vector3(12f, 12f, 1f);
+            try
+            {
+                var rectCenterSmall = HandleUtility.PickRectObjects(new Rect(Size * 0.4375f, Size * 0.4375f, Size * 0.125f, Size * 0.125f));
+                Record("pick.rectSpanningQuad", rectCenterSmall.Any(g => g == spanGo));
+            }
+            finally
+            {
+                DestroyImmediate(spanGo);
+            }
+
             // FindNearestVertex
             Vector3 frontCornerWorld = m_FrontCube.transform.TransformPoint(new Vector3(0.5f, 0.5f, -0.5f));
             Vector2 frontCornerGui = HandleUtility.WorldToGUIPoint(frontCornerWorld);

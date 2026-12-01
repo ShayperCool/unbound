@@ -813,5 +813,89 @@ namespace UnityEngine.Tests
                 Event.current = prevEvt;
             }
         }
+
+        [Fact]
+        public void PickRectObjectsOrthoGizmoDepthEmptyAndNonMeshRenderersAndPartialOverlap()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+            var prevCam = Camera.current;
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new Capture();
+            Debug.unityLogger.logHandler = capture;
+            Unbound.Runtime.Stubs.Forget("HandleUtility.PickRectObjects.LineRenderer");
+
+            var rt = new RenderTexture(128, 128, 16, RenderTextureFormat.ARGB32);
+            var camGo = new GameObject("OrthoPickCam");
+            var cam = camGo.AddComponent<Camera>();
+            cam.orthographic = true;
+            cam.orthographicSize = 5f;
+            cam.nearClipPlane = 0.1f;
+            cam.farClipPlane = 100f;
+            cam.transform.SetPositionAndRotation(new Vector3(0f, 0f, -5f), Quaternion.identity);
+            cam.targetTexture = rt;
+
+            var inRangeLight = new GameObject("InRangeLight");
+            inRangeLight.AddComponent<Light>();
+            inRangeLight.transform.position = new Vector3(0f, 0f, 0f);
+
+            var behindLight = new GameObject("BehindLight");
+            behindLight.AddComponent<Light>();
+            behindLight.transform.position = new Vector3(0f, 0f, -50f);
+
+            var farLight = new GameObject("FarLight");
+            farLight.AddComponent<Light>();
+            farLight.transform.position = new Vector3(0f, 0f, 200f);
+
+            var emptyMr = new GameObject("EmptyMR");
+            emptyMr.AddComponent<MeshRenderer>();
+            emptyMr.transform.position = Vector3.zero;
+
+            var lineGo = new GameObject("LineOnly");
+            var lr = lineGo.AddComponent<LineRenderer>();
+            lr.positionCount = 2;
+            lr.SetPosition(0, Vector3.zero);
+            lr.SetPosition(1, Vector3.right);
+
+            var wideGo = new GameObject("WideQuad");
+            var mf = wideGo.AddComponent<MeshFilter>();
+            var mr = wideGo.AddComponent<MeshRenderer>();
+            var quad = new Mesh();
+            quad.vertices = new[] { new Vector3(-2f, -1f, 0f), new Vector3(2f, -1f, 0f), new Vector3(2f, 1f, 0f), new Vector3(-2f, 1f, 0f) };
+            quad.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+            quad.RecalculateBounds();
+            mf.sharedMesh = quad;
+            try
+            {
+                Camera.Internal_SetCurrent(cam);
+                var all = HandleUtility.PickRectObjects(new Rect(0f, 0f, 128f, 128f));
+                Assert.Contains(inRangeLight, all);
+                Assert.DoesNotContain(behindLight, all);
+                Assert.DoesNotContain(farLight, all);
+                Assert.DoesNotContain(emptyMr, all);
+                Assert.DoesNotContain(lineGo, all);
+                Assert.Contains(wideGo, all);
+                Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickRectObjects.LineRenderer"));
+
+                // Partial overlap: left half rect covers x in [-5, 0), splitting wideGo [-2, 2].
+                var half = HandleUtility.PickRectObjects(new Rect(0f, 0f, 64f, 128f));
+                Assert.DoesNotContain(wideGo, half);
+            }
+            finally
+            {
+                Camera.Internal_SetCurrent(prevCam);
+                Debug.unityLogger.logHandler = prevHandler;
+                Unbound.Runtime.Stubs.Forget("HandleUtility.PickRectObjects.LineRenderer");
+                Object.DestroyImmediate(quad);
+                Object.DestroyImmediate(wideGo);
+                Object.DestroyImmediate(lineGo);
+                Object.DestroyImmediate(emptyMr);
+                Object.DestroyImmediate(farLight);
+                Object.DestroyImmediate(behindLight);
+                Object.DestroyImmediate(inRangeLight);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(rt);
+            }
+        }
     }
 }

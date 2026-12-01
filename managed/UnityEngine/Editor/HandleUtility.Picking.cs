@@ -22,6 +22,7 @@ namespace UnityEditor
         static readonly HashSet<Transform> s_VertexIgnoreSet = new HashSet<Transform>();
         static readonly HashSet<GameObject> s_RectSeen = new HashSet<GameObject>();
         static readonly List<GameObject> s_RectResults = new List<GameObject>();
+        static readonly Stack<Transform> s_WalkStack = new Stack<Transform>();
         static readonly Plane[] s_FrustumPlanes = new Plane[6];
         static CommandBuffer s_PickCmd;
         static RenderTexture s_PickRT;
@@ -155,6 +156,9 @@ namespace UnityEditor
             if (!VisualMeasured(nameof(PickGameObject))) return null;
             Camera cam = Camera.current;
             if (cam == null) throw new NullReferenceException("Object reference not set to an instance of an object.");
+            if (EditorGUIUtility.pixelsPerPoint != 1f)
+                Stubs.Ignored("HandleUtility.PickGameObject.PixelsPerPoint",
+                    "HandleUtility.PickGameObject with EditorGUIUtility.pixelsPerPoint != 1 is not measured");
             if (!Native.IsReady) return null;
 
             Vector2 pixel = GUIPointToScreenPixels(position);
@@ -257,31 +261,58 @@ namespace UnityEditor
                     AddPickedRectObject(go, selectPrefabRootsOnly);
             }
 
-            // 2. Built-in gizmo components (Camera, Light, AudioSource) in a single zero-allocation scene walk.
-            bool ortho = cam.orthographic;
+            // 2. Built-in gizmo components (Camera, Light, AudioSource) in a zero-allocation loaded-scene walk.
             float farClip = cam.farClipPlane;
             int cullingMask = cam.cullingMask;
-            foreach (var go in SceneRegistry.AllGameObjects(includeInactive: false))
+            void VisitScene(SceneData scene)
             {
-                if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
-                if ((cullingMask & (1 << go.layer)) == 0) continue;
-                if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
-                bool hasGizmo = false;
-                var comps = go.m_Components;
-                for (int i = 0; i < comps.Count; i++)
+                if (scene == null) return;
+                var roots = scene.Roots;
+                for (int r = 0; r < roots.Count; r++)
                 {
-                    var c = comps[i];
-                    if (c == null || c.m_Destroyed) continue;
-                    if (c is Camera || c is Light || c is AudioSource)
-                        hasGizmo = true;
-                    else if (c is RectTransform)
-                        Stubs.Ignored("HandleUtility.PickRectObjects.RectTransform",
-                            "RectTransform rect picking in HandleUtility.PickRectObjects is not measured");
+                    var root = roots[r];
+                    if (root == null || root.m_Destroyed) continue;
+                    s_WalkStack.Push(root.m_Transform);
+                    while (s_WalkStack.Count > 0)
+                    {
+                        var tr = s_WalkStack.Pop();
+                        var go = tr.m_GameObject;
+                        if (go == null || go.m_Destroyed || !go.m_IsActive || go.m_AwaitingSceneAwake) continue;
+                        var children = tr.m_Children;
+                        for (int ci = children.Count - 1; ci >= 0; ci--)
+                            s_WalkStack.Push(children[ci]);
+                        if ((go.HideFlagsNoThrow & HideFlags.DontSave) == HideFlags.DontSave) continue;
+                        if ((cullingMask & (1 << go.layer)) == 0) continue;
+                        if (sv.IsPickingDisabled(go) || sv.IsHidden(go)) continue;
+                        bool hasGizmo = false;
+                        var comps = go.m_Components;
+                        for (int i = 0; i < comps.Count; i++)
+                        {
+                            var c = comps[i];
+                            if (c == null || c.m_Destroyed) continue;
+                            if (c is Camera || c is Light || c is AudioSource)
+                                hasGizmo = true;
+                            else if (c is RectTransform)
+                                Stubs.Ignored("HandleUtility.PickRectObjects.RectTransform",
+                                    "RectTransform rect picking in HandleUtility.PickRectObjects is not measured");
+                        }
+                        if (!hasGizmo) continue;
+                        Vector3 vp = cam.WorldToViewportPoint(tr.position);
+                        if (vp.z >= 0f && vp.z <= farClip && vp.x >= xMin && vp.x < xMax && vp.y >= yMin && vp.y < yMax)
+                            AddPickedRectObject(go, selectPrefabRootsOnly);
+                    }
                 }
-                if (!hasGizmo) continue;
-                Vector3 vp = cam.WorldToViewportPoint(go.transform.position);
-                if ((ortho || (vp.z >= 0f && vp.z <= farClip)) && vp.x >= xMin && vp.x < xMax && vp.y >= yMin && vp.y < yMax)
-                    AddPickedRectObject(go, selectPrefabRootsOnly);
+            }
+            s_WalkStack.Clear();
+            try
+            {
+                var loaded = SceneRegistry.Loaded;
+                for (int si = 0; si < loaded.Count; si++) VisitScene(loaded[si]);
+                VisitScene(SceneRegistry.ExistingDontDestroyOnLoad);
+            }
+            finally
+            {
+                s_WalkStack.Clear();
             }
 
             var array = s_RectResults.ToArray();
@@ -294,44 +325,36 @@ namespace UnityEditor
         {
             Mesh mesh = null;
             Matrix4x4 l2w = renderer.transform.localToWorldMatrix;
-            if (renderer is MeshRenderer && renderer.TryGetComponent<MeshFilter>(out var mf))
+            if (renderer is MeshRenderer)
             {
-                mesh = mf.sharedMesh;
+                if (renderer.TryGetComponent<MeshFilter>(out var mf))
+                    mesh = mf.sharedMesh;
             }
             else if (renderer is SkinnedMeshRenderer smr)
             {
                 mesh = smr.DrawGeometry(out l2w);
             }
-
-            bool ortho = cam.orthographic;
-            float farClip = cam.farClipPlane;
-            if (mesh != null)
+            else
             {
-                var verts = mesh.EngineVertices();
-                if (verts != null && verts.Length > 0)
-                {
-                    // Match Unity 6000.0.71f1 PickRectObjects (tests/projects/handlesvisual):
-                    // all mesh vertices must project inside the marquee rect (in front of camera and within far clip).
-                    for (int i = 0; i < verts.Length; i++)
-                    {
-                        Vector3 vp = cam.WorldToViewportPoint(l2w.MultiplyPoint3x4(verts[i]));
-                        if (!ortho && (vp.z < 0f || vp.z > farClip)) return false;
-                        if (vp.x < xMin || vp.x >= xMax || vp.y < yMin || vp.y >= yMax) return false;
-                    }
-                    return true;
-                }
+                Stubs.Ignored("HandleUtility.PickRectObjects." + renderer.GetType().Name,
+                    "does not rect-pick " + renderer.GetType().Name + " (only MeshRenderer and SkinnedMeshRenderer are measured)");
+                return false;
             }
 
-            Bounds b = renderer.bounds;
-            Vector3 c = b.center, e = b.extents;
-            for (int sx = -1; sx <= 1; sx += 2)
-                for (int sy = -1; sy <= 1; sy += 2)
-                    for (int sz = -1; sz <= 1; sz += 2)
-                    {
-                        Vector3 vp = cam.WorldToViewportPoint(new Vector3(c.x + sx * e.x, c.y + sy * e.y, c.z + sz * e.z));
-                        if (!ortho && (vp.z < 0f || vp.z > farClip)) return false;
-                        if (vp.x < xMin || vp.x >= xMax || vp.y < yMin || vp.y >= yMax) return false;
-                    }
+            if (mesh == null) return false;
+            var verts = mesh.EngineVertices();
+            if (verts == null || verts.Length == 0) return false;
+
+            // Match Unity 6000.0.71f1 PickRectObjects (tests/projects/handlesvisual pick.rectHalfFront,
+            // pick.rectSpanningQuad, pick.rectFarClipped, pick.rectDiagonalMiss):
+            // all mesh vertices must project inside the marquee rect (in front of camera and within far clip).
+            float farClip = cam.farClipPlane;
+            for (int i = 0; i < verts.Length; i++)
+            {
+                Vector3 vp = cam.WorldToViewportPoint(l2w.MultiplyPoint3x4(verts[i]));
+                if (vp.z < 0f || vp.z > farClip) return false;
+                if (vp.x < xMin || vp.x >= xMax || vp.y < yMin || vp.y >= yMax) return false;
+            }
             return true;
         }
 
@@ -405,7 +428,13 @@ namespace UnityEditor
             }
             var savedStream = GfxStream.Current;
             try { Graphics.ExecuteCommandBuffer(s_PickCmd); }
-            finally { GfxStream.Restore(savedStream); }
+            finally
+            {
+                GfxStream.Restore(savedStream);
+                s_PickCmd.Clear();
+                s_IgnoreSet.Clear();
+                s_FilterSet.Clear();
+            }
             return true;
         }
 
@@ -454,6 +483,9 @@ namespace UnityEditor
             if (!VisualMeasured(nameof(FindNearestVertex))) return false;
             Camera cam = Camera.current;
             if (cam == null) throw new NullReferenceException("Object reference not set to an instance of an object.");
+            if (EditorGUIUtility.pixelsPerPoint != 1f)
+                Stubs.Ignored("HandleUtility.FindNearestVertex.PixelsPerPoint",
+                    "HandleUtility.FindNearestVertex with EditorGUIUtility.pixelsPerPoint != 1 is not measured");
 
             Vector2 screenTarget = EditorGUIUtility.PointsToPixels(guiPoint);
             screenTarget.y = cam.pixelRect.yMax - screenTarget.y;
@@ -462,6 +494,8 @@ namespace UnityEditor
                 for (int i = 0; i < objectsToIgnore.Length; i++)
                     if (objectsToIgnore[i] != null) s_VertexIgnoreSet.Add(objectsToIgnore[i]);
 
+            try
+            {
             float bestDistSq = float.PositiveInfinity;
             Vector3 bestVertex = Vector3.zero;
             GameObject bestGo = null;
@@ -523,6 +557,11 @@ namespace UnityEditor
             vertex = bestVertex;
             gameObject = bestGo;
             return found;
+            }
+            finally
+            {
+                s_VertexIgnoreSet.Clear();
+            }
         }
     }
 }
