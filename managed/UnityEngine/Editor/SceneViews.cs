@@ -78,24 +78,61 @@ namespace UnityEditor
         static readonly List<CameraMode> s_UserDefinedModes = new List<CameraMode>();
 
         [global::System.Obsolete("m_SceneLighting has been deprecated. Use sceneLighting instead (UnityUpgradable) -> UnityEditor.SceneView.sceneLighting", true)]
-        public bool m_SceneLighting = true;
+        public bool m_SceneLighting = Compat.DefaultConstructorStateMeasured;
 
-        [SerializeField] bool m_SceneIsLit = true;
-        [SerializeField] bool m_Gizmos = true;
-        bool m_ShowGrid = true;
+        [SerializeField] bool m_SceneIsLit;
+        [SerializeField] bool m_Gizmos;
+        bool m_ShowGrid;
         [SerializeField] bool m_2DMode;
         bool m_Orthographic;
         Vector3 m_PivotValue;
-        Quaternion m_RotationValue = kDefaultRotation;
-        float m_SizeValue = kDefaultViewSize;
+        Quaternion m_RotationValue;
+        float m_SizeValue;
         [SerializeField] CameraMode m_CameraMode;
-        [SerializeField] SceneViewState m_SceneViewState = new SceneViewState();
+        [SerializeField] SceneViewState m_SceneViewState;
         VisualElement m_CameraViewVisualElement;
 
-        internal static List<CameraMode> userDefinedModes => s_UserDefinedModes;
+        public SceneView()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+                return;
+            m_SceneIsLit = true;
+            m_Gizmos = true;
+            m_ShowGrid = true;
+            m_SizeValue = kDefaultViewSize;
+            m_SceneViewState = new SceneViewState();
+            if (EditorSettings.defaultBehaviorMode == EditorBehaviorMode.Mode2D)
+            {
+                m_2DMode = true;
+                m_Orthographic = true;
+                m_RotationValue = Quaternion.identity;
+            }
+            else
+            {
+                m_RotationValue = kDefaultRotation;
+            }
+        }
+
+        internal static List<CameraMode> userDefinedModes
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.userDefinedModes");
+                    return new List<CameraMode>();
+                }
+                return s_UserDefinedModes;
+            }
+        }
 
         public static CameraMode AddCameraMode(string name, string section)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.AddCameraMode");
+                return default;
+            }
             if (string.IsNullOrEmpty(name))
                 throw new ArgumentException("Cannot be null or empty", nameof(name));
             if (string.IsNullOrEmpty(section))
@@ -107,10 +144,23 @@ namespace UnityEditor
             return newMode;
         }
 
-        public static void ClearUserDefinedCameraModes() => s_UserDefinedModes.Clear();
+        public static void ClearUserDefinedCameraModes()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.ClearUserDefinedCameraModes");
+                return;
+            }
+            s_UserDefinedModes.Clear();
+        }
 
         public static CameraMode GetBuiltinCameraMode(DrawCameraMode mode)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.GetBuiltinCameraMode");
+                return default;
+            }
             if (mode == DrawCameraMode.Normal)
                 mode = DrawCameraMode.Textured;
             for (int i = 0; i < s_BuiltinCameraModes.Length; i++)
@@ -133,9 +183,22 @@ namespace UnityEditor
 
         public bool sceneLighting
         {
-            get => m_SceneIsLit;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.sceneLighting");
+                    return default;
+                }
+                return m_SceneIsLit;
+            }
             set
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.sceneLighting");
+                    return;
+                }
                 if (m_SceneIsLit == value) return;
                 m_SceneIsLit = value;
                 sceneLightingChanged?.Invoke(value);
@@ -144,9 +207,22 @@ namespace UnityEditor
 
         public bool drawGizmos
         {
-            get => m_Gizmos;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.drawGizmos");
+                    return default;
+                }
+                return m_Gizmos;
+            }
             set
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.drawGizmos");
+                    return;
+                }
                 if (m_Gizmos == value) return;
                 m_Gizmos = value;
                 drawGizmosChanged?.Invoke(value);
@@ -155,9 +231,22 @@ namespace UnityEditor
 
         public bool showGrid
         {
-            get => m_ShowGrid;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.showGrid");
+                    return default;
+                }
+                return m_ShowGrid;
+            }
             set
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.showGrid");
+                    return;
+                }
                 if (m_ShowGrid == value) return;
                 m_ShowGrid = value;
                 gridVisibilityChanged?.Invoke(value);
@@ -166,9 +255,22 @@ namespace UnityEditor
 
         public bool in2DMode
         {
-            get => m_2DMode;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.in2DMode");
+                    return default;
+                }
+                return m_2DMode;
+            }
             set
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.in2DMode");
+                    return;
+                }
                 if (m_2DMode == value) return;
                 m_2DMode = value;
                 modeChanged2D?.Invoke(value);
@@ -177,21 +279,66 @@ namespace UnityEditor
 
         public bool orthographic
         {
-            get => m_Orthographic;
-            set => m_Orthographic = value;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.orthographic");
+                    return default;
+                }
+                return m_Orthographic;
+            }
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.orthographic");
+                    return;
+                }
+                m_Orthographic = value;
+            }
         }
 
         public Vector3 pivot
         {
-            get => m_PivotValue;
-            set => m_PivotValue = value;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.pivot");
+                    return default;
+                }
+                return m_PivotValue;
+            }
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.pivot");
+                    return;
+                }
+                m_PivotValue = value;
+            }
         }
 
         public Quaternion rotation
         {
-            get => m_2DMode ? Quaternion.identity : m_RotationValue;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.rotation");
+                    return default;
+                }
+                return m_2DMode ? Quaternion.identity : m_RotationValue;
+            }
             set
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.rotation");
+                    return;
+                }
                 if (m_2DMode)
                     Debug.LogWarning("SceneView rotation is fixed to identity when in 2D mode. This will be an error in future versions of Unity.");
                 else
@@ -209,17 +356,50 @@ namespace UnityEditor
 
         public float size
         {
-            get => m_SizeValue;
-            set => m_SizeValue = ValidateSceneSize(value);
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.size");
+                    return default;
+                }
+                return m_SizeValue;
+            }
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.size");
+                    return;
+                }
+                m_SizeValue = ValidateSceneSize(value);
+            }
         }
 
+        /// <summary>
+        /// Distance from the scene camera to the pivot. Unbound creates no SceneView camera, so
+        /// perspective distance uses the default 60-degree FOV and orthographic distance reports a
+        /// loud notice while returning the active orthographic formula (<c>size * 2f</c>).
+        /// </summary>
         public float cameraDistance
         {
             get
             {
-                float res = !m_Orthographic
-                    ? size / Mathf.Sin(kDefaultPerspectiveFov * 0.5f * Mathf.Deg2Rad)
-                    : size * 2f;
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraDistance");
+                    return default;
+                }
+                float res;
+                if (!m_Orthographic)
+                {
+                    res = size / Mathf.Sin(kDefaultPerspectiveFov * 0.5f * Mathf.Deg2Rad);
+                }
+                else
+                {
+                    Stubs.Ignored("UnityEditor.SceneView.cameraDistance.orthographic", "SceneView has no active camera; using orthographic size * 2f");
+                    res = size * 2f;
+                }
                 return Mathf.Clamp(res, -k_MaxSceneViewSize, k_MaxSceneViewSize);
             }
         }
@@ -227,9 +407,22 @@ namespace UnityEditor
         [global::System.Obsolete("Use cameraMode instead", false)]
         public DrawCameraMode renderMode
         {
-            get => m_CameraMode.drawMode;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.renderMode");
+                    return default;
+                }
+                return m_CameraMode.drawMode;
+            }
             set
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.renderMode");
+                    return;
+                }
                 if (value == DrawCameraMode.UserDefined)
                     throw new ArgumentException("Use cameraMode to set user-defined modes");
                 cameraMode = GetBuiltinCameraMode(value);
@@ -240,12 +433,22 @@ namespace UnityEditor
         {
             get
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraMode");
+                    return default;
+                }
                 if (string.IsNullOrEmpty(m_CameraMode.name))
                     m_CameraMode = GetBuiltinCameraMode(m_CameraMode.drawMode);
                 return m_CameraMode;
             }
             set
             {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraMode");
+                    return;
+                }
                 if (!IsValidCameraMode(value))
                     throw new ArgumentException($"The provided camera mode {value} is not registered!");
                 m_CameraMode = value;
@@ -255,18 +458,64 @@ namespace UnityEditor
 
         public SceneViewState sceneViewState
         {
-            get => m_SceneViewState;
-            set => m_SceneViewState = value;
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.sceneViewState");
+                    return default;
+                }
+                return m_SceneViewState;
+            }
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.sceneViewState");
+                    return;
+                }
+                m_SceneViewState = value;
+            }
         }
 
-        internal VisualElement cameraViewVisualElement =>
-            m_CameraViewVisualElement ??= new IMGUIContainer
+        static IMGUIContainer CreateCameraRectVisualElement()
+        {
+            var container = new IMGUIContainer
             {
                 name = kCameraRectVisualElementName,
                 pickingMode = PickingMode.Position,
+                requireMeasureFunction = false,
             };
+            container.style.overflow = Overflow.Hidden;
+            container.style.flexGrow = 1f;
+            return container;
+        }
 
-        public Rect cameraViewport => cameraViewVisualElement.rect;
+        internal VisualElement cameraViewVisualElement
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraViewVisualElement");
+                    return default;
+                }
+                return m_CameraViewVisualElement ??= CreateCameraRectVisualElement();
+            }
+        }
+
+        public Rect cameraViewport
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraViewport");
+                    return default;
+                }
+                return cameraViewVisualElement.rect;
+            }
+        }
 
         public event Action<CameraMode> onCameraModeChanged;
         public event Action<bool> gridVisibilityChanged;
@@ -340,6 +589,14 @@ namespace UnityEditor
 
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Game", useTypeNameAsIconName = true)] internal partial class GameView : PlayModeView
     {
+        enum SizeGroupKey
+        {
+            Standalone = 0,
+            iOS = 1,
+            Android = 2,
+            HMD = 3,
+        }
+
         public GameView()
         {
             if (Compat.DefaultConstructorStateMeasured)
@@ -357,23 +614,65 @@ namespace UnityEditor
             wantsLessLayoutEvents = true;
             titleContent = GetLocalizedTitleContent();
         }
-
         internal bool m_Gizmos;
-        Dictionary<BuildTargetGroup, bool> m_LowResolutionByGroup;
+        Dictionary<SizeGroupKey, bool> m_LowResolutionByGroup;
         internal bool drawGizmos { get => m_Gizmos; set { m_Gizmos = value; UnityEngine.Gizmos.GameViewEnabled = value; } }
 
-        public bool forceLowResolutionAspectRatios => EditorGUIUtility.pixelsPerPoint == 1f;
+        static SizeGroupKey CurrentSizeGroup()
+        {
+            if (UnityEngine.XR.XRSettings.enabled && UnityEngine.XR.XRSettings.showDeviceView)
+                return SizeGroupKey.HMD;
+            return EditorUserBuildSettings.activeBuildTargetGroup switch
+            {
+                BuildTargetGroup.iOS => SizeGroupKey.iOS,
+                BuildTargetGroup.Android => SizeGroupKey.Android,
+                _ => SizeGroupKey.Standalone,
+            };
+        }
+
+        static bool DefaultLowResolutionForGroup(SizeGroupKey group) =>
+            group == SizeGroupKey.Standalone && GUIUtility.pixelsPerPoint <= 1f;
+
+        public bool forceLowResolutionAspectRatios
+        {
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GameView.forceLowResolutionAspectRatios");
+                    return default;
+                }
+                return EditorGUIUtility.pixelsPerPoint == 1f;
+            }
+        }
 
         public bool lowResolutionForAspectRatios
         {
             get
             {
-                var group = EditorUserBuildSettings.activeBuildTargetGroup;
-                if (m_LowResolutionByGroup != null && m_LowResolutionByGroup.TryGetValue(group, out bool saved))
-                    return saved;
-                return group == BuildTargetGroup.Standalone && GUIUtility.pixelsPerPoint <= 1f;
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GameView.lowResolutionForAspectRatios");
+                    return default;
+                }
+                var group = CurrentSizeGroup();
+                m_LowResolutionByGroup ??= new Dictionary<SizeGroupKey, bool>();
+                if (!m_LowResolutionByGroup.TryGetValue(group, out bool saved))
+                {
+                    saved = DefaultLowResolutionForGroup(group);
+                    m_LowResolutionByGroup[group] = saved;
+                }
+                return saved;
             }
-            set => (m_LowResolutionByGroup ??= new Dictionary<BuildTargetGroup, bool>())[EditorUserBuildSettings.activeBuildTargetGroup] = value;
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GameView.lowResolutionForAspectRatios");
+                    return;
+                }
+                (m_LowResolutionByGroup ??= new Dictionary<SizeGroupKey, bool>())[CurrentSizeGroup()] = value;
+            }
         }
     }
 }
