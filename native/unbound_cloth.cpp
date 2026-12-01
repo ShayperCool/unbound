@@ -18,6 +18,7 @@
 #include "foundation/PxQuat.h"
 #include "foundation/PxVec4.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -136,7 +137,7 @@ bool inter_collision_filter( void* a, void* b )
 	{
 		return false;
 	}
-	return ( s_layer_matrix[la] & ( 1 << lb ) ) != 0;
+	return ( static_cast<uint32_t>( s_layer_matrix[la] ) & ( 1u << lb ) ) != 0;
 }
 
 bool library()
@@ -550,8 +551,8 @@ UAC_API void uac_inter_collision( float distance, float stiffness, int iteration
 {
 	if ( library() )
 	{
-		float d = distance > 0.0f ? distance : 0.0f;
-		float s = stiffness > 0.0f ? ( stiffness > 1.0f ? 1.0f : stiffness ) : 0.0f;
+		float d = ( std::isfinite( distance ) && distance > 0.0f ) ? distance : 0.0f;
+		float s = ( std::isfinite( stiffness ) && stiffness > 0.0f ) ? ( stiffness > 1.0f ? 1.0f : stiffness ) : 0.0f;
 		uint32_t it = iterations > 0 ? static_cast<uint32_t>( iterations ) : 0u;
 		s_solver->setInterCollisionDistance( d );
 		s_solver->setInterCollisionStiffness( s );

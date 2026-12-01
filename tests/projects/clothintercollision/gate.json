@@ -8,6 +8,7 @@
     "managed/UnityEngine/Physics/Physics.cs",
     "managed/UnityEngine/Editor/SettingsAssets.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
     "tests/projects/cloth/Assets/Scenes/",
     "tests/projects/cloth/Assets/Scenes.meta",
     "tests/projects/cloth/Packages/",

@@ -146,7 +146,10 @@ public class ClothInterCollisionProbe : MonoBehaviour
             // 4. Distance 0 with toggle on: disables inter-collision.
             yield return RunPair("distance_zero", true, 0f, 1f);
 
-            // 5. Layer collision matrix: does IgnoreLayerCollision(8, 9, true) disable inter-collision?
+            // 5a. Layer collision matrix positive control: differing layers (8 vs 31) allowed to collide.
+            yield return RunPair("layers_allowed", true, 0.2f, 1f, layerA: 8, layerB: 31);
+
+            // 5b. Layer collision matrix: IgnoreLayerCollision(8, 9, true) disables inter-collision.
             Physics.IgnoreLayerCollision(8, 9, true);
             try
             {
@@ -155,6 +158,17 @@ public class ClothInterCollisionProbe : MonoBehaviour
             finally
             {
                 Physics.IgnoreLayerCollision(8, 9, false);
+            }
+
+            // 5c. Layer collision matrix same-layer negative control: IgnoreLayerCollision(8, 8, true) disables inter-collision.
+            Physics.IgnoreLayerCollision(8, 8, true);
+            try
+            {
+                yield return RunPair("layers_same_ignored", true, 0.2f, 1f, layerA: 8, layerB: 8);
+            }
+            finally
+            {
+                Physics.IgnoreLayerCollision(8, 8, false);
             }
 
             // 6. SetSelfAndInterCollisionIndices subset: only top 3 rows (0..26) participate on A.

@@ -150,6 +150,13 @@ namespace UnityEngine
                 s_InterCollisionSettingsToggle = body.Bool("m_ClothInterCollisionSettingsToggle", s_InterCollisionSettingsToggle);
                 if (body.Get("m_ClothGravity") != null) s_ClothGravity = body.Vector3("m_ClothGravity");
             }
+            else
+            {
+                if (body.Bool("m_ClothInterCollisionSettingsToggle", false))
+                    Stubs.Ignored("UnityEngine.Physics.interCollisionSettingsToggle", "cloth inter-collision settings in DynamicsManager are unmeasured for this Unity release family");
+                if (body.Get("m_ClothGravity") != null && body.Vector3("m_ClothGravity") != s_Gravity)
+                    Stubs.Ignored("UnityEngine.Physics.clothGravity", "DynamicsManager m_ClothGravity is unmeasured for this Unity release family");
+            }
         }
 
         /// <summary>The material a collider's shape uses: its own or the project's default.</summary>
