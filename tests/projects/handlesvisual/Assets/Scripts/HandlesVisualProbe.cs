@@ -460,6 +460,79 @@ public sealed class HandlesVisualProbe : MonoBehaviour
             bool vEmpty = HandleUtility.FindNearestVertex(center, Array.Empty<Transform>(), null, out _);
             Record("vertex.emptyList", vEmpty);
 
+            // Far-distance vertex query (~60.8 px from FrontCube's nearest corner) to measure radius cutoff.
+            bool vFar = HandleUtility.FindNearestVertex(corner, new[] { m_FrontCube.transform }, null, out _, out GameObject vFarGo);
+            Record("vertex.farMiss", vFar);
+            Record("vertex.farMissGo", vFarGo != null ? vFarGo.name : "null");
+
+            // PickRectObjects far-clipped cube (z = 200 > farClipPlane 100) and diagonal mesh corner miss controls.
+            var farCube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            farCube.name = "FarCube";
+            farCube.transform.position = new Vector3(0f, 0f, 200f);
+            var diagGo = new GameObject("DiagMesh");
+            var diagMf = diagGo.AddComponent<MeshFilter>();
+            var diagMr = diagGo.AddComponent<MeshRenderer>();
+            var diagMesh = new Mesh();
+            diagMesh.vertices = new[] { new Vector3(-2.5f, -2.5f, 0f), new Vector3(2.5f, 2.5f, 0f), new Vector3(2.4f, 2.5f, 0f) };
+            diagMesh.triangles = new[] { 0, 1, 2 };
+            diagMesh.RecalculateBounds();
+            diagMf.sharedMesh = diagMesh;
+            diagMr.sharedMaterial = new Material(Shader.Find("Unlit/Color"));
+            try
+            {
+                var rectWithFar = HandleUtility.PickRectObjects(new Rect(0f, 0f, Size, Size));
+                Record("pick.rectFarClipped", rectWithFar.Any(g => g == farCube));
+                var rectCorner = HandleUtility.PickRectObjects(new Rect(0f, 0f, 16f, 16f));
+                Record("pick.rectDiagonalMiss", rectCorner.Any(g => g == diagGo));
+            }
+            finally
+            {
+                DestroyImmediate(farCube);
+                DestroyImmediate(diagGo);
+                DestroyImmediate(diagMesh);
+            }
+
+            // Measure DrawAAPolyLine(width, colors, points) interaction with non-white Handles.color.
+            var prevClear = m_Cam.clearFlags;
+            var prevBg = m_Cam.backgroundColor;
+            var prevColor = Handles.color;
+            var prevZTest = Handles.zTest;
+            var tintRt = new RenderTexture(Size, Size, 24, RenderTextureFormat.ARGB32);
+            tintRt.Create();
+            try
+            {
+                m_Cam.targetTexture = tintRt;
+                m_Cam.clearFlags = CameraClearFlags.SolidColor;
+                m_Cam.backgroundColor = Color.black;
+                RenderTexture.active = tintRt;
+                GL.Clear(true, true, Color.black);
+                Handles.SetCamera(rect, m_Cam);
+                Handles.zTest = CompareFunction.Always;
+                Handles.color = new Color(1f, 0f, 0f, 0.5f);
+                Handles.DrawAAPolyLine(8f,
+                    new[] { Color.white, Color.white },
+                    new[] { new Vector3(-2f, 0f, 0f), new Vector3(2f, 0f, 0f) });
+                var tex = new Texture2D(Size, Size, TextureFormat.RGBA32, false);
+                tex.ReadPixels(new Rect(0, 0, Size, Size), 0, 0);
+                tex.Apply();
+                Color32 px = tex.GetPixel(Size / 2, Size / 2);
+                DestroyImmediate(tex);
+                // Record coarse classification ("red" vs "white") so minor AA alpha rounding does not flake.
+                Record("aa.tintedMultiColorHasGreen", px.g > 32);
+                Record("aa.tintedMultiColorHasRed", px.r > 64);
+            }
+            finally
+            {
+                Handles.color = prevColor;
+                Handles.zTest = prevZTest;
+                m_Cam.clearFlags = prevClear;
+                m_Cam.backgroundColor = prevBg;
+                m_Cam.targetTexture = m_SceneRt;
+                RenderTexture.active = m_SceneRt;
+                tintRt.Release();
+                DestroyImmediate(tintRt);
+            }
+
             // Null Camera.current controls for PickGameObject, PickRectObjects, and FindNearestVertex.
             Camera.SetupCurrent(null);
             Record("pick.nullCam", CatchName(() => HandleUtility.PickGameObject(center, false)));

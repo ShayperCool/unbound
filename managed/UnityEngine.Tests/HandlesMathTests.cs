@@ -680,6 +680,40 @@ namespace UnityEngine.Tests
                         Assert.DoesNotContain(other, pickedFiltered);
                     }
                     finally { SceneVisibilityManager.instance.EnablePicking(other, false); }
+
+                    // PickRectObjects frustum-culls objects beyond farClipPlane and rejects diagonal meshes outside the rect.
+                    var farGo = new GameObject("FarClipped");
+                    farGo.transform.position = new Vector3(0f, 0f, 200f);
+                    var farMf = farGo.AddComponent<MeshFilter>();
+                    var farMr = farGo.AddComponent<MeshRenderer>();
+                    farMf.sharedMesh = mesh2;
+                    var diagGo = new GameObject("Diag");
+                    var diagMf = diagGo.AddComponent<MeshFilter>();
+                    var diagMr = diagGo.AddComponent<MeshRenderer>();
+                    var diagMesh = new Mesh
+                    {
+                        vertices = new[] { new Vector3(-2.5f, -2.5f, 0f), new Vector3(2.5f, 2.5f, 0f), new Vector3(2.4f, 2.5f, 0f) },
+                        triangles = new[] { 0, 1, 2 },
+                    };
+                    diagMesh.RecalculateBounds();
+                    diagMf.sharedMesh = diagMesh;
+                    try
+                    {
+                        var pickedWithFar = HandleUtility.PickRectObjects(new Rect(0, 0, 128, 128), true);
+                        Assert.DoesNotContain(farGo, pickedWithFar);
+                        var pickedCorner = HandleUtility.PickRectObjects(new Rect(0, 0, 16, 16), true);
+                        Assert.DoesNotContain(diagGo, pickedCorner);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(farGo);
+                        Object.DestroyImmediate(diagGo);
+                        Object.DestroyImmediate(diagMesh);
+                    }
+
+                    // FindNearestVertex has no 50px radius cutoff in Unity 6000.0.71f1 (matches handlesvisual vertex.farMiss).
+                    Assert.True(HandleUtility.FindNearestVertex(new Vector2(2f, 2f), new[] { child.transform }, null, out _, out GameObject farSnapGo));
+                    Assert.Same(child, farSnapGo);
                 }
                 finally { GUIClip.Restore(prevClip); }
             }
