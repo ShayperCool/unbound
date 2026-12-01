@@ -14,6 +14,7 @@ namespace UnityEditor
     internal partial class EditorTextSettings : TextSettings
     {
         static EditorTextSettings s_DefaultTextSettings;
+        static bool s_DefaultFontInitialized;
 
         public EditorTextSettings() { }
 
@@ -25,6 +26,13 @@ namespace UnityEditor
                 {
                     s_DefaultTextSettings = ScriptableObject.CreateInstance<EditorTextSettings>();
                     s_DefaultTextSettings.hideFlags = HideFlags.HideAndDontSave;
+                    s_DefaultFontInitialized = false;
+                }
+                if (!s_DefaultFontInitialized && Unbound.Runtime.Native.IsReady)
+                {
+                    s_DefaultFontInitialized = true;
+                    if (s_DefaultTextSettings.m_DefaultFontAsset == null)
+                        s_DefaultTextSettings.m_DefaultFontAsset = FamilyAsset(s_InterFamily);
                 }
                 return s_DefaultTextSettings;
             }
@@ -57,6 +65,13 @@ namespace UnityEditor
         /// On macOS the system fonts' OS family is not measured: they keep the asset made of
         /// their own data.
         /// </summary>
+        static readonly Family s_InterFamily = new Family
+        {
+            Fonts = new[] { "Inter-Regular" },
+            Regular = "Fonts/Inter/Inter-Regular.ttf", Bold = "Fonts/Inter/Inter-SemiBold.ttf",
+            Italic = "Fonts/Inter/Inter-Italic.ttf", BoldItalic = "Fonts/Inter/Inter-SemiBoldItalic.ttf",
+        };
+
         static readonly Family[] s_Families =
         {
             new Family
@@ -65,12 +80,7 @@ namespace UnityEditor
                 Os = true, Regular = "Regular", Bold = "Bold", Italic = "Italic", BoldItalic = "Bold Italic",
             },
             new Family { Fonts = new[] { "System Normal Bold", "System Small Bold" }, Os = true, Regular = "Bold" },
-            new Family
-            {
-                Fonts = new[] { "Inter-Regular" },
-                Regular = "Fonts/Inter/Inter-Regular.ttf", Bold = "Fonts/Inter/Inter-SemiBold.ttf",
-                Italic = "Fonts/Inter/Inter-Italic.ttf", BoldItalic = "Fonts/Inter/Inter-SemiBoldItalic.ttf",
-            },
+            s_InterFamily,
             new Family
             {
                 Fonts = new[] { "RobotoMono-Regular", "RobotoMono-Bold", "RobotoMono-Italic", "RobotoMono-BoldItalic" },

@@ -297,8 +297,6 @@ namespace Unbound.UIElements
 
         void DrawContent(VisualElement ve)
         {
-            // Image's own content (Unity's Image.OnGenerateVisualContent, first of its callbacks).
-            if (ve is Image image) DrawImage(image);
             if (ve.generateVisualContent == null) return;
             m_Context.uaElement = ve;
             // Callbacks may draw children through other elements' matrices; keep this element's.
@@ -316,18 +314,6 @@ namespace Unbound.UIElements
             m_Matrix = matrix;
             m_Identity = matrix.isIdentity;
             FlushUserMeshes();
-        }
-
-        void DrawImage(Image image)
-        {
-            var texture = image.image;
-            var sprite = image.sprite;
-            var vector = image.vectorImage;
-            if (texture == null && sprite == null && vector == null) return;
-            var rect = GUIUtility.AlignRectToDevice(image.contentRect);
-            if (texture != null) DrawTexturedRect(rect, image.uv, texture, image.scaleMode, image.tintColor);
-            else if (sprite != null) DrawSprite(rect, image.uv, sprite, image.scaleMode, image.tintColor);
-            else DrawVectorImage(rect, image.uv, vector, image.scaleMode, image.tintColor);
         }
 
         static Rect SubtractBorderPadding(VisualElement ve, ComputedValues s, Rect world)

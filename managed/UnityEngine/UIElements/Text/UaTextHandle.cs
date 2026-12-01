@@ -87,13 +87,13 @@ namespace Unbound.UIElements
         internal Vector2 GetCursorPositionFromStringIndexUsingLineHeight(int index)
         {
             EnsureTextInfo();
-            return handle.textInfo.characterCount == 0 ? Vector2.zero : handle.GetCursorPositionFromStringIndexUsingLineHeight(index);
+            return handle.GetCursorPositionFromStringIndexUsingLineHeight(index);
         }
 
         internal Vector2 GetCursorPositionFromStringIndexUsingCharacterHeight(int index)
         {
             EnsureTextInfo();
-            return handle.textInfo.characterCount == 0 ? Vector2.zero : handle.GetCursorPositionFromStringIndexUsingCharacterHeight(index);
+            return handle.GetCursorPositionFromStringIndexUsingCharacterHeight(index);
         }
 
         internal float GetLineHeightFromCharacterIndex(int index)
