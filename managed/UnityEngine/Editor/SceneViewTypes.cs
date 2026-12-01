@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using Unbound.Runtime;
 using UnityEngine;
 using UnityEngine.Serialization;
 
@@ -180,6 +181,205 @@ namespace UnityEditor
                 showParticleSystems = value;
                 showVisualEffectGraphs = value;
             }
+        }
+
+        internal const float k_MaxCameraFarClip = 1.844674E+19f;
+        internal const float k_MinCameraNearClip = 1E-05f;
+
+        /// <summary>Scene view camera movement and clipping settings (Unity 6000.0 <c>SceneView.cs</c>).</summary>
+        [Serializable]
+        public partial class CameraSettings
+        {
+            internal const float kAbsoluteSpeedMin = 0.0001f;
+            internal const float kAbsoluteSpeedMax = 10000f;
+            const float defaultEasingDuration = 0.4f;
+            const float kDefaultPerspectiveFov = 60f;
+            const float kAbsoluteEasingDurationMin = 0.1f;
+            const float kAbsoluteEasingDurationMax = 2f;
+
+            [SerializeField] float m_Speed;
+            [SerializeField] float m_SpeedNormalized;
+            [SerializeField] float m_SpeedMin;
+            [SerializeField] float m_SpeedMax;
+            [SerializeField] bool m_EasingEnabled;
+            [SerializeField] float m_EasingDuration;
+            [SerializeField] bool m_AccelerationEnabled;
+            [SerializeField] float m_FieldOfViewHorizontalOrVertical;
+            [SerializeField] float m_NearClip;
+            [SerializeField] float m_FarClip;
+            [SerializeField] bool m_DynamicClip;
+            [SerializeField] bool m_OcclusionCulling;
+
+            public CameraSettings()
+            {
+                m_Speed = 1f;
+                m_SpeedNormalized = 0.5f;
+                m_SpeedMin = 0.01f;
+                m_SpeedMax = 2f;
+                m_EasingEnabled = true;
+                m_EasingDuration = defaultEasingDuration;
+                fieldOfView = kDefaultPerspectiveFov;
+                m_DynamicClip = true;
+                m_OcclusionCulling = false;
+                m_NearClip = 0.03f;
+                m_FarClip = 10000f;
+                m_AccelerationEnabled = true;
+            }
+
+            internal CameraSettings(CameraSettings other)
+            {
+                m_Speed = other.m_Speed;
+                m_SpeedNormalized = other.m_SpeedNormalized;
+                m_SpeedMin = other.m_SpeedMin;
+                m_SpeedMax = other.m_SpeedMax;
+                m_EasingEnabled = other.m_EasingEnabled;
+                m_EasingDuration = other.m_EasingDuration;
+                fieldOfView = other.fieldOfView;
+                m_DynamicClip = other.m_DynamicClip;
+                m_OcclusionCulling = other.m_OcclusionCulling;
+                m_NearClip = other.m_NearClip;
+                m_FarClip = other.m_FarClip;
+                m_AccelerationEnabled = other.m_AccelerationEnabled;
+            }
+
+            public float speed
+            {
+                get => m_Speed;
+                set => speedNormalized = Mathf.InverseLerp(m_SpeedMin, m_SpeedMax, value);
+            }
+
+            public float speedNormalized
+            {
+                get => m_SpeedNormalized;
+                set
+                {
+                    m_SpeedNormalized = Mathf.Clamp01(value);
+                    m_Speed = Mathf.Lerp(m_SpeedMin, m_SpeedMax, m_SpeedNormalized);
+                }
+            }
+
+            public float speedMin
+            {
+                get => m_SpeedMin;
+                set => SetSpeedMinMax(value, m_SpeedMax);
+            }
+
+            public float speedMax
+            {
+                get => m_SpeedMax;
+                set => SetSpeedMinMax(m_SpeedMin, value);
+            }
+
+            public bool easingEnabled
+            {
+                get => m_EasingEnabled;
+                set => m_EasingEnabled = value;
+            }
+
+            public float easingDuration
+            {
+                get => m_EasingDuration;
+                set => m_EasingDuration = (float)Math.Round(Mathf.Clamp(value, kAbsoluteEasingDurationMin, kAbsoluteEasingDurationMax), 1);
+            }
+
+            public bool accelerationEnabled
+            {
+                get => m_AccelerationEnabled;
+                set => m_AccelerationEnabled = value;
+            }
+
+            internal float RoundSpeedToNearestSignificantDecimal(float value)
+            {
+                if (value <= speedMin) return speedMin;
+                if (value >= speedMax) return speedMax;
+                float rng = speedMax - speedMin;
+                int minRnd = speedMin < 0.001f ? 4 : speedMin < 0.01f ? 3 : speedMin < 0.1f ? 2 : speedMin < 1f ? 1 : 0;
+                int rngRnd = rng < 0.1f ? 3 : rng < 1f ? 2 : rng < 10f ? 1 : 0;
+                return (float)Math.Round(value, Mathf.Max(minRnd, rngRnd));
+            }
+
+            internal void SetSpeedMinMax(float min, float max)
+            {
+                float minRange = min < 0.001f ? 0.0001f : min < 0.01f ? 0.001f : min < 0.1f ? 0.01f : min < 1f ? 0.1f : 1f;
+                min = Mathf.Clamp(min, kAbsoluteSpeedMin, kAbsoluteSpeedMax - minRange);
+                max = Mathf.Clamp(max, min + minRange, kAbsoluteSpeedMax);
+                m_SpeedMin = min;
+                m_SpeedMax = max;
+                speed = m_Speed;
+            }
+
+            internal void SetClipPlanes(float near, float far)
+            {
+                farClip = Mathf.Clamp(far, float.Epsilon, k_MaxCameraFarClip);
+                nearClip = Mathf.Max(k_MinCameraNearClip, near);
+            }
+
+            public float fieldOfView
+            {
+                get => m_FieldOfViewHorizontalOrVertical;
+                set => m_FieldOfViewHorizontalOrVertical = value;
+            }
+
+            public float nearClip
+            {
+                get => m_NearClip;
+                set => m_NearClip = value;
+            }
+
+            public float farClip
+            {
+                get => m_FarClip;
+                set => m_FarClip = value;
+            }
+
+            public bool dynamicClip
+            {
+                get => m_DynamicClip;
+                set => m_DynamicClip = value;
+            }
+
+            public bool occlusionCulling
+            {
+                get => m_OcclusionCulling;
+                set => m_OcclusionCulling = value;
+            }
+        }
+
+        [SerializeField] CameraSettings m_CameraSettings;
+
+        public CameraSettings cameraSettings
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraSettings");
+                    return default;
+                }
+                return m_CameraSettings ??= new CameraSettings();
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.cameraSettings");
+                    return;
+                }
+                m_CameraSettings = value;
+            }
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        public void ResetCameraSettings()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.ResetCameraSettings");
+                return;
+            }
+            m_CameraSettings = new CameraSettings();
         }
     }
 }

@@ -33,8 +33,34 @@ namespace UnityEditor
         bool m_ShownAsFocusedInspector;
         VisualElement m_UIRootElement;
         Panel m_Panel;
+        [SerializeField] [HideInInspector] internal DataModeController m_SerializedDataModeController;
         [HideInInspector] int m_AntiAliasing = 1;
         [HideInInspector] bool m_ResetPanelRenderingOnAssetChange = true;
+
+        public IDataModeController dataModeController
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorWindow.dataModeController");
+                    return default;
+                }
+                return GetDataModeController_Internal();
+            }
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        internal DataModeController GetDataModeController_Internal()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.GetDataModeController_Internal");
+                return default;
+            }
+            return m_SerializedDataModeController ??= new DataModeController();
+        }
 
         internal int antiAliasing
         {
