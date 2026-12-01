@@ -278,6 +278,8 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static void SetEnabledField(Component c, bool value) => SetEnabled(c, value, field: true);
+
         static void SetEnabled(Component c, bool value, bool field)
         {
             switch (c)

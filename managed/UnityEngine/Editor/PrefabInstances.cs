@@ -450,6 +450,7 @@ namespace Unbound.Runtime
                 if (x is null || !locations.TryGet(x, out var guid, out var fileId, out _)) return x;
                 return guid != null && counterparts.TryGetValue((guid.ToLowerInvariant(), fileId), out var instance) ? instance : x;
             }
+            bool flushPhysics = false;
             foreach (var o in objects)
             {
                 var source = PrefabLinks.Source(o);
@@ -481,13 +482,40 @@ namespace Unbound.Runtime
                         else values.Add((path, value));
                     }
                 }
+                bool reenableCloned = false;
                 if (o is Component clonedComp && source is Component sourceComp
                     && newNonWritable.Contains(clonedComp))
-                    clonedComp.CopyFrom(sourceComp, ToInstance);
+                {
+                    var (hasCopyFrom, hasReadSer) = PrefabContents.ComponentCopySupport(sourceComp.GetType());
+                    if (hasCopyFrom)
+                    {
+                        bool live = clonedComp.m_GameObject != null
+                            && !clonedComp.m_GameObject.m_IsPrefabAsset
+                            && clonedComp.m_GameObject.ActiveInHierarchyNoThrow;
+                        if (live && (!(clonedComp is Behaviour b0) || b0.m_Enabled))
+                            clonedComp.OnEngineDisable();
+                        clonedComp.CopyFrom(sourceComp, ToInstance);
+                        if (SceneFiles.Enabled(clonedComp) != null)
+                            foreach (var (path, value) in values)
+                                if (path == "m_Enabled")
+                                    PrefabValues.SetEnabledField(clonedComp, value.Text != "0");
+                        reenableCloned = live;
+                    }
+                    else if (hasReadSer)
+                        Debug.LogWarning($"Unbound: {sourceComp.GetType().Name} has no CopyFrom override; merging prefab instance keeps its default fields.");
+                }
                 PrefabValues.Write(o, values, refs);
                 if (snapshot.Unmatched.TryGetValue(o, out var unmatched))
                     foreach (var (path, value, reference) in unmatched) SerializedValues.TrySet(o, path, value, reference);
+                if (reenableCloned && o is Component enabledComp && !enabledComp.m_Destroyed
+                    && enabledComp.m_GameObject != null && enabledComp.m_GameObject.ActiveInHierarchyNoThrow
+                    && (!(enabledComp is Behaviour b1) || b1.m_Enabled))
+                {
+                    enabledComp.OnEngineEnable();
+                    flushPhysics |= enabledComp is Rigidbody or Collider or ArticulationBody or Joint;
+                }
             }
+            if (flushPhysics) PhysicsWorld.Flush();
         }
 
         /// <summary>Links the copies of a prefab's objects (made for an instance) to their sources.</summary>
