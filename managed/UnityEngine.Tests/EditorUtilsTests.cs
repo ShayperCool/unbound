@@ -386,15 +386,20 @@ namespace UnityEngine.Tests
                 AssetDatabase.RenameMainObject("Assets/Kit.bundle");
                 Assert.Equal("Kit", bundleObj.name);
 
-                // Prefab (.prefab): not mutated in memory without rewriting disk YAML.
+                // Plain prefab (.prefab) renamed to a new stem: updates both loaded in-memory root name
+                // (without dirtying) and on-disk root m_Name (tests/projects/prefabrootname renamePlain.*).
                 const string prefabGuid = "11111111111111111111111111111106";
-                File.WriteAllText(Path.Combine(project, "Assets", "Bar.prefab"), "%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Foo\n");
-                File.WriteAllText(Path.Combine(project, "Assets", "Bar.prefab.meta"),
+                var prefabPath = Path.Combine(project, "Assets", "Bar.prefab");
+                File.WriteAllText(prefabPath, "%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Foo\n");
+                File.WriteAllText(prefabPath + ".meta",
                     $"fileFormatVersion: 2\nguid: {prefabGuid}\nPrefabImporter:\n");
                 var prefabObj = new GameObject("Foo");
                 Register(prefabGuid, "Assets/Bar.prefab", prefabObj, 1);
-                AssetDatabase.RenameMainObject("Assets/Bar.prefab");
-                Assert.Equal("Foo", prefabObj.name);
+                EditorUtility.ClearDirty(prefabObj);
+                AssetDatabase.RenameMainObject("Assets/Bar.prefab", "Assets/Foo.prefab");
+                Assert.Equal("Bar", prefabObj.name);
+                Assert.False(EditorUtility.IsDirty(prefabObj));
+                Assert.Contains("  m_Name: Bar", File.ReadAllText(prefabPath));
 
                 // ScriptedImporter asset (even with a TextAsset main object): keeps custom importer name.
                 const string scriptedGuid = "11111111111111111111111111111107";

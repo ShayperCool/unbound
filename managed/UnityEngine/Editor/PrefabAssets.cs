@@ -614,6 +614,10 @@ namespace Unbound.Runtime
                 if (id == 0 || !docs.TryGetValue(id, out var doc)) return now;
                 var body = doc.Body.Clone();
                 Rename(body, file, refs);
+                if (ReferenceEquals(source, file.MainObject)
+                    && !string.IsNullOrEmpty(file.Path)
+                    && file.Path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+                    body.Set("m_Name", YText.Scalar(UnityYamlWriter.Scalar(Path.GetFileNameWithoutExtension(file.Path))));
                 if (source is MonoBehaviour) PrefabValues.ExpandHexFields(body, source.GetType());
                 var disk = PrefabValues.Flatten(body);
                 var replacedArrays = new HashSet<string>(StringComparer.Ordinal);

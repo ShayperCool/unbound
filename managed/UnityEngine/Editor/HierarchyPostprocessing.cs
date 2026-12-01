@@ -235,6 +235,10 @@ namespace UnityEditor
         {
             AssetPostprocessing.EnsurePreprocessed(file.Path, "prefab", file.Guid);
             AssetPostprocessorHooks.Run(PrefabHooks, session, new object[] { root });
+            // After all OnPostprocessPrefab hooks run, the prefab asset's root keeps the file stem
+            // (matches the Unity 6000.0.71f1 Editor, tests/projects/prefabrootname post.*).
+            if (!string.IsNullOrEmpty(file.Path))
+                root.m_Name = System.IO.Path.GetFileNameWithoutExtension(file.Path);
             return new List<Material>();
         }
 

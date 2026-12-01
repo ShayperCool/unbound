@@ -536,7 +536,7 @@ namespace UnityEditor
             var copied = new List<string>();
             using var write = SessionImports.Write();
             CopyTree(FileOf(path), FileOf(newPath), newPath, copied);
-            RenameMainObject(newPath);
+            RenameMainObject(newPath, path);
             Import(copied.Select(p => new ImportRequest { Path = p }));
             // A copied folder is reported by itself, then what it holds.
             SessionImports.ReportFirst(newPath);
@@ -629,7 +629,10 @@ namespace UnityEditor
             foreach (var created in s_Created.Values)
                 if (created.Path.Equals(oldPath, StringComparison.OrdinalIgnoreCase) || created.Path.StartsWith(oldPath + "/", StringComparison.OrdinalIgnoreCase))
                     created.Path = newPath + created.Path.Substring(oldPath.Length);
-            RenameMainObject(newPath);
+            foreach (var loaded in AssetDatabaseRuntime.LoadedFiles())
+                if (loaded?.Path != null && (loaded.Path.Equals(oldPath, StringComparison.OrdinalIgnoreCase) || loaded.Path.StartsWith(oldPath + "/", StringComparison.OrdinalIgnoreCase)))
+                    loaded.Path = newPath + loaded.Path.Substring(oldPath.Length);
+            RenameMainObject(newPath, oldPath);
             using (SessionImports.Muted())
                 Import(moved.Select(p => new ImportRequest { Path = p })
                     .Concat(moved.Select(p => new ImportRequest { Path = newPath + p.Substring(oldPath.Length) })));
@@ -653,6 +656,7 @@ namespace UnityEditor
 
         static readonly Regex s_MainObjectFileId = new Regex("^  mainObjectFileID: (-?[0-9]+)(?=\\r?$)", RegexOptions.Multiline);
         static readonly Regex s_TextScriptImporter = new Regex("^TextScriptImporter:(?=\\r?$)", RegexOptions.Multiline);
+        static readonly Regex s_PrefabImporter = new Regex("^PrefabImporter:(?=\\r?$)", RegexOptions.Multiline);
         static readonly Regex s_ImporterOverride = new Regex("^importerOverride:[ \\t]*(?=\\r?$)", RegexOptions.Multiline);
 
         /// <summary>An asset's main object named after its file/folder when copied, moved or renamed:
@@ -660,16 +664,20 @@ namespace UnityEditor
         /// in-memory name; plain folders and non-overridden <c>TextScriptImporter</c> text assets
         /// update their loaded in-memory name without dirtying (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/projectwrites 05.copy, 05.rename and tests/projects/editorutils
-        /// names.smart.folder, names.smart.textAsset). Other non-native asset kinds (shaders,
-        /// plug-ins, prefabs, scripted importers and importer overrides) keep their importer-assigned
-        /// names.</summary>
-        internal static void RenameMainObject(string path)
+        /// names.smart.folder, names.smart.textAsset); non-overridden <c>PrefabImporter</c> prefabs
+        /// whose filename stem changed update their loaded in-memory root name without dirtying and,
+        /// for plain prefabs whose root GameObject is directly in the file, update its on-disk
+        /// <c>m_Name</c> (variants keep their file untouched; tests/projects/prefabrootname). Other
+        /// non-native asset kinds (shaders, plug-ins, scripted importers and importer overrides) keep
+        /// their importer-assigned names.</summary>
+        internal static void RenameMainObject(string path, string oldPath = null)
         {
             var file = FileOf(path);
             bool isPlainFolder = Directory.Exists(file) && !AssetPaths.FolderPlugin(path);
             if ((!isPlainFolder && !File.Exists(file)) || !File.Exists(file + ".meta")) return;
             var meta = File.ReadAllText(file + ".meta");
             string name;
+            bool quietInMemory = false;
             if (isPlainFolder)
             {
                 name = Path.GetFileName(path);
@@ -682,10 +690,28 @@ namespace UnityEditor
                     path.StartsWith("Assets/StreamingAssets/", StringComparison.OrdinalIgnoreCase) ||
                     path.StartsWith("Assets/WebGLTemplates/", StringComparison.OrdinalIgnoreCase) ||
                     path.StartsWith("Assets/WebPlayerTemplates/", StringComparison.OrdinalIgnoreCase);
-                bool isTextAsset = !isNative && !isSpecialDefaultFolder && !s_ImporterOverride.IsMatch(meta) && s_TextScriptImporter.IsMatch(meta);
-                if (!isNative && !isTextAsset) return;
+                bool hasOverride = s_ImporterOverride.IsMatch(meta);
+                bool isTextAsset = !isNative && !isSpecialDefaultFolder && !hasOverride && s_TextScriptImporter.IsMatch(meta);
+                bool isPrefab = !isNative && !isSpecialDefaultFolder && !hasOverride && s_PrefabImporter.IsMatch(meta);
+                if (!isNative && !isTextAsset && !isPrefab) return;
                 name = Path.GetFileNameWithoutExtension(path);
-                if (isNative)
+                if (isPrefab)
+                {
+                    if (oldPath != null && string.Equals(Path.GetFileNameWithoutExtension(oldPath), name, StringComparison.Ordinal))
+                        return;
+                    quietInMemory = true;
+                    var text = File.ReadAllText(file);
+                    if (TryFindDirectPrefabRootId(text, out long rootId))
+                    {
+                        var renamed = AssetPaths.WithMainObjectName(text, rootId.ToString(System.Globalization.CultureInfo.InvariantCulture), name);
+                        if (renamed != null)
+                        {
+                            File.WriteAllText(file, renamed);
+                            ProjectImports.Wrote(file);
+                        }
+                    }
+                }
+                else if (isNative)
                 {
                     var renamed = AssetPaths.WithMainObjectName(File.ReadAllText(file), main.Groups[1].Value, name);
                     if (renamed == null) return;
@@ -695,7 +721,63 @@ namespace UnityEditor
             }
             var guid = s_GuidLine.Match(meta);
             if (guid.Success && AssetDatabaseRuntime.IsMainLoaded(guid.Value.Substring("guid: ".Length)))
-                AssetDatabaseRuntime.LoadMain(guid.Value.Substring("guid: ".Length), null).name = name;
+            {
+                var loaded = AssetDatabaseRuntime.LoadMain(guid.Value.Substring("guid: ".Length), null);
+                if (quietInMemory) loaded.m_Name = name;
+                else loaded.name = name;
+            }
+        }
+
+        /// <summary>The fileID of a plain text-serialized prefab's direct root GameObject document
+        /// (false for variants whose root comes from a PrefabInstance or non-YAML files).</summary>
+        static bool TryFindDirectPrefabRootId(string text, out long rootGameObjectId)
+        {
+            rootGameObjectId = 0;
+            if (!text.StartsWith("%YAML", StringComparison.Ordinal)) return false;
+            var docs = UnityYamlText.Parse(text);
+            var transformIds = new HashSet<long>();
+            var gameObjectIds = new HashSet<long>();
+            foreach (var doc in docs)
+            {
+                if (doc.Header.EndsWith(" stripped", StringComparison.Ordinal)) continue;
+                if (doc.ClassId == 4 || doc.ClassId == 224) transformIds.Add(doc.FileId);
+                else if (doc.ClassId == 1) gameObjectIds.Add(doc.FileId);
+            }
+            if (gameObjectIds.Count == 0) return false;
+            long bestOrder = long.MaxValue;
+            bool found = false;
+            var nonRootGos = new HashSet<long>();
+            foreach (var doc in docs)
+            {
+                if (doc.Header.EndsWith(" stripped", StringComparison.Ordinal)) continue;
+                if (doc.ClassId != 4 && doc.ClassId != 224) continue;
+                long goId = SceneFiles.ParseFileId(doc.Body.Get("m_GameObject"));
+                long fatherId = SceneFiles.ParseFileId(doc.Body.Get("m_Father"));
+                if (fatherId != 0 && transformIds.Contains(fatherId))
+                {
+                    nonRootGos.Add(goId);
+                    continue;
+                }
+                if (!gameObjectIds.Contains(goId)) continue;
+                long order = long.TryParse(doc.Body.Get("m_RootOrder")?.Text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var o) ? o : 0;
+                if (!found || order < bestOrder)
+                {
+                    bestOrder = order;
+                    rootGameObjectId = goId;
+                    found = true;
+                }
+            }
+            if (found) return true;
+            foreach (var doc in docs)
+            {
+                if (doc.Header.EndsWith(" stripped", StringComparison.Ordinal)) continue;
+                if (doc.ClassId == 1 && !nonRootGos.Contains(doc.FileId))
+                {
+                    rootGameObjectId = doc.FileId;
+                    return true;
+                }
+            }
+            return false;
         }
 
         /// <summary>The asset paths of a file or folder and everything the database lists in it.</summary>
