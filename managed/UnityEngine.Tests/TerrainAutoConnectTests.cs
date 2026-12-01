@@ -5,19 +5,23 @@ using Xunit;
 namespace UnityEngine.Tests
 {
     /// <summary>
-    /// Terrain auto-connect. Documented (Unity 6000.0 Scripting API and Manual): tiles that allow
-    /// auto-connect and share a grouping ID connect to adjacent tiles, both tiles must allow it,
-    /// left/right are -X/+X and top/bottom are +Z/-Z, SetConnectivityDirty marks the connectivity
-    /// invalid after tiles are added or removed, and SetNeighbors sets only the tile it is called
-    /// on. Adjacency, sizes and overlaps follow Unity's own AutoConnect: each grouping ID's
-    /// TerrainMap.CreateFromPlacement gives the neighbours (tests/projects/terrainoverrides measures
-    /// the placement). The rebuild timing, the SetNeighbors/auto-connect interplay and the reaction
-    /// to enabling or disabling a tile are Unbound's choices (unmeasured): the tests marked so check
-    /// the implementation, not a Unity guarantee.
+    /// Terrain auto-connect (measured on Unity 6000.0.71f1: tests/projects/terrainautoconnect).
+    /// Active tiles that allow auto-connect and share a grouping ID connect to adjacent tiles on
+    /// the group's TerrainMap.CreateFromPlacement grid when a camera renders (or synchronously via
+    /// TerrainUtility.AutoConnect()). Connectivity is dirtied by SetConnectivityDirty, tile
+    /// enable/disable/destroy, and allowAutoConnect/groupingID changes (not same-value sets or
+    /// transform moves); disabled tiles keep their own prior links because ClearConnectivity only
+    /// clears activeTerrains. Unmeasured release families retain the prior lazy getter rebuild.
     /// </summary>
     public class TerrainAutoConnectTests
     {
         const float k_Size = 10f;
+
+        static void Reconnect()
+        {
+            Terrain.SetConnectivityDirty();
+            Terrain.ConnectTiles();
+        }
 
         sealed class Tiles : IDisposable
         {
@@ -64,7 +68,7 @@ namespace UnityEngine.Tests
             using var tiles = new Tiles();
             var west = tiles.Add("West", 0f, 0f, group: 3);
             var east = tiles.Add("East", k_Size, 0f, group: 3);
-            Terrain.SetConnectivityDirty();
+            Reconnect();
             AssertLinks(west, null, null, east, null);
             AssertLinks(east, west, null, null, null);
         }
@@ -77,7 +81,7 @@ namespace UnityEngine.Tests
             var sameGroup = tiles.Add("SameGroup", k_Size, 0f, group: 1);
             var otherGroup = tiles.Add("OtherGroup", -k_Size, 0f, group: 2);
             var optedOut = tiles.Add("OptedOut", 0f, k_Size, group: 1, autoConnect: false);
-            Terrain.SetConnectivityDirty();
+            Reconnect();
             // Positive control: the same-group tile does connect.
             Assert.Same(sameGroup, centre.rightNeighbor);
             Assert.Null(centre.leftNeighbor);
@@ -97,7 +101,7 @@ namespace UnityEngine.Tests
             var gap = tiles.Add("Gap", 2f * k_Size + 1f, 0f);
             var diagonal = tiles.Add("Diagonal", -k_Size, -k_Size);
             var shifted = tiles.Add("Shifted", -k_Size, k_Size * 0.5f + k_Size);
-            Terrain.SetConnectivityDirty();
+            Reconnect();
             // Positive control: the tile one step along +Z is the top neighbour.
             Assert.Same(touching, origin.topNeighbor);
             Assert.Same(origin, touching.bottomNeighbor);
@@ -120,7 +124,7 @@ namespace UnityEngine.Tests
             var small = tiles.Add("Small", 0f, 0f);
             var large = tiles.Add("Large", k_Size, 0f, size: 2f * k_Size);
             var match = tiles.Add("Match", -k_Size, 0f);
-            Terrain.SetConnectivityDirty();
+            Reconnect();
             Assert.Same(match, small.leftNeighbor);
             Assert.Same(large, small.rightNeighbor);
             Assert.Same(small, large.leftNeighbor);
@@ -134,7 +138,7 @@ namespace UnityEngine.Tests
             var southEast = tiles.Add("SE", k_Size, 0f);
             var northWest = tiles.Add("NW", 0f, k_Size);
             var northEast = tiles.Add("NE", k_Size, k_Size);
-            Terrain.SetConnectivityDirty();
+            Reconnect();
             AssertLinks(southWest, null, northWest, southEast, null);
             AssertLinks(southEast, southWest, northEast, null, null);
             AssertLinks(northWest, null, null, northEast, southWest);
@@ -156,31 +160,100 @@ namespace UnityEngine.Tests
         [Fact]
         public void SetNeighborsAndAutoConnect()
         {
-            // Unbound's choice (unmeasured): SetNeighbors wins until the connectivity is marked
-            // dirty again; the next pass reassigns every auto-connect tile and leaves the manual
-            // links of a tile that does not auto-connect alone.
+            // Measured on Unity 6000.0.71f1 (tests/projects/terrainautoconnect): SetNeighbors wins
+            // until connectivity is marked dirty and rebuilt; the pass reassigns auto-connect tiles
+            // and leaves manual links on tiles with allowAutoConnect == false alone.
             using var tiles = new Tiles();
             var west = tiles.Add("West", 0f, 0f);
             var east = tiles.Add("East", k_Size, 0f);
             var manual = tiles.Add("Manual", 0f, 5f * k_Size, autoConnect: false);
-            Terrain.SetConnectivityDirty();
+            Reconnect();
             west.SetNeighbors(manual, null, null, null);
             manual.SetNeighbors(null, null, east, null);
             Assert.Same(manual, west.leftNeighbor);
             Assert.Null(west.rightNeighbor);
             Assert.Same(west, east.leftNeighbor);
 
-            Terrain.SetConnectivityDirty();
+            // Without marking dirty, a render/ConnectTiles pass does not overwrite manual links.
+            Terrain.ConnectTiles();
+            Assert.Same(manual, west.leftNeighbor);
+
+            Reconnect();
             AssertLinks(west, null, null, east, null);
             AssertLinks(east, west, null, null, null);
             AssertLinks(manual, null, null, east, null);
         }
 
         [Fact]
-        public void DisablingATileDropsItsLinks()
+        public void MeasuredDeferredTimingPropertyDirtyAndDisabledLinkRetention()
         {
-            // Unbound's choice (unmeasured): enabling, disabling or destroying a terrain marks the
-            // connectivity dirty; only active terrains (Terrain.activeTerrains) take part.
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            using var tiles = new Tiles();
+            var west = tiles.Add("West", 0f, 0f);
+            var east = tiles.Add("East", k_Size, 0f);
+            var manual = tiles.Add("Manual", 0f, 5f * k_Size, autoConnect: false);
+
+            // Reading neighbor getters does not trigger ConnectTiles eagerly on 6000.0.
+            AssertLinks(west, null, null, null, null);
+            Terrain.SetConnectivityDirty();
+            AssertLinks(west, null, null, null, null);
+
+            Terrain.ConnectTiles();
+            Assert.Same(east, west.rightNeighbor);
+            Assert.Same(west, east.leftNeighbor);
+
+            // Same-value property sets do not mark connectivity dirty.
+            west.SetNeighbors(manual, null, null, null);
+            west.allowAutoConnect = true;
+            west.groupingID = 0;
+            Terrain.ConnectTiles();
+            Assert.Same(manual, west.leftNeighbor);
+
+            // Changing allowAutoConnect marks connectivity dirty; opted-out tile retains its prior link.
+            east.allowAutoConnect = false;
+            Assert.Same(manual, west.leftNeighbor);
+            Terrain.ConnectTiles();
+            Assert.Null(west.rightNeighbor);
+            Assert.Same(west, east.leftNeighbor);
+
+            // Re-enabling allowAutoConnect reconnects on next pass; changing groupingID disconnects both.
+            east.allowAutoConnect = true;
+            Terrain.ConnectTiles();
+            Assert.Same(east, west.rightNeighbor);
+            east.groupingID = 7;
+            Terrain.ConnectTiles();
+            Assert.Null(west.rightNeighbor);
+            Assert.Null(east.leftNeighbor);
+            east.groupingID = 0;
+            Terrain.ConnectTiles();
+            Assert.Same(east, west.rightNeighbor);
+
+            // Disabling a tile drops active neighbor's link on next pass while disabled tile retains its own.
+            east.enabled = false;
+            Assert.Same(east, west.rightNeighbor);
+            Terrain.ConnectTiles();
+            Assert.Null(west.rightNeighbor);
+            Assert.Same(west, east.leftNeighbor);
+
+            east.enabled = true;
+            Terrain.ConnectTiles();
+            Assert.Same(east, west.rightNeighbor);
+
+            east.gameObject.SetActive(false);
+            Terrain.ConnectTiles();
+            Assert.Null(west.rightNeighbor);
+            Assert.Same(west, east.leftNeighbor);
+
+            east.gameObject.SetActive(true);
+            Terrain.ConnectTiles();
+            Object.DestroyImmediate(west.gameObject);
+            Assert.Null(east.leftNeighbor);
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseRetainsLazyRebuildAndEagerDisableClear()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Unmeasured);
             using var tiles = new Tiles();
             var west = tiles.Add("West", 0f, 0f);
             var east = tiles.Add("East", k_Size, 0f);
@@ -226,7 +299,7 @@ namespace UnityEngine.Tests
             var first = tiles.Add("First", k_Size, 0f);
             var second = tiles.Add("Second", k_Size, 0f);
             var below = tiles.Add("Below", 0f, -k_Size);
-            Terrain.SetConnectivityDirty();
+            Reconnect();
             var logger = Debug.unityLogger;
             var handler = logger.logHandler;
             var capture = new WarningCapture(handler);
