@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unbound.Runtime;
 using UnityEngine;
 
 namespace UnityEditor
@@ -33,26 +34,56 @@ namespace UnityEditor
     {
         static readonly DataMode[] k_DefaultModes = Array.Empty<DataMode>();
 
-        public event Action<DataModeChangeEventArgs> dataModeChanged;
+        Action<DataModeChangeEventArgs> m_DataModeChanged;
+        public event Action<DataModeChangeEventArgs> dataModeChanged
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            add
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.DataModeController.dataModeChanged"); return; }
+                m_DataModeChanged += value;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            remove
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.DataModeController.dataModeChanged"); return; }
+                m_DataModeChanged -= value;
+            }
+        }
 
         [SerializeField] DataMode m_DataMode = DataMode.Disabled;
         public DataMode dataMode
         {
-            get => m_DataMode;
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.DataModeController.dataMode"); return default; }
+                return m_DataMode;
+            }
             private set => m_DataMode = value;
         }
 
         [SerializeField] DataMode m_PreferredDataMode = DataMode.Disabled;
         public DataMode preferredDataMode
         {
-            get => m_PreferredDataMode;
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.DataModeController.preferredDataMode"); return default; }
+                return m_PreferredDataMode;
+            }
             private set => m_PreferredDataMode = value;
         }
 
         [SerializeField] DataMode[] m_SupportedDataModes = k_DefaultModes;
         public IList<DataMode> supportedDataModes
         {
-            get => m_SupportedDataModes;
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured) { Stubs.NotImplemented("UnityEditor.DataModeController.supportedDataModes"); return default; }
+                return m_SupportedDataModes;
+            }
             private set
             {
                 if (value is DataMode[] array)
@@ -67,14 +98,28 @@ namespace UnityEditor
             }
         }
 
-        [SerializeField] internal bool isAutomatic = true;
+        [SerializeField] internal bool isAutomatic;
 
         readonly List<DataMode> m_DataModeSanitizationCache = new List<DataMode>(3);
 
-        public DataModeController() { }
+        public DataModeController()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.DataModeController.ctor");
+                return;
+            }
+            isAutomatic = true;
+        }
 
+        [Unbound.ImplementedIn("6000.0")]
         public void UpdateSupportedDataModes(IList<DataMode> supported, DataMode preferred)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.DataModeController.UpdateSupportedDataModes");
+                return;
+            }
             if (supported == null)
                 throw new ArgumentNullException(nameof(supported));
 
@@ -92,7 +137,7 @@ namespace UnityEditor
                 return;
 
             dataMode = preferredDataMode;
-            dataModeChanged?.Invoke(new DataModeChangeEventArgs(dataMode, false));
+            m_DataModeChanged?.Invoke(new DataModeChangeEventArgs(dataMode, false));
         }
 
         static void SanitizeSupportedDataModesList(IList<DataMode> originalList, List<DataMode> sanitizedList)
@@ -115,21 +160,41 @@ namespace UnityEditor
             return false;
         }
 
-        public bool ShouldDrawDataModesSwitch() =>
-            dataMode != DataMode.Disabled && m_SupportedDataModes.Length > 1;
+        [Unbound.ImplementedIn("6000.0")]
+        public bool ShouldDrawDataModesSwitch()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.DataModeController.ShouldDrawDataModesSwitch");
+                return default;
+            }
+            return dataMode != DataMode.Disabled && m_SupportedDataModes.Length > 1;
+        }
 
+        [Unbound.ImplementedIn("6000.0")]
         public bool TryChangeDataMode(DataMode newDataMode)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.DataModeController.TryChangeDataMode");
+                return default;
+            }
             if (!isAutomatic || dataMode == newDataMode || !ContainsMode(m_SupportedDataModes, newDataMode))
                 return false;
 
             dataMode = newDataMode;
-            dataModeChanged?.Invoke(new DataModeChangeEventArgs(newDataMode, false));
+            m_DataModeChanged?.Invoke(new DataModeChangeEventArgs(newDataMode, false));
             return true;
         }
 
+        [Unbound.ImplementedIn("6000.0")]
         internal void SwitchToAutomatic()
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.DataModeController.SwitchToAutomatic");
+                return;
+            }
             if (isAutomatic)
                 return;
 
@@ -138,11 +203,17 @@ namespace UnityEditor
                 return;
 
             dataMode = preferredDataMode;
-            dataModeChanged?.Invoke(new DataModeChangeEventArgs(dataMode, true));
+            m_DataModeChanged?.Invoke(new DataModeChangeEventArgs(dataMode, true));
         }
 
+        [Unbound.ImplementedIn("6000.0")]
         internal void SwitchToStickyDataMode(DataMode stickyDataMode)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.DataModeController.SwitchToStickyDataMode");
+                return;
+            }
             isAutomatic = false;
             if (dataMode == stickyDataMode)
                 return;
@@ -151,7 +222,7 @@ namespace UnityEditor
                 ? stickyDataMode
                 : preferredDataMode;
 
-            dataModeChanged?.Invoke(new DataModeChangeEventArgs(dataMode, true));
+            m_DataModeChanged?.Invoke(new DataModeChangeEventArgs(dataMode, true));
         }
     }
 }
