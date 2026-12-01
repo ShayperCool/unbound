@@ -131,7 +131,8 @@ namespace UnityEditor
             if (s_PostProcessMetadataPending)
             {
                 s_PostProcessMetadataPending = false;
-                Internal_PostProcessSelectionMetadata();
+                try { Internal_PostProcessSelectionMetadata(); }
+                catch (Exception e) { Debug.LogException(e); }
             }
             if (!s_Changed) return;
             s_Changed = false;
@@ -217,7 +218,11 @@ namespace UnityEditor
             bool helpersMeasured = Compat.EditorAppSelectionHelpersMeasured;
             SetSelection(ids, active, helpersMeasured ? context : 0, helpersMeasured ? dataModeHint : DataMode.Disabled,
                 allowComponentActive: true, schedulePostMeta: false, recordUndo: false);
-            if (helpersMeasured) Internal_PostProcessSelectionMetadata();
+            if (helpersMeasured)
+            {
+                s_PostProcessMetadataPending = false;
+                Internal_PostProcessSelectionMetadata();
+            }
         }
 
         static Object Find(int id)
@@ -529,17 +534,7 @@ namespace UnityEditor
             return result.Distinct().ToArray();
         }
 
-        static bool IsObjectEditable(Object obj)
-        {
-            if ((obj.hideFlags & HideFlags.NotEditable) != 0) return false;
-            if (obj.IsPersistentAsset)
-            {
-                var path = AssetDatabase.GetAssetPath(obj);
-                if (!string.IsNullOrEmpty(path) && (AssetDatabase.IsValidFolder(path) || AssetDatabase.IsImmutablePackagePath(path)))
-                    return false;
-            }
-            return true;
-        }
+        static bool IsObjectEditable(Object obj) => (obj.hideFlags & HideFlags.NotEditable) == 0;
 
         internal static Object[] GetObjectsMode(SelectionMode mode)
         {

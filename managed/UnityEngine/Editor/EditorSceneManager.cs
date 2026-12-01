@@ -384,9 +384,9 @@ namespace UnityEditor.SceneManagement
         /// false, to stop what asked.</summary>
         public static bool SaveModifiedScenesIfUserWantsTo(Scene[] scenes)
         {
+            if (scenes == null) throw new ArgumentNullException(nameof(scenes));
             if (Compat.EditorAppSelectionHelpersMeasured && UnityEngine.Application.isPlaying)
                 throw new InvalidOperationException(PlayModeRefusal);
-            if (scenes == null) throw new ArgumentNullException(nameof(scenes));
             Undo.FlushDirtiness();
             var modified = new List<string>();
             foreach (var s in scenes)
