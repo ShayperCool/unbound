@@ -264,7 +264,7 @@ namespace UnityEditor
                 var root = ReadRoot(target);
                 var node = SerializedTree.Find(root, path);
                 if (node == null || !SerializedTree.SetValue(node, values[i], force: true)) continue;
-                using (EditorUtility.SuppressSetterDirtyScope.Begin()) WriteRoot(target, root);
+                WriteRoot(target, root);
                 if (Unbound.Runtime.SettingsAssets.Of(target) == null) EditorUtility.SetDirty(target);
                 if (Unbound.Runtime.PrefabLinks.Of(target) != null) Unbound.Runtime.PrefabRecords.Record(target);
                 ObjectChangeEvents.NoteProperties(target);
@@ -293,9 +293,12 @@ namespace UnityEditor
         /// <summary>Writes a target's data (the changed nodes of <paramref name="root"/>).</summary>
         internal static void WriteRoot(Object target, SerializedNode root)
         {
-            var tree = TypeTreeTargets.Of(target);
-            if (tree == null) SerializedTree.Apply(root, target, primary: true);
-            else TypeTreeSerialized.Apply(root, tree);
+            using (EditorUtility.SuppressSetterDirtyScope.Begin())
+            {
+                var tree = TypeTreeTargets.Of(target);
+                if (tree == null) SerializedTree.Apply(root, target, primary: true);
+                else TypeTreeSerialized.Apply(root, tree);
+            }
         }
 
         /// <summary>The paths this apply changes: each changed value, a replaced value or a resized

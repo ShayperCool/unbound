@@ -1995,6 +1995,44 @@ namespace UnityEngine.Tests
             Assert.Equal(1, EditorUtility.GetDirtyCount(multiA.transform));
             Assert.Equal(1, EditorUtility.GetDirtyCount(multiB.transform));
 
+            // R4 finding 1 regression: Undo.PerformUndo via WriteRoot and ObjectState.Restore does not
+            // leak per-field native setter dirtying or pending Transform dirtying.
+            Undo.ClearAll();
+            var undoGo = new GameObject("UndoGo");
+            m_Made.Add(undoGo);
+            var undoBc = undoGo.AddComponent<BoxCollider>();
+            Undo.IncrementCurrentGroup();
+            using (var soUndoBc = new SerializedObject(undoBc))
+            {
+                soUndoBc.FindProperty("m_Size").vector3Value = new Vector3(7f, 8f, 9f);
+                soUndoBc.FindProperty("m_Center").vector3Value = new Vector3(1f, 2f, 3f);
+                soUndoBc.ApplyModifiedProperties();
+            }
+            EditorUtility.ClearDirty(undoBc);
+            Undo.PerformUndo();
+            Assert.Equal(0, EditorUtility.GetDirtyCount(undoBc));
+
+            Undo.IncrementCurrentGroup();
+            using (var soUndoTr = new SerializedObject(undoGo.transform))
+            {
+                soUndoTr.FindProperty("m_LocalPosition").vector3Value = new Vector3(10f, 11f, 12f);
+                soUndoTr.ApplyModifiedProperties();
+            }
+            EditorUtility.ClearDirty(undoGo.transform);
+            Undo.PerformUndo();
+            Assert.Equal(0, EditorUtility.GetDirtyCount(undoGo.transform));
+            Transform.FlushAllPendingDirty();
+            Assert.Equal(0, EditorUtility.GetDirtyCount(undoGo.transform));
+
+            Undo.IncrementCurrentGroup();
+            Undo.RecordObject(undoGo, "Rename");
+            undoGo.name = "RenamedUndoGo";
+            Undo.FlushUndoRecordObjects();
+            EditorUtility.ClearDirty(undoGo);
+            Undo.PerformUndo();
+            Assert.Equal(0, EditorUtility.GetDirtyCount(undoGo));
+            Undo.ClearAll();
+
             // R2 finding 5 + R3 finding 3: AnimationMode Start->SampleAnimationClip->StopAnimationMode
             // leaves GameObject, Renderer, and Transform clean throughout (no masking ClearDirty between).
             var animGo = new GameObject("AnimObj");

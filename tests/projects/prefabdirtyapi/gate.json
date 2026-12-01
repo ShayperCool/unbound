@@ -19,6 +19,7 @@
     "managed/UnityEngine/Editor/SceneFiles.cs",
     "managed/UnityEngine/Editor/SerializedObject.cs",
     "managed/UnityEngine/Editor/SessionImports.cs",
+    "managed/UnityEngine/Editor/Undo.cs",
     "managed/UnityEngine/Graphics/Camera.cs",
     "managed/UnityEngine/Graphics/Lighting.cs",
     "managed/UnityEngine/Graphics/Renderer.cs",
