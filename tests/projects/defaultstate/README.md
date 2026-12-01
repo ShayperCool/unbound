@@ -997,3 +997,9 @@ rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All 66 new
 rows match directly with zero new queued differences, and the two queued
 TextCore `instanceID` entries shift by -104 (`-24180` -> `-24284` and
 `-24206` -> `-24310`). Every earlier reference row stays unchanged.
+
+The `DataModeChangeEventArgs` and `SceneView.CameraSettings` slice adds two
+inventory entries (`struct` and `class`) and 16 rows from two agreeing Unity
+6000.0.71f1 Linux GPU Editor captures. Neither type allocates a `ScriptableObject`
+or `UnityEngine.Object`, so no existing reference row or queued `instanceID`
+changes.
