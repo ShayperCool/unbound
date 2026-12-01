@@ -108,6 +108,45 @@ namespace UnityEngine.Tests
                 smr.BakeMesh(bHighOn);
                 Assert.True(Mathf.Abs(bHighOn.vertices[1].x - 3f) < 1e-4f); // clamped to 1.0 -> 1 + 2 = 3
 
+                // Non-collinear straddling frames (-50 -> -2, +100 -> +6): direct linear interpolation even at w=0 and clamp=true.
+                var straddle = new Mesh { name = "StraddleUnit" };
+                straddle.vertices = new[] { new Vector3(1f, 0f, 0f), Vector3.up, Vector3.forward };
+                straddle.triangles = new[] { 0, 1, 2 };
+                straddle.AddBlendShapeFrame("NegPos", -50f, new[] { new Vector3(-2f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
+                straddle.AddBlendShapeFrame("NegPos", 100f, new[] { new Vector3(6f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
+                smr.sharedMesh = straddle;
+                try
+                {
+                    PlayerSettings.legacyClampBlendShapeWeights = false;
+                    smr.SetBlendShapeWeight(0, 0f);
+                    var bStraddle0 = new Mesh();
+                    smr.BakeMesh(bStraddle0);
+                    // u = (0 - (-50)) / 150 = 1/3 -> 1 + (2/3)*(-2) + (1/3)*6 = 1 + 2/3 = 1.6666667
+                    Assert.True(Mathf.Abs(bStraddle0.vertices[0].x - (5f / 3f)) < 1e-4f);
+
+                    smr.SetBlendShapeWeight(0, 25f);
+                    var bStraddle25 = new Mesh();
+                    smr.BakeMesh(bStraddle25);
+                    // u = 75/150 = 0.5 -> 1 + 0.5*(-2) + 0.5*6 = 3.0
+                    Assert.True(Mathf.Abs(bStraddle25.vertices[0].x - 3f) < 1e-4f);
+
+                    PlayerSettings.legacyClampBlendShapeWeights = true;
+                    smr.SetBlendShapeWeight(0, -50f);
+                    var bStraddleClamp = new Mesh();
+                    smr.BakeMesh(bStraddleClamp);
+                    // Clamped to w=0 -> u=1/3 -> 5/3
+                    Assert.True(Mathf.Abs(bStraddleClamp.vertices[0].x - (5f / 3f)) < 1e-4f);
+
+                    Object.DestroyImmediate(bStraddle0);
+                    Object.DestroyImmediate(bStraddle25);
+                    Object.DestroyImmediate(bStraddleClamp);
+                }
+                finally
+                {
+                    smr.sharedMesh = mesh;
+                    Object.DestroyImmediate(straddle);
+                }
+
                 Object.DestroyImmediate(bNegOff);
                 Object.DestroyImmediate(bHighOff);
                 Object.DestroyImmediate(bNegOn);

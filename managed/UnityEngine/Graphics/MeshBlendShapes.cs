@@ -126,6 +126,21 @@ namespace UnityEngine
             InvalidateBlendShapeBuffers();
         }
 
+        /// <summary>Whether any blend shape can deform this mesh at <paramref name="weights"/>
+        /// (a non-zero weight, or a multi-frame shape whose weights straddle 0 so even weight 0
+        /// interpolates between negative and positive frames).</summary>
+        internal bool HasActiveBlendShapes(IReadOnlyList<float> weights)
+        {
+            for (int i = 0; i < m_BlendShapes.Count; i++)
+            {
+                var frames = m_BlendShapes[i].Frames;
+                if (frames.Count == 0) continue;
+                if (i < weights.Count && weights[i] != 0f) return true;
+                if (frames.Count > 1 && frames[0].Weight < 0f && frames[frames.Count - 1].Weight > 0f) return true;
+            }
+            return false;
+        }
+
         /// <summary>Adds the shapes at the weights (a shape's weight in percent, as the
         /// SkinnedMeshRenderer keeps them) to copies of the vertices, normals and tangents: below the
         /// first frame its deltas scaled by weight / its weight (negative weights too); between two
@@ -141,8 +156,11 @@ namespace UnityEngine
             {
                 float w = clampWeights ? Mathf.Max(weights[s], 0f) : weights[s];
                 var frames = m_BlendShapes[s].Frames;
-                if (w == 0f || frames.Count == 0 || frames[0].Vertices.Length != vertices.Length) continue;
+                if (frames.Count == 0 || frames[0].Vertices.Length != vertices.Length) continue;
                 var first = frames[0];
+                var last = frames[frames.Count - 1];
+                bool straddlesZero = frames.Count > 1 && first.Weight < 0f && last.Weight > 0f;
+                if (w == 0f && !straddlesZero) continue;
                 if (frames.Count == 1 || w <= first.Weight)
                 {
                     if (first.Weight != 0f)
@@ -153,7 +171,6 @@ namespace UnityEngine
                     }
                     continue;
                 }
-                var last = frames[frames.Count - 1];
                 if (w >= last.Weight)
                 {
                     float before = frames[frames.Count - 2].Weight;
@@ -164,18 +181,8 @@ namespace UnityEngine
                 }
                 int j = 0;
                 while (frames[j + 1].Weight < w) j++;
-                var lo = frames[j];
-                var hi = frames[j + 1];
-                // When adjacent frames straddle 0 (negative frame to positive frame), Unity interpolates
-                // against the implicit rest pose at weight 0 (measured: tests/projects/blendshapebuffers clampEdge.*).
-                if (lo.Weight < 0f && hi.Weight > 0f)
-                {
-                    if (w < 0f) Add(lo, w / lo.Weight, null, 0f);
-                    else Add(hi, w / hi.Weight, null, 0f);
-                    continue;
-                }
-                float u = (w - lo.Weight) / (hi.Weight - lo.Weight);
-                Add(lo, 1f - u, hi, u);
+                float u = (w - frames[j].Weight) / (frames[j + 1].Weight - frames[j].Weight);
+                Add(frames[j], 1f - u, frames[j + 1], u);
             }
 
             void Add(BlendShapeFrame a, float wa, BlendShapeFrame b, float wb)

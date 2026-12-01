@@ -133,7 +133,10 @@ namespace Unbound.Runtime
                             var vertex = frame.Vertices[v];
                             var normal = frame.Normals != null ? frame.Normals[v] : default;
                             var tangent = frame.Tangents != null ? frame.Tangents[v] : default;
-                            if (Mesh.HasSignificantBlendShapeDelta(vertex, normal, tangent)) deltas.Add((vertex, normal, tangent, v));
+                            bool nonZero = Compat.BlendShapeBuffersMeasured
+                                ? Mesh.HasSignificantBlendShapeDelta(vertex, normal, tangent)
+                                : (vertex != default || normal != default || tangent != default);
+                            if (nonZero) deltas.Add((vertex, normal, tangent, v));
                         }
                         frames.Add((first, deltas.Count - first, frame.Normals != null, frame.Tangents != null, frame.Weight));
                     }
