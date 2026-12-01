@@ -893,7 +893,7 @@ namespace UnityEngine
             }
             if (Hierarchy.RefusesAssetParenting(this, parent)) return;
             Hierarchy.SetParent(this, parent, worldPositionStays, -1);
-            UnityEditor.EditorApplication.MarkHierarchyDirty();
+            UnityEditor.EditorApplication.MarkHierarchyDirty(m_GameObject);
         }
 
         /// <summary>Re-parents without the checks and messages of SetParent (loaders and clones).</summary>

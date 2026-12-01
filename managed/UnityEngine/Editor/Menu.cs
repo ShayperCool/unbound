@@ -87,23 +87,40 @@ namespace UnityEditor
             return false;
         }
 
+        static bool TryFindItem(string menuPath, out Item item)
+        {
+            item = null;
+            if (string.IsNullOrEmpty(menuPath)) return false;
+            if (s_Items.TryGetValue(menuPath, out item) && !item.PendingEmbeddedHotkey) return true;
+            string normalized = NormalizeItemPath(menuPath);
+            if (string.Equals(normalized, menuPath, StringComparison.Ordinal))
+            {
+                item = null;
+                return false;
+            }
+            if (s_Items.TryGetValue(normalized, out item) && !item.IsSubmenu && !item.PendingEmbeddedHotkey)
+                return true;
+            item = null;
+            return false;
+        }
+
         public static void SetChecked(string menuPath, bool isChecked)
         {
             MainThreadCheck.Check("SetChecked");
             EnsureItems();
-            if (menuPath != null && s_Items.TryGetValue(NormalizeItemPath(menuPath), out var item)) item.Checked = isChecked;
+            if (TryFindItem(menuPath, out var item)) item.Checked = isChecked;
         }
         public static bool GetChecked(string menuPath)
         {
             MainThreadCheck.Check("GetChecked");
             EnsureItems();
-            return menuPath != null && s_Items.TryGetValue(NormalizeItemPath(menuPath), out var item) && item.Checked;
+            return TryFindItem(menuPath, out var item) && item.Checked;
         }
         public static bool GetEnabled(string menuPath)
         {
             MainThreadCheck.Check("GetEnabled");
             EnsureItems();
-            if (menuPath == null || !s_Items.TryGetValue(NormalizeItemPath(menuPath), out var item)) return false;
+            if (!TryFindItem(menuPath, out var item)) return false;
             return Enabled(item);
         }
         static bool Enabled(Item item)
@@ -128,7 +145,7 @@ namespace UnityEditor
             EnsureItems();
             FlushPendingEmbeddedHotkeys();
             result = false;
-            if (path == null || !s_Items.TryGetValue(NormalizeItemPath(path), out var item) || item.Execute == null) return false;
+            if (!TryFindItem(path, out var item) || item.Execute == null) return false;
             if (!Enabled(item)) return true;
             item.Execute();
             result = true;
@@ -156,6 +173,7 @@ namespace UnityEditor
                     existing.Hotkey = hk;
                     existing.DefaultHotkey = hk;
                     existing.PendingEmbeddedHotkey = hasEmbeddedHotkey;
+                    AddParents(key, priority, s_Items, s_Root);
                 }
                 else
                 {
@@ -185,36 +203,43 @@ namespace UnityEditor
             MainThreadCheck.Check("RemoveMenuItem");
             EnsureItems();
             if (name == null) return;
-            RemoveByPrefix(name);
-            string normalized = NormalizeItemPath(name);
-            if (!string.Equals(normalized, name, StringComparison.Ordinal))
-                RemoveByPrefix(normalized);
+            if (!RemoveByPrefix(name))
+            {
+                string normalized = NormalizeItemPath(name);
+                if (!string.Equals(normalized, name, StringComparison.Ordinal)
+                    && s_Items.TryGetValue(normalized, out var item) && !item.IsSubmenu)
+                    RemoveByPrefix(normalized);
+            }
         }
 
-        static void RemoveByPrefix(string target)
+        static bool RemoveByPrefix(string target)
         {
             var removed = new List<string>();
             foreach (var path in s_Items.Keys)
                 if (path == target || path.StartsWith(target + "/", StringComparison.Ordinal)) removed.Add(path);
             foreach (var path in removed) s_Items.Remove(path);
-            RemoveChildrenByPrefix(s_Root, target);
+            bool removedChildren = RemoveChildrenByPrefix(s_Root, target);
+            return removed.Count > 0 || removedChildren;
         }
 
-        static void RemoveChildrenByPrefix(Item parent, string target)
+        static bool RemoveChildrenByPrefix(Item parent, string target)
         {
-            if (parent.Children == null) return;
+            if (parent.Children == null) return false;
+            bool removedAny = false;
             for (int i = parent.Children.Count - 1; i >= 0; i--)
             {
                 var child = parent.Children[i];
                 if (child.Path == target || child.Path.StartsWith(target + "/", StringComparison.Ordinal))
                 {
                     parent.Children.RemoveAt(i);
+                    removedAny = true;
                 }
                 else if (child.Children != null)
                 {
-                    RemoveChildrenByPrefix(child, target);
+                    if (RemoveChildrenByPrefix(child, target)) removedAny = true;
                 }
             }
+            return removedAny;
         }
 
         static void FlushPendingEmbeddedHotkeys()
@@ -255,6 +280,7 @@ namespace UnityEditor
                         existing.HasPriority = item.HasPriority;
                         existing.Hotkey = hk;
                         existing.DefaultHotkey = hk;
+                        AddParents(normalized, item.Priority, s_Items, s_Root);
                     }
                     if (item.Children != null && item.Children.Count > 0)
                     {
@@ -313,7 +339,7 @@ namespace UnityEditor
             MainThreadCheck.Check("MenuItemExists");
             if (string.IsNullOrEmpty(menuPath)) return false;
             EnsureItems();
-            return s_Items.ContainsKey(NormalizeItemPath(menuPath));
+            return TryFindItem(menuPath, out _);
         }
 
         internal static int FindHotkeyStartIndex(string menuPath)
@@ -329,7 +355,7 @@ namespace UnityEditor
             MainThreadCheck.Check("GetHotkey");
             if (string.IsNullOrEmpty(menuPath)) return string.Empty;
             EnsureItems();
-            return s_Items.TryGetValue(NormalizeItemPath(menuPath), out var item) ? (item.Hotkey ?? string.Empty) : string.Empty;
+            return TryFindItem(menuPath, out var item) ? (item.Hotkey ?? string.Empty) : string.Empty;
         }
 
         internal static void SetHotkey(string menuPath, string hotkey)
@@ -338,7 +364,7 @@ namespace UnityEditor
             MainThreadCheck.Check("SetHotkey");
             if (string.IsNullOrEmpty(menuPath)) return;
             EnsureItems();
-            if (s_Items.TryGetValue(NormalizeItemPath(menuPath), out var item))
+            if (TryFindItem(menuPath, out var item))
                 item.Hotkey = hotkey ?? string.Empty;
         }
 

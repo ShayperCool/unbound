@@ -485,7 +485,7 @@ namespace Unbound.Runtime
                 index = Math.Clamp(index, 0, scene.Roots.Count);
                 scene.Roots.Insert(index, t.m_GameObject);
             }
-            UnityEditor.EditorApplication.MarkHierarchyDirty();
+            UnityEditor.EditorApplication.MarkHierarchyDirty(t.m_GameObject);
             t.OnHierarchyChanged();
         }
     }

@@ -430,6 +430,54 @@ namespace UnityEngine.Tests
                     Object.DestroyImmediate(dirtyGo);
                     dirtyGo = null;
                     Assert.Equal(1, TickDelta());
+
+                    // Detached helper objects and prefab-asset objects must not dirty scene hierarchy.
+                    GameObject detParent = GameObject.CreateDetached("DetParentUnit");
+                    GameObject detChild = GameObject.CreateDetached("DetChildUnit");
+                    try
+                    {
+                        Assert.Equal(0, TickDelta());
+                        detParent.name = "DetParentRenamed";
+                        detChild.transform.name = "DetChildRenamed";
+                        Assert.Equal(0, TickDelta());
+                        detChild.transform.SetParent(detParent.transform);
+                        detChild.transform.SetSiblingIndex(0);
+                        Assert.Equal(0, TickDelta());
+                        Object.DestroyImmediate(detChild);
+                        detChild = null;
+                        Object.DestroyImmediate(detParent);
+                        detParent = null;
+                        Assert.Equal(0, TickDelta());
+                    }
+                    finally
+                    {
+                        if (detChild != null) Object.DestroyImmediate(detChild);
+                        if (detParent != null) Object.DestroyImmediate(detParent);
+                    }
+
+                    GameObject assetParent = new GameObject("AssetParentUnit") { m_IsPrefabAsset = true };
+                    GameObject assetChild = new GameObject("AssetChildUnit") { m_IsPrefabAsset = true };
+                    // Drain creation dirtiness before flagging as prefab assets (simulating imported assets).
+                    Unsupported.TickHierarchyHasChanged();
+                    try
+                    {
+                        assetParent.name = "AssetParentRenamed";
+                        assetChild.transform.name = "AssetChildRenamed";
+                        Assert.Equal(0, TickDelta());
+                        assetChild.transform.SetParent(assetParent.transform);
+                        assetChild.transform.SetSiblingIndex(0);
+                        Assert.Equal(0, TickDelta());
+                        Object.DestroyImmediate(assetChild);
+                        assetChild = null;
+                        Object.DestroyImmediate(assetParent);
+                        assetParent = null;
+                        Assert.Equal(0, TickDelta());
+                    }
+                    finally
+                    {
+                        if (assetChild != null) Object.DestroyImmediate(assetChild);
+                        if (assetParent != null) Object.DestroyImmediate(assetParent);
+                    }
                 }
                 finally
                 {
@@ -556,22 +604,35 @@ namespace UnityEngine.Tests
                 Assert.Equal(new[] { "UnitRem/Mid" }, Menu.GetMenuItems("UnitRem", true, false).Select(i => i.path).ToArray());
 
                 // Embedded-hotkey collision reconciliation & non-leaf modifier preservation ("Group #1/Open") with sibling control.
-                int openCalls = 0;
-                Menu.AddMenuItem("UnitCol/Group/Keep", "", true, 5, () => { }, null);
+                int openCalls = 0, keepCalls = 0;
+                Menu.AddMenuItem("UnitCol/Group/Keep", "", true, 5, () => keepCalls++, null);
                 Menu.AddMenuItem("UnitCol/Item _e", "", false, 10, () => { }, null);
                 Menu.AddMenuItem("UnitCol/Item", "_a", false, 10, () => { }, null);
                 Menu.AddMenuItem("UnitCol/Group #1/Open", "", true, 20, () => openCalls++, null);
                 var colItems = Menu.GetMenuItems("UnitCol", false, false);
                 Assert.Equal(new[] { "UnitCol/Group/Keep", "UnitCol/Item", "UnitCol/Group #1/Open" }, colItems.Select(i => i.path).ToArray());
+                Assert.True(Menu.MenuItemExists("UnitCol/Group #1"));
                 Assert.True(Menu.MenuItemExists("UnitCol/Group #1/Open"));
                 Assert.True(Menu.GetChecked("UnitCol/Group #1/Open"));
                 Assert.True(Menu.GetEnabled("UnitCol/Group #1/Open"));
                 Assert.Equal("", Menu.GetHotkey("UnitCol/Group #1/Open"));
                 Assert.True(EditorApplication.ExecuteMenuItem("UnitCol/Group #1/Open"));
                 Assert.Equal(1, openCalls);
-                Menu.RemoveMenuItem("UnitCol/Group #1/Open");
+                // Removing the submenu "Group #1" (even repeatedly) must not delete the unrelated sibling subtree "Group".
+                Menu.RemoveMenuItem("UnitCol/Group #1");
+                Menu.RemoveMenuItem("UnitCol/Group #1");
+                Assert.False(Menu.MenuItemExists("UnitCol/Group #1"));
                 Assert.False(Menu.MenuItemExists("UnitCol/Group #1/Open"));
+                Assert.True(Menu.MenuItemExists("UnitCol/Group"));
                 Assert.True(Menu.MenuItemExists("UnitCol/Group/Keep"));
+                Assert.True(Menu.GetChecked("UnitCol/Group/Keep"));
+                Assert.True(EditorApplication.ExecuteMenuItem("UnitCol/Group/Keep"));
+                Assert.Equal(1, keepCalls);
+
+                // Solo submenu whose own name ends in a modifier token agrees between MenuItemExists and GetMenuItems.
+                Menu.AddMenuItem("UnitSolo/Group #1/Open", "", false, 20, () => { }, null);
+                Assert.True(Menu.MenuItemExists("UnitSolo/Group #1"));
+                Assert.Equal(new[] { "UnitSolo/Group #1/Open" }, Menu.GetMenuItems("UnitSolo/Group #1", false, false).Select(i => i.path).ToArray());
 
                 // 2-level nested empty submenu skipped recursively in GetMenuItems.
                 Menu.AddMenuItem("UnitRem2/Sub/Deep/Leaf", "", false, 10, () => { }, null);
@@ -579,16 +640,20 @@ namespace UnityEngine.Tests
                 Menu.RemoveMenuItem("UnitRem2/Sub/Deep/Leaf");
                 Assert.Equal(new[] { "UnitRem2/Mid" }, Menu.GetMenuItems("UnitRem2", true, false).Select(i => i.path).ToArray());
 
-                // Mixed leaf + submenu path preserves both leaf and child in either insertion order.
+                // Mixed leaf + submenu path preserves both leaf and child in either insertion order,
+                // and reverse-order leaf promotion propagates lower priority to ancestor submenus.
                 Menu.AddMenuItem("UnitMix/Foo", "", false, 10, () => { }, null);
                 Menu.AddMenuItem("UnitMix/Foo/Bar", "", false, 20, () => { }, null);
                 Assert.Equal(new[] { "UnitMix/Foo", "UnitMix/Foo/Bar" }, Menu.GetMenuItems("UnitMix", false, false).Select(i => i.path).ToArray());
 
                 int revCalls = 0;
-                Menu.AddMenuItem("UnitMix2/Foo/Bar", "", false, 20, () => { }, null);
-                Menu.AddMenuItem("UnitMix2/Foo", "", false, 10, () => revCalls++, null);
-                Assert.Equal(new[] { "UnitMix2/Foo", "UnitMix2/Foo/Bar" }, Menu.GetMenuItems("UnitMix2", false, false).Select(i => i.path).ToArray());
-                Assert.True(EditorApplication.ExecuteMenuItem("UnitMix2/Foo"));
+                Menu.AddMenuItem("UnitMix2/Sub/Foo/Bar", "", false, 20, () => { }, null);
+                Menu.AddMenuItem("UnitMix2/Mid", "", false, 15, () => { }, null);
+                Menu.AddMenuItem("UnitMix2/Sub/Foo", "", false, 10, () => revCalls++, null);
+                var mix2 = Menu.GetMenuItems("UnitMix2", true, false);
+                Assert.Equal(new[] { ("UnitMix2/Sub", true, 10), ("UnitMix2/Sub/Foo", false, 10), ("UnitMix2/Sub/Foo/Bar", false, 20), ("UnitMix2/Mid", false, 15) },
+                    mix2.Select(i => (i.path, i.isSeparator, i.priority)).ToArray());
+                Assert.True(EditorApplication.ExecuteMenuItem("UnitMix2/Sub/Foo"));
                 Assert.Equal(1, revCalls);
 
                 Menu.RebuildAllMenus();
