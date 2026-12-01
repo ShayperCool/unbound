@@ -10,6 +10,7 @@
     "managed/UnityEngine/Graphics/MeshGraphicsBuffers.cs",
     "managed/UnityEngine/Graphics/Buffers.cs",
     "managed/UnityEngine/Graphics/SkinnedMeshRenderer.cs",
+    "managed/UnityEngine/Editor/MeshFiles.cs",
     "managed/UnityEngine/Editor/PlayerSettingsValues.cs",
     "managed/UnityEngine/Editor/SettingsAssets.cs",
     "managed/UnityEngine/Runtime/Compat.cs",

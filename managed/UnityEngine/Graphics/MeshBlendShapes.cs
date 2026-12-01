@@ -164,8 +164,18 @@ namespace UnityEngine
                 }
                 int j = 0;
                 while (frames[j + 1].Weight < w) j++;
-                float u = (w - frames[j].Weight) / (frames[j + 1].Weight - frames[j].Weight);
-                Add(frames[j], 1f - u, frames[j + 1], u);
+                var lo = frames[j];
+                var hi = frames[j + 1];
+                // When adjacent frames straddle 0 (negative frame to positive frame), Unity interpolates
+                // against the implicit rest pose at weight 0 (measured: tests/projects/blendshapebuffers clampEdge.*).
+                if (lo.Weight < 0f && hi.Weight > 0f)
+                {
+                    if (w < 0f) Add(lo, w / lo.Weight, null, 0f);
+                    else Add(hi, w / hi.Weight, null, 0f);
+                    continue;
+                }
+                float u = (w - lo.Weight) / (hi.Weight - lo.Weight);
+                Add(lo, 1f - u, hi, u);
             }
 
             void Add(BlendShapeFrame a, float wa, BlendShapeFrame b, float wb)

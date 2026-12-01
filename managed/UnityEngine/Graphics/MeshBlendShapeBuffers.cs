@@ -131,12 +131,8 @@ namespace UnityEngine
                 const GraphicsBuffer.Target target = GraphicsBuffer.Target.Structured;
                 if (slot == 0)
                 {
-                    int words = checked(m_PackedPerShapeCount * BlendShapeVertexWords);
-                    if (buffer.Words == null || buffer.Words.Length != words)
-                        buffer.Words = new uint[words];
-                    Array.Copy(m_PackedPerShapeWords, buffer.Words, words);
                     Upload(ref buffer.Storage, m_PackedPerShapeCount, BlendShapeVertexStride, target,
-                        MemoryMarshal.AsBytes(buffer.Words.AsSpan()));
+                        MemoryMarshal.AsBytes(m_PackedPerShapeWords.AsSpan()));
                 }
                 else
                 {
@@ -189,7 +185,7 @@ namespace UnityEngine
                     var dt = frame.Tangents;
                     for (int v = 0; v < n; v++)
                     {
-                        if (HasNonZeroDelta(dv[v], dn != null ? dn[v] : Vector3.zero, dt != null ? dt[v] : Vector3.zero))
+                        if (HasSignificantBlendShapeDelta(dv[v], dn != null ? dn[v] : Vector3.zero, dt != null ? dt[v] : Vector3.zero))
                             count++;
                     }
                     ranges[flatFrame++] = new PackedFrameRange { FirstVertex = start, VertexCount = (uint)count };
@@ -214,7 +210,7 @@ namespace UnityEngine
                         Vector3 p = dv[v];
                         Vector3 norm = dn != null ? dn[v] : Vector3.zero;
                         Vector3 tan = dt != null ? dt[v] : Vector3.zero;
-                        if (!HasNonZeroDelta(p, norm, tan)) continue;
+                        if (!HasSignificantBlendShapeDelta(p, norm, tan)) continue;
                         words[cursor++] = (uint)v;
                         words[cursor++] = BitConverter.SingleToUInt32Bits(p.x);
                         words[cursor++] = BitConverter.SingleToUInt32Bits(p.y);
@@ -275,10 +271,14 @@ namespace UnityEngine
             }
         }
 
-        static bool HasNonZeroDelta(Vector3 dv, Vector3 dn, Vector3 dt) =>
-            dv.x != 0f || dv.y != 0f || dv.z != 0f
-            || dn.x != 0f || dn.y != 0f || dn.z != 0f
-            || dt.x != 0f || dt.y != 0f || dt.z != 0f;
+        /// <summary>Squared delta epsilon matching Unity 6000.0.71f1 sparse blend-shape packing
+        /// (tests/projects/blendshapebuffers small.*: 1e-5 is skipped, 1.1e-5 is kept).</summary>
+        const float kBlendShapeDeltaEpsSq = Vector3.kEpsilon * Vector3.kEpsilon;
+
+        internal static bool HasSignificantBlendShapeDelta(Vector3 dv, Vector3 dn, Vector3 dt) =>
+            dv.sqrMagnitude > kBlendShapeDeltaEpsSq
+            || dn.sqrMagnitude > kBlendShapeDeltaEpsSq
+            || dt.sqrMagnitude > kBlendShapeDeltaEpsSq;
 
         internal void InvalidateBlendShapeBuffers()
         {

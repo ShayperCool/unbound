@@ -178,8 +178,19 @@ namespace UnityEditor
         internal static void ResetLegacyClampBlendShapeWeightsCache() => s_LegacyClampBlendShapeWeights = null;
 
         /// <summary>Zero-allocation cached read for per-frame SkinnedMeshRenderer blend shape evaluation.</summary>
-        internal static bool LegacyClampBlendShapeWeightsFast =>
-            s_LegacyClampBlendShapeWeights ??= StoredInt("legacyClampBlendShapeWeights", 0) != 0;
+        internal static bool LegacyClampBlendShapeWeightsFast
+        {
+            get
+            {
+                if (s_LegacyClampBlendShapeWeights.HasValue) return s_LegacyClampBlendShapeWeights.Value;
+                var node = SettingsAssets.ReadBody("ProjectSettings")?.Get("legacyClampBlendShapeWeights");
+                bool value = node != null
+                    && int.TryParse(node.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int n)
+                    && n != 0;
+                s_LegacyClampBlendShapeWeights = value;
+                return value;
+            }
+        }
 
         public static bool legacyClampBlendShapeWeights
         {
@@ -201,8 +212,8 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.PlayerSettings.legacyClampBlendShapeWeights");
                     return;
                 }
-                s_LegacyClampBlendShapeWeights = value;
                 Store("legacyClampBlendShapeWeights", value ? 1 : 0);
+                s_LegacyClampBlendShapeWeights = value;
             }
         }
 

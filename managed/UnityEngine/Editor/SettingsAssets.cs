@@ -552,7 +552,11 @@ namespace Unbound.Runtime
                 && !ReferenceEquals(s_PlayTagManagerState?.File, file))
                 file.PrePlayText = UnityYamlText.Write(file.Documents);
             change(file.Body);
-            if (name == "ProjectSettings") ProjectSettingsText.Invalidate();
+            if (name == "ProjectSettings")
+            {
+                ProjectSettingsText.Invalidate();
+                PlayerSettings.ResetLegacyClampBlendShapeWeightsCache();
+            }
             if (string.Equals(name, "PresetManager", StringComparison.OrdinalIgnoreCase))
                 UnityEditor.Presets.Preset.ResetDefaultsCache();
             if (!EditorApplication.isPlaying || keptFromPlayMode || ReferenceEquals(s_PlayTagManagerState?.File, file))
