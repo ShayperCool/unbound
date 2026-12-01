@@ -1,0 +1,60 @@
+{"k":"collider.box.size","v":"same=False(0) diff=True(1)"}
+{"k":"collider.box.center","v":"same=False(0) diff=True(1)"}
+{"k":"collider.box.isTrigger","v":"same=False(0) diff=True(1)"}
+{"k":"collider.box.enabled","v":"same=False(0) diff=True(1)"}
+{"k":"collider.sphere.radius","v":"same=False(0) diff=False(0)"}
+{"k":"collider.sphere.center","v":"same=False(0) diff=False(0)"}
+{"k":"collider.capsule.height","v":"same=False(0) diff=False(0)"}
+{"k":"collider.capsule.radius","v":"same=False(0) diff=False(0)"}
+{"k":"collider.capsule.center","v":"same=False(0) diff=False(0)"}
+{"k":"collider.capsule.direction","v":"same=False(0) diff=False(0)"}
+{"k":"save.onlyBc.before","v":"bc=True go=False"}
+{"k":"save.onlyBc.after","v":"bc=False diskHas45=True"}
+{"k":"rigidbody.mass","v":"same=False(0) diff=False(0)"}
+{"k":"rigidbody.useGravity","v":"same=False(0) diff=True(1)"}
+{"k":"rigidbody.isKinematic","v":"same=False(0) diff=True(1)"}
+{"k":"rigidbody.linearDamping","v":"same=False(0) diff=False(0)"}
+{"k":"rigidbody.angularDamping","v":"same=False(0) diff=False(0)"}
+{"k":"renderer.enabled","v":"same=False(0) diff=True(1)"}
+{"k":"renderer.receiveShadows","v":"same=True(1) diff=True(1)"}
+{"k":"light.intensity","v":"same=True(1) diff=True(1)"}
+{"k":"light.range","v":"same=True(1) diff=True(1)"}
+{"k":"light.color","v":"same=True(1) diff=True(1)"}
+{"k":"light.enabled","v":"same=False(0) diff=True(1)"}
+{"k":"camera.fieldOfView","v":"same=False(0) diff=False(0)"}
+{"k":"camera.nearClipPlane","v":"same=False(0) diff=False(0)"}
+{"k":"camera.farClipPlane","v":"same=False(0) diff=False(0)"}
+{"k":"camera.orthographicSize","v":"same=False(0) diff=False(0)"}
+{"k":"camera.depth","v":"same=False(0) diff=False(0)"}
+{"k":"camera.enabled","v":"same=False(0) diff=True(1)"}
+{"k":"audio.volume","v":"same=False(0) diff=False(0)"}
+{"k":"audio.pitch","v":"same=False(0) diff=False(0)"}
+{"k":"audio.loop","v":"same=False(0) diff=True(1)"}
+{"k":"audio.mute","v":"same=False(0) diff=True(1)"}
+{"k":"audio.enabled","v":"same=False(0) diff=True(1)"}
+{"k":"go.layer","v":"same=False(0) diff=False(0)"}
+{"k":"go.setActive","v":"same=False(0) diff=True(1)"}
+{"k":"go.tag","v":"same=True(1) diff=True(1)"}
+{"k":"go.isStatic","v":"same=True(1) diff=True(1)"}
+{"k":"rect.sizeDelta","v":"same=False(0) diff=False(0)"}
+{"k":"rect.anchorMin","v":"same=False(0) diff=False(0)"}
+{"k":"rect.anchorMax","v":"same=False(0) diff=False(0)"}
+{"k":"rect.pivot","v":"same=False(0) diff=False(0)"}
+{"k":"rect.anchoredPosition","v":"same=False diff=True afterClearImport=False"}
+{"k":"rect.localPosition","v":"imm=False afterImport=True"}
+{"k":"transform.same","v":"imm=False afterImport=False"}
+{"k":"transform.localPosition","v":"imm=False afterImport=True afterSecondImport=False"}
+{"k":"transform.localRotation","v":"imm=False afterImport=True afterSecondImport=False"}
+{"k":"transform.localScale","v":"imm=False afterImport=False afterSecondImport=False"}
+{"k":"transform.position","v":"imm=False afterImport=True afterSecondImport=False"}
+{"k":"transform.rotation","v":"imm=False afterImport=True afterSecondImport=False"}
+{"k":"transform.eulerAngles","v":"imm=False afterImport=True afterSecondImport=False"}
+{"k":"transform.localEulerAngles","v":"imm=False afterImport=True afterSecondImport=False"}
+{"k":"transform.clearBeforeFlush","v":false}
+{"k":"transform.countFlush","v":"d0=False afterOther=False afterTr=True count=1"}
+{"k":"transform.noFlush","v":"unchangedPrefab=False unchangedSingle=False noopRefresh=False"}
+{"k":"transform.twoSaveAssets","v":"after1=True,False after2=False,True"}
+{"k":"scene.before","v":"scene=False bc=False tr=False"}
+{"k":"scene.afterBc","v":"scene=False bc=True"}
+{"k":"scene.afterTr","v":"scene=False imm=False afterImport=True"}
+{"k":"complete","v":true}
