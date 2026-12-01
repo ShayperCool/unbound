@@ -105,7 +105,10 @@ namespace UnityEngine.InputForUI
             public bool GetKeyDown(KeyCode key) => UnityEngine.Input.GetKeyDown(key);
             public bool GetButtonDown(string button) => UnityEngine.Input.GetButtonDown(button);
             public float GetAxisRaw(string axis) => UnityEngine.Input.GetAxisRaw(axis);
-            public PenData GetPenEvent(int index) => default; // no pen is read (see UnityEngine.Input.GetPenEvent)
+            public PenData GetPenEvent(int index) =>
+                Unbound.Runtime.Compat.LinuxPenMeasured && !UnityEngine.Input.CheckDisabled()
+                    ? UnityEngine.Input.GetPenEvent(index)
+                    : default;
             public PenData GetLastPenContactEvent() => UnityEngine.Input.LastPenContact;
             public Touch GetTouch(int index) => UnityEngine.Input.GetTouch(index);
             public bool GetMouseButton(int button) => UnityEngine.Input.GetMouseButton(button);
