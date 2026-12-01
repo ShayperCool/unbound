@@ -1,3 +1,5 @@
+using Unbound.Runtime;
+
 namespace UnityEngine
 {
     /// <summary>
@@ -6,12 +8,90 @@ namespace UnityEngine
     /// </summary>
     internal partial struct EventInterests
     {
-        public bool wantsMouseMove { get; set; }
-        public bool wantsMouseEnterLeaveWindow { get; set; }
-        public bool wantsLessLayoutEvents { get; set; }
+        bool m_WantsMouseMove;
+        bool m_WantsMouseEnterLeaveWindow;
+        bool m_WantsLessLayoutEvents;
 
+        public bool wantsMouseMove
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            readonly get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.EventInterests.wantsMouseMove");
+                    return default;
+                }
+                return m_WantsMouseMove;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.EventInterests.wantsMouseMove");
+                    return;
+                }
+                m_WantsMouseMove = value;
+            }
+        }
+
+        public bool wantsMouseEnterLeaveWindow
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            readonly get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.EventInterests.wantsMouseEnterLeaveWindow");
+                    return default;
+                }
+                return m_WantsMouseEnterLeaveWindow;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.EventInterests.wantsMouseEnterLeaveWindow");
+                    return;
+                }
+                m_WantsMouseEnterLeaveWindow = value;
+            }
+        }
+
+        public bool wantsLessLayoutEvents
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            readonly get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.EventInterests.wantsLessLayoutEvents");
+                    return default;
+                }
+                return m_WantsLessLayoutEvents;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.EventInterests.wantsLessLayoutEvents");
+                    return;
+                }
+                m_WantsLessLayoutEvents = value;
+            }
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
         public bool WantsEvent(EventType type)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.EventInterests.WantsEvent");
+                return default;
+            }
             switch (type)
             {
                 case EventType.MouseMove:
@@ -24,8 +104,14 @@ namespace UnityEngine
             }
         }
 
+        [Unbound.ImplementedIn("6000.0")]
         public bool WantsLayoutPass(EventType type)
         {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.EventInterests.WantsLayoutPass");
+                return default;
+            }
             if (!wantsLessLayoutEvents)
                 return true;
 

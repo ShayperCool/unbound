@@ -22,7 +22,13 @@ namespace UnityEngine
     {
         static int s_HotControl;
         static int s_KeyboardControl;
-        internal static bool textFieldInput { get; set; }
+        internal static bool textFieldInput
+        {
+            [global::Unbound.Stub]
+            get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.textFieldInput"); return false; }
+            [global::Unbound.Stub]
+            set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.textFieldInput"); }
+        }
         // One counter for every new control id of every GUI scope and for the permanent ids, as the
         // Editor's (tests/projects/imguicontrolids). Where it starts is not modelled: in the Editor its
         // other views take ids from it before a game's first OnGUI.
