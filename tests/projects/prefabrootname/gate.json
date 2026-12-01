@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/prefabrootname/run.py gate"
+  ],
+  "summary": "prefabrootname: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-scene/src/lib.rs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
+    "managed/UnityEngine/Editor/HierarchyPostprocessing.cs",
+    "managed/UnityEngine/Editor/PrefabAssets.cs",
+    "tests/projects/fileutildelete/Assets/Scenes/",
+    "tests/projects/fileutildelete/ProjectSettings/",
+    "tests/projects/scenesave/Packages/"
+  ]
+}
