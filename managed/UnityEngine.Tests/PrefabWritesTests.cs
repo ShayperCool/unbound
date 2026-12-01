@@ -2331,5 +2331,186 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(rectRoot, true);
             }
         }
+
+        /// <summary>R1 findings #1, #3, #5 regressions: ApplyReloadedFile copies non-Writable engine
+        /// components (AudioSource) via CopyFrom + enabled for both kept and newly added components,
+        /// preserves HideFlags and PostprocessAnswer, and preserves InstanceID when a child is
+        /// reparented from an earlier sibling A(0) to a later sibling B(1).</summary>
+        [Fact]
+        public void ApplyReloadedFileCopiesNonWritableComponentsAndPreservesReparentedChildIdentity()
+        {
+            var (depFile, depRoot) = Dependent(NewDependentFile("ReloadAudioReparent"), m_File, m_Asset, null, 7200);
+            Loaded(depFile);
+            long rootFid = PrefabAssets.IdOf(depFile, depRoot);
+            long trFid = PrefabAssets.IdOf(depFile, depRoot.transform);
+            long holderFid = PrefabAssets.IdOf(depFile, depRoot.GetComponent<PrefabTestHolder>());
+
+            // Add existing AudioSource (non-Writable engine component) and A(0)->MoveX, B(1) hierarchy.
+            AudioSource depAudio;
+            GameObject depA, depB, depMoveX;
+            using (ObjectRegistry.AsAssets())
+            {
+                depAudio = (AudioSource)ComponentFactory.Create(typeof(AudioSource), depRoot, deserializing: true);
+                depAudio.IsPersistentAsset = true;
+                depAudio.m_Pitch = 2.5f; // unsaved edit (disk value is 1.25f)
+                depAudio.m_Volume = 0.9f;
+                depAudio.m_Loop = false;
+                depAudio.m_Enabled = false;
+                depRoot.m_Components.Add(depAudio);
+
+                depA = new GameObject("A", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var trA = (Transform)ComponentFactory.Create(typeof(Transform), depA, deserializing: true);
+                trA.IsPersistentAsset = true;
+                depA.m_Transform = trA; depA.m_Components.Add(trA);
+                trA.SetParentRaw(depRoot.transform);
+
+                depMoveX = new GameObject("MoveX", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var trX = (Transform)ComponentFactory.Create(typeof(Transform), depMoveX, deserializing: true);
+                trX.IsPersistentAsset = true;
+                depMoveX.m_Transform = trX; depMoveX.m_Components.Add(trX);
+                trX.SetParentRaw(trA);
+
+                depB = new GameObject("B", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var trB = (Transform)ComponentFactory.Create(typeof(Transform), depB, deserializing: true);
+                trB.IsPersistentAsset = true;
+                depB.m_Transform = trB; depB.m_Components.Add(trB);
+                trB.SetParentRaw(depRoot.transform);
+            }
+            depFile.Objects[8001] = depAudio;
+            depFile.Objects[8002] = depA; depFile.Objects[8003] = depA.transform;
+            depFile.Objects[8004] = depMoveX; depFile.Objects[8005] = depMoveX.transform;
+            depFile.Objects[8006] = depB; depFile.Objects[8007] = depB.transform;
+            int audioId = depAudio.GetInstanceID();
+            int moveXId = depMoveX.GetInstanceID();
+
+            // Fresh expansion: AudioSource reverted (pitch=1.25, volume=0.4, loop=true, enabled=true),
+            // MoveX moved from A(0) -> B(1), plus a brand-new child Sfx with AudioSource (volume=0.25, pitch=1.5, loop=true)
+            // and a DontSaveInEditor child with PostprocessAnswer.
+            var fresh = new LoadedFile { Path = depFile.Path, Guid = depFile.Guid, PostprocessAnswer = "updated-post" };
+            GameObject fRoot;
+            using (ObjectRegistry.AsAssets())
+            {
+                fRoot = new GameObject("ReloadAudioReparent", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var fTr = (Transform)ComponentFactory.Create(typeof(Transform), fRoot, deserializing: true);
+                fTr.IsPersistentAsset = true; fRoot.m_Transform = fTr; fRoot.m_Components.Add(fTr);
+
+                var fHolder = (PrefabTestHolder)ComponentFactory.Create(typeof(PrefabTestHolder), fRoot, deserializing: true);
+                fHolder.IsPersistentAsset = true; fRoot.m_Components.Add(fHolder);
+
+                var fAudio = (AudioSource)ComponentFactory.Create(typeof(AudioSource), fRoot, deserializing: true);
+                fAudio.IsPersistentAsset = true;
+                fAudio.m_Pitch = 1.25f; fAudio.m_Volume = 0.4f; fAudio.m_Loop = true; fAudio.m_Enabled = true;
+                fRoot.m_Components.Add(fAudio);
+
+                var fA = new GameObject("A", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var fTrA = (Transform)ComponentFactory.Create(typeof(Transform), fA, deserializing: true);
+                fTrA.IsPersistentAsset = true; fA.m_Transform = fTrA; fA.m_Components.Add(fTrA);
+                fTrA.SetParentRaw(fTr);
+
+                var fB = new GameObject("B", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var fTrB = (Transform)ComponentFactory.Create(typeof(Transform), fB, deserializing: true);
+                fTrB.IsPersistentAsset = true; fB.m_Transform = fTrB; fB.m_Components.Add(fTrB);
+                fTrB.SetParentRaw(fTr);
+
+                var fMoveX = new GameObject("MoveX", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var fTrX = (Transform)ComponentFactory.Create(typeof(Transform), fMoveX, deserializing: true);
+                fTrX.IsPersistentAsset = true; fMoveX.m_Transform = fTrX; fMoveX.m_Components.Add(fTrX);
+                fTrX.SetParentRaw(fTrB);
+
+                var fSfx = new GameObject("Sfx", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                fSfx.SetHideFlagsQuietly(HideFlags.DontSaveInEditor);
+                var fTrSfx = (Transform)ComponentFactory.Create(typeof(Transform), fSfx, deserializing: true);
+                fTrSfx.IsPersistentAsset = true; fSfx.m_Transform = fTrSfx; fSfx.m_Components.Add(fTrSfx);
+                var fSfxAudio = (AudioSource)ComponentFactory.Create(typeof(AudioSource), fSfx, deserializing: true);
+                fSfxAudio.IsPersistentAsset = true;
+                fSfxAudio.m_Volume = 0.25f; fSfxAudio.m_Pitch = 1.5f; fSfxAudio.m_Loop = true;
+                fSfx.m_Components.Add(fSfxAudio);
+                fTrSfx.SetParentRaw(fTr);
+
+                fresh.MainObject = fRoot;
+                fresh.Roots.Add(fRoot);
+                fresh.Objects[rootFid] = fRoot;
+                fresh.Objects[trFid] = fTr;
+                fresh.Objects[holderFid] = fHolder;
+                fresh.Objects[8001] = fAudio;
+                fresh.Objects[8002] = fA; fresh.Objects[8003] = fTrA;
+                fresh.Objects[8004] = fMoveX; fresh.Objects[8005] = fTrX;
+                fresh.Objects[8006] = fB; fresh.Objects[8007] = fTrB;
+                fresh.Objects[8008] = fSfx; fresh.Objects[8009] = fTrSfx; fresh.Objects[8010] = fSfxAudio;
+            }
+
+            try
+            {
+                Assert.True(PrefabAssets.ApplyReloadedFile(depFile, fresh));
+            }
+            finally
+            {
+                Object.DestroyImmediate(fRoot, true);
+            }
+
+            // Kept AudioSource reverted all fields + enabled while preserving InstanceID.
+            Assert.Equal(audioId, depAudio.GetInstanceID());
+            Assert.Equal(1.25f, depAudio.pitch);
+            Assert.Equal(0.4f, depAudio.volume);
+            Assert.True(depAudio.loop);
+            Assert.True(depAudio.enabled);
+
+            // Newly propagated Sfx AudioSource retained all fields and HideFlags.DontSaveInEditor.
+            var sfxGo = depRoot.transform.Find("Sfx")?.gameObject;
+            Assert.NotNull(sfxGo);
+            Assert.Equal(HideFlags.DontSaveInEditor, sfxGo.hideFlags);
+            var sfxAud = sfxGo.GetComponent<AudioSource>();
+            Assert.NotNull(sfxAud);
+            Assert.Equal(0.25f, sfxAud.volume);
+            Assert.Equal(1.5f, sfxAud.pitch);
+            Assert.True(sfxAud.loop);
+            Assert.Equal("updated-post", depFile.PostprocessAnswer);
+
+            // Reparented MoveX moved from A(0) -> B(1) without destroying or changing InstanceID.
+            Assert.True(depMoveX != null);
+            Assert.Equal(moveXId, depMoveX.GetInstanceID());
+            Assert.Same(depB.transform, depMoveX.transform.parent);
+            Assert.Null(depA.transform.Find("MoveX"));
+        }
+
+        /// <summary>R1 finding #2 regression: SaveDirty re-checks EditorUtility.IsDirty per asset
+        /// inside the save loop, so an asset whose dirty flags are cleared by an earlier save in
+        /// the same SaveAssets() call is skipped without being rewritten.</summary>
+        [Fact]
+        public void SaveAssetsSkipsAssetClearedByEarlierSaveInSameCall()
+        {
+            var otherFile = NewDependentFile("Z_ClearedMidSave");
+            var otherRoot = new GameObject("Z_ClearedMidSave");
+            m_Made.Add(otherRoot);
+            otherRoot.m_IsPrefabAsset = true;
+            otherRoot.IsPersistentAsset = true;
+            otherRoot.transform.IsPersistentAsset = true;
+            otherFile.MainObject = otherRoot;
+            otherFile.Roots.Add(otherRoot);
+            otherFile.Objects[1] = otherRoot;
+            otherFile.Objects[2] = otherRoot.transform;
+            Loaded(otherFile);
+            string beforeOther = TextOf(otherFile);
+
+            var holder = m_Asset.GetComponent<PrefabTestHolder>();
+            holder.count = 61;
+            EditorUtility.SetDirty(holder);
+            EditorUtility.SetDirty(otherRoot);
+
+            // Base (Assets/A_...) or hook clears otherRoot when m_Asset's scene instance updates.
+            var inst = Instance();
+            PrefabUtility.PrefabInstanceUpdated onUpdated = _ => EditorUtility.ClearDirty(otherRoot);
+            PrefabUtility.prefabInstanceUpdated += onUpdated;
+            try
+            {
+                AssetDatabase.SaveAssets();
+            }
+            finally
+            {
+                PrefabUtility.prefabInstanceUpdated -= onUpdated;
+            }
+            Assert.Contains("count: 61", FileText());
+            Assert.Equal(beforeOther, TextOf(otherFile));
+        }
     }
 }

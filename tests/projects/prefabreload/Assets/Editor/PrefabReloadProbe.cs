@@ -37,11 +37,17 @@ public static class PrefabReloadProbe
 
         Directory.CreateDirectory("Assets/Probe");
 
-        // 1. Base prefab with BoxCollider and Sub child
+        // 1. Base prefab with BoxCollider, Sub child, and HolderA(MoveX)/HolderB for reparenting test
         var baseSrc = new GameObject("Base");
         baseSrc.AddComponent<BoxCollider>().size = new Vector3(1, 2, 3);
         var sub = new GameObject("Sub");
         sub.transform.SetParent(baseSrc.transform, false);
+        var holderA = new GameObject("HolderA");
+        holderA.transform.SetParent(baseSrc.transform, false);
+        var moveX = new GameObject("MoveX");
+        moveX.transform.SetParent(holderA.transform, false);
+        var holderB = new GameObject("HolderB");
+        holderB.transform.SetParent(baseSrc.transform, false);
         PrefabUtility.SaveAsPrefabAsset(baseSrc, "Assets/Probe/Base.prefab");
         UnityEngine.Object.DestroyImmediate(baseSrc);
         var baseAsset = AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Probe/Base.prefab");
@@ -127,24 +133,28 @@ public static class PrefabReloadProbe
         var outerOwnChild = outerAsset.transform.Find("OwnChild").gameObject;
         int outerOwnChildId = outerOwnChild.GetInstanceID();
         var outerSubGo = outerNestedGo.transform.Find("Sub").gameObject;
+        var outerMoveXGo = outerNestedGo.transform.Find("HolderA/MoveX").gameObject;
+        int outerMoveXId = outerMoveXGo.GetInstanceID();
         int var1Id = var1Asset.GetInstanceID();
         int grandVarId = grandVarAsset.GetInstanceID();
         int outerRemId = outerRemAsset.GetInstanceID();
 
-        // Make unsaved edits on dependents
+        // Make unsaved edits on dependents (including stripped properties on Var1 that Base also changes)
         outerAsset.transform.localPosition = new Vector3(5, 0, 0);
         outerOwnChild.GetComponent<BoxCollider>().size = new Vector3(99, 99, 99);
         var unsavedRootComp = outerAsset.AddComponent<SphereCollider>();
         var unsavedNestedComp = outerNestedGo.AddComponent<SphereCollider>();
 
         var1Asset.transform.localPosition = new Vector3(6, 0, 0);
+        var1Asset.GetComponent<BoxCollider>().size = new Vector3(99, 2, 3);
         var var1UnsavedComp = var1Asset.AddComponent<SphereCollider>();
         grandVarAsset.transform.localPosition = new Vector3(7, 0, 0);
         outerRemAsset.transform.localPosition = new Vector3(8, 0, 0);
         topAsset.transform.localPosition = new Vector3(9, 0, 0);
 
-        // Save Base with new size.x = 77
+        // Save Base with new size.x = 77 and localPosition.x = 50
         baseAsset.GetComponent<BoxCollider>().size = new Vector3(77, 2, 3);
+        baseAsset.transform.localPosition = new Vector3(50, 0, 0);
         var savedBase = PrefabUtility.SavePrefabAsset(baseAsset);
         Write("base.saved", savedBase != null);
 
@@ -163,7 +173,7 @@ public static class PrefabReloadProbe
         var sceneV1Bc = sceneVar1.GetComponent<BoxCollider>();
         Write("scene.var1", $"posXY={sceneVar1.transform.localPosition.x},{sceneVar1.transform.localPosition.y} sizeX={sceneV1Bc.size.x} centerY={sceneV1Bc.center.y} sphere={sceneVar1.GetComponent<SphereCollider>() != null}");
 
-        // Verify Var1 & GrandVar
+        // Verify Var1 & GrandVar (Var1 root localPosition is overridden to 0 in Var1.prefab)
         var v1Bc = var1Asset.GetComponent<BoxCollider>();
         Write("var1.after", $"sameId={var1Asset.GetInstanceID() == var1Id} posX={var1Asset.transform.localPosition.x} sizeX={v1Bc.size.x} centerY={v1Bc.center.y} unsavedCompNull={var1UnsavedComp == null} dirty={EditorUtility.IsDirty(var1Asset)}");
         var gvBc = grandVarAsset.GetComponent<BoxCollider>();
@@ -192,16 +202,21 @@ public static class PrefabReloadProbe
         bool var1Disk = File.ReadAllText("Assets/Probe/Var1.prefab").Contains("value: 15");
         Write("resave.afterReload", $"outer={outerDisk} outerRem={outerRemDisk} var1={var1Resaved},{var1Disk} dirty={EditorUtility.IsDirty(outerAsset.transform)},{EditorUtility.IsDirty(outerRemAsset.transform)}");
 
-        // Structural change in Base: remove Sub and add Extra via LoadPrefabContents -> SaveAsPrefabAsset
+        // Structural change in Base: remove Sub, add Extra, and reparent MoveX from HolderA(0) -> HolderB(1)
         var baseContents = PrefabUtility.LoadPrefabContents("Assets/Probe/Base.prefab");
         UnityEngine.Object.DestroyImmediate(baseContents.transform.Find("Sub").gameObject);
         var extra = new GameObject("Extra");
         extra.transform.SetParent(baseContents.transform, false);
+        var moveXContents = baseContents.transform.Find("HolderA/MoveX");
+        var holderBContents = baseContents.transform.Find("HolderB");
+        moveXContents.SetParent(holderBContents, false);
         PrefabUtility.SaveAsPrefabAsset(baseContents, "Assets/Probe/Base.prefab");
         PrefabUtility.UnloadPrefabContents(baseContents);
         var outerNestedAfter = outerAsset.transform.GetChild(0);
         var sceneNestedAfter = sceneOuter.transform.GetChild(0);
+        var movedOuterX = outerNestedAfter.Find("HolderB/MoveX");
         Write("base.structure", $"outerSubNull={outerSubGo == null} outerHasSub={outerNestedAfter.Find("Sub") != null} outerHasExtra={outerNestedAfter.Find("Extra") != null} var1HasSub={var1Asset.transform.Find("Sub") != null} var1HasExtra={var1Asset.transform.Find("Extra") != null} grandVarHasExtra={grandVarAsset.transform.Find("Extra") != null} sceneHasSub={sceneNestedAfter.Find("Sub") != null} sceneHasExtra={sceneNestedAfter.Find("Extra") != null}");
+        Write("base.reparent", $"outerMoveXAlive={outerMoveXGo != null} underB={movedOuterX != null} underA={outerNestedAfter.Find("HolderA/MoveX") != null} sameId={movedOuterX != null && movedOuterX.gameObject.GetInstanceID() == outerMoveXId}");
 
         writer.WriteLine("{\"k\":\"complete\",\"v\":true}");
         writer.Flush();

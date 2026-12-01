@@ -10,4 +10,5 @@
 {"k":"diamond.after","v":"posX=0 left=77,2 right=77,3 dirty=False"}
 {"k":"resave.afterReload","v":"outer=True outerRem=True var1=True,True dirty=False,False"}
 {"k":"base.structure","v":"outerSubNull=True outerHasSub=False outerHasExtra=True var1HasSub=False var1HasExtra=True grandVarHasExtra=True sceneHasSub=False sceneHasExtra=True"}
+{"k":"base.reparent","v":"outerMoveXAlive=True underB=True underA=False sameId=True"}
 {"k":"complete","v":true}

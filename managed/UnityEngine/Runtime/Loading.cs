@@ -2448,7 +2448,7 @@ namespace Unbound.Runtime
                 {
                     var key = (file.Guid, id);
                     s_Objects.Remove(key);
-                    if (s_AssetIds.Remove(key, out int instanceId)) s_IdLocations.Remove(instanceId);
+                    if (!s_ReadingAgain && s_AssetIds.Remove(key, out int instanceId)) s_IdLocations.Remove(instanceId);
                 }
             foreach (var pair in file.Objects) RegisterObject(file.Guid, pair.Key, pair.Value);
         }
