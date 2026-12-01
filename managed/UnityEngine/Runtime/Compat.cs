@@ -1627,6 +1627,18 @@ namespace Unbound.Runtime
         /// release whose types are not measured: every keyword is then user-defined.</summary>
         internal static string[] ImplicitShaderKeywords => ShaderKeywordsMeasured ? s_ImplicitShaderKeywords6000_0_71f1 : null;
 
+        /// <summary><c>UnityEditor.Utils</c> (<c>Program</c>, <c>ProcessOutputStreamReader</c>,
+        /// <c>Paths</c> validation/temp/relative helpers), <c>EditorUtility</c> (dialog opt-out,
+        /// <c>DisplayDialogComplex</c> validation and cancel-alt selection, <c>IsHiddenInInspector</c>,
+        /// <c>Internal_CreateGameObjectWithHideFlags</c>, <c>NaturalCompareObjectNames</c>,
+        /// <c>IsAutoRefreshEnabled</c>, <c>activePlayModeTint</c>, obsolete asset/prefab wrappers,
+        /// internal <c>DisplayCustomMenu*</c> overloads), <c>SceneView.GetDefaultParentObjectIfSet</c>,
+        /// and <c>GameObjectUtility</c> (<c>DisplayUpdateChildrenDialogIfNeeded</c>,
+        /// <c>SetDefaultParentForNewObject</c>) measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/editorutilsprogram</c>). Other release families keep reporting
+        /// <c>Stubs.NotImplemented</c> on the new members and retain prior unmeasured defaults.</summary>
+        internal static bool EditorUtilsProgramMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

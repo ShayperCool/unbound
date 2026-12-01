@@ -58,6 +58,45 @@ namespace UnityEditor
         internal static bool HasChildren(IEnumerable<GameObject> gameObjects) =>
             gameObjects.Any(go => go.transform.childCount > 0);
 
+        internal enum ShouldIncludeChildren
+        {
+            HasNoChildren = -1,
+            IncludeChildren = 0,
+            DontIncludeChildren = 1,
+            Cancel = 2,
+        }
+
+        internal static ShouldIncludeChildren DisplayUpdateChildrenDialogIfNeeded(IEnumerable<GameObject> gameObjects,
+            string title, string message)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GameObjectUtility.DisplayUpdateChildrenDialogIfNeeded");
+                return default;
+            }
+            if (!HasChildren(gameObjects))
+                return ShouldIncludeChildren.HasNoChildren;
+
+            return (ShouldIncludeChildren)EditorUtility.DisplayDialogComplex(
+                title, message, L10n.Tr("Yes, change children"), L10n.Tr("No, this object only"), L10n.Tr("Cancel"));
+        }
+
+        internal static void SetDefaultParentForNewObject(GameObject gameObject, Transform parent = null, bool align = false)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GameObjectUtility.SetDefaultParentForNewObject");
+                return;
+            }
+            if (parent == null && (parent = SceneView.GetDefaultParentObjectIfSet()) == null)
+                return;
+
+            if (align)
+                SetParentAndAlign(gameObject, parent?.gameObject);
+            else
+                gameObject.transform.SetParent(parent);
+        }
+
         /// <summary>Sets <paramref name="parent"/> as the parent of <paramref name="child"/>, resets
         /// local transform (or RectTransform anchoredPosition/z) and copies the parent's layer
         /// recursively (matches Unity's Editor/Mono/GameObjectUtility.bindings.cs and the Unity

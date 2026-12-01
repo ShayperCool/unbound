@@ -63,6 +63,26 @@ namespace UnityEngine
             return go;
         }
 
+        /// <summary>Creates a GameObject with <paramref name="flags"/> set and no Transform yet,
+        /// matching <c>EditorUtility.Internal_CreateGameObjectWithHideFlags</c> in Unity 6000.0.71f1
+        /// (<c>tests/projects/editorutilsprogram</c>).</summary>
+        internal static GameObject CreateBareWithHideFlags(string name, HideFlags flags)
+        {
+            var go = new GameObject(name, bare: true);
+            go.CheckMainThreadCreation("Internal_CreateGameObjectWithHideFlags");
+            go.hideFlags = flags;
+            if (Unbound.Runtime.ScriptedImports.Importing)
+            {
+                go.m_IsPrefabAsset = true;
+                return go;
+            }
+            go.m_Scene = SceneRegistry.DefaultCreationScene().Handle;
+            if (Compat.GameObjectComponentMemoryMeasured)
+                go.m_ProfilerComponentCapacity = 1;
+            SceneRegistry.AddRoot(go);
+            return go;
+        }
+
         static void Internal_Create(GameObject go, Type[] components, SceneData scene = null)
         {
             go.CheckMainThreadCreation("Internal_CreateGameObject");

@@ -51,5 +51,18 @@ namespace UnityEditor
         static bool IsDigit(char c) => c >= '0' && c <= '9';
 
         static char LowerAscii(char c) => c >= 'A' && c <= 'Z' ? (char)(c + ('a' - 'A')) : c;
+
+        /// <summary>Natural comparison of two Unity objects' names, matching Unity 6000.0.71f1
+        /// (<c>tests/projects/editorutilsprogram</c> <c>util.natObj.*</c>). Null/destroyed objects
+        /// are treated as having an empty name rather than crashing natively.</summary>
+        internal static int NaturalCompareObjectNames(UnityEngine.Object a, UnityEngine.Object b)
+        {
+            if (!Unbound.Runtime.Compat.EditorUtilsProgramMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorUtility.NaturalCompareObjectNames");
+                return default;
+            }
+            return NaturalCompare(a != null ? a.name : string.Empty, b != null ? b.name : string.Empty);
+        }
     }
 }

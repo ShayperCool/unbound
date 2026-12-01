@@ -43,6 +43,98 @@ namespace UnityEditor
             FinishCustomMenuRequest(member);
         }
 
+        internal static void DisplayCustomMenu(Rect position, string[] options, int[] selected,
+            SelectMenuItemFunction callback, object userData) =>
+            DisplayCustomMenu(position, options, selected, callback, userData, false);
+
+        internal static void DisplayCustomMenu(Rect position, string[] options, int[] selected,
+            SelectMenuItemFunction callback, object userData, bool showHotkey)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayCustomMenu");
+                return;
+            }
+            bool[] separator = new bool[options.Length];
+            DisplayCustomMenuWithSeparators(position, options, separator, selected, callback, userData, showHotkey);
+        }
+
+        internal static void DisplayCustomMenuWithSeparators(Rect position, string[] options, bool[] separator,
+            int[] selected, SelectMenuItemFunction callback, object userData) =>
+            DisplayCustomMenuWithSeparators(position, options, separator, selected, callback, userData, false);
+
+        internal static void DisplayCustomMenuWithSeparators(Rect position, string[] options, bool[] separator,
+            int[] selected, SelectMenuItemFunction callback, object userData, bool showHotkey)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayCustomMenuWithSeparators");
+                return;
+            }
+            bool[] enabled = new bool[options.Length];
+            Array.Fill(enabled, true);
+            DisplayCustomMenuWithSeparators(position, options, enabled, separator, selected, callback, userData, showHotkey, false, false);
+        }
+
+        internal static void DisplayCustomMenu(Rect position, string[] options, bool[] enabled,
+            int[] selected, SelectMenuItemFunction callback, object userData) =>
+            DisplayCustomMenu(position, options, enabled, selected, callback, userData, false);
+
+        internal static void DisplayCustomMenu(Rect position, string[] options, bool[] enabled,
+            int[] selected, SelectMenuItemFunction callback, object userData, bool showHotkey)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayCustomMenu");
+                return;
+            }
+            bool[] separator = new bool[options.Length];
+            DisplayCustomMenuWithSeparators(position, options, enabled, separator, selected, callback, userData, showHotkey);
+        }
+
+        internal static void DisplayCustomMenuWithSeparators(Rect position, string[] options, bool[] enabled,
+            bool[] separator, int[] selected, SelectMenuItemFunction callback, object userData, bool showHotkey)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayCustomMenuWithSeparators");
+                return;
+            }
+            DisplayCustomMenuWithSeparators(position, options, enabled, separator, selected, callback, userData, showHotkey, false, false);
+        }
+
+        internal static void DisplayCustomMenuWithSeparators(Rect position, string[] options, bool[] enabled,
+            bool[] separator, int[] selected, SelectMenuItemFunction callback, object userData,
+            bool showHotkey, bool allowDisplayNames, bool shouldDiscardMenuOnSecondClick = false)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayCustomMenuWithSeparators");
+                return;
+            }
+            DisplayCustomMenuWithSeparatorsWithScreenSpacePosition(position, options, enabled, separator, selected,
+                callback, userData, showHotkey, allowDisplayNames, shouldDiscardMenuOnSecondClick);
+        }
+
+        internal static void DisplayCustomMenuWithSeparatorsWithScreenSpacePosition(Rect position, string[] options,
+            bool[] enabled, bool[] separator, int[] selected, SelectMenuItemFunction callback, object userData,
+            bool showHotkey, bool allowDisplayNames, bool shouldDiscardMenuOnSecondClick)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.DisplayCustomMenuWithSeparatorsWithScreenSpacePosition");
+                return;
+            }
+            const string member = "UnityEditor.EditorUtility.DisplayCustomMenuWithSeparatorsWithScreenSpacePosition";
+            int count = options?.Length ?? 0;
+            if ((enabled?.Length ?? 0) < count || (separator?.Length ?? 0) < count)
+            {
+                Stubs.Ignored(member + " (option masks)", "requires option masks covering every label");
+                return;
+            }
+            FinishCustomMenuRequest(member);
+        }
+
         static void FinishCustomMenuRequest(string member)
         {
             if (!Compat.EditorCustomMenuCompletionMeasured)
