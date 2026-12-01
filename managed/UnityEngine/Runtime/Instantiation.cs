@@ -204,7 +204,7 @@ namespace Unbound.Runtime
                             if (targetScene != null)
                             {
                                 targetScene.Roots.Add(clone.RootGo);
-                                UnityEditor.EditorApplication.MarkHierarchyDirty();
+                                UnityEditor.EditorApplication.MarkHierarchyDirty(clone.RootGo);
                             }
                         }
                     }
@@ -246,8 +246,8 @@ namespace Unbound.Runtime
             root.m_Parent = parent;
             parent.m_Children.Add(root);
             root.RecordHierarchyParentChange(null, parent);
-            if (!root.m_GameObject.m_IsPrefabAsset && !parent.m_GameObject.m_IsPrefabAsset)
-                UnityEditor.EditorApplication.MarkHierarchyDirty();
+            if (!parent.m_GameObject.m_IsPrefabAsset && !SceneRegistry.IsDetached(parent.m_GameObject.m_Scene))
+                UnityEditor.EditorApplication.MarkHierarchyDirty(root.m_GameObject);
         }
 
         /// <summary>Wakes placed copies together: Awake and OnEnable go through the copies object by
@@ -619,7 +619,7 @@ namespace Unbound.Runtime
                 parent.m_Children.Remove(root.m_Transform);
                 root.m_Transform.m_Parent = null;
                 root.m_Transform.RecordHierarchyParentChange(parent, null, destroying: true);
-                UnityEditor.EditorApplication.MarkHierarchyDirty();
+                UnityEditor.EditorApplication.MarkHierarchyDirty(root);
                 // The notification can still see and move the removed wrappers. Each one has
                 // already lost its packed hierarchy, independently of the links it retains.
                 if (Compat.TransformHierarchyStorageMeasured)

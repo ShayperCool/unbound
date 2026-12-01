@@ -100,8 +100,11 @@ namespace UnityEngine
                 bool changed = !string.Equals(GetName(), value ?? "", StringComparison.Ordinal);
                 bool renamed = Compat.AssetEditsMeasured && IsNativeAsset && changed;
                 SetName(value ?? "");
-                if (changed && ((this is GameObject go && !go.m_IsPrefabAsset) || (this is Component c && c.m_GameObject != null && !c.m_GameObject.m_IsPrefabAsset)))
-                    UnityEditor.EditorApplication.MarkHierarchyDirty();
+                if (changed)
+                {
+                    if (this is GameObject go) UnityEditor.EditorApplication.MarkHierarchyDirty(go);
+                    else if (this is Component c) UnityEditor.EditorApplication.MarkHierarchyDirty(c.m_GameObject);
+                }
                 // A renamed asset is dirty (matches the Unity 6000.0.71f1 Editor, tests/projects/tmpatlas
                 // op.Rename, op.RenamedMaterial; a rename to the same name is unmeasured: left clean).
                 if (renamed) MarkAssetEdited();

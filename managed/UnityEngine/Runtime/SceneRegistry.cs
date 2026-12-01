@@ -368,6 +368,8 @@ namespace Unbound.Runtime
         /// one before any scene is loaded).</summary>
         internal static SceneData DefaultCreationScene() => CreationTarget ?? EnsureActive();
 
+        internal static bool IsDetached(SceneHandle handle) => s_Detached != null && handle == s_Detached.Handle;
+
         internal static void AddRoot(GameObject go)
         {
             // An object's own scene stays authoritative; only one without a scene gets the default.
@@ -376,16 +378,15 @@ namespace Unbound.Runtime
             if (!scene.Roots.Contains(go))
             {
                 scene.Roots.Add(go);
-                if (scene != s_Detached && !go.m_IsPrefabAsset)
-                    UnityEditor.EditorApplication.MarkHierarchyDirty();
+                UnityEditor.EditorApplication.MarkHierarchyDirty(go);
             }
         }
 
         internal static void RemoveRoot(GameObject go)
         {
             var scene = Holder(go.m_Scene);
-            if (scene?.Roots.Remove(go) == true && scene != s_Detached && !go.m_IsPrefabAsset)
-                UnityEditor.EditorApplication.MarkHierarchyDirty();
+            if (scene?.Roots.Remove(go) == true)
+                UnityEditor.EditorApplication.MarkHierarchyDirty(go);
         }
 
         internal static void MoveToScene(GameObject go, SceneData scene)

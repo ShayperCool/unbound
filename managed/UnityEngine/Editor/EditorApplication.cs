@@ -214,7 +214,11 @@ namespace UnityEditor
 
         static bool s_HierarchyDirty;
 
-        internal static void MarkHierarchyDirty() => s_HierarchyDirty = true;
+        internal static void MarkHierarchyDirty(GameObject go)
+        {
+            if (go != null && !go.m_IsPrefabAsset && !SceneRegistry.IsDetached(go.m_Scene))
+                s_HierarchyDirty = true;
+        }
 
         internal static bool ConsumeHierarchyDirty()
         {
