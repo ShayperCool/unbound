@@ -269,21 +269,14 @@ namespace UnityEditor
                 Internal_SetCurrentCamera(camera);
         }
 
-        /// <summary>Begins 2D GUI among handles: validates Event.current when Camera.current is set
-        /// and restores 2D pixel GL matrices so immediate drawing after <see cref="SetCamera(Camera)"/>
-        /// leaves 3D camera space (EndGUI restores the 3D handle camera matrices).</summary>
+        /// <summary>Begins 2D GUI among handles: validates Event.current when Camera.current is set.
+        /// 2D GUI GL clip reapply is not yet measured and reports ignored on Repaint.</summary>
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
         public static void BeginGUI()
         {
             if (!MathMeasured("UnityEditor.Handles.BeginGUI")) return;
             if (Camera.current && Event.current.type == EventType.Repaint && Compat.EditorHandlesVisualMeasured && Native.IsReady)
-            {
-                int w = RenderTexture.active != null ? RenderTexture.active.width : Screen.width;
-                int h = RenderTexture.active != null ? RenderTexture.active.height : Screen.height;
-                GL.Viewport(new Rect(0f, 0f, w, h));
-                GL.LoadPixelMatrix(0f, w, h, 0f);
-                GL.modelview = Matrix4x4.identity;
-            }
+                Stubs.Ignored("Handles.BeginGUI", "2D GUI GL clip reapply is not measured yet");
         }
 
         [Obsolete("Please use BeginGUI() with GUILayout.BeginArea(position) / GUILayout.EndArea()")]
