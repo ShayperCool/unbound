@@ -234,7 +234,7 @@ namespace UnityEngine
             return c != 0 ? c : a.Order.CompareTo(b.Order);
         };
 
-        static bool Touches(Bounds a, Bounds b) =>
+        internal static bool Touches(Bounds a, Bounds b) =>
             a.min.x <= b.max.x && a.max.x >= b.min.x && a.min.y <= b.max.y && a.max.y >= b.min.y && a.min.z <= b.max.z && a.max.z >= b.min.z;
 
         /// <summary>The share of <paramref name="bounds"/> inside <paramref name="box"/> (a flat

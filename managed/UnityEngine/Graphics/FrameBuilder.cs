@@ -1397,6 +1397,7 @@ namespace Unbound.Runtime
         {
             s_RendererLights.Clear();
             s_QueuedLights.Clear();
+            bool measuredIndices = Compat.CullingIndexListsMeasured;
             foreach (int i in order)
             {
                 ref var item = ref CollectionsMarshal.AsSpan(items)[i];
@@ -1409,7 +1410,8 @@ namespace Unbound.Runtime
                     if (!s_RendererLights.TryGetValue(key, out var merged))
                     {
                         bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
-                        merged = OverOwnValues(PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight), item.Properties);
+                        int lightOffset = measuredIndices ? Culling.RendererLightOffset(data, r) : 0;
+                        merged = OverOwnValues(PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight, lightOffset), item.Properties);
                         if (block != null)
                             foreach (int id in s_PerObjectLightIds)
                                 if (block.m_Values.TryGetValue(id, out var value)) merged[id] = value;
@@ -1423,7 +1425,7 @@ namespace Unbound.Runtime
                     var key = (item.Properties, item.CullBounds);
                     if (!s_QueuedLights.TryGetValue(key, out var merged))
                     {
-                        merged = OverOwnValues(PerObjectLights(data, item.CullBounds, item.Layer, false, mainLight), item.Properties);
+                        merged = OverOwnValues(PerObjectLights(data, item.CullBounds, item.Layer, false, mainLight, 0), item.Properties);
                         s_QueuedLights[key] = merged;
                     }
                     item.Properties = merged;
@@ -1444,27 +1446,18 @@ namespace Unbound.Runtime
         /// <summary>The per-object lights (unity_LightData, unity_LightIndices) of a renderer or a
         /// Graphics.DrawMesh draw with these world bounds on <paramref name="layer"/>: the visible
         /// lights whose culling mask has the layer, that reach the bounds and that the index map
-        /// keeps, the most important first (<see cref="LightImportance"/>). unity_LightData.y
-        /// counts them all, unity_LightIndices holds the first 8 (measured: tests/projects/urp
-        /// light-order.jsonl, ten lights give 10); unity_LightData.z: whether the main light
-        /// lights it: there is one and its culling mask has the layer. A <paramref name="lightmapped"/> renderer (the list binds lightmaps) leaves
+        /// keeps, the most important first (<see cref="LightImportance"/>). unity_LightData.x holds
+        /// the renderer's offset into the culling's per-object light index buffer when measured
+        /// (tests/projects/cullindexlists), unity_LightData.y counts them all, unity_LightIndices
+        /// holds the first 8 (measured: tests/projects/urp light-order.jsonl, ten lights give 10);
+        /// unity_LightData.z: whether the main light lights it: there is one and its culling mask
+        /// has the layer. A <paramref name="lightmapped"/> renderer (the list binds lightmaps) leaves
         /// out the lights <see cref="InLightmap"/> (the main light too).</summary>
         static readonly List<LightImportance.Candidate> s_LightCandidates = new List<LightImportance.Candidate>();
 
-        internal static Dictionary<int, object> PerObjectLights(CullingData data, Bounds bounds, int layer, bool lightmapped, int mainLight)
+        internal static void CollectLightCandidates(CullingData data, Bounds bounds, int layer, bool lightmapped, List<LightImportance.Candidate> candidates)
         {
-            var candidates = s_LightCandidates;
             candidates.Clear();
-            var map = data.LightIndexMap;
-            // The main light lights the object unless there is none, its culling mask leaves out
-            // the layer (tests/projects/urp light-order.jsonl) or, the object lightmapped, the
-            // lightmap holds its light.
-            float mainLit = 0f;
-            if (mainLight >= 0 && mainLight < data.Lights.Length)
-            {
-                var main = data.Lights[mainLight].light;
-                if (main != null && (main.cullingMask & (1 << layer)) != 0 && !(lightmapped && InLightmap(main))) mainLit = 1f;
-            }
             var center = bounds.center;
             for (int i = 0; i < data.Lights.Length; i++)
             {
@@ -1479,18 +1472,38 @@ namespace Unbound.Runtime
                 candidates.Add(new LightImportance.Candidate(i, LightImportance.Of(l, light.lightType, position, light.range, center), candidates.Count));
             }
             LightImportance.Sort(candidates);
+        }
+
+        internal static Dictionary<int, object> PerObjectLights(CullingData data, Bounds bounds, int layer, bool lightmapped, int mainLight, int lightOffset = 0)
+        {
+            var candidates = s_LightCandidates;
+            CollectLightCandidates(data, bounds, layer, lightmapped, candidates);
+            // The main light lights the object unless there is none, its culling mask leaves out
+            // the layer (tests/projects/urp light-order.jsonl) or, the object lightmapped, the
+            // lightmap holds its light. With the default DrawingSettings.mainLightIndex (-1),
+            // Unity 6000.0.71f1 still checks the first directional light (tests/projects/cullindexlists
+            // single.drawDefaultMain, maskAndShadow.draw, dirMasked.defaultMain).
+            int resolvedMain = mainLight;
+            if (resolvedMain < 0 && Compat.CullingIndexListsMeasured && data.Lights.Length > 0 && data.Lights[0].lightType == LightType.Directional)
+                resolvedMain = 0;
+            float mainLit = 0f;
+            if (resolvedMain >= 0 && resolvedMain < data.Lights.Length)
+            {
+                var main = data.Lights[resolvedMain].light;
+                if (main != null && (main.cullingMask & (1 << layer)) != 0 && !(lightmapped && InLightmap(main))) mainLit = 1f;
+            }
             Span<float> indices = stackalloc float[MaxPerObjectLights];
             int count = 0;
             foreach (var candidate in candidates)
             {
                 // The index map (the pipeline's) drops lights after the choice.
-                int index = map != null ? (candidate.Index < map.Length ? map[candidate.Index] : -1) : candidate.Index;
+                int index = data.MapLightIndex(candidate.Index);
                 if (index < 0) continue;
                 if (count < MaxPerObjectLights) indices[count] = index;
                 count++;
             }
             var lights = DrawPropertyPool.Copy(null);
-            lights[s_LightDataId] = new Vector4(0f, count, mainLit, 0f);
+            lights[s_LightDataId] = new Vector4(lightOffset, count, mainLit, 0f);
             lights[s_LightIndicesId] = new[] { new Vector4(indices[0], indices[1], indices[2], indices[3]), new Vector4(indices[4], indices[5], indices[6], indices[7]) };
             return lights;
         }

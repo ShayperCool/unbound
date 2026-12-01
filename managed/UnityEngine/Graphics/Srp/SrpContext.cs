@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using Unity.Collections;
 
@@ -165,20 +166,68 @@ namespace UnityEngine.Rendering
         public NativeArray<VisibleLight> visibleOffscreenVertexLights => Lists?.OffscreenVertexLights ?? default;
         public NativeArray<VisibleReflectionProbe> visibleReflectionProbes => Lists?.Probes ?? default;
 
-        public int lightIndexCount { get { ThrowIfInvalid(); Unbound.Runtime.Stubs.Ignored("CullingResults.lightIndexCount", "is not honoured yet: per-object light and reflection probe index lists are not built"); return 0; } }
-        public int reflectionProbeIndexCount { get { ThrowIfInvalid(); Unbound.Runtime.Stubs.Ignored("CullingResults.reflectionProbeIndexCount", "is not honoured yet: per-object light and reflection probe index lists are not built"); return 0; } }
-        public int lightAndReflectionProbeIndexCount { get { ThrowIfInvalid(); Unbound.Runtime.Stubs.Ignored("CullingResults.lightAndReflectionProbeIndexCount", "is not honoured yet: per-object light and reflection probe index lists are not built"); return 0; } }
+        public int lightIndexCount
+        {
+            get
+            {
+                ThrowIfInvalid();
+                if (!Compat.CullingIndexListsMeasured)
+                {
+                    Unbound.Runtime.Stubs.Ignored("CullingResults.lightIndexCount", "is not honoured yet: per-object light and reflection probe index lists are not built");
+                    return 0;
+                }
+                return Culling.LightIndexCount(Data);
+            }
+        }
+
+        public int reflectionProbeIndexCount
+        {
+            get
+            {
+                ThrowIfInvalid();
+                if (!Compat.CullingIndexListsMeasured)
+                {
+                    Unbound.Runtime.Stubs.Ignored("CullingResults.reflectionProbeIndexCount", "is not honoured yet: per-object light and reflection probe index lists are not built");
+                    return 0;
+                }
+                return Culling.ReflectionProbeIndexCount(Data);
+            }
+        }
+
+        public int lightAndReflectionProbeIndexCount
+        {
+            get
+            {
+                ThrowIfInvalid();
+                if (!Compat.CullingIndexListsMeasured)
+                {
+                    Unbound.Runtime.Stubs.Ignored("CullingResults.lightAndReflectionProbeIndexCount", "is not honoured yet: per-object light and reflection probe index lists are not built");
+                    return 0;
+                }
+                return Culling.LightAndReflectionProbeIndexCount(Data);
+            }
+        }
 
         public void FillLightAndReflectionProbeIndices(ComputeBuffer computeBuffer)
         {
             ThrowIfInvalid();
-            Unbound.Runtime.Stubs.Ignored("CullingResults.FillLightAndReflectionProbeIndices", "is not honoured yet: per-object light and reflection probe index lists are not built");
+            if (!Compat.CullingIndexListsMeasured)
+            {
+                Unbound.Runtime.Stubs.Ignored("CullingResults.FillLightAndReflectionProbeIndices", "is not honoured yet: per-object light and reflection probe index lists are not built");
+                return;
+            }
+            Culling.FillIndices(Data, computeBuffer?.Storage);
         }
 
         public void FillLightAndReflectionProbeIndices(GraphicsBuffer buffer)
         {
             ThrowIfInvalid();
-            Unbound.Runtime.Stubs.Ignored("CullingResults.FillLightAndReflectionProbeIndices", "is not honoured yet: per-object light and reflection probe index lists are not built");
+            if (!Compat.CullingIndexListsMeasured)
+            {
+                Unbound.Runtime.Stubs.Ignored("CullingResults.FillLightAndReflectionProbeIndices", "is not honoured yet: per-object light and reflection probe index lists are not built");
+                return;
+            }
+            Culling.FillIndices(Data, buffer?.Storage);
         }
 
         public NativeArray<int> GetLightIndexMap(Allocator allocator)
@@ -187,15 +236,14 @@ namespace UnityEngine.Rendering
             var data = Data;
             int n = data?.Lights.Length ?? 0;
             var map = new NativeArray<int>(n, allocator);
-            for (int i = 0; i < n; i++) map[i] = data.LightIndexMap != null && i < data.LightIndexMap.Length ? data.LightIndexMap[i] : i;
+            for (int i = 0; i < n; i++) map[i] = data.GetLightIndexMapEntry(i);
             return map;
         }
 
         public void SetLightIndexMap(NativeArray<int> lightIndexMap)
         {
             ThrowIfInvalid();
-            var data = Data;
-            if (data != null) data.LightIndexMap = lightIndexMap.ToArray();
+            Data?.SetLightIndexMap(lightIndexMap);
         }
 
         public NativeArray<int> GetReflectionProbeIndexMap(Allocator allocator)
@@ -204,16 +252,16 @@ namespace UnityEngine.Rendering
             var data = Data;
             int n = data?.Probes.Length ?? 0;
             var map = new NativeArray<int>(n, allocator);
-            for (int i = 0; i < n; i++) map[i] = data.ProbeIndexMap != null && i < data.ProbeIndexMap.Length ? data.ProbeIndexMap[i] : i;
+            for (int i = 0; i < n; i++) map[i] = data.GetProbeIndexMapEntry(i);
             return map;
         }
 
         public void SetReflectionProbeIndexMap(NativeArray<int> lightIndexMap)
         {
             ThrowIfInvalid();
-            Unbound.Runtime.Stubs.Ignored("CullingResults.SetReflectionProbeIndexMap", "is stored but not honoured yet: per-object reflection probes do not follow it");
-            var data = Data;
-            if (data != null) data.ProbeIndexMap = lightIndexMap.ToArray();
+            if (!Compat.CullingIndexListsMeasured)
+                Unbound.Runtime.Stubs.Ignored("CullingResults.SetReflectionProbeIndexMap", "is stored but not honoured yet: per-object reflection probes do not follow it");
+            Data?.SetProbeIndexMap(lightIndexMap);
         }
 
         /// <summary>The world bounds of the visible light's shadow casters; false without any
@@ -1281,7 +1329,48 @@ namespace Unbound.Runtime
         internal NativeArray<VisibleLight> OffscreenVertexLights;
         internal NativeArray<VisibleReflectionProbe> Probes;
         internal int[] LightIndexMap;
+        internal int LightIndexMapCount;
+        internal bool HasLightIndexMap;
         internal int[] ProbeIndexMap;
+        internal int ProbeIndexMapCount;
+        internal bool HasProbeIndexMap;
+        /// <summary>Per-object light and reflection probe index lists built lazily on demand
+        /// (tests/projects/cullindexlists): all visible non-ShadowsOnly renderers' light indices
+        /// followed by their reflection probe indices, plus each renderer's starting light offset.</summary>
+        internal readonly List<int> LightIndices = new List<int>();
+        internal readonly List<int> ProbeIndices = new List<int>();
+        internal readonly Dictionary<Renderer, int> RendererLightOffsets = new Dictionary<Renderer, int>();
+        internal bool IndicesBuilt;
+
+        internal int GetLightIndexMapEntry(int i) => HasLightIndexMap && i < LightIndexMapCount ? LightIndexMap[i] : i;
+        internal int MapLightIndex(int i) => HasLightIndexMap ? (i < LightIndexMapCount ? LightIndexMap[i] : -1) : i;
+        internal int GetProbeIndexMapEntry(int i) => HasProbeIndexMap && i < ProbeIndexMapCount ? ProbeIndexMap[i] : i;
+        internal int MapProbeIndex(int i) => HasProbeIndexMap ? (i < ProbeIndexMapCount ? ProbeIndexMap[i] : -1) : i;
+
+        internal void SetLightIndexMap(NativeArray<int> map)
+        {
+            CopyIndexMap(ref LightIndexMap, ref LightIndexMapCount, map);
+            HasLightIndexMap = true;
+            IndicesBuilt = false;
+        }
+
+        internal void SetProbeIndexMap(NativeArray<int> map)
+        {
+            CopyIndexMap(ref ProbeIndexMap, ref ProbeIndexMapCount, map);
+            HasProbeIndexMap = true;
+            IndicesBuilt = false;
+        }
+
+        static void CopyIndexMap(ref int[] storage, ref int count, NativeArray<int> map)
+        {
+            int n = map.IsCreated ? map.Length : 0;
+            if (n > 0)
+            {
+                if (storage == null || storage.Length < n) storage = new int[n];
+                map.AsReadOnlySpan().CopyTo(storage);
+            }
+            count = n;
+        }
         /// <summary>The BatchRendererGroup callbacks' outputs for this culling.</summary>
         internal readonly List<Unbound.Runtime.BatchCulling.Output> Batches = new List<Unbound.Runtime.BatchCulling.Output>();
         /// <summary>Per visible light, the shadow renderer lists made without a split index so
@@ -1324,8 +1413,14 @@ namespace Unbound.Runtime
             Lights = default;
             OffscreenVertexLights = default;
             Probes = default;
-            LightIndexMap = null;
-            ProbeIndexMap = null;
+            HasLightIndexMap = false;
+            LightIndexMapCount = 0;
+            HasProbeIndexMap = false;
+            ProbeIndexMapCount = 0;
+            LightIndices.Clear();
+            ProbeIndices.Clear();
+            RendererLightOffsets.Clear();
+            IndicesBuilt = false;
             Unbound.Runtime.BatchCulling.Release(Batches);
         }
     }
@@ -1336,6 +1431,117 @@ namespace Unbound.Runtime
     {
         static readonly Dictionary<IntPtr, CullingData> s_Results = new Dictionary<IntPtr, CullingData>();
         static int s_Next;
+
+        static readonly List<LightImportance.Candidate> s_IndexCandidates = new List<LightImportance.Candidate>();
+        static int[] s_CombinedIndices = Array.Empty<int>();
+
+        /// <summary>Builds the per-object light and reflection probe index lists for all visible
+        /// non-ShadowsOnly renderers, matching Unity 6000.0.71f1 (tests/projects/cullindexlists):
+        /// per-object lights ranked by <see cref="LightImportance"/> and mapped through
+        /// <see cref="CullingData.MapLightIndex"/> (not capped at 8), and per-object reflection
+        /// probes in <see cref="CullingData.Probes"/> order filtered by
+        /// <see cref="Renderer.reflectionProbeUsage"/>, <see cref="Renderer.probeAnchor"/> (when
+        /// set, testing the anchor position instead of renderer bounds), and
+        /// <see cref="CullingData.MapProbeIndex"/>.</summary>
+        internal static void EnsurePerObjectIndices(CullingData data)
+        {
+            if (data == null || data.IndicesBuilt) return;
+            data.LightIndices.Clear();
+            data.ProbeIndices.Clear();
+            data.RendererLightOffsets.Clear();
+            var candidates = s_IndexCandidates;
+            int visibleCount = data.Visible.Count;
+            int probeCount = data.Probes.Length;
+            bool hasLights = data.Lights.Length > 0;
+            for (int rIdx = 0; rIdx < visibleCount; rIdx++)
+            {
+                var r = data.Visible[rIdx];
+                if (!r || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly) continue;
+                var bounds = r.bounds;
+                data.RendererLightOffsets[r] = data.LightIndices.Count;
+                if (hasLights)
+                {
+                    bool lightmapped = r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
+                    FrameBuilder.CollectLightCandidates(data, bounds, r.m_GameObject.m_Layer, lightmapped, candidates);
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        int mapped = data.MapLightIndex(candidates[i].Index);
+                        if (mapped >= 0) data.LightIndices.Add(mapped);
+                    }
+                }
+                if (probeCount > 0 && r.reflectionProbeUsage != ReflectionProbeUsage.Off)
+                {
+                    var probeBounds = r.probeAnchor is { } anchor && anchor
+                        ? new Bounds(anchor.position, Vector3.zero)
+                        : bounds;
+                    for (int i = 0; i < probeCount; i++)
+                    {
+                        int mapped = data.MapProbeIndex(i);
+                        if (mapped < 0) continue;
+                        if (ReflectionProbe.Touches(data.Probes[i].bounds, probeBounds))
+                            data.ProbeIndices.Add(mapped);
+                    }
+                }
+            }
+            candidates.Clear();
+            data.IndicesBuilt = true;
+        }
+
+        internal static int LightIndexCount(CullingData data)
+        {
+            if (data == null) return 0;
+            EnsurePerObjectIndices(data);
+            return data.LightIndices.Count;
+        }
+
+        internal static int ReflectionProbeIndexCount(CullingData data)
+        {
+            if (data == null) return 0;
+            EnsurePerObjectIndices(data);
+            return data.ProbeIndices.Count;
+        }
+
+        internal static int LightAndReflectionProbeIndexCount(CullingData data)
+        {
+            if (data == null) return 0;
+            EnsurePerObjectIndices(data);
+            return data.LightIndices.Count + data.ProbeIndices.Count;
+        }
+
+        internal static int RendererLightOffset(CullingData data, Renderer renderer)
+        {
+            if (data == null || renderer == null) return 0;
+            EnsurePerObjectIndices(data);
+            return data.RendererLightOffsets.TryGetValue(renderer, out int offset) ? offset : 0;
+        }
+
+        internal static void FillIndices(CullingData data, GpuBufferStorage storage)
+        {
+            int lightCount = 0, probeCount = 0;
+            if (data != null)
+            {
+                EnsurePerObjectIndices(data);
+                lightCount = data.LightIndices.Count;
+                probeCount = data.ProbeIndices.Count;
+            }
+            int total = lightCount + probeCount;
+            long requiredBytes = (long)total * sizeof(int);
+            long sizeBytes = storage != null && !storage.Released ? storage.Size : 0L;
+            if (storage == null || storage.Released || sizeBytes < requiredBytes)
+            {
+                UnityEngine.Debug.LogError(
+                    $"FillLightAndReflectionProbeIndices GraphicsBuffer size must be big enough to hold the full light and reflection probe index count. Size was: {sizeBytes} bytes, size required: {requiredBytes} bytes (light count: {lightCount}, probe count: {probeCount})");
+                return;
+            }
+            if (total == 0) return;
+            if (s_CombinedIndices.Length < total)
+                s_CombinedIndices = new int[Math.Max(total, s_CombinedIndices.Length * 2)];
+            if (lightCount > 0)
+                CollectionsMarshal.AsSpan(data.LightIndices).CopyTo(s_CombinedIndices.AsSpan(0, lightCount));
+            if (probeCount > 0)
+                CollectionsMarshal.AsSpan(data.ProbeIndices).CopyTo(s_CombinedIndices.AsSpan(lightCount, probeCount));
+            storage.Write(0, MemoryMarshal.AsBytes(s_CombinedIndices.AsSpan(0, total)));
+        }
 
         internal static CullingData Get(IntPtr id) => s_Results.TryGetValue(id, out var data) ? data : null;
 
