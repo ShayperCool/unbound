@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
 using Unbound.UIElements;
@@ -8,21 +9,125 @@ namespace UnityEditor
 {
     /// <summary>
     /// The Editor's view tree, as far as editor code reads it: each view's position in its parent,
-    /// and where it is on the screen. Unbound's Editor has one main window, the game window, with the
+    /// child hierarchy, size constraints, and where it is on the screen (Unity 6000.0
+    /// <c>Editor/Mono/View.cs</c>). Unbound's Editor has one main window, the game window, with the
     /// toolbar along its top (<see cref="Toolbar.get"/>, which inspector plugins use to find the
     /// main window).
     /// </summary>
     internal partial class View : ScriptableObject
     {
-        View m_Parent;
-        Rect m_Position = new Rect(0f, 0f, 100f, 100f);
+        [SerializeField] View[] m_Children = Array.Empty<View>();
+        [NonSerialized] View m_Parent;
+        [SerializeField] Rect m_Position = new Rect(0f, 0f, 100f, 100f);
+        [SerializeField] internal Vector2 m_MinSize;
+        [SerializeField] internal Vector2 m_MaxSize;
+
+        internal override void PrepareCreationCallbacks()
+        {
+            base.PrepareCreationCallbacks();
+            if (Compat.DefaultConstructorStateMeasured)
+                hideFlags = HideFlags.DontSave;
+        }
+
+        public virtual Vector2 minSize => m_MinSize;
+        public virtual Vector2 maxSize => m_MaxSize;
+
+        internal void SetMinMaxSizes(Vector2 min, Vector2 max)
+        {
+            if (m_MinSize == min && m_MaxSize == max)
+                return;
+            m_MinSize = min;
+            m_MaxSize = max;
+            if (m_Parent)
+                m_Parent.ChildrenMinMaxChanged();
+        }
+
+        [Unbound.EditorFaithful("Unity's base View.ChildrenMinMaxChanged is a virtual no-op overridden by container views")]
+        protected virtual void ChildrenMinMaxChanged() { }
 
         public View parent => m_Parent;
+
+        public View[] children => m_Children;
+
+        /// <summary>All descendants in bottom-first order, ending with this view.</summary>
+        public View[] allChildren
+        {
+            get
+            {
+                if (m_Children.Length == 0)
+                    return new[] { this };
+                var list = new List<View>();
+                CollectAllChildren(list);
+                return list.ToArray();
+            }
+        }
+
+        void CollectAllChildren(List<View> list)
+        {
+            foreach (var child in m_Children)
+                child.CollectAllChildren(list);
+            list.Add(this);
+        }
+
+        public int IndexOfChild(View child)
+        {
+            for (int i = 0; i < m_Children.Length; i++)
+            {
+                if (m_Children[i] == child)
+                    return i;
+            }
+            return -1;
+        }
+
+        public void AddChild(View child) => AddChild(child, m_Children.Length);
+
+        public virtual void AddChild(View child, int idx)
+        {
+            Array.Resize(ref m_Children, m_Children.Length + 1);
+            if (idx != m_Children.Length - 1)
+                Array.Copy(m_Children, idx, m_Children, idx + 1, m_Children.Length - idx - 1);
+            m_Children[idx] = child;
+            if (child.m_Parent)
+                child.m_Parent.RemoveChild(child);
+            child.m_Parent = this;
+            ChildrenMinMaxChanged();
+        }
+
+        public virtual void RemoveChild(View child)
+        {
+            int idx = Array.IndexOf(m_Children, child);
+            if (idx == -1)
+                Debug.LogError("Unable to remove child - it's not IN the view");
+            else
+                RemoveChild(idx);
+        }
+
+        public virtual void RemoveChild(int idx)
+        {
+            var child = m_Children[idx];
+            child.m_Parent = null;
+            Array.Copy(m_Children, idx + 1, m_Children, idx, m_Children.Length - idx - 1);
+            Array.Resize(ref m_Children, m_Children.Length - 1);
+            ChildrenMinMaxChanged();
+        }
+
+        protected virtual void OnDestroy()
+        {
+            foreach (var child in m_Children)
+                DestroyImmediate(child, true);
+        }
 
         public Rect position
         {
             get => m_Position;
-            set => m_Position = value;
+            set => SetPosition(value);
+        }
+
+        protected virtual void SetPosition(Rect newPos)
+        {
+            if (!IsValidViewRect(newPos))
+                throw new ArgumentException($"Invalid position: {newPos}");
+            m_Position = newPos;
         }
 
         /// <summary>The position within the top view.</summary>
@@ -39,16 +144,276 @@ namespace UnityEditor
         /// <summary>The position on the screen: the top view is the game window at the origin.</summary>
         public Rect screenPosition => windowPosition;
 
-        internal void AttachTo(View parent) => m_Parent = parent;
+        [Unbound.EditorFaithful("Unity 6000.0 View.OnFocus returns true")]
+        protected virtual bool OnFocus() => true;
+
+        internal static bool IsValidViewPosition(Vector2 p) => IsValidViewVector(p);
+        internal static bool IsValidViewSize(Vector2 s) => IsValidViewVector(s);
+        internal static bool IsValidViewRect(Rect r) => IsValidViewVector(r.position) && IsValidViewVector(r.size);
+
+        static bool IsValidViewVector(Vector2 v) =>
+            !float.IsNaN(v.x) && !float.IsNaN(v.y) && !float.IsInfinity(v.x) && !float.IsInfinity(v.y);
     }
 
     internal partial class GUIView : View
     {
+        protected EventInterests m_EventInterests;
+        int m_DepthBufferBits;
+        int m_AntiAliasing;
+        bool m_ResetPanelRenderingOnAssetChange;
+        bool m_AutoRepaintOnSceneChange;
+
+        public GUIView()
+        {
+            if (Compat.DefaultConstructorStateMeasured)
+            {
+                m_AntiAliasing = 1;
+                m_ResetPanelRenderingOnAssetChange = true;
+            }
+        }
+
+        public EventInterests eventInterests
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.eventInterests");
+                    return default;
+                }
+                return m_EventInterests;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.eventInterests");
+                    return;
+                }
+                m_EventInterests = value;
+            }
+        }
+
+        public bool wantsMouseMove
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.wantsMouseMove");
+                    return default;
+                }
+                return m_EventInterests.wantsMouseMove;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.wantsMouseMove");
+                    return;
+                }
+                m_EventInterests.wantsMouseMove = value;
+            }
+        }
+
+        public bool wantsMouseEnterLeaveWindow
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.wantsMouseEnterLeaveWindow");
+                    return default;
+                }
+                return m_EventInterests.wantsMouseEnterLeaveWindow;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.wantsMouseEnterLeaveWindow");
+                    return;
+                }
+                m_EventInterests.wantsMouseEnterLeaveWindow = value;
+            }
+        }
+
+        public bool autoRepaintOnSceneChange
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.autoRepaintOnSceneChange");
+                    return default;
+                }
+                return m_AutoRepaintOnSceneChange;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.autoRepaintOnSceneChange");
+                    return;
+                }
+                m_AutoRepaintOnSceneChange = value;
+            }
+        }
+
+        public int depthBufferBits
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.depthBufferBits");
+                    return default;
+                }
+                return m_DepthBufferBits;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.depthBufferBits");
+                    return;
+                }
+                m_DepthBufferBits = value;
+            }
+        }
+
+        public int antiAliasing
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.antiAliasing");
+                    return default;
+                }
+                return m_AntiAliasing;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.antiAliasing");
+                    return;
+                }
+                m_AntiAliasing = value;
+            }
+        }
+
+        [Obsolete("AA is not supported on GUIViews", false)]
+        public int antiAlias
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.antiAlias");
+                    return default;
+                }
+                return 1;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.antiAlias");
+                    return;
+                }
+                throw new NotSupportedException("AA is not supported on GUIViews");
+            }
+        }
+
+        public bool resetPanelRenderingOnAssetChange
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.resetPanelRenderingOnAssetChange");
+                    return default;
+                }
+                return m_ResetPanelRenderingOnAssetChange;
+            }
+            [Unbound.ImplementedIn("6000.0")]
+            set
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GUIView.resetPanelRenderingOnAssetChange");
+                    return;
+                }
+                m_ResetPanelRenderingOnAssetChange = value;
+            }
+        }
+
+        [global::Unbound.Stub]
+        protected virtual void OnEnable() => Stubs.NotImplemented("UnityEditor.GUIView.OnEnable");
+        [global::Unbound.Stub]
+        protected virtual void OnDisable() => Stubs.NotImplemented("UnityEditor.GUIView.OnDisable");
+        protected override void SetPosition(Rect newPos) => base.SetPosition(newPos);
+        protected override void OnDestroy() => base.OnDestroy();
     }
 
     internal partial class MainView : View
     {
+        internal const float kToolbarHeight = Toolbar.k_ToolbarHeight;
+        internal const float kStatusbarHeight = 20f;
+        static readonly Vector2 kMinSize = new Vector2(875f, 300f);
+        static readonly Vector2 kMaxSize = new Vector2(10000f, 10000f);
+
         static MainView s_Main;
+
+        [SerializeField] bool m_UseTopView;
+        [SerializeField] float m_TopViewHeight;
+        [SerializeField] bool m_UseBottomView;
+        [SerializeField] float m_BottomViewHeight;
+
+        public bool useTopView { get => m_UseTopView; set => m_UseTopView = value; }
+        public float topViewHeight { get => m_TopViewHeight; set => m_TopViewHeight = value; }
+        public bool useBottomView { get => m_UseBottomView; set => m_UseBottomView = value; }
+        public float bottomViewHeight { get => m_BottomViewHeight; set => m_BottomViewHeight = value; }
+
+        public MainView()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+                return;
+            topViewHeight = kToolbarHeight;
+            bottomViewHeight = kStatusbarHeight;
+            useTopView = useBottomView = true;
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        void OnEnable()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.MainView.OnEnable");
+                return;
+            }
+            SetMinMaxSizes(kMinSize, kMaxSize);
+        }
+        protected override void SetPosition(Rect newPos) => base.SetPosition(newPos);
+        protected override void OnDestroy() => base.OnDestroy();
+        protected override void ChildrenMinMaxChanged() => base.ChildrenMinMaxChanged();
 
         /// <summary>Creates the main window and its toolbar, the size of the game window.</summary>
         internal static void Open()
@@ -63,8 +428,8 @@ namespace UnityEditor
                 s_Main.hideFlags = toolbar.hideFlags = HideFlags.HideAndDontSave;
                 s_Main.IsPersistentAsset = toolbar.IsPersistentAsset = true;
                 s_Main.position = new Rect(0f, 0f, Screen.width, Screen.height);
-                toolbar.position = new Rect(0f, 0f, Screen.width, 36f);
-                toolbar.AttachTo(s_Main);
+                toolbar.position = new Rect(0f, 0f, Screen.width, kToolbarHeight);
+                s_Main.AddChild(toolbar);
                 Toolbar.get = toolbar;
             }
             Toolbar.get.CreateContents();
@@ -81,6 +446,7 @@ namespace UnityEditor
     /// </summary>
     internal partial class Toolbar : GUIView
     {
+        public const float k_ToolbarHeight = 36f;
         internal const string MainToolbarDocument = "UXML/Toolbars/MainToolbar.uxml";
         const string k_MainToolbarUSSClassName = "unity-editor-main-toolbar";
         const string k_RootName = "rootVisualContainer";
@@ -88,6 +454,35 @@ namespace UnityEditor
         public static Toolbar get;
 
         VisualElement m_Root;
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected override void OnEnable()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Toolbar.OnEnable");
+                return;
+            }
+            m_EventInterests.wantsLessLayoutEvents = true;
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected override void OnDisable()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Toolbar.OnDisable");
+                return;
+            }
+            m_Root?.RemoveFromHierarchy();
+        }
+
+        [Unbound.EditorFaithful("Unity 6000.0 Toolbar.OnFocus returns false")]
+        protected override bool OnFocus() => false;
+
+        public float CalcHeight() => k_ToolbarHeight;
+
+        public Rect GetToolbarPosition() => position;
 
         /// <summary>(Re)creates the toolbar's contents from the Editor's toolbar document.</summary>
         internal void CreateContents()

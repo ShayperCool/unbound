@@ -40,15 +40,6 @@ namespace UnityEngine
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.Event e) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Event.BindingsMarshaller.ConvertToNative"); return default; }
         }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial struct EventInterests
-    {
-        [global::Unbound.Stub] public bool WantsEvent(global::UnityEngine.EventType type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.EventInterests.WantsEvent"); return default; }
-        [global::Unbound.Stub] public bool WantsLayoutPass(global::UnityEngine.EventType type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.EventInterests.WantsLayoutPass"); return default; }
-        public bool wantsMouseMove { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.EventInterests.wantsMouseMove"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.EventInterests.wantsMouseMove"); } }
-        public bool wantsMouseEnterLeaveWindow { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.EventInterests.wantsMouseEnterLeaveWindow"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.EventInterests.wantsMouseEnterLeaveWindow"); } }
-        public bool wantsLessLayoutEvents { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.EventInterests.wantsLessLayoutEvents"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.EventInterests.wantsLessLayoutEvents"); } }
-    }
     unsafe partial class GUI
     {
         [global::Unbound.Stub] internal static global::UnityEngine.Rect s_ToolTipRect;
@@ -308,7 +299,6 @@ namespace UnityEngine
         [global::Unbound.Stub] internal static bool EndGUIFromException(global::System.Exception exception) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.EndGUIFromException"); return default; }
         [global::Unbound.Stub] internal static bool EndContainerGUIFromException(global::System.Exception exception) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.EndContainerGUIFromException"); return default; }
         internal static global::UnityEngine.Vector2 s_EditorScreenPointOffset { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.s_EditorScreenPointOffset"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.s_EditorScreenPointOffset"); } }
-        internal static bool textFieldInput { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.textFieldInput"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.textFieldInput"); } }
         internal static bool manualTex2SRGBEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.manualTex2SRGBEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUIUtility.manualTex2SRGBEnabled"); } }
     }
     unsafe partial class IMGUITextHandle

@@ -85,20 +85,6 @@
   },
   {
     "Release": "6000.0.71f1",
-    "Category": "attributes",
-    "Type": "UnityEditor.View",
-    "Message": "field m_Parent NonSerialized is False, Unity's is True",
-    "Reason": "Q410-Editor-serialized-payloads: UnityEditor.View needs its selected window/view/package/request payload integrated with existing property and lifetime state. Coordinate these field markers with the owning serialization schema and verify nondefault root/nested overwrite plus omitted-field and independent-copy controls."
-  },
-  {
-    "Release": "6000.0.71f1",
-    "Category": "attributes",
-    "Type": "UnityEditor.View",
-    "Message": "field m_Position attributes is [], Unity's is [UnityEngine.SerializeField:M:.ctor`0():System.Void(){}]",
-    "Reason": "Q410-Editor-serialized-payloads: UnityEditor.View needs its selected window/view/package/request payload integrated with existing property and lifetime state. Coordinate these field markers with the owning serialization schema and verify nondefault root/nested overwrite plus omitted-field and independent-copy controls."
-  },
-  {
-    "Release": "6000.0.71f1",
     "Category": "interfaces",
     "Type": "UnityEditor.ConsoleWindow",
     "Message": "type interfaces is , Unity's is UnityEditor.IHasCustomMenu",
