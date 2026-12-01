@@ -127,8 +127,8 @@ namespace UnityEngine
         }
 
         /// <summary>Whether any blend shape can deform this mesh at <paramref name="weights"/>
-        /// (a non-zero weight, or a multi-frame shape whose weights straddle 0 so even weight 0
-        /// interpolates between negative and positive frames).</summary>
+        /// (a non-zero weight, or a multi-frame shape starting below 0 so even weight 0 produces
+        /// a non-zero interpolation/extrapolation).</summary>
         internal bool HasActiveBlendShapes(IReadOnlyList<float> weights)
         {
             for (int i = 0; i < m_BlendShapes.Count; i++)
@@ -136,7 +136,7 @@ namespace UnityEngine
                 var frames = m_BlendShapes[i].Frames;
                 if (frames.Count == 0) continue;
                 if (i < weights.Count && weights[i] != 0f) return true;
-                if (frames.Count > 1 && frames[0].Weight < 0f && frames[frames.Count - 1].Weight > 0f) return true;
+                if (frames.Count > 1 && frames[0].Weight < 0f) return true;
             }
             return false;
         }
@@ -159,8 +159,8 @@ namespace UnityEngine
                 if (frames.Count == 0 || frames[0].Vertices.Length != vertices.Length) continue;
                 var first = frames[0];
                 var last = frames[frames.Count - 1];
-                bool straddlesZero = frames.Count > 1 && first.Weight < 0f && last.Weight > 0f;
-                if (w == 0f && !straddlesZero) continue;
+                bool multiFromNegative = frames.Count > 1 && first.Weight < 0f;
+                if (w == 0f && !multiFromNegative) continue;
                 if (frames.Count == 1 || w <= first.Weight)
                 {
                     if (first.Weight != 0f)

@@ -147,6 +147,38 @@ namespace UnityEngine.Tests
                     Object.DestroyImmediate(straddle);
                 }
 
+                // Multi-frame all-negative shape (-100 -> +1, -50 -> +2): continuous at w=0 without discontinuity.
+                var negMulti = new Mesh { name = "NegMultiUnit" };
+                negMulti.vertices = new[] { new Vector3(1f, 0f, 0f), Vector3.up, Vector3.forward };
+                negMulti.triangles = new[] { 0, 1, 2 };
+                negMulti.AddBlendShapeFrame("NegNeg", -100f, new[] { new Vector3(1f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
+                negMulti.AddBlendShapeFrame("NegNeg", -50f, new[] { new Vector3(2f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
+                smr.sharedMesh = negMulti;
+                try
+                {
+                    PlayerSettings.legacyClampBlendShapeWeights = false;
+                    smr.SetBlendShapeWeight(0, 0f);
+                    var bNegMulti0 = new Mesh();
+                    smr.BakeMesh(bNegMulti0);
+                    // t = (0 - (-100)) / (-50 - (-100)) = 2 -> 1 + 2*2 = 5.0
+                    Assert.True(Mathf.Abs(bNegMulti0.vertices[0].x - 5f) < 1e-4f);
+
+                    PlayerSettings.legacyClampBlendShapeWeights = true;
+                    smr.SetBlendShapeWeight(0, 0f);
+                    var bNegMultiClamp = new Mesh();
+                    smr.BakeMesh(bNegMultiClamp);
+                    // clamped t = min(2, 1) = 1 -> 1 + 1*2 = 3.0
+                    Assert.True(Mathf.Abs(bNegMultiClamp.vertices[0].x - 3f) < 1e-4f);
+
+                    Object.DestroyImmediate(bNegMulti0);
+                    Object.DestroyImmediate(bNegMultiClamp);
+                }
+                finally
+                {
+                    smr.sharedMesh = mesh;
+                    Object.DestroyImmediate(negMulti);
+                }
+
                 Object.DestroyImmediate(bNegOff);
                 Object.DestroyImmediate(bHighOff);
                 Object.DestroyImmediate(bNegOn);
