@@ -86,20 +86,23 @@ namespace UnityEditor
         {
             if (driver == null || !s_Drivers.Remove(driver) || s_Drivers.Count > 0) return;
             var transforms = new List<Transform>();
-            foreach (var r in s_Recorded)
+            using (PrefabRecordTiming.QuietScope.Begin())
             {
-                if (r.Target == null) continue;
-                if (r.IsObject)
+                foreach (var r in s_Recorded)
                 {
-                    WriteObject(r.Target, r.Path, r.ObjectValue);
+                    if (r.Target == null) continue;
+                    if (r.IsObject)
+                    {
+                        WriteObject(r.Target, r.Path, r.ObjectValue);
+                    }
+                    else if (r.Target is Transform t)
+                    {
+                        if (!transforms.Contains(t)) transforms.Add(t);
+                    }
+                    else Write(r.Target, r.Path, r.Value, r.IsText, r.Text);
                 }
-                else if (r.Target is Transform t)
-                {
-                    if (!transforms.Contains(t)) transforms.Add(t);
-                }
-                else Write(r.Target, r.Path, r.Value, r.IsText, r.Text);
+                foreach (var t in transforms) RestoreTransform(t);
             }
-            foreach (var t in transforms) RestoreTransform(t);
             s_Recorded.Clear();
         }
 

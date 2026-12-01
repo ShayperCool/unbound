@@ -145,19 +145,22 @@ namespace UnityEditor
                 if (!IsProjectSettings()) Undo.RecordApply(m_Targets, befores, ChangedPaths(), UndoName(befores));
                 if (Undo.postprocessModifications != null) Undo.QueueModifications(Modifications(changes));
             }
-            for (int i = 0; i < m_Targets.Length; i++)
+            using (Unbound.Runtime.PrefabRecordTiming.QuietScope.Begin())
             {
-                var target = m_Targets[i];
-                if (target == null) continue;
-                var tree = TypeTreeTargets.Of(target);
-                if (tree == null) SerializedTree.Apply(m_UnboundRoot, target, primary: i == 0);
-                else if (i == 0) TypeTreeSerialized.Apply(m_UnboundRoot, tree);
-                else
+                for (int i = 0; i < m_Targets.Length; i++)
                 {
-                    // Another target takes what changed, over its own data.
-                    var own = TypeTreeSerialized.BuildRoot(tree, target);
-                    SerializedTree.CopyChanged(m_UnboundRoot, own);
-                    TypeTreeSerialized.Apply(own, tree);
+                    var target = m_Targets[i];
+                    if (target == null) continue;
+                    var tree = TypeTreeTargets.Of(target);
+                    if (tree == null) SerializedTree.Apply(m_UnboundRoot, target, primary: i == 0);
+                    else if (i == 0) TypeTreeSerialized.Apply(m_UnboundRoot, tree);
+                    else
+                    {
+                        // Another target takes what changed, over its own data.
+                        var own = TypeTreeSerialized.BuildRoot(tree, target);
+                        SerializedTree.CopyChanged(m_UnboundRoot, own);
+                        TypeTreeSerialized.Apply(own, tree);
+                    }
                 }
             }
             SerializedTree.ClearDirty(m_UnboundRoot);

@@ -159,13 +159,21 @@ namespace UnityEngine
 
         internal override void SetLocalPosition(Vector3 value)
         {
+            bool rotOrScaleChanged = !m_LocalRotation.Equals(m_PoseAfterChange.Rotation)
+                || !m_LocalScale.Equals(m_PoseAfterChange.Scale);
+            if (value.Equals(GetLocalPosition()))
+            {
+                m_LocalPosition = value;
+                MarkChanged(layoutChanged: false, deferDirty: rotOrScaleChanged);
+                return;
+            }
             var reference = AnchorReference();
             var position = new Vector2(value.x - reference.x, value.y - reference.y);
             bool layoutChanged = !position.Equals(m_AnchoredPosition);
             bool zChanged = m_LocalPosition.z != value.z;
             m_AnchoredPosition = position;
             m_LocalPosition = value;
-            MarkChanged(layoutChanged, deferDirty: layoutChanged || zChanged);
+            MarkChanged(layoutChanged, deferDirty: layoutChanged || zChanged || rotOrScaleChanged);
         }
 
         public void ForceUpdateRectTransforms() => EnsureWorld();
