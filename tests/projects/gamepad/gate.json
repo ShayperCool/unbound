@@ -5,6 +5,7 @@
     "crates/unbound-runtime/src/config.rs",
     "managed/Unbound.Host/Game.cs",
     "managed/UnityEngine/Input/Gamepads.cs",
+    "managed/UnityEngine/Input/LegacyPen.cs",
     "managed/UnityEngine/Input/NativeInput.cs",
     "managed/UnityEngine/Core/Input.cs",
     "managed/UnityEngine/Runtime/Compat.cs"
