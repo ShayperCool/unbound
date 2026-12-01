@@ -160,6 +160,7 @@ namespace Unbound.Runtime
             // The Editor skips the cameras that render into textures.
             Register(typeof(PL.PreUpdate.SendMouseEvents), () => UnityEngine.SendMouseEvents.DoSendMouseEvents(1));
             Register(typeof(PL.PreUpdate.WindUpdate), SpeedTreeWindSystem.Update);
+            ClothWorld.EnsureRegistered();
             Register(typeof(PL.FixedUpdate.ScriptRunBehaviourFixedUpdate), Lifecycle.RunFixedUpdate);
             // Destroy requests present on entry finish at these three scripting points. Starts
             // precede delivery, while requests made by Starts, OnDestroy and coroutines wait for

@@ -106,6 +106,39 @@ Asserts s_asserts;
 nv::cloth::Factory* s_factory;
 nv::cloth::Solver* s_solver;
 
+// A cloth with its fabric and the phase types its configuration goes by.
+struct Cloth
+{
+	nv::cloth::Fabric* fabric = nullptr;
+	nv::cloth::Cloth* cloth = nullptr;
+	nv::cloth::Vector<int32_t>::Type phaseTypes;
+	int layer = 0;
+};
+
+int32_t s_layer_matrix[32] = {
+	-1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1,
+};
+
+bool inter_collision_filter( void* a, void* b )
+{
+	const Cloth* ca = static_cast<const Cloth*>( a );
+	const Cloth* cb = static_cast<const Cloth*>( b );
+	if ( ca == nullptr || cb == nullptr )
+	{
+		return false;
+	}
+	int la = ca->layer;
+	int lb = cb->layer;
+	if ( la < 0 || la >= 32 || lb < 0 || lb >= 32 )
+	{
+		return false;
+	}
+	return ( s_layer_matrix[la] & ( 1 << lb ) ) != 0;
+}
+
 bool library()
 {
 	if ( s_solver != nullptr )
@@ -119,16 +152,12 @@ bool library()
 		return false;
 	}
 	s_solver = s_factory->createSolver();
+	if ( s_solver != nullptr )
+	{
+		s_solver->setInterCollisionFilter( inter_collision_filter );
+	}
 	return s_solver != nullptr;
 }
-
-// A cloth with its fabric and the phase types its configuration goes by.
-struct Cloth
-{
-	nv::cloth::Fabric* fabric = nullptr;
-	nv::cloth::Cloth* cloth = nullptr;
-	nv::cloth::Vector<int32_t>::Type phaseTypes;
-};
 
 std::unordered_set<Cloth*> s_cloths;
 
@@ -214,6 +243,7 @@ UAC_API uint64_t uac_cloth_create( const float* particles, int count, const uint
 		delete c;
 		return 0;
 	}
+	c->cloth->setUserData( c );
 	s_solver->addCloth( c->cloth );
 	s_cloths.insert( c );
 	return static_cast<uint64_t>( reinterpret_cast<uintptr_t>( c ) );
@@ -495,13 +525,37 @@ UAC_API void uac_simulate( float dt )
 	s_solver->endSimulation();
 }
 
+UAC_API void uac_cloth_set_layer( uint64_t id, int layer )
+{
+	Cloth* c = cloth_of( id );
+	if ( c != nullptr )
+	{
+		c->layer = ( layer >= 0 && layer < 32 ) ? layer : 0;
+	}
+}
+
+UAC_API void uac_set_layer_collision_matrix( const int32_t* matrix )
+{
+	if ( matrix == nullptr )
+	{
+		return;
+	}
+	for ( int i = 0; i < 32; ++i )
+	{
+		s_layer_matrix[i] = matrix[i];
+	}
+}
+
 UAC_API void uac_inter_collision( float distance, float stiffness, int iterations )
 {
 	if ( library() )
 	{
-		s_solver->setInterCollisionDistance( distance );
-		s_solver->setInterCollisionStiffness( stiffness );
-		s_solver->setInterCollisionNbIterations( static_cast<uint32_t>( iterations ) );
+		float d = distance > 0.0f ? distance : 0.0f;
+		float s = stiffness > 0.0f ? ( stiffness > 1.0f ? 1.0f : stiffness ) : 0.0f;
+		uint32_t it = iterations > 0 ? static_cast<uint32_t>( iterations ) : 0u;
+		s_solver->setInterCollisionDistance( d );
+		s_solver->setInterCollisionStiffness( s );
+		s_solver->setInterCollisionNbIterations( it );
 	}
 }
 
