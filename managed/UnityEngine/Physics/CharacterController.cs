@@ -42,6 +42,15 @@ namespace UnityEngine
 
         public CharacterController() { }
 
+        internal override LowLevelPhysics.GeometryHolder BuildGeometryHolder()
+        {
+            // Measured in Unity 6000.0.71f1 (tests/projects/defaultcontrols geom.controller*):
+            // matches PhysX PxCapsuleController's kinematic actor scaled by k_ScaleCoeff (0.8).
+            Geometry(transform.localToWorldMatrix, out _, out float r, out float cylinder);
+            return LowLevelPhysics.GeometryHolder.Create(
+                new LowLevelPhysics.CapsuleGeometry(r * k_ScaleCoeff, Mathf.Max(5e-6f, cylinder * 0.5f * k_ScaleCoeff)));
+        }
+
         // ------------------------------------------------------------------ moving
 
         public CollisionFlags Move(Vector3 motion)

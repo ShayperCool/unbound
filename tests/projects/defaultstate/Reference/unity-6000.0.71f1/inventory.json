@@ -6020,6 +6020,48 @@
     },
     {
       "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.LowLevelPhysics.BoxGeometry"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.LowLevelPhysics.CapsuleGeometry"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.LowLevelPhysics.ConvexMeshGeometry"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.LowLevelPhysics.GeometryHolder"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.LowLevelPhysics.SphereGeometry"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.LowLevelPhysics.TerrainGeometry"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.LowLevelPhysics.TriangleMeshGeometry"
+    },
+    {
+      "category": "struct",
       "module": "UnityEngine.CoreModule",
       "status": "candidate",
       "type": "UnityEngine.MainThreadAwaitable"

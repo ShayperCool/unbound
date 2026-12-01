@@ -112,6 +112,24 @@ namespace UnityEngine
         /// bounds of a collider that is not in the world.</summary>
         internal virtual Bounds LocalBounds() => new Bounds(Vector3.zero, Vector3.zero);
 
+        /// <summary>World-scaled low-level geometry of an active, enabled collider; Invalid when
+        /// the collider has no active shape (disabled, inactive, WheelCollider, or unset asset).
+        /// Measured in Unity 6000.0.71f1 (<c>tests/projects/defaultcontrols</c> <c>geom.*</c>).</summary>
+        public LowLevelPhysics.GeometryHolder GeometryHolder
+        {
+            get
+            {
+                MainThreadCheck.Check("get_GeometryHolder");
+                if (!m_Active || !m_Enabled || m_Destroyed)
+                    return LowLevelPhysics.GeometryHolder.Invalid;
+                return BuildGeometryHolder();
+            }
+        }
+
+        public T GetGeometry<T>() where T : struct, LowLevelPhysics.IGeometry => GeometryHolder.As<T>();
+
+        internal virtual LowLevelPhysics.GeometryHolder BuildGeometryHolder() => LowLevelPhysics.GeometryHolder.Invalid;
+
         /// <summary>The shape must be rebuilt (a geometry or contact property changed).</summary>
         internal void ShapeChanged(bool geometryChanged = true)
         {
@@ -426,6 +444,16 @@ namespace UnityEngine
 
         internal override Bounds LocalBounds() => new Bounds(m_Center, m_Size);
 
+        internal override LowLevelPhysics.GeometryHolder BuildGeometryHolder()
+        {
+            var s = AxisScales(transform.localToWorldMatrix);
+            var half = new Vector3(
+                Mathf.Abs(m_Size.x) * s.x * 0.5f,
+                Mathf.Abs(m_Size.y) * s.y * 0.5f,
+                Mathf.Abs(m_Size.z) * s.z * 0.5f);
+            return LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.BoxGeometry(half));
+        }
+
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             ReadColliderData(body, resolver);
@@ -477,6 +505,13 @@ namespace UnityEngine
         }
 
         internal override Bounds LocalBounds() => new Bounds(m_Center, Vector3.one * (2f * Mathf.Abs(m_Radius)));
+
+        internal override LowLevelPhysics.GeometryHolder BuildGeometryHolder()
+        {
+            var s = AxisScales(transform.localToWorldMatrix);
+            float r = Mathf.Abs(m_Radius) * Mathf.Max(s.x, Mathf.Max(s.y, s.z));
+            return LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.SphereGeometry(r));
+        }
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -578,6 +613,17 @@ namespace UnityEngine
             return new Bounds(m_Center, size);
         }
 
+        internal override LowLevelPhysics.GeometryHolder BuildGeometryHolder()
+        {
+            // Measured in Unity 6000.0.71f1 (tests/projects/defaultcontrols geom.capsule*):
+            // radius uses max(sx, sz) and halfLength uses sy regardless of direction,
+            // with minimum halfLength 5e-6.
+            var s = AxisScales(transform.localToWorldMatrix);
+            float r = Mathf.Abs(m_Radius) * Mathf.Max(s.x, s.z);
+            float half = Mathf.Max(5e-6f, Mathf.Abs(m_Height) * s.y * 0.5f - r);
+            return LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.CapsuleGeometry(r, half));
+        }
+
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
             ReadColliderData(body, resolver);
@@ -619,6 +665,28 @@ namespace UnityEngine
         bool m_WarnedArticulation;
 
         public MeshCollider() { }
+
+        internal override LowLevelPhysics.GeometryHolder BuildGeometryHolder()
+        {
+            if (m_Mesh == null || m_Mesh.vertexCount == 0)
+                return LowLevelPhysics.GeometryHolder.Invalid;
+            if (!m_Convex && (attachedArticulationBody != null || attachedRigidbody is { isKinematic: false }))
+                return LowLevelPhysics.GeometryHolder.Invalid;
+            var s = transform.lossyScale;
+            if (m_Convex)
+            {
+                return LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.ConvexMeshGeometry
+                {
+                    Scale = s,
+                    ScaleAxisRotation = Quaternion.identity,
+                });
+            }
+            return LowLevelPhysics.GeometryHolder.Create(new LowLevelPhysics.TriangleMeshGeometry
+            {
+                Scale = s,
+                ScaleAxisRotation = Quaternion.identity,
+            });
+        }
 
         public Mesh sharedMesh
         {

@@ -1446,45 +1446,6 @@
       }
     },
     {
-      "key": "UnityEngine.BoxCollider/Property/UnityEngine.Collider/GeometryHolder",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Q411 typed collider geometry remains unimplemented. Correct factory and material state do not supply its dimensions and shape payload; returning only the fresh type enum would conceal the missing mechanism. Keep this exact discrepancy for typed geometry and assignment controls.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:3}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:0}"
-      }
-    },
-    {
-      "key": "UnityEngine.CapsuleCollider/Property/UnityEngine.Collider/GeometryHolder",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Q411 typed collider geometry remains unimplemented. Correct factory and material state do not supply its dimensions and shape payload; returning only the fresh type enum would conceal the missing mechanism. Keep this exact discrepancy for typed geometry and assignment controls.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:2}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:0}"
-      }
-    },
-    {
-      "key": "UnityEngine.CharacterController/Property/UnityEngine.Collider/GeometryHolder",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Q411 typed collider geometry remains unimplemented. Correct factory and material state do not supply its dimensions and shape payload; returning only the fresh type enum would conceal the missing mechanism. Keep this exact discrepancy for typed geometry and assignment controls.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:2}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:0}"
-      }
-    },
-    {
       "key": "UnityEngine.DistanceJoint2D/Property/UnityEngine.Joint2D/reactionForce",
       "module": "UnityEngine.Physics2DModule",
       "reason": "Q403 variable creation state: independent GPU Editor repeats differ in this value. The raw row remains visible; only the named numeric leaves are variable. Queue an initialized-context or relational control; this entry does not establish a default contract.",
@@ -1525,19 +1486,6 @@
       "actual": {
         "status": "value",
         "value": "UnityEngine.Bounds{center=UnityEngine.Vector3{x=0;y=0;z=0};extents=UnityEngine.Vector3{x=0.5;y=0.5;z=0.5};max=UnityEngine.Vector3{x=0.5;y=0.5;z=0.5};min=UnityEngine.Vector3{x=-0.5;y=-0.5;z=-0.5};size=UnityEngine.Vector3{x=1;y=1;z=1}}"
-      }
-    },
-    {
-      "key": "UnityEngine.MeshCollider/Property/UnityEngine.Collider/GeometryHolder",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Q411 typed collider geometry remains unimplemented. Correct factory and material state do not supply its dimensions and shape payload; returning only the fresh type enum would conceal the missing mechanism. Keep this exact discrepancy for typed geometry and assignment controls.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:-1}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:0}"
       }
     },
     {
@@ -1629,19 +1577,6 @@
       "actual": {
         "status": "value",
         "value": "false"
-      }
-    },
-    {
-      "key": "UnityEngine.TerrainCollider/Property/UnityEngine.Collider/GeometryHolder",
-      "module": "UnityEngine.TerrainPhysicsModule",
-      "reason": "Q403 UnityEngine.TerrainPhysicsModule default-state migration: queued value versus value row; measure and fix the module default or getter behavior before removing this exact entry.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:-1}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:0}"
       }
     },
     {
@@ -2872,19 +2807,6 @@
       "actual": {
         "status": "value",
         "value": "string:"
-      }
-    },
-    {
-      "key": "UnityEngine.WheelCollider/Property/UnityEngine.Collider/GeometryHolder",
-      "module": "UnityEngine.VehiclesModule",
-      "reason": "Q403 UnityEngine.VehiclesModule default-state migration: queued value versus value row; measure and fix the module default or getter behavior before removing this exact entry.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:-1}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.LowLevelPhysics.GeometryHolder{Type=enum:0}"
       }
     },
     {
