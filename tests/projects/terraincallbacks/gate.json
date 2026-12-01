@@ -1,0 +1,15 @@
+{
+  "commands": [
+    "python3 tests/projects/terraincallbacks/run.py gate"
+  ],
+  "summary": "terraincallbacks: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Terrain/TerrainCallbacks.cs",
+    "managed/UnityEngine/Terrain/TerrainData.cs",
+    "managed/UnityEngine/Terrain/Terrain.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}

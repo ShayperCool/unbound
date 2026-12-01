@@ -11,16 +11,6 @@ namespace UnityEngine
     {
         [global::Unbound.Stub] public static byte[] Serialize(global::UnityEngine.SpeedTreeWindConfig9 config) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.SpeedTreeWindConfig9.Serialize"); return global::System.Array.Empty<byte>(); }
     }
-    [global::Unbound.Stub]
-    public unsafe static partial class TerrainCallbacks
-    {
-        [global::Unbound.Stub] internal static void InvokeHeightmapChangedCallback(global::UnityEngine.TerrainData terrainData, global::UnityEngine.RectInt heightRegion, bool synched) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainCallbacks.InvokeHeightmapChangedCallback"); }
-        [global::Unbound.Stub] internal static void InvokeTextureChangedCallback(global::UnityEngine.TerrainData terrainData, string textureName, global::UnityEngine.RectInt texelRegion, bool synched) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainCallbacks.InvokeTextureChangedCallback"); }
-        public static event global::UnityEngine.TerrainCallbacks.HeightmapChangedCallback heightmapChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainCallbacks.heightmapChanged"); } [global::Unbound.Stub] remove { } }
-        public static event global::UnityEngine.TerrainCallbacks.TextureChangedCallback textureChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainCallbacks.textureChanged"); } [global::Unbound.Stub] remove { } }
-        public unsafe delegate void HeightmapChangedCallback(global::UnityEngine.Terrain terrain, global::UnityEngine.RectInt heightRegion, bool synched);
-        public unsafe delegate void TextureChangedCallback(global::UnityEngine.Terrain terrain, string textureName, global::UnityEngine.RectInt texelRegion, bool synched);
-    }
     unsafe partial class TerrainData
     {
         [global::Unbound.Stub] internal global::UnityEngine.RenderTexture GetHolesTexture() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainData.GetHolesTexture"); return default; }

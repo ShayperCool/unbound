@@ -47,6 +47,40 @@ namespace UnityEngine
         /// <summary>Bumped when the levels of detail follow the heights (all but SetHeightsDelayLOD).</summary>
         internal int m_LodVersion;
         int m_DelayingLod;
+        int m_DelayingHoles;
+        struct DirtyRect
+        {
+            public bool Has;
+            public int MinX, MinY, MaxX, MaxY;
+            public void Clear() => Has = false;
+            public void Add(RectInt region, int limit)
+            {
+                int x0 = Math.Max(0, region.xMin), y0 = Math.Max(0, region.yMin);
+                int x1 = Math.Min(limit, region.xMax), y1 = Math.Min(limit, region.yMax);
+                if (x1 <= x0 || y1 <= y0) return;
+                if (!Has) { Has = true; MinX = x0; MinY = y0; MaxX = x1; MaxY = y1; }
+                else
+                {
+                    if (x0 < MinX) MinX = x0;
+                    if (y0 < MinY) MinY = y0;
+                    if (x1 > MaxX) MaxX = x1;
+                    if (y1 > MaxY) MaxY = y1;
+                }
+            }
+            public RectInt Exact() => new RectInt(MinX, MinY, MaxX - MinX, MaxY - MinY);
+            public RectInt PatchAligned(int limit, bool includeBorderVertex)
+            {
+                const int cell = PatchHeights.Cells;
+                int px0 = (MinX / cell) * cell;
+                int py0 = (MinY / cell) * cell;
+                int px1 = Math.Min(limit, (((MaxX - 1) / cell) + 1) * cell + (includeBorderVertex ? 1 : 0));
+                int py1 = Math.Min(limit, (((MaxY - 1) / cell) + 1) * cell + (includeBorderVertex ? 1 : 0));
+                return new RectInt(px0, py0, Math.Max(0, px1 - px0), Math.Max(0, py1 - py0));
+            }
+        }
+        DirtyRect m_DirtyHeightmap;
+        DirtyRect m_DirtyHoles;
+        DirtyRect m_DirtyAlphamap;
         /// <summary>Bumped when the splat maps or layers change.</summary>
         internal int m_SplatVersion;
         /// <summary>Bumped when the trees or their prototypes change.</summary>
@@ -82,8 +116,12 @@ namespace UnityEngine
                 // API, OverrideMaximumHeightError / OverrideMinMaxPatchHeights).
                 ClearLodOverrides();
                 m_Solid = Filled((resolution - 1) * (resolution - 1));
+                m_DirtyHeightmap.Clear();
+                m_DirtyHoles.Clear();
                 this.size = size;
                 HeightsChanged();
+                TerrainCallbacks.InvokeHeightmapChangedCallback(this, new RectInt(0, 0, resolution, resolution), true);
+                TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, new RectInt(0, 0, resolution - 1, resolution - 1), true);
             }
         }
 
@@ -196,7 +234,12 @@ namespace UnityEngine
             for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++)
                     m_Heights[(yBase + y) * m_Resolution + xBase + x] = (ushort)Mathf.RoundToInt(Mathf.Clamp01(heights[y, x]) * MaxHeight);
-            HeightsChanged(m_DelayingLod == 0);
+            bool synched = m_DelayingLod == 0;
+            var region = new RectInt(xBase, yBase, width, height);
+            if (synched) m_DirtyHeightmap.Clear();
+            else m_DirtyHeightmap.Add(region, m_Resolution);
+            HeightsChanged(synched);
+            TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, synched);
         }
 
         /// <summary>SetHeights without working out the levels of detail again: the patches the
@@ -213,12 +256,27 @@ namespace UnityEngine
                 patches.Touch(this, xBase, yBase, xBase + heights.GetLength(1) - 1, yBase + heights.GetLength(0) - 1);
         }
 
-        public void SyncHeightmap() => HeightsChanged();
+        public void SyncHeightmap()
+        {
+            HeightsChanged();
+            if (!m_DirtyHeightmap.Has) return;
+            var region = m_DirtyHeightmap.PatchAligned(m_Resolution, true);
+            m_DirtyHeightmap.Clear();
+            TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, true);
+        }
 
-        public void DirtyHeightmapRegion(RectInt region, TerrainHeightmapSyncControl syncControl) => HeightsChanged();
+        public void DirtyHeightmapRegion(RectInt region, TerrainHeightmapSyncControl syncControl)
+        {
+            bool synched = syncControl == TerrainHeightmapSyncControl.HeightAndLod;
+            if (synched) m_DirtyHeightmap.Clear();
+            else m_DirtyHeightmap.Add(region, m_Resolution);
+            HeightsChanged(synched);
+            TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, synched);
+        }
 
         [global::System.@ObsoleteAttribute("Please use DirtyHeightmapRegion instead.", false)]
-        public void UpdateDirtyRegion(int x, int y, int width, int height, bool syncHeightmapTextureImmediately) => HeightsChanged();
+        public void UpdateDirtyRegion(int x, int y, int width, int height, bool syncHeightmapTextureImmediately) =>
+            DirtyHeightmapRegion(new RectInt(x, y, width, height), syncHeightmapTextureImmediately ? TerrainHeightmapSyncControl.HeightOnly : TerrainHeightmapSyncControl.None);
 
         /// <summary>The trees changed: the terrains redraw them, the colliders rebuild theirs.</summary>
         internal void TreesChanged()
@@ -428,10 +486,20 @@ namespace UnityEngine
             for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++)
                     m_Solid[(yBase + y) * n + xBase + x] = holes[y, x];
-            HeightsChanged();
+            bool synched = m_DelayingHoles == 0;
+            var region = new RectInt(xBase, yBase, width, height);
+            if (synched) m_DirtyHoles.Clear();
+            else m_DirtyHoles.Add(region, holesResolution);
+            HeightsChanged(synched);
+            TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, synched);
         }
 
-        public void SetHolesDelayLOD(int xBase, int yBase, bool[,] holes) => SetHoles(xBase, yBase, holes);
+        public void SetHolesDelayLOD(int xBase, int yBase, bool[,] holes)
+        {
+            m_DelayingHoles++;
+            try { SetHoles(xBase, yBase, holes); }
+            finally { m_DelayingHoles--; }
+        }
 
         public Texture holesTexture
         {
@@ -457,7 +525,9 @@ namespace UnityEngine
             set
             {
                 m_AlphamapResolution = Mathf.Clamp(Mathf.ClosestPowerOfTwo(value), k_MinimumAlphamapResolution, k_MaximumAlphamapResolution);
+                m_DirtyAlphamap.Clear();
                 ResetAlphamaps();
+                TerrainCallbacks.InvokeTextureChangedCallback(this, AlphamapTextureName, new RectInt(0, 0, m_AlphamapResolution, m_AlphamapResolution), true);
             }
         }
 
@@ -609,14 +679,67 @@ namespace UnityEngine
                 texture.SetPixels32(pixels);
                 texture.ApplyQuietly();
             }
+            m_DirtyAlphamap.Clear();
             m_SplatVersion++;
+            TerrainCallbacks.InvokeTextureChangedCallback(this, AlphamapTextureName, new RectInt(x, y, width, height), true);
         }
 
         public void SetBaseMapDirty() => m_SplatVersion++;
 
-        public void SyncTexture(string textureName) => m_SplatVersion++;
+        public void SyncTexture(string textureName)
+        {
+            if (!Compat.TerrainCallbacksMeasured)
+            {
+                m_SplatVersion++;
+                return;
+            }
+            if (textureName == AlphamapTextureName)
+            {
+                m_SplatVersion++;
+                if (!m_DirtyAlphamap.Has) return;
+                var region = m_DirtyAlphamap.Exact();
+                m_DirtyAlphamap.Clear();
+                TerrainCallbacks.InvokeTextureChangedCallback(this, AlphamapTextureName, region, true);
+                return;
+            }
+            if (textureName == HolesTextureName)
+            {
+                HeightsChanged();
+                if (!m_DirtyHoles.Has) return;
+                var region = m_DirtyHoles.PatchAligned(holesResolution, false);
+                m_DirtyHoles.Clear();
+                TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, true);
+                return;
+            }
+            throw new ArgumentException($"Unknown terrain texture name '{textureName}'.", nameof(textureName));
+        }
 
-        public void DirtyTextureRegion(string textureName, RectInt region, bool allowDelayedCPUSync) => m_SplatVersion++;
+        public void DirtyTextureRegion(string textureName, RectInt region, bool allowDelayedCPUSync)
+        {
+            if (!Compat.TerrainCallbacksMeasured)
+            {
+                m_SplatVersion++;
+                return;
+            }
+            bool synched = !allowDelayedCPUSync;
+            if (textureName == AlphamapTextureName)
+            {
+                if (synched) m_DirtyAlphamap.Clear();
+                else m_DirtyAlphamap.Add(region, m_AlphamapResolution);
+                m_SplatVersion++;
+                TerrainCallbacks.InvokeTextureChangedCallback(this, AlphamapTextureName, region, synched);
+                return;
+            }
+            if (textureName == HolesTextureName)
+            {
+                if (synched) m_DirtyHoles.Clear();
+                else m_DirtyHoles.Add(region, holesResolution);
+                HeightsChanged(synched);
+                TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, synched);
+                return;
+            }
+            throw new ArgumentException($"Unknown terrain texture name '{textureName}'.", nameof(textureName));
+        }
 
         public void CopyActiveRenderTextureToTexture(string textureName, int textureIndex, RectInt sourceRect, Vector2Int dest, bool allowDelayedCPUSync) =>
             ReportUnsupported("CopyActiveRenderTextureToTexture");
