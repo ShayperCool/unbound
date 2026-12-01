@@ -390,6 +390,14 @@ namespace Unbound.Runtime
             if (freshRoot.m_Transform == null || root.m_Transform == null
                 || freshRoot.m_Transform.GetType() != root.m_Transform.GetType())
                 return false;
+            // Embedded non-GameObject, non-Component sub-assets (e.g. Material/Mesh/ScriptableObject
+            // added to a .prefab via AddObjectToAsset) are unmeasured: fall back to Refresh + refusal.
+            foreach (var o in dependent.Objects.Values)
+                if (o != null && !o.m_Destroyed && o is not GameObject && o is not Component)
+                    return false;
+            foreach (var o in fresh.Objects.Values)
+                if (o != null && !o.m_Destroyed && o is not GameObject && o is not Component)
+                    return false;
 
             var change = preCaptured ?? new Change(dependent, FileValues(dependent));
 

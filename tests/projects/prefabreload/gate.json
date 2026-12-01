@@ -8,6 +8,7 @@
     "managed/UnityEngine/Editor/PrefabAssets.cs",
     "managed/UnityEngine/Editor/PrefabInstances.cs",
     "managed/UnityEngine/Editor/PrefabWrites.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
     "managed/UnityEngine/Runtime/Loading.cs",
     "managed/UnityEngine/Runtime/PrefabLinks.cs",
     "tests/projects/fileutildelete/Assets/Scenes/",
