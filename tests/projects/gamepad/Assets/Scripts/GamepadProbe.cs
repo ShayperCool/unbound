@@ -67,6 +67,8 @@ public class GamepadProbe : MonoBehaviour
     const int ABS_X = 0, ABS_Y = 1, ABS_Z = 2, ABS_RX = 3, ABS_RY = 4, ABS_RZ = 5,
         ABS_HAT0X = 0x10, ABS_HAT0Y = 0x11, ABS_HAT1X = 0x12, ABS_HAT1Y = 0x13;
     const int ABS_THROTTLE = 6, ABS_BRAKE = 0x0a, ABS_MISC = 0x28;
+    const int BTN_TOOL_PEN = 0x140, BTN_TOOL_RUBBER = 0x141, BTN_TOUCH = 0x14a, BTN_STYLUS = 0x14b, BTN_STYLUS2 = 0x14c;
+    const int ABS_PRESSURE = 0x18, ABS_TILT_X = 0x1a, ABS_TILT_Y = 0x1b;
 
     static readonly int[] s_Buttons = { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR };
     static readonly int[] s_StickButtons = { 0x120, 0x121, 0x122 };
@@ -190,6 +192,141 @@ public class GamepadProbe : MonoBehaviour
             var s = "[" + string.Join(",", m_FfEvents) + "]";
             m_FfEvents.Clear();
             return s;
+        }
+    }
+
+    bool CreateStylusTablet()
+    {
+        m_Fd = open("/dev/uinput", 0x801); // O_WRONLY | O_NONBLOCK
+        if (m_Fd < 0) return false;
+        ioctl(m_Fd, UI_SET_EVBIT, EV_KEY);
+        foreach (var b in new[] { BTN_TOOL_PEN, BTN_TOOL_RUBBER, BTN_TOUCH, BTN_STYLUS, BTN_STYLUS2 })
+            ioctl(m_Fd, UI_SET_KEYBIT, b);
+        ioctl(m_Fd, UI_SET_EVBIT, EV_ABS);
+        void Abs(int code, int min, int max)
+        {
+            ioctl(m_Fd, UI_SET_ABSBIT, code);
+            var setup = new byte[28];
+            BitConverter.GetBytes((ushort)code).CopyTo(setup, 0);
+            BitConverter.GetBytes(min).CopyTo(setup, 8);
+            BitConverter.GetBytes(max).CopyTo(setup, 12);
+            ioctl(m_Fd, UI_ABS_SETUP, setup);
+        }
+        Abs(ABS_X, 0, 10000);
+        Abs(ABS_Y, 0, 10000);
+        Abs(ABS_PRESSURE, 0, 1024);
+        Abs(ABS_TILT_X, -64, 64);
+        Abs(ABS_TILT_Y, -64, 64);
+        var dev = new byte[92];
+        BitConverter.GetBytes((ushort)0x03).CopyTo(dev, 0);
+        BitConverter.GetBytes((ushort)0x056a).CopyTo(dev, 2);
+        BitConverter.GetBytes((ushort)0x0357).CopyTo(dev, 4);
+        BitConverter.GetBytes((ushort)0x0110).CopyTo(dev, 6);
+        Encoding.ASCII.GetBytes("Probe Stylus Tablet").CopyTo(dev, 8);
+        if (ioctl(m_Fd, UI_DEV_SETUP, dev) < 0) return false;
+        return ioctl(m_Fd, UI_DEV_CREATE, 0) >= 0;
+    }
+
+    static string TryCall(Action call)
+    {
+        try { call(); return "ok"; }
+        catch (Exception e) { return e.GetType().Name + ": " + e.Message; }
+    }
+
+    static string WorkerCall(Action call)
+    {
+        string result = null;
+        var t = new System.Threading.Thread(() => { result = TryCall(call); });
+        t.Start();
+        t.Join(5000);
+        return result ?? "timeout";
+    }
+
+    static string PenDataJson(PenData d) =>
+        $"{{\"pos\":[{F(d.position.x)},{F(d.position.y)}],\"tilt\":[{F(d.tilt.x)},{F(d.tilt.y)}]," +
+        $"\"status\":{(int)d.penStatus},\"twist\":{F(d.twist)},\"pressure\":{F(d.pressure)}," +
+        $"\"contact\":{(int)d.contactType},\"delta\":[{F(d.deltaPos.x)},{F(d.deltaPos.y)}]}}";
+
+    void PenStep()
+    {
+        void RecordPenSnapshot(string stage)
+        {
+            var logs = new List<string>();
+            Application.LogCallback cb = (cond, _, type) => logs.Add(type + ":" + cond);
+            Application.logMessageReceived += cb;
+            int count;
+            PenData last;
+            string get0, getNeg, get1, reset, clear;
+            try
+            {
+                count = Input.penEventCount;
+                get0 = TryCall(() => { _ = Input.GetPenEvent(0); });
+                getNeg = TryCall(() => { _ = Input.GetPenEvent(-1); });
+                get1 = TryCall(() => { _ = Input.GetPenEvent(1); });
+                last = Input.GetLastPenContactEvent();
+                reset = TryCall(() => Input.ResetPenEvents());
+                clear = TryCall(() => Input.ClearLastPenContactEvent());
+            }
+            finally { Application.logMessageReceived -= cb; }
+
+            var penCount = InputSystem.devices.Count(d => d is Pen);
+            var stylusDevs = InputSystem.devices
+                .Where(d => d is Pen || d.description.product.Contains("Stylus") || d.name.Contains("Stylus"))
+                .Select(d => $"{{\"name\":{J(d.name)},\"layout\":{J(d.layout)},\"interface\":{J(d.description.interfaceName)},\"product\":{J(d.description.product)}}}");
+            var joyNames = Input.GetJoystickNames();
+            var extra = "";
+            if (stage == "before")
+            {
+                var wCount = WorkerCall(() => { _ = Input.penEventCount; });
+                var wGet0 = WorkerCall(() => { _ = Input.GetPenEvent(0); });
+                var wLast = WorkerCall(() => { _ = Input.GetLastPenContactEvent(); });
+                var wReset = WorkerCall(() => Input.ResetPenEvents());
+                var wClear = WorkerCall(() => Input.ClearLastPenContactEvent());
+                extra = $",\"workerCount\":{J(wCount)},\"workerGet0\":{J(wGet0)},\"workerLast\":{J(wLast)},\"workerReset\":{J(wReset)},\"workerClear\":{J(wClear)}";
+            }
+            Record(stage,
+                $"\"count\":{count},\"get0\":{J(get0)},\"getNeg\":{J(getNeg)},\"get1\":{J(get1)}," +
+                $"\"last\":{PenDataJson(last)},\"reset\":{J(reset)},\"clear\":{J(clear)}," +
+                $"\"stylusTouch\":{B(Input.stylusTouchSupported)},\"touchPressure\":{B(Input.touchPressureSupported)}," +
+                $"\"penCurrent\":{B(Pen.current != null)},\"penDevices\":{penCount}," +
+                $"\"stylusDevices\":[{string.Join(",", stylusDevs)}],\"joysticks\":{Joystick.all.Count}," +
+                $"\"joystickNames\":[{string.Join(",", joyNames.Select(J))}],\"logs\":[{string.Join(",", logs.Select(J))}]{extra}");
+        }
+
+        switch (m_Frame)
+        {
+            case Create:
+                RecordPenSnapshot("before");
+                Record("create", $"\"ok\":{B(CreateStylusTablet())}");
+                break;
+            case 35:
+                RecordPenSnapshot("after-attach");
+                break;
+            case 40:
+                Send((EV_KEY, BTN_TOOL_PEN, 1), (EV_KEY, BTN_TOUCH, 1),
+                     (EV_ABS, ABS_X, 5000), (EV_ABS, ABS_Y, 5000),
+                     (EV_ABS, ABS_PRESSURE, 512), (EV_ABS, ABS_TILT_X, 16), (EV_ABS, ABS_TILT_Y, -16));
+                break;
+            case 44:
+                Send((EV_KEY, BTN_STYLUS, 1), (EV_ABS, ABS_X, 6000), (EV_ABS, ABS_Y, 5500), (EV_ABS, ABS_PRESSURE, 800));
+                break;
+            case 46:
+                RecordPenSnapshot("during-contact");
+                break;
+            case 50:
+                Send((EV_KEY, BTN_STYLUS, 0), (EV_KEY, BTN_TOUCH, 0), (EV_ABS, ABS_PRESSURE, 0), (EV_KEY, BTN_TOOL_PEN, 0));
+                break;
+            case 54:
+                RecordPenSnapshot("after-release");
+                break;
+            case 56:
+                DestroyPad();
+                break;
+            case 70:
+                Record("unplugged", $"\"penDevices\":{InputSystem.devices.Count(d => d is Pen)},\"joysticks\":{Joystick.all.Count}");
+                Record("complete", "\"ok\":true");
+                Finish("linux-pen.jsonl");
+                break;
         }
     }
 
@@ -722,6 +859,7 @@ public class GamepadProbe : MonoBehaviour
             if (s_ExtraProbe == "rumble") RumbleStep(haptic: true);
             else if (s_ExtraProbe == "rumble-nohaptic") RumbleStep(haptic: false);
             else if (s_ExtraProbe == "joystick") RichJoystickStep();
+            else if (s_ExtraProbe == "pen") PenStep();
             return;
         }
         if (s_HatProbe != null)

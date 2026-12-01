@@ -25,6 +25,13 @@ namespace Unbound.Runtime
         /// families are unmeasured.</summary>
         internal static bool LinuxSdlGamepadRumbleMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Legacy Pen APIs on Linux 6000.0.71f1 (tests/projects/gamepad linux_pen.py):
+        /// Unity does not read pen/stylus hardware on Linux, so penEventCount is 0, GetPenEvent
+        /// throws ArgumentException("Invalid pen event index."), GetLastPenContactEvent returns
+        /// default(PenData), ResetPenEvents/ClearLastPenContactEvent are no-ops, and all five
+        /// enforce the main thread. Other platforms and families are unmeasured.</summary>
+        internal static bool LinuxPenMeasured => OperatingSystem.IsLinux() && Family == ReleaseFamily.Unity6000_0;
+
         // Property-editor window default measured by the defaultstate 6000.0.71f1 controls.
         internal const float PropertyEditorMinimumWidth = 275f;
 

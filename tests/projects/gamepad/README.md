@@ -75,3 +75,18 @@ virtual `/dev/uinput` devices:
   state memory, and unplug removal.
 
 References live under `Reference/unity-6000.0.71f1/rumble-joystick-*.jsonl`.
+
+## Linux pen and stylus input
+
+`linux_pen.py` records and checks Linux Unity 6000.0.71f1 behavior for legacy pen APIs
+(`Input.penEventCount`, `Input.GetPenEvent`, `Input.GetLastPenContactEvent`,
+`Input.ResetPenEvents`, `Input.ClearLastPenContactEvent`, `Input.stylusTouchSupported`,
+`Input.touchPressureSupported`), main-thread enforcement on all five pen methods, and a virtual
+`/dev/uinput` stylus tablet (`BTN_TOOL_PEN`, `BTN_TOUCH`, `BTN_STYLUS`, `ABS_X`, `ABS_Y`,
+`ABS_PRESSURE`, `ABS_TILT_X`, `ABS_TILT_Y`) with live contact/pressure/tilt events. Linux
+Unity 6000.0.71f1 does not read pen/stylus hardware in either the legacy Input Manager or the
+Input System package (`SupportedDevices.md`: Pen on Linux = No): `penEventCount` is 0,
+`GetPenEvent` throws `ArgumentException("Invalid pen event index.")`, `GetLastPenContactEvent`
+returns `default(PenData)`, `ResetPenEvents`/`ClearLastPenContactEvent` are silent no-ops, all
+five enforce the main thread, and the virtual stylus produces no `Pen` or `Joystick` devices.
+Reference: `Reference/unity-6000.0.71f1/linux-pen.jsonl`.
