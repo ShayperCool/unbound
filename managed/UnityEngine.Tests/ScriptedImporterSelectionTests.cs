@@ -159,6 +159,9 @@ namespace UnityEngine.Tests
             var themeType = typeof(UnityEditor.UIElements.StyleSheets.ThemeStyleSheetImporter);
             var viewType = typeof(UnityEditor.UIElements.UIElementsViewImporter);
 
+            // Earlier tests that invoke EditorInitialization.LoadEditorDomain can register
+            // ProjectUssImporter from this test assembly and populate ScriptedImports.s_Rejected.
+            ScriptedImports.ClearDomainCache();
             using (TestRelease.Pin(TestRelease.Measured))
             {
                 Assert.Equal(styleType, EngineScripts.Resolve(builtinGuid, 12385));
@@ -420,6 +423,9 @@ namespace UnityEngine.Tests
             Assert.Contains("uss", selection.Rejected);
             Assert.False(selection.ByExtension.ContainsKey("uss"));
 
+            // Earlier tests that invoke EditorInitialization.LoadEditorDomain can register
+            // ProjectUssImporter from this test assembly and populate ScriptedImports.s_Rejected.
+            ScriptedImports.ClearDomainCache();
             using (TestRelease.Pin(TestRelease.Measured))
             {
                 ScriptedImports.SetRejected(selection.Rejected);
