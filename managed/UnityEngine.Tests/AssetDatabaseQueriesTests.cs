@@ -1,5 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Unbound.Runtime;
+using Unity.Collections;
 using UnityEditor;
 using Xunit;
 
@@ -32,13 +36,17 @@ namespace UnityEngine.Tests
                   {"guid":"10000000000000000000000000000006","path":"Assets/Bundled/Sub","kind":"folder","importer":"DefaultImporter","labels":[],"bundle":"","variant":""},
                   {"guid":"10000000000000000000000000000007","path":"Assets/Bundled/Sub/D.txt","kind":"text","importer":"TextScriptImporter","labels":[],"bundle":"","variant":""},
                   {"guid":"10000000000000000000000000000008","path":"Assets/Bundled/C.txt","kind":"text","importer":"TextScriptImporter","labels":[],"bundle":"","variant":""},
-                  {"guid":"10000000000000000000000000000009","path":"Assets/Data/Other/A.txt","kind":"text","importer":"TextScriptImporter","labels":[],"bundle":"bundle-a","variant":""}
+                  {"guid":"10000000000000000000000000000009","path":"Assets/Data/Other/A.txt","kind":"text","importer":"TextScriptImporter","labels":["Alpha","Beta"],"bundle":"bundle-a","variant":""},
+                  {"guid":"1000000000000000000000000000000a","path":"Assets/Data/Native.mat","kind":"yaml","importer":"NativeFormatImporter","labels":["MatLabel"],"bundle":"","variant":""},
+                  {"guid":"1000000000000000000000000000000b","path":"Assets/Data/Prefab.prefab","kind":"prefab","importer":"PrefabImporter","labels":[],"bundle":"","variant":""}
                 ]
                 """);
         }
 
         public void Dispose()
         {
+            if (Compat.AssetDbHelpersMeasured)
+                AssetDatabase.UnregisterCustomDependencyPrefixFilter("");
             Debug.unityLogger.logHandler = m_Handler;
             AssetDatabase.ForgetBundleNames();
             m_Listing.Dispose();
@@ -203,6 +211,391 @@ namespace UnityEngine.Tests
             // Balanced again for the tests after.
             AssetDatabase.DisallowAutoRefresh();
             Assert.False(AssetDatabase.AutoRefreshDisallowed);
+        }
+
+        [Fact]
+        public void AssetPathFromTextMetaFilePathStripsOnlyTrailingMetaSuffix()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            Assert.Equal("Assets/Data/A.txt", AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets/Data/A.txt.meta"));
+            Assert.Equal("Assets/Data/A.txt", AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets/Data/A.txt.META"));
+            Assert.Equal("Assets/Data/A.txt", AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets/Data/A.txt.Meta"));
+            Assert.Equal("Assets/Data/A.txt.meta/", AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets/Data/A.txt.meta/"));
+            Assert.Equal("Assets\\Data\\A.txt", AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets\\Data\\A.txt.meta"));
+            Assert.Equal("Assets/Data/A.txt", AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets/Data/A.txt"));
+            Assert.Equal("Assets/Data/A.txt.meta.txt", AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets/Data/A.txt.meta.txt"));
+            Assert.Equal("Assets/Data/A.txt.meta", AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets/Data/A.txt.meta.meta"));
+            Assert.Equal("", AssetDatabase.GetAssetPathFromTextMetaFilePath(".meta"));
+            Assert.Equal("", AssetDatabase.GetAssetPathFromTextMetaFilePath(""));
+            Assert.Equal("", AssetDatabase.GetAssetPathFromTextMetaFilePath(null));
+            Assert.Equal("00000000000000001000000000000000", AssetDatabase.assetFolderGUID);
+            Assert.Empty(m_Logs.Lines);
+        }
+
+        [Fact]
+        public void CustomDependenciesRegisterUpdateRemoveAndPrefixFilter()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            AssetDatabase.UnregisterCustomDependencyPrefixFilter("");
+            var h1 = Hash128.Compute("v1");
+            var h2 = Hash128.Compute("v2");
+
+            AssetDatabase.RegisterCustomDependency("Alpha/One", h1);
+            AssetDatabase.RegisterCustomDependency("Alpha/Two", h1);
+            AssetDatabase.RegisterCustomDependency("Alpha/One", h2); // update, not duplicate
+            AssetDatabase.RegisterCustomDependency("alpha/lower", h1);
+            AssetDatabase.RegisterCustomDependency("Beta/One", h1);
+            AssetDatabase.RegisterCustomDependency(null, h1); // normalizes to ""
+
+            // Invalid hash removes existing entry and does not insert missing key.
+            AssetDatabase.RegisterCustomDependency("Alpha/Two", default);
+            AssetDatabase.RegisterCustomDependency("NeverAdded", default);
+
+            // Prefix matching is ordinal (case-sensitive).
+            Assert.Equal(1u, AssetDatabase.UnregisterCustomDependencyPrefixFilter("Alpha/"));
+            Assert.Equal(0u, AssetDatabase.UnregisterCustomDependencyPrefixFilter("Alpha/"));
+            Assert.Equal(1u, AssetDatabase.UnregisterCustomDependencyPrefixFilter("alpha/"));
+            Assert.Equal(0u, AssetDatabase.UnregisterCustomDependencyPrefixFilter("Missing/"));
+
+            // Null prefix normalizes to "" and clears remaining entries (Beta/One and "").
+            Assert.Equal(2u, AssetDatabase.UnregisterCustomDependencyPrefixFilter(null));
+            Assert.Equal(0u, AssetDatabase.UnregisterCustomDependencyPrefixFilter(""));
+            Assert.Empty(m_Logs.Lines);
+        }
+
+        [Fact]
+        public void LabelsAndGuidLoadingHandleValidNullWrongTypeAndMissingGuids()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            const string guidA = "10000000000000000000000000000009";
+            const string guidMat = "1000000000000000000000000000000a";
+            var shader = ShaderUtil.CreateShaderAsset("Shader \"Test/AssetDbHelpers\" { SubShader { Pass {} } }", false);
+            var text = new TextAsset("hello") { name = "A", IsPersistentAsset = true };
+            var subMat = new Material(shader) { name = "SubMat", IsPersistentAsset = true };
+            var mainMat = new Material(shader) { name = "Native", IsPersistentAsset = true };
+            var fileA = new LoadedFile { Guid = guidA, Path = "Assets/Data/Other/A.txt", MainObject = text };
+            fileA.Objects[AssetImporters.TextAssetFileId] = text;
+            var fileMat = new LoadedFile { Guid = guidMat, Path = "Assets/Data/Native.mat", MainObject = mainMat };
+            fileMat.Objects[2100000] = mainMat;
+            fileMat.Objects[2100001] = subMat;
+
+            AssetDatabaseRuntime.AddLoaded(fileA);
+            AssetDatabaseRuntime.AddLoaded(fileMat);
+            try
+            {
+                var gA = new GUID(guidA);
+                var gMat = new GUID(guidMat);
+                var gUnknown = new GUID("deadbeefdeadbeefdeadbeefdeadbeef");
+
+                // GetLabels(GUID) returns cloned array; unknown/empty returns empty.
+                var labels = AssetDatabase.GetLabels(gA);
+                Assert.Equal(new[] { "Alpha", "Beta" }, labels);
+                labels[0] = "Mutated";
+                Assert.Equal(new[] { "Alpha", "Beta" }, AssetDatabase.GetLabels(gA));
+                Assert.Empty(AssetDatabase.GetLabels(default(GUID)));
+                Assert.Empty(AssetDatabase.GetLabels(gUnknown));
+
+                // GUIDToAssetPath_Internal matches GUIDToAssetPath.
+                Assert.Equal("Assets/Data/Other/A.txt", AssetDatabase.GUIDToAssetPath_Internal(gA));
+                Assert.Equal("", AssetDatabase.GUIDToAssetPath_Internal(default));
+
+                // LoadAssetByGUID & LoadMainAssetAtGUID
+                Assert.Same(text, AssetDatabase.LoadAssetByGUID<TextAsset>(gA));
+                Assert.Same(text, AssetDatabase.LoadAssetByGUID(gA, typeof(Object)));
+                Assert.Null(AssetDatabase.LoadAssetByGUID(gA, null));
+                Assert.Null(AssetDatabase.LoadAssetByGUID<Material>(gA));
+                Assert.Null(AssetDatabase.LoadAssetByGUID(default, typeof(Object)));
+                Assert.Null(AssetDatabase.LoadAssetByGUID(gUnknown, typeof(Object)));
+                Assert.Same(mainMat, AssetDatabase.LoadMainAssetAtGUID(gMat));
+                Assert.Null(AssetDatabase.LoadMainAssetAtGUID(default));
+                Assert.Null(AssetDatabase.LoadMainAssetAtGUID(gUnknown));
+                Assert.Empty(m_Logs.Lines);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.Invalidate(guidA);
+                AssetDatabaseRuntime.Invalidate(guidMat);
+                AssetDatabaseRuntime.ForgetPersistentIds(guidA);
+                AssetDatabaseRuntime.ForgetPersistentIds(guidMat);
+                Object.DestroyImmediate(text, true);
+                Object.DestroyImmediate(mainMat, true);
+                Object.DestroyImmediate(subMat, true);
+                Object.DestroyImmediate(shader, true);
+            }
+        }
+
+        [Fact]
+        public void InstanceIdAssetFlagsLazyRefAndBulkGuidLookupCoverLoadedUnloadedAndInvalidIds()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            const string guidNative = "1000000000000000000000000000000a";
+            const string guidPrefab = "1000000000000000000000000000000b";
+            const string guidText = "10000000000000000000000000000002";
+            const string guidFolder = "10000000000000000000000000000001";
+            const string guidAssets = "00000000000000001000000000000000";
+
+            var shader = ShaderUtil.CreateShaderAsset("Shader \"Test/AssetDbHelpers\" { SubShader { Pass {} } }", false);
+            var mainMat = new Material(shader) { name = "Native", IsPersistentAsset = true };
+            var subMat = new Material(shader) { name = "Sub", IsPersistentAsset = true };
+            var hiddenMat = new Material(shader) { name = "Hidden", IsPersistentAsset = true, hideFlags = HideFlags.HideInHierarchy };
+            var nativeFile = new LoadedFile { Guid = guidNative, Path = "Assets/Data/Native.mat", MainObject = mainMat };
+            nativeFile.Objects[2100000] = mainMat;
+            nativeFile.Objects[2100001] = subMat;
+            nativeFile.Objects[2100002] = hiddenMat;
+
+            var prefabRoot = new GameObject("Prefab");
+            var prefabChild = new GameObject("Child");
+            prefabChild.transform.SetParent(prefabRoot.transform, false);
+            prefabRoot.IsPersistentAsset = true;
+            prefabRoot.m_IsPrefabAsset = true;
+            prefabRoot.transform.IsPersistentAsset = true;
+            prefabChild.IsPersistentAsset = true;
+            prefabChild.m_IsPrefabAsset = true;
+            prefabChild.transform.IsPersistentAsset = true;
+            var prefabFile = new LoadedFile { Guid = guidPrefab, Path = "Assets/Data/Prefab.prefab", MainObject = prefabRoot };
+            prefabFile.Objects[100001] = prefabRoot;
+            prefabFile.Objects[400001] = prefabRoot.transform;
+            prefabFile.Objects[100002] = prefabChild;
+            prefabFile.Objects[400002] = prefabChild.transform;
+
+            string tempTxt = Path.Combine(Path.GetTempPath(), "unbound-assetdbhelpers-" + Guid.NewGuid().ToString("N") + ".txt");
+            File.WriteAllText(tempTxt, "hello");
+            var textAsset = new TextAsset(tempTxt, "A", 5) { IsPersistentAsset = true };
+            var textFile = new LoadedFile { Guid = guidText, Path = "Assets/Data/A.txt", MainObject = textAsset };
+            textFile.Objects[AssetImporters.TextAssetFileId] = textAsset;
+
+            var folderObj = DefaultAsset.Create("Data", HideFlags.NotEditable);
+            folderObj.IsPersistentAsset = true;
+            var folderFile = new LoadedFile { Guid = guidFolder, Path = "Assets/Data", MainObject = folderObj };
+            folderFile.Objects[DefaultAsset.FileId] = folderObj;
+
+            var assetsObj = DefaultAsset.Create("Assets", HideFlags.NotEditable);
+            assetsObj.IsPersistentAsset = true;
+            var assetsFile = new LoadedFile { Guid = guidAssets, Path = "Assets", MainObject = assetsObj };
+            assetsFile.Objects[DefaultAsset.FileId] = assetsObj;
+
+            var runtimeMat = new Material(shader) { name = "Runtime" };
+            var destroyedMat = new Material(shader) { name = "Destroyed" };
+            int destroyedId = destroyedMat.GetInstanceID();
+            Object.DestroyImmediate(destroyedMat);
+
+            var prevExists = AssetDatabaseRuntime.AssetExistsOverride;
+            AssetDatabaseRuntime.AssetExistsOverride = g =>
+                string.Equals(g, guidText, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(g, guidNative, StringComparison.OrdinalIgnoreCase);
+
+            AssetDatabaseRuntime.AddLoaded(nativeFile);
+            AssetDatabaseRuntime.AddLoaded(prefabFile);
+            AssetDatabaseRuntime.AddLoaded(textFile);
+            AssetDatabaseRuntime.AddLoaded(folderFile);
+            AssetDatabaseRuntime.AddLoaded(assetsFile);
+            try
+            {
+                // Loaded native main, visible sub, hidden sub.
+                Assert.True(AssetDatabase.IsMainAsset(mainMat.GetInstanceID()));
+                Assert.False(AssetDatabase.IsSubAsset(mainMat.GetInstanceID()));
+                Assert.True(AssetDatabase.IsNativeAsset(mainMat.GetInstanceID()));
+                Assert.False(AssetDatabase.IsForeignAsset(mainMat.GetInstanceID()));
+
+                Assert.False(AssetDatabase.IsMainAsset(subMat.GetInstanceID()));
+                Assert.True(AssetDatabase.IsSubAsset(subMat.GetInstanceID()));
+                Assert.True(AssetDatabase.IsNativeAsset(subMat.GetInstanceID()));
+                Assert.False(AssetDatabase.IsForeignAsset(subMat.GetInstanceID()));
+
+                Assert.False(AssetDatabase.IsMainAsset(hiddenMat.GetInstanceID()));
+                Assert.False(AssetDatabase.IsSubAsset(hiddenMat.GetInstanceID()));
+                Assert.True(AssetDatabase.IsNativeAsset(hiddenMat.GetInstanceID()));
+
+                // Prefab root is main foreign; prefab transform & child GO are NOT sub-assets.
+                Assert.True(AssetDatabase.IsMainAsset(prefabRoot.GetInstanceID()));
+                Assert.False(AssetDatabase.IsSubAsset(prefabRoot.GetInstanceID()));
+                Assert.True(AssetDatabase.IsForeignAsset(prefabRoot.GetInstanceID()));
+
+                Assert.False(AssetDatabase.IsMainAsset(prefabRoot.transform.GetInstanceID()));
+                Assert.False(AssetDatabase.IsSubAsset(prefabRoot.transform));
+                Assert.False(AssetDatabase.IsSubAsset(prefabRoot.transform.GetInstanceID()));
+                Assert.True(AssetDatabase.IsForeignAsset(prefabRoot.transform.GetInstanceID()));
+
+                Assert.False(AssetDatabase.IsSubAsset(prefabChild));
+                Assert.False(AssetDatabase.IsSubAsset(prefabChild.GetInstanceID()));
+
+                // Folders & Assets root are main, neither native nor foreign.
+                Assert.True(AssetDatabase.IsMainAsset(folderObj.GetInstanceID()));
+                Assert.False(AssetDatabase.IsNativeAsset(folderObj.GetInstanceID()));
+                Assert.False(AssetDatabase.IsForeignAsset(folderObj.GetInstanceID()));
+                Assert.True(AssetDatabase.IsMainAsset(assetsObj.GetInstanceID()));
+                Assert.False(AssetDatabase.IsNativeAsset(assetsObj.GetInstanceID()));
+                Assert.False(AssetDatabase.IsForeignAsset(assetsObj.GetInstanceID()));
+
+                // Runtime, destroyed, zero, invalid IDs all return false without throwing or logging.
+                foreach (int bad in new[] { runtimeMat.GetInstanceID(), destroyedId, 0, -999999, 999999999 })
+                {
+                    Assert.False(AssetDatabase.IsMainAsset(bad));
+                    Assert.False(AssetDatabase.IsSubAsset(bad));
+                    Assert.False(AssetDatabase.IsNativeAsset(bad));
+                    Assert.False(AssetDatabase.IsForeignAsset(bad));
+                }
+
+                // GetMainAssetInstanceID on loaded assets & odd spellings.
+                Assert.Equal(mainMat.GetInstanceID(), AssetDatabase.GetMainAssetInstanceID("Assets/Data/Native.mat"));
+                Assert.Equal(mainMat.GetInstanceID(), AssetDatabase.GetMainAssetInstanceID("assets\\data\\native.mat"));
+                Assert.Equal(0, AssetDatabase.GetMainAssetInstanceID("Assets/Data/Native.mat/"));
+                Assert.Equal(0, AssetDatabase.GetMainAssetInstanceID("Assets/Data/"));
+                Assert.Equal(0, AssetDatabase.GetMainAssetInstanceID("Assets/Data/Missing.mat"));
+                Assert.Equal(0, AssetDatabase.GetMainAssetInstanceID(""));
+                Assert.Equal(0, AssetDatabase.GetMainAssetInstanceID(null));
+
+                // Unloaded TextAsset via Resources.UnloadAsset keeps persistent ID & flags without reloading.
+                int textId = textAsset.GetInstanceID();
+                Resources.UnloadAsset(textAsset);
+                Assert.False(AssetDatabase.IsMainAssetAtPathLoaded("Assets/Data/A.txt"));
+                Assert.True(AssetDatabase.IsMainAsset(textId));
+                Assert.False(AssetDatabase.IsSubAsset(textId));
+                Assert.False(AssetDatabase.IsNativeAsset(textId));
+                Assert.True(AssetDatabase.IsForeignAsset(textId));
+                Assert.False(AssetDatabase.IsMainAssetAtPathLoaded("Assets/Data/A.txt"));
+
+                // LazyLoadReference<T> resolves loaded, sub-asset, and unloaded without loading.
+                var lazyText = new LazyLoadReference<TextAsset> { instanceID = textId };
+                Assert.True(AssetDatabase.TryGetGUIDAndLocalFileIdentifier(lazyText, out var outGuid, out var outLocal));
+                Assert.Equal(guidText, outGuid);
+                Assert.Equal(AssetImporters.TextAssetFileId, outLocal);
+                Assert.False(AssetDatabase.IsMainAssetAtPathLoaded("Assets/Data/A.txt"));
+
+                var lazySub = new LazyLoadReference<Material>(subMat);
+                Assert.True(AssetDatabase.TryGetGUIDAndLocalFileIdentifier(lazySub, out outGuid, out outLocal));
+                Assert.Equal(guidNative, outGuid);
+                Assert.Equal(2100001L, outLocal);
+
+                // Failed LazyLoadReference returns 32-zero GUID string and 0 localId.
+                Assert.False(AssetDatabase.TryGetGUIDAndLocalFileIdentifier(default(LazyLoadReference<Object>), out outGuid, out outLocal));
+                Assert.Equal("00000000000000000000000000000000", outGuid);
+                Assert.Equal(0L, outLocal);
+                Assert.False(AssetDatabase.TryGetGUIDAndLocalFileIdentifier(new LazyLoadReference<Material> { instanceID = runtimeMat.GetInstanceID() }, out outGuid, out outLocal));
+                Assert.Equal("00000000000000000000000000000000", outGuid);
+                Assert.Equal(0L, outLocal);
+
+                // InstanceIDsToGUIDs maps valid, sub, unloaded, zero, runtime, invalid; throws on mismatch.
+                using (var ids = new NativeArray<int>(new[] { mainMat.GetInstanceID(), subMat.GetInstanceID(), textId, 0, runtimeMat.GetInstanceID(), -999999 }, Allocator.Temp))
+                using (var guids = new NativeArray<GUID>(ids.Length, Allocator.Temp))
+                {
+                    AssetDatabase.InstanceIDsToGUIDs(ids, guids);
+                    Assert.Equal(new GUID(guidNative), guids[0]);
+                    Assert.Equal(new GUID(guidNative), guids[1]);
+                    Assert.Equal(new GUID(guidText), guids[2]);
+                    Assert.Equal(default(GUID), guids[3]);
+                    Assert.Equal(default(GUID), guids[4]);
+                    Assert.Equal(default(GUID), guids[5]);
+                }
+
+                using (var emptyIds = new NativeArray<int>(0, Allocator.Temp))
+                using (var emptyGuids = new NativeArray<GUID>(0, Allocator.Temp))
+                {
+                    AssetDatabase.InstanceIDsToGUIDs(emptyIds, emptyGuids);
+                }
+
+                using (var ids2 = new NativeArray<int>(2, Allocator.Temp))
+                using (var guids1 = new NativeArray<GUID>(1, Allocator.Temp))
+                {
+                    var ex = Assert.Throws<ArgumentException>(() => AssetDatabase.InstanceIDsToGUIDs(ids2, guids1));
+                    Assert.Equal("instanceIDs and guidsOut size mismatch!", ex.Message);
+                }
+
+                Assert.Empty(m_Logs.Lines);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.AssetExistsOverride = prevExists;
+                foreach (var g in new[] { guidNative, guidPrefab, guidText, guidFolder, guidAssets })
+                {
+                    AssetDatabaseRuntime.Invalidate(g);
+                    AssetDatabaseRuntime.ForgetPersistentIds(g);
+                }
+                Object.DestroyImmediate(mainMat, true);
+                Object.DestroyImmediate(subMat, true);
+                Object.DestroyImmediate(hiddenMat, true);
+                Object.DestroyImmediate(prefabChild, true);
+                Object.DestroyImmediate(prefabRoot, true);
+                Object.DestroyImmediate(textAsset, true);
+                Object.DestroyImmediate(folderObj, true);
+                Object.DestroyImmediate(assetsObj, true);
+                Object.DestroyImmediate(runtimeMat, true);
+                Object.DestroyImmediate(shader, true);
+                if (File.Exists(tempTxt)) File.Delete(tempTxt);
+            }
+        }
+
+        static int StubHits(string member) =>
+            Stubs.HitReport().FirstOrDefault(h => h.Key == member).Value;
+
+        [Fact]
+        public void AssetDbHelpersReportNotImplementedOnUnmeasuredRelease()
+        {
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                int fromMeta = StubHits("UnityEditor.AssetDatabase.GetAssetPathFromTextMetaFilePath");
+                int folderGuid = StubHits("UnityEditor.AssetDatabase.assetFolderGUID");
+                int mainId = StubHits("UnityEditor.AssetDatabase.GetMainAssetInstanceID");
+                int isMain = StubHits("UnityEditor.AssetDatabase.IsMainAsset");
+                int isSub = StubHits("UnityEditor.AssetDatabase.IsSubAsset");
+                int isNative = StubHits("UnityEditor.AssetDatabase.IsNativeAsset");
+                int isForeign = StubHits("UnityEditor.AssetDatabase.IsForeignAsset");
+                int loadByGuid = StubHits("UnityEditor.AssetDatabase.LoadAssetByGUID");
+                int loadMainGuid = StubHits("UnityEditor.AssetDatabase.LoadMainAssetAtGUID");
+                int guidToPath = StubHits("UnityEditor.AssetDatabase.GUIDToAssetPath_Internal");
+                int getLabels = StubHits("UnityEditor.AssetDatabase.GetLabels");
+                int tryLazy = StubHits("UnityEditor.AssetDatabase.TryGetGUIDAndLocalFileIdentifier");
+                int idsToGuids = StubHits("UnityEditor.AssetDatabase.InstanceIDsToGUIDs");
+                int regDep = StubHits("UnityEditor.AssetDatabase.RegisterCustomDependency");
+                int unregDep = StubHits("UnityEditor.AssetDatabase.UnregisterCustomDependencyPrefixFilter");
+
+                Assert.Null(AssetDatabase.GetAssetPathFromTextMetaFilePath("Assets/Data/A.txt.meta"));
+                Assert.Equal(fromMeta + 1, StubHits("UnityEditor.AssetDatabase.GetAssetPathFromTextMetaFilePath"));
+
+                Assert.Null(AssetDatabase.assetFolderGUID);
+                Assert.Equal(folderGuid + 1, StubHits("UnityEditor.AssetDatabase.assetFolderGUID"));
+
+                Assert.Equal(0, AssetDatabase.GetMainAssetInstanceID("Assets/Data/A.txt"));
+                Assert.Equal(mainId + 1, StubHits("UnityEditor.AssetDatabase.GetMainAssetInstanceID"));
+
+                Assert.False(AssetDatabase.IsMainAsset(1));
+                Assert.Equal(isMain + 1, StubHits("UnityEditor.AssetDatabase.IsMainAsset"));
+                Assert.False(AssetDatabase.IsSubAsset(1));
+                Assert.Equal(isSub + 1, StubHits("UnityEditor.AssetDatabase.IsSubAsset"));
+                Assert.False(AssetDatabase.IsNativeAsset(1));
+                Assert.Equal(isNative + 1, StubHits("UnityEditor.AssetDatabase.IsNativeAsset"));
+                Assert.False(AssetDatabase.IsForeignAsset(1));
+                Assert.Equal(isForeign + 1, StubHits("UnityEditor.AssetDatabase.IsForeignAsset"));
+
+                Assert.Null(AssetDatabase.LoadAssetByGUID(default, typeof(Object)));
+                Assert.Null(AssetDatabase.LoadAssetByGUID<TextAsset>(default));
+                Assert.Equal(loadByGuid + 2, StubHits("UnityEditor.AssetDatabase.LoadAssetByGUID"));
+
+                Assert.Null(AssetDatabase.LoadMainAssetAtGUID(default));
+                Assert.Equal(loadMainGuid + 1, StubHits("UnityEditor.AssetDatabase.LoadMainAssetAtGUID"));
+
+                Assert.Null(AssetDatabase.GUIDToAssetPath_Internal(default));
+                Assert.Equal(guidToPath + 1, StubHits("UnityEditor.AssetDatabase.GUIDToAssetPath_Internal"));
+
+                Assert.Empty(AssetDatabase.GetLabels(default(GUID)));
+                Assert.Equal(getLabels + 1, StubHits("UnityEditor.AssetDatabase.GetLabels"));
+
+                Assert.False(AssetDatabase.TryGetGUIDAndLocalFileIdentifier(default(LazyLoadReference<Object>), out var g, out var l));
+                Assert.Null(g);
+                Assert.Equal(0L, l);
+                Assert.Equal(tryLazy + 1, StubHits("UnityEditor.AssetDatabase.TryGetGUIDAndLocalFileIdentifier"));
+
+                using (var ids = new NativeArray<int>(1, Allocator.Temp))
+                using (var guids = new NativeArray<GUID>(1, Allocator.Temp))
+                    AssetDatabase.InstanceIDsToGUIDs(ids, guids);
+                Assert.Equal(idsToGuids + 1, StubHits("UnityEditor.AssetDatabase.InstanceIDsToGUIDs"));
+
+                AssetDatabase.RegisterCustomDependency("k", Hash128.Compute("v"));
+                Assert.Equal(regDep + 1, StubHits("UnityEditor.AssetDatabase.RegisterCustomDependency"));
+
+                Assert.Equal(0u, AssetDatabase.UnregisterCustomDependencyPrefixFilter("k"));
+                Assert.Equal(unregDep + 1, StubHits("UnityEditor.AssetDatabase.UnregisterCustomDependencyPrefixFilter"));
+            }
         }
     }
 }
