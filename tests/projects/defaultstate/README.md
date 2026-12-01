@@ -1,5 +1,7 @@
 # Default state of implemented API types
 
+The `TerrainCallbacks` slice adds one row and one inventory entry: the static `UnityEngine.TerrainCallbacks`, now written by hand, is excluded (`@factory` `static`), from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree on it; earlier rows and inventory entries are unchanged.
+
 The low-level physics geometry slice (Q813) adds 22 rows and 7 inventory entries for the
 hand-written `UnityEngine.LowLevelPhysics` structs (`BoxGeometry`, `CapsuleGeometry`,
 `ConvexMeshGeometry`, `GeometryHolder`, `SphereGeometry`, `TerrainGeometry`,

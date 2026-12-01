@@ -9061,6 +9061,12 @@
       "type": "UnityEngine.Terrain"
     },
     {
+      "category": "class",
+      "module": "UnityEngine.TerrainModule",
+      "status": "static",
+      "type": "UnityEngine.TerrainCallbacks"
+    },
+    {
       "category": "component",
       "module": "UnityEngine.TerrainPhysicsModule",
       "status": "candidate",
