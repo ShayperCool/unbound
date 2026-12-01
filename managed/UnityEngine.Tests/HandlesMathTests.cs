@@ -504,5 +504,200 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(rt);
             }
         }
+
+        [SelectionBase]
+        sealed class TestSelectionBase : MonoBehaviour { }
+
+        [Fact]
+        public void VisualHandlesAndPickingGateOnUnmeasuredRelease()
+        {
+            using var release = TestRelease.Pin(TestRelease.Unmeasured);
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+            var prevEvt = Event.current;
+            try
+            {
+                Event.current = new Event { type = EventType.Repaint };
+                Assert.Null(HandleUtility.handleMaterial);
+                HandleUtility.ApplyWireMaterial();
+                HandleUtility.ApplyDottedWireMaterial();
+                Assert.Null(HandleUtility.PickGameObject(Vector2.zero, out int matIdx));
+                Assert.Equal(-1, matIdx);
+                Assert.Empty(HandleUtility.PickRectObjects(new Rect(0, 0, 10, 10)));
+                Assert.False(HandleUtility.FindNearestVertex(Vector2.zero, out Vector3 v, out GameObject go));
+                Assert.Equal(Vector3.zero, v);
+                Assert.Null(go);
+                var obj = new GameObject("UnmeasuredPickTarget");
+                try
+                {
+                    Assert.Null(HandleUtility.FindSelectionBaseForPicking(obj));
+                    Assert.Null(HandleUtility.FindSelectionBaseForPicking(obj.transform));
+                }
+                finally { Object.DestroyImmediate(obj); }
+                // Draw calls report ignored without throwing on unmeasured release.
+                Handles.DrawLine(Vector3.zero, Vector3.one, 3f);
+                Handles.CubeHandleCap(1, Vector3.zero, Quaternion.identity, 1f, EventType.Repaint);
+            }
+            finally { Event.current = prevEvt; }
+        }
+
+        [Fact]
+        public void FindSelectionBaseAndNearestVertexRespectHierarchyAndVisibility()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+            var prevEvt = Event.current;
+            var prevCam = Camera.current;
+            var prevMatrix = Handles.matrix;
+            var prevClip = GUIClip.Save();
+            var rt = new RenderTexture(128, 128, 16, RenderTextureFormat.ARGB32);
+            var camGo = new GameObject("VertexCam");
+            var cam = camGo.AddComponent<Camera>();
+            cam.transform.SetPositionAndRotation(new Vector3(0, 0, -5), Quaternion.identity);
+            cam.fieldOfView = 60f;
+            cam.nearClipPlane = 0.1f;
+            cam.farClipPlane = 100f;
+            cam.targetTexture = rt;
+
+            var parent = new GameObject("BaseParent");
+            parent.AddComponent<TestSelectionBase>();
+            var child = new GameObject("BaseChild");
+            child.transform.SetParent(parent.transform, false);
+            var mf = child.AddComponent<MeshFilter>();
+            var mr = child.AddComponent<MeshRenderer>();
+            var mesh = new Mesh { vertices = new[] { new Vector3(-1f, 0f, 0f), new Vector3(1f, 0f, 0f) }, triangles = new[] { 0, 1, 0 } };
+            mesh.RecalculateBounds();
+            mf.sharedMesh = mesh;
+
+            var other = new GameObject("OtherVertex");
+            other.transform.position = new Vector3(0f, 1.5f, 0f);
+            var mf2 = other.AddComponent<MeshFilter>();
+            var mr2 = other.AddComponent<MeshRenderer>();
+            var mesh2 = new Mesh { vertices = new[] { Vector3.zero }, triangles = new[] { 0, 0, 0 } };
+            mesh2.RecalculateBounds();
+            mf2.sharedMesh = mesh2;
+
+            try
+            {
+                Assert.Same(parent, HandleUtility.FindSelectionBaseForPicking(child));
+                Assert.Same(parent, HandleUtility.FindSelectionBaseForPicking(child.transform));
+                Assert.Same(other, HandleUtility.FindSelectionBaseForPicking(other));
+                Assert.Null(HandleUtility.FindSelectionBaseForPicking((GameObject)null));
+
+                Handles.matrix = Matrix4x4.identity;
+                GUIClip.BeginContainer(Vector2.zero, new Rect(0, 0, 128, 128));
+                try
+                {
+                    Event.current = new Event { type = EventType.Repaint };
+                    Handles.SetCamera(new Rect(0, 0, 128, 128), cam);
+                    Vector2 targetGui = HandleUtility.WorldToGUIPoint(new Vector3(1f, 0f, 0f));
+
+                    Assert.True(HandleUtility.FindNearestVertex(targetGui, new[] { child.transform, other.transform }, null, out Vector3 v1, out GameObject go1));
+                    Assert.Same(child, go1);
+                    Assert.True(Vector3.Distance(new Vector3(1f, 0f, 0f), v1) < 1e-4f);
+
+                    Assert.True(HandleUtility.FindNearestVertex(targetGui, new[] { child.transform, other.transform }, new[] { child.transform }, out Vector3 v2, out GameObject go2));
+                    Assert.Same(other, go2);
+                    Assert.True(Vector3.Distance(new Vector3(0f, 1.5f, 0f), v2) < 1e-4f);
+
+                    var prevIgnore = HandleUtility.ignoreRaySnapObjects;
+                    HandleUtility.ignoreRaySnapObjects = new[] { child.transform };
+                    try
+                    {
+                        Assert.True(HandleUtility.FindNearestVertex(targetGui, new[] { child.transform, other.transform }, out Vector3 vIgnore, out GameObject goIgnore));
+                        Assert.Same(other, goIgnore);
+                        Assert.True(Vector3.Distance(new Vector3(0f, 1.5f, 0f), vIgnore) < 1e-4f);
+                    }
+                    finally { HandleUtility.ignoreRaySnapObjects = prevIgnore; }
+
+                    SceneVisibilityManager.instance.DisablePicking(child, false);
+                    try
+                    {
+                        Assert.True(HandleUtility.FindNearestVertex(targetGui, new[] { child.transform, other.transform }, null, out Vector3 v3, out GameObject go3));
+                        Assert.Same(other, go3);
+                    }
+                    finally { SceneVisibilityManager.instance.EnablePicking(child, false); }
+
+                    Assert.False(HandleUtility.FindNearestVertex(targetGui, Array.Empty<Transform>(), null, out _, out _));
+
+                    // PickRectObjects includes renderers without depth occlusion and camera gizmos,
+                    // does not resolve [SelectionBase] for non-prefabs, and respects visibility.
+                    var pickedAll = HandleUtility.PickRectObjects(new Rect(0, 0, 128, 128), true);
+                    Assert.Contains(child, pickedAll);
+                    Assert.Contains(other, pickedAll);
+                    Assert.Contains(camGo, pickedAll);
+                    Assert.DoesNotContain(parent, pickedAll);
+                    Assert.Empty(HandleUtility.PickRectObjects(new Rect(10, 10, 0, 10), true));
+
+                    SceneVisibilityManager.instance.DisablePicking(other, false);
+                    try
+                    {
+                        var pickedFiltered = HandleUtility.PickRectObjects(new Rect(0, 0, 128, 128), true);
+                        Assert.DoesNotContain(other, pickedFiltered);
+                    }
+                    finally { SceneVisibilityManager.instance.EnablePicking(other, false); }
+                }
+                finally { GUIClip.Restore(prevClip); }
+            }
+            finally
+            {
+                Handles.matrix = prevMatrix;
+                Event.current = prevEvt;
+                Camera.Internal_SetCurrent(prevCam);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(mesh2);
+                Object.DestroyImmediate(parent);
+                Object.DestroyImmediate(other);
+                Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(rt);
+            }
+        }
+
+        [Fact]
+        public void VisualHandlesUnmeasuredFamilyAndEdgeInputs()
+        {
+            var prevEvt = Event.current;
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new Capture();
+            Debug.unityLogger.logHandler = capture;
+            string[] keys =
+            {
+                "UnityEditor.HandleUtility.handleMaterial",
+                "UnityEditor.HandleUtility.PickGameObject",
+                "UnityEditor.HandleUtility.PickRectObjects",
+                "UnityEditor.HandleUtility.FindNearestVertex",
+                "UnityEditor.HandleUtility.FindSelectionBaseForPicking",
+            };
+            foreach (var k in keys) Unbound.Runtime.Stubs.Forget(k);
+            try
+            {
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    Assert.Null(HandleUtility.handleMaterial);
+                    Assert.Null(HandleUtility.PickGameObject(Vector2.zero, false));
+                    Assert.Empty(HandleUtility.PickRectObjects(new Rect(0, 0, 10, 10)));
+                    Assert.False(HandleUtility.FindNearestVertex(Vector2.zero, out _));
+                    Assert.Null(HandleUtility.FindSelectionBaseForPicking((GameObject)null));
+                    foreach (var k in keys)
+                        Assert.Contains(capture.Lines, l => l.Contains(k));
+                }
+
+                using (TestRelease.Pin(TestRelease.Measured))
+                {
+                    // Non-Repaint and degenerate inputs must not throw.
+                    Event.current = new Event { type = EventType.Layout };
+                    Handles.DrawAAPolyLine((Vector3[])null);
+                    Handles.DrawAAPolyLine(2f, -1, new[] { Vector3.zero, Vector3.right });
+                    Handles.DrawAAPolyLine(2f, new[] { Color.red }, new[] { Vector3.zero, Vector3.right });
+                    Handles.DrawAAConvexPolygon(null);
+                    Handles.DrawAAConvexPolygon(Vector3.zero, Vector3.right);
+                }
+            }
+            finally
+            {
+                foreach (var k in keys) Unbound.Runtime.Stubs.Forget(k);
+                Debug.unityLogger.logHandler = prevHandler;
+                Event.current = prevEvt;
+            }
+        }
     }
 }

@@ -717,6 +717,7 @@ namespace Unbound.Runtime
         internal static bool EditorHandleDrawingStateMeasured => Family == ReleaseFamily.Unity6000_0;
         internal static bool EditorHandleLineGeometryMeasured => Family == ReleaseFamily.Unity6000_0;
         internal static bool EditorHandlesMathMeasured => Family == ReleaseFamily.Unity6000_0;
+        internal static bool EditorHandlesVisualMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>Non-visual Editor GUI helpers (ShaderGUI, L10n, EditorGUIUtility icon/content/lock,
         /// SplitterState/SplitterGUILayout, EditorGUIExt.FromToRect, IMGUIContainer.cullingEnabled)
