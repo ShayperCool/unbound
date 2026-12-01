@@ -227,7 +227,7 @@ namespace UnityEditor
             if (n < 2) return false;
             if (colors != null && colors.Length < n)
             {
-                Debug.LogError("Length of colors array must be at least as large as the number of points.");
+                Debug.LogError("Colors array must be of equal of greater length to points array.");
                 return false;
             }
             return true;

@@ -321,10 +321,10 @@ namespace UnityEditor
                     if (ignore[i] != null) s_IgnoreSet.Add(ignore[i]);
 
             s_FilterSet.Clear();
-            bool hasFilter = filter != null && filter.Length > 0;
-            if (hasFilter)
+            if (filter != null)
                 for (int i = 0; i < filter.Length; i++)
                     if (filter[i] != null) s_FilterSet.Add(filter[i]);
+            bool hasFilter = s_FilterSet.Count > 0;
 
             s_PickEntries.Clear();
             GeometryUtility.CalculateFrustumPlanes(cam, s_FrustumPlanes);
