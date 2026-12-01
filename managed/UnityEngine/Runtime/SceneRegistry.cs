@@ -394,6 +394,7 @@ namespace Unbound.Runtime
             RemoveRoot(go);
             SetSceneRecursive(go.m_Transform, scene.Handle);
             scene.Roots.Add(go);
+            UnityEditor.EditorApplication.MarkHierarchyDirty(go);
         }
 
         // Measured root ownership combination, tests/projects/hiddenflags on 6000.0.71f1.
