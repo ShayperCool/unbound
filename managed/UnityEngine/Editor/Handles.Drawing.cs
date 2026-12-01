@@ -86,6 +86,11 @@ namespace UnityEditor
                 Stubs.Ignored(diagnosticKey, "draws nothing (Unbound draws no handles)");
                 return false;
             }
+            if (Camera.current == null)
+            {
+                Stubs.Ignored(diagnosticKey + ".2D", "draws nothing without a Camera.current (2D handle drawing is not measured)");
+                return false;
+            }
             return true;
         }
 
@@ -214,17 +219,51 @@ namespace UnityEditor
             GL.End();
         }
 
-        static void DrawAAPolyLineInternal(Texture2D lineTex, float width, Vector3[] points, Color[] colors, int count, Color defaultColor)
+        internal static bool ValidateAAPolyLineInputs(Vector3[] points, Color[] colors, int count, out int n)
         {
-            if (!CanDraw("Handles." + nameof(DrawAAPolyLine))) return;
-            if (points == null || count < 2) return;
-            int n = Math.Min(count, points.Length);
-            if (n < 2) return;
+            n = 0;
+            if (points == null || count < 2) return false;
+            n = Math.Min(count, points.Length);
+            if (n < 2) return false;
             if (colors != null && colors.Length < n)
             {
                 Debug.LogError("Length of colors array must be at least as large as the number of points.");
-                return;
+                return false;
             }
+            return true;
+        }
+
+        internal static Vector2 ComputeMiterOffset(Vector2 n0, bool has0, Vector2 n1, bool has1, float halfWidth, out bool bevel)
+        {
+            if (!has0 && !has1)
+            {
+                bevel = false;
+                return Vector2.zero;
+            }
+            if (!has0)
+            {
+                bevel = false;
+                return n1 * halfWidth;
+            }
+            if (!has1)
+            {
+                bevel = false;
+                return n0 * halfWidth;
+            }
+            Vector2 miter = 0.5f * (n0 + n1);
+            float lenSq = miter.sqrMagnitude;
+            bevel = 1f > lenSq * kMiterBevelRatio * kMiterBevelRatio;
+            if (lenSq > 0f)
+                miter *= Mathf.Min(1f / lenSq, kMiterMaxScale);
+            return miter * halfWidth;
+        }
+
+        static void DrawAAPolyLineInternal(Texture2D lineTex, float width, Vector3[] points, Color[] colors, int count, Color defaultColor)
+        {
+            if (!CanDraw("Handles." + nameof(DrawAAPolyLine))) return;
+            if (!ValidateAAPolyLineInputs(points, colors, count, out int n)) return;
+            if (lineTex != null)
+                Stubs.Ignored("Handles.DrawAAPolyLine.Texture2D", "custom line texture in Handles.DrawAAPolyLine is not measured");
             var mat = HandleUtility.GetWireMaterial(zTest);
             if (mat == null) return;
             var prevTex = mat.GetTexture(s_MainTexId);
@@ -281,16 +320,13 @@ namespace UnityEditor
                     Vector2 d1 = new Vector2(next.x - curr.x, next.y - curr.y);
                     float l0 = d0.magnitude;
                     float l1 = d1.magnitude;
-                    Vector2 p0 = l0 > 0f ? new Vector2(d0.y / l0, -d0.x / l0) : Vector2.zero;
-                    Vector2 p1 = l1 > 0f ? new Vector2(d1.y / l1, -d1.x / l1) : Vector2.zero;
-                    Vector2 miter = 0.5f * (p0 + p1);
-                    float lenSq = miter.sqrMagnitude;
-                    Vector2 scaled = miter;
-                    if (lenSq > 0f)
-                        scaled *= Mathf.Min(1f / lenSq, kMiterMaxScale);
-                    Vector2 off = scaled * halfW;
+                    bool has0 = l0 > 0f;
+                    bool has1 = l1 > 0f;
+                    Vector2 p0 = has0 ? new Vector2(d0.y / l0, -d0.x / l0) : Vector2.zero;
+                    Vector2 p1 = has1 ? new Vector2(d1.y / l1, -d1.x / l1) : Vector2.zero;
+                    Vector2 off = ComputeMiterOffset(p0, has0, p1, has1, halfW, out bool bevel);
                     Color ci = usePerVertexColor ? colors[i] * defaultColor : default;
-                    if (1f > lenSq * kMiterBevelRatio * kMiterBevelRatio)
+                    if (bevel)
                     {
                         Vector2 offA = p0 * halfW;
                         Vector2 offB = p1 * halfW;
@@ -369,16 +405,14 @@ namespace UnityEditor
                     Vector2 d1 = new Vector2(next.x - curr.x, next.y - curr.y);
                     float l0 = d0.magnitude;
                     float l1 = d1.magnitude;
-                    Vector2 n0 = l0 > 0f ? new Vector2(d0.y / l0, -d0.x / l0) * sign : Vector2.zero;
-                    Vector2 n1 = l1 > 0f ? new Vector2(d1.y / l1, -d1.x / l1) * sign : Vector2.zero;
-                    Vector2 miter = 0.5f * (n0 + n1);
-                    float lenSq = miter.sqrMagnitude;
-                    if (lenSq > 0f)
-                        miter *= Mathf.Min(1f / lenSq, kMiterMaxScale);
-                    Vector2 off = miter * 0.5f;
+                    bool has0 = l0 > 0f;
+                    bool has1 = l1 > 0f;
+                    Vector2 n0 = has0 ? new Vector2(d0.y / l0, -d0.x / l0) * sign : Vector2.zero;
+                    Vector2 n1 = has1 ? new Vector2(d1.y / l1, -d1.x / l1) * sign : Vector2.zero;
+                    Vector2 off = ComputeMiterOffset(n0, has0, n1, has1, 0.5f, out bool bevel);
                     Vector3 innerWorld = UnprojectFromScreen(cam, new Vector3(curr.x - off.x, curr.y - off.y, curr.z));
                     s_AaInnerPoints.Add(innerWorld);
-                    if (1f > lenSq * kMiterBevelRatio * kMiterBevelRatio)
+                    if (bevel)
                     {
                         Vector3 outA = UnprojectFromScreen(cam, new Vector3(curr.x + n0.x * 0.5f, curr.y + n0.y * 0.5f, curr.z));
                         Vector3 outB = UnprojectFromScreen(cam, new Vector3(curr.x + n1.x * 0.5f, curr.y + n1.y * 0.5f, curr.z));
@@ -883,6 +917,8 @@ namespace UnityEditor
 
         internal static Material GetWireMaterial(CompareFunction zTest)
         {
+            if (Camera.current == null)
+                Stubs.Ignored("HandleUtility.ApplyWireMaterial.2D", "2D handle wire material without Camera.current is not measured");
             var mat = Camera.current != null
                 ? LoadOrCreateMaterial(ref s_HandleWireMaterial, "SceneView/HandleLines.mat", "Hidden/Handles Lines")
                 : LoadOrCreateMaterial(ref s_HandleWireMaterial2D, "SceneView/2DHandleLines.mat", "Hidden/2D Handles Lines");
@@ -892,6 +928,8 @@ namespace UnityEditor
 
         internal static Material GetDottedWireMaterial(CompareFunction zTest)
         {
+            if (Camera.current == null)
+                Stubs.Ignored("HandleUtility.ApplyDottedWireMaterial.2D", "2D handle dotted wire material without Camera.current is not measured");
             var mat = Camera.current != null
                 ? LoadOrCreateMaterial(ref s_HandleDottedWireMaterial, "SceneView/HandleDottedLines.mat", "Hidden/Handles Dotted Lines")
                 : LoadOrCreateMaterial(ref s_HandleDottedWireMaterial2D, "SceneView/2DHandleDottedLines.mat", "Hidden/2D Handles Dotted Lines");

@@ -308,6 +308,15 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ vertices
 
+        /// <summary>Direct read-only access to the mesh's vertex positions for engine systems
+        /// (e.g. scene picking and vertex snapping) without enforcing <see cref="isReadable"/>
+        /// or cloning.</summary>
+        internal Vector3[] EngineVertices()
+        {
+            EnsureModelLoaded();
+            return m_Vertices;
+        }
+
         public Vector3[] vertices
         {
             get

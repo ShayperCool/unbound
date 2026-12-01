@@ -349,14 +349,21 @@ public sealed class HandlesVisualProbe : MonoBehaviour
             var hitFront = HandleUtility.PickGameObject(center, false);
             Record("pick.front", hitFront != null ? hitFront.name : "null");
 
-            var hitMiss = HandleUtility.PickGameObject(corner, false);
+            var hitMiss = HandleUtility.PickGameObject(corner, false, null, null, out int missMatIdx);
             Record("pick.miss", hitMiss != null ? hitMiss.name : "null");
+            Record("pick.missMat", missMatIdx);
 
             var hitIgnore = HandleUtility.PickGameObject(center, false, new[] { m_FrontCube });
             Record("pick.ignoreFront", hitIgnore != null ? hitIgnore.name : "null");
 
             var hitFilter = HandleUtility.PickGameObject(center, false, null, new[] { m_BackCube });
             Record("pick.filterBack", hitFilter != null ? hitFilter.name : "null");
+
+            var hitEmptyFilter = HandleUtility.PickGameObject(center, false, null, Array.Empty<GameObject>());
+            Record("pick.emptyFilter", hitEmptyFilter != null ? hitEmptyFilter.name : "null");
+
+            var hitNullElemFilter = HandleUtility.PickGameObject(center, false, null, new GameObject[] { null });
+            Record("pick.nullElemFilter", hitNullElemFilter != null ? hitNullElemFilter.name : "null");
 
             SceneVisibilityManager.instance.DisablePicking(m_FrontCube, false);
             var hitDisabled = HandleUtility.PickGameObject(center, false);
@@ -373,6 +380,12 @@ public sealed class HandlesVisualProbe : MonoBehaviour
                 Record("pick.sideSelectBase", hitSideBase != null ? hitSideBase.name : "null");
                 Record("pick.sideSelectBaseMat", firstMatIdx);
 
+                // Picking-disabled [SelectionBase] parent is skipped by FindSelectionBaseForPicking.
+                SceneVisibilityManager.instance.DisablePicking(m_SideParent, false);
+                var hitSideBaseDisabled = HandleUtility.PickGameObject(sidePt, true);
+                SceneVisibilityManager.instance.EnablePicking(m_SideParent, false);
+                Record("pick.sideBaseDisabled", hitSideBaseDisabled != null ? hitSideBaseDisabled.name : "null");
+
                 // Second-click selectPrefabRoot: when SideParent is already selected, picking SideChild returns SideChild.
                 Selection.activeGameObject = m_SideParent;
                 var hitSideSecond = HandleUtility.PickGameObject(sidePt, true, null, null, out int secondMatIdx);
@@ -383,6 +396,27 @@ public sealed class HandlesVisualProbe : MonoBehaviour
             {
                 Selection.activeGameObject = prevSel;
             }
+
+            // Measure whether Handles.SetCamera alters RenderTexture.active when targetTexture is non-null.
+            RenderTexture.active = null;
+            Handles.SetCamera(rect, m_Cam);
+            Record("camera.setCameraActiveRT", RenderTexture.active == null ? "null" : RenderTexture.active.name);
+            RenderTexture.active = m_SceneRt;
+            Handles.SetCamera(rect, m_Cam);
+
+            // Measure DrawAAPolyLine short colors array behavior under Repaint.
+            var aaLogs = new List<string>();
+            Application.LogCallback onLog = (msg, _, type) => aaLogs.Add(type + ":" + msg);
+            Application.logMessageReceived += onLog;
+            try
+            {
+                Handles.DrawAAPolyLine(2f, new[] { Color.red }, new[] { Vector3.zero, Vector3.right });
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+            }
+            Record("aa.shortColorsLog", string.Join(" | ", aaLogs));
 
             var hitSub0 = HandleUtility.PickGameObject(sub0Pt, out int matIdx0);
             var hitSub1 = HandleUtility.PickGameObject(sub1Pt, out int matIdx1);

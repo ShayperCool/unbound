@@ -516,6 +516,13 @@ namespace Unbound.UIElements
                         }
                     }
                 }
+                else if (classId == 23) // MeshRenderer (handles cap prefab uses MeshFilter only; material is supplied at draw time)
+                {
+                }
+                else
+                {
+                    Debug.LogWarning($"Unbound: editor resource GameObject '{go.name}' component {pathId} (class {classId}) is not supported.");
+                }
             }
             catch (Exception e)
             {
