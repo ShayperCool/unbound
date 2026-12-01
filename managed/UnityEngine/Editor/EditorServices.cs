@@ -75,14 +75,129 @@ namespace UnityEditor
         public static void ShowLogin() { }
     }
 
+    [AttributeUsage(AttributeTargets.Assembly)]
+    public sealed partial class LocalizationAttribute : Attribute
+    {
+        readonly string m_LocGroupName;
+
+        internal string locGroupName
+        {
+            get
+            {
+                if (!Compat.EditorToolsManagerMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.LocalizationAttribute.locGroupName");
+                    return null;
+                }
+                return m_LocGroupName;
+            }
+        }
+
+        public LocalizationAttribute(string locGroupName = null)
+        {
+            if (!Compat.EditorToolsManagerMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.LocalizationAttribute.ctor");
+                return;
+            }
+            m_LocGroupName = locGroupName;
+        }
+    }
+
     /// <summary>The Editor's localization: Unbound's Editor speaks English, the language package
     /// strings are written in.</summary>
     public static partial class L10n
     {
+        readonly struct LocKey : IEquatable<LocKey>
+        {
+            public readonly string defaultString;
+            public readonly string groupName;
+
+            public LocKey(string text, string group)
+            {
+                defaultString = text ?? string.Empty;
+                groupName = group ?? string.Empty;
+            }
+
+            public bool Equals(LocKey other) => defaultString == other.defaultString && groupName == other.groupName;
+            public override bool Equals(object obj) => obj is LocKey other && Equals(other);
+            public override int GetHashCode() => unchecked((defaultString.GetHashCode() * 397) ^ groupName.GetHashCode());
+        }
+
+        static readonly object s_Lock = new object();
+        static readonly Dictionary<Assembly, string> s_GroupNames = new Dictionary<Assembly, string>(128);
+        static readonly Dictionary<LocKey, string> s_LocalizedStringCache = new Dictionary<LocKey, string>();
+
+        static bool ToolsManagerMeasured(string member)
+        {
+            if (Compat.EditorToolsManagerMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.L10n." + member);
+            return false;
+        }
+
+        internal static void ClearCache()
+        {
+            if (!ToolsManagerMeasured(nameof(ClearCache))) return;
+            lock (s_Lock)
+                s_LocalizedStringCache.Clear();
+        }
+
+        internal static void ClearDomainCaches()
+        {
+            lock (s_Lock)
+            {
+                s_GroupNames.Clear();
+                s_LocalizedStringCache.Clear();
+            }
+            s_HasLocalizationAttribute.Clear();
+        }
+
+        internal static string GetGroupName(Assembly assembly)
+        {
+            if (!ToolsManagerMeasured(nameof(GetGroupName))) return null;
+            if (assembly == null) return null;
+            lock (s_Lock)
+            {
+                if (!s_GroupNames.TryGetValue(assembly, out var name))
+                {
+                    var attrs = assembly.GetCustomAttributes(typeof(LocalizationAttribute), true);
+                    if (attrs.Length > 0 && attrs[0] is LocalizationAttribute locAttr)
+                        name = locAttr.locGroupName ?? assembly.GetName().Name;
+                    s_GroupNames[assembly] = name;
+                }
+                return name;
+            }
+        }
+
         public static string Tr(string str)
         {
             LocalizationDatabase.CheckLanguagePacks();
             return str;
+        }
+
+        internal static string Tr(string str, object context)
+        {
+            if (!ToolsManagerMeasured(nameof(Tr))) return null;
+            return Tr(str, context?.GetType().Assembly);
+        }
+
+        internal static string Tr(string str, Assembly groupAssembly)
+        {
+            if (!ToolsManagerMeasured(nameof(Tr))) return null;
+            if (!LocalizationDatabase.enableEditorLocalization)
+                return str;
+            if (string.IsNullOrEmpty(str))
+                return str;
+            lock (s_Lock)
+            {
+                var groupName = GetGroupName(groupAssembly);
+                var key = new LocKey(str, groupName);
+                if (s_LocalizedStringCache.TryGetValue(key, out var localized))
+                    return localized;
+                LocalizationDatabase.CheckLanguagePacks();
+                s_LocalizedStringCache[key] = str;
+                return str;
+            }
         }
 
         public static string[] Tr(string[] str_list)
