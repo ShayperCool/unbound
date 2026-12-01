@@ -125,7 +125,9 @@ namespace UnityEngine
                     return;
                 }
                 float clamped = Mathf.Clamp(value, -3f, 3f);
-                bool changed = m_Pitch != clamped;
+                // Unity 6000.0.71f1 compares pre-clamp pitch against m_Pitch before marking dirty
+                // (measured: tests/projects/prefabdirtyapi clamped.same audPitch=True).
+                bool changed = m_Pitch != value;
                 m_Pitch = clamped;
                 m_Dirty = true;
                 if (changed) UnityEditor.EditorUtility.MarkObjectDirty(this);

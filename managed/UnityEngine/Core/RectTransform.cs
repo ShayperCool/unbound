@@ -66,11 +66,12 @@ namespace UnityEngine
                 if (m_AnchoredPosition != value)
                 {
                     m_AnchoredPosition = value;
-                    MarkChanged(layoutChanged: true, deferDirty: false);
-                    // Unity 6000.0.71f1 increments RectTransform's dirty count twice on anchoredPosition
-                    // changes (measured: tests/projects/prefabdirtyapi rect.anchoredPosition, offsetMin,
-                    // offsetMax, setInsetAndSizeFromParentEdge, anchoredPosition3D.xy).
-                    UnityEditor.EditorUtility.MarkObjectDirty(this);
+                    MarkChanged(layoutChanged: true, deferDirty: true);
+                    // Unity 6000.0.71f1 records one immediate dirty and one coalesced deferred
+                    // Transform dirty on anchoredPosition changes (measured:
+                    // tests/projects/prefabdirtyapi rect.anchoredPosition=+2,
+                    // rect.anchoredPosition.consecutive=3, rect.anchoredPosition3D.xyz=2,
+                    // offsetMin=+3, offsetMax=+3, setInsetAndSizeFromParentEdge=+5).
                     UnityEditor.EditorUtility.MarkObjectDirty(this);
                 }
             }

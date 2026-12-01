@@ -2158,6 +2158,61 @@ namespace UnityEngine.Tests
             Transform.FlushAllPendingDirty();
             Assert.False(EditorUtility.IsDirty(optRoot.transform));
             Assert.False(EditorUtility.IsDirty(optRoot.transform.GetChild(0)));
+
+            // R6 finding 2: RectTransform.anchoredPosition records 1 immediate + 1 coalesced deferred dirty,
+            // and AudioSource.pitch compares pre-clamp value (measured: tests/projects/prefabdirtyapi).
+            var rt2Go = new GameObject("RtConsecutive", typeof(RectTransform));
+            m_Made.Add(rt2Go);
+            var rt2 = rt2Go.GetComponent<RectTransform>();
+            EditorUtility.ClearDirty(rt2);
+            rt2.anchoredPosition = new Vector2(10f, 20f);
+            rt2.anchoredPosition = new Vector2(30f, 40f);
+            Assert.Equal(3, EditorUtility.GetDirtyCount(rt2));
+            EditorUtility.ClearDirty(rt2);
+            rt2.anchoredPosition3D = new Vector3(50f, 60f, 7f);
+            Assert.Equal(2, EditorUtility.GetDirtyCount(rt2));
+            var aud2 = rt2Go.AddComponent<AudioSource>();
+            aud2.pitch = 3f;
+            EditorUtility.ClearDirty(aud2);
+            aud2.pitch = 5f;
+            Assert.True(EditorUtility.IsDirty(aud2));
+            Assert.Equal(3f, aud2.pitch);
+        }
+
+        struct ParallelMoveJob : UnityEngine.Jobs.IJobParallelForTransform
+        {
+            public void Execute(int index, UnityEngine.Jobs.TransformAccess transform)
+            {
+                transform.localPosition = new Vector3(index + 1f, 2f, 3f);
+                transform.localRotation = Quaternion.Euler(0f, index % 90, 0f);
+                transform.localScale = new Vector3(1f, 1.5f, 1f);
+            }
+        }
+
+        /// <summary>R6 finding 1: concurrent IJobParallelForTransform worker writes across independent
+        /// root hierarchies safely enqueue deferred Transform dirtying without corrupting the queue.</summary>
+        [Fact]
+        public void ParallelTransformJobsQueuePendingDirtySafely()
+        {
+            const int count = 64;
+            var transforms = new Transform[count];
+            for (int i = 0; i < count; i++)
+            {
+                var go = new GameObject("ParTr_" + i);
+                m_Made.Add(go);
+                transforms[i] = go.transform;
+                EditorUtility.ClearDirty(transforms[i]);
+            }
+            using (var access = new UnityEngine.Jobs.TransformAccessArray(transforms, desiredJobCount: 8))
+                UnityEngine.Jobs.IJobParallelForTransformExtensions.Schedule(new ParallelMoveJob(), access).Complete();
+            for (int i = 0; i < count; i++)
+            {
+                Assert.Equal(new Vector3(i + 1f, 2f, 3f), transforms[i].localPosition);
+                Assert.False(EditorUtility.IsDirty(transforms[i]));
+            }
+            Transform.FlushAllPendingDirty();
+            for (int i = 0; i < count; i++)
+                Assert.Equal(1, EditorUtility.GetDirtyCount(transforms[i]));
         }
     }
 }

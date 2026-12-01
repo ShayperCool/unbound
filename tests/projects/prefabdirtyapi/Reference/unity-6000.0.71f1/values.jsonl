@@ -32,7 +32,7 @@
 {"k":"audio.loop","v":"same=False(0) diff=True(1)"}
 {"k":"audio.mute","v":"same=False(0) diff=True(1)"}
 {"k":"audio.enabled","v":"same=False(0) diff=True(1)"}
-{"k":"clamped.same","v":"audVol=False camFov=False rbMass=True"}
+{"k":"clamped.same","v":"audVol=False audPitch=True camFov=False rbMass=True"}
 {"k":"go.layer","v":"same=False(0) diff=True(1)"}
 {"k":"go.setActive","v":"same=False(0) diff=True(1)"}
 {"k":"go.tag","v":"same=True(1) diff=True(1)"}
@@ -51,6 +51,8 @@
 {"k":"rect.anchoredPosition3D.same","v":"imm=False(0) afterImport=False"}
 {"k":"rect.anchoredPosition3D.xy","v":"imm=True(2) afterClearImport=False"}
 {"k":"rect.anchoredPosition3D.zOnly","v":"imm=False afterImport=True"}
+{"k":"rect.anchoredPosition.consecutive","v":3}
+{"k":"rect.anchoredPosition3D.xyz","v":2}
 {"k":"rect.localPosition.same","v":"imm=False afterImport=False"}
 {"k":"rect.localPosition","v":"imm=False afterImport=True"}
 {"k":"transform.same","v":"imm=False afterImport=False"}

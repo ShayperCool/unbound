@@ -430,29 +430,40 @@ namespace UnityEngine
         /// <summary>Whether a pose setter queued deferred dirtying on this Transform (flushed by
         /// EditorUtility.GetDirtyCount on this Transform, AssetDatabase.ImportAsset, or a changed-file
         /// save; matches Unity 6000.0.71f1, tests/projects/prefabdirtyapi).</summary>
-        internal bool m_PendingDirty;
+        internal volatile bool m_PendingDirty;
+        static readonly object s_PendingDirtyLock = new object();
         static readonly List<int> s_PendingDirtyIds = new List<int>();
         static int s_PendingCleared;
+        static volatile bool s_HasPendingDirty;
 
-        internal static bool HasPendingDirty => s_PendingDirtyIds.Count > 0;
+        internal static bool HasPendingDirty => s_HasPendingDirty;
 
         internal void QueuePendingDirty()
         {
             if (m_PendingDirty || m_Destroyed) return;
             if (ComponentFactory.IsDeserializing || PrefabRecordTiming.Quiet > 0 || UnityEditor.EditorUtility.SuppressSetterDirty > 0 || ScriptedImports.Importing) return;
-            m_PendingDirty = true;
-            s_PendingDirtyIds.Add(GetInstanceID());
+            lock (s_PendingDirtyLock)
+            {
+                if (m_PendingDirty || m_Destroyed) return;
+                m_PendingDirty = true;
+                s_PendingDirtyIds.Add(m_InstanceID);
+                s_HasPendingDirty = true;
+            }
         }
 
         internal void ClearPendingDirty()
         {
             if (!m_PendingDirty) return;
-            m_PendingDirty = false;
-            if (++s_PendingCleared >= 1024 && s_PendingCleared * 2 >= s_PendingDirtyIds.Count)
-                CompactPendingDirty();
+            lock (s_PendingDirtyLock)
+            {
+                if (!m_PendingDirty) return;
+                m_PendingDirty = false;
+                if (++s_PendingCleared >= 1024 && s_PendingCleared * 2 >= s_PendingDirtyIds.Count)
+                    CompactPendingDirtyLocked();
+            }
         }
 
-        static void CompactPendingDirty()
+        static void CompactPendingDirtyLocked()
         {
             int write = 0;
             for (int i = 0; i < s_PendingDirtyIds.Count; i++)
@@ -464,28 +475,57 @@ namespace UnityEngine
             if (write < s_PendingDirtyIds.Count)
                 s_PendingDirtyIds.RemoveRange(write, s_PendingDirtyIds.Count - write);
             s_PendingCleared = 0;
+            s_HasPendingDirty = s_PendingDirtyIds.Count > 0;
         }
 
         internal void FlushPendingDirty()
         {
             if (!m_PendingDirty) return;
-            ClearPendingDirty();
-            if (!m_Destroyed) UnityEditor.EditorUtility.MarkObjectDirtyDirect(this);
+            bool flushed;
+            lock (s_PendingDirtyLock)
+            {
+                flushed = m_PendingDirty;
+                if (flushed)
+                {
+                    m_PendingDirty = false;
+                    if (++s_PendingCleared >= 1024 && s_PendingCleared * 2 >= s_PendingDirtyIds.Count)
+                        CompactPendingDirtyLocked();
+                }
+            }
+            if (flushed && !m_Destroyed) UnityEditor.EditorUtility.MarkObjectDirtyDirect(this);
         }
 
         internal static void FlushAllPendingDirty()
         {
-            if (s_PendingDirtyIds.Count == 0) return;
-            for (int i = 0; i < s_PendingDirtyIds.Count; i++)
+            if (!s_HasPendingDirty) return;
+            List<Transform> pending = null;
+            lock (s_PendingDirtyLock)
             {
-                if (ObjectRegistry.FindById(s_PendingDirtyIds[i]) is Transform tr && tr.m_PendingDirty)
+                if (s_PendingDirtyIds.Count == 0)
                 {
-                    tr.m_PendingDirty = false;
-                    if (!tr.m_Destroyed) UnityEditor.EditorUtility.MarkObjectDirtyDirect(tr);
+                    s_HasPendingDirty = false;
+                    return;
                 }
+                for (int i = 0; i < s_PendingDirtyIds.Count; i++)
+                {
+                    if (ObjectRegistry.FindById(s_PendingDirtyIds[i]) is Transform tr && tr.m_PendingDirty)
+                    {
+                        tr.m_PendingDirty = false;
+                        if (!tr.m_Destroyed)
+                        {
+                            pending ??= new List<Transform>();
+                            pending.Add(tr);
+                        }
+                    }
+                }
+                s_PendingDirtyIds.Clear();
+                s_PendingCleared = 0;
+                s_HasPendingDirty = false;
             }
-            s_PendingDirtyIds.Clear();
-            s_PendingCleared = 0;
+            if (pending != null)
+                for (int i = 0; i < pending.Count; i++)
+                    if (!pending[i].m_Destroyed)
+                        UnityEditor.EditorUtility.MarkObjectDirtyDirect(pending[i]);
         }
 
         /// <summary>This transform changed: it and every descendant must recompute their world state.</summary>
