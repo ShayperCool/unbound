@@ -1,0 +1,163 @@
+{"k":"reader.type","v":true}
+{"k":"reader.func.output","v":"alpha|beta|gamma"}
+{"k":"reader.func.linesCount","v":3}
+{"k":"prog.type","v":true}
+{"k":"prog.default.hasProcess","v":true}
+{"k":"prog.default.hasExitedBeforeStart","v":true}
+{"k":"prog.nullProc.hasExited","v":"InvalidOperationException:You cannot call HasExited before calling Start"}
+{"k":"prog.nullProc.retrieve","v":"Failed to retrieve process startInfo"}
+{"k":"prog.getSi.same","v":true}
+{"k":"prog.retrieve.0","v":"Filename: /bin/sh"}
+{"k":"prog.retrieve.1","v":"Arguments: -c \"printf 'out1\\nout2\\n'; printf 'err1\\n' >&2; exit 7\""}
+{"k":"prog.retrieve.hasMonoVar","v":true}
+{"k":"prog.logSi.matchesRetrieve","v":true}
+{"k":"prog.run.hasExited","v":true}
+{"k":"prog.run.exitCode","v":7}
+{"k":"prog.run.idPositive","v":true}
+{"k":"prog.run.cbFired","v":true}
+{"k":"prog.run.stdout","v":"out1|out2"}
+{"k":"prog.run.stdoutStr","v":"out1\nout2\n"}
+{"k":"prog.run.stderr","v":"err1"}
+{"k":"prog.run.stderrStr","v":"err1\n"}
+{"k":"prog.run.allOutput","v":"stdout:\nout1\nout2\nstderr:\nerr1\n"}
+{"k":"prog.stdin.waitMsTrue","v":true}
+{"k":"prog.stdin.stdout","v":"stdin_line1|stdin_line2"}
+{"k":"prog.stdin.exitCode","v":0}
+{"k":"prog.kill.waitTimeoutFalse","v":false}
+{"k":"prog.kill.before","v":false}
+{"k":"prog.kill.after","v":true}
+{"k":"prog.rsp.header","v":"Responsefile: Temp/UnityTempFileProbeRsp Contents: "}
+{"k":"prog.rsp.body","v":"rsp-content-123"}
+{"k":"paths.type","v":true}
+{"k":"paths.invalidChars","v":"00,2F"}
+{"k":"paths.createTemp.exists","v":true}
+{"k":"paths.createTemp.distinct","v":true}
+{"k":"paths.createTemp.inTemp","v":true}
+{"k":"paths.name.file","v":"item.txt"}
+{"k":"paths.name.dir","v":"MyFolder"}
+{"k":"paths.name.dirSlash","v":"MyFolder"}
+{"k":"paths.name.missing","v":true}
+{"k":"paths.eq.nullNull","v":true}
+{"k":"paths.eq.emptyEmpty","v":true}
+{"k":"paths.eq.nullEmpty","v":false}
+{"k":"paths.eq.emptyNull","v":false}
+{"k":"paths.eq.dotNorm","v":true}
+{"k":"paths.eq.caseSensitive","v":false}
+{"k":"paths.eq.caseIgnore","v":true}
+{"k":"paths.asset1.ok","v":true}
+{"k":"paths.asset1.empty","v":false}
+{"k":"paths.asset2.extOk","v":true}
+{"k":"paths.asset2.extBad","v":false}
+{"k":"paths.asset3.ok","v":"True|"}
+{"k":"paths.asset3.null","v":"False|Asset path error: '' is not valid: Asset path is empty"}
+{"k":"paths.asset3.empty","v":"False|Asset path error: '' is not valid: Asset path is empty"}
+{"k":"paths.asset3.trailingSlash","v":"False|Asset path error: '' is not valid: The asset name is empty"}
+{"k":"paths.asset3.dotPrefix","v":"False|Asset path error: '.hidden' is not valid: Do not prefix asset name with '.'"}
+{"k":"paths.asset3.spacePrefix","v":"False|Asset path error: ' lead.txt' is not valid: Do not prefix asset name with white space"}
+{"k":"paths.asset3.badExt","v":"False|Asset path error: 'Bar.txt' is not valid: Incorrect extension. Required extension is: '.mat'"}
+{"k":"paths.asset3.nulChar","v":"False|Asset path error: 'Assets/a\\0b.txt' is not valid: Illegal characters in path."}
+{"k":"paths.asset3.literalEscapes","v":"False|Asset path error: '.a\\'\\\"\\\\\\n\\r\\t\\u00e9' is not valid: Do not prefix asset name with '.'"}
+{"k":"paths.file1.ok","v":true}
+{"k":"paths.file2.extOk","v":true}
+{"k":"paths.file3.ok","v":"True|"}
+{"k":"paths.file3.empty","v":"False|Asset path error: '' is not valid: The filename is empty"}
+{"k":"paths.file3.slash","v":"False|Asset path error: 'Sub/Bar.mat' is not valid: The filename contains invalid characters"}
+{"k":"paths.file3.dotPrefix","v":"False|Asset path error: '.hidden' is not valid: Do not prefix filename with '.'"}
+{"k":"paths.file3.spacePrefix","v":"False|Asset path error: ' lead' is not valid: Do not prefix filename with white space"}
+{"k":"paths.file3.badExt","v":"False|Asset path error: 'Bar.txt' is not valid: Incorrect extension. Required extension is: '.mat'"}
+{"k":"paths.validLog.ok","v":"True|"}
+{"k":"paths.validLog.bad","v":"False|Error:Asset path error: '.bad' is not valid: Do not prefix asset name with '.'"}
+{"k":"paths.checkDir.ok","v":"True|"}
+{"k":"paths.checkDir.missing","v":"False|Error:Parent directory must exist before creating asset at: Assets/NoSuchFolder999/New.asset"}
+{"k":"paths.checkDir.badPath","v":"False|Error:Asset path error: '.bad' is not valid: Do not prefix asset name with '.'"}
+{"k":"paths.makeValid.basic","v":"helloworld"}
+{"k":"paths.makeValid.diacritic","v":"café"}
+{"k":"paths.makeValid.combining","v":"résumé"}
+{"k":"paths.makeValid.standaloneMark","v":"abc"}
+{"k":"paths.makeValid.surrogate","v":"hi😀ok"}
+{"k":"paths.rel.sibling","v":"..\\d\\e.txt"}
+{"k":"paths.rel.caseInsensitive","v":"c"}
+{"k":"paths.rel.same","v":""}
+{"k":"paths.rel.deep","v":"..\\..\\..\\x"}
+{"k":"paths.rel.winSep","v":"..\\baz\\qux.cs"}
+{"k":"dialog.optOut.machineDefault","v":false}
+{"k":"dialog.optOut.sessionDefault","v":false}
+{"k":"dialog.optOut.machineSet","v":"True|True"}
+{"k":"dialog.optOut.sessionSet","v":"True|True"}
+{"k":"dialog.optOut.invalidGet","v":"NotImplementedException:The DialogOptOut type named 99 has not been implemented."}
+{"k":"dialog.optOut.invalidSet","v":"NotImplementedException:The DialogOptOut type named 99 has not been implemented."}
+{"k":"dialog.optOut.true5","v":"True|"}
+{"k":"dialog.optOut.true6Empty","v":"True|"}
+{"k":"dialog.optOut.false5","v":"False|False|"}
+{"k":"dialog.optOut.false6","v":"False|"}
+{"k":"dialog.optOut.falseNoText","v":"ArgumentException:Both 'title' and 'message' strings are null or empty"}
+{"k":"dialog.complex.noButtons","v":"ArgumentException:All three 'ok', 'cancel' and 'alt' strings are null or empty"}
+{"k":"dialog.complex.noText","v":"ArgumentException:Both 'title' and 'message' strings are null or empty"}
+{"k":"dialog.complex.valid","v":"1|"}
+{"k":"dialog.complex.altCancel","v":2}
+{"k":"dialog.complex.cancelMid","v":1}
+{"k":"dialog.complex.bothCancel","v":2}
+{"k":"dialog.complex.altLowerCancel","v":2}
+{"k":"dialog.complex.okCancel","v":1}
+{"k":"dialog.complex.emptyMid","v":1}
+{"k":"dialog.complex.okOnly","v":1}
+{"k":"dialog.complex.cancelOnly","v":1}
+{"k":"dialog.complex.altOnly","v":1}
+{"k":"util.getAssetPath.null","v":""}
+{"k":"util.getAssetPath.sceneGo","v":""}
+{"k":"util.getAssetPath.script","v":"Assets/Scripts/EditorUtilsProgramProbe.cs"}
+{"k":"util.buildResourceFile","v":false}
+{"k":"util.reconnectNull","v":false}
+{"k":"util.compileCSharp.obsolete","v":"True|Use UnityEditor.Compilation.AssemblyBuilder instead"}
+{"k":"util.compileCSharp.call","v":"NotSupportedException:CompileCSharp is no longer supported. Use UnityEditor.Compilation.AssemblyBuilder instead."}
+{"k":"util.unloadUnused","v":""}
+{"k":"util.unloadUnusedIgnore","v":""}
+{"k":"util.internalCreateGo.name","v":"RawHideGo"}
+{"k":"util.internalCreateGo.flags","v":"DontSaveInEditor"}
+{"k":"util.internalCreateGo.compCount","v":0}
+{"k":"util.internalCreateGo.hasTransformBefore","v":false}
+{"k":"util.internalCreateGo.hasTransformAfter","v":true}
+{"k":"util.createGoHideFlags.seenInAwake","v":"DontSaveInEditor"}
+{"k":"util.natObj.same","v":0}
+{"k":"util.natObj.2vs10","v":-1}
+{"k":"util.natObj.10vs2","v":1}
+{"k":"util.natObj.caseEq","v":0}
+{"k":"util.natObj.emptyVsNonEmpty","v":-1}
+{"k":"util.autoRefresh.default","v":false}
+{"k":"util.autoRefresh.mode0","v":false}
+{"k":"util.autoRefresh.mode1","v":false}
+{"k":"util.autoRefresh.mode2","v":false}
+{"k":"util.playModeTint.playMode","v":"0.8,0.8,0.8,1"}
+{"k":"util.defParent.initial","v":true}
+{"k":"util.prefab.typeNull","v":"ArgumentNullException:componentOrGameObject"}
+{"k":"util.prefab.typeScene","v":"None"}
+{"k":"util.prefab.parentScene","v":true}
+{"k":"util.prefab.findRootScene","v":true}
+{"k":"util.prefab.reconnectScene","v":false}
+{"k":"util.prefab.typeAsset","v":"Prefab"}
+{"k":"util.prefab.getAssetPathPrefab","v":"Assets/ProbeSlice14Temp.prefab"}
+{"k":"util.prefab.instNonNull","v":true}
+{"k":"util.prefab.typeInst","v":"PrefabInstance"}
+{"k":"util.prefab.parentInstMatch","v":true}
+{"k":"util.prefab.findRootChild","v":true}
+{"k":"util.prefab.replace2","v":true}
+{"k":"util.prefab.replace3","v":true}
+{"k":"util.hiddenObj.null","v":true}
+{"k":"util.hiddenObj.normal","v":false}
+{"k":"util.hiddenObj.hidden","v":true}
+{"k":"util.hiddenObj.hideAndDontSave","v":false}
+{"k":"util.hiddenEd.null","v":true}
+{"k":"util.hiddenEd.normal","v":false}
+{"k":"util.hiddenEd.hidden","v":true}
+{"k":"util.hiddenEd.hideInspectorField","v":true}
+{"k":"util.hiddenEd.debugMode","v":false}
+{"k":"util.customMenu.int5Reset","v":"-1|0"}
+{"k":"util.customMenu.sep6Reset","v":"-1|0"}
+{"k":"util.customMenu.screenReset","v":"-1|0"}
+{"k":"goUtil.updateChildren.empty","v":-1}
+{"k":"goUtil.updateChildren.leaf","v":-1}
+{"k":"goUtil.updateChildren.withChild","v":"2|"}
+{"k":"goUtil.setDefParent.noAlign","v":"True|1,2,3|0"}
+{"k":"goUtil.setDefParent.align","v":"True|0,0,0|5"}
+{"k":"goUtil.setDefParent.nullNone","v":true}
+{"k":"complete","v":true}
