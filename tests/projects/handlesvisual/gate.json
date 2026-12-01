@@ -1,0 +1,16 @@
+{
+  "commands": [
+    "python3 tests/projects/handlesvisual/run.py gate"
+  ],
+  "summary": "handlesvisual.*: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/Handles.Drawing.cs",
+    "managed/UnityEngine/Editor/Handles.Math.cs",
+    "managed/UnityEngine/Editor/HandleUtility.Picking.cs",
+    "managed/UnityEngine/Editor/Editors.cs",
+    "managed/UnityEngine/UIElements/Assets/UiAssets.cs",
+    "tests/projects/handlesvisual/",
+    "tests/projects/imguiskin/",
+    "tests/projects/uitkbindings/"
+  ]
+}

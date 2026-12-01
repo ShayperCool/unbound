@@ -1,0 +1,32 @@
+{
+  "caps_lit_unlit.png": {
+    "mean": 0.1,
+    "worst": 2,
+    "over8": 0,
+    "reason": "Observed 0.00 mean / 0 worst / 0 over-8 on Linux OpenGL Core and Vulkan"
+  },
+  "discs_and_arcs.png": {
+    "mean": 0.1,
+    "worst": 2,
+    "over8": 0,
+    "reason": "Observed 0.00 mean / 0 worst / 0 over-8 on Linux OpenGL Core and Vulkan"
+  },
+  "lines_basic.png": {
+    "mean": 0.1,
+    "worst": 2,
+    "over8": 0,
+    "reason": "Observed 0.00 mean / 1 worst / 0 over-8 on Linux OpenGL Core and Vulkan"
+  },
+  "ztest_depth.png": {
+    "mean": 0.1,
+    "worst": 2,
+    "over8": 0,
+    "reason": "Observed 0.00 mean / 0 worst / 0 over-8 on Linux OpenGL Core and Vulkan"
+  },
+  "aa_and_polys.png": {
+    "mean": 1.6,
+    "worst": 140,
+    "over8": 500,
+    "reason": "Uniform DrawAAPolyLine, DrawAAConvexPolygon, and DrawSolidRectangleWithOutline match with mean 0.00 / worst <= 1 / 0 over-8; the multi-color DrawAAPolyLine(width, colors, points) band differs (observed 1.52 mean / 138 worst / 486 over-8 on GL, 1.47 / 138 / 480 on Vulkan) because Unity 6000.0.71f1 shifts per-vertex colors diagonally across the strip whereas Unbound assigns colors[i] to both strip vertices of point i"
+  }
+}
