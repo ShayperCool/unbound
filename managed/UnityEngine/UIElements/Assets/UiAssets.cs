@@ -337,7 +337,11 @@ namespace Unbound.UIElements
                 var fields = root.GetProperty("fields");
                 obj = classId switch
                 {
+                    1 => ReadGameObject(fields),
+                    21 => ReadMaterial(fields),
                     28 => ReadTexture(fields),
+                    43 => ReadMesh(fields, pathId),
+                    48 => ReadShader(fields),
                     128 => ReadFont(fields, pathId),
                     114 => ReadMonoBehaviour(fields),
                     _ => null,
@@ -406,6 +410,129 @@ namespace Unbound.UIElements
                 font.m_FontNames = list.ToArray();
             }
             return font;
+        }
+
+        static Shader ReadShader(JsonElement f)
+        {
+            string name = null;
+            if (f.TryGetProperty("m_ParsedForm", out var parsed) && parsed.ValueKind == JsonValueKind.Object)
+                name = Str(parsed, "m_Name");
+            if (string.IsNullOrEmpty(name)) name = Str(f, "m_Name");
+            return string.IsNullOrEmpty(name) ? null : BuiltinShaders.Internal(name);
+        }
+
+        static Material ReadMaterial(JsonElement f)
+        {
+            Material mat;
+            using (ObjectRegistry.AsAssets())
+            {
+                mat = new Material();
+                mat.name = Str(f, "m_Name") ?? "";
+                mat.hideFlags = HideFlags.HideAndDontSave;
+                mat.IsPersistentAsset = true;
+                mat.ReadSerialized(YNode.FromJson(f), new EditorResourceReferences());
+            }
+            return mat;
+        }
+
+        static Mesh ReadMesh(JsonElement f, long pathId)
+        {
+            Mesh mesh;
+            using (ObjectRegistry.AsAssets())
+            {
+                mesh = BuiltinObjects.SerializedMesh(EditorResourcesGuid, pathId);
+                if (mesh != null)
+                {
+                    if (string.IsNullOrEmpty(mesh.name)) mesh.name = Str(f, "m_Name") ?? "";
+                    mesh.hideFlags = HideFlags.HideAndDontSave;
+                    mesh.IsPersistentAsset = true;
+                }
+            }
+            return mesh;
+        }
+
+        /// <summary>A GameObject prefab asset of the Editor's resources (such as SceneView/HandlesGO.fbx):
+        /// its Transform hierarchy and any MeshFilter components, marked as a prefab asset so it stays
+        /// outside active scenes.</summary>
+        static GameObject ReadGameObject(JsonElement f)
+        {
+            using (ObjectRegistry.AsAssets())
+            {
+                var go = new GameObject(Str(f, "m_Name") ?? "", bare: true);
+                go.m_IsPrefabAsset = true;
+                go.IsPersistentAsset = true;
+                go.AddTransform(typeof(Transform));
+                if (f.TryGetProperty("m_Component", out var comps) && comps.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var entry in comps.EnumerateArray())
+                    {
+                        if (!entry.TryGetProperty("component", out var compRef)) continue;
+                        long cid = compRef.TryGetProperty("fileID", out var fid) ? fid.GetInt64() : 0;
+                        if (cid == 0) continue;
+                        ReadGameObjectComponent(go, cid);
+                    }
+                }
+                go.hideFlags = HideFlags.HideAndDontSave;
+                return go;
+            }
+        }
+
+        static void ReadGameObjectComponent(GameObject go, long pathId)
+        {
+            try
+            {
+                var json = Native.Call("editor-resource", JsonSerializer.Serialize(new { pathId }));
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                int classId = root.GetProperty("classId").GetInt32();
+                var fields = root.GetProperty("fields");
+                if (classId == 4) // Transform
+                {
+                    if (fields.TryGetProperty("m_LocalPosition", out var lp))
+                        go.transform.localPosition = new Vector3(Float(lp, "x"), Float(lp, "y"), Float(lp, "z"));
+                    if (fields.TryGetProperty("m_LocalRotation", out var lr))
+                        go.transform.localRotation = new Quaternion(Float(lr, "x"), Float(lr, "y"), Float(lr, "z"), Float(lr, "w"));
+                    if (fields.TryGetProperty("m_LocalScale", out var ls))
+                        go.transform.localScale = new Vector3(Float(ls, "x"), Float(ls, "y"), Float(ls, "z"));
+                    if (fields.TryGetProperty("m_Children", out var children) && children.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var childRef in children.EnumerateArray())
+                        {
+                            long childTransformId = childRef.TryGetProperty("fileID", out var fid) ? fid.GetInt64() : 0;
+                            if (childTransformId == 0) continue;
+                            AttachChildFromTransform(go.transform, childTransformId);
+                        }
+                    }
+                }
+                else if (classId == 33) // MeshFilter
+                {
+                    if (fields.TryGetProperty("m_Mesh", out var mRef) && mRef.TryGetProperty("fileID", out var fid))
+                    {
+                        long meshId = fid.GetInt64();
+                        if (meshId != 0 && LoadObject(meshId) is Mesh mesh)
+                        {
+                            var mf = go.AddComponent<MeshFilter>();
+                            mf.sharedMesh = mesh;
+                        }
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: editor resource component {pathId}: {e.Message}");
+            }
+        }
+
+        static void AttachChildFromTransform(Transform parent, long transformPathId)
+        {
+            var json = Native.Call("editor-resource", JsonSerializer.Serialize(new { pathId = transformPathId }));
+            using var doc = JsonDocument.Parse(json);
+            var fields = doc.RootElement.GetProperty("fields");
+            if (!fields.TryGetProperty("m_GameObject", out var goRef) || !goRef.TryGetProperty("fileID", out var fid))
+                return;
+            long goId = fid.GetInt64();
+            if (goId != 0 && LoadObject(goId) is GameObject child)
+                child.transform.SetParentRaw(parent);
         }
 
         static Object ReadMonoBehaviour(JsonElement f)

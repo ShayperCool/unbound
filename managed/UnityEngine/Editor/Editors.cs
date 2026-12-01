@@ -570,10 +570,14 @@ namespace UnityEditor
         public static void DrawLine(Vector3 p1, Vector3 p2)
         {
             RequireSceneGUI();
-            if (Compat.EditorHandleDrawingStateMeasured) Draw("Handles." + nameof(DrawLine));
+            if (Compat.EditorHandleDrawingStateMeasured) DrawLineImpl(p1, p2, 0f);
         }
 
-        public static void DrawLine(Vector3 p1, Vector3 p2, float thickness) => DrawLine(p1, p2);
+        public static void DrawLine(Vector3 p1, Vector3 p2, float thickness)
+        {
+            RequireSceneGUI();
+            if (Compat.EditorHandleDrawingStateMeasured) DrawLineImpl(p1, p2, thickness);
+        }
 
         public static void Label(Vector3 position, string text) => DrawLabel();
 

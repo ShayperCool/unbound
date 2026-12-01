@@ -8,9 +8,9 @@ namespace UnityEditor
 {
     /// <summary>
     /// Handles colours, line thickness, inverse matrix, camera/GUI helpers, Bezier and disc
-    /// geometry, and the cap functions' picking pass, matching the Unity 6000.0.71f1 Editor
-    /// (tests/projects/handlesmath). Unbound draws no handles: a cap's Repaint pass reports
-    /// itself ignored, as the other drawing helpers do.
+    /// geometry, and the cap functions' picking/repaint dispatch, matching the Unity 6000.0.71f1
+    /// Editor (tests/projects/handlesmath, tests/projects/handlesvisual). On unmeasured releases or
+    /// without a native renderer, a cap's Repaint pass reports itself ignored.
     /// </summary>
     public sealed partial class Handles
     {
@@ -227,10 +227,19 @@ namespace UnityEditor
             if (cam == null) throw new ArgumentNullException(nameof(cam));
             MainThreadCheck.Check("Internal_SetupCamera");
             Camera.Internal_SetCurrent(cam);
+            if (Compat.EditorHandlesVisualMeasured && Native.IsReady)
+            {
+                if (cam.targetTexture != null && RenderTexture.active != cam.targetTexture)
+                    RenderTexture.active = cam.targetTexture;
+                GL.Viewport(cam.pixelRect);
+                GL.LoadProjectionMatrix(cam.projectionMatrix);
+                GL.modelview = cam.worldToCameraMatrix;
+            }
         }
 
         /// <summary>Sets Camera.current for the handles that follow. On Repaint a null camera throws
-        /// ArgumentNullException; drawing state setup is omitted as Unbound draws no handles.</summary>
+        /// ArgumentNullException; on measured 6000.0 with a native renderer, configures GL viewport
+        /// and camera matrices for handle rendering.</summary>
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
         public static void SetCamera(Camera camera)
         {
@@ -262,15 +271,14 @@ namespace UnityEditor
                 Internal_SetCurrentCamera(camera);
         }
 
-        /// <summary>Begins 2D GUI among handles: checks Event.current when Camera.current is set
-        /// (GUIClip stays applied in Unbound).</summary>
+        /// <summary>Begins 2D GUI among handles: validates Event.current when Camera.current is set.</summary>
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
         public static void BeginGUI()
         {
             if (!MathMeasured("UnityEditor.Handles.BeginGUI")) return;
             if (Camera.current && Event.current.type == EventType.Repaint)
             {
-                // GUIClip remains applied as Unbound draws no 3D handle passes.
+                // 2D GUI draws in the active IMGUI clip space; EndGUI restores the 3D handle camera matrices.
             }
         }
 
@@ -292,8 +300,6 @@ namespace UnityEditor
                 Internal_SetupCamera(cam);
         }
 
-        static void CapRepaint(string member) => Stubs.Ignored("Handles." + member, "draws nothing (Unbound draws no handles)");
-
         static bool Picking(EventType eventType) => eventType == EventType.Layout || eventType == EventType.MouseMove;
 
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
@@ -305,7 +311,7 @@ namespace UnityEditor
                 return;
             }
             if (Picking(eventType)) HandleUtility.AddControl(controlID, HandleUtility.DistanceToCube(position, rotation, size));
-            else if (eventType == EventType.Repaint) CapRepaint(nameof(CubeHandleCap));
+            else if (eventType == EventType.Repaint) DrawMeshCap(nameof(CubeHandleCap), 0, position, rotation, size);
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
@@ -313,7 +319,7 @@ namespace UnityEditor
         {
             if (!MathMeasured("UnityEditor.Handles.SphereHandleCap")) return;
             if (Picking(eventType)) HandleUtility.AddControl(controlID, HandleUtility.DistanceToCircle(position, size));
-            else if (eventType == EventType.Repaint) CapRepaint(nameof(SphereHandleCap));
+            else if (eventType == EventType.Repaint) DrawMeshCap(nameof(SphereHandleCap), 1, position, rotation, size);
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
@@ -321,7 +327,7 @@ namespace UnityEditor
         {
             if (!MathMeasured("UnityEditor.Handles.ConeHandleCap")) return;
             if (Picking(eventType)) HandleUtility.AddControl(controlID, HandleUtility.DistanceToCone(position, rotation, size));
-            else if (eventType == EventType.Repaint) CapRepaint(nameof(ConeHandleCap));
+            else if (eventType == EventType.Repaint) DrawMeshCap(nameof(ConeHandleCap), 2, position, rotation, size);
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
@@ -329,7 +335,7 @@ namespace UnityEditor
         {
             if (!MathMeasured("UnityEditor.Handles.CylinderHandleCap")) return;
             if (Picking(eventType)) HandleUtility.AddControl(controlID, HandleUtility.DistanceToCircle(position, size));
-            else if (eventType == EventType.Repaint) CapRepaint(nameof(CylinderHandleCap));
+            else if (eventType == EventType.Repaint) DrawMeshCap(nameof(CylinderHandleCap), 3, position, rotation, size);
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
@@ -341,7 +347,7 @@ namespace UnityEditor
         {
             if (!MathMeasured("UnityEditor.Handles.RectangleHandleCap")) return;
             if (Picking(eventType)) HandleUtility.AddControl(controlID, HandleUtility.DistanceToRectangleInternal(position, rotation, size));
-            else if (eventType == EventType.Repaint) CapRepaint(nameof(RectangleHandleCap));
+            else if (eventType == EventType.Repaint) DrawRectangleCap(position, rotation, size);
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
@@ -349,7 +355,7 @@ namespace UnityEditor
         {
             if (!MathMeasured("UnityEditor.Handles.DotHandleCap")) return;
             if (Picking(eventType)) HandleUtility.AddControl(controlID, HandleUtility.DistanceToRectangle(position, rotation, size));
-            else if (eventType == EventType.Repaint) CapRepaint(nameof(DotHandleCap));
+            else if (eventType == EventType.Repaint) DrawDotCap(position, rotation, size);
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
@@ -357,7 +363,7 @@ namespace UnityEditor
         {
             if (!MathMeasured("UnityEditor.Handles.CircleHandleCap")) return;
             if (Picking(eventType)) HandleUtility.AddControl(controlID, HandleUtility.DistanceToRectangle(position, rotation, size));
-            else if (eventType == EventType.Repaint) CapRepaint(nameof(CircleHandleCap));
+            else if (eventType == EventType.Repaint) DrawCircleCap(position, rotation, size);
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
@@ -374,7 +380,7 @@ namespace UnityEditor
                 HandleUtility.AddControl(controlID, HandleUtility.DistanceToLine(position, position + (direction + coneOffset) * (size * .9f)));
                 HandleUtility.AddControl(controlID, HandleUtility.DistanceToCone(position + (direction + coneOffset) * size, rotation, size * .2f));
             }
-            else if (eventType == EventType.Repaint) CapRepaint(nameof(ArrowHandleCap));
+            else if (eventType == EventType.Repaint) DrawArrowCap(controlID, position, rotation, size, coneOffset);
         }
 
         /// <summary>Fills <paramref name="dest"/> with points along a disc arc around
