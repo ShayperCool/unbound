@@ -373,12 +373,17 @@ namespace Unbound.Runtime
             // An object's own scene stays authoritative; only one without a scene gets the default.
             var scene = Holder(go.m_Scene) ?? DefaultCreationScene();
             go.m_Scene = scene.Handle;
-            if (!scene.Roots.Contains(go)) scene.Roots.Add(go);
+            if (!scene.Roots.Contains(go))
+            {
+                scene.Roots.Add(go);
+                UnityEditor.EditorApplication.MarkHierarchyDirty();
+            }
         }
 
         internal static void RemoveRoot(GameObject go)
         {
-            Holder(go.m_Scene)?.Roots.Remove(go);
+            if (Holder(go.m_Scene)?.Roots.Remove(go) == true)
+                UnityEditor.EditorApplication.MarkHierarchyDirty();
         }
 
         internal static void MoveToScene(GameObject go, SceneData scene)

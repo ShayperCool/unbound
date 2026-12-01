@@ -212,6 +212,17 @@ namespace UnityEditor
 
         static void Internal_ProjectWasLoaded() => projectWasLoaded?.Invoke();
 
+        static bool s_HierarchyDirty;
+
+        internal static void MarkHierarchyDirty() => s_HierarchyDirty = true;
+
+        internal static bool ConsumeHierarchyDirty()
+        {
+            if (!s_HierarchyDirty) return false;
+            s_HierarchyDirty = false;
+            return true;
+        }
+
         internal static void Internal_CallHierarchyHasChanged()
         {
 #pragma warning disable 618

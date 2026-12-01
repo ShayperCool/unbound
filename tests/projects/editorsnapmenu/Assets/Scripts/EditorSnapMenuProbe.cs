@@ -20,8 +20,14 @@ public static class EditorSnapMenuProbe
     [MenuItem("Slice12Menu/ItemB %#k", false, 20)]
     static void MenuItemB() { }
 
+    [MenuItem("Slice12Menu/Sub/Later", false, 50)]
+    static void MenuSubLater() { }
+
     [MenuItem("Slice12Menu/Sub/Nested", false, 30)]
     static void MenuSubNested() { }
+
+    [MenuItem("Slice12Menu/Sub/Earlier", false, 15)]
+    static void MenuSubEarlier() { }
 
     [MenuItem("Slice12Menu/Plain", false, 40)]
     static void MenuPlain() { }
@@ -423,17 +429,44 @@ public static class EditorSnapMenuProbe
             Unsupported.SceneTrackerFlushDirty();
             Row("unsup.flushDirty.logs", string.Join(" | ", logs));
 
+            // Drain any prior dirty state from earlier probe sections before measuring TickHierarchyHasChanged.
+            var tickHierM = unsup.GetMethod("TickHierarchyHasChanged", k_AnyStatic);
+            tickHierM.Invoke(null, null);
+
             int hierCount = 0;
             Action onHier = () => hierCount++;
             EditorApplication.hierarchyChanged += onHier;
+            GameObject dirtyGo1 = null, dirtyGo2 = null;
             try
             {
                 logs.Clear();
-                unsup.GetMethod("TickHierarchyHasChanged", k_AnyStatic).Invoke(null, null);
+                tickHierM.Invoke(null, null);
                 Row("unsup.tickHier.logs", string.Join(" | ", logs));
-                Row("unsup.tickHier.fired", hierCount > 0);
+                Row("unsup.tickHier.clean_1", hierCount);
+                tickHierM.Invoke(null, null);
+                Row("unsup.tickHier.clean_2", hierCount);
+
+                hierCount = 0;
+                dirtyGo1 = new GameObject("Slice12Dirty1");
+                tickHierM.Invoke(null, null);
+                Row("unsup.tickHier.dirty_1", hierCount);
+                tickHierM.Invoke(null, null);
+                Row("unsup.tickHier.dirty_2", hierCount);
+
+                hierCount = 0;
+                dirtyGo2 = new GameObject("Slice12Dirty2");
+                Unsupported.SceneTrackerFlushDirty();
+                Row("unsup.flushDirty.hier_after_flush", hierCount);
+                tickHierM.Invoke(null, null);
+                Row("unsup.flushDirty.hier_after_tick", hierCount);
             }
-            finally { EditorApplication.hierarchyChanged -= onHier; }
+            finally
+            {
+                EditorApplication.hierarchyChanged -= onHier;
+                if (dirtyGo1 != null) UnityEngine.Object.DestroyImmediate(dirtyGo1);
+                if (dirtyGo2 != null) UnityEngine.Object.DestroyImmediate(dirtyGo2);
+                tickHierM.Invoke(null, null);
+            }
 
             #pragma warning disable 618
             Row("unsup.compress.matches_eus", origCompress == EditorUserSettings.compressAssetsOnImport);
@@ -456,11 +489,11 @@ public static class EditorSnapMenuProbe
             bool waiting = (bool)unsup.GetMethod("IsEditorPlayerLoopWaiting", k_AnyStatic).Invoke(null, null);
             Row("unsup.isLoopWaiting", waiting);
 
-            // Submenus queries on our custom Slice12Menu root.
-            Row("unsup.getSubmenus.slice12", JoinSorted(Unsupported.GetSubmenus("Slice12Menu")));
-            Row("unsup.getSubmenus.missing", JoinSorted(Unsupported.GetSubmenus("Slice12Missing")));
-            Row("unsup.getSubmenusLoc.slice12", JoinSorted((string[])unsup.GetMethod("GetSubmenusLocalized", k_AnyStatic).Invoke(null, new object[] { "Slice12Menu" })));
-            Row("unsup.getSubmenusSep.slice12", JoinSorted(Unsupported.GetSubmenusIncludingSeparators("Slice12Menu")));
+            // Submenus queries on our custom Slice12Menu root (unsorted order).
+            Row("unsup.getSubmenus.slice12", JoinRaw(Unsupported.GetSubmenus("Slice12Menu")));
+            Row("unsup.getSubmenus.missing", JoinRaw(Unsupported.GetSubmenus("Slice12Missing")));
+            Row("unsup.getSubmenusLoc.slice12", JoinRaw((string[])unsup.GetMethod("GetSubmenusLocalized", k_AnyStatic).Invoke(null, new object[] { "Slice12Menu" })));
+            Row("unsup.getSubmenusSep.slice12", JoinRaw(Unsupported.GetSubmenusIncludingSeparators("Slice12Menu")));
         }
         finally
         {
@@ -518,6 +551,15 @@ public static class EditorSnapMenuProbe
             ("amp", "A &x"),
             ("hash", "A #y"),
             ("pct", "A %z"),
+            ("caret", "A ^x"),
+            ("caret_only", "A ^"),
+            ("pct_only", "A %"),
+            ("special_key", "A _LEFT"),
+            ("multi_mod", "A %#&^a"),
+            ("trailing_space", "A _g "),
+            ("slash_after_hash", "Tools/Group #1/Open"),
+            ("slash_and_hk", "Tools/Group _1/Item _k"),
+            ("hash_and_hk", "Tools/Group/Item #1 _k"),
             ("no_mod", "A x"),
             ("double_hk", "A _g _h"),
             ("leading_space_hk", " _g"),
@@ -527,6 +569,18 @@ public static class EditorSnapMenuProbe
         {
             Row("menu.findHk." + pair.Item1, (int)findHkM.Invoke(null, new object[] { pair.Item2 }));
         }
+
+        // Background thread check for FindHotkeyStartIndex.
+        string bgFindHk = "";
+        var bgThread = new System.Threading.Thread(() =>
+        {
+            try { bgFindHk = "ok:" + (int)findHkM.Invoke(null, new object[] { "A _g" }); }
+            catch (TargetInvocationException tie) { bgFindHk = "ex:" + (tie.InnerException ?? tie).GetType().Name; }
+            catch (Exception ex) { bgFindHk = "ex:" + ex.GetType().Name; }
+        });
+        bgThread.Start();
+        bgThread.Join();
+        Row("menu.findHk.bg_thread", bgFindHk);
 
         // GetHotkey / SetHotkey.
         Row("menu.getHk.itemA", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/ItemA" }) ?? "<null>");
@@ -540,46 +594,102 @@ public static class EditorSnapMenuProbe
         setHkM.Invoke(null, new object[] { "Slice12Menu/Missing", "_z" });
         Row("menu.setHk.missing", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/Missing" }) ?? "<null>");
 
-        // ExtractSubmenus.
-        Row("menu.extract.root", JoinSorted((string[])extractM.Invoke(null, new object[] { "Slice12Menu" })));
-        Row("menu.extract.sub", JoinSorted((string[])extractM.Invoke(null, new object[] { "Slice12Menu/Sub" })));
-        Row("menu.extract.missing", JoinSorted((string[])extractM.Invoke(null, new object[] { "Slice12Missing" })));
+        // ExtractSubmenus (unsorted order).
+        Row("menu.extract.root", JoinRaw((string[])extractM.Invoke(null, new object[] { "Slice12Menu" })));
+        Row("menu.extract.sub", JoinRaw((string[])extractM.Invoke(null, new object[] { "Slice12Menu/Sub" })));
+        Row("menu.extract.missing", JoinRaw((string[])extractM.Invoke(null, new object[] { "Slice12Missing" })));
 
-        // GetMenuItems (with and without separators).
-        string FormatItems(Array arr)
+        // GetMenuItems (with and without separators, unsorted order).
+        string FormatItemsRaw(Array arr)
         {
             var list = new List<string>();
             foreach (var o in arr)
                 list.Add(smiPath.GetValue(o) + "|" + smiSep.GetValue(o) + "|" + smiPrio.GetValue(o));
-            list.Sort(StringComparer.Ordinal);
             return string.Join(";", list);
         }
-        Row("menu.getItems.noSep", FormatItems((Array)getItemsM.Invoke(null, new object[] { "Slice12Menu", false, false })));
-        Row("menu.getItems.withSep", FormatItems((Array)getItemsM.Invoke(null, new object[] { "Slice12Menu", true, false })));
-        Row("menu.getItems.missing", FormatItems((Array)getItemsM.Invoke(null, new object[] { "Slice12Missing", true, false })));
+        Row("menu.getItems.noSep", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Menu", false, false })));
+        Row("menu.getItems.withSep", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Menu", true, false })));
+        Row("menu.getItems.missing", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Missing", true, false })));
 
-        // AddMenuItem + AddSeparator + RemoveMenuItem.
+        // Dynamic out-of-order priority ordering.
+        addItemM.Invoke(null, new object[] { "Slice12Order/Late", "", false, 40, (Action)(() => { }), null });
+        addItemM.Invoke(null, new object[] { "Slice12Order/Early", "", false, 10, (Action)(() => { }), null });
+        addItemM.Invoke(null, new object[] { "Slice12Order/Mid", "", false, 25, (Action)(() => { }), null });
+        Row("menu.order.dyn", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Order", false, false })));
+        removeItemM.Invoke(null, new object[] { "Slice12Order" });
+
+        // Hotkey suffix behavior on GetChecked/SetChecked/GetEnabled + embedded hotkey in AddMenuItem + duplicate AddMenuItem.
+        Menu.SetChecked("Slice12Menu/ItemA", true);
+        Row("menu.hkLookup.static_checked_base", Menu.GetChecked("Slice12Menu/ItemA"));
+        Row("menu.hkLookup.static_checked_hk", Menu.GetChecked("Slice12Menu/ItemA _g"));
+        Row("menu.hkLookup.static_enabled_base", Menu.GetEnabled("Slice12Menu/ItemA"));
+        Row("menu.hkLookup.static_enabled_hk", Menu.GetEnabled("Slice12Menu/ItemA _g"));
+        Menu.SetChecked("Slice12Menu/ItemA _g", false);
+        Row("menu.hkLookup.static_after_set_hk", Menu.GetChecked("Slice12Menu/ItemA"));
+        Menu.SetChecked("Slice12Menu/ItemA", false);
+
+        int embCalls = 0;
+        addItemM.Invoke(null, new object[] { "Slice12Menu/EmbHk _e", "", true, 60, (Action)(() => embCalls++), null });
+        Row("menu.embHk.exists_base", (bool)existsM.Invoke(null, new object[] { "Slice12Menu/EmbHk" }));
+        Row("menu.embHk.exists_hk", (bool)existsM.Invoke(null, new object[] { "Slice12Menu/EmbHk _e" }));
+        Row("menu.embHk.getHk_base", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/EmbHk" }) ?? "<null>");
+        Row("menu.embHk.checked_base", Menu.GetChecked("Slice12Menu/EmbHk"));
+        Row("menu.embHk.enabled_base", Menu.GetEnabled("Slice12Menu/EmbHk"));
+        Row("menu.embHk.exec_hk", EditorApplication.ExecuteMenuItem("Slice12Menu/EmbHk _e") + ":" + embCalls);
+        Row("menu.embHk.after_exec_exists", (bool)existsM.Invoke(null, new object[] { "Slice12Menu/EmbHk" }));
+        Row("menu.embHk.after_exec_getHk", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/EmbHk" }) ?? "<null>");
+        removeItemM.Invoke(null, new object[] { "Slice12Menu/EmbHk" });
+        removeItemM.Invoke(null, new object[] { "Slice12Menu/EmbHk _e" });
+
+        // Duplicate AddMenuItem on a clean path (no embedded hotkey): does shortcut update?
+        int dupCalls = 0;
+        addItemM.Invoke(null, new object[] { "Slice12Menu/DupClean", "_a", true, 61, (Action)(() => dupCalls++), null });
+        Row("menu.dupClean.initial_hk", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/DupClean" }) ?? "<null>");
+        Row("menu.dupClean.initial_checked", Menu.GetChecked("Slice12Menu/DupClean"));
+        addItemM.Invoke(null, new object[] { "Slice12Menu/DupClean", "_b", false, 61, (Action)(() => dupCalls += 10), null });
+        Row("menu.dupClean.after_hk", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/DupClean" }) ?? "<null>");
+        Row("menu.dupClean.after_checked", Menu.GetChecked("Slice12Menu/DupClean"));
+        removeItemM.Invoke(null, new object[] { "Slice12Menu/DupClean" });
+
+        // AddMenuItem + AddSeparator (existing & fresh) + RemoveMenuItem.
         addItemM.Invoke(null, new object[] { "Slice12Menu/Dynamic", "_d", false, 50, (Action)(() => { }), null });
         Row("menu.dyn.exists", (bool)existsM.Invoke(null, new object[] { "Slice12Menu/Dynamic" }));
         Row("menu.dyn.hotkey", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/Dynamic" }) ?? "<null>");
         addSepM.Invoke(null, new object[] { "Slice12Menu/", 25 });
-        Row("menu.dyn.after_addSep_exists", (bool)existsM.Invoke(null, new object[] { "Slice12Menu/Dynamic" }));
+        Row("menu.addSep.existing_items_sep", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Menu", true, false })));
+        Row("menu.addSep.existing_items_noSep", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Menu", false, false })));
+        Row("menu.addSep.existing_submenus_sep", JoinRaw(Unsupported.GetSubmenusIncludingSeparators("Slice12Menu")));
+        addSepM.Invoke(null, new object[] { "Slice12Fresh/Sub/", 25 });
+        Row("menu.addSep.fresh_root_exists", (bool)existsM.Invoke(null, new object[] { "Slice12Fresh" }));
+        Row("menu.addSep.fresh_sub_exists", (bool)existsM.Invoke(null, new object[] { "Slice12Fresh/Sub" }));
+        Row("menu.addSep.fresh_items_sep", FormatItemsRaw((Array)getItemsM.Invoke(null, new object[] { "Slice12Fresh", true, false })));
+        Row("menu.addSep.fresh_submenus_sep", JoinRaw(Unsupported.GetSubmenusIncludingSeparators("Slice12Fresh")));
+        removeItemM.Invoke(null, new object[] { "Slice12Fresh" });
         removeItemM.Invoke(null, new object[] { "Slice12Menu/Dynamic" });
         Row("menu.dyn.after_remove", (bool)existsM.Invoke(null, new object[] { "Slice12Menu/Dynamic" }));
 
-        // GetMenuItemDefaultShortcuts.
-        var scNames = new List<string>();
-        var scKeys = new List<string>();
+        // GetMenuItemDefaultShortcuts (normal, pre-populated, null args).
+        var scNames = new List<string> { "sentinel" };
+        var scKeys = new List<string> { "sentinel_k" };
         defaultScM.Invoke(null, new object[] { scNames, scKeys });
         Row("menu.defaultSc.same_count", scNames.Count == scKeys.Count);
+        Row("menu.defaultSc.kept_sentinel", scNames.Contains("sentinel"));
         int idxA = scNames.IndexOf("Slice12Menu/ItemA");
         int idxB = scNames.IndexOf("Slice12Menu/ItemB");
         int idxP = scNames.IndexOf("Slice12Menu/Plain");
         Row("menu.defaultSc.itemA", idxA >= 0 ? scKeys[idxA] : "<absent>");
         Row("menu.defaultSc.itemB", idxB >= 0 ? scKeys[idxB] : "<absent>");
         Row("menu.defaultSc.plain", idxP >= 0 ? scKeys[idxP] : "<absent>");
+        string nullScRes;
+        try { defaultScM.Invoke(null, new object[] { null, new List<string>() }); nullScRes = "ok"; }
+        catch (TargetInvocationException tie) { nullScRes = "ex:" + (tie.InnerException ?? tie).GetType().Name; }
+        catch (Exception ex) { nullScRes = "ex:" + ex.GetType().Name; }
+        Row("menu.defaultSc.null_names", nullScRes);
 
-        // RebuildAllMenus.
+        // RebuildAllMenus: check state preservation (checked, hotkey, dynamic item) and menuChanged event.
+        Menu.SetChecked("Slice12Menu/ItemA", true);
+        setHkM.Invoke(null, new object[] { "Slice12Menu/Plain", "_p" });
+        addItemM.Invoke(null, new object[] { "Slice12Menu/PreRebuildDyn", "_d", true, 50, (Action)(() => { }), null });
         int menuChangedCount = 0;
         var menuChangedEvt = menuType.GetEvent("menuChanged", k_AnyStatic);
         Action onMenuChanged = () => menuChangedCount++;
@@ -589,19 +699,23 @@ public static class EditorSnapMenuProbe
             rebuildM.Invoke(null, null);
             Row("menu.rebuild.no_throw", true);
             Row("menu.rebuild.fired_menuChanged", menuChangedCount > 0);
+            Row("menu.rebuild.kept_checked", Menu.GetChecked("Slice12Menu/ItemA"));
+            Row("menu.rebuild.kept_hotkey", (string)getHkM.Invoke(null, new object[] { "Slice12Menu/Plain" }) ?? "<null>");
+            Row("menu.rebuild.kept_dyn", (bool)existsM.Invoke(null, new object[] { "Slice12Menu/PreRebuildDyn" }));
         }
         finally
         {
             menuChangedEvt.GetRemoveMethod(true).Invoke(null, new object[] { onMenuChanged });
+            Menu.SetChecked("Slice12Menu/ItemA", false);
+            setHkM.Invoke(null, new object[] { "Slice12Menu/Plain", "" });
+            removeItemM.Invoke(null, new object[] { "Slice12Menu/PreRebuildDyn" });
         }
     }
 
-    static string JoinSorted(string[] arr)
+    static string JoinRaw(string[] arr)
     {
         if (arr == null) return "<null>";
-        var copy = (string[])arr.Clone();
-        Array.Sort(copy, StringComparer.Ordinal);
-        return string.Join(";", copy);
+        return string.Join(";", arr);
     }
 
     static string Vec3(Vector3 v) =>

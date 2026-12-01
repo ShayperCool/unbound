@@ -15,8 +15,16 @@ namespace UnityEditor
         readonly string m_Name;
         bool m_Loaded;
 
+        static bool Measured(string member)
+        {
+            if (Compat.EditorSnapMenuMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.SavedBool." + member);
+            return false;
+        }
+
         public SavedBool(string name, bool value)
         {
+            if (!Measured("ctor")) return;
             m_Name = name;
             m_Loaded = false;
             m_Value = value;
@@ -33,11 +41,13 @@ namespace UnityEditor
         {
             get
             {
+                if (!Measured(nameof(value))) return default;
                 Load();
                 return m_Value;
             }
             set
             {
+                if (!Measured(nameof(value))) return;
                 Load();
                 if (m_Value == value) return;
                 m_Value = value;
@@ -58,8 +68,16 @@ namespace UnityEditor
         readonly string m_Name;
         bool m_Loaded;
 
+        static bool Measured(string member)
+        {
+            if (Compat.EditorSnapMenuMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.SavedFloat." + member);
+            return false;
+        }
+
         public SavedFloat(string name, float value)
         {
+            if (!Measured("ctor")) return;
             m_Name = name;
             m_Loaded = false;
             m_Value = value;
@@ -76,11 +94,13 @@ namespace UnityEditor
         {
             get
             {
+                if (!Measured(nameof(value))) return default;
                 Load();
                 return m_Value;
             }
             set
             {
+                if (!Measured(nameof(value))) return;
                 Load();
                 if (m_Value == value) return;
                 m_Value = value;
@@ -101,8 +121,16 @@ namespace UnityEditor
         readonly string m_Name;
         bool m_Loaded;
 
+        static bool Measured(string member)
+        {
+            if (Compat.EditorSnapMenuMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.SavedInt." + member);
+            return false;
+        }
+
         public SavedInt(string name, int value)
         {
+            if (!Measured("ctor")) return;
             m_Name = name;
             m_Loaded = false;
             m_Value = value;
@@ -119,11 +147,13 @@ namespace UnityEditor
         {
             get
             {
+                if (!Measured(nameof(value))) return default;
                 Load();
                 return m_Value;
             }
             set
             {
+                if (!Measured(nameof(value))) return;
                 Load();
                 if (m_Value == value) return;
                 m_Value = value;
@@ -150,24 +180,31 @@ namespace UnityEditor
         [SerializeField]
         float m_Scale = defaultScale;
 
+        static bool Measured(string member)
+        {
+            if (Compat.EditorSnapMenuMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.SnapSettings." + member);
+            return false;
+        }
+
         public SnapSettings() { }
 
         public bool snapToGrid
         {
-            get => m_SnapToGrid;
-            set => m_SnapToGrid = value;
+            get => Measured(nameof(snapToGrid)) && m_SnapToGrid;
+            set { if (Measured(nameof(snapToGrid))) m_SnapToGrid = value; }
         }
 
         public float rotation
         {
-            get => m_Rotation;
-            set => m_Rotation = value;
+            get => Measured(nameof(rotation)) ? m_Rotation : default;
+            set { if (Measured(nameof(rotation))) m_Rotation = value; }
         }
 
         public float scale
         {
-            get => m_Scale;
-            set => m_Scale = value;
+            get => Measured(nameof(scale)) ? m_Scale : default;
+            set { if (Measured(nameof(scale))) m_Scale = value; }
         }
     }
 
@@ -178,7 +215,8 @@ namespace UnityEditor
     public static partial class EditorSnapSettings
     {
         static bool s_SnapEnabled;
-        static SnapSettings s_SnapSettings = new SnapSettings();
+        static SnapSettings s_SnapSettings;
+        static SnapSettings Settings => s_SnapSettings ??= new SnapSettings();
 
         static bool Measured(string member)
         {
@@ -208,12 +246,12 @@ namespace UnityEditor
         public static bool gridSnapEnabled
         {
             [Unbound.ImplementedIn(Compat.EditorSnapMenuFamily)]
-            get => Measured(nameof(gridSnapEnabled)) && s_SnapSettings.snapToGrid;
+            get => Measured(nameof(gridSnapEnabled)) && Settings.snapToGrid;
             [Unbound.ImplementedIn(Compat.EditorSnapMenuFamily)]
             set
             {
                 if (!Measured(nameof(gridSnapEnabled))) return;
-                s_SnapSettings.snapToGrid = value;
+                Settings.snapToGrid = value;
                 gridSnapEnabledChanged?.Invoke();
             }
         }
@@ -288,14 +326,14 @@ namespace UnityEditor
         public static float rotate
         {
             [Unbound.ImplementedIn(Compat.EditorSnapMenuFamily)]
-            get => Measured(nameof(rotate)) ? s_SnapSettings.rotation : default;
+            get => Measured(nameof(rotate)) ? Settings.rotation : default;
             [Unbound.ImplementedIn(Compat.EditorSnapMenuFamily)]
             set
             {
                 if (!Measured(nameof(rotate))) return;
-                if (s_SnapSettings.rotation != value)
+                if (Settings.rotation != value)
                 {
-                    s_SnapSettings.rotation = value;
+                    Settings.rotation = value;
                     rotateChanged?.Invoke(value);
                 }
             }
@@ -304,14 +342,14 @@ namespace UnityEditor
         public static float scale
         {
             [Unbound.ImplementedIn(Compat.EditorSnapMenuFamily)]
-            get => Measured(nameof(scale)) ? s_SnapSettings.scale : default;
+            get => Measured(nameof(scale)) ? Settings.scale : default;
             [Unbound.ImplementedIn(Compat.EditorSnapMenuFamily)]
             set
             {
                 if (!Measured(nameof(scale))) return;
-                if (s_SnapSettings.scale != value)
+                if (Settings.scale != value)
                 {
-                    s_SnapSettings.scale = value;
+                    Settings.scale = value;
                     scaleChanged?.Invoke(value);
                 }
             }
@@ -337,25 +375,54 @@ namespace UnityEditor
 
         public const float defaultGridSize = 1f;
 
-        static SavedFloat s_GridSizeX = new SavedFloat("GridSizeX", defaultGridSize);
-        static SavedFloat s_GridSizeY = new SavedFloat("GridSizeY", defaultGridSize);
-        static SavedFloat s_GridSizeZ = new SavedFloat("GridSizeZ", defaultGridSize);
-        static SavedInt s_GridMultiplier = new SavedInt("GridMultiplier", k_DefaultMultiplier);
+        static SavedFloat s_GridSizeX;
+        static SavedFloat s_GridSizeY;
+        static SavedFloat s_GridSizeZ;
+        static SavedInt s_GridMultiplier;
 
-        static Vector3 rawSize => new Vector3(s_GridSizeX, s_GridSizeY, s_GridSizeZ);
+        static bool Measured(string member)
+        {
+            if (Compat.EditorSnapMenuMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.GridSettings." + member);
+            return false;
+        }
+
+        static void EnsurePrefs()
+        {
+            s_GridSizeX ??= new SavedFloat("GridSizeX", defaultGridSize);
+            s_GridSizeY ??= new SavedFloat("GridSizeY", defaultGridSize);
+            s_GridSizeZ ??= new SavedFloat("GridSizeZ", defaultGridSize);
+            s_GridMultiplier ??= new SavedInt("GridMultiplier", k_DefaultMultiplier);
+        }
+
+        static Vector3 rawSize
+        {
+            get
+            {
+                EnsurePrefs();
+                return new Vector3(s_GridSizeX, s_GridSizeY, s_GridSizeZ);
+            }
+        }
 
         internal static event Action<Vector3> sizeChanged;
 
         internal static bool linked =>
-            Mathf.Approximately(size.x, size.y) && Mathf.Approximately(size.x, size.z);
+            Measured(nameof(linked)) && Mathf.Approximately(size.x, size.y) && Mathf.Approximately(size.x, size.z);
 
         public static Vector3 size
         {
-            get => ApplyMultiplier(rawSize, s_GridMultiplier);
+            get
+            {
+                if (!Measured(nameof(size))) return default;
+                EnsurePrefs();
+                return ApplyMultiplier(rawSize, s_GridMultiplier);
+            }
             set
             {
+                if (!Measured(nameof(size))) return;
                 if (size == value) return;
                 ResetSizeMultiplier();
+                EnsurePrefs();
                 s_GridSizeX.value = Mathf.Min(k_GridSizeMax, Mathf.Max(k_GridSizeMin, value.x));
                 s_GridSizeY.value = Mathf.Min(k_GridSizeMax, Mathf.Max(k_GridSizeMin, value.y));
                 s_GridSizeZ.value = Mathf.Min(k_GridSizeMax, Mathf.Max(k_GridSizeMin, value.z));
@@ -365,9 +432,16 @@ namespace UnityEditor
 
         internal static int sizeMultiplier
         {
-            get => s_GridMultiplier.value;
+            get
+            {
+                if (!Measured(nameof(sizeMultiplier))) return default;
+                EnsurePrefs();
+                return s_GridMultiplier.value;
+            }
             set
             {
+                if (!Measured(nameof(sizeMultiplier))) return;
+                EnsurePrefs();
                 s_GridMultiplier.value = value;
                 sizeChanged?.Invoke(size);
             }
@@ -375,6 +449,8 @@ namespace UnityEditor
 
         internal static void ResetSizeMultiplier()
         {
+            if (!Measured(nameof(ResetSizeMultiplier))) return;
+            EnsurePrefs();
             s_GridMultiplier.value = k_DefaultMultiplier;
         }
 
@@ -393,16 +469,17 @@ namespace UnityEditor
 
         public static void ResetGridSettings()
         {
+            if (!Measured(nameof(ResetGridSettings))) return;
             size = new Vector3(defaultGridSize, defaultGridSize, defaultGridSize);
         }
 
         /// <summary>Resets cached <see cref="SavedFloat"/>/<see cref="SavedInt"/> wrappers for test isolation.</summary>
         internal static void ResetPrefCachesForTests()
         {
-            s_GridSizeX = new SavedFloat("GridSizeX", defaultGridSize);
-            s_GridSizeY = new SavedFloat("GridSizeY", defaultGridSize);
-            s_GridSizeZ = new SavedFloat("GridSizeZ", defaultGridSize);
-            s_GridMultiplier = new SavedInt("GridMultiplier", k_DefaultMultiplier);
+            s_GridSizeX = null;
+            s_GridSizeY = null;
+            s_GridSizeZ = null;
+            s_GridMultiplier = null;
         }
     }
 
@@ -415,13 +492,24 @@ namespace UnityEditor
         public static Func<Vector3, Vector3> snapPosition;
         public static Func<bool> activeFunc;
 
-        public static bool active => activeFunc != null && activeFunc();
+        static bool Measured(string member)
+        {
+            if (Compat.EditorSnapMenuMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.GridSnapping." + member);
+            return false;
+        }
 
-        public static Vector3 Snap(Vector3 position) =>
-            snapPosition != null ? snapPosition(position) : position;
+        public static bool active => Measured(nameof(active)) && activeFunc != null && activeFunc();
+
+        public static Vector3 Snap(Vector3 position)
+        {
+            if (!Measured(nameof(Snap))) return default;
+            return snapPosition != null ? snapPosition(position) : position;
+        }
 
         public static void SnapSelectionToGrid(SnapAxis axis = SnapAxis.All)
         {
+            if (!Measured(nameof(SnapSelectionToGrid))) return;
             var selections = Selection.transforms;
             if (selections != null && selections.Length > 0)
             {
