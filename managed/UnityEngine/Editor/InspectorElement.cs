@@ -218,7 +218,7 @@ namespace UnityEditor.UIElements
             var targets = serializedObject != null && serializedObject.isValid ? serializedObject.targetObjects : null;
             if (m_Editor != null)
             {
-                if (m_Editor.serializedObject == serializedObject || (targets != null && m_Editor.targets.SequenceEqual(targets, ReferenceEqualityComparer.Instance)))
+                if (m_Editor.serializedObject == serializedObject || (targets != null && m_Editor.targets != null && m_Editor.targets.SequenceEqual(targets, ReferenceEqualityComparer.Instance)))
                     return m_Editor;
                 DestroyOwnedEditor();
             }
