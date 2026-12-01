@@ -516,8 +516,9 @@ namespace Unbound.UIElements
                         }
                     }
                 }
-                else if (classId == 23) // MeshRenderer (handles cap prefab uses MeshFilter only; material is supplied at draw time)
+                else if (classId == 23) // MeshRenderer (m_IsPrefabAsset = true keeps it out of RenderRegistry)
                 {
+                    go.AddComponent<MeshRenderer>();
                 }
                 else
                 {

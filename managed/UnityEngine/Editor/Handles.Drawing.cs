@@ -115,8 +115,22 @@ namespace UnityEditor
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
         internal static void DrawLine(Vector3 p1, Vector3 p2, bool dottedLine)
         {
-            if (dottedLine) DrawDottedLine(p1, p2, 4f);
-            else DrawLine(p1, p2);
+            if (!Compat.EditorHandlesVisualMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Handles.DrawLine");
+                return;
+            }
+            if (!CanDraw("Handles." + nameof(DrawLine))) return;
+            bool ok = dottedLine
+                ? HandleUtility.TryApplyDottedWireMaterial(zTest)
+                : HandleUtility.TryApplyWireMaterial(zTest);
+            if (!ok) return;
+            var m = matrix;
+            GL.Begin(GL.LINES);
+            GL.Color(color * s_LineTransparency);
+            GL.Vertex(m.MultiplyPoint3x4(p1));
+            GL.Vertex(m.MultiplyPoint3x4(p2));
+            GL.End();
         }
 
         static void DrawThickLine(Material mat, Vector3 p1, Vector3 p2, float halfThicknessPixels)
@@ -222,8 +236,8 @@ namespace UnityEditor
         internal static bool ValidateAAPolyLineInputs(Vector3[] points, Color[] colors, int count, out int n)
         {
             n = 0;
-            if (points == null || count < 2) return false;
-            n = Math.Min(count, points.Length);
+            if (points == null) return false;
+            n = count == -1 ? points.Length : Math.Min(count, points.Length);
             if (n < 2) return false;
             if (colors != null && colors.Length < n)
             {
@@ -435,7 +449,7 @@ namespace UnityEditor
                 Color polyColor = color;
                 EmitTriangleStrip(s_AaStripVerts, s_AaStripUvs, null, polyColor);
 
-                // Opaque interior fan (both windings so culling never drops either orientation).
+                // Opaque interior fan.
                 GL.Begin(GL.TRIANGLES);
                 GL.Color(polyColor);
                 GL.TexCoord2(u, vIn);
@@ -752,13 +766,24 @@ namespace UnityEditor
             return trs;
         }
 
-        internal static void DrawMeshCap(string capName, int meshKind, Vector3 position, Quaternion rotation, float size)
+        static bool CanDrawCap(string capName)
         {
             if (!Compat.EditorHandlesVisualMeasured || !Native.IsReady)
             {
                 Stubs.Ignored("Handles." + capName, "draws nothing (Unbound draws no handles)");
-                return;
+                return false;
             }
+            if (Camera.current == null)
+            {
+                Stubs.Ignored("Handles." + capName + ".2D", "draws nothing without a Camera.current (2D handle drawing is not measured)");
+                return false;
+            }
+            return true;
+        }
+
+        internal static void DrawMeshCap(string capName, int meshKind, Vector3 position, Quaternion rotation, float size)
+        {
+            if (!CanDrawCap(capName)) return;
             EnsureCapMeshes();
             Mesh mesh = meshKind switch
             {
@@ -775,15 +800,11 @@ namespace UnityEditor
 
         internal static void DrawDotCap(Vector3 position, Quaternion rotation, float size)
         {
-            if (!Compat.EditorHandlesVisualMeasured || !Native.IsReady)
-            {
-                Stubs.Ignored("Handles." + nameof(DotHandleCap), "draws nothing (Unbound draws no handles)");
-                return;
-            }
+            if (!CanDrawCap(nameof(DotHandleCap))) return;
             if (!HandleUtility.TryApplyWireMaterial(zTest)) return;
             var cam = Camera.current;
-            Vector3 right = (cam != null ? cam.transform.right : Vector3.right) * size;
-            Vector3 up = (cam != null ? cam.transform.up : Vector3.up) * size;
+            Vector3 right = cam.transform.right * size;
+            Vector3 up = cam.transform.up * size;
             Vector3 worldPos = matrix.MultiplyPoint(position);
             GL.Begin(GL.QUADS);
             GL.Color(color * new Color(1f, 1f, 1f, 0.99f));
@@ -796,11 +817,7 @@ namespace UnityEditor
 
         internal static void DrawRectangleCap(Vector3 position, Quaternion rotation, Vector2 size)
         {
-            if (!Compat.EditorHandlesVisualMeasured || !Native.IsReady)
-            {
-                Stubs.Ignored("Handles." + nameof(RectangleHandleCap), "draws nothing (Unbound draws no handles)");
-                return;
-            }
+            if (!CanDrawCap(nameof(RectangleHandleCap))) return;
             Vector3 sideways = rotation * new Vector3(size.x, 0f, 0f);
             Vector3 up = rotation * new Vector3(0f, size.y, 0f);
             s_RectCapPoints[0] = position + sideways + up;
@@ -813,27 +830,19 @@ namespace UnityEditor
 
         internal static void DrawCircleCap(Vector3 position, Quaternion rotation, float size)
         {
-            if (!Compat.EditorHandlesVisualMeasured || !Native.IsReady)
-            {
-                Stubs.Ignored("Handles." + nameof(CircleHandleCap), "draws nothing (Unbound draws no handles)");
-                return;
-            }
+            if (!CanDrawCap(nameof(CircleHandleCap))) return;
             StartCapDraw(position, rotation, size);
             DrawWireDisc(position, rotation * Vector3.forward, size);
         }
 
         internal static void DrawArrowCap(int controlID, Vector3 position, Quaternion rotation, float size, Vector3 coneOffset)
         {
-            if (!Compat.EditorHandlesVisualMeasured || !Native.IsReady)
-            {
-                Stubs.Ignored("Handles." + nameof(ArrowHandleCap), "draws nothing (Unbound draws no handles)");
-                return;
-            }
+            if (!CanDrawCap(nameof(ArrowHandleCap))) return;
             Vector3 direction = rotation * Vector3.forward;
             float thickness = lineThickness;
             float coneSize = size * 0.2f;
             var cam = Camera.current;
-            Vector3 viewDir = cam != null ? cam.transform.forward : -direction;
+            Vector3 viewDir = cam.transform.forward;
             bool facingAway = Vector3.Dot(viewDir, direction) < 0f;
             Vector3 conePos = position + (direction + coneOffset) * size;
             Vector3 linePos = position + (direction + coneOffset) * (size * 0.9f);

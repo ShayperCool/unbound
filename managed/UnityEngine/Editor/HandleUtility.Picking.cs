@@ -104,15 +104,23 @@ namespace UnityEditor
             return prefabBaseGo ?? outerMostSelectableRoot;
         }
 
+        static readonly List<Component> s_SelectionBaseComponents = new List<Component>();
+
         static bool HasSelectionBaseAttribute(GameObject go)
         {
-            var comps = go.GetComponents<Component>();
-            for (int i = 0; i < comps.Length; i++)
+            s_SelectionBaseComponents.Clear();
+            go.GetComponents(s_SelectionBaseComponents);
+            for (int i = 0; i < s_SelectionBaseComponents.Count; i++)
             {
-                if (comps[i] == null) continue;
-                if (Attribute.IsDefined(comps[i].GetType(), typeof(SelectionBaseAttribute), inherit: true))
+                var comp = s_SelectionBaseComponents[i];
+                if (comp == null) continue;
+                if (Attribute.IsDefined(comp.GetType(), typeof(SelectionBaseAttribute), inherit: true))
+                {
+                    s_SelectionBaseComponents.Clear();
                     return true;
+                }
             }
+            s_SelectionBaseComponents.Clear();
             return false;
         }
 
@@ -146,7 +154,8 @@ namespace UnityEditor
             materialIndex = 0;
             if (!VisualMeasured(nameof(PickGameObject))) return null;
             Camera cam = Camera.current;
-            if (cam == null || !Native.IsReady) return null;
+            if (cam == null) throw new NullReferenceException("Object reference not set to an instance of an object.");
+            if (!Native.IsReady) return null;
 
             Vector2 pixel = GUIPointToScreenPixels(position);
             Rect vp = cam.pixelRect;
@@ -177,7 +186,7 @@ namespace UnityEditor
                     materialIndex = submesh;
                     return hit;
                 }
-                materialIndex = pickedRoot == hit ? submesh : 0;
+                materialIndex = 0;
                 return pickedRoot;
             }
             materialIndex = submesh;
@@ -192,7 +201,7 @@ namespace UnityEditor
         {
             if (!VisualMeasured(nameof(PickRectObjects))) return Array.Empty<GameObject>();
             Camera cam = Camera.current;
-            if (cam == null) return Array.Empty<GameObject>();
+            if (cam == null) throw new NullReferenceException("Object reference not set to an instance of an object.");
 
             Rect px = EditorGUIUtility.PointsToPixels(rect);
             float w = Mathf.Max(1f, cam.pixelWidth);
@@ -377,7 +386,9 @@ namespace UnityEditor
                     s_PickCmd.DrawRenderer(renderer, mat, sub, 0);
                 }
             }
-            Graphics.ExecuteCommandBuffer(s_PickCmd);
+            var savedStream = GfxStream.Current;
+            try { Graphics.ExecuteCommandBuffer(s_PickCmd); }
+            finally { GfxStream.Restore(savedStream); }
             return true;
         }
 
@@ -425,7 +436,7 @@ namespace UnityEditor
             gameObject = null;
             if (!VisualMeasured(nameof(FindNearestVertex))) return false;
             Camera cam = Camera.current;
-            if (cam == null) return false;
+            if (cam == null) throw new NullReferenceException("Object reference not set to an instance of an object.");
 
             Vector2 screenTarget = EditorGUIUtility.PointsToPixels(guiPoint);
             screenTarget.y = cam.pixelRect.yMax - screenTarget.y;

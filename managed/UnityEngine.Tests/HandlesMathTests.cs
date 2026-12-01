@@ -645,16 +645,18 @@ namespace UnityEngine.Tests
                     finally { Debug.unityLogger.logHandler = prevLog; }
 
                     // Non-zero cam.pixelRect.y and active GUI group: FindNearestVertex uses cam.pixelRect.yMax - PointsToPixels(guiPoint).y without GUIClip.Unclip.
+                    // Querying `other`'s (0, 1.5, 0) vertex discriminates the formula: fixed code picks `other` (d^2 = 0 vs 1597),
+                    // whereas GUIPointToScreenPixels would unclip +50/+30 and pick `child` instead.
                     var prevPixelRect = cam.pixelRect;
                     cam.pixelRect = new Rect(0f, 50f, 128f, 128f);
                     GUIClip.Push(new Rect(50f, 30f, 128f, 128f), Vector2.zero, Vector2.zero, false);
                     try
                     {
-                        Vector3 spTarget = cam.WorldToScreenPoint(new Vector3(1f, 0f, 0f));
-                        Vector2 rawGui = new Vector2(spTarget.x, cam.pixelRect.yMax - spTarget.y);
+                        Vector3 spOther = cam.WorldToScreenPoint(new Vector3(0f, 1.5f, 0f));
+                        Vector2 rawGui = new Vector2(spOther.x, cam.pixelRect.yMax - spOther.y);
                         Assert.True(HandleUtility.FindNearestVertex(rawGui, new[] { child.transform, other.transform }, null, out Vector3 pv, out GameObject pgo));
-                        Assert.Same(child, pgo);
-                        Assert.True(Vector3.Distance(new Vector3(1f, 0f, 0f), pv) < 1e-4f);
+                        Assert.Same(other, pgo);
+                        Assert.True(Vector3.Distance(new Vector3(0f, 1.5f, 0f), pv) < 1e-4f);
                     }
                     finally
                     {
@@ -726,15 +728,28 @@ namespace UnityEngine.Tests
 
                 using (TestRelease.Pin(TestRelease.Measured))
                 {
-                    // Direct validation helper coverage for degenerate & short-colors AA polyline inputs.
+                    // Direct validation helper coverage for degenerate, -1 sentinel, & short-colors AA polyline inputs.
                     capture.Lines.Clear();
                     Assert.False(Handles.ValidateAAPolyLineInputs(null, null, 2, out _));
-                    Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, null, -1, out _));
+                    Assert.True(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, null, -1, out int allN));
+                    Assert.Equal(2, allN);
+                    Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, null, -2, out _));
                     Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, null, 1, out _));
                     Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, new[] { Color.red }, 2, out _));
                     Assert.Contains(capture.Lines, l => l.Contains("Colors array must be of equal of greater length to points array."));
                     Assert.True(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, new[] { Color.red, Color.blue }, 2, out int validN));
                     Assert.Equal(2, validN);
+
+                    // Null Camera.current throws NullReferenceException in PickGameObject, PickRectObjects, and FindNearestVertex.
+                    var prevCam = Camera.current;
+                    Camera.Internal_SetCurrent(null);
+                    try
+                    {
+                        Assert.Throws<NullReferenceException>(() => HandleUtility.PickGameObject(Vector2.zero, false));
+                        Assert.Throws<NullReferenceException>(() => HandleUtility.PickRectObjects(new Rect(0f, 0f, 10f, 10f)));
+                        Assert.Throws<NullReferenceException>(() => HandleUtility.FindNearestVertex(Vector2.zero, out _));
+                    }
+                    finally { Camera.Internal_SetCurrent(prevCam); }
 
                     // Coincident consecutive vertices must NOT produce a 2x miter spike.
                     Vector2 pRight = new Vector2(0f, -1f);

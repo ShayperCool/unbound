@@ -425,6 +425,17 @@ public sealed class HandlesVisualProbe : MonoBehaviour
             Record("pick.submesh1.name", hitSub1 != null ? hitSub1.name : "null");
             Record("pick.submesh1.matIndex", matIdx1);
 
+            // Plain multi-submesh object with selectPrefabRoot=true and no selection: materialIndex resets to 0.
+            var prevSubSel = Selection.activeGameObject;
+            try
+            {
+                Selection.activeGameObject = null;
+                var hitSub1Base = HandleUtility.PickGameObject(sub1Pt, true, null, null, out int sub1BaseMat);
+                Record("pick.submesh1SelectBase.name", hitSub1Base != null ? hitSub1Base.name : "null");
+                Record("pick.submesh1SelectBase.matIndex", sub1BaseMat);
+            }
+            finally { Selection.activeGameObject = prevSubSel; }
+
             var rectAll = HandleUtility.PickRectObjects(new Rect(0f, 0f, Size, Size));
             Record("pick.rectAll", string.Join(",", rectAll.Select(g => g.name).OrderBy(n => n, StringComparer.Ordinal)));
 
@@ -448,12 +459,24 @@ public sealed class HandlesVisualProbe : MonoBehaviour
 
             bool vEmpty = HandleUtility.FindNearestVertex(center, Array.Empty<Transform>(), null, out _);
             Record("vertex.emptyList", vEmpty);
+
+            // Null Camera.current controls for PickGameObject, PickRectObjects, and FindNearestVertex.
+            Camera.SetupCurrent(null);
+            Record("pick.nullCam", CatchName(() => HandleUtility.PickGameObject(center, false)));
+            Record("pick.rectNullCam", CatchName(() => HandleUtility.PickRectObjects(new Rect(0f, 0f, Size, Size))));
+            Record("vertex.nullCam", CatchName(() => HandleUtility.FindNearestVertex(center, out _)));
         }
         finally
         {
             Camera.SetupCurrent(prevCam);
             RenderTexture.active = prevRt;
         }
+    }
+
+    static string CatchName(Action act)
+    {
+        try { act(); return "none"; }
+        catch (Exception e) { return e.GetType().Name; }
     }
 
     static string FormatVec3(Vector3 v) =>
