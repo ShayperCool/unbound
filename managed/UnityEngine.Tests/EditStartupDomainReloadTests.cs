@@ -975,8 +975,10 @@ public sealed class DomainReloadTestStage : PreviewSceneStage
             var prevProject = ProjectInfo.ProjectPath;
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
             var prevFilter = GameDomain.ImageFilter;
+            var prevLogger = Debug.unityLogger.logHandler;
             var project = Path.Combine(Path.GetTempPath(), "unbound-prefabstage-reload-" + Guid.NewGuid().ToString("N"));
             var guid = "prefab-reload-domain-guid";
+            var closingKey = "unbound.test.prefabstage.closing." + Guid.NewGuid().ToString("N");
             GameObject assetRoot = null;
             try
             {
@@ -984,6 +986,7 @@ public sealed class DomainReloadTestStage : PreviewSceneStage
                 ProjectInfo.ProjectPath = project;
                 ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
                 GameDomain.ImageFilter = null;
+                UnityEditor.SessionState.EraseInt(closingKey);
                 const string pfPath = "Assets/DomainBehaviour.prefab";
                 var file = new LoadedFile { Path = pfPath, Guid = guid };
                 using (ObjectRegistry.AsAssets())
@@ -998,21 +1001,21 @@ public sealed class DomainReloadTestStage : PreviewSceneStage
                     "[{\"guid\":\"prefab-reload-domain-guid\",\"path\":\"Assets/DomainBehaviour.prefab\",\"kind\":\"prefab\",\"importer\":\"PrefabImporter\",\"bundle\":\"\",\"variant\":\"\",\"labels\":[]}]");
 
                 var asmName = "PrefabStageReloadTestAsm_" + Guid.NewGuid().ToString("N").Substring(0, 8);
-                var dllPath = EmitAssembly(project, asmName, @"
+                var dllPath = EmitAssembly(project, asmName, $@"
 using System;
 using UnityEngine;
+using UnityEditor;
 using UnityEditor.SceneManagement;
-public sealed class DomainPrefabMarker : MonoBehaviour { }
+public sealed class DomainPrefabMarker : MonoBehaviour {{ }}
 public static class DomainClosingListener
-{
-    public static int Calls;
+{{
     public static void OnClosing(PrefabStage _)
-    {
-        Calls++;
+    {{
+        SessionState.SetInt(""{closingKey}"", SessionState.GetInt(""{closingKey}"", 0) + 1);
         throw new InvalidOperationException(""domain closing listener should have been stripped before stage teardown"");
-    }
+    }}
     public static void Subscribe() => PrefabStage.prefabStageClosing += OnClosing;
-}
+}}
 ");
                 var gameAsm = new GameAssembly
                 {
@@ -1025,13 +1028,19 @@ public static class DomainClosingListener
                 GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
                 OpenPrefabStageWithDomainBehaviour(asmName, pfPath);
 
+                var logCapture = new CapturingLogHandler();
+                Debug.unityLogger.logHandler = logCapture;
                 bool collected = EditStartupDomainReload.Reload();
                 Assert.True(collected);
+                Assert.Empty(logCapture.Exceptions);
+                Assert.Equal(0, UnityEditor.SessionState.GetInt(closingKey, 0));
                 Assert.Null(UnityEditor.SceneManagement.PrefabStageUtility.GetCurrentPrefabStage());
                 Assert.IsType<UnityEditor.SceneManagement.MainStage>(UnityEditor.SceneManagement.StageNavigationManager.instance.currentStage);
             }
             finally
             {
+                Debug.unityLogger.logHandler = prevLogger;
+                UnityEditor.SessionState.EraseInt(closingKey);
                 UnityEditor.SceneManagement.StageUtility.GoToMainStage();
                 if (assetRoot != null) Object.DestroyImmediate(assetRoot, true);
                 AssetDatabaseRuntime.Invalidate(guid);
