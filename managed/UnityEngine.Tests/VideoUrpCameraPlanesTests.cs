@@ -212,8 +212,9 @@ namespace UnityEngine.Tests
                     Assert.DoesNotContain(capture.Lines, l => l.Contains("VideoPlayer.targetCamera3DLayout"));
                     vp.targetCamera3DLayout = Video3DLayout.No3D;
 
-                    // StepForward() leaves m_RenderModePending == true until UpdatePlayback().
+                    // StepForward() and Present() leave m_RenderModePending == true until UpdatePlayback().
                     vp.StepForward();
+                    present.Invoke(vp, null);
                     collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
                     Assert.Empty(items);
 
