@@ -84,17 +84,11 @@ namespace Unbound.UIElements
         /// <summary>Generates the text into the handle's permanent cache so that cursor queries see it.</summary>
         void EnsureTextInfo() => handle.AddTextInfoToPermanentCache();
 
-        internal Vector2 GetCursorPositionFromStringIndexUsingLineHeight(int index)
-        {
-            EnsureTextInfo();
-            return handle.GetCursorPositionFromStringIndexUsingLineHeight(index);
-        }
+        internal Vector2 GetCursorPositionFromStringIndexUsingLineHeight(int index) =>
+            handle.GetCursorPositionFromStringIndexUsingLineHeight(index);
 
-        internal Vector2 GetCursorPositionFromStringIndexUsingCharacterHeight(int index)
-        {
-            EnsureTextInfo();
-            return handle.GetCursorPositionFromStringIndexUsingCharacterHeight(index);
-        }
+        internal Vector2 GetCursorPositionFromStringIndexUsingCharacterHeight(int index) =>
+            handle.GetCursorPositionFromStringIndexUsingCharacterHeight(index);
 
         internal float GetLineHeightFromCharacterIndex(int index)
         {
