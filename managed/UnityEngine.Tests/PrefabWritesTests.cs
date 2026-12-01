@@ -2214,5 +2214,122 @@ namespace UnityEngine.Tests
             for (int i = 0; i < count; i++)
                 Assert.Equal(1, EditorUtility.GetDirtyCount(transforms[i]));
         }
+
+        /// <summary>Q622 Batch D4: ApplyReloadedFile preserves file-id-matched identities, reverts
+        /// unsaved edits and added components, propagates added/removed children, remaps
+        /// ConflictDroppedSources owners to kept GameObjects, clears dirty flags and stale refusal,
+        /// and refuses cleanly when the root Transform type changed.</summary>
+        [Fact]
+        public void ApplyReloadedFilePreservesIdentityRemapsLinksAndClearsStaleRefusal()
+        {
+            var (depFile, depRoot) = Dependent(NewDependentFile("ReloadDep"), m_File, m_Asset, null, 7100);
+            Loaded(depFile);
+            int rootId = depRoot.GetInstanceID();
+            var oldHolder = depRoot.GetComponent<PrefabTestHolder>();
+            int holderId = oldHolder.GetInstanceID();
+            var oldChild = depRoot.transform.GetChild(0).gameObject;
+
+            // Unsaved edits + added component + stale mark on dependent.
+            depRoot.transform.localPosition = new Vector3(12f, 0f, 0f);
+            oldHolder.count = 999;
+            var unsavedComp = depRoot.AddComponent<SphereCollider>();
+            EditorUtility.SetDirty(depRoot);
+            PrefabAssets.MarkStaleForTests(depFile, AssetPath, incomplete: true);
+            Assert.NotNull(PrefabAssets.Refusal(depFile));
+
+            // Build a fresh expansion matching depFile's fileIds for root/transform/holder,
+            // dropping the old child, adding a new Extra child, and carrying ConflictDroppedSources.
+            long rootFid = PrefabAssets.IdOf(depFile, depRoot);
+            long trFid = PrefabAssets.IdOf(depFile, depRoot.transform);
+            long holderFid = PrefabAssets.IdOf(depFile, oldHolder);
+            var fresh = new LoadedFile { Path = depFile.Path, Guid = depFile.Guid };
+            GameObject freshRoot;
+            PrefabTestHolder freshHolder;
+            GameObject freshExtra;
+            using (ObjectRegistry.AsAssets())
+            {
+                freshRoot = new GameObject("ReloadDep", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var ftr = (Transform)ComponentFactory.Create(typeof(Transform), freshRoot, deserializing: true);
+                ftr.IsPersistentAsset = true;
+                freshRoot.m_Transform = ftr;
+                freshRoot.m_Components.Add(ftr);
+                freshHolder = (PrefabTestHolder)ComponentFactory.Create(typeof(PrefabTestHolder), freshRoot, deserializing: true);
+                freshHolder.IsPersistentAsset = true;
+                freshHolder.count = 77;
+                freshRoot.m_Components.Add(freshHolder);
+
+                freshExtra = new GameObject("Extra", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var extr = (Transform)ComponentFactory.Create(typeof(Transform), freshExtra, deserializing: true);
+                extr.IsPersistentAsset = true;
+                freshExtra.m_Transform = extr;
+                freshExtra.m_Components.Add(extr);
+                extr.SetParentRaw(ftr);
+            }
+            var freshInst = new PrefabInstanceData
+            {
+                FileId = 7100,
+                SourceGuid = m_File.Guid,
+                InAsset = true,
+                ConflictDroppedSources = new HashSet<(GameObject, long)> { (freshRoot, 12345) },
+            };
+            PrefabLinks.Set(freshRoot, new PrefabLink { SourceGuid = m_File.Guid, SourceFileId = 100, Instance = freshInst });
+            PrefabLinks.Set(freshRoot.transform, new PrefabLink { SourceGuid = m_File.Guid, SourceFileId = 101, Instance = freshInst });
+            PrefabLinks.Set(freshHolder, new PrefabLink { SourceGuid = m_File.Guid, SourceFileId = 102, Instance = freshInst });
+            fresh.MainObject = freshRoot;
+            fresh.Roots.Add(freshRoot);
+            fresh.Objects[rootFid] = freshRoot;
+            fresh.Objects[trFid] = freshRoot.transform;
+            fresh.Objects[holderFid] = freshHolder;
+            fresh.Objects[9001] = freshExtra;
+            fresh.Objects[9002] = freshExtra.transform;
+
+            try
+            {
+                Assert.True(PrefabAssets.ApplyReloadedFile(depFile, fresh));
+            }
+            finally
+            {
+                Object.DestroyImmediate(freshRoot, true);
+            }
+
+            Assert.Equal(rootId, depRoot.GetInstanceID());
+            Assert.Equal(holderId, depRoot.GetComponent<PrefabTestHolder>().GetInstanceID());
+            Assert.Equal(Vector3.zero, depRoot.transform.localPosition);
+            Assert.Equal(77, depRoot.GetComponent<PrefabTestHolder>().count);
+            Assert.True(unsavedComp == null);
+            Assert.True(oldChild == null);
+            Assert.NotNull(depRoot.transform.Find("Extra"));
+            Assert.False(EditorUtility.IsDirty(depRoot));
+            Assert.False(EditorUtility.IsDirty(depRoot.transform));
+            Assert.Null(PrefabAssets.Refusal(depFile));
+            var linkAfter = PrefabLinks.Of(depRoot);
+            Assert.NotNull(linkAfter?.Instance?.ConflictDroppedSources);
+            Assert.Contains((depRoot, 12345L), linkAfter.Instance.ConflictDroppedSources);
+            Assert.DoesNotContain(linkAfter.Instance.ConflictDroppedSources, e => e.Owner == null || e.Owner.m_Destroyed);
+            Assert.Same(depRoot.transform.Find("Extra").gameObject, AssetDatabaseRuntime.Load(depFile.Guid, 9001, typeof(GameObject)));
+
+            // Refusal control: root transform type mismatch (Transform vs RectTransform) returns false without mutating.
+            var mismatch = new LoadedFile { Path = depFile.Path, Guid = depFile.Guid };
+            GameObject rectRoot;
+            using (ObjectRegistry.AsAssets())
+            {
+                rectRoot = new GameObject("ReloadDep", bare: true) { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                var rtr = (RectTransform)ComponentFactory.Create(typeof(RectTransform), rectRoot, deserializing: true);
+                rtr.IsPersistentAsset = true;
+                rectRoot.m_Transform = rtr;
+                rectRoot.m_Components.Add(rtr);
+            }
+            mismatch.MainObject = rectRoot;
+            mismatch.Objects[rootFid] = rectRoot;
+            mismatch.Objects[trFid] = rectRoot.transform;
+            try
+            {
+                Assert.False(PrefabAssets.ApplyReloadedFile(depFile, mismatch));
+            }
+            finally
+            {
+                Object.DestroyImmediate(rectRoot, true);
+            }
+        }
     }
 }

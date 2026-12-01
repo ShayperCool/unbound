@@ -251,9 +251,146 @@ namespace Unbound.Runtime
                 byGuid[dependent.Guid] = dependent;
             }
             // The prefabs a dependent holds are refreshed before it, so it merges with them as they
-            // now are.
+            // now are. Reload each dependent from disk into its kept objects where possible (matches
+            // the Unity 6000.0.71f1 Editor, tests/projects/prefabreload); fall back to in-place
+            // refresh with stale refusal when disk re-expansion is unavailable.
             foreach (var guid in SourcesFirst(affected, ChainOf))
-                Refresh(byGuid[guid], written, ChainOf);
+            {
+                var dependent = byGuid[guid];
+                if (!TryReloadFromDisk(dependent, written, ChainOf))
+                    Refresh(dependent, written, ChainOf);
+            }
+        }
+
+        /// <summary>Reloads a loaded dependent prefab from its file on disk after a prefab it nests
+        /// or derives from was saved (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/prefabreload, tests/projects/scenesave prefab-dirty-saves): file-id-matched
+        /// objects keep their identity, unsaved edits and added components revert, structural changes
+        /// in the saved prefab propagate, PrefabLinks are refreshed, dirty flags clear, live scene
+        /// instances merge while preserving their own overrides, and the dependent remains saveable.</summary>
+        static bool TryReloadFromDisk(LoadedFile dependent, LoadedFile written, Func<string, HashSet<string>> chainOf)
+        {
+            if (!Native.IsReady || string.IsNullOrEmpty(dependent.Guid) || string.IsNullOrEmpty(dependent.Path))
+                return false;
+            if (written.Guid != null && s_NotExpandedAgain.Contains(written.Guid))
+                return false;
+            foreach (var g in chainOf(dependent.Guid))
+                if (s_NotExpandedAgain.Contains(g)) return false;
+            if (!File.Exists(Path.Combine(ProjectInfo.ProjectPath, dependent.Path)))
+                return false;
+            if (dependent.MainObject is not GameObject root || root == null)
+                return false;
+
+            var (fresh, registered) = AssetDatabaseRuntime.ReadFileAgain(dependent.Guid);
+            if (fresh == null) return false;
+            try
+            {
+                return ApplyReloadedFile(dependent, fresh);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.DestroyFresh(fresh, registered);
+            }
+        }
+
+        /// <summary>Syncs a freshly loaded expansion of <paramref name="dependent"/> into its kept
+        /// objects in place: preserves file-id-matched identities, reverts unsaved edits/components,
+        /// propagates structural changes, remaps PrefabLinks and ConflictDroppedSources owners,
+        /// updates AssetDatabaseRuntime object registrations, clears dirty flags and stale refusal,
+        /// and merges live scene instances.</summary>
+        internal static bool ApplyReloadedFile(LoadedFile dependent, LoadedFile fresh)
+        {
+            if (dependent?.MainObject is not GameObject root || root == null)
+                return false;
+            if (fresh?.MainObject is not GameObject freshRoot || freshRoot == null)
+                return false;
+            if (freshRoot.m_Transform == null || root.m_Transform == null
+                || freshRoot.m_Transform.GetType() != root.m_Transform.GetType())
+                return false;
+
+            var change = new Change(dependent, FileValues(dependent));
+
+            var map = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+            foreach (var pair in fresh.Objects)
+            {
+                var freshObj = pair.Value;
+                if (freshObj == null || freshObj.m_Destroyed) continue;
+                if (dependent.Objects.TryGetValue(pair.Key, out var oldObj)
+                    && oldObj != null && !oldObj.m_Destroyed
+                    && oldObj.GetType() == freshObj.GetType())
+                {
+                    if (freshObj is GameObject fgo && oldObj is GameObject ogo
+                        && (fgo.m_Transform == null || ogo.m_Transform == null || fgo.m_Transform.GetType() != ogo.m_Transform.GetType()))
+                        continue;
+                    map[freshObj] = oldObj;
+                }
+            }
+            // Drop mapped components whose owning GameObject did not map to their current owner.
+            var drop = new List<Object>();
+            foreach (var pair in map)
+            {
+                if (pair.Key is Component fc && pair.Value is Component oc)
+                {
+                    if (fc.m_GameObject == null || !map.TryGetValue(fc.m_GameObject, out var mappedGo)
+                        || !ReferenceEquals(mappedGo, oc.m_GameObject))
+                        drop.Add(pair.Key);
+                }
+            }
+            foreach (var k in drop) map.Remove(k);
+            map[freshRoot] = root;
+            map[freshRoot.m_Transform] = root.m_Transform;
+
+            using (PrefabRecordTiming.QuietScope.Begin())
+            using (EditorUtility.SuppressSetterDirtyScope.Begin())
+                PrefabContents.Sync(freshRoot, root, map, change.Refs);
+
+            // Refresh PrefabLinks on the reloaded hierarchy from fresh (remapping ConflictDroppedSources owners).
+            foreach (var o in HierarchyObjects(root)) PrefabLinks.Unlink(o);
+            var remappedInstances = new HashSet<PrefabInstanceData>(ReferenceEqualityComparer.Instance);
+            foreach (var pair in map)
+            {
+                if (pair.Key == null || pair.Value == null || pair.Value.m_Destroyed) continue;
+                if (PrefabLinks.Of(pair.Key) is PrefabLink freshLink)
+                {
+                    var inst = freshLink.Instance;
+                    if (inst != null && remappedInstances.Add(inst) && inst.ConflictDroppedSources != null)
+                    {
+                        var remapped = new HashSet<(GameObject Owner, long SourceFileId)>();
+                        foreach (var entry in inst.ConflictDroppedSources)
+                            if (entry.Owner != null && map.TryGetValue(entry.Owner, out var mappedOwner)
+                                && mappedOwner is GameObject go && !go.m_Destroyed)
+                                remapped.Add((go, entry.SourceFileId));
+                        inst.ConflictDroppedSources = remapped;
+                    }
+                    PrefabLinks.Set(pair.Value, new PrefabLink
+                    {
+                        SourceGuid = freshLink.SourceGuid,
+                        SourceFileId = freshLink.SourceFileId,
+                        Instance = inst,
+                    });
+                }
+            }
+
+            // Update dependent.Objects and AssetDatabaseRuntime registrations.
+            var removed = new List<long>();
+            foreach (var id in dependent.Objects.Keys)
+                if (!fresh.Objects.ContainsKey(id)) removed.Add(id);
+            dependent.Objects.Clear();
+            foreach (var pair in fresh.Objects)
+                if (pair.Value != null && map.TryGetValue(pair.Value, out var target)
+                    && target != null && !target.m_Destroyed)
+                    dependent.Objects[pair.Key] = target;
+            AssetDatabaseRuntime.RefreshObjects(dependent, removed);
+            s_Stripped.Remove(dependent);
+            if (dependent.Guid != null) s_Nesting.Remove(dependent.Guid);
+            s_StaleSince.Remove(dependent);
+
+            foreach (var o in HierarchyObjects(root)) EditorUtility.ClearDirty(o);
+            foreach (var o in dependent.Objects.Values)
+                if (o is not null && !o.m_Destroyed) EditorUtility.ClearDirty(o);
+
+            change.MergeInstances();
+            return true;
         }
 
         /// <summary>One dependent's refresh (<see cref="RefreshDependents"/>).</summary>

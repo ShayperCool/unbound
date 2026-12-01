@@ -2254,7 +2254,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The new import's own objects destroyed (not the asset's registered ones).</summary>
-        static void DestroyFresh(LoadedFile fresh, Dictionary<(string, long), Object> registered)
+        internal static void DestroyFresh(LoadedFile fresh, Dictionary<(string, long), Object> registered)
         {
             foreach (var o in fresh.Objects.Values)
                 if (o != null && !o.m_Destroyed && !registered.ContainsValue(o)) Object.DestroyImmediate(o, true);
@@ -2262,7 +2262,7 @@ namespace Unbound.Runtime
 
         /// <summary>The file read again as a new import whose objects are not the asset's (the
         /// loaded file and its registered objects, also returned, stay registered).</summary>
-        static (LoadedFile Fresh, Dictionary<(string, long), Object> Registered) ReadFileAgain(string guid)
+        internal static (LoadedFile Fresh, Dictionary<(string, long), Object> Registered) ReadFileAgain(string guid)
         {
             var loaded = s_Files[guid];
             var objects = new Dictionary<(string, long), Object>();
@@ -2275,6 +2275,11 @@ namespace Unbound.Runtime
             {
                 s_ReadingAgain = wasReadingAgain;
                 s_Files[guid] = loaded;
+                var added = new List<(string, long)>();
+                foreach (var key in s_Objects.Keys)
+                    if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase) && !objects.ContainsKey(key))
+                        added.Add(key);
+                foreach (var key in added) s_Objects.Remove(key);
                 foreach (var pair in objects) s_Objects[pair.Key] = pair.Value;
             }
         }
