@@ -748,6 +748,13 @@ namespace Unbound.Runtime
         internal const string EditorDialogsTagsFamily = "6000.0";
         internal static bool EditorDialogsTagsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>AssetDatabase instanceID predicates, GetMainAssetInstanceID, GUID loaders,
+        /// GetLabels(GUID), GetAssetPathFromTextMetaFilePath, LazyLoadReference identifier lookup,
+        /// InstanceIDsToGUIDs, and custom dependencies measured on Unity 6000.0.71f1 by
+        /// tests/projects/assetdbhelpers.</summary>
+        internal const string AssetDbHelpersFamily = "6000.0";
+        internal static bool AssetDbHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Play-mode edits to TagManager are discarded on returning to Edit mode.
         /// Measured with tag additions and layer edits on Unity 6000.0.71f1.</summary>
         internal static bool TagManagerPlayStateMeasured => Family == ReleaseFamily.Unity6000_0;

@@ -39,6 +39,16 @@ namespace Unbound.Runtime
             return id;
         }
 
+        internal static int ReserveAssetId()
+        {
+            lock (s_Objects)
+            {
+                int id = s_NextAssetId;
+                s_NextAssetId += 2;
+                return id;
+            }
+        }
+
         /// <summary>Constructing loaded file objects with positive IDs; asset persistence is separate.</summary>
         internal static AssetIdScope AsAssets() => new AssetIdScope(true);
 
