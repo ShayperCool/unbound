@@ -2603,6 +2603,7 @@ namespace UnityEngine.Tests
                 moveXHolder.count = 10;
                 var moveXSpy = (PrefabMergeLifecycleSpy)AssetComponent(moveX, typeof(PrefabMergeLifecycleSpy), 313);
                 moveXSpy.m_Enabled = true;
+                AssetComponent(moveX, typeof(Rigidbody), 314);
                 holderB = AssetObject("HolderB", m_Asset.transform, 320);
             }
             Assert.True(PrefabUtility.SavePrefabAsset(m_Asset) != null);
@@ -2634,16 +2635,23 @@ namespace UnityEngine.Tests
             Assert.False(moved1.activeInHierarchy);
             Assert.Equal(disablesBefore + 1, spy.disableCount);
 
-            // Move 2: move MoveX into a newly added active HolderC while destroying old parent HolderB
-            // (must reactivate instMoveX via OnEnable and must NOT invoke Awake on throwaway duplicate clone).
+            // Move 2: move MoveX into a newly added active HolderC (with a non-Writable HingeJoint
+            // referencing MoveX's Rigidbody) while destroying old parent HolderB: must reactivate
+            // instMoveX via OnEnable, must NOT invoke Awake on throwaway duplicate clone, and must
+            // remap HolderC's HingeJoint.connectedBody to the kept instMoveX's Rigidbody (R5 #1).
             var snapshot2 = PrefabInstances.Capture(data, new ValueReferences());
             GameObject holderC;
             using (ObjectRegistry.AsAssets())
+            {
                 holderC = AssetObject("HolderC", m_Asset.transform, 330);
+                var joint = (HingeJoint)AssetComponent(holderC, typeof(HingeJoint), 332);
+                joint.connectedBody = moveX.GetComponent<Rigidbody>();
+            }
             moveX.transform.SetParentRaw(holderC.transform);
             m_File.Objects.Remove(320);
             m_File.Objects.Remove(321);
             Object.DestroyImmediate(holderB, true);
+            AssetDatabaseRuntime.RefreshObjects(m_File, new List<long> { 320, 321 });
             PrefabInstances.Merge(data, snapshot2);
 
             Assert.Null(inst.transform.Find("HolderB"));
@@ -2655,6 +2663,9 @@ namespace UnityEngine.Tests
             Assert.True(moved2.activeInHierarchy);
             Assert.Equal(enablesBefore + 1, spy.enableCount);
             Assert.Empty(PrefabMergeLifecycleSpy.AwakeGameObjectIds);
+            var instJoint = inst.transform.Find("HolderC")?.GetComponent<HingeJoint>();
+            Assert.NotNull(instJoint);
+            Assert.Same(moved2.GetComponent<Rigidbody>(), instJoint.connectedBody);
 
             // Move 3 (R4 #1): new container HolderD with [Move1(0), NewMid(1), Move2(2)] where Move1/Move2
             // are existing linked children, AND existing container HolderE with [OldChild(0), KeptChild(1)]
