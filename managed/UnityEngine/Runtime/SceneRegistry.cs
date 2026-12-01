@@ -376,13 +376,15 @@ namespace Unbound.Runtime
             if (!scene.Roots.Contains(go))
             {
                 scene.Roots.Add(go);
-                UnityEditor.EditorApplication.MarkHierarchyDirty();
+                if (scene != s_Detached && !go.m_IsPrefabAsset)
+                    UnityEditor.EditorApplication.MarkHierarchyDirty();
             }
         }
 
         internal static void RemoveRoot(GameObject go)
         {
-            if (Holder(go.m_Scene)?.Roots.Remove(go) == true)
+            var scene = Holder(go.m_Scene);
+            if (scene?.Roots.Remove(go) == true && scene != s_Detached && !go.m_IsPrefabAsset)
                 UnityEditor.EditorApplication.MarkHierarchyDirty();
         }
 
