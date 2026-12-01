@@ -190,36 +190,40 @@ namespace Unbound.Runtime
                     if (asset) moved.m_GameObject.m_IsPrefabAsset = true;
                     moved.InitializePoseSnapshot();
                 }
-            if (parent == null || localPose)
+            using (PrefabRecordTiming.QuietScope.Begin())
             {
-                // With no parent, Native keeps the copied local pose unless explicit world
-                // coordinates were supplied. A null parent behaves the same for either flag.
-                if (parent == null)
+                if (parent == null || localPose)
                 {
-                    if (!asset) SceneRegistry.Get(scene)?.Roots.Add(clone.RootGo);
+                    // With no parent, Native keeps the copied local pose unless explicit world
+                    // coordinates were supplied. A null parent behaves the same for either flag.
+                    if (parent == null)
+                    {
+                        if (!asset) SceneRegistry.Get(scene)?.Roots.Add(clone.RootGo);
+                    }
+                    else
+                    {
+                        AttachCloneRoot(rootClone, parent);
+                    }
+                    if (rotation.HasValue) rootClone.m_LocalRotation = rotation.Value;
+                    if (position.HasValue) rootClone.SetLocalPosition(position.Value);
                 }
                 else
                 {
                     AttachCloneRoot(rootClone, parent);
+                    if (position.HasValue || rotation.HasValue)
+                    {
+                        rootClone.KeepWorldPose(position ?? clone.SourcePosition, rotation ?? clone.SourceRotation, clone.SourceLossyScale, parent);
+                        rootClone.m_LocalScale = clone.SourceLocalScale;
+                    }
+                    else if (instantiateInWorldSpace)
+                    {
+                        rootClone.KeepWorldPose(clone.SourcePosition, clone.SourceRotation, clone.SourceLossyScale, parent);
+                    }
                 }
-                if (rotation.HasValue) rootClone.m_LocalRotation = rotation.Value;
-                if (position.HasValue) rootClone.SetLocalPosition(position.Value);
+                clone.Parent = parent;
+                rootClone.InitializePoseSnapshot();
+                rootClone.MarkChanged(deferDirty: false);
             }
-            else
-            {
-                AttachCloneRoot(rootClone, parent);
-                if (position.HasValue || rotation.HasValue)
-                {
-                    rootClone.KeepWorldPose(position ?? clone.SourcePosition, rotation ?? clone.SourceRotation, clone.SourceLossyScale, parent);
-                    rootClone.m_LocalScale = clone.SourceLocalScale;
-                }
-                else if (instantiateInWorldSpace)
-                {
-                    rootClone.KeepWorldPose(clone.SourcePosition, clone.SourceRotation, clone.SourceLossyScale, parent);
-                }
-            }
-            clone.Parent = parent;
-            rootClone.MarkChanged();
             foreach (var (_, dst) in clone.Pairs)
                 if (dst is Transform t) t.OnHierarchyChanged();
 

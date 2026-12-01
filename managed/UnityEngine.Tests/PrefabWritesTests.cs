@@ -1816,6 +1816,89 @@ namespace UnityEngine.Tests
             Transform.FlushAllPendingDirty();
             Assert.True(EditorUtility.IsDirty(sceneGo.transform));
             Assert.False(scene.isDirty);
+
+            // RectTransform: anchoredPosition (+2), offsetMin/Max (+3), SetInsetAndSizeFromParentEdge (+5),
+            // anchoredPosition3D Z-only deferred, localPosition same-value after anchoredPosition stays clean.
+            var uiGo = new GameObject("UiObj");
+            m_Made.Add(uiGo);
+            uiGo.transform.localPosition = new Vector3(1, 2, 3);
+            var rt = uiGo.AddComponent<RectTransform>();
+            // ReplaceTransform must not leave pending dirty on the new RectTransform.
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(rt));
+
+            EditorUtility.ClearDirty(rt);
+            rt.anchoredPosition = new Vector2(10, 20);
+            Assert.Equal(2, EditorUtility.GetDirtyCount(rt));
+            EditorUtility.ClearDirty(rt);
+            rt.localPosition = rt.localPosition;
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(rt));
+
+            rt.anchoredPosition3D = new Vector3(10, 20, 9);
+            Assert.False(EditorUtility.IsDirty(rt));
+            Transform.FlushAllPendingDirty();
+            Assert.True(EditorUtility.IsDirty(rt));
+
+            EditorUtility.ClearDirty(rt);
+            rt.offsetMin = new Vector2(15, 25);
+            Assert.Equal(3, EditorUtility.GetDirtyCount(rt));
+            EditorUtility.ClearDirty(rt);
+            rt.offsetMax = new Vector2(85, 95);
+            Assert.Equal(3, EditorUtility.GetDirtyCount(rt));
+            EditorUtility.ClearDirty(rt);
+            rt.SetInsetAndSizeFromParentEdge(RectTransform.Edge.Left, 12, 80);
+            EditorUtility.ClearDirty(rt);
+            rt.SetInsetAndSizeFromParentEdge(RectTransform.Edge.Right, 14, 90);
+            Assert.Equal(5, EditorUtility.GetDirtyCount(rt));
+
+            // Instantiate(prefab, pos, rot) does not queue pending Transform dirtying.
+            var clone = Object.Instantiate(m_Asset, new Vector3(4, 5, 6), Quaternion.identity);
+            m_Made.Add(clone);
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(clone.transform));
+
+            // CanvasSystem.DriveRootRect does not dirty a root Canvas's RectTransform.
+            var canvasGo = new GameObject("RootCanvas");
+            m_Made.Add(canvasGo);
+            var canvasRt = canvasGo.AddComponent<RectTransform>();
+            var canvas = canvasGo.AddComponent<Canvas>();
+            canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+            EditorUtility.ClearDirty(canvasRt);
+            CanvasSystem.MarkLayoutDirty(canvas);
+            Assert.False(EditorUtility.IsDirty(canvasRt));
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(canvasRt));
+
+            // Destroying a moved/dirty object clears its pending dirty and dirty-table entries.
+            var doomed = new GameObject("Doomed");
+            var doomedBc = doomed.AddComponent<BoxCollider>();
+            int doomedTrId = doomed.transform.GetInstanceID();
+            int doomedBcId = doomedBc.GetInstanceID();
+            doomedBc.size = new Vector3(9, 9, 9);
+            doomed.transform.localPosition = new Vector3(1, 1, 1);
+            Assert.True(EditorUtility.IsDirty(doomedBcId));
+            Object.DestroyImmediate(doomed);
+            Assert.False(EditorUtility.IsDirty(doomedBcId));
+            Assert.Equal(0, EditorUtility.GetDirtyCount(doomedBcId));
+            Transform.FlushAllPendingDirty();
+            Assert.False(EditorUtility.IsDirty(doomedTrId));
+
+            // Muted SessionImports write does not leak bytes-changed state to a later unchanged write.
+            var mutedFile = Path.Combine(m_Project, "Assets", "Muted.txt");
+            var unchangedFile = Path.Combine(m_Project, "Assets", "Unchanged.txt");
+            File.WriteAllText(unchangedFile, "same");
+            var reported = new List<string>();
+            using (SessionImports.ReportsForTests((imp, _, _, _) => reported.AddRange(imp)))
+            {
+                using (SessionImports.Muted()) SceneFiles.WriteFile(mutedFile, "changed-while-muted");
+                EditorUtility.ClearDirty(tr);
+                tr.localPosition = new Vector3(99, 98, 97);
+                Assert.False(EditorUtility.IsDirty(tr));
+                SceneFiles.WriteFile(unchangedFile, "same");
+                Assert.False(EditorUtility.IsDirty(tr));
+            }
+            EditorUtility.ClearDirty(tr);
         }
     }
 }
