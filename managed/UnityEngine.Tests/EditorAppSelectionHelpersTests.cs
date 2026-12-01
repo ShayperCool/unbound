@@ -146,6 +146,35 @@ namespace UnityEngine.Tests
                 Assert.Equal(DataMode.Runtime, Selection.dataModeHint);
                 Assert.Equal(2, postMetaHits);
 
+                // Same-frame SetFullSelection -> Undo.PerformUndo() -> update must not double-fire postProcessSelectionMetadata
+                Undo.ClearAll();
+                Selection.SetFullSelection(new Object[] { a }, a, ctx, DataMode.Authoring);
+                Undo.IncrementCurrentGroup();
+                Selection.SetFullSelection(new Object[] { b }, b, c, DataMode.Runtime);
+                Undo.IncrementCurrentGroup();
+                postMetaHits = 0;
+                Undo.PerformUndo();
+                Assert.Equal(1, postMetaHits);
+                FlushSelectionUpdate();
+                Assert.Equal(1, postMetaHits);
+
+                // Throwing postProcessSelectionMetadata handler must not skip selectionChanged on that update
+                Action throwingPostMeta = () => throw new InvalidOperationException("postMeta boom");
+                Selection.postProcessSelectionMetadata += throwingPostMeta;
+                try
+                {
+                    selChangedHits = 0;
+                    using var logs = new RecordedLogs();
+                    Selection.SetFullSelection(new Object[] { a, c }, c, null, DataMode.Mixed);
+                    FlushSelectionUpdate();
+                    Assert.Equal(1, selChangedHits);
+                    Assert.Contains(logs.Logged, m => m.Contains("postMeta boom"));
+                }
+                finally
+                {
+                    Selection.postProcessSelectionMetadata -= throwingPostMeta;
+                }
+
                 // Destroying context preserves activeContextInstanceID while activeContext returns null
                 int ctxId = ctx.GetInstanceID();
                 Selection.SetFullSelection(new Object[] { a, b }, a, ctx, DataMode.Runtime);
@@ -275,6 +304,7 @@ namespace UnityEngine.Tests
                     ("UnityEditor.Selection.SetFullSelection", () => Selection.SetFullSelection(new Object[] { a }, a, null, DataMode.Runtime)),
                     ("UnityEditor.Selection.SetFullSelectionByID", () => Selection.SetFullSelectionByID(new[] { a.GetInstanceID() }, a.GetInstanceID(), 0, DataMode.Runtime)),
                     ("UnityEditor.Selection.SetSelection", () => Selection.SetSelection(new Object[] { a }, a)),
+                    ("UnityEditor.Selection.SetSelection", () => Selection.SetSelection(a)),
                     ("UnityEditor.Selection.UpdateSelectionMetaData", () => Selection.UpdateSelectionMetaData(a, DataMode.Authoring)),
                     ("UnityEditor.Selection.GetObjectsMode", () => _ = Selection.GetObjectsMode(SelectionMode.Unfiltered)),
                     ("UnityEditor.Selection.selectedObjectWasDestroyed", () => Selection.selectedObjectWasDestroyed += intCb),
@@ -500,7 +530,11 @@ namespace UnityEngine.Tests
             {
                 EditorSession.IsPlaying = true;
                 Assert.Throws<InvalidOperationException>(() => EditorApplication.OpenScene("Assets/Missing.unity"));
-                Assert.Throws<InvalidOperationException>(() => EditorApplication.OpenSceneAdditive("Assets/Missing.unity"));
+                using (var logs = new RecordedLogs())
+                {
+                    Assert.Throws<InvalidOperationException>(() => EditorApplication.OpenSceneAdditive("Assets/Missing.unity"));
+                    Assert.Contains(logs.Logged, m => m.Contains("Warning:") && m.Contains("Exiting playmode."));
+                }
                 Assert.Throws<InvalidOperationException>(() => EditorApplication.MarkSceneDirty());
                 Assert.Throws<InvalidOperationException>(() => EditorApplication.SaveScene());
                 Assert.Throws<InvalidOperationException>(() => EditorApplication.SaveScene("Assets/Out.unity"));
@@ -508,6 +542,7 @@ namespace UnityEngine.Tests
                 Assert.Throws<InvalidOperationException>(() => EditorApplication.SaveCurrentSceneIfUserWantsTo());
                 Assert.Throws<InvalidOperationException>(() => EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo());
                 Assert.Throws<InvalidOperationException>(() => EditorSceneManager.SaveModifiedScenesIfUserWantsTo(Array.Empty<UnityEngine.SceneManagement.Scene>()));
+                Assert.Throws<ArgumentNullException>(() => EditorSceneManager.SaveModifiedScenesIfUserWantsTo(null));
 
                 EditorSession.IsPlaying = false;
                 Assert.Throws<ArgumentNullException>(() => EditorSceneManager.SaveModifiedScenesIfUserWantsTo(null));
