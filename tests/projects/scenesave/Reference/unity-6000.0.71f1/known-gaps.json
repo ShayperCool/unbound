@@ -52,27 +52,5 @@
       "throws NullReferenceException: Object reference not set to an instance of an object."
     ],
     "reason": "The runtime's own exception message: Unity's Mono writes NullReferenceException's without the final period CoreCLR writes"
-  },
-  {
-    "case": "prefab-dirty-saves",
-    "key": "outer7.afterInnerSave",
-    "reference": [
-      "27 False"
-    ],
-    "actual": [
-      "27 True"
-    ],
-    "reason": "A component added to a nested instance's GameObject in a prefab asset and not saved: after the nested prefab's save the Editor loads the nesting prefab again from its file, without the component; Unbound refreshes the loaded prefab in place and keeps the unsaved component, with a warning naming the prefab, and does not write that prefab again in the session (follow-up)"
-  },
-  {
-    "case": "prefab-dirty-saves",
-    "key": "nest8.rootAfterBaseSave",
-    "reference": [
-      "0"
-    ],
-    "actual": [
-      "5"
-    ],
-    "reason": "An unsaved change of a nesting prefab's own root (outside its nested instance): after the nested prefab's save the Editor loads the nesting prefab again from its file, without the change; Unbound refreshes the loaded prefab in place and keeps the change, with a warning naming the prefab, and does not write that prefab again in the session (follow-up)"
   }
 ]
