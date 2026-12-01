@@ -732,7 +732,7 @@ namespace UnityEngine.Tests
                     Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, null, -1, out _));
                     Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, null, 1, out _));
                     Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, new[] { Color.red }, 2, out _));
-                    Assert.Contains(capture.Lines, l => l.Contains("Length of colors array"));
+                    Assert.Contains(capture.Lines, l => l.Contains("Colors array must be of equal of greater length to points array."));
                     Assert.True(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, new[] { Color.red, Color.blue }, 2, out int validN));
                     Assert.Equal(2, validN);
 

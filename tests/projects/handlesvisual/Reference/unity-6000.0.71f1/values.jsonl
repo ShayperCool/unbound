@@ -10,14 +10,20 @@
 {"k":"ztest.alwaysOnTop","v":true}
 {"k":"pick.front","v":"FrontCube"}
 {"k":"pick.miss","v":"null"}
+{"k":"pick.missMat","v":0}
 {"k":"pick.ignoreFront","v":"BackCube"}
 {"k":"pick.filterBack","v":"BackCube"}
+{"k":"pick.emptyFilter","v":"FrontCube"}
+{"k":"pick.nullElemFilter","v":"FrontCube"}
 {"k":"pick.visibilityDisabled","v":"BackCube"}
 {"k":"pick.sideNoBase","v":"SideChild"}
 {"k":"pick.sideSelectBase","v":"SideParent"}
 {"k":"pick.sideSelectBaseMat","v":0}
+{"k":"pick.sideBaseDisabled","v":"SideChild"}
 {"k":"pick.sideSecondClick","v":"SideChild"}
 {"k":"pick.sideSecondClickMat","v":0}
+{"k":"camera.setCameraActiveRT","v":"null"}
+{"k":"aa.shortColorsLog","v":"Error:Colors array must be of equal of greater length to points array."}
 {"k":"pick.submesh0.name","v":"SubmeshQuad"}
 {"k":"pick.submesh0.matIndex","v":0}
 {"k":"pick.submesh1.name","v":"SubmeshQuad"}

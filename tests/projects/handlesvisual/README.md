@@ -18,11 +18,14 @@ on OpenGL Core and Vulkan.
   (`_ZWrite = 1`, `ShaderUtil.allowAsyncCompilation = false` around `Camera.Render()`), then draws
   a red line and cube cap behind it with `Handles.zTest = LessEqual` (occluded) and a green line
   and cube cap behind it with `Handles.zTest = Always` (drawn on top).
-- Picking controls: front hit, miss, `ignore`, `filter`, `SceneVisibilityManager.DisablePicking`,
-  `[SelectionBase]` first click (`pick.sideSelectBase`) and second click when the selection base is
-  already active (`pick.sideSecondClick`), 2-submesh `materialIndex` (`0` and `1`), `PickRectObjects`
-  (unoccluded renderers + camera gizmo), and `FindNearestVertex` (scene-wide, ignore list, explicit
-  search list, empty list).
+- Picking and camera controls: front hit, miss (`pick.miss` and `pick.missMat == 0`), `ignore`,
+  `filter` (including `Array.Empty<GameObject>()` and `new GameObject[] { null }`),
+  `SceneVisibilityManager.DisablePicking`, `[SelectionBase]` first click (`pick.sideSelectBase`),
+  picking-disabled `[SelectionBase]` parent (`pick.sideBaseDisabled`), second click when the
+  selection base is already active (`pick.sideSecondClick`), 2-submesh `materialIndex` (`0` and `1`),
+  `PickRectObjects` (unoccluded renderers + camera gizmo), `FindNearestVertex` (scene-wide, ignore
+  list, explicit search list, empty list), `Handles.SetCamera` effect on `RenderTexture.active`, and
+  `Handles.DrawAAPolyLine` short `colors` array diagnostic under `Repaint`.
 - Image limits (`image_limits.json`): `caps_lit_unlit.png`, `discs_and_arcs.png`, `lines_basic.png`,
   and `ztest_depth.png` match within `0.1` mean / `2` worst / `0` pixels over 8 (observed `0.00`
   mean and `0..1` worst on both OpenGL Core and Vulkan). `aa_and_polys.png` matches pixel-for-pixel
