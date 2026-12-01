@@ -47,6 +47,18 @@ namespace UnityEditor
             Read();
         }
 
+        SerializedObject(Object context, bool empty)
+        {
+            m_Targets = Array.Empty<Object>();
+            m_Context = context;
+            m_NativeObjectPtr = new IntPtr(System.Threading.Interlocked.Increment(ref s_NextNativeObject));
+            Read();
+        }
+
+        /// <summary>An empty SerializedObject with no targets, as <see cref="Editor.serializedObject"/>
+        /// creates for a targetless Editor (Unity 6000.0.71f1 defaultstate).</summary>
+        internal static SerializedObject CreateEmpty(Object context) => new SerializedObject(context, empty: true);
+
         /// <summary>Non-zero while the object is usable, zero once disposed (measured:
         /// tests/projects/scenesave nativePtr; editor code checks it to tell a disposed one).</summary>
         internal IntPtr m_NativeObjectPtr;
@@ -59,6 +71,27 @@ namespace UnityEditor
         void Read()
         {
             var previous = m_UnboundRoot;
+            if (m_Targets.Length == 0)
+            {
+                m_UnboundRoot = new SerializedNode
+                {
+                    Kind = SerializedNodeKind.Root,
+                    Name = "Base",
+                    Path = "",
+                    Depth = -1,
+                    TypeName = "",
+                    PropertyType = SerializedPropertyType.Generic,
+                };
+                m_UnboundTreeVersion++;
+                m_Modified = false;
+                if (previous == null || m_IsDifferentCacheDirty)
+                {
+                    m_ObjectVersion++;
+                    m_OtherRoots = null;
+                    m_IsDifferentCacheDirty = false;
+                }
+                return;
+            }
             var tree = TypeTreeTargets.Of(m_Targets[0]);
             m_UnboundRoot = tree != null ? TypeTreeSerialized.BuildRoot(tree, m_Targets[0]) : SerializedTree.BuildRoot(m_Targets[0], callbacks: true);
             m_UnboundTreeVersion++;
@@ -76,7 +109,7 @@ namespace UnityEditor
 
         internal void InvalidateNodes() => m_UnboundTreeVersion++;
 
-        public Object targetObject => m_Targets[0];
+        public Object targetObject => m_Targets.Length > 0 ? m_Targets[0] : null;
 
         public Object[] targetObjects => (Object[])m_Targets.Clone();
 
@@ -88,7 +121,7 @@ namespace UnityEditor
 
         public bool isEditingMultipleObjects => m_Targets.Length > 1;
 
-        public int maxArraySizeForMultiEditing { get; set; } = 1000;
+        public int maxArraySizeForMultiEditing { get; set; } = 64;
 
         public bool forceChildVisibility { get; set; }
 

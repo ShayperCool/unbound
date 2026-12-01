@@ -6884,7 +6884,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static global::UnityEngine.Vector2 GetCurrentMousePosition() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.GetCurrentMousePosition"); return default; }
         [global::Unbound.Stub] internal virtual bool HasLargeHeader() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.HasLargeHeader"); return default; }
         bool global::UnityEditor.IToolModeOwner.areToolModesAvailable { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.areToolModesAvailable"); return default; } }
-        [global::Unbound.Stub] internal virtual void PostSerializedObjectCreation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.PostSerializedObjectCreation"); }
         [global::Unbound.Stub] internal void CleanupPropertyEditor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.CleanupPropertyEditor"); }
         [global::Unbound.Stub] internal static void AssignCachedProperties<T>(T self, global::UnityEditor.SerializedProperty root) where T : class { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.AssignCachedProperties"); }
         [global::Unbound.Stub] internal void InternalSetTargets(global::UnityEngine.Object[] t) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Editor.InternalSetTargets"); }
@@ -21186,7 +21185,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public override void DiscardChanges() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.DiscardChanges"); }
         [global::Unbound.Stub] protected override void Apply() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.Apply"); }
         [global::Unbound.Stub] public override void DrawPreview(global::UnityEngine.Rect previewArea) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.DrawPreview"); }
-        [global::Unbound.Stub] internal override void PostSerializedObjectCreation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.PostSerializedObjectCreation"); }
         internal global::UnityEditor.TextureImporterType textureType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.textureType"); return default; } }
         internal bool textureTypeHasMultipleDifferentValues { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.textureTypeHasMultipleDifferentValues"); return default; } }
         public override bool showImportedObject { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TextureImporterInspector.showImportedObject"); return default; } }

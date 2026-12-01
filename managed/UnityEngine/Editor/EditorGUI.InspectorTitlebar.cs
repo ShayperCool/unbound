@@ -581,11 +581,6 @@ namespace UnityEditor
 
         internal bool alwaysAllowExpansion { get; set; }
 
-        /// <summary>The serialized object of the targets, made without the preview-time errors of
-        /// <see cref="serializedObject"/>.</summary>
-        internal virtual SerializedObject GetSerializedObjectInternal() =>
-            m_SerializedObject ??= m_Targets.Length > 0 && Array.TrueForAll(m_Targets, t => t != null) ? new SerializedObject(m_Targets, m_Context) : null;
-
         /// <summary>The targets' m_Enabled property (null when they have none).</summary>
         internal SerializedProperty enabledProperty
         {

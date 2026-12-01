@@ -184,45 +184,6 @@
       }
     },
     {
-      "key": "UnityEditor.Editor/Property/UnityEditor.Editor/serializedObject",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.SerializedObject{context=null;forceChildVisibility=false;hasModifiedProperties=false;isEditingMultipleObjects=false;maxArraySizeForMultiEditing=64;targetObject=null;targetObjects=[]}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.Editor/Property/UnityEditor.Editor/target",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.Editor/Property/UnityEditor.Editor/targets",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "null"
-      },
-      "actual": {
-        "status": "value",
-        "value": "[]"
-      }
-    },
-    {
       "key": "UnityEditor.EditorWindow/Property/UnityEditor.EditorWindow/dataModeController",
       "module": "UnityEditor.CoreModule",
       "reason": "Base window constructor values and pre-Awake flags now match independent controls; owned UI trees, data-mode controllers and overlay lifecycle remain a separate implementation gap. Scalar substitutions cannot reconstruct those contexts.",
@@ -324,45 +285,6 @@
       "actual": {
         "status": "value",
         "value": "enum:0"
-      }
-    },
-    {
-      "key": "UnityEditor.GameObjectInspector/Property/UnityEditor.Editor/serializedObject",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.SerializedObject{context=null;forceChildVisibility=false;hasModifiedProperties=false;isEditingMultipleObjects=false;maxArraySizeForMultiEditing=64;targetObject=null;targetObjects=[]}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.GameObjectInspector/Property/UnityEditor.Editor/target",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.GameObjectInspector/Property/UnityEditor.Editor/targets",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "null"
-      },
-      "actual": {
-        "status": "value",
-        "value": "[]"
       }
     },
     {
@@ -480,45 +402,6 @@
       "actual": {
         "status": "value",
         "value": "false"
-      }
-    },
-    {
-      "key": "UnityEditor.GenericInspector/Property/UnityEditor.Editor/serializedObject",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.SerializedObject{context=null;forceChildVisibility=false;hasModifiedProperties=false;isEditingMultipleObjects=false;maxArraySizeForMultiEditing=64;targetObject=null;targetObjects=[]}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.GenericInspector/Property/UnityEditor.Editor/target",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.GenericInspector/Property/UnityEditor.Editor/targets",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "null"
-      },
-      "actual": {
-        "status": "value",
-        "value": "[]"
       }
     },
     {
@@ -727,58 +610,6 @@
       "actual": {
         "status": "value",
         "value": "enum:0"
-      }
-    },
-    {
-      "key": "UnityEditor.MaterialEditor/Property/UnityEditor.Editor/serializedObject",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.SerializedObject{context=null;forceChildVisibility=false;hasModifiedProperties=false;isEditingMultipleObjects=false;maxArraySizeForMultiEditing=64;targetObject=null;targetObjects=[]}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.MaterialEditor/Property/UnityEditor.Editor/target",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.MaterialEditor/Property/UnityEditor.Editor/targets",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "null"
-      },
-      "actual": {
-        "status": "value",
-        "value": "[]"
-      }
-    },
-    {
-      "key": "UnityEditor.MaterialEditor/Property/UnityEditor.MaterialEditor/isVisible",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
       }
     },
     {
@@ -1325,45 +1156,6 @@
       "actual": {
         "status": "value",
         "value": "enum:0"
-      }
-    },
-    {
-      "key": "UnityEditor.TransformInspector/Property/UnityEditor.Editor/serializedObject",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.SerializedObject{context=null;forceChildVisibility=false;hasModifiedProperties=false;isEditingMultipleObjects=false;maxArraySizeForMultiEditing=64;targetObject=null;targetObjects=[]}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.TransformInspector/Property/UnityEditor.Editor/target",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.TransformInspector/Property/UnityEditor.Editor/targets",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "null"
-      },
-      "actual": {
-        "status": "value",
-        "value": "[]"
       }
     },
     {
@@ -2914,45 +2706,6 @@
       }
     },
     {
-      "key": "UnityEditor.AssetImporters.ScriptedImporterEditor/Property/UnityEditor.Editor/serializedObject",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.SerializedObject{context=null;forceChildVisibility=false;hasModifiedProperties=false;isEditingMultipleObjects=false;maxArraySizeForMultiEditing=64;targetObject=null;targetObjects=[]}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.AssetImporters.ScriptedImporterEditor/Property/UnityEditor.Editor/target",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.AssetImporters.ScriptedImporterEditor/Property/UnityEditor.Editor/targets",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "null"
-      },
-      "actual": {
-        "status": "value",
-        "value": "[]"
-      }
-    },
-    {
       "key": "UnityEditor.Search.ObjectField/Property/UnityEngine.UIElements.BaseField`1<UnityEngine.Object>/labelElement",
       "module": "UnityEditor.QuickSearchModule",
       "expected": {
@@ -3115,45 +2868,6 @@
       "actual": {
         "status": "value",
         "value": "102"
-      }
-    },
-    {
-      "key": "UnityEditor.TextureImporterInspector/Property/UnityEditor.Editor/serializedObject",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.TextureImporterInspector/Property/UnityEditor.Editor/target",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "getter-threw",
-        "value": "System.NullReferenceException"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.TextureImporterInspector/Property/UnityEditor.Editor/targets",
-      "module": "UnityEditor.CoreModule",
-      "reason": "A targetless inspector still differs. Creating it through ScriptableObject does not establish valid target binding or lazy SerializedObject state; paired CreateEditor controls remain needed before changing the existing target path.",
-      "expected": {
-        "status": "value",
-        "value": "null"
-      },
-      "actual": {
-        "status": "value",
-        "value": "[]"
       }
     },
     {
