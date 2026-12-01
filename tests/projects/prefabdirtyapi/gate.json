@@ -7,6 +7,7 @@
     "managed/UnityEngine/Audio/AudioSource.cs",
     "managed/UnityEngine/Core/Component.cs",
     "managed/UnityEngine/Core/GameObject.cs",
+    "managed/UnityEngine/Core/JsonUtility.cs",
     "managed/UnityEngine/Core/Object.cs",
     "managed/UnityEngine/Core/RectTransform.cs",
     "managed/UnityEngine/Core/Transform.cs",
