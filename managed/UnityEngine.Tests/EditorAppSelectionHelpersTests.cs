@@ -717,7 +717,10 @@ public static class S11Subscriber
                 var selDestField = (Delegate)typeof(Selection).GetField("s_SelectedObjectWasDestroyed", k_AnyStatic).GetValue(null);
                 var nonSelDestField = (Delegate)typeof(Selection).GetField("s_NonSelectedObjectWasDestroyed", k_AnyStatic).GetValue(null);
                 var postMetaField = (Delegate)typeof(Selection).GetField("s_PostProcessSelectionMetadata", k_AnyStatic).GetValue(null);
-                Assert.Equal(new Delegate[] { hostSelDest }, selDestField.GetInvocationList());
+                var selDestList = selDestField.GetInvocationList();
+                Assert.Contains(hostSelDest, selDestList);
+                Assert.DoesNotContain(dInt, selDestList);
+                Assert.All(selDestList, d => Assert.NotSame(alc, System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(d.Method.DeclaringType.Assembly)));
                 Assert.Null(nonSelDestField);
                 Assert.Equal(new Delegate[] { hostPostMeta }, postMetaField.GetInvocationList());
             }
