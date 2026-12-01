@@ -7589,26 +7589,9 @@ namespace UnityEditor
             [global::Unbound.Stub] public PopupElement(string id, string content) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSettingsInspector.PopupElement.ctor"); }
         }
     }
-    [global::Unbound.Stub]
-    public unsafe static partial class EditorSnapSettings
+    unsafe static partial class EditorSnapSettings
     {
-        [global::Unbound.Stub] internal static global::System.Action<float> rotateChanged;
-        [global::Unbound.Stub] internal static global::System.Action<float> scaleChanged;
-        [global::Unbound.Stub] public static void ResetSnapSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.ResetSnapSettings"); }
         [global::Unbound.Stub] internal static void Save() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.Save"); }
-        internal static bool activeToolGridSnapEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.activeToolGridSnapEnabled"); return default; } }
-        public static bool gridSnapEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.gridSnapEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.gridSnapEnabled"); } }
-        public static bool snapEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.snapEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.snapEnabled"); } }
-        public static bool gridSnapActive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.gridSnapActive"); return default; } }
-        internal static bool vertexSnapActive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.vertexSnapActive"); return default; } }
-        internal static bool hotkeyActive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.hotkeyActive"); return default; } }
-        public static bool incrementalSnapActive { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.incrementalSnapActive"); return default; } }
-        public static global::UnityEngine.Vector3 gridSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.gridSize"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.gridSize"); } }
-        public static global::UnityEngine.Vector3 move { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.move"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.move"); } }
-        public static float rotate { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.rotate"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.rotate"); } }
-        public static float scale { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.scale"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.scale"); } }
-        public static event global::System.Action gridSnapEnabledChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.gridSnapEnabledChanged"); } [global::Unbound.Stub] remove { } }
-        public static event global::System.Action snapEnabledChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorSnapSettings.snapEnabledChanged"); } [global::Unbound.Stub] remove { } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class EditorSnapSettingsData : global::UnityEditor.ScriptableSingleton<global::UnityEditor.EditorSnapSettingsData>
@@ -9399,26 +9382,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] public GridAndSnapToolBar() : base(default(string[])) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridAndSnapToolBar.ctor"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class GridSettings
-    {
-        public const float defaultGridSize = 1f;
-        [global::Unbound.Stub] internal static void ResetSizeMultiplier() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSettings.ResetSizeMultiplier"); }
-        [global::Unbound.Stub] public static void ResetGridSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSettings.ResetGridSettings"); }
-        internal static bool linked { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSettings.linked"); return default; } }
-        public static global::UnityEngine.Vector3 size { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSettings.size"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSettings.size"); } }
-        internal static int sizeMultiplier { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSettings.sizeMultiplier"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSettings.sizeMultiplier"); } }
-        internal static event global::System.Action<global::UnityEngine.Vector3> sizeChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSettings.sizeChanged"); } [global::Unbound.Stub] remove { } }
-    }
-    [global::Unbound.Stub]
-    internal unsafe static partial class GridSnapping
-    {
-        [global::Unbound.Stub] public static global::System.Func<global::UnityEngine.Vector3, global::UnityEngine.Vector3> snapPosition;
-        [global::Unbound.Stub] public static global::System.Func<bool> activeFunc;
-        [global::Unbound.Stub] public static global::UnityEngine.Vector3 Snap(global::UnityEngine.Vector3 position) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSnapping.Snap"); return default; }
-        [global::Unbound.Stub] public static void SnapSelectionToGrid(global::UnityEngine.SnapAxis axis = (global::UnityEngine.SnapAxis)7) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSnapping.SnapSelectionToGrid"); }
-        public static bool active { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.GridSnapping.active"); return default; } }
-    }
     internal enum HDRCubemapEncodingQuality
     {
         Low = 0,
@@ -9571,8 +9534,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static float SnapValue(float value, float snap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Handles.SnapValue"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.Vector2 SnapValue(global::UnityEngine.Vector2 value, global::UnityEngine.Vector2 snap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Handles.SnapValue"); return default; }
         [global::Unbound.Stub] public static global::UnityEngine.Vector3 SnapValue(global::UnityEngine.Vector3 value, global::UnityEngine.Vector3 snap) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Handles.SnapValue"); return default; }
-        [global::Unbound.Stub] public static void SnapToGrid(global::UnityEngine.Transform[] transforms, global::UnityEngine.SnapAxis axis = (global::UnityEngine.SnapAxis)7) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Handles.SnapToGrid"); }
-        [global::Unbound.Stub] public static void SnapToGrid(global::UnityEngine.Vector3[] positions, global::UnityEngine.SnapAxis axis = (global::UnityEngine.SnapAxis)7) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Handles.SnapToGrid"); }
         [global::Unbound.Stub] internal static void DrawTwoShadedWireDisc(global::UnityEngine.Vector3 position, global::UnityEngine.Vector3 axis, float radius) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Handles.DrawTwoShadedWireDisc"); }
         [global::Unbound.Stub] internal static void DrawTwoShadedWireDisc(global::UnityEngine.Vector3 position, global::UnityEngine.Vector3 axis, global::UnityEngine.Vector3 from, float degrees, float radius) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Handles.DrawTwoShadedWireDisc"); }
         [global::Unbound.Stub] internal static void RectangleCap(int controlID, global::UnityEngine.Vector3 position, global::UnityEngine.Quaternion rotation, global::UnityEngine.Vector2 size) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Handles.RectangleCap"); }
@@ -12784,15 +12745,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] internal static void UpdateContextMenu(global::UnityEngine.Object[] context, int userData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.UpdateContextMenu"); }
         [global::Unbound.Stub] internal static bool GetEnabledWithContext(string menuPath, global::UnityEngine.Object[] context) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.GetEnabledWithContext"); return default; }
-        [global::Unbound.Stub] internal static void GetMenuItemDefaultShortcuts(global::System.Collections.Generic.List<string> outItemNames, global::System.Collections.Generic.List<string> outItemDefaultShortcuts) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.GetMenuItemDefaultShortcuts"); }
-        [global::Unbound.Stub] internal static void SetHotkey(string menuPath, string hotkey) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.SetHotkey"); }
-        [global::Unbound.Stub] internal static string GetHotkey(string menuPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.GetHotkey"); return default; }
-        [global::Unbound.Stub] internal static string[] ExtractSubmenus(string menuPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.ExtractSubmenus"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] internal static global::UnityEditor.ScriptingMenuItem[] GetMenuItems(string menuPath, bool includeSeparators, bool localized) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.GetMenuItems"); return global::System.Array.Empty<global::UnityEditor.ScriptingMenuItem>(); }
-        [global::Unbound.Stub] internal static void AddSeparator(string name, int priority) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.AddSeparator"); }
-        [global::Unbound.Stub] internal static void RebuildAllMenus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.RebuildAllMenus"); }
-        [global::Unbound.Stub] internal static int FindHotkeyStartIndex(string menuPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.FindHotkeyStartIndex"); return default; }
-        [global::Unbound.Stub] internal static bool MenuItemExists(string menuPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Menu.MenuItemExists"); return default; }
     }
     unsafe partial class MenuItem
     {
@@ -18346,13 +18298,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static global::UnityEditor.SaveWindowLayout ShowWindow() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SaveWindowLayout.ShowWindow"); return default; }
         [global::Unbound.Stub] public SaveWindowLayout() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SaveWindowLayout.ctor"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class SavedBool
-    {
-        [global::Unbound.Stub] public SavedBool(string name, bool value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedBool.ctor"); }
-        [global::Unbound.Stub] public static implicit operator bool(global::UnityEditor.SavedBool s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedBool.op_Implicit"); return default; }
-        public bool value { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedBool.value"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedBool.value"); } }
-    }
     [global::System.Serializable]
     [global::Unbound.Stub]
     internal unsafe partial class SavedFilter
@@ -18365,25 +18310,11 @@ namespace UnityEditor
         [global::Unbound.Stub] public SavedFilter(string name, global::UnityEditor.SearchFilter filter, int depth, float previewSize) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedFilter.ctor"); }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class SavedFloat
-    {
-        [global::Unbound.Stub] public SavedFloat(string name, float value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedFloat.ctor"); }
-        [global::Unbound.Stub] public static implicit operator float(global::UnityEditor.SavedFloat s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedFloat.op_Implicit"); return default; }
-        public float value { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedFloat.value"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedFloat.value"); } }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial struct SavedGUIState
     {
         [global::Unbound.Stub] internal static int Internal_GetGUIDepth() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedGUIState.Internal_GetGUIDepth"); return default; }
         [global::Unbound.Stub] internal static global::UnityEditor.SavedGUIState Create() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedGUIState.Create"); return default; }
         [global::Unbound.Stub] internal void ApplyAndForget() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedGUIState.ApplyAndForget"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class SavedInt
-    {
-        [global::Unbound.Stub] public SavedInt(string name, int value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedInt.ctor"); }
-        [global::Unbound.Stub] public static implicit operator int(global::UnityEditor.SavedInt s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedInt.op_Implicit"); return default; }
-        public int value { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedInt.value"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SavedInt.value"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class SavedRenderTargetState
@@ -19406,14 +19337,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static string ConvertScriptingDefineArrayToString(string[] defines) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptingDefinesHelper.ConvertScriptingDefineArrayToString"); return default; }
         [global::Unbound.Stub] internal static string[] ConvertScriptingDefineStringToArray(string defines) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptingDefinesHelper.ConvertScriptingDefineStringToArray"); return global::System.Array.Empty<string>(); }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial struct ScriptingMenuItem
-    {
-        [global::Unbound.Stub] public ScriptingMenuItem(string path, int priority = -1, bool isSeparator = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptingMenuItem.ctor"); }
-        public string path { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptingMenuItem.path"); return default; } }
-        public bool isSeparator { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptingMenuItem.isSeparator"); return default; } }
-        public int priority { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ScriptingMenuItem.priority"); return default; } }
-    }
     [global::System.Serializable]
     [global::Unbound.Stub]
     internal unsafe partial class SearchFilter
@@ -20357,18 +20280,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public void OnGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapGuideCollection.OnGUI"); }
         [global::Unbound.Stub] public void DrawGuides() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapGuideCollection.DrawGuides"); }
         [global::Unbound.Stub] public SnapGuideCollection() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapGuideCollection.ctor"); }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    internal unsafe partial class SnapSettings
-    {
-        public const bool defaultGridSnapEnabled = true;
-        public const float defaultRotation = 15f;
-        public const float defaultScale = 1f;
-        [global::Unbound.Stub] public SnapSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapSettings.ctor"); }
-        public bool snapToGrid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapSettings.snapToGrid"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapSettings.snapToGrid"); } }
-        public float rotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapSettings.rotation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapSettings.rotation"); } }
-        public float scale { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapSettings.scale"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SnapSettings.scale"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class SortingGroupEditor : global::UnityEditor.Editor
@@ -22225,17 +22136,11 @@ namespace UnityEditor
     }
     unsafe static partial class Unsupported
     {
-        [global::System.Obsolete("CaptureScreenshotImmediate is deprecated. Use UnityEngine.ScreenCapture.CaptureScreenshot instead.")] [global::Unbound.Stub] public static void CaptureScreenshotImmediate(string filePath, int x, int y, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.CaptureScreenshotImmediate"); }
         [global::Unbound.Stub] public static string[] GetSubmenusCommands(string menuPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetSubmenusCommands"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] public static string[] GetSubmenus(string menuPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetSubmenus"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] internal static string[] GetSubmenusLocalized(string menuPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetSubmenusLocalized"); return global::System.Array.Empty<string>(); }
-        [global::Unbound.Stub] public static string[] GetSubmenusIncludingSeparators(string menuPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetSubmenusIncludingSeparators"); return global::System.Array.Empty<string>(); }
         [global::Unbound.Stub] public static void PrepareObjectContextMenu(global::UnityEngine.Object c, int contextUserData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.PrepareObjectContextMenu"); }
         [global::Unbound.Stub] internal static void CheckCorrectAwakeUsage() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.CheckCorrectAwakeUsage"); }
         [global::Unbound.Stub] public static string GetBaseUnityDeveloperFolder() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetBaseUnityDeveloperFolder"); return default; }
         [global::Unbound.Stub] public static void StopPlayingImmediately() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.StopPlayingImmediately"); }
-        [global::Unbound.Stub] public static void SceneTrackerFlushDirty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.SceneTrackerFlushDirty"); }
-        [global::Unbound.Stub] internal static void TickHierarchyHasChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.TickHierarchyHasChanged"); }
         [global::Unbound.Stub] public static void SetAllowCursorHide(bool allow) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.SetAllowCursorHide"); }
         [global::Unbound.Stub] internal static void SetAllowCursorLock(bool allow, global::UnityEditor.Unsupported.DisallowCursorLockReasons reasons) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.SetAllowCursorLock"); }
         [global::System.Obsolete("This method has been marked obsolete, use SetOverrideLightingSettings instead (UnityUpgradable) -> SetOverrideLightingSettings(*)")] [global::Unbound.Stub] public static bool SetOverrideRenderSettings(global::UnityEngine.SceneManagement.Scene scene) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.SetOverrideRenderSettings"); return default; }
@@ -22266,17 +22171,11 @@ namespace UnityEditor
         [global::Unbound.Stub] public static bool HasStateMachineDataInPasteboard() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.HasStateMachineDataInPasteboard"); return default; }
         [global::Unbound.Stub] public static void SmartReset(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.SmartReset"); }
         [global::Unbound.Stub] public static string ResolveRedirectedPath(string path) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.ResolveRedirectedPath"); return default; }
-        [global::System.Obsolete("SetApplicationSettingCompressAssetsOnImport is deprecated. Use EditorUserSettings.compressAssetsOnImport")] [global::Unbound.Stub] public static void SetApplicationSettingCompressAssetsOnImport(bool value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.SetApplicationSettingCompressAssetsOnImport"); }
-        [global::System.Obsolete("GetApplicationSettingCompressAssetsOnImportis deprecated. Use EditorUserSettings.compressAssetsOnImport")] [global::Unbound.Stub] public static bool GetApplicationSettingCompressAssetsOnImport() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetApplicationSettingCompressAssetsOnImport"); return default; }
         [global::Unbound.Stub] internal static ulong GetFileIDHint(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetFileIDHint"); return default; }
         [global::Unbound.Stub] internal static ulong GenerateFileIDHint(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GenerateFileIDHint"); return default; }
         [global::Unbound.Stub] internal static ulong GetOrGenerateFileIDHint(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetOrGenerateFileIDHint"); return default; }
-        [global::Unbound.Stub] public static void ClearSkinCache() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.ClearSkinCache"); }
         [global::Unbound.Stub] internal static void ClearPasteboard() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.ClearPasteboard"); }
         [global::Unbound.Stub] public static void SetUsingAuthoringScenes(bool enabled) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.SetUsingAuthoringScenes"); }
-        [global::Unbound.Stub] internal static float GetFrameTimeCalculatedForEachEditorPlayerLoop() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.GetFrameTimeCalculatedForEachEditorPlayerLoop"); return default; }
-        [global::Unbound.Stub] internal static bool IsEditorPlayerLoopWaiting() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.IsEditorPlayerLoopWaiting"); return default; }
-        public static bool useScriptableRenderPipeline { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.useScriptableRenderPipeline"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unsupported.useScriptableRenderPipeline"); } }
         internal enum DisallowCursorLockReasons
         {
             None = 0,

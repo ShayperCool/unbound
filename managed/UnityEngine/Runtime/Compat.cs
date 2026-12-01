@@ -784,9 +784,15 @@ namespace Unbound.Runtime
         internal static bool EditorTitlebarMeasuredFor(string release) => FamilyOf(release) == ReleaseFamily.Unity6000_0;
 
         /// <summary>UnityEditor.Unsupported non-GUI helpers and RenderSettings.GetRenderSettings,
-        /// measured by tests/projects/editorhelpunsupported on Unity 6000.0.71f1. Other families
-        /// keep their unmeasured answers (not implemented, said once).</summary>
+        /// measured by tests/projects/editorhelpunsupported and tests/projects/editorsnapmenu on
+        /// Unity 6000.0.71f1. Other families keep their unmeasured answers (not implemented, said once).</summary>
         internal static bool EditorUnsupportedMeasured => Family == ReleaseFamily.Unity6000_0;
+
+        /// <summary>EditorSnapSettings, GridSettings, GridSnapping, Saved* prefs, Handles.SnapToGrid,
+        /// and Menu query/shortcut helpers measured by tests/projects/editorsnapmenu on Unity 6000.0.71f1.
+        /// Other families keep their unmeasured answers (not implemented, said once).</summary>
+        internal const string EditorSnapMenuFamily = "6000.0";
+        internal static bool EditorSnapMenuMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>EditorGUI's texture previews (DrawPreviewTexture, DrawTextureAlpha,
         /// DrawTextureTransparent), measured by tests/projects/editorpreviewtexture on Unity

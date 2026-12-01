@@ -16,6 +16,7 @@ namespace UnityEditor
     public static partial class Unsupported
     {
         static bool s_RegistryValidationDisabled;
+        static bool s_UseScriptableRenderPipeline = true;
 
         [Unbound.EditorFaithful("retail Editor profile, tests/projects/editorapi")]
         public static bool IsDeveloperMode() => false;
@@ -272,6 +273,146 @@ namespace UnityEditor
                 return null;
             }
             return RenderSettings.GetRenderSettings();
+        }
+
+        public static bool useScriptableRenderPipeline
+        {
+            get
+            {
+                if (!Compat.EditorUnsupportedMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Unsupported.useScriptableRenderPipeline");
+                    return false;
+                }
+                return s_UseScriptableRenderPipeline;
+            }
+            set
+            {
+                if (!Compat.EditorUnsupportedMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Unsupported.useScriptableRenderPipeline");
+                    return;
+                }
+                s_UseScriptableRenderPipeline = value;
+            }
+        }
+
+        public static void SceneTrackerFlushDirty()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.SceneTrackerFlushDirty");
+                return;
+            }
+        }
+
+        internal static void TickHierarchyHasChanged()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.TickHierarchyHasChanged");
+                return;
+            }
+            EditorApplication.Internal_CallHierarchyHasChanged();
+        }
+
+        [Obsolete("SetApplicationSettingCompressAssetsOnImport is deprecated. Use EditorUserSettings.compressAssetsOnImport", false)]
+        public static void SetApplicationSettingCompressAssetsOnImport(bool value)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.SetApplicationSettingCompressAssetsOnImport");
+                return;
+            }
+            EditorUserSettings.compressAssetsOnImport = value;
+        }
+
+        [Obsolete("GetApplicationSettingCompressAssetsOnImportis deprecated. Use EditorUserSettings.compressAssetsOnImport", false)]
+        public static bool GetApplicationSettingCompressAssetsOnImport()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetApplicationSettingCompressAssetsOnImport");
+                return false;
+            }
+            return EditorUserSettings.compressAssetsOnImport;
+        }
+
+        public static void ClearSkinCache()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.ClearSkinCache");
+                return;
+            }
+        }
+
+        [Obsolete("CaptureScreenshotImmediate is deprecated. Use UnityEngine.ScreenCapture.CaptureScreenshot instead.", true)]
+        public static void CaptureScreenshotImmediate(string filePath, int x, int y, int width, int height)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.CaptureScreenshotImmediate");
+                return;
+            }
+            Debug.LogError("CaptureScreenshotImmediate is deprecated. Use UnityEngine.ScreenCapture.CaptureScreenshot instead.");
+        }
+
+        public static string[] GetSubmenus(string menuPath)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetSubmenus");
+                return Array.Empty<string>();
+            }
+            return Menu.ExtractSubmenus(menuPath);
+        }
+
+        internal static string[] GetSubmenusLocalized(string menuPath)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetSubmenusLocalized");
+                return Array.Empty<string>();
+            }
+            var items = Menu.GetMenuItems(menuPath, false, true);
+            var paths = new string[items.Length];
+            for (int i = 0; i < paths.Length; i++) paths[i] = items[i].path;
+            return paths;
+        }
+
+        public static string[] GetSubmenusIncludingSeparators(string menuPath)
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetSubmenusIncludingSeparators");
+                return Array.Empty<string>();
+            }
+            var items = Menu.GetMenuItems(menuPath, true, false);
+            var paths = new string[items.Length];
+            for (int i = 0; i < paths.Length; i++) paths[i] = items[i].path;
+            return paths;
+        }
+
+        internal static float GetFrameTimeCalculatedForEachEditorPlayerLoop()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.GetFrameTimeCalculatedForEachEditorPlayerLoop");
+                return 0f;
+            }
+            float dt = Time.unscaledDeltaTime;
+            return float.IsFinite(dt) && dt >= 0f ? dt : 0f;
+        }
+
+        internal static bool IsEditorPlayerLoopWaiting()
+        {
+            if (!Compat.EditorUnsupportedMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Unsupported.IsEditorPlayerLoopWaiting");
+                return false;
+            }
+            return false;
         }
     }
 }
