@@ -246,7 +246,8 @@ namespace Unbound.Runtime
             root.m_Parent = parent;
             parent.m_Children.Add(root);
             root.RecordHierarchyParentChange(null, parent);
-            UnityEditor.EditorApplication.MarkHierarchyDirty();
+            if (!root.m_GameObject.m_IsPrefabAsset && !parent.m_GameObject.m_IsPrefabAsset)
+                UnityEditor.EditorApplication.MarkHierarchyDirty();
         }
 
         /// <summary>Wakes placed copies together: Awake and OnEnable go through the copies object by

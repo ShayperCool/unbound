@@ -555,17 +555,41 @@ namespace UnityEngine.Tests
                 Assert.True(Menu.MenuItemExists("UnitRem/Sub"));
                 Assert.Equal(new[] { "UnitRem/Mid" }, Menu.GetMenuItems("UnitRem", true, false).Select(i => i.path).ToArray());
 
-                // Embedded-hotkey collision reconciliation & non-leaf modifier preservation ("Group #1/Open").
+                // Embedded-hotkey collision reconciliation & non-leaf modifier preservation ("Group #1/Open") with sibling control.
+                int openCalls = 0;
+                Menu.AddMenuItem("UnitCol/Group/Keep", "", true, 5, () => { }, null);
                 Menu.AddMenuItem("UnitCol/Item _e", "", false, 10, () => { }, null);
                 Menu.AddMenuItem("UnitCol/Item", "_a", false, 10, () => { }, null);
-                Menu.AddMenuItem("UnitCol/Group #1/Open", "", false, 20, () => { }, null);
+                Menu.AddMenuItem("UnitCol/Group #1/Open", "", true, 20, () => openCalls++, null);
                 var colItems = Menu.GetMenuItems("UnitCol", false, false);
-                Assert.Equal(new[] { "UnitCol/Item", "UnitCol/Group #1/Open" }, colItems.Select(i => i.path).ToArray());
+                Assert.Equal(new[] { "UnitCol/Group/Keep", "UnitCol/Item", "UnitCol/Group #1/Open" }, colItems.Select(i => i.path).ToArray());
+                Assert.True(Menu.MenuItemExists("UnitCol/Group #1/Open"));
+                Assert.True(Menu.GetChecked("UnitCol/Group #1/Open"));
+                Assert.True(Menu.GetEnabled("UnitCol/Group #1/Open"));
+                Assert.Equal("", Menu.GetHotkey("UnitCol/Group #1/Open"));
+                Assert.True(EditorApplication.ExecuteMenuItem("UnitCol/Group #1/Open"));
+                Assert.Equal(1, openCalls);
+                Menu.RemoveMenuItem("UnitCol/Group #1/Open");
+                Assert.False(Menu.MenuItemExists("UnitCol/Group #1/Open"));
+                Assert.True(Menu.MenuItemExists("UnitCol/Group/Keep"));
 
-                // Mixed leaf + submenu path preserves both leaf and child.
+                // 2-level nested empty submenu skipped recursively in GetMenuItems.
+                Menu.AddMenuItem("UnitRem2/Sub/Deep/Leaf", "", false, 10, () => { }, null);
+                Menu.AddMenuItem("UnitRem2/Mid", "", false, 20, () => { }, null);
+                Menu.RemoveMenuItem("UnitRem2/Sub/Deep/Leaf");
+                Assert.Equal(new[] { "UnitRem2/Mid" }, Menu.GetMenuItems("UnitRem2", true, false).Select(i => i.path).ToArray());
+
+                // Mixed leaf + submenu path preserves both leaf and child in either insertion order.
                 Menu.AddMenuItem("UnitMix/Foo", "", false, 10, () => { }, null);
                 Menu.AddMenuItem("UnitMix/Foo/Bar", "", false, 20, () => { }, null);
                 Assert.Equal(new[] { "UnitMix/Foo", "UnitMix/Foo/Bar" }, Menu.GetMenuItems("UnitMix", false, false).Select(i => i.path).ToArray());
+
+                int revCalls = 0;
+                Menu.AddMenuItem("UnitMix2/Foo/Bar", "", false, 20, () => { }, null);
+                Menu.AddMenuItem("UnitMix2/Foo", "", false, 10, () => revCalls++, null);
+                Assert.Equal(new[] { "UnitMix2/Foo", "UnitMix2/Foo/Bar" }, Menu.GetMenuItems("UnitMix2", false, false).Select(i => i.path).ToArray());
+                Assert.True(EditorApplication.ExecuteMenuItem("UnitMix2/Foo"));
+                Assert.Equal(1, revCalls);
 
                 Menu.RebuildAllMenus();
                 Assert.Equal(1, menuChangedHits);

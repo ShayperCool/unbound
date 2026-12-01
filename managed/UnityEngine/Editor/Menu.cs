@@ -139,14 +139,28 @@ namespace UnityEditor
             MainThreadCheck.Check("AddMenuItem");
             EnsureItems();
             if (string.IsNullOrEmpty(name)) return;
-            int hkStart = FindHotkeyStartIndexUnchecked(name);
-            bool hasLeafHotkey = hkStart < name.Length && hkStart > name.LastIndexOf('/');
+            bool hasLeafHotkey = FindLeafHotkeyStartIndex(name) < name.Length;
             bool hasEmbeddedHotkey = string.IsNullOrEmpty(shortcut) && hasLeafHotkey;
-            string key = hasEmbeddedHotkey ? name : (hasLeafHotkey ? NormalizeItemPath(name) : name);
+            string key = hasEmbeddedHotkey ? name : NormalizeItemPath(name);
             string hk = !string.IsNullOrEmpty(shortcut) ? shortcut : string.Empty;
             if (s_Items.TryGetValue(key, out var existing))
             {
-                existing.Checked = @checked;
+                if (existing.IsSubmenu)
+                {
+                    existing.IsSubmenu = false;
+                    existing.Execute = execute;
+                    existing.Validate = validate;
+                    existing.Checked = @checked;
+                    existing.Priority = priority;
+                    existing.HasPriority = true;
+                    existing.Hotkey = hk;
+                    existing.DefaultHotkey = hk;
+                    existing.PendingEmbeddedHotkey = hasEmbeddedHotkey;
+                }
+                else
+                {
+                    existing.Checked = @checked;
+                }
                 return;
             }
             var parent = AddParents(key, priority, s_Items, s_Root);
@@ -218,8 +232,7 @@ namespace UnityEditor
             foreach (var item in pending)
             {
                 string raw = item.Path;
-                int hkStart = FindHotkeyStartIndexUnchecked(raw);
-                if (hkStart >= raw.Length || hkStart <= raw.LastIndexOf('/'))
+                if (FindLeafHotkeyStartIndex(raw) >= raw.Length)
                 {
                     item.PendingEmbeddedHotkey = false;
                     continue;
@@ -231,8 +244,23 @@ namespace UnityEditor
                 if (s_Items.TryGetValue(normalized, out var existing))
                 {
                     RemoveItemInstance(s_Root, item);
-                    if (existing.Children != null && item.Children != null)
+                    if (existing.IsSubmenu)
+                    {
+                        existing.IsSubmenu = false;
+                        existing.Execute = item.Execute;
+                        existing.Validate = item.Validate;
+                        existing.Checked = item.Checked;
+                        existing.Supported = item.Supported;
+                        existing.Priority = item.Priority;
+                        existing.HasPriority = item.HasPriority;
+                        existing.Hotkey = hk;
+                        existing.DefaultHotkey = hk;
+                    }
+                    if (item.Children != null && item.Children.Count > 0)
+                    {
+                        existing.Children ??= new List<Item>();
                         existing.Children.AddRange(item.Children);
+                    }
                     continue;
                 }
                 item.Path = normalized;
@@ -362,9 +390,13 @@ namespace UnityEditor
                 {
                     if (child.Children != null && child.Children.Count > 0)
                     {
+                        int headerIndex = results.Count;
                         if (includeSeparators)
                             results.Add(new ScriptingMenuItem(child.Path, child.Priority, isSeparator: true));
+                        int beforeChildren = results.Count;
                         CollectMenuItems(child, includeSeparators, results);
+                        if (includeSeparators && results.Count == beforeChildren)
+                            results.RemoveAt(headerIndex);
                     }
                 }
                 else
@@ -576,10 +608,17 @@ namespace UnityEditor
             return menuPath.Length;
         }
 
+        static int FindLeafHotkeyStartIndex(string menuPath)
+        {
+            if (string.IsNullOrEmpty(menuPath)) return 0;
+            int start = FindHotkeyStartIndexUnchecked(menuPath);
+            return start < menuPath.Length && start > menuPath.LastIndexOf('/') ? start : menuPath.Length;
+        }
+
         static string ExtractHotkey(string name)
         {
             if (string.IsNullOrEmpty(name)) return string.Empty;
-            int start = FindHotkeyStartIndexUnchecked(name);
+            int start = FindLeafHotkeyStartIndex(name);
             if (start >= name.Length) return string.Empty;
             int end = name.Length;
             while (end > start && name[end - 1] == ' ') end--;
@@ -589,7 +628,7 @@ namespace UnityEditor
         internal static string NormalizeItemPath(string name)
         {
             if (string.IsNullOrEmpty(name)) return name;
-            int start = FindHotkeyStartIndexUnchecked(name);
+            int start = FindLeafHotkeyStartIndex(name);
             return start < name.Length ? name.Substring(0, start - 1) : name;
         }
     }
