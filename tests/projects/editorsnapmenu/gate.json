@@ -1,0 +1,22 @@
+{
+  "commands": [
+    "python3 tests/projects/editorsnapmenu/run.py gate"
+  ],
+  "summary": "editorsnapmenu: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "managed/UnityEngine/Editor/EditorApplication.cs",
+    "managed/UnityEngine/Editor/EditorSnapSettings.cs",
+    "managed/UnityEngine/Editor/EditorUnsupported.cs",
+    "managed/UnityEngine/Editor/EditorUserSettings.cs",
+    "managed/UnityEngine/Editor/Handles.Math.cs",
+    "managed/UnityEngine/Editor/Menu.cs",
+    "managed/UnityEngine/Editor/SceneTools.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/editorsnapmenu/",
+    "tests/projects/analyticssession/Packages/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}

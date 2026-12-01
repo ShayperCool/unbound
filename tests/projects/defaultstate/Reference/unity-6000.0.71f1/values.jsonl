@@ -18094,4 +18094,5 @@
 {"key":"UnityEngine.LowLevelPhysics.TriangleMeshGeometry/Property/UnityEngine.LowLevelPhysics.TriangleMeshGeometry/GeometryType","status":"value","value":"enum:5"}
 {"key":"UnityEngine.LowLevelPhysics.TriangleMeshGeometry/Property/UnityEngine.LowLevelPhysics.TriangleMeshGeometry/Scale","status":"value","value":"UnityEngine.Vector3{x=0;y=0;z=0}"}
 {"key":"UnityEngine.LowLevelPhysics.TriangleMeshGeometry/Property/UnityEngine.LowLevelPhysics.TriangleMeshGeometry/ScaleAxisRotation","status":"value","value":"UnityEngine.Quaternion{x=0;y=0;z=0;w=0}"}
+{"key":"UnityEditor.EditorSnapSettings/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}

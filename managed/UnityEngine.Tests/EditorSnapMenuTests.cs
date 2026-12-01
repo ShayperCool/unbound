@@ -1,0 +1,438 @@
+#define UNITY_EDITOR
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEngine;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Serial")]
+    public class EditorSnapMenuTests
+    {
+        static int StubHits(string member) =>
+            Stubs.HitReport().FirstOrDefault(h => h.Key == member).Value;
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            readonly ILogHandler m_Inner;
+            internal readonly List<(LogType Type, string Message)> Logs = new();
+            public CapturingLogHandler(ILogHandler inner) => m_Inner = inner;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                string msg = args == null || args.Length == 0 ? format : string.Format(format, args);
+                Logs.Add((logType, msg));
+                m_Inner.LogFormat(logType, context, format, args);
+            }
+            public void LogException(Exception exception, Object context) => m_Inner.LogException(exception, context);
+        }
+
+        [Fact]
+        public void SavedPrefsLoadLazilyAndWriteOnlyOnChange()
+        {
+            const string kBool = "Tests.Slice12.Bool";
+            const string kFloat = "Tests.Slice12.Float";
+            const string kInt = "Tests.Slice12.Int";
+            const string kLazy = "Tests.Slice12.Lazy";
+            EditorPrefs.DeleteKey(kBool);
+            EditorPrefs.DeleteKey(kFloat);
+            EditorPrefs.DeleteKey(kInt);
+            EditorPrefs.DeleteKey(kLazy);
+            try
+            {
+                var sb = new SavedBool(kBool, true);
+                Assert.False(EditorPrefs.HasKey(kBool));
+                Assert.True(sb.value);
+                Assert.True((bool)sb);
+                Assert.False(EditorPrefs.HasKey(kBool));
+                sb.value = true;
+                Assert.False(EditorPrefs.HasKey(kBool));
+                sb.value = false;
+                Assert.True(EditorPrefs.HasKey(kBool));
+                Assert.False(EditorPrefs.GetBool(kBool, true));
+                Assert.False(new SavedBool(kBool, true).value);
+
+                var sf = new SavedFloat(kFloat, 2.5f);
+                Assert.Equal(2.5f, (float)sf);
+                sf.value = 2.5f;
+                Assert.False(EditorPrefs.HasKey(kFloat));
+                sf.value = 7.25f;
+                Assert.Equal(7.25f, EditorPrefs.GetFloat(kFloat, 0f));
+                Assert.Equal(7.25f, new SavedFloat(kFloat, 1f).value);
+
+                var si = new SavedInt(kInt, 11);
+                Assert.Equal(11, (int)si);
+                si.value = 11;
+                Assert.False(EditorPrefs.HasKey(kInt));
+                si.value = -42;
+                Assert.Equal(-42, EditorPrefs.GetInt(kInt, 0));
+                Assert.Equal(-42, new SavedInt(kInt, 99).value);
+
+                var lazy = new SavedInt(kLazy, 5);
+                EditorPrefs.SetInt(kLazy, 77);
+                Assert.Equal(77, lazy.value);
+            }
+            finally
+            {
+                EditorPrefs.DeleteKey(kBool);
+                EditorPrefs.DeleteKey(kFloat);
+                EditorPrefs.DeleteKey(kInt);
+                EditorPrefs.DeleteKey(kLazy);
+            }
+        }
+
+        [Fact]
+        public void EditorSnapAndGridSettingsMatchUnity6000BehaviorAndEvents()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+
+            bool origGridSnap = EditorSnapSettings.gridSnapEnabled;
+            bool origSnap = EditorSnapSettings.snapEnabled;
+            float origRot = EditorSnapSettings.rotate;
+            float origScale = EditorSnapSettings.scale;
+            Tool origTool = Tools.current;
+            PivotRotation origPivot = Tools.pivotRotation;
+
+            EditorPrefs.DeleteKey("GridSizeX");
+            EditorPrefs.DeleteKey("GridSizeY");
+            EditorPrefs.DeleteKey("GridSizeZ");
+            EditorPrefs.DeleteKey("GridMultiplier");
+            GridSettings.ResetPrefCachesForTests();
+
+            int gCount = 0, sCount = 0, rCount = 0, scCount = 0, sizeCount = 0;
+            float lastRot = 0f, lastScale = 0f;
+            Vector3 lastSize = Vector3.zero;
+            Action onG = () => gCount++;
+            Action onS = () => sCount++;
+            Action<float> onR = v => { rCount++; lastRot = v; };
+            Action<float> onSc = v => { scCount++; lastScale = v; };
+            Action<Vector3> onSize = v => { sizeCount++; lastSize = v; };
+
+            try
+            {
+                EditorSnapSettings.ResetSnapSettings();
+                EditorSnapSettings.snapEnabled = false;
+                Assert.True(EditorSnapSettings.gridSnapEnabled);
+                Assert.False(EditorSnapSettings.snapEnabled);
+                Assert.Equal(new Vector3(1f, 1f, 1f), EditorSnapSettings.gridSize);
+                Assert.Equal(15f, EditorSnapSettings.rotate);
+                Assert.Equal(1f, EditorSnapSettings.scale);
+
+                // Tool + pivotRotation matrix for activeToolGridSnapEnabled / gridSnapActive / incrementalSnapActive.
+                EditorSnapSettings.snapEnabled = true;
+                EditorSnapSettings.gridSnapEnabled = true;
+                Tools.pivotRotation = PivotRotation.Local;
+                foreach (var tool in new[] { Tool.Move, Tool.Rotate, Tool.Scale, Tool.Rect, Tool.Transform, Tool.View, Tool.None })
+                {
+                    Tools.current = tool;
+                    Assert.False(EditorSnapSettings.activeToolGridSnapEnabled);
+                    Assert.False(EditorSnapSettings.gridSnapActive);
+                    Assert.True(EditorSnapSettings.incrementalSnapActive);
+                }
+
+                Tools.pivotRotation = PivotRotation.Global;
+                foreach (var tool in new[] { Tool.Move, Tool.Rotate, Tool.Scale, Tool.Rect, Tool.Transform, Tool.View, Tool.None })
+                {
+                    Tools.current = tool;
+                    bool expected = tool == Tool.Move || tool == Tool.Transform;
+                    Assert.Equal(expected, EditorSnapSettings.activeToolGridSnapEnabled);
+                    Assert.Equal(expected, EditorSnapSettings.gridSnapActive);
+                    Assert.Equal(!expected, EditorSnapSettings.incrementalSnapActive);
+                }
+
+                // Events: gridSnapEnabled fires even on same value; snapEnabled/rotate/scale fire only on change.
+                EditorSnapSettings.gridSnapEnabled = true;
+                EditorSnapSettings.snapEnabled = false;
+                EditorSnapSettings.gridSnapEnabledChanged += onG;
+                EditorSnapSettings.snapEnabledChanged += onS;
+                EditorSnapSettings.rotateChanged += onR;
+                EditorSnapSettings.scaleChanged += onSc;
+                GridSettings.sizeChanged += onSize;
+
+                EditorSnapSettings.gridSnapEnabled = false;
+                EditorSnapSettings.gridSnapEnabled = false;
+                Assert.Equal(2, gCount);
+
+                EditorSnapSettings.snapEnabled = true;
+                EditorSnapSettings.snapEnabled = true;
+                Assert.Equal(1, sCount);
+
+                EditorSnapSettings.rotate = 30f;
+                EditorSnapSettings.rotate = 30f;
+                EditorSnapSettings.rotate = 45f;
+                Assert.Equal(2, rCount);
+                Assert.Equal(45f, lastRot);
+
+                EditorSnapSettings.scale = 2.5f;
+                EditorSnapSettings.scale = 2.5f;
+                EditorSnapSettings.scale = 0.5f;
+                Assert.Equal(2, scCount);
+                Assert.Equal(0.5f, lastScale);
+
+                // ResetSnapSettings resets snapSettings without changing snapEnabled or gridSize or firing events.
+                EditorSnapSettings.gridSize = new Vector3(2f, 3f, 4f);
+                int gBefore = gCount, sBefore = sCount, rBefore = rCount, scBefore = scCount;
+                EditorSnapSettings.ResetSnapSettings();
+                Assert.True(EditorSnapSettings.gridSnapEnabled);
+                Assert.True(EditorSnapSettings.snapEnabled);
+                Assert.Equal(15f, EditorSnapSettings.rotate);
+                Assert.Equal(1f, EditorSnapSettings.scale);
+                Assert.Equal(new Vector3(2f, 3f, 4f), EditorSnapSettings.gridSize);
+                Assert.Equal((0, 0, 0, 0), (gCount - gBefore, sCount - sBefore, rCount - rBefore, scCount - scBefore));
+
+                // GridSettings clamping, linked, multiplier & reset.
+                sizeCount = 0;
+                EditorSnapSettings.move = new Vector3(2f, 2f, 2f);
+                Assert.True(GridSettings.linked);
+                Assert.Equal(1, sizeCount);
+                Assert.Equal(new Vector3(2f, 2f, 2f), lastSize);
+                EditorSnapSettings.gridSize = new Vector3(2f, 2f, 2f);
+                Assert.Equal(1, sizeCount);
+
+                EditorSnapSettings.gridSize = new Vector3(-5f, 2000f, 512f);
+                Assert.Equal(new Vector3(0f, 1024f, 512f), EditorSnapSettings.gridSize);
+                Assert.False(GridSettings.linked);
+
+                EditorSnapSettings.gridSize = new Vector3(2f, 4f, 8f);
+                Assert.Equal(0, GridSettings.sizeMultiplier);
+                int beforeMul = sizeCount;
+                GridSettings.sizeMultiplier = 2;
+                Assert.Equal(new Vector3(8f, 16f, 32f), GridSettings.size);
+                Assert.Equal(1, sizeCount - beforeMul);
+                GridSettings.sizeMultiplier = 2;
+                Assert.Equal(2, sizeCount - beforeMul);
+                GridSettings.sizeMultiplier = -1;
+                Assert.Equal(new Vector3(1f, 2f, 4f), GridSettings.size);
+
+                int beforeResetMul = sizeCount;
+                GridSettings.ResetSizeMultiplier();
+                Assert.Equal(0, GridSettings.sizeMultiplier);
+                Assert.Equal(new Vector3(2f, 4f, 8f), GridSettings.size);
+                Assert.Equal(0, sizeCount - beforeResetMul);
+
+                GridSettings.ResetGridSettings();
+                Assert.Equal(new Vector3(1f, 1f, 1f), EditorSnapSettings.gridSize);
+            }
+            finally
+            {
+                EditorSnapSettings.gridSnapEnabledChanged -= onG;
+                EditorSnapSettings.snapEnabledChanged -= onS;
+                EditorSnapSettings.rotateChanged -= onR;
+                EditorSnapSettings.scaleChanged -= onSc;
+                GridSettings.sizeChanged -= onSize;
+                Tools.pivotRotation = origPivot;
+                Tools.current = origTool;
+                EditorSnapSettings.gridSnapEnabled = origGridSnap;
+                EditorSnapSettings.snapEnabled = origSnap;
+                EditorSnapSettings.rotate = origRot;
+                EditorSnapSettings.scale = origScale;
+                EditorPrefs.DeleteKey("GridSizeX");
+                EditorPrefs.DeleteKey("GridSizeY");
+                EditorPrefs.DeleteKey("GridSizeZ");
+                EditorPrefs.DeleteKey("GridMultiplier");
+                GridSettings.ResetPrefCachesForTests();
+            }
+        }
+
+        [Fact]
+        public void GridSnappingAndHandlesSnapToGridSnapVectorsAndSelection()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+
+            var origSnapPos = GridSnapping.snapPosition;
+            var origActive = GridSnapping.activeFunc;
+            var origSel = Selection.objects;
+            var go = new GameObject("SnapTestGo");
+            try
+            {
+                GridSnapping.snapPosition = null;
+                GridSnapping.activeFunc = null;
+                Assert.False(GridSnapping.active);
+                Assert.Equal(new Vector3(1.3f, 2.7f, -0.4f), GridSnapping.Snap(new Vector3(1.3f, 2.7f, -0.4f)));
+
+                GridSnapping.activeFunc = () => true;
+                GridSnapping.snapPosition = v => new Vector3(Mathf.Floor(v.x), Mathf.Floor(v.y), Mathf.Floor(v.z));
+                Assert.True(GridSnapping.active);
+                Assert.Equal(new Vector3(1f, 2f, -1f), GridSnapping.Snap(new Vector3(1.3f, 2.7f, -0.4f)));
+
+                EditorSnapSettings.gridSize = new Vector3(0.5f, 2f, 1f);
+                var vecs = new[] { new Vector3(1.3f, 2.7f, -0.6f), new Vector3(-0.2f, 3.1f, 4.4f) };
+                Handles.SnapToGrid(vecs, SnapAxis.All);
+                Assert.Equal(new Vector3(1.5f, 2f, -1f), vecs[0]);
+                Assert.Equal(new Vector3(0f, 4f, 4f), vecs[1]);
+
+                // Null arrays and null entries do not throw.
+                Handles.SnapToGrid((Vector3[])null, SnapAxis.All);
+                Handles.SnapToGrid((Transform[])null, SnapAxis.All);
+                Handles.SnapToGrid(new Transform[] { null }, SnapAxis.All);
+
+                go.transform.position = new Vector3(1.3f, 2.7f, -0.6f);
+                Selection.activeGameObject = go;
+                GridSnapping.SnapSelectionToGrid(SnapAxis.Y | SnapAxis.Z);
+                Assert.Equal(new Vector3(1.3f, 2f, -1f), go.transform.position);
+            }
+            finally
+            {
+                Selection.objects = origSel;
+                Object.DestroyImmediate(go);
+                GridSnapping.snapPosition = origSnapPos;
+                GridSnapping.activeFunc = origActive;
+                EditorPrefs.DeleteKey("GridSizeX");
+                EditorPrefs.DeleteKey("GridSizeY");
+                EditorPrefs.DeleteKey("GridSizeZ");
+                EditorPrefs.DeleteKey("GridMultiplier");
+                GridSettings.ResetPrefCachesForTests();
+            }
+        }
+
+        [Fact]
+        public void UnsupportedAndMenuHelpersMatchUnity6000()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+
+            bool origSrp = Unsupported.useScriptableRenderPipeline;
+            #pragma warning disable 618
+            bool origCompress = Unsupported.GetApplicationSettingCompressAssetsOnImport();
+            #pragma warning restore 618
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler(prevHandler);
+            Debug.unityLogger.logHandler = capture;
+
+            int hierHits = 0;
+            int menuChangedHits = 0;
+            Action onHier = () => hierHits++;
+            Action onMenu = () => menuChangedHits++;
+            EditorApplication.hierarchyChanged += onHier;
+            Menu.menuChanged += onMenu;
+            try
+            {
+                Assert.True(Unsupported.useScriptableRenderPipeline);
+                Unsupported.useScriptableRenderPipeline = false;
+                Assert.False(Unsupported.useScriptableRenderPipeline);
+                Unsupported.useScriptableRenderPipeline = true;
+                Assert.True(Unsupported.useScriptableRenderPipeline);
+
+                Unsupported.SceneTrackerFlushDirty();
+                Unsupported.ClearSkinCache();
+                Unsupported.TickHierarchyHasChanged();
+                Assert.Equal(1, hierHits);
+
+                #pragma warning disable 618
+                Assert.Equal(EditorUserSettings.compressAssetsOnImport, Unsupported.GetApplicationSettingCompressAssetsOnImport());
+                Unsupported.SetApplicationSettingCompressAssetsOnImport(!origCompress);
+                Assert.Equal(!origCompress, EditorUserSettings.compressAssetsOnImport);
+                Assert.Equal(!origCompress, Unsupported.GetApplicationSettingCompressAssetsOnImport());
+
+                capture.Logs.Clear();
+                typeof(Unsupported).GetMethod("CaptureScreenshotImmediate").Invoke(null, new object[] { "out.png", 0, 0, 1, 1 });
+                Assert.Contains(capture.Logs, l => l.Type == LogType.Error && l.Message == "CaptureScreenshotImmediate is deprecated. Use UnityEngine.ScreenCapture.CaptureScreenshot instead.");
+                #pragma warning restore 618
+
+                Assert.True(Unsupported.GetFrameTimeCalculatedForEachEditorPlayerLoop() >= 0f);
+                Assert.False(Unsupported.IsEditorPlayerLoopWaiting());
+
+                // Menu & ScriptingMenuItem.
+                var smi = new ScriptingMenuItem("A/B", 42, true);
+                Assert.Equal(("A/B", 42, true), (smi.path, smi.priority, smi.isSeparator));
+                var smiDef = new ScriptingMenuItem("C/D");
+                Assert.Equal(("C/D", -1, false), (smiDef.path, smiDef.priority, smiDef.isSeparator));
+
+                Assert.Equal(18, Menu.FindHotkeyStartIndex("Slice12Menu/ItemA _g"));
+                Assert.Equal(18, Menu.FindHotkeyStartIndex("Slice12Menu/ItemB %#k"));
+                Assert.Equal(17, Menu.FindHotkeyStartIndex("Slice12Menu/Plain"));
+                Assert.Equal(2, Menu.FindHotkeyStartIndex("A _"));
+                Assert.Equal(2, Menu.FindHotkeyStartIndex("A &x"));
+                Assert.Equal(3, Menu.FindHotkeyStartIndex("A x"));
+                Assert.Equal(5, Menu.FindHotkeyStartIndex("A _g _h"));
+                Assert.Equal(1, Menu.FindHotkeyStartIndex(" _g"));
+                Assert.Equal(0, Menu.FindHotkeyStartIndex(""));
+                Assert.Equal(0, Menu.FindHotkeyStartIndex(null));
+
+                Menu.Clear();
+                Menu.AddMenuItem("UnitMenu/ItemA", "_g", false, 10, () => { }, null);
+                Menu.AddMenuItem("UnitMenu/Sub/Nested", "", false, 30, () => { }, null);
+                Menu.AddMenuItem("UnitMenu/Plain", "", false, 40, () => { }, null);
+                Menu.AddSeparator("UnitMenu/", 25);
+
+                Assert.True(Menu.MenuItemExists("UnitMenu/ItemA"));
+                Assert.True(Menu.MenuItemExists("UnitMenu/ItemA _g"));
+                Assert.True(Menu.MenuItemExists("UnitMenu"));
+                Assert.True(Menu.MenuItemExists("UnitMenu/Sub"));
+                Assert.False(Menu.MenuItemExists("UnitMenu/Missing"));
+                Assert.False(Menu.MenuItemExists(""));
+                Assert.False(Menu.MenuItemExists(null));
+
+                Assert.Equal("_g", Menu.GetHotkey("UnitMenu/ItemA"));
+                Assert.Equal("", Menu.GetHotkey("UnitMenu/Plain"));
+                Assert.Equal("", Menu.GetHotkey("UnitMenu/Missing"));
+                Menu.SetHotkey("UnitMenu/Plain", "_p");
+                Assert.Equal("_p", Menu.GetHotkey("UnitMenu/Plain"));
+                Menu.SetHotkey("UnitMenu/Plain", "");
+                Assert.Equal("", Menu.GetHotkey("UnitMenu/Plain"));
+
+                var submenus = Unsupported.GetSubmenus("UnitMenu").OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                Assert.Equal(new[] { "UnitMenu/ItemA", "UnitMenu/Plain", "UnitMenu/Sub/Nested" }, submenus);
+
+                var withSep = Unsupported.GetSubmenusIncludingSeparators("UnitMenu").OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                Assert.Equal(new[] { "UnitMenu/ItemA", "UnitMenu/Plain", "UnitMenu/Sub", "UnitMenu/Sub/Nested" }, withSep);
+
+                var itemsWithSep = Menu.GetMenuItems("UnitMenu", true, false);
+                var subNode = itemsWithSep.Single(i => i.path == "UnitMenu/Sub");
+                Assert.True(subNode.isSeparator);
+                Assert.Equal(30, subNode.priority);
+
+                var names = new List<string>();
+                var shortcuts = new List<string>();
+                Menu.GetMenuItemDefaultShortcuts(names, shortcuts);
+                Assert.Equal(names.Count, shortcuts.Count);
+                Assert.Equal("_g", shortcuts[names.IndexOf("UnitMenu/ItemA")]);
+                Assert.Equal("", shortcuts[names.IndexOf("UnitMenu/Plain")]);
+
+                Menu.RemoveMenuItem("UnitMenu/ItemA");
+                Assert.False(Menu.MenuItemExists("UnitMenu/ItemA"));
+
+                Menu.RebuildAllMenus();
+                Assert.Equal(1, menuChangedHits);
+            }
+            finally
+            {
+                Menu.menuChanged -= onMenu;
+                EditorApplication.hierarchyChanged -= onHier;
+                Debug.unityLogger.logHandler = prevHandler;
+                Unsupported.useScriptableRenderPipeline = origSrp;
+                #pragma warning disable 618
+                Unsupported.SetApplicationSettingCompressAssetsOnImport(origCompress);
+                #pragma warning restore 618
+                Menu.Clear();
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseFamilyReportsNotImplemented()
+        {
+            using var release = TestRelease.Pin(TestRelease.Unmeasured);
+
+            Stubs.Forget("UnityEditor.EditorSnapSettings.gridSnapEnabled");
+            Stubs.Forget("UnityEditor.Handles.SnapToGrid");
+            Stubs.Forget("UnityEditor.Unsupported.useScriptableRenderPipeline");
+            Stubs.Forget("UnityEditor.Menu.MenuItemExists");
+
+            Assert.False(EditorSnapSettings.gridSnapEnabled);
+            Assert.True(StubHits("UnityEditor.EditorSnapSettings.gridSnapEnabled") > 0);
+
+            var v = new[] { new Vector3(1.3f, 2.7f, -0.6f) };
+            Handles.SnapToGrid(v, SnapAxis.All);
+            Assert.Equal(new Vector3(1.3f, 2.7f, -0.6f), v[0]);
+            Assert.True(StubHits("UnityEditor.Handles.SnapToGrid") > 0);
+
+            Assert.False(Unsupported.useScriptableRenderPipeline);
+            Assert.True(StubHits("UnityEditor.Unsupported.useScriptableRenderPipeline") > 0);
+
+            Assert.False(Menu.MenuItemExists("Edit/Play"));
+            Assert.True(StubHits("UnityEditor.Menu.MenuItemExists") > 0);
+        }
+    }
+}
