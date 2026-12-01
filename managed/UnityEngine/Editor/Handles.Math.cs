@@ -465,7 +465,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.Handles.SnapToGrid");
                 return;
             }
-            if (transforms == null) return;
+            if (transforms == null || transforms.Length == 0) return;
             var snap = EditorSnapSettings.move;
             for (int i = 0; i < transforms.Length; i++)
             {
@@ -486,7 +486,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.Handles.SnapToGrid");
                 return;
             }
-            if (positions == null) return;
+            if (positions == null || positions.Length == 0) return;
             var snap = EditorSnapSettings.move;
             for (int i = 0; i < positions.Length; i++)
                 positions[i] = Snapping.Snap(positions[i], snap, axis);

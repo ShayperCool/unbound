@@ -13,12 +13,26 @@ namespace UnityEditor
         bool m_IsSeparator;
         int m_Priority;
 
-        public string path => m_Path;
-        public bool isSeparator => m_IsSeparator;
-        public int priority => m_Priority;
+        static bool Measured(string member)
+        {
+            if (Compat.EditorSnapMenuMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.ScriptingMenuItem." + member);
+            return false;
+        }
+
+        public string path => Measured(nameof(path)) ? m_Path : default;
+        public bool isSeparator => Measured(nameof(isSeparator)) && m_IsSeparator;
+        public int priority => Measured(nameof(priority)) ? m_Priority : default;
 
         public ScriptingMenuItem(string path, int priority = -1, bool isSeparator = false)
         {
+            if (!Measured("ctor"))
+            {
+                m_Path = default;
+                m_Priority = default;
+                m_IsSeparator = default;
+                return;
+            }
             m_Path = path;
             m_Priority = priority;
             m_IsSeparator = isSeparator;
@@ -125,8 +139,10 @@ namespace UnityEditor
             MainThreadCheck.Check("AddMenuItem");
             EnsureItems();
             if (string.IsNullOrEmpty(name)) return;
-            bool hasEmbeddedHotkey = string.IsNullOrEmpty(shortcut) && FindHotkeyStartIndexUnchecked(name) < name.Length;
-            string key = hasEmbeddedHotkey ? name : NormalizeItemPath(name);
+            int hkStart = FindHotkeyStartIndexUnchecked(name);
+            bool hasLeafHotkey = hkStart < name.Length && hkStart > name.LastIndexOf('/');
+            bool hasEmbeddedHotkey = string.IsNullOrEmpty(shortcut) && hasLeafHotkey;
+            string key = hasEmbeddedHotkey ? name : (hasLeafHotkey ? NormalizeItemPath(name) : name);
             string hk = !string.IsNullOrEmpty(shortcut) ? shortcut : string.Empty;
             if (s_Items.TryGetValue(key, out var existing))
             {
@@ -202,15 +218,37 @@ namespace UnityEditor
             foreach (var item in pending)
             {
                 string raw = item.Path;
+                int hkStart = FindHotkeyStartIndexUnchecked(raw);
+                if (hkStart >= raw.Length || hkStart <= raw.LastIndexOf('/'))
+                {
+                    item.PendingEmbeddedHotkey = false;
+                    continue;
+                }
                 string normalized = NormalizeItemPath(raw);
                 string hk = ExtractHotkey(raw);
                 s_Items.Remove(raw);
                 item.PendingEmbeddedHotkey = false;
+                if (s_Items.TryGetValue(normalized, out var existing))
+                {
+                    RemoveItemInstance(s_Root, item);
+                    if (existing.Children != null && item.Children != null)
+                        existing.Children.AddRange(item.Children);
+                    continue;
+                }
                 item.Path = normalized;
                 item.Hotkey = hk;
                 item.DefaultHotkey = hk;
                 s_Items[normalized] = item;
             }
+        }
+
+        static bool RemoveItemInstance(Item parent, Item target)
+        {
+            if (parent.Children == null) return false;
+            if (parent.Children.Remove(target)) return true;
+            for (int i = 0; i < parent.Children.Count; i++)
+                if (RemoveItemInstance(parent.Children[i], target)) return true;
+            return false;
         }
 
         internal static void AddSeparator(string name, int priority)
@@ -290,6 +328,7 @@ namespace UnityEditor
             if (!SnapMenuMeasured(nameof(GetMenuItems))) return Array.Empty<ScriptingMenuItem>();
             MainThreadCheck.Check("GetMenuItems");
             EnsureItems();
+            FlushPendingEmbeddedHotkeys();
             if (menuPath == null) return Array.Empty<ScriptingMenuItem>();
             string trimmed = menuPath.TrimEnd('/');
             Item startNode;
@@ -321,13 +360,18 @@ namespace UnityEditor
                 }
                 else if (child.IsSubmenu)
                 {
-                    if (includeSeparators)
-                        results.Add(new ScriptingMenuItem(child.Path, child.Priority, isSeparator: true));
-                    CollectMenuItems(child, includeSeparators, results);
+                    if (child.Children != null && child.Children.Count > 0)
+                    {
+                        if (includeSeparators)
+                            results.Add(new ScriptingMenuItem(child.Path, child.Priority, isSeparator: true));
+                        CollectMenuItems(child, includeSeparators, results);
+                    }
                 }
                 else
                 {
                     results.Add(new ScriptingMenuItem(child.Path, child.Priority, isSeparator: false));
+                    if (child.Children != null && child.Children.Count > 0)
+                        CollectMenuItems(child, includeSeparators, results);
                 }
             }
         }
@@ -345,6 +389,7 @@ namespace UnityEditor
             if (outItemNames == null || outItemDefaultShortcuts == null)
                 throw new NullReferenceException();
             EnsureItems();
+            FlushPendingEmbeddedHotkeys();
             outItemNames.Clear();
             outItemDefaultShortcuts.Clear();
             CollectDefaultShortcuts(s_Root, outItemNames, outItemDefaultShortcuts);
@@ -367,6 +412,8 @@ namespace UnityEditor
                 {
                     outNames.Add(child.Path);
                     outShortcuts.Add(child.DefaultHotkey ?? string.Empty);
+                    if (child.Children != null && child.Children.Count > 0)
+                        CollectDefaultShortcuts(child, outNames, outShortcuts);
                 }
             }
         }
@@ -491,7 +538,11 @@ namespace UnityEditor
                     catch (ArgumentException error) { item.Supported = false; UnityEngine.Debug.LogWarning(error.Message); }
                 }
                 if (items.TryGetValue(path, out var prev))
+                {
+                    if (prev.Children != null && prev.Children.Count > 0)
+                        item.Children = prev.Children;
                     parent.Children.Remove(prev);
+                }
                 items[path] = item;
                 parent.Children.Add(item);
             }

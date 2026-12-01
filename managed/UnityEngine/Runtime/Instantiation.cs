@@ -198,7 +198,15 @@ namespace Unbound.Runtime
                     // coordinates were supplied. A null parent behaves the same for either flag.
                     if (parent == null)
                     {
-                        if (!asset) SceneRegistry.Get(scene)?.Roots.Add(clone.RootGo);
+                        if (!asset)
+                        {
+                            var targetScene = SceneRegistry.Get(scene);
+                            if (targetScene != null)
+                            {
+                                targetScene.Roots.Add(clone.RootGo);
+                                UnityEditor.EditorApplication.MarkHierarchyDirty();
+                            }
+                        }
                     }
                     else
                     {
@@ -238,6 +246,7 @@ namespace Unbound.Runtime
             root.m_Parent = parent;
             parent.m_Children.Add(root);
             root.RecordHierarchyParentChange(null, parent);
+            UnityEditor.EditorApplication.MarkHierarchyDirty();
         }
 
         /// <summary>Wakes placed copies together: Awake and OnEnable go through the copies object by
@@ -609,6 +618,7 @@ namespace Unbound.Runtime
                 parent.m_Children.Remove(root.m_Transform);
                 root.m_Transform.m_Parent = null;
                 root.m_Transform.RecordHierarchyParentChange(parent, null, destroying: true);
+                UnityEditor.EditorApplication.MarkHierarchyDirty();
                 // The notification can still see and move the removed wrappers. Each one has
                 // already lost its packed hierarchy, independently of the links it retains.
                 if (Compat.TransformHierarchyStorageMeasured)
