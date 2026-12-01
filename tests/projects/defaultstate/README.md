@@ -988,3 +988,12 @@ rows match directly; the three targetless `Editor` property rows (`target`,
 `ScriptedImporterEditor`, and the two queued TextCore `instanceID` entries
 shift by -16 (two per ScriptableObject across its eight property rows). Every
 earlier reference row stays unchanged.
+
+The `EditorTools` / `L10n` slice (`Q846`) adds 17 inventory entries (8 excluded
+abstract/static/open-generic/constructorless types and 9 `scriptable` types:
+`EditorToolManager`, `GameObjectToolContext`, `MoveTool`, `NoneTool`,
+`RectTool`, `RotateTool`, `ScaleTool`, `TransformTool`, `ViewModeTool`) and 66
+rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All 66 new
+rows match directly with zero new queued differences, and the two queued
+TextCore `instanceID` entries shift by -104 (`-24180` -> `-24284` and
+`-24206` -> `-24310`). Every earlier reference row stays unchanged.
