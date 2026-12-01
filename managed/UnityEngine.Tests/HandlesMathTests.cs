@@ -521,7 +521,7 @@ namespace UnityEngine.Tests
                 HandleUtility.ApplyWireMaterial();
                 HandleUtility.ApplyDottedWireMaterial();
                 Assert.Null(HandleUtility.PickGameObject(Vector2.zero, out int matIdx));
-                Assert.Equal(-1, matIdx);
+                Assert.Equal(0, matIdx);
                 Assert.Empty(HandleUtility.PickRectObjects(new Rect(0, 0, 10, 10)));
                 Assert.False(HandleUtility.FindNearestVertex(Vector2.zero, out Vector3 v, out GameObject go));
                 Assert.Equal(Vector3.zero, v);
@@ -580,8 +580,16 @@ namespace UnityEngine.Tests
             {
                 Assert.Same(parent, HandleUtility.FindSelectionBaseForPicking(child));
                 Assert.Same(parent, HandleUtility.FindSelectionBaseForPicking(child.transform));
-                Assert.Same(other, HandleUtility.FindSelectionBaseForPicking(other));
+                Assert.Null(HandleUtility.FindSelectionBaseForPicking(other));
                 Assert.Null(HandleUtility.FindSelectionBaseForPicking((GameObject)null));
+
+                // Picking-disabled [SelectionBase] ancestor is skipped.
+                SceneVisibilityManager.instance.DisablePicking(parent, false);
+                try
+                {
+                    Assert.Null(HandleUtility.FindSelectionBaseForPicking(child));
+                }
+                finally { SceneVisibilityManager.instance.EnablePicking(parent, false); }
 
                 Handles.matrix = Matrix4x4.identity;
                 GUIClip.BeginContainer(Vector2.zero, new Rect(0, 0, 128, 128));
@@ -618,6 +626,41 @@ namespace UnityEngine.Tests
                     finally { SceneVisibilityManager.instance.EnablePicking(child, false); }
 
                     Assert.False(HandleUtility.FindNearestVertex(targetGui, Array.Empty<Transform>(), null, out _, out _));
+
+                    // Non-readable mesh (isReadable == false) still snaps and rect-picks without error logs.
+                    var prevLog = Debug.unityLogger.logHandler;
+                    var readCapture = new Capture();
+                    Debug.unityLogger.logHandler = readCapture;
+                    mesh.UploadMeshData(markNoLongerReadable: true);
+                    try
+                    {
+                        Assert.False(mesh.isReadable);
+                        Assert.True(HandleUtility.FindNearestVertex(targetGui, new[] { child.transform }, null, out Vector3 nrV, out GameObject nrGo));
+                        Assert.Same(child, nrGo);
+                        Assert.True(Vector3.Distance(new Vector3(1f, 0f, 0f), nrV) < 1e-4f);
+                        var nrRect = HandleUtility.PickRectObjects(new Rect(0, 0, 128, 128), true);
+                        Assert.Contains(child, nrRect);
+                        Assert.Empty(readCapture.Lines);
+                    }
+                    finally { Debug.unityLogger.logHandler = prevLog; }
+
+                    // Non-zero cam.pixelRect.y and active GUI group: FindNearestVertex uses cam.pixelRect.yMax - PointsToPixels(guiPoint).y without GUIClip.Unclip.
+                    var prevPixelRect = cam.pixelRect;
+                    cam.pixelRect = new Rect(0f, 50f, 128f, 128f);
+                    GUIClip.Push(new Rect(50f, 30f, 128f, 128f), Vector2.zero, Vector2.zero, false);
+                    try
+                    {
+                        Vector3 spTarget = cam.WorldToScreenPoint(new Vector3(1f, 0f, 0f));
+                        Vector2 rawGui = new Vector2(spTarget.x, cam.pixelRect.yMax - spTarget.y);
+                        Assert.True(HandleUtility.FindNearestVertex(rawGui, new[] { child.transform, other.transform }, null, out Vector3 pv, out GameObject pgo));
+                        Assert.Same(child, pgo);
+                        Assert.True(Vector3.Distance(new Vector3(1f, 0f, 0f), pv) < 1e-4f);
+                    }
+                    finally
+                    {
+                        GUIClip.Pop();
+                        cam.pixelRect = prevPixelRect;
+                    }
 
                     // PickRectObjects includes renderers without depth occlusion and camera gizmos,
                     // does not resolve [SelectionBase] for non-prefabs, and respects visibility.
@@ -683,6 +726,28 @@ namespace UnityEngine.Tests
 
                 using (TestRelease.Pin(TestRelease.Measured))
                 {
+                    // Direct validation helper coverage for degenerate & short-colors AA polyline inputs.
+                    capture.Lines.Clear();
+                    Assert.False(Handles.ValidateAAPolyLineInputs(null, null, 2, out _));
+                    Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, null, -1, out _));
+                    Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, null, 1, out _));
+                    Assert.False(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, new[] { Color.red }, 2, out _));
+                    Assert.Contains(capture.Lines, l => l.Contains("Length of colors array"));
+                    Assert.True(Handles.ValidateAAPolyLineInputs(new[] { Vector3.zero, Vector3.right }, new[] { Color.red, Color.blue }, 2, out int validN));
+                    Assert.Equal(2, validN);
+
+                    // Coincident consecutive vertices must NOT produce a 2x miter spike.
+                    Vector2 pRight = new Vector2(0f, -1f);
+                    Vector2 offLeadingZero = Handles.ComputeMiterOffset(Vector2.zero, false, pRight, true, 3f, out bool b0);
+                    Assert.False(b0);
+                    Assert.True(Vector2.Distance(new Vector2(0f, -3f), offLeadingZero) < 1e-5f);
+                    Vector2 offTrailingZero = Handles.ComputeMiterOffset(pRight, true, Vector2.zero, false, 3f, out bool b1);
+                    Assert.False(b1);
+                    Assert.True(Vector2.Distance(new Vector2(0f, -3f), offTrailingZero) < 1e-5f);
+                    Vector2 offBothZero = Handles.ComputeMiterOffset(Vector2.zero, false, Vector2.zero, false, 3f, out bool b2);
+                    Assert.False(b2);
+                    Assert.Equal(Vector2.zero, offBothZero);
+
                     // Non-Repaint and degenerate inputs must not throw.
                     Event.current = new Event { type = EventType.Layout };
                     Handles.DrawAAPolyLine((Vector3[])null);

@@ -229,8 +229,6 @@ namespace UnityEditor
             Camera.Internal_SetCurrent(cam);
             if (Compat.EditorHandlesVisualMeasured && Native.IsReady)
             {
-                if (cam.targetTexture != null && RenderTexture.active != cam.targetTexture)
-                    RenderTexture.active = cam.targetTexture;
                 GL.Viewport(cam.pixelRect);
                 GL.LoadProjectionMatrix(cam.projectionMatrix);
                 GL.modelview = cam.worldToCameraMatrix;
@@ -271,14 +269,20 @@ namespace UnityEditor
                 Internal_SetCurrentCamera(camera);
         }
 
-        /// <summary>Begins 2D GUI among handles: validates Event.current when Camera.current is set.</summary>
+        /// <summary>Begins 2D GUI among handles: validates Event.current when Camera.current is set
+        /// and restores 2D pixel GL matrices so immediate drawing after <see cref="SetCamera(Camera)"/>
+        /// leaves 3D camera space (EndGUI restores the 3D handle camera matrices).</summary>
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
         public static void BeginGUI()
         {
             if (!MathMeasured("UnityEditor.Handles.BeginGUI")) return;
-            if (Camera.current && Event.current.type == EventType.Repaint)
+            if (Camera.current && Event.current.type == EventType.Repaint && Compat.EditorHandlesVisualMeasured && Native.IsReady)
             {
-                // 2D GUI draws in the active IMGUI clip space; EndGUI restores the 3D handle camera matrices.
+                int w = RenderTexture.active != null ? RenderTexture.active.width : Screen.width;
+                int h = RenderTexture.active != null ? RenderTexture.active.height : Screen.height;
+                GL.Viewport(new Rect(0f, 0f, w, h));
+                GL.LoadPixelMatrix(0f, w, h, 0f);
+                GL.modelview = Matrix4x4.identity;
             }
         }
 

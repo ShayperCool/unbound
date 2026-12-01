@@ -25,7 +25,6 @@ namespace UnityEditor
         static readonly Plane[] s_FrustumPlanes = new Plane[6];
         static CommandBuffer s_PickCmd;
         static RenderTexture s_PickRT;
-        static Texture2D s_PickReadback;
 
         internal static Transform[] ignoreRaySnapObjects;
 
@@ -58,14 +57,51 @@ namespace UnityEditor
         static GameObject FindSelectionBaseForPickingCore(GameObject go)
         {
             if (go == null) return null;
-            GameObject prefabRoot = PrefabUtility.GetOutermostPrefabInstanceRoot(go);
+
+            Transform prefabBase = null;
+            bool isPrefabPart = PrefabUtility.IsPartOfNonAssetPrefabInstance(go);
+            if (isPrefabPart)
+            {
+                GameObject outerRoot = PrefabUtility.GetOutermostPrefabInstanceRoot(go);
+                prefabBase = outerRoot != null ? outerRoot.transform : null;
+
+                if (go.transform.parent == null || go.transform.parent.gameObject == null)
+                    return null;
+
+                var parentGo = go.transform.parent.gameObject;
+                if (PrefabUtility.IsPartOfNonAssetPrefabInstance(parentGo))
+                {
+                    GameObject parentOuter = PrefabUtility.GetOutermostPrefabInstanceRoot(parentGo);
+                    if (prefabBase != (parentOuter != null ? parentOuter.transform : null))
+                        return null;
+                }
+            }
+
+            var sv = SceneVisibilityManager.instance;
+            GameObject outerMostSelectableRoot = null;
+            GameObject prefabBaseGo = null;
+
             for (Transform tr = go.transform; tr != null; tr = tr.parent)
             {
                 var current = tr.gameObject;
-                if (HasSelectionBaseAttribute(current)) return current;
-                if (current == prefabRoot) return prefabRoot;
+                if (!sv.IsPickingDisabled(current))
+                {
+                    if (tr == prefabBase && prefabBaseGo == null)
+                        prefabBaseGo = current;
+
+                    if (isPrefabPart)
+                    {
+                        GameObject nestedRoot = PrefabUtility.GetNearestPrefabInstanceRoot(tr);
+                        if (nestedRoot != null && tr == nestedRoot.transform)
+                            outerMostSelectableRoot = current;
+                    }
+
+                    if (HasSelectionBaseAttribute(current))
+                        return current;
+                }
             }
-            return prefabRoot ?? go;
+
+            return prefabBaseGo ?? outerMostSelectableRoot;
         }
 
         static bool HasSelectionBaseAttribute(GameObject go)
@@ -107,7 +143,7 @@ namespace UnityEditor
         [Unbound.ImplementedIn(Compat.EditorHandlesFamily)]
         public static GameObject PickGameObject(Vector2 position, bool selectPrefabRoot, GameObject[] ignore, GameObject[] filter, out int materialIndex)
         {
-            materialIndex = -1;
+            materialIndex = 0;
             if (!VisualMeasured(nameof(PickGameObject))) return null;
             Camera cam = Camera.current;
             if (cam == null || !Native.IsReady) return null;
@@ -121,10 +157,10 @@ namespace UnityEditor
             if (px < 0 || py < 0 || px >= w || py >= h) return null;
 
             if (!RenderPickBuffer(cam, w, h, ignore, filter)) return null;
-            Color32[] pixels = ReadPickPixels(w, h);
-            if (pixels == null) return null;
+            byte[] sample = Native.ReadPixels(s_PickRT.EnsureCreated(), px, py, 1, 1, false);
+            if (sample == null || sample.Length < 4) return null;
 
-            int id = DecodeColor32(pixels[py * w + px]);
+            int id = sample[0] | (sample[1] << 8) | (sample[2] << 16) | (sample[3] << 24);
             if (id <= 0 || id > s_PickEntries.Count) return null;
             var (renderer, submesh) = s_PickEntries[id - 1];
             if (renderer == null) return null;
@@ -141,7 +177,7 @@ namespace UnityEditor
                     materialIndex = submesh;
                     return hit;
                 }
-                materialIndex = 0;
+                materialIndex = pickedRoot == hit ? submesh : 0;
                 return pickedRoot;
             }
             materialIndex = submesh;
@@ -231,7 +267,7 @@ namespace UnityEditor
 
             if (mesh != null)
             {
-                var verts = mesh.vertices;
+                var verts = mesh.EngineVertices();
                 if (verts != null && verts.Length > 0)
                 {
                     Matrix4x4 l2w = renderer.transform.localToWorldMatrix;
@@ -285,7 +321,7 @@ namespace UnityEditor
                     if (ignore[i] != null) s_IgnoreSet.Add(ignore[i]);
 
             s_FilterSet.Clear();
-            bool hasFilter = filter != null;
+            bool hasFilter = filter != null && filter.Length > 0;
             if (hasFilter)
                 for (int i = 0; i < filter.Length; i++)
                     if (filter[i] != null) s_FilterSet.Add(filter[i]);
@@ -316,7 +352,11 @@ namespace UnityEditor
                 else if (renderer is SkinnedMeshRenderer smr)
                     mesh = smr.sharedMesh;
                 else
+                {
+                    Stubs.Ignored("HandleUtility.PickGameObject." + renderer.GetType().Name,
+                        "does not pick " + renderer.GetType().Name + " (only MeshRenderer and SkinnedMeshRenderer are picked)");
                     continue;
+                }
                 if (mesh == null) continue;
                 if (!GeometryUtility.TestPlanesAABB(s_FrustumPlanes, renderer.bounds)) continue;
 
@@ -354,34 +394,7 @@ namespace UnityEditor
                 };
                 s_PickRT.Create();
             }
-            if (s_PickReadback == null || s_PickReadback.width != width || s_PickReadback.height != height)
-            {
-                if (s_PickReadback != null) UnityEngine.Object.DestroyImmediate(s_PickReadback);
-                s_PickReadback = new Texture2D(width, height, TextureFormat.RGBA32, false, linear: true)
-                {
-                    name = "HandleUtilityPickReadback",
-                    hideFlags = HideFlags.HideAndDontSave,
-                };
-            }
         }
-
-        static Color32[] ReadPickPixels(int width, int height)
-        {
-            var prev = RenderTexture.active;
-            RenderTexture.active = s_PickRT;
-            try
-            {
-                s_PickReadback.ReadPixels(new Rect(0f, 0f, width, height), 0, 0, false);
-                s_PickReadback.Apply(false, false);
-                return s_PickReadback.GetPixels32();
-            }
-            finally
-            {
-                RenderTexture.active = prev;
-            }
-        }
-
-        static int DecodeColor32(Color32 c) => c.r + (c.g << 8) + (c.b << 16) + (c.a << 24);
 
         // ------------------------------------------------------------ FindNearestVertex
 
@@ -414,7 +427,8 @@ namespace UnityEditor
             Camera cam = Camera.current;
             if (cam == null) return false;
 
-            Vector2 screenTarget = GUIPointToScreenPixels(guiPoint);
+            Vector2 screenTarget = EditorGUIUtility.PointsToPixels(guiPoint);
+            screenTarget.y = cam.pixelRect.yMax - screenTarget.y;
             s_VertexIgnoreSet.Clear();
             if (objectsToIgnore != null)
                 for (int i = 0; i < objectsToIgnore.Length; i++)
@@ -443,7 +457,7 @@ namespace UnityEditor
                     mesh = smr.sharedMesh;
                 }
                 if (mesh == null) return;
-                var verts = mesh.vertices;
+                var verts = mesh.EngineVertices();
                 if (verts == null || verts.Length == 0) return;
                 Matrix4x4 l2w = tr.localToWorldMatrix;
                 for (int i = 0; i < verts.Length; i++)
