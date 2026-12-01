@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEngine;
@@ -29,6 +30,7 @@ namespace UnityEngine.Tests
             var capture = new CapturingLogHandler();
             Debug.unityLogger.logHandler = capture;
             var prevBehavior = EditorSettings.defaultBehaviorMode;
+            var prevTool = Tools.current;
             EditorSettings.defaultBehaviorMode = EditorBehaviorMode.Mode3D;
             var view = ScriptableObject.CreateInstance<SceneView>();
             try
@@ -156,15 +158,26 @@ namespace UnityEngine.Tests
                     Object.DestroyImmediate(clone2D);
                 }
 
-                // Writing lastSceneViewRotation while in 2D controls the rotation restored on exit.
+                // Writing lastSceneViewRotation while in 2D controls the rotation restored on exit,
+                // and cloning a settled 90-degree Euler rotation (where |q|^2 rounds to 0.99999994f) stays non-animating.
                 var overrideRot = Quaternion.Euler(0f, 90f, 0f);
                 view.lastSceneViewRotation = overrideRot;
                 view.in2DMode = false;
                 Assert.Equal(2, mode2dCount);
                 Assert.False(view.orthographic);
                 Assert.Equal(overrideRot, view.rotation);
+                var euler90Clone = Object.Instantiate(view);
+                try
+                {
+                    Assert.Equal(overrideRot, euler90Clone.rotation);
+                    Assert.False(euler90Clone.m_Rotation.isAnimating);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(euler90Clone);
+                }
 
-                // ValidateSceneSize and cameraDistance clamping.
+                // ValidateSceneSize, targetSize setter/diverged targets, and cameraDistance clamping + mid-fade cutoff.
                 view.size = 0f;
                 Assert.Equal(float.Epsilon, view.size);
                 view.size = float.NaN;
@@ -175,6 +188,38 @@ namespace UnityEngine.Tests
                 Assert.Equal(-SceneView.k_MaxSceneViewSize, view.size);
                 view.size = 2e34f;
                 Assert.Equal(SceneView.k_MaxSceneViewSize, view.cameraDistance);
+                view.size = 10f;
+                view.targetSize = 0f;
+                Assert.Equal(float.Epsilon, view.targetSize);
+                view.targetSize = float.NaN;
+                Assert.Equal(float.Epsilon, view.targetSize);
+                view.targetSize = 5e34f;
+                Assert.Equal(SceneView.k_MaxSceneViewSize, view.targetSize);
+                view.targetSize = 30f;
+                Assert.Equal(30f, view.targetSize);
+                Assert.Equal(10f, view.size); // settled start differs from new animation target
+
+                // Diverged m_Position.target / m_Rotation.target are returned by cameraTargetRotation/cameraTargetPosition.
+                var divergedPivot = new Vector3(10f, 20f, 30f);
+                var divergedRot = Quaternion.Euler(30f, 45f, 0f);
+                view.m_Position.target = divergedPivot;
+                view.m_Rotation.target = divergedRot;
+                Assert.Equal(divergedRot, view.cameraTargetRotation);
+                Assert.NotEqual(view.rotation, view.cameraTargetRotation);
+                Assert.Equal(divergedPivot + divergedRot * new Vector3(0f, 0f, -view.cameraDistance), view.cameraTargetPosition);
+                view.pivot = Vector3.zero;
+                view.rotation = overrideRot;
+
+                // Mid-fade m_Ortho at faded=0.6f (fov=24f > kOrthoThresholdAngle=3f) stays on perspective branch.
+                view.size = 10f;
+                view.orthographic = false;
+                view.m_Ortho.target = true;
+                var lerpField = typeof(UnityEditor.AnimatedValues.BaseAnimValue<bool>).GetField("m_LerpPosition", BindingFlags.Instance | BindingFlags.NonPublic);
+                lerpField.SetValue(view.m_Ortho, 1.0 - Math.Pow(0.4, 0.25));
+                Assert.InRange(view.m_Ortho.faded, 0.59f, 0.61f);
+                Assert.Equal(10f / Mathf.Sin(24f * 0.5f * Mathf.Deg2Rad), view.cameraDistance, 3);
+                view.orthographic = false;
+
                 view.size = 20f;
                 Assert.Equal(40f, view.cameraDistance, 4);
 
@@ -243,6 +288,7 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                Tools.current = prevTool;
                 EditorSettings.defaultBehaviorMode = prevBehavior;
                 Debug.unityLogger.logHandler = prevHandler;
                 Object.DestroyImmediate(view);
@@ -259,9 +305,11 @@ namespace UnityEngine.Tests
                 Path.Combine(project, "ProjectSettings", "EditorSettings.asset"),
                 "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!159 &1\nEditorSettings:\n  m_DefaultBehaviorMode: 1\n");
             var beforeProject = ProjectInfo.ProjectPath;
+            var prevTool = Tools.current;
             SceneView view = null;
             try
             {
+                Tools.current = Tool.Move;
                 ProjectInfo.ProjectPath = project;
                 SettingsAssets.Reset();
                 Assert.Equal(EditorBehaviorMode.Mode2D, EditorSettings.defaultBehaviorMode);
@@ -269,6 +317,7 @@ namespace UnityEngine.Tests
                 Assert.True(view.in2DMode);
                 Assert.True(view.orthographic);
                 Assert.Equal(Quaternion.identity, view.rotation);
+                Assert.Equal(Tool.Rect, Tools.current);
 
                 // Leaving 2D mode on a 2D-default SceneView restores the default 3D rotation and perspective projection.
                 view.in2DMode = false;
@@ -279,6 +328,7 @@ namespace UnityEngine.Tests
             finally
             {
                 if (view != null) Object.DestroyImmediate(view);
+                Tools.current = prevTool;
                 ProjectInfo.ProjectPath = beforeProject;
                 SettingsAssets.Reset();
                 if (Directory.Exists(project)) Directory.Delete(project, true);
@@ -348,6 +398,24 @@ namespace UnityEngine.Tests
                 subScaleGame = ScriptableObject.CreateInstance<GameView>();
                 Assert.False(subScaleGame.forceLowResolutionAspectRatios);
                 Assert.True(subScaleGame.lowResolutionForAspectRatios);
+
+                // Deserializing a shorter m_LowResolutionForAspectRatios array preserves existing entries when resizing.
+                GUIUtility.pixelsPerPoint = 1f;
+                var partialGame = ScriptableObject.CreateInstance<GameView>();
+                try
+                {
+                    JsonUtility.FromJsonOverwrite("{\"m_LowResolutionForAspectRatios\":[false,false,true,true]}", partialGame);
+                    EditorUserBuildSettingsInfo.SetTargetGroup("Standalone");
+                    Assert.False(partialGame.lowResolutionForAspectRatios);
+                    EditorUserBuildSettingsInfo.SetTargetGroup("iOS");
+                    Assert.True(partialGame.lowResolutionForAspectRatios);
+                    EditorUserBuildSettingsInfo.SetTargetGroup("Android");
+                    Assert.True(partialGame.lowResolutionForAspectRatios);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(partialGame);
+                }
             }
             finally
             {
@@ -368,6 +436,10 @@ namespace UnityEngine.Tests
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.size");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.sceneLighting");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.cameraViewport");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.lastSceneViewRotation");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.targetSize");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.cameraTargetRotation");
+            Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.cameraTargetPosition");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.onCameraModeChanged");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.gridVisibilityChanged");
             Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.ClearUserDefinedCameraModes");
@@ -387,6 +459,10 @@ namespace UnityEngine.Tests
                 Assert.False(scene.sceneLighting);
                 Assert.Null(scene.sceneViewState);
                 Assert.Equal(default(Rect), scene.cameraViewport);
+                Assert.Equal(default(Quaternion), scene.lastSceneViewRotation);
+                Assert.Equal(0f, scene.targetSize);
+                Assert.Equal(default(Quaternion), scene.cameraTargetRotation);
+                Assert.Equal(default(Vector3), scene.cameraTargetPosition);
                 Assert.False(game.forceLowResolutionAspectRatios);
                 Assert.False(game.lowResolutionForAspectRatios);
 
@@ -403,6 +479,10 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.size", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.sceneLighting", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.cameraViewport", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.lastSceneViewRotation", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.targetSize", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.cameraTargetRotation", StringComparison.Ordinal));
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.cameraTargetPosition", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.onCameraModeChanged", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.gridVisibilityChanged", StringComparison.Ordinal));
                 Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.GameView.lowResolutionForAspectRatios", StringComparison.Ordinal));
