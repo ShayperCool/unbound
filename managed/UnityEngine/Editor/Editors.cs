@@ -122,11 +122,7 @@ namespace UnityEditor
         public void Initialize(Object[] targets) =>
             throw new InvalidOperationException("You shouldn't call Initialize for Editors");
 
-        internal void InternalSetTargets(Object[] t)
-        {
-            m_Targets = t;
-            m_SerializedObject = null;
-        }
+        internal void InternalSetTargets(Object[] t) => m_Targets = t;
 
         public static Editor CreateEditor(Object targetObject) => CreateEditor(targetObject, null);
 
@@ -154,7 +150,7 @@ namespace UnityEditor
         /// <summary>Keeps the previous editor when it inspects the same objects with the same class.</summary>
         public static void CreateCachedEditorWithContext(Object[] targetObjects, Object context, Type editorType, ref Editor previousEditor)
         {
-            if (previousEditor != null && previousEditor.m_Targets != null && targetObjects != null && previousEditor.m_Targets.SequenceEqual(targetObjects) && previousEditor.m_Context == context
+            if (previousEditor != null && ArrayUtility.ArrayEquals(previousEditor.m_Targets, targetObjects) && previousEditor.m_Context == context
                 && (editorType == null || previousEditor.GetType() == editorType))
                 return;
             if (previousEditor != null) DestroyImmediate(previousEditor);
