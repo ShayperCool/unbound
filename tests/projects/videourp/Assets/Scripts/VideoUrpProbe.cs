@@ -298,7 +298,7 @@ public class VideoUrpProbe : MonoBehaviour
         // On CameraNearPlane (alpha 0.5 over 0.5 blue transparent quad), center red channel is ~20
         // (vs ~10 if still on CameraFarPlane at alpha 0.5 under the 0.5 blue quad).
         Record("modeSwitch.afterYield.centerRed", (int)yieldCenter.r);
-        // Switch back to CameraFarPlane and StepForward before yielding to test StepForward clearing pending switch.
+        // Switch back to CameraFarPlane and StepForward before yielding to test whether StepForward clears the pending switch (Unity keeps it pending until the next update).
         farPlayer.renderMode = VideoRenderMode.CameraFarPlane;
         farPlayer.StepForward();
         cam.Render();
