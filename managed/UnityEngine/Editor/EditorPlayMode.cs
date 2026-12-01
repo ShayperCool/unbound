@@ -44,12 +44,41 @@ namespace UnityEditor
     {
         void AddItemsToMenu(GenericMenu menu);
     }
+    internal partial class EditorDragging
+    {
+        readonly IPropertyView m_InspectorWindow;
+
+        public EditorDragging(IPropertyView inspectorWindow)
+        {
+            m_InspectorWindow = inspectorWindow;
+        }
+    }
+
     internal partial class PropertyEditor : EditorWindow, IPropertyView, IHasCustomMenu
     {
+        readonly EditorDragging m_EditorDragging;
+
+        public EditorDragging editorDragging
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.PropertyEditor.editorDragging");
+                    return default;
+                }
+                return m_EditorDragging;
+            }
+        }
+
         internal PropertyEditor()
         {
             if (Compat.DefaultConstructorStateMeasured)
+            {
+                m_EditorDragging = new EditorDragging(this);
                 minSize = new Vector2(Compat.PropertyEditorMinimumWidth, minSize.y);
+            }
         }
 
         [global::Unbound.Stub]
