@@ -770,7 +770,6 @@ namespace UnityEngine.Video
         /// <summary>The current frame in the render target or the renderer's material property.</summary>
         void Present()
         {
-            m_RenderModePending = false;
             switch (m_RenderMode)
             {
                 case VideoRenderMode.RenderTexture when m_TargetTexture != null:
@@ -832,20 +831,27 @@ namespace UnityEngine.Video
             return s_Quad;
         }
 
-        Material PrepareCompositeMaterial()
+        Material EnsureCompositeMaterial()
         {
-            if (m_TargetCamera3DLayout != Video3DLayout.No3D)
-                Stubs.Ignored("VideoPlayer.targetCamera3DLayout", "stereoscopic 3D video layout is not measured");
             if (m_Composite == null)
             {
                 var shader = Shader.Find("Hidden/VideoComposite");
                 if (shader == null) return null;
                 m_Composite = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
             }
-            m_Composite.SetTexture(s_MainTexProp, m_Texture);
-            m_Composite.SetFloat(s_AlphaParamProp, m_TargetCameraAlpha);
-            m_Composite.SetVector(s_RightEyeUVOffsetProp, Vector4.zero);
             return m_Composite;
+        }
+
+        Material PrepareCompositeMaterial()
+        {
+            if (m_TargetCamera3DLayout != Video3DLayout.No3D)
+                Stubs.Ignored("VideoPlayer.targetCamera3DLayout", "stereoscopic 3D video layout is not measured");
+            var mat = EnsureCompositeMaterial();
+            if (mat == null) return null;
+            mat.SetTexture(s_MainTexProp, m_Texture);
+            mat.SetFloat(s_AlphaParamProp, m_TargetCameraAlpha);
+            mat.SetVector(s_RightEyeUVOffsetProp, Vector4.zero);
+            return mat;
         }
 
         internal Matrix4x4 ComputeCameraPlaneModel(Camera camera, bool near, out Vector3 worldCenter, out Vector3 worldSize)
@@ -858,19 +864,16 @@ namespace UnityEngine.Video
                 ? 2f * camera.orthographicSize
                 : 2f * distance * Mathf.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
             float viewWidth = viewHeight * camera.aspect;
-            float destW, destH;
-            if (camera.targetTexture != null)
+            Vector2 scale;
+            if (m_AspectRatio == VideoAspectRatio.NoScaling)
             {
-                destW = Math.Max(1, camera.targetTexture.width);
-                destH = Math.Max(1, camera.targetTexture.height);
+                var pr = camera.pixelRect;
+                scale = AspectScale(Math.Max(1f, pr.width), Math.Max(1f, pr.height));
             }
             else
             {
-                var pr = camera.pixelRect;
-                destW = Math.Max(1f, pr.width);
-                destH = Math.Max(1f, pr.height);
+                scale = AspectScale(viewWidth, viewHeight);
             }
-            var scale = AspectScale(destW, destH);
             float quadW = viewWidth * scale.x;
             float quadH = viewHeight * scale.y;
             var transform = camera.transform;
@@ -890,20 +893,20 @@ namespace UnityEngine.Video
             for (int i = 0; i < s_Active.Count; i++)
             {
                 var player = s_Active[i];
-                if (!player || player.m_RenderMode != mode || player.m_TargetCamera != camera || player.m_Frame < 0 || player.m_Texture == null) continue;
+                if (!player || player.m_RenderMode != mode || player.m_TargetCamera != camera || player.m_Frame < 0 || player.m_Texture == null || player.m_RenderModePending) continue;
                 if (!player.isActiveAndEnabled) continue;
                 player.DrawOn(camera, near);
             }
         }
 
         /// <summary>Collects camera-aligned video quads into SRP renderer lists (URP Transparent pass),
-        /// respecting camera cullingMask, list layerMask, renderQueueRange, and emitted canvas copies
+        /// respecting cullingMask, FilteringSettings.layerMask, renderingLayerMask, and renderQueueRange
         /// (matches Unity 6000.0.71f1, tests/projects/videourp).</summary>
-        static void CollectSrpCameraPlanes(FrameBuilder.CameraContext context, FilteringSettings filtering, List<FrameBuilder.DrawItem> into)
+        static void CollectSrpCameraPlanes(FrameBuilder.CameraContext context, uint cullingMask, FilteringSettings filtering, List<FrameBuilder.DrawItem> into)
         {
-            if (!Compat.RenderingMeasured || context.CanvasCopies <= 0 || context.Camera == null) return;
+            if (!Compat.RenderingMeasured || context.Camera == null) return;
+            if ((filtering.renderingLayerMask & 1u) == 0) return;
             var camera = context.Camera;
-            int camMask = camera.cullingMask;
             int filterMask = filtering.layerMask;
             var queueRange = filtering.renderQueueRange;
             for (int i = 0; i < s_Active.Count; i++)
@@ -915,36 +918,35 @@ namespace UnityEngine.Video
                 else if (player.m_RenderMode == VideoRenderMode.CameraNearPlane) near = true;
                 else continue;
                 int layer = player.m_GameObject.m_Layer;
-                int layerBit = 1 << layer;
-                if ((camMask & layerBit) == 0 || (filterMask & layerBit) == 0) continue;
-                var mat = player.PrepareCompositeMaterial();
+                uint layerBit = 1u << layer;
+                if ((cullingMask & layerBit) == 0 || ((uint)filterMask & layerBit) == 0) continue;
+                var mat = player.EnsureCompositeMaterial();
                 if (mat == null) continue;
                 int queue = mat.QueueForDraw();
                 if (queue < queueRange.lowerBound || queue > queueRange.upperBound) continue;
+                mat = player.PrepareCompositeMaterial();
+                if (mat == null) continue;
                 var quad = EnsureQuad();
                 ulong meshHandle = quad.Sync();
                 var model = player.ComputeCameraPlaneModel(camera, near, out var center, out var size);
                 float distance = FrameBuilder.Distance(context, center);
                 var bounds = new Bounds(center, size);
-                for (int copy = 0; copy < context.CanvasCopies; copy++)
+                into.Add(new FrameBuilder.DrawItem
                 {
-                    into.Add(new FrameBuilder.DrawItem
-                    {
-                        Mesh = meshHandle,
-                        Submesh = 0,
-                        Material = mat,
-                        Model = model,
-                        Color = Color.white,
-                        Queue = queue,
-                        SortingLayer = 0,
-                        SortingOrder = 0,
-                        Distance = distance,
-                        Sequence = FrameBuilder.NextSequence(),
-                        Bounds = bounds,
-                        CullBounds = bounds,
-                        Layer = layer,
-                    });
-                }
+                    Mesh = meshHandle,
+                    Submesh = 0,
+                    Material = mat,
+                    Model = model,
+                    Color = Color.white,
+                    Queue = queue,
+                    SortingLayer = 0,
+                    SortingOrder = 0,
+                    Distance = distance,
+                    Sequence = FrameBuilder.NextSequence(),
+                    Bounds = bounds,
+                    CullBounds = bounds,
+                    Layer = layer,
+                });
             }
         }
 
@@ -1071,7 +1073,11 @@ namespace UnityEngine.Video
                     }
                 }
             }
-            if (m_Prepared && m_Frame >= 0 && m_RenderModePending) Present();
+            if (m_Prepared && m_Frame >= 0 && m_RenderModePending)
+            {
+                m_RenderModePending = false;
+                Present();
+            }
             UpdateAudio();
             if (m_Pending.Count > 0)
             {

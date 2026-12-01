@@ -774,7 +774,7 @@ namespace Unbound.Runtime
         internal static Action<Camera, bool> CameraPlanes;
         /// <summary>VideoPlayer's camera far and near planes collected into SRP renderer lists
         /// (set by VideoPlayer when configured under a render pipeline asset; null until then).</summary>
-        internal static Action<CameraContext, FilteringSettings, List<DrawItem>> SrpCameraPlanes;
+        internal static Action<CameraContext, uint, FilteringSettings, List<DrawItem>> SrpCameraPlanes;
 
         /// <summary>The skybox (not drawn yet: the camera's clear color stands in).</summary>
         static Mesh s_SkyboxMesh;
@@ -1097,7 +1097,7 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e); }
             }
             if (!shadows.HasValue && defaultSortingLayer)
-                SrpCameraPlanes?.Invoke(context, filtering, s_Items);
+                SrpCameraPlanes?.Invoke(context, data.Parameters.cullingMask, filtering, s_Items);
             // Per-object motion vectors: the objects with object motion alone. A list that forces
             // every object's motion vectors is unmeasured: it draws what it matches, with a warning.
             bool motion = !shadows.HasValue && (drawing.perObjectData & PerObjectData.MotionVectors) != 0;

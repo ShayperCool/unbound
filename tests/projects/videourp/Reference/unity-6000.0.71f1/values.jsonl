@@ -33,8 +33,16 @@
 {"k":"modeSwitch.afterSet.textureNotNull","v":true}
 {"k":"modeSwitch.immediate.drawsVideo","v":false}
 {"k":"modeSwitch.afterYield.drawsVideo","v":true}
+{"k":"modeSwitch.afterYield.centerRed","v":20}
+{"k":"modeSwitch.afterStepImmediate.drawsVideo","v":false}
 {"k":"modeSwitch.afterStep.drawsVideo","v":true}
 {"k":"cam_trans_near.nonBlack","v":true}
 {"k":"cam_trans_near.leftMidNonZero","v":true}
+{"k":"depthBounds.near.at032.quadInFront","v":true}
+{"k":"depthBounds.near.at038.quadInFront","v":false}
+{"k":"depthBounds.far.at995.quadInFront","v":false}
+{"k":"depthBounds.far.at999_5.quadInFront","v":false}
+{"k":"depthBounds.far.at999_9.quadInFront","v":false}
+{"k":"depthBounds.far.at999_98.quadInFront","v":false}
 {"k":"warnings.count","v":0}
 {"k":"complete","v":true}
