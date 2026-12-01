@@ -293,6 +293,12 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.Unsupported.useScriptableRenderPipeline");
                     return;
                 }
+                if (!value && UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline != null)
+                {
+                    Stubs.Ignored(
+                        "UnityEditor.Unsupported.useScriptableRenderPipeline",
+                        "Disabling SRP rendering via Unsupported.useScriptableRenderPipeline is not wired to RenderPipelineManager");
+                }
                 s_UseScriptableRenderPipeline = value;
             }
         }
@@ -313,7 +319,8 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.Unsupported.TickHierarchyHasChanged");
                 return;
             }
-            EditorApplication.Internal_CallHierarchyHasChanged();
+            if (EditorApplication.ConsumeHierarchyDirty())
+                EditorApplication.Internal_CallHierarchyHasChanged();
         }
 
         [Obsolete("SetApplicationSettingCompressAssetsOnImport is deprecated. Use EditorUserSettings.compressAssetsOnImport", false)]

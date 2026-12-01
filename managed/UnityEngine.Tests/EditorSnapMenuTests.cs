@@ -33,6 +33,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void SavedPrefsLoadLazilyAndWriteOnlyOnChange()
         {
+            using var release = TestRelease.Pin(TestRelease.Measured);
             const string kBool = "Tests.Slice12.Bool";
             const string kFloat = "Tests.Slice12.Float";
             const string kInt = "Tests.Slice12.Int";
@@ -183,6 +184,44 @@ namespace UnityEngine.Tests
                 Assert.Equal(new Vector3(2f, 3f, 4f), EditorSnapSettings.gridSize);
                 Assert.Equal((0, 0, 0, 0), (gCount - gBefore, sCount - sBefore, rCount - rBefore, scCount - scBefore));
 
+                // vertexSnapActive, hotkeyActive, and snapEnabled inversion while actionKey is held.
+                bool origVertex = Tools.vertexDragging;
+                var origEvent = Event.current;
+                try
+                {
+                    Tools.vertexDragging = false;
+                    Assert.False(EditorSnapSettings.vertexSnapActive);
+                    Tools.vertexDragging = true;
+                    Assert.True(EditorSnapSettings.vertexSnapActive);
+                    Tools.vertexDragging = false;
+
+                    Event.current = null;
+                    EditorSnapSettings.snapEnabled = false;
+                    Assert.False(EditorSnapSettings.hotkeyActive);
+                    Assert.False(EditorSnapSettings.snapEnabled);
+
+                    // Action key (Command on macOS, Control elsewhere) inverts snapEnabled getter.
+                    Event.current = new Event { command = true, control = true };
+                    Assert.True(EditorSnapSettings.hotkeyActive);
+                    Assert.True(EditorSnapSettings.snapEnabled);
+                    int sBeforeHotkey = sCount;
+                    // Setting snapEnabled to the currently inverted value (true) is a no-op (if (snapEnabled != value)).
+                    EditorSnapSettings.snapEnabled = true;
+                    Assert.Equal(sBeforeHotkey, sCount);
+                    // Setting snapEnabled to false differs from inverted true, stores false and fires snapEnabledChanged.
+                    EditorSnapSettings.snapEnabled = false;
+                    Assert.Equal(sBeforeHotkey + 1, sCount);
+                    // Releasing action key reveals stored false.
+                    Event.current = null;
+                    Assert.False(EditorSnapSettings.hotkeyActive);
+                    Assert.False(EditorSnapSettings.snapEnabled);
+                }
+                finally
+                {
+                    Tools.vertexDragging = origVertex;
+                    Event.current = origEvent;
+                }
+
                 // GridSettings clamping, linked, multiplier & reset.
                 sizeCount = 0;
                 EditorSnapSettings.move = new Vector3(2f, 2f, 2f);
@@ -288,6 +327,11 @@ namespace UnityEngine.Tests
             }
         }
 
+        sealed class DummyPipelineAsset : UnityEngine.Rendering.RenderPipelineAsset
+        {
+            protected override UnityEngine.Rendering.RenderPipeline CreatePipeline() => null;
+        }
+
         [Fact]
         public void UnsupportedAndMenuHelpersMatchUnity6000()
         {
@@ -315,10 +359,43 @@ namespace UnityEngine.Tests
                 Unsupported.useScriptableRenderPipeline = true;
                 Assert.True(Unsupported.useScriptableRenderPipeline);
 
+                // Disabling SRP when an active RenderPipelineAsset is configured logs Stubs.Ignored loudly.
+                var origPipeline = UnityEngine.Rendering.GraphicsSettings.defaultRenderPipeline;
+                var dummyRp = ScriptableObject.CreateInstance<DummyPipelineAsset>();
+                try
+                {
+                    UnityEngine.Rendering.GraphicsSettings.defaultRenderPipeline = dummyRp;
+                    Stubs.Forget("UnityEditor.Unsupported.useScriptableRenderPipeline");
+                    Unsupported.useScriptableRenderPipeline = false;
+                    Assert.True(StubHits("UnityEditor.Unsupported.useScriptableRenderPipeline") > 0);
+                    Unsupported.useScriptableRenderPipeline = true;
+                }
+                finally
+                {
+                    UnityEngine.Rendering.GraphicsSettings.defaultRenderPipeline = origPipeline;
+                    Object.DestroyImmediate(dummyRp);
+                }
+
                 Unsupported.SceneTrackerFlushDirty();
                 Unsupported.ClearSkinCache();
+                // Drain prior dirty state, then verify TickHierarchyHasChanged only fires once per hierarchy change.
                 Unsupported.TickHierarchyHasChanged();
-                Assert.Equal(1, hierHits);
+                hierHits = 0;
+                Unsupported.TickHierarchyHasChanged();
+                Assert.Equal(0, hierHits);
+                var dirtyGo = new GameObject("DirtyHierUnit");
+                try
+                {
+                    Unsupported.TickHierarchyHasChanged();
+                    Assert.Equal(1, hierHits);
+                    Unsupported.TickHierarchyHasChanged();
+                    Assert.Equal(1, hierHits);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(dirtyGo);
+                    Unsupported.TickHierarchyHasChanged();
+                }
 
                 #pragma warning disable 618
                 Assert.Equal(EditorUserSettings.compressAssetsOnImport, Unsupported.GetApplicationSettingCompressAssetsOnImport());
@@ -345,16 +422,36 @@ namespace UnityEngine.Tests
                 Assert.Equal(17, Menu.FindHotkeyStartIndex("Slice12Menu/Plain"));
                 Assert.Equal(2, Menu.FindHotkeyStartIndex("A _"));
                 Assert.Equal(2, Menu.FindHotkeyStartIndex("A &x"));
+                Assert.Equal(2, Menu.FindHotkeyStartIndex("A ^x"));
+                Assert.Equal(2, Menu.FindHotkeyStartIndex("A _g "));
+                Assert.Equal(12, Menu.FindHotkeyStartIndex("Tools/Group #1/Open"));
                 Assert.Equal(3, Menu.FindHotkeyStartIndex("A x"));
                 Assert.Equal(5, Menu.FindHotkeyStartIndex("A _g _h"));
                 Assert.Equal(1, Menu.FindHotkeyStartIndex(" _g"));
                 Assert.Equal(0, Menu.FindHotkeyStartIndex(""));
                 Assert.Equal(0, Menu.FindHotkeyStartIndex(null));
 
+                Exception bgEx = null;
+                var mainThreadField = typeof(PlayerLoopDriver).GetField("s_MainThreadId", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                var prevMainThread = mainThreadField.GetValue(null);
+                mainThreadField.SetValue(null, Environment.CurrentManagedThreadId);
+                try
+                {
+                    var bg = new System.Threading.Thread(() => { try { Menu.FindHotkeyStartIndex("A _g"); } catch (Exception ex) { bgEx = ex; } });
+                    bg.Start();
+                    bg.Join();
+                }
+                finally
+                {
+                    mainThreadField.SetValue(null, prevMainThread);
+                }
+                Assert.IsType<UnityException>(bgEx);
+
                 Menu.Clear();
-                Menu.AddMenuItem("UnitMenu/ItemA", "_g", false, 10, () => { }, null);
-                Menu.AddMenuItem("UnitMenu/Sub/Nested", "", false, 30, () => { }, null);
                 Menu.AddMenuItem("UnitMenu/Plain", "", false, 40, () => { }, null);
+                Menu.AddMenuItem("UnitMenu/ItemA", "_g", false, 10, () => { }, null);
+                Menu.AddMenuItem("UnitMenu/Sub/Later", "", false, 50, () => { }, null);
+                Menu.AddMenuItem("UnitMenu/Sub/Earlier", "", false, 15, () => { }, null);
                 Menu.AddSeparator("UnitMenu/", 25);
 
                 Assert.True(Menu.MenuItemExists("UnitMenu/ItemA"));
@@ -373,23 +470,32 @@ namespace UnityEngine.Tests
                 Menu.SetHotkey("UnitMenu/Plain", "");
                 Assert.Equal("", Menu.GetHotkey("UnitMenu/Plain"));
 
-                var submenus = Unsupported.GetSubmenus("UnitMenu").OrderBy(x => x, StringComparer.Ordinal).ToArray();
-                Assert.Equal(new[] { "UnitMenu/ItemA", "UnitMenu/Plain", "UnitMenu/Sub/Nested" }, submenus);
+                // Duplicate AddMenuItem updates Checked without overwriting Hotkey.
+                Menu.AddMenuItem("UnitMenu/ItemA", "_z", true, 10, () => { }, null);
+                Assert.True(Menu.GetChecked("UnitMenu/ItemA"));
+                Assert.True(Menu.GetChecked("UnitMenu/ItemA _g"));
+                Assert.Equal("_g", Menu.GetHotkey("UnitMenu/ItemA"));
 
-                var withSep = Unsupported.GetSubmenusIncludingSeparators("UnitMenu").OrderBy(x => x, StringComparer.Ordinal).ToArray();
-                Assert.Equal(new[] { "UnitMenu/ItemA", "UnitMenu/Plain", "UnitMenu/Sub", "UnitMenu/Sub/Nested" }, withSep);
+                // Unsorted priority-ordered tree output (no sorting in test).
+                var submenus = Unsupported.GetSubmenus("UnitMenu");
+                Assert.Equal(new[] { "UnitMenu/ItemA", "UnitMenu/Sub/Earlier", "UnitMenu/Sub/Later", "UnitMenu/Plain" }, submenus);
+
+                var withSep = Unsupported.GetSubmenusIncludingSeparators("UnitMenu");
+                Assert.Equal(new[] { "UnitMenu/ItemA", "UnitMenu/Sub", "UnitMenu/Sub/Earlier", "UnitMenu/Sub/Later", "UnitMenu", "UnitMenu/Plain" }, withSep);
 
                 var itemsWithSep = Menu.GetMenuItems("UnitMenu", true, false);
-                var subNode = itemsWithSep.Single(i => i.path == "UnitMenu/Sub");
-                Assert.True(subNode.isSeparator);
-                Assert.Equal(30, subNode.priority);
+                Assert.Equal(6, itemsWithSep.Length);
+                Assert.Equal(("UnitMenu/Sub", true, 15), (itemsWithSep[1].path, itemsWithSep[1].isSeparator, itemsWithSep[1].priority));
+                Assert.Equal(("UnitMenu", true, 25), (itemsWithSep[4].path, itemsWithSep[4].isSeparator, itemsWithSep[4].priority));
 
-                var names = new List<string>();
-                var shortcuts = new List<string>();
+                var names = new List<string> { "stale" };
+                var shortcuts = new List<string> { "stale" };
                 Menu.GetMenuItemDefaultShortcuts(names, shortcuts);
+                Assert.DoesNotContain("stale", names);
                 Assert.Equal(names.Count, shortcuts.Count);
                 Assert.Equal("_g", shortcuts[names.IndexOf("UnitMenu/ItemA")]);
                 Assert.Equal("", shortcuts[names.IndexOf("UnitMenu/Plain")]);
+                Assert.Throws<NullReferenceException>(() => Menu.GetMenuItemDefaultShortcuts(null, shortcuts));
 
                 Menu.RemoveMenuItem("UnitMenu/ItemA");
                 Assert.False(Menu.MenuItemExists("UnitMenu/ItemA"));
@@ -416,12 +522,52 @@ namespace UnityEngine.Tests
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
 
             Stubs.Forget("UnityEditor.EditorSnapSettings.gridSnapEnabled");
+            Stubs.Forget("UnityEditor.SavedBool.ctor");
+            Stubs.Forget("UnityEditor.SavedBool.value");
+            Stubs.Forget("UnityEditor.SavedFloat.ctor");
+            Stubs.Forget("UnityEditor.SavedFloat.value");
+            Stubs.Forget("UnityEditor.SavedInt.ctor");
+            Stubs.Forget("UnityEditor.SavedInt.value");
+            Stubs.Forget("UnityEditor.SnapSettings.rotation");
+            Stubs.Forget("UnityEditor.GridSettings.size");
+            Stubs.Forget("UnityEditor.GridSettings.sizeMultiplier");
+            Stubs.Forget("UnityEditor.GridSnapping.Snap");
+            Stubs.Forget("UnityEditor.GridSnapping.SnapSelectionToGrid");
             Stubs.Forget("UnityEditor.Handles.SnapToGrid");
             Stubs.Forget("UnityEditor.Unsupported.useScriptableRenderPipeline");
             Stubs.Forget("UnityEditor.Menu.MenuItemExists");
 
             Assert.False(EditorSnapSettings.gridSnapEnabled);
             Assert.True(StubHits("UnityEditor.EditorSnapSettings.gridSnapEnabled") > 0);
+
+            var sb = new SavedBool("Unmeasured.Bool", true);
+            Assert.False(sb.value);
+            Assert.True(StubHits("UnityEditor.SavedBool.ctor") > 0);
+            Assert.True(StubHits("UnityEditor.SavedBool.value") > 0);
+
+            var sf = new SavedFloat("Unmeasured.Float", 1.5f);
+            Assert.Equal(0f, sf.value);
+            Assert.True(StubHits("UnityEditor.SavedFloat.ctor") > 0);
+            Assert.True(StubHits("UnityEditor.SavedFloat.value") > 0);
+
+            var si = new SavedInt("Unmeasured.Int", 7);
+            Assert.Equal(0, si.value);
+            Assert.True(StubHits("UnityEditor.SavedInt.ctor") > 0);
+            Assert.True(StubHits("UnityEditor.SavedInt.value") > 0);
+
+            var ss = new SnapSettings();
+            Assert.Equal(0f, ss.rotation);
+            Assert.True(StubHits("UnityEditor.SnapSettings.rotation") > 0);
+
+            Assert.Equal(Vector3.zero, GridSettings.size);
+            Assert.True(StubHits("UnityEditor.GridSettings.size") > 0);
+            GridSettings.sizeMultiplier = 2;
+            Assert.True(StubHits("UnityEditor.GridSettings.sizeMultiplier") > 0);
+
+            Assert.Equal(Vector3.zero, GridSnapping.Snap(new Vector3(1f, 2f, 3f)));
+            Assert.True(StubHits("UnityEditor.GridSnapping.Snap") > 0);
+            GridSnapping.SnapSelectionToGrid(SnapAxis.All);
+            Assert.True(StubHits("UnityEditor.GridSnapping.SnapSelectionToGrid") > 0);
 
             var v = new[] { new Vector3(1.3f, 2.7f, -0.6f) };
             Handles.SnapToGrid(v, SnapAxis.All);
