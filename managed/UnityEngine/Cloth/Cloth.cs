@@ -562,10 +562,19 @@ namespace UnityEngine
                 fixed (float* p = values) ClothNative.uac_cloth_set_particles(m_Native, p, count, 0);
         }
 
+        internal static Vector3 EffectiveGravity(bool useGravity)
+        {
+            if (!useGravity) return Vector3.zero;
+            if (Compat.ClothInterCollisionMeasured) return Physics.clothGravity;
+            if (Physics.clothGravity != Physics.gravity)
+                Stubs.Ignored("UnityEngine.Physics.clothGravity", "Physics.clothGravity is unmeasured for this Unity release family");
+            return Physics.gravity;
+        }
+
         unsafe void Configure()
         {
             m_Dirty = false;
-            var gravity = m_UseGravity ? (Compat.ClothInterCollisionMeasured ? Physics.clothGravity : Physics.gravity) : Vector3.zero;
+            var gravity = EffectiveGravity(m_UseGravity);
             gravity += m_ExternalAcceleration;
             if (m_RandomAcceleration != Vector3.zero)
                 gravity += Vector3.Scale(m_RandomAcceleration, new Vector3(UnityEngine.Random.Range(-1f, 1f), UnityEngine.Random.Range(-1f, 1f), UnityEngine.Random.Range(-1f, 1f)));

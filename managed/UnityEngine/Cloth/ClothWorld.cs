@@ -48,25 +48,40 @@ namespace Unbound.Runtime
             s_Steps = 0;
         }
 
+        internal static void ResolveInterCollisionParams(out float distance, out float stiffness, out int iterations)
+        {
+            if (Compat.ClothInterCollisionMeasured)
+            {
+                Physics.EnsureSettings();
+                float rawDist = Physics.interCollisionDistance;
+                float rawStiff = Physics.interCollisionStiffness;
+                distance = float.IsFinite(rawDist) && rawDist > 0f ? rawDist : 0f;
+                stiffness = float.IsFinite(rawStiff) && rawStiff > 0f ? (rawStiff > 1f ? 1f : rawStiff) : 0f;
+                iterations = Physics.interCollisionSettingsToggle ? 1 : 0;
+            }
+            else
+            {
+                if (Physics.interCollisionSettingsToggle)
+                    Stubs.Ignored("UnityEngine.Physics.interCollisionSettingsToggle", "cloth inter-collision is unmeasured for this Unity release family");
+                distance = 0f;
+                stiffness = 0f;
+                iterations = 0;
+            }
+        }
+
         static unsafe void Step()
         {
             int steps = s_Steps;
             s_Steps = 0;
             if (steps == 0 || s_Cloths.Count == 0) return;
             float dt = Time.fixedDeltaTime;
+            ResolveInterCollisionParams(out float icDist, out float icStiff, out int icIter);
             if (Compat.ClothInterCollisionMeasured)
             {
-                Physics.EnsureSettings();
                 fixed (int* matrix = Physics.s_LayerCollisionMatrix)
                     ClothNative.uac_set_layer_collision_matrix(matrix);
-                ClothNative.uac_inter_collision(Physics.interCollisionDistance, Physics.interCollisionStiffness, Physics.interCollisionSettingsToggle ? 1 : 0);
             }
-            else
-            {
-                if (Physics.interCollisionSettingsToggle)
-                    Stubs.Ignored("UnityEngine.Physics.interCollisionSettingsToggle", "cloth inter-collision is unmeasured for this Unity release family");
-                ClothNative.uac_inter_collision(0f, 0f, 0);
-            }
+            ClothNative.uac_inter_collision(icDist, icStiff, icIter);
             s_StepCloths.Clear();
             s_StepCloths.AddRange(s_Cloths);
             try
