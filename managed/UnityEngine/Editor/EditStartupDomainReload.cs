@@ -265,7 +265,7 @@ namespace UnityEditor
             GameDomain.BelongsTo(obj.GetType(), oldContext)
             || (obj is MonoScript ms && ms.HoldsDomainType(oldContext));
 
-        static void ClearDomainState(AssemblyLoadContext oldContext)
+        internal static void ClearDomainState(AssemblyLoadContext oldContext)
         {
             AssetImporter.EvictDomainImporters(oldContext);
             RenderPipelineManager.ResetForDomainReload();
@@ -276,6 +276,7 @@ namespace UnityEditor
             Undo.ClearForDomainReload();
             Selection.EvictDomainObjects(oldContext);
             EditorWindow.ClearDomainState(oldContext);
+            SceneView.ClearUserDefinedCameraModes();
             UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
             ObjectRegistry.UnregisterDomainObjects(oldContext);
 
