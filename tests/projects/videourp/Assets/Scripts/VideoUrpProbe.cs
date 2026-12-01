@@ -76,6 +76,7 @@ public class VideoUrpProbe : MonoBehaviour
                 yield return RunLayerCulledCase(clip, dir);
                 yield return RunBothPlanesCase(clip, dir);
                 yield return RunTransparentSortCase(clip, dir);
+                yield return RunDepthBoundsCase(clip);
             }
             Record("warnings.count", m_Warnings.Count);
             Record("complete", true);
@@ -292,9 +293,16 @@ public class VideoUrpProbe : MonoBehaviour
         Record("modeSwitch.immediate.drawsVideo", !(immCorner.r < 10 && immCorner.g > 110 && immCorner.b < 10));
         yield return null;
         cam.Render();
-        var (_, yieldCorner) = ReadPixelsCornerAndCenter(target);
+        var (yieldCenter, yieldCorner) = ReadPixelsCornerAndCenter(target);
         Record("modeSwitch.afterYield.drawsVideo", !(yieldCorner.r < 10 && yieldCorner.g > 110 && yieldCorner.b < 10));
+        // On CameraNearPlane (alpha 0.5 over blue transparent quad), center red channel > 50 vs far plane where blue quad overlays it.
+        Record("modeSwitch.afterYield.centerRed", (int)yieldCenter.r);
+        // Switch back to CameraFarPlane and StepForward before yielding to test StepForward clearing pending switch.
+        farPlayer.renderMode = VideoRenderMode.CameraFarPlane;
         farPlayer.StepForward();
+        cam.Render();
+        var (_, stepImmCorner) = ReadPixelsCornerAndCenter(target);
+        Record("modeSwitch.afterStepImmediate.drawsVideo", !(stepImmCorner.r < 10 && stepImmCorner.g > 110 && stepImmCorner.b < 10));
         yield return null;
         cam.Render();
         var (_, stepCorner) = ReadPixelsCornerAndCenter(target);
@@ -320,6 +328,75 @@ public class VideoUrpProbe : MonoBehaviour
 
         nearPlayer.Stop();
         DestroyImmediate(nearGo);
+        DestroyImmediate(quad);
+        DestroyImmediate(quadMat);
+        DestroyImmediate(cam.gameObject);
+        yield return null;
+        target.Release();
+        DestroyImmediate(target);
+    }
+
+    /// <summary>Measures exact depth-boundary placement of CameraNearPlane and CameraFarPlane
+    /// with near=0.3, far=1000 (range=999.7) by testing an opaque blue quad at candidate distances
+    /// against an opaque video plane.</summary>
+    IEnumerator RunDepthBoundsCase(VideoClip clip)
+    {
+        var target = new RenderTexture(64, 64, 24, RenderTextureFormat.ARGB32);
+        var cam = CreateProbeCamera("depth_bounds", target, false, false);
+        cam.transform.position = Vector3.zero;
+        cam.nearClipPlane = 0.3f;
+        cam.farClipPlane = 1000f;
+
+        var quad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+        var quadMat = MakeUrpUnlit(new Color(0f, 0f, 1f, 1f), false);
+        quad.GetComponent<Renderer>().sharedMaterial = quadMat;
+
+        // Near plane: documented offset 0.00005 * range => 0.3 + 999.7 * 0.00005 = 0.349985.
+        var nearGo = new GameObject("player depth_near");
+        var nearPlayer = nearGo.AddComponent<VideoPlayer>();
+        nearPlayer.playOnAwake = false;
+        nearPlayer.audioOutputMode = VideoAudioOutputMode.None;
+        nearPlayer.renderMode = VideoRenderMode.CameraNearPlane;
+        nearPlayer.targetCamera = cam;
+        nearPlayer.targetCameraAlpha = 1f;
+        nearPlayer.aspectRatio = VideoAspectRatio.Stretch;
+        nearPlayer.clip = clip;
+        yield return PrepareToFrame5(nearPlayer);
+
+        foreach (var (label, z) in new[] { ("at032", 0.32f), ("at038", 0.38f) })
+        {
+            quad.transform.position = new Vector3(0f, 0f, z);
+            quad.transform.localScale = new Vector3(z * 2f, z * 2f, 1f);
+            cam.Render();
+            var (c, _) = ReadPixelsCornerAndCenter(target);
+            Record($"depthBounds.near.{label}.quadInFront", c.b > 200 && c.r < 50);
+        }
+        nearPlayer.Stop();
+        DestroyImmediate(nearGo);
+
+        // Far plane: test distances approaching far=1000 (995, 999.5, 999.9, 999.98).
+        var farGo = new GameObject("player depth_far");
+        var farPlayer = farGo.AddComponent<VideoPlayer>();
+        farPlayer.playOnAwake = false;
+        farPlayer.audioOutputMode = VideoAudioOutputMode.None;
+        farPlayer.renderMode = VideoRenderMode.CameraFarPlane;
+        farPlayer.targetCamera = cam;
+        farPlayer.targetCameraAlpha = 1f;
+        farPlayer.aspectRatio = VideoAspectRatio.Stretch;
+        farPlayer.clip = clip;
+        yield return PrepareToFrame5(farPlayer);
+
+        foreach (var (label, z) in new[] { ("at995", 995f), ("at999_5", 999.5f), ("at999_9", 999.9f), ("at999_98", 999.98f) })
+        {
+            quad.transform.position = new Vector3(0f, 0f, z);
+            quad.transform.localScale = new Vector3(z * 2f, z * 2f, 1f);
+            cam.Render();
+            var (c, _) = ReadPixelsCornerAndCenter(target);
+            Record($"depthBounds.far.{label}.quadInFront", c.b > 200 && c.r < 50);
+        }
+        farPlayer.Stop();
+        DestroyImmediate(farGo);
+
         DestroyImmediate(quad);
         DestroyImmediate(quadMat);
         DestroyImmediate(cam.gameObject);

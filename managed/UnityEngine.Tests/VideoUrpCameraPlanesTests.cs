@@ -31,8 +31,13 @@ namespace UnityEngine.Tests
             f.SetValue(target, value);
         }
 
+        sealed class DummyPipelineAsset : RenderPipelineAsset
+        {
+            protected override RenderPipeline CreatePipeline() => null;
+        }
+
         [Fact]
-        public void ComputeCameraPlaneModelUsesPixelDimensionsForNoScalingAndMatchesOffsets()
+        public void ComputeCameraPlaneModelUsesPixelRectForSubRectAndNoScalingAndMatchesOffsets()
         {
             var camGo = new GameObject("Cam");
             var vpGo = new GameObject("VP");
@@ -58,14 +63,23 @@ namespace UnityEngine.Tests
                 Assert.InRange(nearSize.x, nearViewW * (64f / 160f) - 1e-4f, nearViewW * (64f / 160f) + 1e-4f);
                 Assert.InRange(nearSize.y, nearViewH * (48f / 90f) - 1e-4f, nearViewH * (48f / 90f) + 1e-4f);
 
-                // Far plane: z = 100.5 - 100 * 0.01 = 99.5
-                vp.aspectRatio = VideoAspectRatio.Stretch;
-                vp.ComputeCameraPlaneModel(cam, near: false, out var farCenter, out var farSize);
-                Assert.InRange(farCenter.z, 99.499f, 99.501f);
-                float farViewH = 2f * 99.5f * Mathf.Tan(30f * Mathf.Deg2Rad);
-                Assert.InRange(farSize.y, farViewH - 1e-3f, farViewH + 1e-3f);
+                // Split-screen sub-rect on targetTexture: pixelRect = 80x90 (aspect 8/9), FitHorizontally keeps 4:3 (80x60 -> quadH = viewH * 2/3).
+                cam.rect = new Rect(0f, 0f, 0.5f, 1f);
+                vp.aspectRatio = VideoAspectRatio.FitHorizontally;
+                vp.ComputeCameraPlaneModel(cam, near: true, out _, out var subSize);
+                float expectedSubW = nearViewH * (80f / 90f);
+                float expectedSubH = nearViewH * (48f / 64f) * (80f / 90f);
+                Assert.InRange(subSize.x, expectedSubW - 1e-4f, expectedSubW + 1e-4f);
+                Assert.InRange(subSize.y, expectedSubH - 1e-4f, expectedSubH + 1e-4f);
+                // NoScaling on 80x90 sub-rect covers 64/80 width and 48/90 height of viewport.
+                vp.aspectRatio = VideoAspectRatio.NoScaling;
+                vp.ComputeCameraPlaneModel(cam, near: true, out _, out var subNoScale);
+                Assert.InRange(subNoScale.x, expectedSubW * (64f / 80f) - 1e-4f, expectedSubW * (64f / 80f) + 1e-4f);
+                Assert.InRange(subNoScale.y, nearViewH * (48f / 90f) - 1e-4f, nearViewH * (48f / 90f) + 1e-4f);
+                cam.rect = new Rect(0f, 0f, 1f, 1f);
 
                 // Orthographic camera: viewHeight = 2 * orthographicSize
+                vp.aspectRatio = VideoAspectRatio.Stretch;
                 cam.orthographic = true;
                 cam.orthographicSize = 3f;
                 vp.ComputeCameraPlaneModel(cam, near: false, out _, out var orthoSize);
@@ -80,13 +94,19 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void CollectSrpCameraPlanesRespectsReleaseGateCullingLayerQueueAndCanvasCopies()
+        public void CollectSrpCameraPlanesAndPresentRespectReleaseGateMasksQueueAndNotices()
         {
             var camGo = new GameObject("Cam");
             var vpGo = new GameObject("VP") { layer = 5 };
             var rt = new RenderTexture(64, 48, 0, RenderTextureFormat.ARGB32);
             var mat = new Material(Shader.Find("Hidden/VideoComposite") ?? Shader.Find("Unlit/Color")) { renderQueue = 3000 };
+            var dummyRp = ScriptableObject.CreateInstance<DummyPipelineAsset>();
             var prevSrp = FrameBuilder.SrpCameraPlanes;
+            var prevRp = GraphicsSettings.defaultRenderPipeline;
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new Capture();
+            Debug.unityLogger.logHandler = capture;
+            Stubs.Forget("VideoPlayer.targetCamera3DLayout");
             try
             {
                 var cam = camGo.AddComponent<Camera>();
@@ -103,67 +123,92 @@ namespace UnityEngine.Tests
                 SetPrivateField(vp, "m_Composite", mat);
                 typeof(VideoPlayer).GetMethod("Track", BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null)!.Invoke(vp, null);
                 var collect = typeof(VideoPlayer).GetMethod("CollectSrpCameraPlanes", BindingFlags.Static | BindingFlags.NonPublic)!;
+                var present = typeof(VideoPlayer).GetMethod("Present", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
-                var ctx = new FrameBuilder.CameraContext { Camera = cam, CanvasCopies = 1 };
+                var ctx = new FrameBuilder.CameraContext { Camera = cam, CanvasCopies = 0 };
                 var transparentFilter = new FilteringSettings(RenderQueueRange.transparent, -1);
                 var opaqueFilter = new FilteringSettings(RenderQueueRange.opaque, -1);
                 var items = new List<FrameBuilder.DrawItem>();
 
+                GraphicsSettings.defaultRenderPipeline = dummyRp;
                 using (TestRelease.Pin(TestRelease.Measured))
                 {
-                    // Transparent list picks it up.
-                    collect.Invoke(null, new object[] { ctx, transparentFilter, items });
+                    // Present() registers FrameBuilder.SrpCameraPlanes with no unsupported warning on measured release.
+                    FrameBuilder.SrpCameraPlanes = null;
+                    capture.Lines.Clear();
+                    present.Invoke(vp, null);
+                    Assert.NotNull(FrameBuilder.SrpCameraPlanes);
+                    Assert.Empty(capture.Lines);
+
+                    // Transparent list picks it up once regardless of CanvasCopies (0 or 2).
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
                     Assert.Single(items);
                     Assert.Equal(5, items[0].Layer);
                     Assert.Equal(3000, items[0].Queue);
+                    ctx.CanvasCopies = 2;
+                    items.Clear();
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
+                    Assert.Single(items);
 
                     // Opaque list skips it.
                     items.Clear();
-                    collect.Invoke(null, new object[] { ctx, opaqueFilter, items });
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, opaqueFilter, items });
                     Assert.Empty(items);
 
-                    // Camera cullingMask excluding layer 5 skips it.
-                    cam.cullingMask = ~(1 << 5);
-                    collect.Invoke(null, new object[] { ctx, transparentFilter, items });
+                    // Culling mask excluding layer 5 skips it.
+                    collect.Invoke(null, new object[] { ctx, ~(1u << 5), transparentFilter, items });
                     Assert.Empty(items);
-                    cam.cullingMask = -1;
 
                     // FilteringSettings.layerMask excluding layer 5 skips it.
                     var layerFilter = new FilteringSettings(RenderQueueRange.transparent, ~(1 << 5));
-                    collect.Invoke(null, new object[] { ctx, layerFilter, items });
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, layerFilter, items });
                     Assert.Empty(items);
 
-                    // CanvasCopies == 0 skips it; CanvasCopies == 2 emits 2 copies.
-                    ctx.CanvasCopies = 0;
-                    collect.Invoke(null, new object[] { ctx, transparentFilter, items });
+                    // FilteringSettings.renderingLayerMask excluding default layer 1u skips it.
+                    var renderLayerFilter = new FilteringSettings(RenderQueueRange.transparent, -1, 1u << 2);
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, renderLayerFilter, items });
                     Assert.Empty(items);
-                    ctx.CanvasCopies = 2;
-                    collect.Invoke(null, new object[] { ctx, transparentFilter, items });
-                    Assert.Equal(2, items.Count);
-                    ctx.CanvasCopies = 1;
 
-                    // Runtime renderMode change defers camera-plane attachment until next UpdatePlayback (measured: videourp modeSwitch.*).
+                    // Stereoscopic targetCamera3DLayout != No3D emits Stubs.Ignored notice.
+                    capture.Lines.Clear();
+                    vp.targetCamera3DLayout = Video3DLayout.SideBySide3D;
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
+                    Assert.Contains(capture.Lines, l => l.Contains("VideoPlayer.targetCamera3DLayout"));
+                    vp.targetCamera3DLayout = Video3DLayout.No3D;
+
+                    // Runtime renderMode change defers camera-plane attachment until next UpdatePlayback.
                     items.Clear();
                     SetPrivateField(vp, "m_Prepared", true);
                     vp.renderMode = VideoRenderMode.CameraNearPlane;
-                    collect.Invoke(null, new object[] { ctx, transparentFilter, items });
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
                     Assert.Empty(items);
                     typeof(VideoPlayer).GetMethod("UpdatePlayback", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(vp, null);
-                    collect.Invoke(null, new object[] { ctx, transparentFilter, items });
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
                     Assert.Single(items);
                 }
 
-                // Unmeasured release family skips SRP collection.
+                // Unmeasured release family skips SRP collection and emits unsupported-RP warning in Present().
                 using (TestRelease.Pin(TestRelease.Unmeasured))
                 {
                     items.Clear();
-                    collect.Invoke(null, new object[] { ctx, transparentFilter, items });
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
                     Assert.Empty(items);
+
+                    FrameBuilder.SrpCameraPlanes = null;
+                    ((HashSet<string>)typeof(VideoPlayer).GetField("s_Warned", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!).Clear();
+                    capture.Lines.Clear();
+                    present.Invoke(vp, null);
+                    Assert.Null(FrameBuilder.SrpCameraPlanes);
+                    Assert.Contains(capture.Lines, l => l.Contains("not supported under a render pipeline asset"));
                 }
             }
             finally
             {
+                Debug.unityLogger.logHandler = prevHandler;
+                Stubs.Forget("VideoPlayer.targetCamera3DLayout");
+                GraphicsSettings.defaultRenderPipeline = prevRp;
                 FrameBuilder.SrpCameraPlanes = prevSrp;
+                Object.DestroyImmediate(dummyRp);
                 Object.DestroyImmediate(vpGo);
                 Object.DestroyImmediate(camGo);
                 Object.DestroyImmediate(mat);
