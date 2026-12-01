@@ -832,6 +832,7 @@ namespace UnityEngine.Tests
                 "HandleUtility.PickRectObjects.PixelsPerPoint",
                 "HandleUtility.FindNearestVertex.PixelsPerPoint",
                 "HandleUtility.PickGameObject.MeshRenderer",
+                "HandleUtility.PickGameObject.LineRenderer",
             };
             foreach (var k in ignoredKeys) Unbound.Runtime.Stubs.Forget(k);
 
@@ -858,8 +859,12 @@ namespace UnityEngine.Tests
             farLight.transform.position = new Vector3(0f, 0f, 200f);
 
             var emptyMr = new GameObject("EmptyMR");
-            emptyMr.AddComponent<MeshRenderer>();
+            var emptyMrComp = emptyMr.AddComponent<MeshRenderer>();
             emptyMr.transform.position = Vector3.zero;
+
+            var nullMeshGo = new GameObject("NullMeshMR");
+            nullMeshGo.AddComponent<MeshFilter>();
+            var nullMeshMr = nullMeshGo.AddComponent<MeshRenderer>();
 
             var lineGo = new GameObject("LineOnly");
             var lr = lineGo.AddComponent<LineRenderer>();
@@ -875,12 +880,18 @@ namespace UnityEngine.Tests
             quad.triangles = new[] { 0, 1, 2, 0, 2, 3 };
             quad.RecalculateBounds();
             mf.sharedMesh = quad;
+
+            var behindQuadGo = new GameObject("BehindQuad");
+            behindQuadGo.AddComponent<MeshFilter>().sharedMesh = quad;
+            behindQuadGo.AddComponent<MeshRenderer>();
+            behindQuadGo.transform.position = new Vector3(0f, 0f, -15f); // vp.z = -10 (< 0.1, >= -50)
             try
             {
                 Camera.Internal_SetCurrent(cam);
                 var all = HandleUtility.PickRectObjects(new Rect(0f, 0f, 128f, 128f));
                 Assert.Contains(inRangeLight, all);
                 Assert.DoesNotContain(behindLight, all);
+                Assert.DoesNotContain(behindQuadGo, all);
                 Assert.DoesNotContain(farLight, all);
                 Assert.DoesNotContain(emptyMr, all);
                 Assert.DoesNotContain(lineGo, all);
@@ -888,16 +899,26 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickRectObjects.LineRenderer"));
                 Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickRectObjects.Orthographic"));
 
-                // Orthographic negative nearClipPlane includes objects at vp.z in [nearClipPlane, 0).
+                // Orthographic negative nearClipPlane includes both gizmos and meshes at vp.z in [nearClipPlane, 0).
                 cam.nearClipPlane = -50f;
                 behindLight.transform.position = new Vector3(0f, 0f, -15f); // vp.z = -10 >= -50
                 var negNear = HandleUtility.PickRectObjects(new Rect(0f, 0f, 128f, 128f));
                 Assert.Contains(behindLight, negNear);
+                Assert.Contains(behindQuadGo, negNear);
                 cam.nearClipPlane = 0.1f;
 
                 // Partial overlap: left half rect covers x in [-5, 0), splitting wideGo [-2, 2].
                 var half = HandleUtility.PickRectObjects(new Rect(0f, 0f, 64f, 128f));
                 Assert.DoesNotContain(wideGo, half);
+
+                // PickGameObject mesh dispatch: empty/null-mesh MeshRenderer skips silently, LineRenderer logs Stubs.Ignored.
+                capture.Lines.Clear();
+                Assert.Null(HandleUtility.ResolvePickGameObjectMesh(emptyMrComp));
+                Assert.Null(HandleUtility.ResolvePickGameObjectMesh(nullMeshMr));
+                Assert.Same(quad, HandleUtility.ResolvePickGameObjectMesh(mr));
+                Assert.DoesNotContain(capture.Lines, l => l.Contains("HandleUtility.PickGameObject.MeshRenderer"));
+                Assert.Null(HandleUtility.ResolvePickGameObjectMesh(lr));
+                Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickGameObject.LineRenderer"));
 
                 // HiDPI pixelsPerPoint != 1f emits Stubs.Ignored on PickGameObject, PickRectObjects, and FindNearestVertex.
                 capture.Lines.Clear();
@@ -908,7 +929,6 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickGameObject.PixelsPerPoint"));
                 Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.PickRectObjects.PixelsPerPoint"));
                 Assert.Contains(capture.Lines, l => l.Contains("HandleUtility.FindNearestVertex.PixelsPerPoint"));
-                Assert.DoesNotContain(capture.Lines, l => l.Contains("HandleUtility.PickGameObject.MeshRenderer"));
             }
             finally
             {
@@ -917,8 +937,10 @@ namespace UnityEngine.Tests
                 Debug.unityLogger.logHandler = prevHandler;
                 foreach (var k in ignoredKeys) Unbound.Runtime.Stubs.Forget(k);
                 Object.DestroyImmediate(quad);
+                Object.DestroyImmediate(behindQuadGo);
                 Object.DestroyImmediate(wideGo);
                 Object.DestroyImmediate(lineGo);
+                Object.DestroyImmediate(nullMeshGo);
                 Object.DestroyImmediate(emptyMr);
                 Object.DestroyImmediate(farLight);
                 Object.DestroyImmediate(behindLight);
