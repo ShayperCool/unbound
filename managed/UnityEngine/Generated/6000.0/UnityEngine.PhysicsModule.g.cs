@@ -138,11 +138,6 @@ namespace UnityEngine
         [global::System.Obsolete("TargetAngularVelocity not in use for Unity 5 and assumed disabled.")] [global::Unbound.Stub] public global::UnityEngine.Vector3 targetAngularVelocity;
         [global::System.Obsolete("RotationDrive not in use for Unity 5 and assumed disabled.")] [global::Unbound.Stub] public global::UnityEngine.JointDrive rotationDrive;
     }
-    unsafe partial class Collider
-    {
-        [global::Unbound.Stub] public T GetGeometry<T>() where T : struct, global::UnityEngine.LowLevelPhysics.IGeometry { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Collider.GetGeometry"); return default; }
-        public global::UnityEngine.LowLevelPhysics.GeometryHolder GeometryHolder { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Collider.GeometryHolder"); return default; } }
-    }
     unsafe partial class Collision
     {
         [global::Unbound.Stub] internal Collision(in global::UnityEngine.ContactPairHeader header, in global::UnityEngine.ContactPair pair, bool flipped) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Collision.ctor"); }
@@ -279,49 +274,6 @@ namespace UnityEngine
 namespace UnityEngine.LowLevelPhysics
 {
     [global::Unbound.Stub]
-    public unsafe partial struct BoxGeometry : global::UnityEngine.LowLevelPhysics.IGeometry
-    {
-        [global::Unbound.Stub] public BoxGeometry(global::UnityEngine.Vector3 halfExtents) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.BoxGeometry.ctor"); }
-        public global::UnityEngine.Vector3 HalfExtents { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.BoxGeometry.HalfExtents"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.BoxGeometry.HalfExtents"); } }
-        public global::UnityEngine.LowLevelPhysics.GeometryType GeometryType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.BoxGeometry.GeometryType"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct CapsuleGeometry : global::UnityEngine.LowLevelPhysics.IGeometry
-    {
-        [global::Unbound.Stub] public CapsuleGeometry(float radius, float halfLength) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.CapsuleGeometry.ctor"); }
-        public float Radius { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.CapsuleGeometry.Radius"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.CapsuleGeometry.Radius"); } }
-        public float HalfLength { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.CapsuleGeometry.HalfLength"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.CapsuleGeometry.HalfLength"); } }
-        public global::UnityEngine.LowLevelPhysics.GeometryType GeometryType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.CapsuleGeometry.GeometryType"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct ConvexMeshGeometry : global::UnityEngine.LowLevelPhysics.IGeometry
-    {
-        public global::UnityEngine.Vector3 Scale { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ConvexMeshGeometry.Scale"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ConvexMeshGeometry.Scale"); } }
-        public global::UnityEngine.Quaternion ScaleAxisRotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ConvexMeshGeometry.ScaleAxisRotation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ConvexMeshGeometry.ScaleAxisRotation"); } }
-        public global::UnityEngine.LowLevelPhysics.GeometryType GeometryType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ConvexMeshGeometry.GeometryType"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct GeometryHolder
-    {
-        [global::Unbound.Stub] public T As<T>() where T : struct, global::UnityEngine.LowLevelPhysics.IGeometry { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.GeometryHolder.As"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.LowLevelPhysics.GeometryHolder Create<T>(T geometry) where T : struct, global::UnityEngine.LowLevelPhysics.IGeometry { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.GeometryHolder.Create"); return default; }
-        public global::UnityEngine.LowLevelPhysics.GeometryType Type { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.GeometryHolder.Type"); return default; } }
-    }
-    public enum GeometryType
-    {
-        Sphere = 0,
-        Capsule = 2,
-        Box = 3,
-        ConvexMesh = 4,
-        TriangleMesh = 5,
-        Terrain = 6,
-        Invalid = -1,
-    }
-    public unsafe partial interface IGeometry
-    {
-        global::UnityEngine.LowLevelPhysics.GeometryType GeometryType { get; }
-    }
-    [global::Unbound.Stub]
     public unsafe partial struct ImmediateContact
     {
         public global::UnityEngine.Vector3 Normal { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ImmediateContact.Normal"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ImmediateContact.Normal"); } }
@@ -338,24 +290,5 @@ namespace UnityEngine.LowLevelPhysics
     {
         public global::UnityEngine.Quaternion Rotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ImmediateTransform.Rotation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ImmediateTransform.Rotation"); } }
         public global::UnityEngine.Vector3 Position { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ImmediateTransform.Position"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.ImmediateTransform.Position"); } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct SphereGeometry : global::UnityEngine.LowLevelPhysics.IGeometry
-    {
-        [global::Unbound.Stub] public SphereGeometry(float radius) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.SphereGeometry.ctor"); }
-        public float Radius { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.SphereGeometry.Radius"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.SphereGeometry.Radius"); } }
-        public global::UnityEngine.LowLevelPhysics.GeometryType GeometryType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.SphereGeometry.GeometryType"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct TerrainGeometry : global::UnityEngine.LowLevelPhysics.IGeometry
-    {
-        public global::UnityEngine.LowLevelPhysics.GeometryType GeometryType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.TerrainGeometry.GeometryType"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct TriangleMeshGeometry : global::UnityEngine.LowLevelPhysics.IGeometry
-    {
-        public global::UnityEngine.Vector3 Scale { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.TriangleMeshGeometry.Scale"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.TriangleMeshGeometry.Scale"); } }
-        public global::UnityEngine.Quaternion ScaleAxisRotation { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.TriangleMeshGeometry.ScaleAxisRotation"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.TriangleMeshGeometry.ScaleAxisRotation"); } }
-        public global::UnityEngine.LowLevelPhysics.GeometryType GeometryType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.LowLevelPhysics.TriangleMeshGeometry.GeometryType"); return default; } }
     }
 }

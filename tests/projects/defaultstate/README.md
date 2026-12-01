@@ -1,5 +1,12 @@
 # Default state of implemented API types
 
+The low-level physics geometry slice (Q813) adds 22 rows and 7 inventory entries for the
+hand-written `UnityEngine.LowLevelPhysics` structs (`BoxGeometry`, `CapsuleGeometry`,
+`ConvexMeshGeometry`, `GeometryHolder`, `SphereGeometry`, `TerrainGeometry`,
+`TriangleMeshGeometry`), appended before the completion row from two independent Linux GPU
+Editor captures (`6000.0.71f1`) that agree byte for byte; every earlier row and inventory
+entry is unchanged, and the 6 queued `Collider.GeometryHolder` rows are retired.
+
 The asset-backed settings provider slice adds one inventory entry and one excluded
 @factory row for UnityEditor.AssetSettingsProvider, which has no public parameterless
 constructor. Two Unity 6000.0.71f1 macOS Editor captures agree on this row.

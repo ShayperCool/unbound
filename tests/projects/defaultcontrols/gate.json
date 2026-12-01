@@ -19,7 +19,11 @@
     "managed/UnityEngine/Graphics/RenderTexture.cs",
     "managed/UnityEngine/Graphics/Renderer.cs",
     "managed/UnityEngine/Graphics/Srp/",
+    "managed/UnityEngine/Physics/CharacterController.cs",
+    "managed/UnityEngine/Physics/Collider.cs",
+    "managed/UnityEngine/Physics/PhysicsGeometry.cs",
     "managed/UnityEngine/Physics2D/Physics2DWorld.cs",
+    "managed/UnityEngine/Terrain/Terrain.cs",
     "managed/UnityEngine/Tilemap/Tilemap.cs",
     "managed/UnityEngine/U2D/SpriteShapeRenderer.cs",
     "managed/UnityEngine/UI/Canvas.cs"
