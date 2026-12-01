@@ -217,12 +217,41 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
         var wRange = RunOnWorker(() => shaped.GetBlendShapeBufferRange(0));
         Record("worker.getRange", wRange != null ? wRange.GetType().Name + ": " + wRange.Message : "none");
 
+        // 7b. Small-delta sparsity threshold controls (-0.0f, 1e-7f..1e-4f, normal/tangent)
+        var small = MakeBaseMesh("SmallDeltaMesh");
+        small.AddBlendShapeFrame("NegZero", 100f, new[] { new Vector3(-0.0f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("E7", 100f, new[] { new Vector3(1e-7f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("E6", 100f, new[] { new Vector3(1e-6f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("E5", 100f, new[] { new Vector3(1e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("E5_11", 100f, new[] { new Vector3(1.1e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("E5_50", 100f, new[] { new Vector3(5e-5f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("E4", 100f, new[] { new Vector3(1e-4f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        small.AddBlendShapeFrame("NormE6", 100f, new Vector3[4], new[] { new Vector3(1e-6f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null);
+        small.AddBlendShapeFrame("NormE4", 100f, new Vector3[4], new[] { new Vector3(1e-4f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null);
+        small.AddBlendShapeFrame("TanE6", 100f, new Vector3[4], null, new[] { new Vector3(1e-6f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero });
+        small.AddBlendShapeFrame("TanE4", 100f, new Vector3[4], null, new[] { new Vector3(1e-4f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero });
+        using (var sb = small.GetBlendShapeBuffer(BlendShapeBufferLayout.PerShape))
+        {
+            Record("small.perShape.count", sb != null ? sb.count : -1);
+        }
+        for (int idx = 0; idx < 11; idx++)
+        {
+            var r = small.GetBlendShapeBufferRange(idx);
+            Record($"small.range.{idx}.val", $"{r.startIndex}..{r.endIndex}");
+        }
+        DestroyImmediate(small);
+
         // 8. PlayerSettings.legacyClampBlendShapeWeights
         bool origClamp = PlayerSettings.legacyClampBlendShapeWeights;
         Record("clamp.initial", origClamp);
         var smrGo = new GameObject("ClampTest");
         var smr = smrGo.AddComponent<SkinnedMeshRenderer>();
         smr.sharedMesh = shaped;
+        var clampEdge = MakeBaseMesh("ClampEdgeMesh");
+        clampEdge.AddBlendShapeFrame("NegOnly", -50f, new[] { new Vector3(2f, 0f, 0f), Vector3.zero, Vector3.zero, Vector3.zero }, null, null);
+        clampEdge.AddBlendShapeFrame("NegPos", -50f, new[] { Vector3.zero, new Vector3(-2f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
+        clampEdge.AddBlendShapeFrame("NegPos", 100f, new[] { Vector3.zero, new Vector3(4f, 0f, 0f), Vector3.zero, Vector3.zero }, null, null);
+        clampEdge.AddBlendShapeFrame("Sub100", 50f, new[] { Vector3.zero, Vector3.zero, new Vector3(2f, 0f, 0f), Vector3.zero }, null, null);
         try
         {
             foreach (bool clamp in new[] { false, true })
@@ -232,6 +261,7 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
                 yield return null;
                 string tag = clamp ? "clamp.on" : "clamp.off";
                 Record(tag + ".prop", PlayerSettings.legacyClampBlendShapeWeights);
+                smr.sharedMesh = shaped;
                 foreach (float w in new[] { -50f, 50f, 150f, 250f })
                 {
                     string ws = ((int)w).ToString(CultureInfo.InvariantCulture);
@@ -250,12 +280,31 @@ public sealed class BlendShapeBuffersProbe : MonoBehaviour
                     Record($"{tag}.w{ws}.v3y", bv[3].y);
                     DestroyImmediate(baked);
                 }
+
+                // Negative-frame-weight & sub-100 frame-weight clamping controls
+                string edgeTag = clamp ? "clampEdge.on" : "clampEdge.off";
+                smr.sharedMesh = clampEdge;
+                foreach (float w in new[] { -100f, -50f, -25f, 0f, 25f, 50f, 75f, 150f })
+                {
+                    string ws = ((int)w).ToString(CultureInfo.InvariantCulture);
+                    smr.SetBlendShapeWeight(0, w);
+                    smr.SetBlendShapeWeight(1, w);
+                    smr.SetBlendShapeWeight(2, w);
+                    var baked = new Mesh();
+                    smr.BakeMesh(baked);
+                    var bv = baked.vertices;
+                    Record($"{edgeTag}.w{ws}.v0x", bv[0].x);
+                    Record($"{edgeTag}.w{ws}.v1x", bv[1].x);
+                    Record($"{edgeTag}.w{ws}.v2x", bv[2].x);
+                    DestroyImmediate(baked);
+                }
             }
         }
         finally
         {
             PlayerSettings.legacyClampBlendShapeWeights = origClamp;
             DestroyImmediate(smrGo);
+            DestroyImmediate(clampEdge);
         }
 
         DestroyImmediate(empty);

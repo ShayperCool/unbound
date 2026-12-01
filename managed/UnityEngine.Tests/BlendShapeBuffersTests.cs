@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Unbound.Runtime;
 using UnityEditor;
@@ -135,6 +137,9 @@ namespace UnityEngine.Tests
                 BlendShapeBufferRange r0 = mesh.GetBlendShapeBufferRange(0);
                 Assert.Equal(0u, r0.startIndex);
                 Assert.Equal(0u, r0.endIndex);
+                BlendShapeBufferRange r1 = mesh.GetBlendShapeBufferRange(1);
+                Assert.Equal(1u, r1.startIndex);
+                Assert.Equal(1u, r1.endIndex);
                 Assert.Empty(capture.Lines);
 
                 BlendShapeBufferRange badNeg = mesh.GetBlendShapeBufferRange(-1);
@@ -192,6 +197,171 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(mesh);
                 foreach (var k in keys) Stubs.Forget(k);
                 Debug.unityLogger.logHandler = prevHandler;
+            }
+        }
+
+        [Fact]
+        public void MeshMutationsAndDestructionInvalidateAndReleaseBuffers()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+
+            // 1. Vertex-count resize via mesh.vertices invalidates PerVertex header table.
+            var mesh = MakeShapedMesh();
+            try
+            {
+                using var pvBefore = mesh.GetBlendShapeBuffer(BlendShapeBufferLayout.PerVertex);
+                ulong handleBefore = pvBefore.Handle;
+                Assert.Equal(3 + 1 + 2 * 10, pvBefore.count);
+
+                mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up, Vector3.forward };
+                using var pvAfterResize = mesh.GetBlendShapeBuffer(BlendShapeBufferLayout.PerVertex);
+                Assert.NotEqual(handleBefore, pvAfterResize.Handle);
+                Assert.Equal(4 + 1 + 2 * 10, pvAfterResize.count);
+
+                // 2. Vertex-count resize via SetVertexBufferParams invalidates PerVertex header table.
+                ulong handleBeforeParams = pvAfterResize.Handle;
+                mesh.SetVertexBufferParams(5, new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3));
+                using var pvAfterParams = mesh.GetBlendShapeBuffer(BlendShapeBufferLayout.PerVertex);
+                Assert.NotEqual(handleBeforeParams, pvAfterParams.Handle);
+                Assert.Equal(5 + 1 + 2 * 10, pvAfterParams.count);
+
+                // 3. Mesh.Clear invalidates blend shape buffers (old view stays valid until disposed).
+                var psBeforeClear = mesh.GetBlendShapeBuffer(BlendShapeBufferLayout.PerShape);
+                ulong psHandle = psBeforeClear.Handle;
+                mesh.Clear();
+                Assert.True(psBeforeClear.IsValid());
+                Assert.Throws<ArgumentException>(() => mesh.GetBlendShapeBuffer(BlendShapeBufferLayout.PerShape));
+                psBeforeClear.Dispose();
+                Assert.Null(GpuBufferStorage.Find(psHandle));
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+            }
+
+            // 4. DestroyImmediate releases storage once no views remain.
+            var doomed = MakeShapedMesh();
+            var view = doomed.GetBlendShapeBuffer(BlendShapeBufferLayout.PerShape);
+            ulong doomedHandle = view.Handle;
+            Assert.NotNull(GpuBufferStorage.Find(doomedHandle));
+            view.Dispose();
+            Assert.NotNull(GpuBufferStorage.Find(doomedHandle)); // Mesh still owns storage
+            Object.DestroyImmediate(doomed);
+            Assert.Null(GpuBufferStorage.Find(doomedHandle));
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static GraphicsBuffer BufferWithoutRetainingMesh(out WeakReference<Mesh> owner)
+        {
+            var mesh = MakeShapedMesh();
+            owner = new WeakReference<Mesh>(mesh);
+            return mesh.GetBlendShapeBuffer(BlendShapeBufferLayout.PerShape);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void CollectedMeshReleasesBlendShapeStorageWhenLastViewIsDisposed(bool disposeFirst)
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+            using var view = BufferWithoutRetainingMesh(out var owner);
+            ulong handle = view.Handle;
+            if (disposeFirst) view.Dispose();
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            MainThreadContext.Instance.RunPending();
+            Assert.False(owner.TryGetTarget(out _));
+
+            if (!disposeFirst)
+            {
+                Assert.True(view.IsValid());
+                Assert.NotNull(GpuBufferStorage.Find(handle));
+                view.Dispose();
+            }
+            Assert.Null(GpuBufferStorage.Find(handle));
+        }
+
+        static string RepoRoot()
+        {
+            var dir = Directory.GetCurrentDirectory();
+            while (!Directory.Exists(Path.Combine(dir, "tests", "projects"))) dir = Path.GetDirectoryName(dir);
+            return dir;
+        }
+
+        [Fact]
+        public void LegacyClampBlendShapeWeightsPersistenceAndInvalidation()
+        {
+            var project = Path.Combine(Path.GetTempPath(), "unbound-clamp-weights-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(project, "ProjectSettings"));
+            var settings = Path.Combine(project, "ProjectSettings", "ProjectSettings.asset");
+            var sourceText = File.ReadAllText(Path.Combine(RepoRoot(), "tests", "projects", "playersettingsvalues", "ProjectSettings", "ProjectSettings.asset"));
+            if (sourceText.Contains("  legacyClampBlendShapeWeights:"))
+                sourceText = sourceText.Replace("  legacyClampBlendShapeWeights: 0\n", "  legacyClampBlendShapeWeights: 1\n");
+            else
+                sourceText += "  legacyClampBlendShapeWeights: 1\n";
+            File.WriteAllText(settings, sourceText);
+
+            var beforeProject = ProjectInfo.ProjectPath;
+            bool playing = EditorSession.IsPlaying;
+            ProjectInfo.ProjectPath = project;
+            EditorSession.IsPlaying = false;
+            SettingsAssets.Reset();
+            try
+            {
+                using var release = TestRelease.Pin(TestRelease.Measured);
+                using var engine = MainThreadCheck.Engine();
+
+                // 1. Initial read picks up legacyClampBlendShapeWeights: 1 without creating a PlayerSettings Object.
+                int psCountBefore = Object.FindObjectsByType<PlayerSettings>(FindObjectsInactive.Include, FindObjectsSortMode.None).Length;
+                Assert.True(PlayerSettings.LegacyClampBlendShapeWeightsFast);
+                Assert.Equal(psCountBefore, Object.FindObjectsByType<PlayerSettings>(FindObjectsInactive.Include, FindObjectsSortMode.None).Length);
+
+                // 2. Edit-mode setter persists via SaveAssets.
+                PlayerSettings.legacyClampBlendShapeWeights = false;
+                Assert.False(PlayerSettings.LegacyClampBlendShapeWeightsFast);
+                AssetDatabase.SaveAssets();
+                Assert.Contains("legacyClampBlendShapeWeights: 0", File.ReadAllText(settings));
+
+                // 3. Direct SettingsAssets.Edit invalidates cache.
+                SettingsAssets.Edit("ProjectSettings", b => b.Set("legacyClampBlendShapeWeights", YText.Scalar("1")));
+                Assert.True(PlayerSettings.LegacyClampBlendShapeWeightsFast);
+
+                // 4. SerializedObject.ApplyModifiedProperties invalidates cache (via SettingsAssets.ApplyPlayer).
+                var psObj = AssetDatabase.LoadMainAssetAtPath("ProjectSettings/ProjectSettings.asset");
+                Assert.NotNull(psObj);
+                var so = new SerializedObject(psObj);
+                var prop = so.FindProperty("legacyClampBlendShapeWeights");
+                Assert.NotNull(prop);
+                prop.boolValue = false;
+                so.ApplyModifiedProperties();
+                Assert.False(PlayerSettings.LegacyClampBlendShapeWeightsFast);
+                AssetDatabase.SaveAssets();
+                Assert.Contains("legacyClampBlendShapeWeights: 0", File.ReadAllText(settings));
+
+                // 5. Play-mode change does not persist and RevertPlayModeEdits restores the pre-Play value & invalidates cache.
+                EditorSession.IsPlaying = true;
+                PlayerSettings.legacyClampBlendShapeWeights = true;
+                Assert.True(PlayerSettings.LegacyClampBlendShapeWeightsFast);
+                AssetDatabase.SaveAssets();
+                Assert.Contains("legacyClampBlendShapeWeights: 0", File.ReadAllText(settings));
+                SettingsAssets.RevertPlayModeEdits();
+                EditorSession.IsPlaying = false;
+                Assert.False(PlayerSettings.LegacyClampBlendShapeWeightsFast);
+
+                // 6. SettingsAssets.Reset invalidates cache and reloads from disk.
+                File.WriteAllText(settings, File.ReadAllText(settings).Replace("legacyClampBlendShapeWeights: 0", "legacyClampBlendShapeWeights: 1"));
+                SettingsAssets.Reset();
+                Assert.True(PlayerSettings.LegacyClampBlendShapeWeightsFast);
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = beforeProject;
+                EditorSession.IsPlaying = playing;
+                SettingsAssets.Reset();
+                Directory.Delete(project, true);
             }
         }
     }

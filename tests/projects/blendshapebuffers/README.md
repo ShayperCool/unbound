@@ -15,16 +15,17 @@ Measures `Mesh.GetBlendShapeBuffer(BlendShapeBufferLayout)`, `Mesh.GetBlendShape
 - Buffer layouts (`PerShape`, default overload, and `PerVertex`): compares buffer validity, element
   count, stride, `GraphicsBuffer.Target` flags, shared native buffer pointer across views, distinct
   managed wrappers, independent disposal, raw `uint[]` GPU readback words across sparse, multi-frame,
-  normal-only, tangent-only, and zero-delta shapes, plus non-readable (`UploadMeshData(true)`) meshes,
-  mutations (`AddBlendShapeFrame`, `ClearBlendShapes`), invalid layout enum values, empty/all-zero
-  meshes, and worker-thread exceptions.
+  normal-only, tangent-only, and zero-delta shapes, small-delta sparsity threshold controls (`-0.0`,
+  `1e-7`, `1e-6`, `1e-5`, `1.1e-5`, `5e-5`, `1e-4`, plus normal/tangent deltas), non-readable
+  (`UploadMeshData(true)`) meshes, mutations (`AddBlendShapeFrame`, `ClearBlendShapes`), invalid
+  layout enum values, empty/all-zero meshes, and worker-thread exceptions.
 - `GetBlendShapeBufferRange`: compares `startIndex`, `endIndex`, and out-of-range error logs across
   empty, zero-delta, single-frame, and multi-frame meshes.
 - `PlayerSettings.legacyClampBlendShapeWeights`: compares `GetBlendShapeWeight` and baked vertices
   at `-50`, `50`, `150`, and `250` across a `100`-weight shape, a two-frame (`25`/`100`) shape, and
-  an `Over100` (`200`-weight) shape with clamping off vs on (control: clamping changes baked
-  vertices at `-50` and above full frame weight while keeping `w=150` on the `200`-weight shape at
-  normalized scale `0.75` and clamping `w=250` to `1.0`).
+  an `Over100` (`200`-weight) shape with clamping off vs on, plus edge controls (`clampEdge.*`)
+  covering a negative-only frame (`-50`), mixed negative/positive frames (`-50`/`100`), and a
+  sub-100 frame (`50`) across `-100..150`.
 
 ## Usage
 
