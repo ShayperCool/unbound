@@ -894,10 +894,13 @@ namespace Unbound.Runtime
         internal void Restore(Object target)
         {
             Unbound.Runtime.PrefabRecords.Drop(target);
-            foreach (var (field, value) in m_Native)
+            using (UnityEditor.EditorUtility.SuppressSetterDirtyScope.Begin())
             {
-                try { field.Set(target, SerializedTree.CopyLeaf(value, field.Shape)); }
-                catch (Exception e) { Debug.LogException(e); }
+                foreach (var (field, value) in m_Native)
+                {
+                    try { field.Set(target, SerializedTree.CopyLeaf(value, field.Shape)); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
             }
             if (m_Json != null) JsonUtility.FromJsonOverwrite(m_Json, target);
             if (m_Material != null && target is Material mat) mat.RestoreUndoSnapshot(m_Material);
