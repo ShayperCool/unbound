@@ -302,6 +302,7 @@ namespace Unbound.Runtime
 
             var keptGos = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
             var duplicateClones = new List<GameObject>();
+            var newNonWritable = new HashSet<Component>(ReferenceEqualityComparer.Instance);
             var reorderedParents = new List<(GameObject Go, GameObject SourceGo)>();
             var reorderedSeen = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
             void MarkReordered(GameObject go, GameObject sourceGo)
@@ -337,6 +338,8 @@ namespace Unbound.Runtime
                     data.ConflictDroppedSources?.Remove((go, fileId));
                     IdentityLists.Remove(go.m_Components, made);
                     go.m_Components.Insert(Math.Min(i, go.m_Components.Count), made);
+                    if (made is not MonoBehaviour && !SceneFiles.Writable(made.GetType()))
+                        newNonWritable.Add(made);
                 }
                 foreach (var c in go.m_Components.ToArray())
                     if (c != null && !c.m_Destroyed && !(c is Transform) && PrefabLinks.Of(c)?.Instance == data && PrefabLinks.Source(c) == null)
@@ -376,6 +379,11 @@ namespace Unbound.Runtime
                                 else
                                     existingBySource[srcDesc] = clonedDesc;
                             }
+                        foreach (var pair in map)
+                            if (pair.Value is Component clonedComp && !clonedComp.m_Destroyed
+                                && clonedComp is not Transform && clonedComp is not MonoBehaviour
+                                && !SceneFiles.Writable(clonedComp.GetType()))
+                                newNonWritable.Add(clonedComp);
                     });
                     clone.transform.SetSiblingIndex(i);
                     MarkReordered(go, sourceGo);
@@ -425,7 +433,7 @@ namespace Unbound.Runtime
                     }
                     next++;
                 }
-                if (changed)
+                if (changed && !go.m_IsPrefabAsset)
                 {
                     Messaging.SendFast(go, "OnTransformChildrenChanged");
                     go.transform.OnHierarchyChanged();
@@ -473,6 +481,9 @@ namespace Unbound.Runtime
                         else values.Add((path, value));
                     }
                 }
+                if (o is Component clonedComp && source is Component sourceComp
+                    && newNonWritable.Contains(clonedComp))
+                    clonedComp.CopyFrom(sourceComp, ToInstance);
                 PrefabValues.Write(o, values, refs);
                 if (snapshot.Unmatched.TryGetValue(o, out var unmatched))
                     foreach (var (path, value, reference) in unmatched) SerializedValues.TrySet(o, path, value, reference);
