@@ -742,6 +742,12 @@ namespace Unbound.Runtime
         internal const string AddTagFamily = "6000.0";
         internal static bool AddTagMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>EditorUtility dialog opt-out &amp; DisplayDialogComplex validation,
+        /// InternalEditorUtility.IsMobilePlatform, and InternalEditorUtility.RemoveTag
+        /// measured on Unity 6000.0.71f1 by tests/projects/editordialogstags.</summary>
+        internal const string EditorDialogsTagsFamily = "6000.0";
+        internal static bool EditorDialogsTagsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Play-mode edits to TagManager are discarded on returning to Edit mode.
         /// Measured with tag additions and layer edits on Unity 6000.0.71f1.</summary>
         internal static bool TagManagerPlayStateMeasured => Family == ReleaseFamily.Unity6000_0;

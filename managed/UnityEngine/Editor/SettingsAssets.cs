@@ -668,6 +668,8 @@ namespace Unbound.Runtime
                     File.WriteAllText(f.FilePath, UnityYamlText.Write(documents));
                     UnityEditor.ProjectImports.Wrote(f.FilePath);
                     if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
+                    if (f.Name == "TagManager" && Compat.EditorDialogsTagsMeasured)
+                        TagManager.RestoreBuiltinTags();
                     f.Dirty = false;
                     if (f.Object != null) EditorUtility.ClearDirty(f.Object);
                 }
