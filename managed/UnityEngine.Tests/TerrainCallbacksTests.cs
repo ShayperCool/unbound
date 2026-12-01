@@ -171,6 +171,48 @@ namespace UnityEngine.Tests
                     Assert.Equal(new[] { "H:T_A:0,0,1,1:1" }, events);
                     events.Clear();
 
+                    // Re-entrant immediate SetHeights/SetHoles inside a delayed callback must run synched=true
+                    // and bump m_LodVersion without being polluted by the outer delayed call.
+                    bool reenteredHeight = false;
+                    TerrainCallbacks.HeightmapChangedCallback onReentrantHeight = (t, r, s) =>
+                    {
+                        if (!s && !reenteredHeight)
+                        {
+                            reenteredHeight = true;
+                            int lodInner = td.m_LodVersion;
+                            td.SetHeights(1, 1, new float[,] { { 0.5f } });
+                            Assert.Equal(lodInner + 1, td.m_LodVersion);
+                        }
+                    };
+                    TerrainCallbacks.heightmapChanged += onReentrantHeight;
+                    try { td.SetHeightsDelayLOD(20, 20, new float[,] { { 0.9f } }); }
+                    finally { TerrainCallbacks.heightmapChanged -= onReentrantHeight; }
+                    Assert.Equal(new[] { "H:T_A:20,20,1,1:0", "H:T_A:1,1,1,1:1" }, events);
+                    events.Clear();
+                    td.SyncHeightmap();
+                    Assert.Equal(new[] { "H:T_A:16,16,17,17:1" }, events);
+                    events.Clear();
+
+                    bool reenteredHoles = false;
+                    TerrainCallbacks.TextureChangedCallback onReentrantHoles = (t, name, r, s) =>
+                    {
+                        if (!s && !reenteredHoles && name == TerrainData.HolesTextureName)
+                        {
+                            reenteredHoles = true;
+                            int lodInner = td.m_LodVersion;
+                            td.SetHoles(1, 1, new bool[,] { { false } });
+                            Assert.Equal(lodInner + 1, td.m_LodVersion);
+                        }
+                    };
+                    TerrainCallbacks.textureChanged += onReentrantHoles;
+                    try { td.SetHolesDelayLOD(20, 20, new bool[,] { { false } }); }
+                    finally { TerrainCallbacks.textureChanged -= onReentrantHoles; }
+                    Assert.Equal(new[] { "T:T_A:holes:20,20,1,1:0", "T:T_A:holes:1,1,1,1:1" }, events);
+                    events.Clear();
+                    td.SyncTexture(TerrainData.HolesTextureName);
+                    Assert.Equal(new[] { "T:T_A:holes:16,16,16,16:1" }, events);
+                    events.Clear();
+
                     TerrainCallbacks.heightmapChanged -= onHeight;
                     TerrainCallbacks.textureChanged -= onTex;
                 }
@@ -186,10 +228,12 @@ namespace UnityEngine.Tests
                     Assert.Contains(capture.Lines, l => l.Contains("UnityEngine.TerrainCallbacks.textureChanged"));
 
                     int lodBefore = td.m_LodVersion;
-                    td.DirtyHeightmapRegion(new RectInt(0, 0, 2, 2), TerrainHeightmapSyncControl.HeightOnly);
+                    td.DirtyHeightmapRegion(new RectInt(0, 0, 2, 2), TerrainHeightmapSyncControl.None);
                     Assert.Equal(lodBefore + 1, td.m_LodVersion);
-                    td.SetHolesDelayLOD(0, 0, new bool[2, 2]);
+                    td.DirtyHeightmapRegion(new RectInt(0, 0, 2, 2), TerrainHeightmapSyncControl.HeightOnly);
                     Assert.Equal(lodBefore + 2, td.m_LodVersion);
+                    td.SetHolesDelayLOD(0, 0, new bool[2, 2]);
+                    Assert.Equal(lodBefore + 3, td.m_LodVersion);
                     td.SetHeights(0, 0, new float[2, 2]);
                     td.SetAlphamaps(0, 0, new float[2, 2, 2]);
                     td.DirtyTextureRegion("nope", new RectInt(0, 0, 1, 1), false);

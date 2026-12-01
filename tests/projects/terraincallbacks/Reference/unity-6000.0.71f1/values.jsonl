@@ -21,6 +21,7 @@
 {"k":"single.syncExactPatch0","v":"H:T_Single:0,0,33,33:1"}
 {"k":"single.delayXMax16","v":"H:T_Single:14,14,2,2:0"}
 {"k":"single.syncXMax16","v":"H:T_Single:0,0,33,33:1"}
+{"k":"single.syncXMin17","v":"H:T_Single:17,20,1,1:0|H:T_Single:0,16,33,17:1"}
 {"k":"single.mixedDelayThenImmediateHeight","v":"H:T_Single:20,20,2,2:0|H:T_Single:1,1,2,2:1"}
 {"k":"single.syncAfterMixedHeight","v":"H:T_Single:16,16,17,17:1"}
 {"k":"single.mixedDirtyNoneThenHeightAndLod","v":"H:T_Single:20,20,2,2:0|H:T_Single:1,1,2,2:1"}
@@ -45,6 +46,7 @@
 {"k":"single.syncHolesPatch11","v":"T:T_Single:holes:16,16,16,16:1"}
 {"k":"single.syncHolesFarEdge","v":"T:T_Single:holes:63,63,1,1:0|T:T_Single:holes:48,48,16,16:1"}
 {"k":"single.syncHolesBorder16","v":"T:T_Single:holes:16,16,1,1:0|T:T_Single:holes:16,16,16,16:1"}
+{"k":"single.syncHolesXMax16","v":"T:T_Single:holes:14,14,2,2:0|T:T_Single:holes:0,0,16,16:1"}
 {"k":"single.syncHolesDisjoint64","v":"T:T_Single:holes:2,2,2,2:0|T:T_Single:holes:50,50,2,2:0|T:T_Single:holes:0,0,64,64:1"}
 {"k":"single.mixedDelayThenImmediateHoles","v":"T:T_Single:holes:20,20,2,2:0|T:T_Single:holes:1,1,2,2:1"}
 {"k":"single.syncAfterMixedHoles","v":"T:T_Single:holes:16,16,16,16:1"}
