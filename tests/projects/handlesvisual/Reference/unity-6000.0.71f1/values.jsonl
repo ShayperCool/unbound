@@ -39,6 +39,12 @@
 {"k":"vertex.explicitList","v":true}
 {"k":"vertex.explicitListX","v":2.25}
 {"k":"vertex.emptyList","v":false}
+{"k":"vertex.farMiss","v":true}
+{"k":"vertex.farMissGo","v":"FrontCube"}
+{"k":"pick.rectFarClipped","v":false}
+{"k":"pick.rectDiagonalMiss","v":false}
+{"k":"aa.tintedMultiColorHasGreen","v":true}
+{"k":"aa.tintedMultiColorHasRed","v":true}
 {"k":"pick.nullCam","v":"NullReferenceException"}
 {"k":"pick.rectNullCam","v":"NullReferenceException"}
 {"k":"vertex.nullCam","v":"NullReferenceException"}
