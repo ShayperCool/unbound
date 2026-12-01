@@ -261,7 +261,7 @@ namespace UnityEditor.AssetImporters
         public virtual void OnEnable()
         {
             // An editor made without targets has no list of them to walk (the Editor's fails so too).
-            if (targets.Length == 0) throw new NullReferenceException(NoObject);
+            if (targets == null || targets.Length == 0) throw new NullReferenceException(NoObject);
             if (extraDataType == null)
             {
                 m_ExtraDataTargets = null;

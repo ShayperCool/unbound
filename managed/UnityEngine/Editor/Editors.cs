@@ -16,7 +16,7 @@ namespace UnityEditor
     /// </summary>
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class Editor : ScriptableObject
     {
-        internal Object[] m_Targets = Array.Empty<Object>();
+        internal Object[] m_Targets;
         internal Object m_Context;
         internal SerializedObject m_SerializedObject;
         bool m_FirstInspectedEditor;
@@ -49,12 +49,8 @@ namespace UnityEditor
 
         public Object target
         {
-            get => m_Targets.Length > 0 ? m_Targets[referenceTargetIndex] : null;
-            set
-            {
-                m_Targets = new[] { value };
-                m_SerializedObject = null;
-            }
+            get => m_Targets[referenceTargetIndex];
+            set => throw new InvalidOperationException("You can't set the target on an editor.");
         }
 
         public Object[] targets
@@ -73,9 +69,42 @@ namespace UnityEditor
             {
                 if (!m_AllowMultiObjectAccess)
                     Debug.LogError("The serializedObject should not be used inside OnSceneGUI or OnPreviewGUI. Use the target property directly instead.");
-                // Made from `targets`: the first read inside such a preview logs that error too.
-                return m_SerializedObject ??= m_Targets.Length > 0 && m_Targets.All(t => t != null) ? new SerializedObject(targets, m_Context) : null;
+                if (m_SerializedObject == null)
+                {
+                    // Reading `targets` preserves the multi-object access error on the first read
+                    // inside OnSceneGUI/OnPreviewGUI (Unity 6000.0 Editor.cs CreateSerializedObject).
+                    _ = targets;
+                }
+                return GetSerializedObjectInternal();
             }
+        }
+
+        internal virtual void PostSerializedObjectCreation() { }
+
+        /// <summary>The serialized object of the targets, made without the preview-time errors of
+        /// <see cref="serializedObject"/>.</summary>
+        internal virtual SerializedObject GetSerializedObjectInternal()
+        {
+            if (m_SerializedObject == null)
+            {
+                var t = m_Targets;
+                if (t == null || t.Length == 0)
+                    m_SerializedObject = SerializedObject.CreateEmpty(m_Context);
+                else if (Array.TrueForAll(t, o => o != null))
+                    m_SerializedObject = new SerializedObject(t, m_Context);
+                else
+                    return null;
+                try
+                {
+                    PostSerializedObjectCreation();
+                }
+                catch
+                {
+                    m_SerializedObject = null;
+                    throw;
+                }
+            }
+            return m_SerializedObject;
         }
 
         public bool hasUnsavedChanges { get; protected set; }
@@ -91,7 +120,7 @@ namespace UnityEditor
 
         public void Initialize(Object[] targets)
         {
-            m_Targets = targets ?? Array.Empty<Object>();
+            m_Targets = targets;
             m_SerializedObject = null;
         }
 
@@ -121,7 +150,7 @@ namespace UnityEditor
         /// <summary>Keeps the previous editor when it inspects the same objects with the same class.</summary>
         public static void CreateCachedEditorWithContext(Object[] targetObjects, Object context, Type editorType, ref Editor previousEditor)
         {
-            if (previousEditor != null && previousEditor.m_Targets.SequenceEqual(targetObjects) && previousEditor.m_Context == context
+            if (previousEditor != null && previousEditor.m_Targets != null && previousEditor.m_Targets.SequenceEqual(targetObjects) && previousEditor.m_Context == context
                 && (editorType == null || previousEditor.GetType() == editorType))
                 return;
             if (previousEditor != null) DestroyImmediate(previousEditor);
@@ -149,7 +178,7 @@ namespace UnityEditor
         {
             EditorGUI.RequireGUI();
             var so = serializedObject;
-            if (so == null) return false;
+            if (so == null || !so.isValid) return false;
             EditorGUI.BeginChangeCheck();
             so.UpdateIfRequiredOrScript();
             var it = so.GetIterator();
