@@ -1349,8 +1349,10 @@ namespace Unbound.Runtime
             data.Parameters = parameters;
             data.CanvasCopies = TakeCanvasCopies(camera);
             uint mask = parameters.cullingMask;
-            // As in the built-in pipeline's culling (not measured in a scriptable pipeline).
+            // Measured on Unity 6000.0.71f1 (tests/projects/terrainautoconnect srp.*): SRP triggers
+            // Terrain.ConnectTiles() during ScriptableRenderContext.Cull (before culling callbacks).
             if (Compat.TerrainAutoConnectMeasured && (camera == null || !camera.m_EnvironmentCapture)) Terrain.ConnectTiles();
+            // As in the built-in pipeline's culling (not measured in a scriptable pipeline).
             CullingGroup.EvaluateForCamera(camera);
             Renderer.SendWillRenderObject(camera != null ? camera.projectionMatrix * camera.worldToCameraMatrix : Matrix4x4.zero, (int)mask);
             Transform.SyncJobs();

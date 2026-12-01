@@ -1586,6 +1586,7 @@ namespace Unbound.Runtime
 
         static CameraContext CullCameraCore(Camera camera)
         {
+            if (Compat.TerrainAutoConnectMeasured && !camera.m_EnvironmentCapture) Terrain.ConnectTiles();
             CullingGroup.EvaluateForCamera(camera);
             var context = ContextOf(camera);
             SpriteMasking.Begin(camera, context);
@@ -1648,7 +1649,6 @@ namespace Unbound.Runtime
                     if (Compat.CameraSetupCurrentMeasured) Camera.Internal_SetCurrent(camera);
                 }
                 var context = CullCamera(camera);
-                if (Compat.TerrainAutoConnectMeasured && messages) Terrain.ConnectTiles();
                 s_Items.Clear();
                 int mask = camera.cullingMask;
                 var culling = Culler.ForCamera(camera, context.Position, context.Forward);

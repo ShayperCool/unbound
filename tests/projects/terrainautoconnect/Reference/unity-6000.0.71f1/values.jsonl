@@ -66,4 +66,16 @@
 {"k":"life.destroyAfterYield","v":"-,-,-,-"}
 {"k":"explicit.before","v":"-,-,-,-|-,-,-,-"}
 {"k":"explicit.after","v":"-,-,ExplicitB,-|ExplicitA,-,-,-"}
+{"k":"dirtySetNeighbors.immediate","v":"DirtyManual,-,-,-;-,-,-,-"}
+{"k":"dirtySetNeighbors.afterRender","v":"-,-,DirtyEast,-;DirtyWest,-,-,-"}
+{"k":"cbOrder.onPreCull","v":"-,-,-,-|-,-,-,-"}
+{"k":"cbOrder.onWillRender","v":"-,-,CbEast,-|CbWest,-,-,-"}
+{"k":"cbOrder.onPreRender","v":"-,-,CbEast,-|CbWest,-,-,-"}
+{"k":"cbOrder.afterRender","v":"-,-,CbEast,-|CbWest,-,-,-"}
+{"k":"srp.beforeCull","v":"-,-,-,-|-,-,-,-"}
+{"k":"srp.afterCull","v":"-,-,SrpEast,-|SrpWest,-,-,-"}
+{"k":"srp.afterSubmit","v":"-,-,SrpEast,-|SrpWest,-,-,-"}
+{"k":"srp.afterRender","v":"-,-,SrpEast,-|SrpWest,-,-,-"}
+{"k":"srp.noCullInRender","v":"-,-,-,-|-,-,-,-"}
+{"k":"srp.noCullAfterRender","v":"-,-,-,-|-,-,-,-"}
 {"k":"complete","v":true}

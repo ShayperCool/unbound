@@ -352,10 +352,12 @@ namespace UnityEngine.Tests
             var east = tiles.Add("East", 3f * k_Size, 0f, group: 81);
             var stranger = tiles.Add("Stranger", -k_Size, 0f, group: 82);
             Terrain.SetConnectivityDirty();
+            Terrain.ConnectTiles();
             Assert.Null(west.rightNeighbor);
 
-            // Unbound's choice (unmeasured): moving a tile does not mark the connectivity dirty.
+            // Measured on Unity 6000.0.71f1 (tests/projects/terrainautoconnect): moving a tile does not mark connectivity dirty.
             east.transform.position = new Vector3(k_Size, 0f, 0f);
+            Terrain.ConnectTiles();
             Assert.Null(west.rightNeighbor);
 
             // Documented: AutoConnect connects neighbouring terrains, grouped by grouping ID.
@@ -365,7 +367,7 @@ namespace UnityEngine.Tests
             Assert.Null(west.leftNeighbor);
             Assert.Null(stranger.rightNeighbor);
 
-            // Unbound's choice (unmeasured): AutoConnect reassigns links set by hand.
+            // Measured on Unity 6000.0.71f1 (tests/projects/terrainautoconnect): AutoConnect reassigns links set by hand on allowAutoConnect tiles.
             west.SetNeighbors(null, null, null, null);
             Assert.Null(west.rightNeighbor);
             TerrainUtility.AutoConnect();

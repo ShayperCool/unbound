@@ -193,12 +193,26 @@ namespace UnityEngine.Tests
             var east = tiles.Add("East", k_Size, 0f);
             var manual = tiles.Add("Manual", 0f, 5f * k_Size, autoConnect: false);
 
-            // Reading neighbor getters does not trigger ConnectTiles eagerly on 6000.0.
+            // Reading neighbor getters or calling SetNeighbors while dirty does not trigger
+            // ConnectTiles eagerly on 6000.0; the next Cull/ConnectTiles pass overwrites auto-connect links.
             AssertLinks(west, null, null, null, null);
             Terrain.SetConnectivityDirty();
-            AssertLinks(west, null, null, null, null);
+            west.SetNeighbors(manual, null, null, null);
+            Assert.Same(manual, west.leftNeighbor);
+            Assert.Null(east.leftNeighbor);
 
-            Terrain.ConnectTiles();
+            // Triggering SRP Culling.Cull runs ConnectTiles() on 6000.0 (measured: terrainautoconnect srp.*).
+            var camGo = new GameObject("CullCam");
+            var cam = camGo.AddComponent<Camera>();
+            try
+            {
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var cullPtr = Unbound.Runtime.Culling.Cull(ref cullParams);
+                Unbound.Runtime.Culling.EndFrame();
+                Assert.NotEqual(IntPtr.Zero, cullPtr);
+            }
+            finally { Object.DestroyImmediate(camGo); }
+            Assert.Null(west.leftNeighbor);
             Assert.Same(east, west.rightNeighbor);
             Assert.Same(west, east.leftNeighbor);
 
@@ -209,10 +223,12 @@ namespace UnityEngine.Tests
             Terrain.ConnectTiles();
             Assert.Same(manual, west.leftNeighbor);
 
-            // Changing allowAutoConnect marks connectivity dirty; opted-out tile retains its prior link.
+            // Changing allowAutoConnect marks connectivity dirty; opted-out tile retains its prior link
+            // while west's manual link is cleared because west still allows auto-connect.
             east.allowAutoConnect = false;
             Assert.Same(manual, west.leftNeighbor);
             Terrain.ConnectTiles();
+            Assert.Null(west.leftNeighbor);
             Assert.Null(west.rightNeighbor);
             Assert.Same(west, east.leftNeighbor);
 
@@ -299,13 +315,13 @@ namespace UnityEngine.Tests
             var first = tiles.Add("First", k_Size, 0f);
             var second = tiles.Add("Second", k_Size, 0f);
             var below = tiles.Add("Below", 0f, -k_Size);
-            Reconnect();
             var logger = Debug.unityLogger;
             var handler = logger.logHandler;
             var capture = new WarningCapture(handler);
             logger.logHandler = capture;
             try
             {
+                Reconnect();
                 Assert.Same(below, origin.bottomNeighbor);
                 Assert.Same(first, origin.rightNeighbor);
                 Assert.Null(second.leftNeighbor);
