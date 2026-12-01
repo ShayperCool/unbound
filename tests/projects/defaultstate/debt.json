@@ -275,32 +275,6 @@
       }
     },
     {
-      "key": "UnityEditor.GameView/Property/UnityEditor.GameView/forceLowResolutionAspectRatios",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "true"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
-      }
-    },
-    {
-      "key": "UnityEditor.GameView/Property/UnityEditor.GameView/lowResolutionForAspectRatios",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "true"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
-      }
-    },
-    {
       "key": "UnityEditor.InspectorWindow/Property/UnityEditor.EditorWindow/dataModeController",
       "module": "UnityEditor.CoreModule",
       "reason": "Editor UI lifecycle follow-up: the static Play-mode query/callback APIs are supported, but inspector tracking, title/icon initialization, overlays, data-mode controllers and visual roots are not modeled. Preserve both exact rows until that coherent UI implementation is available.",
@@ -587,19 +561,6 @@
       }
     },
     {
-      "key": "UnityEditor.SceneView/Field/UnityEditor.SceneView/m_SceneLighting",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "true"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
-      }
-    },
-    {
       "key": "UnityEditor.SceneView/Property/UnityEditor.EditorWindow/dataModeController",
       "module": "UnityEditor.CoreModule",
       "reason": "Base window constructor values and pre-Awake flags now match independent controls; owned UI trees, data-mode controllers and overlay lifecycle remain a separate implementation gap. Scalar substitutions cannot reconstruct those contexts.",
@@ -652,32 +613,6 @@
       }
     },
     {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/cameraDistance",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "20"
-      },
-      "actual": {
-        "status": "value",
-        "value": "0"
-      }
-    },
-    {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/cameraMode",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.SceneView+CameraMode{drawMode=enum:0;name=string:Shaded;section=string:Shading Mode}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEditor.SceneView+CameraMode{drawMode=enum:0;name=null;section=null}"
-      }
-    },
-    {
       "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/cameraSettings",
       "module": "UnityEditor.CoreModule",
       "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
@@ -688,97 +623,6 @@
       "actual": {
         "status": "value",
         "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/cameraViewport",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.Rect{bottom=NaN;center=UnityEngine.Vector2{x=NaN;y=NaN};height=NaN;left=0;max=UnityEngine.Vector2{x=NaN;y=NaN};min=UnityEngine.Vector2{x=0;y=0};position=UnityEngine.Vector2{x=0;y=0};right=NaN;size=UnityEngine.Vector2{x=NaN;y=NaN};top=0;width=NaN;x=0;xMax=NaN;xMin=0;y=0;yMax=NaN;yMin=0}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.Rect{bottom=0;center=UnityEngine.Vector2{x=0;y=0};height=0;left=0;max=UnityEngine.Vector2{x=0;y=0};min=UnityEngine.Vector2{x=0;y=0};position=UnityEngine.Vector2{x=0;y=0};right=0;size=UnityEngine.Vector2{x=0;y=0};top=0;width=0;x=0;xMax=0;xMin=0;y=0;yMax=0;yMin=0}"
-      }
-    },
-    {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/drawGizmos",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "true"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
-      }
-    },
-    {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/rotation",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.Quaternion{x=-0.0871722922;y=0.899590552;z=-0.210452542;w=-0.372622609}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.Quaternion{x=0;y=0;z=0;w=0}"
-      }
-    },
-    {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/sceneLighting",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "true"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
-      }
-    },
-    {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/sceneViewState",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEditor.SceneView+SceneViewState{showFlares=true;showFog=true;showImageEffects=true;showParticleSystems=true;showSkybox=true;showVisualEffectGraphs=true;allEnabled=false;alwaysRefresh=false;alwaysRefreshEnabled=false;cloudsEnabled=true;flaresEnabled=true;fogEnabled=true;fxEnabled=true;imageEffectsEnabled=true;materialUpdateEnabled=false;particleSystemsEnabled=true;showClouds=true;showMaterialUpdate=false;skyboxEnabled=true;visualEffectGraphsEnabled=true}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/showGrid",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "true"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
-      }
-    },
-    {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/size",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "10"
-      },
-      "actual": {
-        "status": "value",
-        "value": "0"
       }
     },
     {

@@ -1,7 +1,9 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace UnityEditor
 {
@@ -21,6 +23,256 @@ namespace UnityEditor
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Scene", useTypeNameAsIconName = true)] public partial class SceneView : SearchableEditorWindow
     {
         static readonly ArrayList s_SceneViews = new ArrayList();
+        internal const float k_MaxSceneViewSize = 3.2E+34f;
+        [NonSerialized] static readonly Quaternion kDefaultRotation = Quaternion.LookRotation(new Vector3(-1f, -0.7f, -1f));
+        const float kDefaultViewSize = 10f;
+        const float kDefaultPerspectiveFov = 60f;
+        const string kCameraRectVisualElementName = "unity-scene-view-camera-rect";
+
+        const string kShadingMode = "Shading Mode";
+        const string kMiscellaneous = "Miscellaneous";
+        const string kDeferred = "Deferred";
+        const string kLighting = "Lighting";
+        const string kRealtimeGI = "Realtime Global Illumination";
+        const string kBakedGI = "Baked Global Illumination";
+
+        static readonly CameraMode[] s_BuiltinCameraModes =
+        {
+            new CameraMode(DrawCameraMode.Textured, "Shaded", kShadingMode, false),
+            new CameraMode(DrawCameraMode.Wireframe, "Wireframe", kShadingMode, false),
+            new CameraMode(DrawCameraMode.TexturedWire, "Shaded Wireframe", kShadingMode, false),
+            new CameraMode(DrawCameraMode.GIContributorsReceivers, "Contributors / Receivers", kLighting),
+            new CameraMode(DrawCameraMode.ShadowCascades, "Shadow Cascades", kLighting),
+            new CameraMode(DrawCameraMode.RealtimeIndirect, "Indirect", kRealtimeGI),
+            new CameraMode(DrawCameraMode.RealtimeDirectionality, "Directionality", kRealtimeGI),
+            new CameraMode(DrawCameraMode.RealtimeAlbedo, "Albedo", kRealtimeGI),
+            new CameraMode(DrawCameraMode.RealtimeEmissive, "Emissive", kRealtimeGI),
+            new CameraMode(DrawCameraMode.RealtimeCharting, "UV Charts", kRealtimeGI),
+            new CameraMode(DrawCameraMode.Systems, "Systems", kRealtimeGI),
+            new CameraMode(DrawCameraMode.Clustering, "Clustering", kRealtimeGI),
+            new CameraMode(DrawCameraMode.LitClustering, "Lit Clustering", kRealtimeGI),
+            new CameraMode(DrawCameraMode.BakedLightmap, "Baked Lightmap", kBakedGI),
+            new CameraMode(DrawCameraMode.BakedDirectionality, "Directionality", kBakedGI),
+            new CameraMode(DrawCameraMode.ShadowMasks, "Shadowmask", kBakedGI),
+            new CameraMode(DrawCameraMode.BakedAlbedo, "Albedo", kBakedGI),
+            new CameraMode(DrawCameraMode.BakedEmissive, "Emissive", kBakedGI),
+            new CameraMode(DrawCameraMode.BakedCharting, "UV Charts", kBakedGI),
+            new CameraMode(DrawCameraMode.BakedTexelValidity, "Texel Validity", kBakedGI),
+            new CameraMode(DrawCameraMode.BakedUVOverlap, "UV Overlap", kBakedGI),
+            new CameraMode(DrawCameraMode.BakedIndices, "Lightmap Indices", kBakedGI),
+            new CameraMode(DrawCameraMode.LightOverlap, "Light Overlap", kBakedGI),
+            new CameraMode(DrawCameraMode.DeferredDiffuse, "Albedo", kDeferred),
+            new CameraMode(DrawCameraMode.DeferredSpecular, "Specular", kDeferred),
+            new CameraMode(DrawCameraMode.DeferredSmoothness, "Smoothness", kDeferred),
+            new CameraMode(DrawCameraMode.DeferredNormal, "Normal", kDeferred),
+            new CameraMode(DrawCameraMode.RenderPaths, "Render Paths", kMiscellaneous),
+            new CameraMode(DrawCameraMode.AlphaChannel, "Alpha Channel", kMiscellaneous),
+            new CameraMode(DrawCameraMode.Overdraw, "Overdraw", kMiscellaneous),
+            new CameraMode(DrawCameraMode.Mipmaps, "Mipmaps", kMiscellaneous),
+            new CameraMode(DrawCameraMode.TextureStreaming, "Texture Mipmap Streaming", kMiscellaneous),
+            new CameraMode(DrawCameraMode.SpriteMask, "Sprite Mask", kMiscellaneous),
+            new CameraMode(DrawCameraMode.ValidateAlbedo, "Validate Albedo", kMiscellaneous),
+            new CameraMode(DrawCameraMode.ValidateMetalSpecular, "Validate Metal Specular", kMiscellaneous),
+        };
+
+        static readonly List<CameraMode> s_UserDefinedModes = new List<CameraMode>();
+
+        [global::System.Obsolete("m_SceneLighting has been deprecated. Use sceneLighting instead (UnityUpgradable) -> UnityEditor.SceneView.sceneLighting", true)]
+        public bool m_SceneLighting = true;
+
+        [SerializeField] bool m_SceneIsLit = true;
+        [SerializeField] bool m_Gizmos = true;
+        bool m_ShowGrid = true;
+        [SerializeField] bool m_2DMode;
+        bool m_Orthographic;
+        Vector3 m_PivotValue;
+        Quaternion m_RotationValue = kDefaultRotation;
+        float m_SizeValue = kDefaultViewSize;
+        [SerializeField] CameraMode m_CameraMode;
+        [SerializeField] SceneViewState m_SceneViewState = new SceneViewState();
+        VisualElement m_CameraViewVisualElement;
+
+        internal static List<CameraMode> userDefinedModes => s_UserDefinedModes;
+
+        public static CameraMode AddCameraMode(string name, string section)
+        {
+            if (string.IsNullOrEmpty(name))
+                throw new ArgumentException("Cannot be null or empty", nameof(name));
+            if (string.IsNullOrEmpty(section))
+                throw new ArgumentException("Cannot be null or empty", nameof(section));
+            var newMode = new CameraMode(DrawCameraMode.UserDefined, name, section);
+            if (s_UserDefinedModes.Contains(newMode))
+                throw new InvalidOperationException($"A mode named {name} already exists in section {section}");
+            s_UserDefinedModes.Add(newMode);
+            return newMode;
+        }
+
+        public static void ClearUserDefinedCameraModes() => s_UserDefinedModes.Clear();
+
+        public static CameraMode GetBuiltinCameraMode(DrawCameraMode mode)
+        {
+            if (mode == DrawCameraMode.Normal)
+                mode = DrawCameraMode.Textured;
+            for (int i = 0; i < s_BuiltinCameraModes.Length; i++)
+            {
+                if (s_BuiltinCameraModes[i].drawMode == mode)
+                    return s_BuiltinCameraModes[i];
+            }
+            throw new InvalidOperationException($"Sequence contains no matching element for {mode}");
+        }
+
+        static bool IsValidCameraMode(CameraMode mode)
+        {
+            for (int i = 0; i < s_BuiltinCameraModes.Length; i++)
+            {
+                if (s_BuiltinCameraModes[i] == mode)
+                    return true;
+            }
+            return s_UserDefinedModes.Contains(mode);
+        }
+
+        public bool sceneLighting
+        {
+            get => m_SceneIsLit;
+            set
+            {
+                if (m_SceneIsLit == value) return;
+                m_SceneIsLit = value;
+                sceneLightingChanged?.Invoke(value);
+            }
+        }
+
+        public bool drawGizmos
+        {
+            get => m_Gizmos;
+            set
+            {
+                if (m_Gizmos == value) return;
+                m_Gizmos = value;
+                drawGizmosChanged?.Invoke(value);
+            }
+        }
+
+        public bool showGrid
+        {
+            get => m_ShowGrid;
+            set
+            {
+                if (m_ShowGrid == value) return;
+                m_ShowGrid = value;
+                gridVisibilityChanged?.Invoke(value);
+            }
+        }
+
+        public bool in2DMode
+        {
+            get => m_2DMode;
+            set
+            {
+                if (m_2DMode == value) return;
+                m_2DMode = value;
+                modeChanged2D?.Invoke(value);
+            }
+        }
+
+        public bool orthographic
+        {
+            get => m_Orthographic;
+            set => m_Orthographic = value;
+        }
+
+        public Vector3 pivot
+        {
+            get => m_PivotValue;
+            set => m_PivotValue = value;
+        }
+
+        public Quaternion rotation
+        {
+            get => m_2DMode ? Quaternion.identity : m_RotationValue;
+            set
+            {
+                if (m_2DMode)
+                    Debug.LogWarning("SceneView rotation is fixed to identity when in 2D mode. This will be an error in future versions of Unity.");
+                else
+                    m_RotationValue = value;
+            }
+        }
+
+        static float ValidateSceneSize(float value)
+        {
+            if (value == 0f || float.IsNaN(value)) return float.Epsilon;
+            if (value > k_MaxSceneViewSize) return k_MaxSceneViewSize;
+            if (value < -k_MaxSceneViewSize) return -k_MaxSceneViewSize;
+            return value;
+        }
+
+        public float size
+        {
+            get => m_SizeValue;
+            set => m_SizeValue = ValidateSceneSize(value);
+        }
+
+        public float cameraDistance
+        {
+            get
+            {
+                float res = !m_Orthographic
+                    ? size / Mathf.Sin(kDefaultPerspectiveFov * 0.5f * Mathf.Deg2Rad)
+                    : size * 2f;
+                return Mathf.Clamp(res, -k_MaxSceneViewSize, k_MaxSceneViewSize);
+            }
+        }
+
+        [global::System.Obsolete("Use cameraMode instead", false)]
+        public DrawCameraMode renderMode
+        {
+            get => m_CameraMode.drawMode;
+            set
+            {
+                if (value == DrawCameraMode.UserDefined)
+                    throw new ArgumentException("Use cameraMode to set user-defined modes");
+                cameraMode = GetBuiltinCameraMode(value);
+            }
+        }
+
+        public CameraMode cameraMode
+        {
+            get
+            {
+                if (string.IsNullOrEmpty(m_CameraMode.name))
+                    m_CameraMode = GetBuiltinCameraMode(m_CameraMode.drawMode);
+                return m_CameraMode;
+            }
+            set
+            {
+                if (!IsValidCameraMode(value))
+                    throw new ArgumentException($"The provided camera mode {value} is not registered!");
+                m_CameraMode = value;
+                onCameraModeChanged?.Invoke(m_CameraMode);
+            }
+        }
+
+        public SceneViewState sceneViewState
+        {
+            get => m_SceneViewState;
+            set => m_SceneViewState = value;
+        }
+
+        internal VisualElement cameraViewVisualElement =>
+            m_CameraViewVisualElement ??= new IMGUIContainer
+            {
+                name = kCameraRectVisualElementName,
+                pickingMode = PickingMode.Position,
+            };
+
+        public Rect cameraViewport => cameraViewVisualElement.rect;
+
+        public event Action<CameraMode> onCameraModeChanged;
+        public event Action<bool> gridVisibilityChanged;
+        internal event Action<bool> sceneLightingChanged;
+        internal event Action<bool> drawGizmosChanged;
+        internal event Action<bool> modeChanged2D;
 
         public SceneView()
         {
@@ -107,6 +359,21 @@ namespace UnityEditor
         }
 
         internal bool m_Gizmos;
+        Dictionary<BuildTargetGroup, bool> m_LowResolutionByGroup;
         internal bool drawGizmos { get => m_Gizmos; set { m_Gizmos = value; UnityEngine.Gizmos.GameViewEnabled = value; } }
+
+        public bool forceLowResolutionAspectRatios => EditorGUIUtility.pixelsPerPoint == 1f;
+
+        public bool lowResolutionForAspectRatios
+        {
+            get
+            {
+                var group = EditorUserBuildSettings.activeBuildTargetGroup;
+                if (m_LowResolutionByGroup != null && m_LowResolutionByGroup.TryGetValue(group, out bool saved))
+                    return saved;
+                return group == BuildTargetGroup.Standalone && GUIUtility.pixelsPerPoint <= 1f;
+            }
+            set => (m_LowResolutionByGroup ??= new Dictionary<BuildTargetGroup, bool>())[EditorUserBuildSettings.activeBuildTargetGroup] = value;
+        }
     }
 }
