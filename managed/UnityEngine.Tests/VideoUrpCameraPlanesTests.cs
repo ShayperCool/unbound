@@ -82,8 +82,15 @@ namespace UnityEngine.Tests
                 vp.aspectRatio = VideoAspectRatio.Stretch;
                 cam.orthographic = true;
                 cam.orthographicSize = 3f;
-                vp.ComputeCameraPlaneModel(cam, near: false, out _, out var orthoSize);
+                vp.ComputeCameraPlaneModel(cam, near: false, out var farCenter, out var orthoSize);
+                Assert.InRange(farCenter.z, 99.499f, 99.501f);
                 Assert.InRange(orthoSize.y, 5.999f, 6.001f);
+
+                // Rotated camera (90 deg Y): worldSize swaps X and Z extents into world-space AABB.
+                cam.transform.rotation = Quaternion.Euler(0f, 90f, 0f);
+                vp.ComputeCameraPlaneModel(cam, near: false, out _, out var rotSize);
+                Assert.InRange(rotSize.x, 0.009f, 0.011f);
+                Assert.InRange(rotSize.z, orthoSize.x - 1e-3f, orthoSize.x + 1e-3f);
             }
             finally
             {
@@ -107,6 +114,8 @@ namespace UnityEngine.Tests
             var capture = new Capture();
             Debug.unityLogger.logHandler = capture;
             Stubs.Forget("VideoPlayer.targetCamera3DLayout");
+            Stubs.Forget("VideoPlayer.SrpCameraType");
+            Stubs.Forget("VideoPlayer.SrpCustomSortAxis");
             try
             {
                 var cam = camGo.AddComponent<Camera>();
@@ -117,12 +126,14 @@ namespace UnityEngine.Tests
                 vp.renderMode = VideoRenderMode.CameraFarPlane;
                 vp.targetCamera = cam;
                 SetPrivateField(vp, "m_Frame", 5L);
+                SetPrivateField(vp, "m_FrameCount", 20UL);
                 SetPrivateField(vp, "m_Texture", rt);
                 SetPrivateField(vp, "m_Width", 64u);
                 SetPrivateField(vp, "m_Height", 48u);
                 SetPrivateField(vp, "m_Composite", mat);
                 typeof(VideoPlayer).GetMethod("Track", BindingFlags.Instance | BindingFlags.NonPublic, null, Type.EmptyTypes, null)!.Invoke(vp, null);
                 var collect = typeof(VideoPlayer).GetMethod("CollectSrpCameraPlanes", BindingFlags.Static | BindingFlags.NonPublic)!;
+                var drawBuiltin = typeof(VideoPlayer).GetMethod("DrawCameraPlanes", BindingFlags.Static | BindingFlags.NonPublic)!;
                 var present = typeof(VideoPlayer).GetMethod("Present", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
                 var ctx = new FrameBuilder.CameraContext { Camera = cam, CanvasCopies = 0 };
@@ -176,12 +187,36 @@ namespace UnityEngine.Tests
                     Assert.Contains(capture.Lines, l => l.Contains("VideoPlayer.targetCamera3DLayout"));
                     vp.targetCamera3DLayout = Video3DLayout.No3D;
 
-                    // Runtime renderMode change defers camera-plane attachment until next UpdatePlayback.
+                    // Unmeasured CameraType.Preview and CustomAxis emit loud Stubs.Ignored notices.
+                    capture.Lines.Clear();
+                    cam.cameraType = CameraType.Preview;
+                    var customCtx = new FrameBuilder.CameraContext { Camera = cam, Metric = UnityEngine.Rendering.DistanceMetric.CustomAxis };
+                    collect.Invoke(null, new object[] { customCtx, uint.MaxValue, transparentFilter, items });
+                    Assert.Contains(capture.Lines, l => l.Contains("VideoPlayer.SrpCameraType"));
+                    Assert.Contains(capture.Lines, l => l.Contains("VideoPlayer.SrpCustomSortAxis"));
+                    cam.cameraType = CameraType.Game;
+
+                    // Runtime renderMode change defers both SRP CollectSrpCameraPlanes and Built-in RP DrawCameraPlanes,
+                    // and StepForward() preserves m_RenderModePending until UpdatePlayback().
                     items.Clear();
+                    capture.Lines.Clear();
+                    Stubs.Forget("VideoPlayer.targetCamera3DLayout");
                     SetPrivateField(vp, "m_Prepared", true);
                     vp.renderMode = VideoRenderMode.CameraNearPlane;
                     collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
                     Assert.Empty(items);
+
+                    // Built-in RP DrawCameraPlanes skips DrawOn while m_RenderModePending == true (no targetCamera3DLayout notice).
+                    vp.targetCamera3DLayout = Video3DLayout.SideBySide3D;
+                    drawBuiltin.Invoke(null, new object[] { cam, true });
+                    Assert.DoesNotContain(capture.Lines, l => l.Contains("VideoPlayer.targetCamera3DLayout"));
+                    vp.targetCamera3DLayout = Video3DLayout.No3D;
+
+                    // StepForward() leaves m_RenderModePending == true until UpdatePlayback().
+                    vp.StepForward();
+                    collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
+                    Assert.Empty(items);
+
                     typeof(VideoPlayer).GetMethod("UpdatePlayback", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(vp, null);
                     collect.Invoke(null, new object[] { ctx, uint.MaxValue, transparentFilter, items });
                     Assert.Single(items);
@@ -206,6 +241,8 @@ namespace UnityEngine.Tests
             {
                 Debug.unityLogger.logHandler = prevHandler;
                 Stubs.Forget("VideoPlayer.targetCamera3DLayout");
+                Stubs.Forget("VideoPlayer.SrpCameraType");
+                Stubs.Forget("VideoPlayer.SrpCustomSortAxis");
                 GraphicsSettings.defaultRenderPipeline = prevRp;
                 FrameBuilder.SrpCameraPlanes = prevSrp;
                 Object.DestroyImmediate(dummyRp);

@@ -295,7 +295,8 @@ public class VideoUrpProbe : MonoBehaviour
         cam.Render();
         var (yieldCenter, yieldCorner) = ReadPixelsCornerAndCenter(target);
         Record("modeSwitch.afterYield.drawsVideo", !(yieldCorner.r < 10 && yieldCorner.g > 110 && yieldCorner.b < 10));
-        // On CameraNearPlane (alpha 0.5 over blue transparent quad), center red channel > 50 vs far plane where blue quad overlays it.
+        // On CameraNearPlane (alpha 0.5 over 0.5 blue transparent quad), center red channel is ~20
+        // (vs ~10 if still on CameraFarPlane at alpha 0.5 under the 0.5 blue quad).
         Record("modeSwitch.afterYield.centerRed", (int)yieldCenter.r);
         // Switch back to CameraFarPlane and StepForward before yielding to test StepForward clearing pending switch.
         farPlayer.renderMode = VideoRenderMode.CameraFarPlane;
@@ -337,8 +338,8 @@ public class VideoUrpProbe : MonoBehaviour
     }
 
     /// <summary>Measures exact depth-boundary placement of CameraNearPlane and CameraFarPlane
-    /// with near=0.3, far=1000 (range=999.7) by testing an opaque blue quad at candidate distances
-    /// against an opaque video plane.</summary>
+    /// across two clip ranges ((near=0.3, far=1000) and (near=0.3, far=100)) by bracketing an
+    /// opaque blue quad from both below and above against an opaque video plane.</summary>
     IEnumerator RunDepthBoundsCase(VideoClip clip)
     {
         var target = new RenderTexture(64, 64, 24, RenderTextureFormat.ARGB32);
@@ -351,7 +352,8 @@ public class VideoUrpProbe : MonoBehaviour
         var quadMat = MakeUrpUnlit(new Color(0f, 0f, 1f, 1f), false);
         quad.GetComponent<Renderer>().sharedMaterial = quadMat;
 
-        // Near plane: documented offset 0.00005 * range => 0.3 + 999.7 * 0.00005 = 0.349985.
+        // Near plane: measured offset 0.00005 * range (0.3 + 999.7 * 0.00005 = 0.349985 at far=1000;
+        // 0.3 + 99.7 * 0.00005 = 0.304985 at far=100).
         var nearGo = new GameObject("player depth_near");
         var nearPlayer = nearGo.AddComponent<VideoPlayer>();
         nearPlayer.playOnAwake = false;
@@ -371,10 +373,20 @@ public class VideoUrpProbe : MonoBehaviour
             var (c, _) = ReadPixelsCornerAndCenter(target);
             Record($"depthBounds.near.{label}.quadInFront", c.b > 200 && c.r < 50);
         }
+        cam.farClipPlane = 100f;
+        foreach (var (label, z) in new[] { ("far100_at0302", 0.302f), ("far100_at0308", 0.308f) })
+        {
+            quad.transform.position = new Vector3(0f, 0f, z);
+            quad.transform.localScale = new Vector3(z * 2f, z * 2f, 1f);
+            cam.Render();
+            var (c, _) = ReadPixelsCornerAndCenter(target);
+            Record($"depthBounds.near.{label}.quadInFront", c.b > 200 && c.r < 50);
+        }
         nearPlayer.Stop();
         DestroyImmediate(nearGo);
 
-        // Far plane: test distances approaching far=1000 (995, 999.5, 999.9, 999.98).
+        // Far plane: bracket from both below and above across far=1000 and far=100.
+        cam.farClipPlane = 1000f;
         var farGo = new GameObject("player depth_far");
         var farPlayer = farGo.AddComponent<VideoPlayer>();
         farPlayer.playOnAwake = false;
@@ -386,7 +398,16 @@ public class VideoUrpProbe : MonoBehaviour
         farPlayer.clip = clip;
         yield return PrepareToFrame5(farPlayer);
 
-        foreach (var (label, z) in new[] { ("at995", 995f), ("at999_5", 999.5f), ("at999_9", 999.9f), ("at999_98", 999.98f) })
+        foreach (var (label, z) in new[] { ("at900", 900f), ("at985", 985f), ("at989", 989f), ("at991", 991f), ("at995", 995f) })
+        {
+            quad.transform.position = new Vector3(0f, 0f, z);
+            quad.transform.localScale = new Vector3(z * 2f, z * 2f, 1f);
+            cam.Render();
+            var (c, _) = ReadPixelsCornerAndCenter(target);
+            Record($"depthBounds.far.{label}.quadInFront", c.b > 200 && c.r < 50);
+        }
+        cam.farClipPlane = 100f;
+        foreach (var (label, z) in new[] { ("far100_at98_5", 98.5f), ("far100_at99_5", 99.5f) })
         {
             quad.transform.position = new Vector3(0f, 0f, z);
             quad.transform.localScale = new Vector3(z * 2f, z * 2f, 1f);

@@ -880,7 +880,13 @@ namespace UnityEngine.Video
             var model = Matrix4x4.TRS(transform.position, transform.rotation, Vector3.one)
                 * Matrix4x4.TRS(new Vector3(0f, 0f, distance), Quaternion.identity, new Vector3(quadW, quadH, 1f));
             worldCenter = model.MultiplyPoint3x4(Vector3.zero);
-            worldSize = new Vector3(quadW, quadH, 0.01f);
+            var r = transform.right;
+            var u = transform.up;
+            var f = transform.forward;
+            worldSize = new Vector3(
+                Mathf.Abs(r.x) * quadW + Mathf.Abs(u.x) * quadH + Mathf.Abs(f.x) * 0.01f,
+                Mathf.Abs(r.y) * quadW + Mathf.Abs(u.y) * quadH + Mathf.Abs(f.y) * 0.01f,
+                Mathf.Abs(r.z) * quadW + Mathf.Abs(u.z) * quadH + Mathf.Abs(f.z) * 0.01f);
             return model;
         }
 
@@ -926,6 +932,10 @@ namespace UnityEngine.Video
                 if (queue < queueRange.lowerBound || queue > queueRange.upperBound) continue;
                 mat = player.PrepareCompositeMaterial();
                 if (mat == null) continue;
+                if (camera.cameraType != CameraType.Game)
+                    Stubs.Ignored("VideoPlayer.SrpCameraType", "VideoPlayer camera planes under SRP are only measured for CameraType.Game");
+                if (context.Metric == UnityEngine.Rendering.DistanceMetric.CustomAxis)
+                    Stubs.Ignored("VideoPlayer.SrpCustomSortAxis", "VideoPlayer camera-plane sorting under TransparencySortMode.CustomAxis is not measured");
                 var quad = EnsureQuad();
                 ulong meshHandle = quad.Sync();
                 var model = player.ComputeCameraPlaneModel(camera, near, out var center, out var size);
