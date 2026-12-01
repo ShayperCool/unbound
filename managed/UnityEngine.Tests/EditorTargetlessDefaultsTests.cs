@@ -134,22 +134,28 @@ namespace UnityEngine.Tests
                 Assert.Throws<InvalidOperationException>(() => editor.Initialize(new Object[] { otherGo }));
 
                 // Create InspectorElement while editor has live targets, then clear targets via
-                // InternalSetTargets(null) and verify InspectorElement.Bind + CreateCachedEditorWithContext stay safe.
+                // InternalSetTargets(null): matches Unity 6000.0 Editor.cs:773 by preserving m_SerializedObject,
+                // while InspectorElement.Bind still exercises the m_Editor.targets != null guard.
                 var inspectorElement = new InspectorElement(editor);
                 editor.InternalSetTargets(null);
                 Assert.Null(editor.targets);
                 Assert.Throws<NullReferenceException>(() => _ = editor.target);
-                var emptySo = editor.serializedObject;
-                Assert.NotNull(emptySo);
-                Assert.False(emptySo.isValid);
-                Assert.Null(emptySo.targetObject);
-                Assert.Empty(emptySo.targetObjects);
+                Assert.Same(so, editor.serializedObject);
 
                 inspectorElement.Bind(new SerializedObject(otherGo));
                 Assert.NotNull(inspectorElement.editor);
                 Assert.Same(otherGo, inspectorElement.editor.target);
 
+                // CreateCachedEditorWithContext uses ArrayUtility.ArrayEquals (Unity 6000.0 Editor.cs:630):
+                // (null, null) keeps cached; (null, [otherGo]) replaces it; ([otherGo], null) destroys it.
                 cached = ScriptableObject.CreateInstance<GameObjectInspector>();
+                var originalCached = cached;
+                Editor.CreateCachedEditorWithContext((Object[])null, null, null, ref cached);
+                Assert.Same(originalCached, cached);
+                Editor.CreateCachedEditorWithContext(new Object[] { otherGo }, null, null, ref cached);
+                Assert.NotNull(cached);
+                Assert.NotSame(originalCached, cached);
+                Assert.Same(otherGo, cached.target);
                 Editor.CreateCachedEditorWithContext((Object[])null, null, null, ref cached);
                 Assert.Null(cached);
             }
