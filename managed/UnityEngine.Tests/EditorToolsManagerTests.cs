@@ -153,6 +153,44 @@ namespace UnityEngine.Tests
 
         sealed class UnitUnattributedToolContext : EditorToolContext { }
 
+        sealed class Sculpt : EditorTool { }
+        sealed class myTool : EditorTool { }
+        sealed class brush : EditorTool { }
+
+        sealed class UnitNonSceneWindow : EditorWindow { }
+
+        sealed class UnitOnEnableCaptureTool : EditorTool
+        {
+            internal Object SeenTarget;
+            internal Object[] SeenTargets;
+
+            void OnEnable()
+            {
+                SeenTarget = target;
+                SeenTargets = targets?.ToArray();
+            }
+        }
+
+        [AttributeUsage(AttributeTargets.Class, Inherited = true)]
+        sealed class UnitInheritedToolAttr : ToolAttribute
+        {
+            public UnitInheritedToolAttr(string name, Type target) : base(name, target) { }
+        }
+
+        [UnitInheritedToolAttr("BaseInherited", typeof(BoxCollider))]
+        class UnitBaseInheritedTool : EditorTool { }
+
+        sealed class UnitDerivedNoDirectAttrTool : UnitBaseInheritedTool { }
+
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            public readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Entries.Add((logType, args == null || args.Length == 0 ? format : string.Format(format, args)));
+            public void LogException(Exception exception, Object context) =>
+                Entries.Add((LogType.Exception, exception.ToString()));
+        }
+
         [Fact]
         public void AttributesAndBaseToolContextMatchUnity6000()
         {
@@ -219,8 +257,66 @@ namespace UnityEngine.Tests
                 Assert.Equal("Rect Tool", EditorToolManager.GetSingleton<RectTool>().toolbarIcon.text);
                 Assert.Equal("Transform Tool", EditorToolManager.GetSingleton<TransformTool>().toolbarIcon.text);
 
-                Assert.Null(invalidCtx.ResolveTool(Tool.Move));
-                Assert.Null(invalidCtx.ResolveTool(Tool.Rotate));
+                // ResolveTool invalid types log errors (P3 #10: verify via Debug.unityLogger.logHandler capture).
+                var origHandler = Debug.unityLogger.logHandler;
+                var capture = new CapturingLogHandler();
+                Debug.unityLogger.logHandler = capture;
+                try
+                {
+                    Assert.Null(invalidCtx.ResolveTool(Tool.Move));
+                    Assert.Null(invalidCtx.ResolveTool(Tool.Rotate));
+                }
+                finally
+                {
+                    Debug.unityLogger.logHandler = origHandler;
+                }
+                Assert.Equal(2, capture.Entries.Count(e => e.Type == LogType.Error && e.Message.Contains("invalid EditorTool type")));
+
+                // P3 #9: ToolAttribute lookup uses inherit: false matching Unity 6000.0.
+                Assert.True(EditorToolUtility.IsComponentEditor(typeof(UnitBaseInheritedTool)));
+                Assert.False(EditorToolUtility.IsComponentEditor(typeof(UnitDerivedNoDirectAttrTool)));
+                Assert.Equal("BaseInherited", EditorToolUtility.GetToolMenuPath(typeof(UnitBaseInheritedTool)));
+                Assert.Equal("Unit Derived No Direct Attr Tool", EditorToolUtility.GetToolMenuPath(typeof(UnitDerivedNoDirectAttrTool)));
+                Assert.Equal(typeof(NullTargetKey), new EditorTypeAssociation(typeof(UnitDerivedNoDirectAttrTool), typeof(ToolAttribute)).targetBehaviour);
+
+                // P2 #3: EditorToolUtility.GetIcon uses Unity's OverlayUtilities.GetSignificantLettersForIcon rule.
+                Assert.Equal("Sc", EditorToolUtility.GetIcon(typeof(Sculpt), true).text);
+                Assert.Equal("To", EditorToolUtility.GetIcon(typeof(myTool), true).text);
+                Assert.Equal("br", EditorToolUtility.GetIcon(typeof(brush), true).text);
+                Assert.Equal("UG", EditorToolUtility.GetIcon(typeof(UnitGlobalToolA), true).text);
+                var goIcon = EditorToolUtility.GetIcon(typeof(GameObjectToolContext), true);
+                Assert.Equal("Game Object", goIcon.tooltip);
+                Assert.NotNull(goIcon.image);
+                Assert.Equal("Move Tool", EditorToolUtility.GetToolbarIcon(EditorToolManager.GetSingleton<MoveTool>()).text);
+                Assert.Equal("ET", EditorToolUtility.GetToolbarIcon<EditorTool>(null).text);
+
+                // P2 #5: ComponentEditor.InstantiateEditor sets targets/target BEFORE OnEnable runs.
+                var boxGo = new GameObject("CompEditorBox");
+                var box = boxGo.AddComponent<BoxCollider>();
+                var boxInspector = Editor.CreateEditor(box);
+                try
+                {
+                    Selection.activeObject = go1;
+                    Selection.objects = new Object[] { go1 };
+                    var assoc = new EditorTypeAssociation(typeof(UnitOnEnableCaptureTool), typeof(EditorToolAttribute));
+                    var compEd = new ComponentEditor(assoc, ActiveEditorTracker.sharedTracker, boxInspector);
+                    var created = (UnitOnEnableCaptureTool)compEd.InstantiateEditor();
+                    try
+                    {
+                        Assert.Same(box, created.SeenTarget);
+                        Assert.Single(created.SeenTargets);
+                        Assert.Same(box, created.SeenTargets[0]);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(created);
+                    }
+                }
+                finally
+                {
+                    Object.DestroyImmediate(boxInspector);
+                    Object.DestroyImmediate(boxGo);
+                }
             }
             finally
             {
@@ -354,12 +450,60 @@ namespace UnityEngine.Tests
                 Assert.Equal(Tool.Move, Tools.current);
                 Assert.True(ToolManager.IsActiveContext(EditorToolManager.activeToolContext));
 
-                // Additional tool from UnitCustomContext reverts to persistent manipulation tool when switching back to GameObjectToolContext.
+                // Additional tool from UnitCustomContext stays active in batch when additionalContextToolTypesCache is empty (measured in Unity 6000.0.71f1),
+                // and reverts to MoveTool when additionalContextToolTypesCache contains it.
                 ToolManager.SetActiveTool<UnitCtxExtraTool>();
                 Assert.Equal(typeof(UnitCtxExtraTool), ToolManager.activeToolType);
                 ToolManager.SetActiveContext(null);
                 Assert.Equal(typeof(GameObjectToolContext), ToolManager.activeContextType);
-                Assert.Equal(typeof(MoveTool), ToolManager.activeToolType);
+                Assert.Equal(typeof(UnitCtxExtraTool), ToolManager.activeToolType);
+
+                ToolManager.SetActiveContext<UnitCustomContext>();
+                Tools.current = Tool.Move;
+                EditorToolManager.additionalContextToolTypesCache = new[] { typeof(UnitCtxExtraTool) };
+                try
+                {
+                    ToolManager.SetActiveTool<UnitCtxExtraTool>();
+                    ToolManager.SetActiveContext(null);
+                    Assert.Equal(typeof(GameObjectToolContext), ToolManager.activeContextType);
+                    Assert.Equal(typeof(MoveTool), ToolManager.activeToolType);
+                }
+                finally
+                {
+                    EditorToolManager.additionalContextToolTypesCache = Enumerable.Empty<Type>();
+                }
+
+                // P1 #1: GameObjectToolContext is registered with [EditorToolContext, Icon("GameObject Icon")].
+                Assert.Contains(EditorToolUtility.availableGlobalToolContexts, a => a.editor == typeof(GameObjectToolContext));
+                Assert.True(EditorToolUtility.toolContextsInProject >= 1);
+                ToolManager.SetActiveContext<UnitCustomContext>();
+                ToolManager.ExitToolContext();
+                Assert.Equal(typeof(GameObjectToolContext), ToolManager.activeContextType);
+
+                // P1 #2: ToolShortcutContext.active depends on focusedWindow (SceneView/SceneHierarchyWindow only).
+                var focusedField = typeof(EditorWindow).GetField("s_Focused", BindingFlags.Static | BindingFlags.NonPublic);
+                var origFocused = focusedField.GetValue(null);
+                var nonSceneWin = ScriptableObject.CreateInstance<UnitNonSceneWindow>();
+                var sceneView = ScriptableObject.CreateInstance<SceneView>();
+                try
+                {
+                    var shortcutCtx = new ToolShortcutContext();
+                    focusedField.SetValue(null, null);
+                    Assert.False(shortcutCtx.active);
+                    focusedField.SetValue(null, nonSceneWin);
+                    Assert.False(shortcutCtx.active);
+                    focusedField.SetValue(null, sceneView);
+                    Assert.True(shortcutCtx.active);
+                }
+                finally
+                {
+                    focusedField.SetValue(null, origFocused);
+                    Object.DestroyImmediate(nonSceneWin);
+                    Object.DestroyImmediate(sceneView);
+                }
+
+                // P2 #6: ActiveEditorTracker.fallbackTracker on 6000.0.
+                Assert.NotNull(ActiveEditorTracker.fallbackTracker);
 
                 // Null-move & all-null context fallbacks.
                 Tools.current = Tool.Move;
@@ -387,11 +531,18 @@ namespace UnityEngine.Tests
                 Assert.Equal("Line1 Line2", EditorToolUtility.SanitizeToolPath("Line1\nLine2"));
                 Assert.Equal("Unit Unattributed", EditorToolUtility.GetToolMenuPath(typeof(UnitUnattributedToolContext)));
 
+                // P2 #7: ToolVariantPrefs serialization round-trip into a fresh instance (non-tautological).
                 var prefs = new ToolVariantPrefs();
                 prefs.SetPreferredVariant(typeof(VariantGroupA), typeof(UnitGlobalToolB2));
                 prefs.OnBeforeSerialize();
-                prefs.OnAfterDeserialize();
-                Assert.Equal(typeof(UnitGlobalToolB2), prefs.GetPreferredVariant(typeof(VariantGroupA)));
+                var freshPrefs = new ToolVariantPrefs();
+                var keysF = typeof(ToolVariantPrefs).GetField("m_Keys", BindingFlags.Instance | BindingFlags.NonPublic);
+                var valsF = typeof(ToolVariantPrefs).GetField("m_Values", BindingFlags.Instance | BindingFlags.NonPublic);
+                keysF.SetValue(freshPrefs, keysF.GetValue(prefs));
+                valsF.SetValue(freshPrefs, valsF.GetValue(prefs));
+                Assert.Null(freshPrefs.GetPreferredVariant(typeof(VariantGroupA)));
+                freshPrefs.OnAfterDeserialize();
+                Assert.Equal(typeof(UnitGlobalToolB2), freshPrefs.GetPreferredVariant(typeof(VariantGroupA)));
 
                 Tools.current = Tool.Move;
                 Assert.False(EditorToolManager.TryPopToolState());
@@ -440,6 +591,54 @@ namespace UnityEngine.Tests
             Assert.Null(L10n.Tr((string)null, typeof(string).Assembly));
             L10n.ClearCache();
 
+            // P2 #8: exercise L10n.Tr(string, Assembly) cache population & L10n.ClearCache() when enableEditorLocalization == true.
+            var prevEnableLoc = LocalizationDatabase.enableEditorLocalization;
+            var cacheField = typeof(L10n).GetField("s_LocalizedStringCache", BindingFlags.Static | BindingFlags.NonPublic);
+            try
+            {
+                LocalizationDatabase.enableEditorLocalization = true;
+                L10n.ClearCache();
+                var cacheObj = (System.Collections.IDictionary)cacheField.GetValue(null);
+                Assert.Empty(cacheObj);
+                Assert.Null(L10n.Tr((string)null, typeof(string).Assembly));
+                Assert.Equal(string.Empty, L10n.Tr(string.Empty, typeof(string).Assembly));
+                Assert.Equal("CachedHello", L10n.Tr("CachedHello", new object()));
+                Assert.Equal("CachedWorld", L10n.Tr("CachedWorld", typeof(string).Assembly));
+                Assert.Equal("CachedWorld", L10n.Tr("CachedWorld", typeof(string).Assembly));
+                Assert.True(cacheObj.Count >= 2);
+                L10n.ClearCache();
+                Assert.Empty(cacheObj);
+            }
+            finally
+            {
+                LocalizationDatabase.enableEditorLocalization = prevEnableLoc;
+            }
+
+            // P2 #4: fresh EditorToolManager OnEnable initializes activeToolContext and fires activeContextChanged.
+            var singletonField = typeof(ScriptableSingleton<EditorToolManager>).GetField("s_Instance", BindingFlags.Static | BindingFlags.NonPublic);
+            var createdField = typeof(EditorToolManager).GetField("s_CreatedInstance", BindingFlags.Static | BindingFlags.NonPublic);
+            var savedSingleton = singletonField.GetValue(null);
+            var savedCreated = createdField.GetValue(null);
+            int freshCtxChanged = 0;
+            Action onFreshCtxChanged = () => freshCtxChanged++;
+            EditorToolManager tempMgr = null;
+            try
+            {
+                singletonField.SetValue(null, null);
+                createdField.SetValue(null, null);
+                ToolManager.activeContextChanged += onFreshCtxChanged;
+                _ = ToolManager.activeToolType;
+                tempMgr = (EditorToolManager)singletonField.GetValue(null);
+                Assert.Equal(1, freshCtxChanged);
+            }
+            finally
+            {
+                ToolManager.activeContextChanged -= onFreshCtxChanged;
+                if (tempMgr != null) Object.DestroyImmediate(tempMgr);
+                singletonField.SetValue(null, savedSingleton);
+                createdField.SetValue(null, savedCreated);
+            }
+
             // Domain reload evicts collectible EditorTool/EditorToolContext singletons, delegates, caches, and L10n group cache.
             var prevProject = ProjectInfo.ProjectPath;
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
@@ -471,6 +670,9 @@ public sealed class DomainReloadCustomTool : EditorTool
 #pragma warning disable 618
         EditorTools.activeToolChanged += OnChanged;
 #pragma warning restore 618
+        var mgrType = typeof(ToolManager).Assembly.GetType(""UnityEditor.EditorTools.EditorToolManager"");
+        var ev = mgrType.GetEvent(""activeToolChanged"", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        ev.AddMethod.Invoke(null, new object[] { (Action<EditorTool, EditorTool>)OnMgrChanged });
     }
 }
 [EditorToolContext(""Domain/Ctx"")]
@@ -513,6 +715,21 @@ public sealed class DomainReloadCustomContext : EditorToolContext { }
             var toolType = asm.GetType("DomainReloadCustomTool");
             var ctxType = asm.GetType("DomainReloadCustomContext");
             toolType.GetMethod("Subscribe").Invoke(null, null);
+
+            // P1 #1: with 1 custom [EditorToolContext] in GameDomain + built-in GameObjectToolContext,
+            // toolContextsInProject == 2 and CycleToolContexts() switches to it and back.
+            EditorToolUtility.ClearDomainCaches();
+            Assert.Equal(2, EditorToolUtility.toolContextsInProject);
+            ToolManager.SetActiveContext<GameObjectToolContext>();
+            ToolManager.CycleToolContexts();
+            Assert.Equal(ctxType, ToolManager.activeContextType);
+            ToolManager.CycleToolContexts();
+            Assert.Equal(typeof(GameObjectToolContext), ToolManager.activeContextType);
+            ToolManager.CycleToolContexts();
+            Assert.Equal(ctxType, ToolManager.activeContextType);
+            ToolManager.ExitToolContext();
+            Assert.Equal(typeof(GameObjectToolContext), ToolManager.activeContextType);
+
             ToolManager.SetActiveContext(ctxType);
             ToolManager.SetActiveTool(toolType);
             Assert.Equal(toolType, ToolManager.activeToolType);
@@ -558,6 +775,9 @@ public sealed class DomainReloadCustomContext : EditorToolContext { }
             Stubs.Forget("UnityEditor.NoneTool.toolbarIcon");
             Stubs.Forget("UnityEditor.MoveTool.toolbarIcon");
             Stubs.Forget("UnityEditor.MoveTool.gridSnapEnabled");
+            Stubs.Forget("UnityEditor.ActiveEditorTracker.fallbackTracker");
+            Stubs.Forget("UnityEditor.ActiveEditorTracker.editorTrackerRebuilt");
+            Stubs.Forget("UnityEditor.EditorTools.ToolShortcutContext.active");
 
             _ = new EditorToolAttribute("Unm");
             _ = new EditorToolContextAttribute("Unm");
@@ -571,6 +791,26 @@ public sealed class DomainReloadCustomContext : EditorToolContext { }
             Assert.Null(L10n.GetGroupName(typeof(string).Assembly));
             Assert.Null(L10n.Tr("x", (object)null));
             L10n.ClearCache();
+            Assert.Null(ActiveEditorTracker.fallbackTracker);
+            Action dummyRebuilt = () => { };
+            ActiveEditorTracker.editorTrackerRebuilt += dummyRebuilt;
+            ActiveEditorTracker.editorTrackerRebuilt -= dummyRebuilt;
+            Assert.False(new ToolShortcutContext().active);
+
+            // P2 #4: unmeasured EditorToolManager OnEnable does not subscribe to Selection.selectedObjectWasDestroyed.
+            var selDestField = typeof(Selection).GetField("s_SelectedObjectWasDestroyed", BindingFlags.Static | BindingFlags.NonPublic);
+            int beforeSubCount = ((Delegate)selDestField.GetValue(null))?.GetInvocationList().Length ?? 0;
+            var unmMgr = ScriptableObject.CreateInstance<EditorToolManager>();
+            try
+            {
+                int afterSubCount = ((Delegate)selDestField.GetValue(null))?.GetInvocationList().Length ?? 0;
+                Assert.Equal(beforeSubCount, afterSubCount);
+            }
+            finally
+            {
+                Object.DestroyImmediate(unmMgr);
+            }
+
             var noneTool = ScriptableObject.CreateInstance<NoneTool>();
             var moveTool = ScriptableObject.CreateInstance<MoveTool>();
             try
@@ -599,6 +839,9 @@ public sealed class DomainReloadCustomContext : EditorToolContext { }
             Assert.True(StubHits("UnityEditor.NoneTool.toolbarIcon") > 0);
             Assert.True(StubHits("UnityEditor.MoveTool.toolbarIcon") > 0);
             Assert.True(StubHits("UnityEditor.MoveTool.gridSnapEnabled") > 0);
+            Assert.True(StubHits("UnityEditor.ActiveEditorTracker.fallbackTracker") > 0);
+            Assert.True(StubHits("UnityEditor.ActiveEditorTracker.editorTrackerRebuilt") > 0);
+            Assert.True(StubHits("UnityEditor.EditorTools.ToolShortcutContext.active") > 0);
 
             // Existing pre-Slice-13 ToolManager/Tools.current behavior still works on unmeasured families.
             Assert.Equal("UnityEditor.EditorTools.GameObjectToolContext", ToolManager.activeContextType.FullName);

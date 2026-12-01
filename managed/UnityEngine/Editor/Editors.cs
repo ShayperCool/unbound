@@ -255,9 +255,21 @@ namespace UnityEditor
         Object[] m_FocusedTargets;
         bool m_IsLocked;
 
-        internal static event Action editorTrackerRebuilt;
+        static Action s_EditorTrackerRebuilt;
 
-        internal static void NotifyTrackerRebuilt() => editorTrackerRebuilt?.Invoke();
+        internal static event Action editorTrackerRebuilt
+        {
+            add
+            {
+                if (!Compat.EditorToolsManagerMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.editorTrackerRebuilt");
+                    return;
+                }
+                s_EditorTrackerRebuilt += value;
+            }
+            remove => s_EditorTrackerRebuilt -= value;
+        }
 
         internal bool IsLockedNoStub => m_FocusedTargets != null && m_IsLocked;
 
@@ -306,7 +318,18 @@ namespace UnityEditor
 
         public static ActiveEditorTracker sharedTracker => s_Shared ??= new ActiveEditorTracker();
 
-        internal static ActiveEditorTracker fallbackTracker => s_Fallback ??= new ActiveEditorTracker();
+        internal static ActiveEditorTracker fallbackTracker
+        {
+            get
+            {
+                if (!Compat.EditorToolsManagerMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.fallbackTracker");
+                    return null;
+                }
+                return s_Fallback ??= new ActiveEditorTracker();
+            }
+        }
 
         public void ForceRebuild()
         {

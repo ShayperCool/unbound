@@ -58,6 +58,10 @@ public static class EditorToolsManagerProbe
         public override void OnWillBeDeactivated() => s_Events.Add("CtxExtra.OnWillBeDeactivated");
     }
 
+    public class Sculpt : EditorTool { }
+    public class myTool : EditorTool { }
+    public class brush : EditorTool { }
+
     public class ProbeReentrantTool : EditorTool
     {
         public static bool TriggerInActivated;
@@ -578,6 +582,17 @@ public static class EditorToolsManagerProbe
             Row("ctx.switch_null.events", string.Join(",", s_Events));
             Row("ctx.switch_null.state", $"{Tools.current}|{TypeName(ToolManager.activeToolType)}|{TypeName(ToolManager.activeContextType)}");
 
+            // Additional context tool behavior when returning to GameObjectToolContext.
+            Tools.current = Tool.Move;
+            ToolManager.SetActiveContext<ProbeCustomContext>();
+            var mgrType = typeof(ToolManager).Assembly.GetType("UnityEditor.EditorTools.EditorToolManager");
+            var addlCache = mgrType.GetField("additionalContextToolTypesCache", k_AnyStatic).GetValue(null) as IEnumerable<Type>;
+            Row("ctx.additional_cache_contains_extra", addlCache != null && addlCache.Contains(typeof(ProbeContextExtraTool)));
+            ToolManager.SetActiveTool<ProbeContextExtraTool>();
+            Row("ctx.additional_active", $"{Tools.current}|{TypeName(ToolManager.activeToolType)}");
+            ToolManager.SetActiveContext(null);
+            Row("ctx.additional_after_exit", $"{Tools.current}|{TypeName(ToolManager.activeToolType)}|{TypeName(ToolManager.activeContextType)}");
+
             // Switching to ProbeNullMoveContext while Move is active falls through to RotateTool.
             Tools.current = Tool.Move;
             ToolManager.SetActiveContext<ProbeNullMoveContext>();
@@ -699,18 +714,72 @@ public static class EditorToolsManagerProbe
         variantNames.Sort(StringComparer.Ordinal);
         Row("util.variantsB", string.Join(",", variantNames));
 
-        // ToolVariantPrefs set/get & serialization round-trip.
+        // ToolVariantPrefs set/get & serialization round-trip into a fresh instance.
         var prefsType = asm.GetType("UnityEditor.EditorTools.ToolVariantPrefs");
         var prefs = Activator.CreateInstance(prefsType);
         prefsType.GetMethod("SetPreferredVariant").Invoke(prefs, new object[] { typeof(ProbeVariantGroup), typeof(ProbeGlobalToolB2) });
         Row("prefs.get", TypeName((Type)prefsType.GetMethod("GetPreferredVariant").Invoke(prefs, new object[] { typeof(ProbeVariantGroup) })));
         Row("prefs.missing", TypeName((Type)prefsType.GetMethod("GetPreferredVariant").Invoke(prefs, new object[] { typeof(string) })));
+        prefsType.GetMethod("OnBeforeSerialize").Invoke(prefs, null);
+        var freshPrefs = Activator.CreateInstance(prefsType);
+        var keysField = prefsType.GetField("m_Keys", k_AnyInstance);
+        var valsField = prefsType.GetField("m_Values", k_AnyInstance);
+        keysField.SetValue(freshPrefs, keysField.GetValue(prefs));
+        valsField.SetValue(freshPrefs, valsField.GetValue(prefs));
+        prefsType.GetMethod("OnAfterDeserialize").Invoke(freshPrefs, null);
+        Row("prefs.roundtrip", TypeName((Type)prefsType.GetMethod("GetPreferredVariant").Invoke(freshPrefs, new object[] { typeof(ProbeVariantGroup) })));
 
-        // EditorToolManager.TryPopToolState.
+        // GameObjectToolContext registration, CycleToolContexts, ExitToolContext, ToolShortcutContext, GetIcon/GetToolbarIcon, ActiveEditorTracker.fallbackTracker.
+        var availGlobalCtxs = (System.Collections.IEnumerable)util.GetProperty("availableGlobalToolContexts", k_AnyStatic).GetValue(null);
+        bool hasGoCtx = false;
+        foreach (var assoc in availGlobalCtxs)
+            if ((Type)assoc.GetType().GetProperty("editor").GetValue(assoc) == typeof(GameObjectToolContext))
+                hasGoCtx = true;
+        Row("util.globalCtxs.has_gameObject", hasGoCtx);
+        Row("util.toolContextsInProject.gte2", (int)util.GetProperty("toolContextsInProject", k_AnyStatic).GetValue(null) >= 2);
+
+        var shortcutCtxType = asm.GetType("UnityEditor.EditorTools.ToolShortcutContext");
+        var shortcutCtx = Activator.CreateInstance(shortcutCtxType);
+        Row("shortcutCtx.active.batch", (bool)shortcutCtxType.GetProperty("active").GetValue(shortcutCtx));
+
+        var fallbackTracker = typeof(ActiveEditorTracker).GetProperty("fallbackTracker", k_AnyStatic).GetValue(null);
+        Row("tracker.fallback_nonnull", fallbackTracker != null);
+
+        string DescribeGuiContent(object gc)
+        {
+            if (gc == null) return "null";
+            var t = gc.GetType();
+            var text = (string)t.GetProperty("text").GetValue(gc) ?? "";
+            var tooltip = (string)t.GetProperty("tooltip").GetValue(gc) ?? "";
+            var hasImg = t.GetProperty("image").GetValue(gc) != null;
+            return $"{text}|{tooltip}|{hasImg}";
+        }
+        var getIcon = util.GetMethod("GetIcon", k_AnyStatic);
+        Row("util.icon.sculpt", DescribeGuiContent(getIcon.Invoke(null, new object[] { typeof(Sculpt), false })));
+        Row("util.icon.myTool", DescribeGuiContent(getIcon.Invoke(null, new object[] { typeof(myTool), false })));
+        Row("util.icon.brush", DescribeGuiContent(getIcon.Invoke(null, new object[] { typeof(brush), false })));
+        Row("util.icon.globalA", DescribeGuiContent(getIcon.Invoke(null, new object[] { typeof(ProbeGlobalToolA), false })));
+        Row("util.icon.goCtx", DescribeGuiContent(getIcon.Invoke(null, new object[] { typeof(GameObjectToolContext), false })));
+
+        var getToolbarIcon = util.GetMethod("GetToolbarIcon", k_AnyStatic).MakeGenericMethod(typeof(EditorTool));
+        var moveInst = mgr.GetMethod("GetSingleton", k_AnyStatic, null, new[] { typeof(Type) }, null)
+            .Invoke(null, new object[] { asm.GetType("UnityEditor.MoveTool") });
+        Row("util.toolbarIcon.move", DescribeGuiContent(getToolbarIcon.Invoke(null, new object[] { moveInst })));
+        Row("util.toolbarIcon.null", DescribeGuiContent(getToolbarIcon.Invoke(null, new object[] { null })));
+
+        // EditorToolManager.TryPopToolState & ToolManager.CycleToolContexts / ExitToolContext.
         var origTool = Tools.current;
         var origCtx = ToolManager.activeContextType;
         try
         {
+            var cycleMethod = typeof(ToolManager).GetMethod("CycleToolContexts", k_AnyStatic);
+            var exitMethod = typeof(ToolManager).GetMethod("ExitToolContext", k_AnyStatic);
+            ToolManager.SetActiveContext<GameObjectToolContext>();
+            cycleMethod.Invoke(null, null);
+            Row("tm.cycle.leaves_go", ToolManager.activeContextType != typeof(GameObjectToolContext));
+            exitMethod.Invoke(null, null);
+            Row("tm.exit.returns_go", ToolManager.activeContextType == typeof(GameObjectToolContext));
+
             var tryPop = mgr.GetMethod("TryPopToolState", k_AnyStatic);
             ToolManager.SetActiveContext<GameObjectToolContext>();
             Tools.current = Tool.Move;

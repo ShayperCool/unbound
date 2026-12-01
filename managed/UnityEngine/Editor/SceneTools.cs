@@ -338,7 +338,7 @@ namespace UnityEditor.EditorTools
             if (context != null && (!typeof(EditorToolContext).IsAssignableFrom(context) || context.IsAbstract))
                 throw new ArgumentException("Type must be assignable to EditorToolContext, and not abstract.", "context");
 
-            var ctx = context != null ? context : EditorToolManager.GameObjectToolContextType;
+            var ctx = context != null ? context : typeof(GameObjectToolContext);
             if (EditorToolUtility.IsComponentEditor(ctx))
             {
                 var inst = EditorToolManager.GetComponentContext(ctx, true);
@@ -465,7 +465,7 @@ namespace UnityEditor.EditorTools
                 foreach (var ctx in EditorToolManager.componentContexts)
                     yield return ctx.editorType;
                 foreach (var ctx in EditorToolUtility.availableGlobalToolContexts)
-                    if (ctx.editor != EditorToolManager.GameObjectToolContextType)
+                    if (ctx.editor != typeof(GameObjectToolContext))
                         yield return ctx.editor;
             }
         }
@@ -474,7 +474,7 @@ namespace UnityEditor.EditorTools
         internal static void ExitToolContext()
         {
             if (!Measured(nameof(ExitToolContext))) return;
-            SetActiveContext(EditorToolManager.GameObjectToolContextType);
+            SetActiveContext<GameObjectToolContext>();
         }
 
         [UnityEditor.ShortcutManagement.Shortcut("Tools/Cycle Tool Modes", typeof(ToolShortcutContext), KeyCode.G)]
@@ -489,7 +489,7 @@ namespace UnityEditor.EditorTools
             if (!all.MoveNext())
                 return;
 
-            if (active != null && active.GetType() == EditorToolManager.GameObjectToolContextType)
+            if (active is GameObjectToolContext)
             {
                 SetActiveContext(all.Current);
                 return;
@@ -507,7 +507,7 @@ namespace UnityEditor.EditorTools
             if (all.MoveNext())
                 SetActiveContext(all.Current);
             else
-                SetActiveContext(EditorToolManager.GameObjectToolContextType);
+                SetActiveContext<GameObjectToolContext>();
         }
 
         internal static Tool Current

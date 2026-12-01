@@ -268,7 +268,7 @@ namespace UnityEditor
                 return default;
             }
             if (type == null) throw new System.ArgumentNullException(nameof(type));
-            return EditorIcons.ClassIcon(type);
+            return EditorIcons.OwnClassIcon(type);
         }
 
         [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
