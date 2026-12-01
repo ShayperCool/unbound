@@ -14,9 +14,11 @@
 use crate::audio::mixer::Mixer;
 use std::collections::HashMap;
 use std::sync::{
-    Arc, Mutex, RwLock,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::{RwLock, atomic::AtomicUsize};
 
 /// A recording device exposed by `Microphone.devices`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +65,15 @@ pub fn resolve_device_target<'a>(
 pub fn resolve_device_key(devices: &[DeviceInfo], device_name: Option<&str>) -> Option<DeviceKey> {
     resolve_device_target(devices, device_name)
         .map(|target| target.map_or(DeviceKey::Default, |t| DeviceKey::Source(t.to_string())))
+}
+
+/// Returns the backend source identifier for `key` (`devices[0].target` for `Default`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn target_for_device_key<'a>(devices: &'a [DeviceInfo], key: &'a DeviceKey) -> Option<&'a str> {
+    match key {
+        DeviceKey::Default => devices.first().and_then(|d| d.target.as_deref()),
+        DeviceKey::Source(source) => Some(source.as_str()),
+    }
 }
 
 /// Pure ring-buffer state shared between a capture callback and `Microphone.GetPosition`/`IsRecording`.
@@ -246,7 +257,8 @@ impl QueryTable {
         streams: impl IntoIterator<Item = (&'a DeviceKey, Arc<StreamQueryState>)>,
     ) {
         let mut q = table.write().unwrap_or_else(|e| e.into_inner());
-        q.devices.clone_from_slice_or_vec(devices);
+        q.devices.clear();
+        q.devices.extend_from_slice(devices);
         q.default_stream = None;
         q.source_streams.clear();
         for (key, entry) in streams {
@@ -283,19 +295,6 @@ impl QueryTable {
             }
             _ => 0,
         }
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-trait VecCloneFromSlice<T> {
-    fn clone_from_slice_or_vec(&mut self, src: &[T]);
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl<T: Clone> VecCloneFromSlice<T> for Vec<T> {
-    fn clone_from_slice_or_vec(&mut self, src: &[T]) {
-        self.clear();
-        self.extend_from_slice(src);
     }
 }
 
@@ -760,16 +759,6 @@ mod backend {
             resolve_device_key(&self.cached_devices, device_name)
         }
 
-        fn target_for_key<'a>(&'a self, key: &'a DeviceKey) -> Option<&'a str> {
-            match key {
-                DeviceKey::Default => self
-                    .cached_devices
-                    .first()
-                    .and_then(|d| d.target.as_deref()),
-                DeviceKey::Source(s) => Some(s.as_str()),
-            }
-        }
-
         fn stop_stream_entry(&mut self, key: &DeviceKey) {
             let Some(active) = self.streams.remove(key) else {
                 return;
@@ -853,7 +842,8 @@ mod backend {
                 );
             }
 
-            let target = self.target_for_key(&key).and_then(|s| CString::new(s).ok());
+            let target = target_for_device_key(&self.cached_devices, &key)
+                .and_then(|s| CString::new(s).ok());
             let spec = PaSampleSpec {
                 format: PA_SAMPLE_FLOAT32LE,
                 rate: frequency as u32,
@@ -1484,7 +1474,9 @@ mod backend {
                 )
             };
             if status == NO_ERR {
-                let actual_count = (actual_size as usize) / std::mem::size_of::<AudioValueRange>();
+                let actual_count = ((actual_size as usize)
+                    / std::mem::size_of::<AudioValueRange>())
+                .min(ranges.len());
                 let pairs: Vec<(f64, f64)> = ranges[..actual_count]
                     .iter()
                     .map(|r| (r.m_minimum, r.m_maximum))
@@ -1555,7 +1547,8 @@ mod backend {
         if status != NO_ERR {
             return (Vec::new(), HashMap::new());
         }
-        let actual_count = (actual_size as usize) / std::mem::size_of::<AudioDeviceID>();
+        let actual_count =
+            ((actual_size as usize) / std::mem::size_of::<AudioDeviceID>()).min(ids.len());
         let default_id = query_default_input_device_id();
 
         let mut entries = Vec::new();
@@ -1702,20 +1695,12 @@ mod backend {
         }
 
         fn device_caps(&mut self, device_name: Option<&str>) -> (i32, i32) {
-            if self.cached_devices.is_empty() {
-                self.refresh_devices();
-            }
-            let Some(target) = resolve_device_target(&self.cached_devices, device_name) else {
+            let Some(key) = self.resolve_device_key_or_init(device_name) else {
                 return (0, 0);
             };
-            let uid = match target {
-                None => self
-                    .cached_devices
-                    .first()
-                    .and_then(|d| d.target.as_deref()),
-                Some(u) => Some(u),
-            };
-            let Some(dev_id) = uid.and_then(|u| self.device_ids.get(u).copied()) else {
+            let Some(dev_id) = target_for_device_key(&self.cached_devices, &key)
+                .and_then(|u| self.device_ids.get(u).copied())
+            else {
                 return (0, 0);
             };
             query_device_sample_rate_caps(dev_id)
@@ -1863,8 +1848,8 @@ mod backend {
                 );
             }
 
-            if let DeviceKey::Source(ref uid) = key {
-                let Ok(c_uid) = CString::new(uid.as_str()) else {
+            if let Some(uid) = target_for_device_key(&self.cached_devices, &key) {
+                let Ok(c_uid) = CString::new(uid) else {
                     return cleanup_fail(queue, "CoreAudio invalid device UID".to_string());
                 };
                 let cf_uid = unsafe {
