@@ -40,9 +40,14 @@
 {"k":"cam_trans_near.leftMidNonZero","v":true}
 {"k":"depthBounds.near.at032.quadInFront","v":true}
 {"k":"depthBounds.near.at038.quadInFront","v":false}
+{"k":"depthBounds.near.far100_at0302.quadInFront","v":true}
+{"k":"depthBounds.near.far100_at0308.quadInFront","v":false}
+{"k":"depthBounds.far.at900.quadInFront","v":true}
+{"k":"depthBounds.far.at985.quadInFront","v":true}
+{"k":"depthBounds.far.at989.quadInFront","v":true}
+{"k":"depthBounds.far.at991.quadInFront","v":false}
 {"k":"depthBounds.far.at995.quadInFront","v":false}
-{"k":"depthBounds.far.at999_5.quadInFront","v":false}
-{"k":"depthBounds.far.at999_9.quadInFront","v":false}
-{"k":"depthBounds.far.at999_98.quadInFront","v":false}
+{"k":"depthBounds.far.far100_at98_5.quadInFront","v":true}
+{"k":"depthBounds.far.far100_at99_5.quadInFront","v":false}
 {"k":"warnings.count","v":0}
 {"k":"complete","v":true}
