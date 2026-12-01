@@ -1,0 +1,124 @@
+{"k":"attr.defaultPriority","v":"1000"}
+{"k":"attr.tool.1","v":"My Tool|null|null|1000|null|1000"}
+{"k":"attr.tool.2","v":"Comp Tool|UnityEngine.BoxCollider|null|1000|null|1000"}
+{"k":"attr.tool.3","v":"Ctx Tool|UnityEngine.BoxCollider|EditorToolsManagerProbe+ProbeCustomContext|1000|null|1000"}
+{"k":"attr.tool.4","v":"Var Tool|null|EditorToolsManagerProbe+ProbeCustomContext|1000|EditorToolsManagerProbe+ProbeVariantGroup|1000"}
+{"k":"attr.tool.5","v":"VarPrio Tool|null|EditorToolsManagerProbe+ProbeCustomContext|50|EditorToolsManagerProbe+ProbeVariantGroup|1000"}
+{"k":"attr.tool.6","v":"Full Tool|UnityEngine.Transform|EditorToolsManagerProbe+ProbeCustomContext|50|EditorToolsManagerProbe+ProbeVariantGroup|25"}
+{"k":"attr.tool.bad_ctx","v":"ex:ArgumentException:editorToolContext"}
+{"k":"attr.ctx.default","v":"|null|null|1000|null|1000"}
+{"k":"attr.ctx.explicit","v":"My Ctx|UnityEngine.BoxCollider|null|1000|null|1000"}
+{"k":"attr.tool.usage","v":"Class|False|False"}
+{"k":"attr.ctx.usage","v":"Class|False|False"}
+{"k":"tool.defaults","v":"null|False|True"}
+{"k":"tool.target_sel","v":"true"}
+{"k":"tool.targets_sel_count","v":"2"}
+{"k":"tool.target_explicit","v":"true"}
+{"k":"tool.targets_explicit_count","v":"1"}
+{"k":"tool.targets_empty_fallback_count","v":"2"}
+{"k":"ctx.target_sel","v":"true"}
+{"k":"ctx.targets_sel_count","v":"2"}
+{"k":"ctx.target_explicit","v":"true"}
+{"k":"ctx.targets_explicit_count","v":"1"}
+{"k":"ctx.default_additional_count","v":"0"}
+{"k":"ctx.resolve.none","v":"UnityEditor.NoneTool"}
+{"k":"ctx.resolve.view","v":"UnityEditor.ViewModeTool"}
+{"k":"ctx.resolve.custom","v":"null"}
+{"k":"ctx.resolve.move","v":"UnityEditor.MoveTool"}
+{"k":"ctx.resolve.rotate","v":"UnityEditor.RotateTool"}
+{"k":"ctx.resolve.scale","v":"UnityEditor.ScaleTool"}
+{"k":"ctx.resolve.rect","v":"UnityEditor.RectTool"}
+{"k":"ctx.resolve.transform","v":"UnityEditor.TransformTool"}
+{"k":"ctx.getType.view","v":"ex:ArgumentException:"}
+{"k":"ctx.getType.custom","v":"ex:ArgumentException:"}
+{"k":"ctx.getType.none","v":"ex:ArgumentException:"}
+{"k":"ctx.resolve.invalid_non_tool","v":"null"}
+{"k":"ctx.resolve.invalid_abstract","v":"null"}
+{"k":"ctx.custom.resolve.move","v":"EditorToolsManagerProbe+ProbeContextMoveTool"}
+{"k":"ctx.custom.resolve.rotate","v":"UnityEditor.RotateTool"}
+{"k":"tm.setA.events","v":"TM.toolChanging,Old.toolChanging,ToolA.OnActivated,TM.toolChanged,Old.toolChanged"}
+{"k":"tm.setA.state","v":"Custom|EditorToolsManagerProbe+ProbeGlobalToolA|UnityEditor.EditorTools.GameObjectToolContext"}
+{"k":"tm.setA.old_type","v":"EditorToolsManagerProbe+ProbeGlobalToolA"}
+{"k":"tm.setA.again_events","v":"0"}
+{"k":"tm.setB.events","v":"TM.toolChanging,Old.toolChanging,ToolA.OnWillBeDeactivated,ToolB.OnActivated,TM.toolChanged,Old.toolChanged"}
+{"k":"tm.setB.state","v":"Custom|EditorToolsManagerProbe+ProbeGlobalToolB"}
+{"k":"tm.isActive.true","v":"true"}
+{"k":"tm.isActive.false","v":"false"}
+{"k":"old.isActive.true","v":"true"}
+{"k":"old.isActive.false","v":"false"}
+{"k":"tm.setNullTool.state","v":"None|UnityEditor.NoneTool"}
+{"k":"tm.setType.abstract","v":"ex:ArgumentException:"}
+{"k":"tm.setType.nonTool","v":"ex:ArgumentException:"}
+{"k":"tm.setType.null","v":"ex:ArgumentException:"}
+{"k":"tm.restorePrev.after_rotate_A","v":"Rotate|UnityEditor.RotateTool"}
+{"k":"tm.restorePrev.after_move_A_B","v":"Custom|EditorToolsManagerProbe+ProbeGlobalToolA"}
+{"k":"tm.restorePersist.after_move_A_B","v":"Move|UnityEditor.MoveTool"}
+{"k":"tm.tools_custom_restores_last","v":"Custom|EditorToolsManagerProbe+ProbeGlobalToolA"}
+{"k":"tm.variant_same_group_restore","v":"Scale|UnityEditor.ScaleTool"}
+{"k":"tm.restorePrev.after_view","v":"Rect|UnityEditor.RectTool"}
+{"k":"old.restorePersist_calls_restorePrev","v":"Custom|EditorToolsManagerProbe+ProbeGlobalToolA"}
+{"k":"old.restorePrev","v":"Custom|EditorToolsManagerProbe+ProbeGlobalToolB"}
+{"k":"tm.reentrant.onActivated","v":"InvalidOperationException"}
+{"k":"tm.reentrant.onDeactivated","v":"InvalidOperationException"}
+{"k":"tm.reentrant.after_deact_type","v":"EditorToolsManagerProbe+ProbeGlobalToolA"}
+{"k":"tm.compTool.no_sel","v":"ex:InvalidOperationException"}
+{"k":"tm.compCtx.no_sel","v":"ex:InvalidOperationException"}
+{"k":"tm.compTool.sel_before_rebuild","v":"ex:InvalidOperationException"}
+{"k":"tm.compTool.sel_after_rebuild","v":"ex:InvalidOperationException"}
+{"k":"tm.compCtx.sel_after_rebuild","v":"ex:InvalidOperationException"}
+{"k":"tm.refresh","v":"ok:ok"}
+{"k":"ctx.switch_move.events","v":"TM.ctxChanging,CustomCtx.OnActivated,TM.toolChanging,CtxMove.OnActivated,TM.toolChanged,TM.ctxChanged"}
+{"k":"ctx.switch_move.state","v":"Move|EditorToolsManagerProbe+ProbeContextMoveTool|EditorToolsManagerProbe+ProbeCustomContext"}
+{"k":"ctx.isActive.true","v":"true"}
+{"k":"ctx.isActive.false","v":"false"}
+{"k":"ctx.switch_same.events","v":"0"}
+{"k":"ctx.switch_null.events","v":"CustomCtx.OnWillBeDeactivated,TM.ctxChanging,TM.toolChanging,CtxMove.OnWillBeDeactivated,TM.toolChanged,TM.ctxChanged"}
+{"k":"ctx.switch_null.state","v":"Move|UnityEditor.MoveTool|UnityEditor.EditorTools.GameObjectToolContext"}
+{"k":"ctx.null_move_fallback","v":"Rotate|UnityEditor.RotateTool|EditorToolsManagerProbe+ProbeNullMoveContext"}
+{"k":"ctx.all_null_fallback","v":"None|UnityEditor.NoneTool|EditorToolsManagerProbe+ProbeAllNullContext"}
+{"k":"ctx.set.abstract","v":"ex:ArgumentException:context"}
+{"k":"ctx.set.nonCtx","v":"ex:ArgumentException:context"}
+{"k":"ctx.reentrant.onActivated","v":"InvalidOperationException"}
+{"k":"ctx.reentrant.onDeactivated","v":"InvalidOperationException"}
+{"k":"ctx.reentrant.after_deact_ctx","v":"UnityEditor.EditorTools.GameObjectToolContext"}
+{"k":"snap.custom_false","v":"False|False"}
+{"k":"snap.custom_true","v":"True|True"}
+{"k":"util.sanitize.1","v":"Foo/Bar"}
+{"k":"util.sanitize.2","v":"Line1 Line2 Line3"}
+{"k":"util.nameFromPath.1","v":"Leaf"}
+{"k":"util.nameFromPath.2","v":"NoSlash"}
+{"k":"util.menuPath.attr","v":"Probe/Global Tool A"}
+{"k":"util.menuPath.dirty","v":"Line1 Line2"}
+{"k":"util.menuPath.unattr_tool","v":"Probe Unattributed Tool"}
+{"k":"util.menuPath.unattr_ctx","v":"Probe Unattributed"}
+{"k":"util.toolName.attr","v":"Global Tool A"}
+{"k":"util.toolName.unattr_ctx","v":"Probe Unattributed"}
+{"k":"util.isCompEditor.global","v":"false"}
+{"k":"util.isCompEditor.compTool","v":"true"}
+{"k":"util.isCompEditor.compCtx","v":"true"}
+{"k":"util.isCompEditor.unattr","v":"false"}
+{"k":"util.isCompTool.global","v":"false"}
+{"k":"util.isCompTool.comp","v":"true"}
+{"k":"util.isManip","v":"0,0,1,1,1,1,1,0"}
+{"k":"util.metaB","v":"EditorToolsManagerProbe+ProbeGlobalToolB|EditorToolsManagerProbe+ProbeVariantGroup|200|10"}
+{"k":"util.variantsB","v":"EditorToolsManagerProbe+ProbeGlobalToolB,EditorToolsManagerProbe+ProbeGlobalToolB2"}
+{"k":"prefs.get","v":"EditorToolsManagerProbe+ProbeGlobalToolB2"}
+{"k":"prefs.missing","v":"null"}
+{"k":"mgr.tryPop.move_go","v":"false"}
+{"k":"mgr.tryPop.custom_to_move","v":"True|Move|UnityEditor.MoveTool"}
+{"k":"mgr.tryPop.customCtx_to_go","v":"True|UnityEditor.EditorTools.GameObjectToolContext|UnityEditor.MoveTool"}
+{"k":"mgr.tryPop.view","v":"false"}
+{"k":"loc.attr.default","v":"null"}
+{"k":"loc.attr.named","v":"NamedGroup"}
+{"k":"l10n.group.null","v":"null"}
+{"k":"l10n.group.noAttr","v":"null"}
+{"k":"l10n.group.explicit","v":"ExplicitProbeGroup"}
+{"k":"l10n.group.defaultName","v":"ProbeLocDefault"}
+{"k":"l10n.trObj.plain","v":"Hello"}
+{"k":"l10n.trObj.nullCtx","v":"Hello"}
+{"k":"l10n.trObj.nullStr","v":"null"}
+{"k":"l10n.trAsm.plain","v":"World"}
+{"k":"l10n.trAsm.nullAsm","v":"World"}
+{"k":"l10n.trAsm.empty","v":""}
+{"k":"l10n.clearCache","v":"ok:ok"}
+{"k":"complete","v":true}
