@@ -40,9 +40,10 @@ namespace UnityEditor
         public static bool DisplayDialog(string title, string message, string ok) => DisplayDialog(title, message, ok, "");
 
         /// <summary>A complex dialog nobody can answer: validates arguments as Unity 6000.0 does
-        /// and answers its cancel button (1) with no log (matches the Linux Unity 6000.0.71f1
-        /// batch-mode Editor, tests/projects/editorui and tests/projects/editordialogstags).</summary>
-        [Unbound.EditorFaithful("measured: tests/projects/editorui, tests/projects/editordialogstags EditorUtility.DisplayDialogComplex")]
+        /// and answers its cancel button (2 when <paramref name="alt"/> is "Cancel" ignoring ASCII
+        /// case, else 1) with no log (measured: tests/projects/editorui,
+        /// tests/projects/editordialogstags, tests/projects/editorutilsprogram).</summary>
+        [Unbound.EditorFaithful("measured: tests/projects/editorui, tests/projects/editordialogstags, tests/projects/editorutilsprogram EditorUtility.DisplayDialogComplex")]
         public static int DisplayDialogComplex(string title, string message, string ok, string cancel, string alt)
         {
             if (Compat.EditorDialogsTagsMeasured)
@@ -52,7 +53,7 @@ namespace UnityEditor
                 if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(message))
                     throw new ArgumentException("Both 'title' and 'message' strings are null or empty");
             }
-            return 1;
+            return Compat.EditorUtilsProgramMeasured && string.Equals(alt, "Cancel", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
         }
 
         /// <summary>Reads a persisted dialog opt-out decision from <see cref="EditorPrefs"/>

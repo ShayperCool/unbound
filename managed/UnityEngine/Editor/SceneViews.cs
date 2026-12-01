@@ -769,6 +769,16 @@ namespace UnityEditor
 
         public static bool FrameLastActiveSceneViewWithLock() => false;
 
+        internal static Transform GetDefaultParentObjectIfSet()
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.GetDefaultParentObjectIfSet");
+                return default;
+            }
+            return null;
+        }
+
 #pragma warning disable CS0067 // No scene view draws.
         public static event Action<SceneView> beforeSceneGui;
         public static event Action<SceneView> duringSceneGui;

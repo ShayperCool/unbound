@@ -1101,8 +1101,27 @@ namespace UnityEditor
 
         public static string FormatBytes(int bytes) => FormatBytes((long)bytes);
 
+        internal static GameObject Internal_CreateGameObjectWithHideFlags(string name, HideFlags flags)
+        {
+            if (!Compat.EditorUtilsProgramMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.Internal_CreateGameObjectWithHideFlags");
+                return default;
+            }
+            return GameObject.CreateBareWithHideFlags(name, flags);
+        }
+
         public static GameObject CreateGameObjectWithHideFlags(string name, HideFlags flags, params Type[] components)
         {
+            if (Compat.EditorUtilsProgramMeasured)
+            {
+                var raw = Internal_CreateGameObjectWithHideFlags(name, flags);
+                raw.AddComponent(typeof(Transform));
+                if (components != null)
+                    foreach (Type t in components)
+                        raw.AddComponent(t);
+                return raw;
+            }
             var go = new GameObject(name, components);
             go.hideFlags = flags;
             return go;

@@ -101,6 +101,12 @@ namespace Unbound.Runtime
             }
             if (typeof(Transform).IsAssignableFrom(type))
             {
+                if (go.m_Transform == null)
+                {
+                    var added = go.AddTransform(type);
+                    beforeLifecycle?.Invoke(added);
+                    return added;
+                }
                 if (type == typeof(RectTransform) && !(go.m_Transform is RectTransform))
                 {
                     // A loaded prefab asset keeps its Transform (Unity 6000.0.71f1,

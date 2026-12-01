@@ -264,7 +264,12 @@ namespace UnityEditor
         [global::System.@ObsoleteAttribute("Use GetPrefabAssetType and GetPrefabInstanceStatus to get the full picture about Prefab types.")]
         public static PrefabType GetPrefabType(Object target)
         {
-            if (target == null) return PrefabType.None;
+            if (target == null)
+            {
+                if (Compat.EditorUtilsProgramMeasured)
+                    throw new ArgumentNullException("componentOrGameObject");
+                return PrefabType.None;
+            }
             var type = GetPrefabAssetType(target);
             if (InPrefabAsset(target)) return type == PrefabAssetType.Model ? PrefabType.ModelPrefab : PrefabType.Prefab;
             if (!InInstance(target)) return PrefabType.None;

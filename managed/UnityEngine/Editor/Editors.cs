@@ -8,6 +8,13 @@ using Object = UnityEngine.Object;
 
 namespace UnityEditor
 {
+    public enum InspectorMode
+    {
+        Normal = 0,
+        Debug = 1,
+        DebugInternal = 2,
+    }
+
     /// <summary>
     /// An inspector of objects: the [CustomEditor] class for their type (else the Editor's own for
     /// built-in types, a generic one for others), its targets and its SerializedObject, OnEnable when
@@ -19,7 +26,31 @@ namespace UnityEditor
         internal Object[] m_Targets;
         internal Object m_Context;
         internal SerializedObject m_SerializedObject;
+        internal bool hideInspector;
+        InspectorMode m_InspectorMode;
         bool m_FirstInspectedEditor;
+
+        internal InspectorMode inspectorMode
+        {
+            get
+            {
+                if (!Compat.EditorUtilsProgramMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.inspectorMode");
+                    return default;
+                }
+                return m_InspectorMode;
+            }
+            set
+            {
+                if (!Compat.EditorUtilsProgramMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.inspectorMode");
+                    return;
+                }
+                m_InspectorMode = value;
+            }
+        }
 
         internal bool firstInspectedEditor
         {
