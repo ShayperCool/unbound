@@ -46,8 +46,6 @@ namespace UnityEngine
         internal int m_HeightsVersion;
         /// <summary>Bumped when the levels of detail follow the heights (all but SetHeightsDelayLOD).</summary>
         internal int m_LodVersion;
-        int m_DelayingLod;
-        int m_DelayingHoles;
         struct DirtyRect
         {
             public bool Has;
@@ -72,8 +70,8 @@ namespace UnityEngine
             {
                 const int cell = PatchHeights.Cells;
                 int side = Math.Max(1, (resolution - 1) / cell);
-                int px0 = Math.Min(side - 1, Math.Max(0, (MinX - 1) / cell));
-                int py0 = Math.Min(side - 1, Math.Max(0, (MinY - 1) / cell));
+                int px0 = Math.Min(side - 1, Math.Max(0, (MinX - 2) / cell));
+                int py0 = Math.Min(side - 1, Math.Max(0, (MinY - 2) / cell));
                 int px1 = Math.Min(side - 1, MaxX / cell);
                 int py1 = Math.Min(side - 1, MaxY / cell);
                 int x0 = px0 * cell, y0 = py0 * cell;
@@ -238,8 +236,17 @@ namespace UnityEngine
             return result;
         }
 
-        public void SetHeights(int xBase, int yBase, float[,] heights)
+        public void SetHeights(int xBase, int yBase, float[,] heights) => SetHeightsCore(xBase, yBase, heights, delayLod: false);
+
+        /// <summary>SetHeights without working out the levels of detail again: the patches the
+        /// heights touch take an endless error (drawn at their finest) until SyncHeightmap, their
+        /// height ranges follow at once (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/terrainlod).</summary>
+        public void SetHeightsDelayLOD(int xBase, int yBase, float[,] heights) => SetHeightsCore(xBase, yBase, heights, delayLod: true);
+
+        void SetHeightsCore(int xBase, int yBase, float[,] heights, bool delayLod)
         {
+            var pendingPatches = delayLod && heights != null ? Patches() : null;
             if (heights == null) throw new NullReferenceException();
             int height = heights.GetLength(0), width = heights.GetLength(1);
             if (xBase < 0 || yBase < 0 || xBase + width > m_Resolution || yBase + height > m_Resolution)
@@ -247,33 +254,14 @@ namespace UnityEngine
             for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++)
                     m_Heights[(yBase + y) * m_Resolution + xBase + x] = (ushort)Mathf.RoundToInt(Mathf.Clamp01(heights[y, x]) * MaxHeight);
-            bool synched = m_DelayingLod == 0;
+            bool synched = !delayLod;
             var region = new RectInt(xBase, yBase, width, height);
-            if (Compat.TerrainCallbacksMeasured && !synched)
+            if (Compat.TerrainCallbacksMeasured && delayLod)
                 m_DirtyHeightmap.Add(region, m_Resolution);
             HeightsChanged(synched);
-            if (!synched && m_PendingDelayPatches != null && heights.Length > 0)
-                m_PendingDelayPatches.Touch(this, xBase, yBase, xBase + width - 1, yBase + height - 1);
+            if (delayLod && pendingPatches != null && heights.Length > 0)
+                pendingPatches.Touch(this, xBase, yBase, xBase + width - 1, yBase + height - 1);
             TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, synched);
-        }
-
-        PatchHeights m_PendingDelayPatches;
-
-        /// <summary>SetHeights without working out the levels of detail again: the patches the
-        /// heights touch take an endless error (drawn at their finest) until SyncHeightmap, their
-        /// height ranges follow at once (matches the Unity 6000.0.71f1 Editor,
-        /// tests/projects/terrainlod).</summary>
-        public void SetHeightsDelayLOD(int xBase, int yBase, float[,] heights)
-        {
-            var prev = m_PendingDelayPatches;
-            m_PendingDelayPatches = heights != null ? Patches() : null;
-            m_DelayingLod++;
-            try { SetHeights(xBase, yBase, heights); }
-            finally
-            {
-                m_DelayingLod--;
-                m_PendingDelayPatches = prev;
-            }
         }
 
         static void ValidateRegion(RectInt region, int resolution)
@@ -301,7 +289,7 @@ namespace UnityEngine
         {
             if (!Compat.TerrainCallbacksMeasured)
             {
-                HeightsChanged(syncControl != TerrainHeightmapSyncControl.None);
+                HeightsChanged();
                 return;
             }
             ValidateRegion(region, m_Resolution);
@@ -514,7 +502,12 @@ namespace UnityEngine
             return result;
         }
 
-        public void SetHoles(int xBase, int yBase, bool[,] holes)
+        public void SetHoles(int xBase, int yBase, bool[,] holes) => SetHolesCore(xBase, yBase, holes, delayLod: false);
+
+        public void SetHolesDelayLOD(int xBase, int yBase, bool[,] holes) =>
+            SetHolesCore(xBase, yBase, holes, delayLod: Compat.TerrainCallbacksMeasured);
+
+        void SetHolesCore(int xBase, int yBase, bool[,] holes, bool delayLod)
         {
             if (holes == null) throw new NullReferenceException();
             int n = m_Resolution - 1, height = holes.GetLength(0), width = holes.GetLength(1);
@@ -523,11 +516,11 @@ namespace UnityEngine
             for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++)
                     m_Solid[(yBase + y) * n + xBase + x] = holes[y, x];
-            bool synched = m_DelayingHoles == 0;
+            bool synched = !delayLod;
             var region = new RectInt(xBase, yBase, width, height);
             if (Compat.TerrainCallbacksMeasured)
             {
-                if (!synched) m_DirtyHoles.Add(region, holesResolution);
+                if (delayLod) m_DirtyHoles.Add(region, holesResolution);
                 HeightsChanged(synched);
                 TerrainCallbacks.InvokeTextureChangedCallback(this, HolesTextureName, region, synched);
             }
@@ -535,18 +528,6 @@ namespace UnityEngine
             {
                 HeightsChanged();
             }
-        }
-
-        public void SetHolesDelayLOD(int xBase, int yBase, bool[,] holes)
-        {
-            if (!Compat.TerrainCallbacksMeasured)
-            {
-                SetHoles(xBase, yBase, holes);
-                return;
-            }
-            m_DelayingHoles++;
-            try { SetHoles(xBase, yBase, holes); }
-            finally { m_DelayingHoles--; }
         }
 
         public Texture holesTexture

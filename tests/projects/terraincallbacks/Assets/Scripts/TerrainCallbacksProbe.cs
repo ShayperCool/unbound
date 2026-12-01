@@ -192,6 +192,10 @@ public sealed class TerrainCallbacksProbe : MonoBehaviour
         td.SyncHeightmap();
         Flush("single.syncXMax16");
 
+        td.SetHeightsDelayLOD(17, 20, new float[1, 1]);
+        td.SyncHeightmap();
+        Flush("single.syncXMin17");
+
         // Mixed delayed + immediate heightmap edits
         td.SetHeightsDelayLOD(20, 20, new float[2, 2]);
         td.SetHeights(1, 1, new float[2, 2]);
@@ -269,6 +273,10 @@ public sealed class TerrainCallbacksProbe : MonoBehaviour
         td.SetHolesDelayLOD(16, 16, new bool[1, 1]);
         td.SyncTexture(TerrainData.HolesTextureName);
         Flush("single.syncHolesBorder16");
+
+        td.SetHolesDelayLOD(14, 14, new bool[2, 2]);
+        td.SyncTexture(TerrainData.HolesTextureName);
+        Flush("single.syncHolesXMax16");
 
         td.SetHolesDelayLOD(2, 2, new bool[2, 2]);
         td.SetHolesDelayLOD(50, 50, new bool[2, 2]);
