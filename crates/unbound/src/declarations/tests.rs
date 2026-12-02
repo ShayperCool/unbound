@@ -1826,3 +1826,243 @@ fn serialized_subshaders_preprocessed_stages_and_all_shaders() {
         "{bad_unsup}"
     );
 }
+
+#[test]
+fn mixed_srp_subshader_separates_runtime_and_serialized_passes() {
+    let scratch = Scratch::new("decl-q864");
+    scratch.write("CGIncludes/UnityCG.cginc", "");
+    let data = scratch.0.join("unity");
+    std::fs::create_dir_all(&data).unwrap();
+
+    // Direct mixed SubShader with isolated SRP/custom LightMode dropped passes (matches URP GBuffer
+    // and tests/projects/graphicsrest Probe/GraphicsRestMixed).
+    scratch.write(
+        "Assets/MixedSrp.shader",
+        r#"Shader "Tests/Q864MixedSrp" {
+            SubShader {
+                Tags { "Queue"="Geometry+5" "Custom"="MixedSub" }
+                Pass {
+                    Name "P0_D3D"
+                    Tags { "LightMode"="LM0" "PassTag"="T0" }
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ KW_MIX_D3D
+                    ENDHLSL
+                }
+                Pass {
+                    Name "P1_GL"
+                    Tags { "LightMode"="UniversalForward" "PassTag"="T1" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ KW_MIX_GL1
+                    ENDHLSL
+                }
+                Pass {
+                    Name "GBuffer"
+                    Tags { "LightMode"="UniversalGBuffer" "PassTag"="T2" }
+                    HLSLPROGRAM
+                    #pragma exclude_renderers gles3 glcore vulkan metal
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ KW_MIX_GBUF
+                    ENDHLSL
+                }
+                Pass {
+                    Name "P3_GL"
+                    Tags { "LightMode"="DepthOnly" "PassTag"="T3" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ KW_MIX_GL2
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+
+    // Unsupported SubShader 0 followed by mixed SRP SubShader 1.
+    scratch.write(
+        "Assets/MixedSubOrder.shader",
+        r#"Shader "Tests/Q864MixedSubOrder" {
+            SubShader {
+                Tags { "Custom"="Sub0D3D" }
+                Pass {
+                    Name "S0_D3D"
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ KW_SO_D3D
+                    ENDHLSL
+                }
+            }
+            SubShader {
+                Tags { "Queue"="Geometry+9" "Custom"="Sub1Mixed" }
+                Pass {
+                    Name "S1_DROP"
+                    Tags { "LightMode"="LM_DROP" }
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ KW_SO_DROP
+                    ENDHLSL
+                }
+                Pass {
+                    Name "S1_KEEP"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ KW_SO_KEEP
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+
+    // Control: dropped pass with built-in render-path LightMode (ForwardBase / Vertex) stays loud.
+    scratch.write(
+        "Assets/MixedBuiltinLm.shader",
+        r#"Shader "Tests/Q864MixedBuiltinLm" {
+            SubShader {
+                Pass {
+                    Name "DROP_FWD"
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+                Pass {
+                    Name "KEEP_GL"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+
+    // Control: mixed SRP shader where a dropped pass fails to resolve stays serialized_subshaders_known=false.
+    scratch.write(
+        "Assets/MixedBadDrop.shader",
+        r#"Shader "Tests/Q864MixedBadDrop" {
+            SubShader {
+                Tags { "LightMode"="UniversalGBuffer" }
+                CGPROGRAM
+                #pragma only_renderers d3d11
+                #pragma surface surf Lambert nolightmap
+                struct Input { float2 uv; };
+                void surf(Input i, inout SurfaceOutput o) {}
+                ENDCG
+                Pass {
+                    Name "KEEP_GL"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+
+    let provider = Provider::new(inputs(
+        &scratch,
+        scratch.0.join("CGIncludes"),
+        data.clone(),
+        MEASURED,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+
+    let mixed = ask(&provider, "Tests/Q864MixedSrp");
+    assert_eq!(mixed["subshaders_known"], true, "{mixed}");
+    assert_eq!(mixed["serialized_subshaders_known"], true, "{mixed}");
+    assert_eq!(mixed["reason"], "", "{mixed}");
+    assert_eq!(mixed["serialized_subshader_count"], 1, "{mixed}");
+    let rt_passes = mixed["subshaders"][0]["passes"].as_array().unwrap();
+    let ser_passes = mixed["serialized_subshaders"][0]["passes"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rt_passes.len(), 2, "{mixed}");
+    assert_eq!(rt_passes[0]["name"], "P1_GL");
+    assert_eq!(rt_passes[1]["name"], "P3_GL");
+    assert_eq!(ser_passes.len(), 4, "{mixed}");
+    assert_eq!(ser_passes[0]["name"], "P0_D3D");
+    assert_eq!(ser_passes[1]["name"], "P1_GL");
+    assert_eq!(ser_passes[2]["name"], "GBuffer");
+    assert_eq!(ser_passes[3]["name"], "P3_GL");
+    assert!(
+        ser_passes[0]["stage_keywords"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["KW_MIX_D3D", 127])),
+        "{ser_passes:?}"
+    );
+    assert!(
+        ser_passes[2]["stage_keywords"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["KW_MIX_GBUF", 127])),
+        "{ser_passes:?}"
+    );
+
+    let sub_order = ask(&provider, "Tests/Q864MixedSubOrder");
+    assert_eq!(sub_order["subshaders_known"], true, "{sub_order}");
+    assert_eq!(
+        sub_order["serialized_subshaders_known"], true,
+        "{sub_order}"
+    );
+    assert_eq!(sub_order["reason"], "", "{sub_order}");
+    assert_eq!(sub_order["subshaders"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        sub_order["subshaders"][0]["passes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(sub_order["subshaders"][0]["passes"][0]["name"], "S1_KEEP");
+    let ser_subs = sub_order["serialized_subshaders"].as_array().unwrap();
+    assert_eq!(ser_subs.len(), 2);
+    assert_eq!(ser_subs[0]["passes"].as_array().unwrap().len(), 1);
+    assert_eq!(ser_subs[0]["passes"][0]["name"], "S0_D3D");
+    assert_eq!(ser_subs[1]["passes"].as_array().unwrap().len(), 2);
+    assert_eq!(ser_subs[1]["passes"][0]["name"], "S1_DROP");
+    assert_eq!(ser_subs[1]["passes"][1]["name"], "S1_KEEP");
+
+    let builtin_lm = ask(&provider, "Tests/Q864MixedBuiltinLm");
+    assert_eq!(builtin_lm["subshaders_known"], true, "{builtin_lm}");
+    assert_eq!(
+        builtin_lm["serialized_subshaders_known"], false,
+        "{builtin_lm}"
+    );
+    assert!(builtin_lm["serialized_subshaders"].is_null());
+    assert!(!builtin_lm["reason"].as_str().unwrap_or("").is_empty());
+
+    let bad_drop = ask(&provider, "Tests/Q864MixedBadDrop");
+    assert_eq!(bad_drop["subshaders_known"], true, "{bad_drop}");
+    assert_eq!(bad_drop["serialized_subshaders_known"], false, "{bad_drop}");
+    assert!(bad_drop["serialized_subshaders"].is_null());
+    assert!(!bad_drop["reason"].as_str().unwrap_or("").is_empty());
+
+    // Unmeasured release stays gated by Compat/ShaderKeywordRules.
+    let unmeasured = Provider::new(inputs(
+        &scratch,
+        scratch.0.join("CGIncludes"),
+        data,
+        None,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let unm = ask(&unmeasured, "Tests/Q864MixedSrp");
+    assert_eq!(unm["subshaders_known"], false, "{unm}");
+    assert_eq!(unm["serialized_subshaders_known"], false, "{unm}");
+    assert_eq!(unm["keywords_known"], false, "{unm}");
+    assert!(!unm["reason"].as_str().unwrap_or("").is_empty());
+}

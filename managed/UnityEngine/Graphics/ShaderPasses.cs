@@ -401,10 +401,20 @@ namespace UnityEngine
         public ShaderTagId FindPassTagValue(int passIndex, ShaderTagId tagName)
         {
             var info = Unbound.Runtime.ShaderPassInfo.Of(this);
-            if (info == null || passIndex < 0 || passIndex >= info.Passes.Count) return ShaderTagId.none;
-            var tags = passIndex < info.QueryTags.Count ? info.QueryTags[passIndex] : info.Passes[passIndex].Tags;
-            var value = Unbound.Runtime.ShaderDeclarations.Tag(tags, tagName.name);
-            return value != null ? new ShaderTagId(value) : ShaderTagId.none;
+            if (info != null)
+            {
+                if (passIndex < 0 || passIndex >= info.Passes.Count) return ShaderTagId.none;
+                var tags = passIndex < info.QueryTags.Count ? info.QueryTags[passIndex] : info.Passes[passIndex].Tags;
+                var value = Unbound.Runtime.ShaderDeclarations.Tag(tags, tagName.name);
+                return value != null ? new ShaderTagId(value) : ShaderTagId.none;
+            }
+            if (ActiveSubShader("Shader.FindPassTagValue", "returns ShaderTagId.none") is { } sub
+                && passIndex >= 0 && passIndex < sub.Passes.Count)
+            {
+                var value = Unbound.Runtime.ShaderDeclarations.Tag(sub.Passes[passIndex], tagName.name);
+                return value != null ? new ShaderTagId(value) : ShaderTagId.none;
+            }
+            return ShaderTagId.none;
         }
 
         /// <summary>A pass's own tag (without its SubShader's) as Unity stores it: built-in light
