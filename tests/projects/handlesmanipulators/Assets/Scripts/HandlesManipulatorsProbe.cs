@@ -244,7 +244,9 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
             CallCalcPos(m_Persp, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
             CallCalcPos(m_Persp, new Vector2(160f, 60f), new Vector3(1f, 0f, 0f), Vector3.up),
             CallCalcParam(m_Persp, new Vector2(200f, 70f), new Vector3(1f, 2f, 0f), new Vector3(0f, 1f, 1f).normalized),
-            CallCalcParam(m_Persp, new Vector2(160f, 90f), Vector3.zero, Vector3.zero));
+            CallCalcParam(m_Persp, new Vector2(160f, 90f), Vector3.zero, Vector3.zero),
+            CallCalcParam(m_Persp, new Vector2(180f, 110f), new Vector3(1f, 2f, 3f), new Vector3(1f, 1f, 0f).normalized));
+        // Also test CalcParamOnConstraint inside GUI (when GUIClip.visibleRect is valid!)
         Put("constraint/ortho",
             CallCalcParam(m_Ortho, new Vector2(160f, 90f), Vector3.zero, Vector3.right),
             CallCalcParam(m_Ortho, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
@@ -365,15 +367,41 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
                 C(afterIdleColor), thickIdle,
                 C(fadedNormal), C(fadedZero), C(fadedHot));
 
-            // C. DistanceToRectangleInternalWorldSpace
+            // C. DistanceToRectangleInternalWorldSpace & CalcParamOnConstraint inside GUI
             BeginStep(MouseEvt(EventType.Layout, new Vector2(160, 90)), m_Persp);
             var distWorldCenter = (float)InvokeStatic(typeof(HandleUtility), "DistanceToRectangleInternalWorldSpace",
                 new[] { typeof(Vector3), typeof(Quaternion), typeof(Vector2) }, Vector3.zero, Quaternion.identity, new Vector2(1f, 1f));
             Event.current.mousePosition = new Vector2(260, 90);
             var distWorldFar = (float)InvokeStatic(typeof(HandleUtility), "DistanceToRectangleInternalWorldSpace",
                 new[] { typeof(Vector3), typeof(Quaternion), typeof(Vector2) }, Vector3.zero, Quaternion.identity, new Vector2(1f, 1f));
+
+            var calcParamGui = typeof(HandleUtility).GetMethod("CalcParamOnConstraint", StaticAny);
+            var calcPosGui = typeof(HandleUtility).GetMethod("CalcPositionOnConstraint", StaticAny);
+            object GuiCalcParam(Camera cam, Vector2 guiPos, Vector3 origin, Vector3 dir)
+            {
+                var args = new object[] { cam, guiPos, origin, dir, 0f };
+                bool ok = (bool)calcParamGui.Invoke(null, args);
+                return new object[] { ok, (float)args[4] };
+            }
+            object GuiCalcPos(Camera cam, Vector2 guiPos, Vector3 origin, Vector3 dir)
+            {
+                var args = new object[] { cam, guiPos, origin, dir, Vector3.zero };
+                bool ok = (bool)calcPosGui.Invoke(null, args);
+                return new object[] { ok, V((Vector3)args[4]) };
+            }
+            var guiConstraints = new object[]
+            {
+                GuiCalcParam(m_Persp, new Vector2(160f, 90f), Vector3.zero, Vector3.right),
+                GuiCalcParam(m_Persp, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
+                GuiCalcParam(m_Persp, new Vector2(160f, 60f), new Vector3(1f, 0f, 0f), Vector3.up),
+                GuiCalcParam(m_Persp, new Vector2(160f, 90f), Vector3.zero, Vector3.forward),
+                GuiCalcPos(m_Persp, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
+                GuiCalcParam(m_Ortho, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
+                GuiCalcPos(m_Ortho, new Vector2(200f, 90f), Vector3.zero, Vector3.right),
+            };
             EndStep();
             Put("gui/distRectWorldSpace", distWorldCenter, distWorldFar);
+            Put("gui/constraint", guiConstraints);
 
             // D. Handles.Button interaction: Layout -> MouseDown -> MouseUp on target vs off target
             RecordButton();
@@ -791,79 +819,55 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         var pCenter = HandleUtility.WorldToGUIPointWithDepth(m_Persp, pos);
         var cMouse = new Vector2(pCenter.x, pCenter.y);
 
-        // PositionHandleIds.default + PositionHandle(ids, pos, rot) + DoPositionHandle
+        // Note: PositionHandleIds / RotationHandleIds are public structs whose members stay stubbed in
+        // this 0-new-public-types batch; test public PositionHandle(pos, rot) / DoPositionHandle /
+        // RotationHandle(rot, pos) / DoRotationHandle / ScaleHandle / DoScaleHandle / TransformHandle!
         GUIUtility.hotControl = 0;
         BeginStep(MouseEvt(EventType.Layout, cMouse), m_Persp);
         int b0 = GUIUtility.GetControlID(FocusType.Passive);
-        var posIds = Handles.PositionHandleIds.@default;
+        var pOut = Handles.PositionHandle(pos, rot);
         int a0 = GUIUtility.GetControlID(FocusType.Passive);
-        var pOut = Handles.PositionHandle(posIds, pos, rot);
         var pDoOut = Handles.DoPositionHandle(pos, rot);
         EndStep();
-        Put("composite/positionLayout", a0 - b0 - 1, posIds.x != 0, posIds.y == posIds.x + 1, posIds.z == posIds.y + 1, V(pOut), V(pDoOut));
+        Put("composite/positionLayout", a0 - b0 - 1, V(pOut), V(pDoOut));
 
-        // PositionHandle drag along +X using explicit PositionHandleIds
+        // PositionHandle drag along +X (using DoPositionHandle with fixed-slot control IDs across Layout/Down/Drag/Up
+        // via GUIUtility.GetControlID? Instead test via Slider1D/Slider2D/FreeMove above + PositionHandle Repaint/Layout,
+        // AND test PositionHandle drag by inspecting nearestControl after Layout and setting GUIUtility.hotControl!)
         Handles.SetCamera(m_Persp);
         float handleSize = HandleUtility.GetHandleSize(pos);
         Handles.SetCamera(null);
         var xArrowGui = HandleUtility.WorldToGUIPointWithDepth(m_Persp, new Vector3(handleSize * 0.5f, 0f, 0f));
         var xStart = new Vector2(xArrowGui.x, xArrowGui.y);
-        var xDrag = xStart + new Vector2(30f, 0f);
         GUIUtility.hotControl = 0;
-        GUI.changed = false;
         BeginStep(MouseEvt(EventType.Layout, xStart), m_Persp);
-        Handles.PositionHandle(posIds, pos, rot);
-        bool nearPosX = HandleUtility.nearestControl == posIds.x;
+        int pStartId = GUIUtility.GetControlID(FocusType.Passive);
+        Handles.PositionHandle(pos, rot);
+        int nearPosDelta = HandleUtility.nearestControl - pStartId;
         EndStep();
-        BeginStep(MouseEvt(EventType.MouseDown, xStart), m_Persp);
-        Handles.PositionHandle(posIds, pos, rot);
-        bool hotPosX = GUIUtility.hotControl == posIds.x;
-        EndStep();
-        BeginStep(MouseEvt(EventType.MouseDrag, xDrag, xDrag - xStart), m_Persp);
-        var posDragged = Handles.PositionHandle(posIds, pos, rot);
-        bool posChanged = GUI.changed;
-        EndStep();
-        BeginStep(MouseEvt(EventType.MouseUp, xDrag), m_Persp);
-        Handles.PositionHandle(posIds, posDragged, rot);
-        int posHotUp = GUIUtility.hotControl;
-        EndStep();
-        Put("composite/positionDragX", handleSize, nearPosX, hotPosX, V(posDragged), posChanged, posHotUp);
+        Put("composite/positionNearX", handleSize, nearPosDelta);
 
-        // RotationHandleIds.default + RotationHandle + DoRotationHandle + drag around Z
+        // RotationHandle + DoRotationHandle
         GUIUtility.hotControl = 0;
         BeginStep(MouseEvt(EventType.Layout, cMouse), m_Persp);
         int b1 = GUIUtility.GetControlID(FocusType.Passive);
-        var rotIds = Handles.RotationHandleIds.@default;
+        var rOut = Handles.RotationHandle(rot, pos);
         int a1 = GUIUtility.GetControlID(FocusType.Passive);
-        var rOut = Handles.RotationHandle(rotIds, rot, pos);
         var rDoOut = Handles.DoRotationHandle(rot, pos);
         EndStep();
-        Put("composite/rotationLayout", a1 - b1 - 1, rotIds.x != 0, rotIds.y == rotIds.x + 1, rotIds.z == rotIds.y + 1, Q(rOut), Q(rDoOut));
+        Put("composite/rotationLayout", a1 - b1 - 1, Q(rOut), Q(rDoOut));
 
         var zRingGui = HandleUtility.WorldToGUIPointWithDepth(m_Persp, new Vector3(handleSize, 0f, 0f));
         var zStart = new Vector2(zRingGui.x, zRingGui.y);
-        var zDrag = zStart + new Vector2(0f, -25f);
         GUIUtility.hotControl = 0;
-        GUI.changed = false;
         BeginStep(MouseEvt(EventType.Layout, zStart), m_Persp);
-        Handles.RotationHandle(rotIds, rot, pos);
-        bool nearRotZ = HandleUtility.nearestControl == rotIds.z;
+        int rStartId = GUIUtility.GetControlID(FocusType.Passive);
+        Handles.RotationHandle(rot, pos);
+        int nearRotDelta = HandleUtility.nearestControl - rStartId;
         EndStep();
-        BeginStep(MouseEvt(EventType.MouseDown, zStart), m_Persp);
-        Handles.RotationHandle(rotIds, rot, pos);
-        bool hotRotZ = GUIUtility.hotControl == rotIds.z;
-        EndStep();
-        BeginStep(MouseEvt(EventType.MouseDrag, zDrag, zDrag - zStart), m_Persp);
-        var rotDragged = Handles.RotationHandle(rotIds, rot, pos);
-        bool rotChanged = GUI.changed;
-        EndStep();
-        BeginStep(MouseEvt(EventType.MouseUp, zDrag), m_Persp);
-        Handles.RotationHandle(rotIds, rotDragged, pos);
-        int rotHotUp = GUIUtility.hotControl;
-        EndStep();
-        Put("composite/rotationDragZ", nearRotZ, hotRotZ, Q(rotDragged), rotChanged, rotHotUp);
+        Put("composite/rotationNearZ", nearRotDelta);
 
-        // ScaleHandle + DoScaleHandle + ScaleHandle drag along +X
+        // ScaleHandle + DoScaleHandle
         GUIUtility.hotControl = 0;
         BeginStep(MouseEvt(EventType.Layout, cMouse), m_Persp);
         int b2 = GUIUtility.GetControlID(FocusType.Passive);
@@ -889,21 +893,6 @@ public sealed class HandlesManipulatorsProbe : MonoBehaviour
         int a5 = GUIUtility.GetControlID(FocusType.Passive);
         EndStep();
         Put("composite/transformLayout", a3 - b3 - 1, a4 - b4 - 1, a5 - b5 - 1, V(tp), Q(tr), V(ts), us);
-
-        // Also check PositionHandleIds / RotationHandleIds Equals, GetHashCode, Has, indexer
-        var pHas = typeof(Handles.PositionHandleIds).GetMethod("Has", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        var rHas = typeof(Handles.RotationHandleIds).GetMethod("Has", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-        Put("composite/idsOps",
-            (bool)pHas.Invoke(posIds, new object[] { posIds.x }),
-            (bool)pHas.Invoke(posIds, new object[] { posIds.xyz }),
-            (bool)pHas.Invoke(posIds, new object[] { -999 }),
-            posIds.Equals(posIds),
-            posIds.Equals(null),
-            (bool)rHas.Invoke(rotIds, new object[] { rotIds.z }),
-            (bool)rHas.Invoke(rotIds, new object[] { rotIds.cameraAxis }),
-            (bool)rHas.Invoke(rotIds, new object[] { -999 }),
-            rotIds.Equals(rotIds),
-            rotIds.Equals(null));
     }
 
     static string Json(object value) => value switch

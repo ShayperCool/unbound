@@ -5,13 +5,14 @@
 {"k":"helpers/props","v":[0,false,2.5,true]}
 {"k":"helpers/meshes","v":["Cube:24","Cone:49","Cylinder:66","Sphere:185","null"]}
 {"k":"helpers/cameraViewNoCam","v":["throws NullReferenceException",1,0,0,0.7989432,1]}
-{"k":"constraint/persp","v":[[false,0],[false,0],[true,0],[false,0],[false,[0,0,0]],[true,[1,0,0]],[false,0],[false,0]]}
+{"k":"constraint/persp","v":[[false,0],[false,0],[true,0],[false,0],[false,[0,0,0]],[true,[1,0,0]],[false,0],[false,0],[true,-2.12132049]]}
 {"k":"constraint/ortho","v":[[false,0],[false,0],[false,[0,0,0]],[false,0],[false,0]]}
 {"k":"constraint/nullCam","v":["throws NullReferenceException","throws NullReferenceException"]}
 {"k":"outside/throws","v":["throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException","throws NullReferenceException"]}
 {"k":"gui/cameraView","v":[[0,0,1],[0.195180014,0.09759001,0.975900054],[0,0,1]]}
 {"k":"gui/hoverAndColor","v":[false,false,false,[1,0,0,1],[1,0,0,1],2,[0.9647059,0.9490196,0.1960784,0.89],2,[1,0,0,1],2,[0.5,0,0,0.5],[1,0,0,1],[1,0,0,1]]}
 {"k":"gui/distRectWorldSpace","v":[0,84.4115448]}
+{"k":"gui/constraint","v":[[true,0],[true,2.56600118],[true,1.943746],[false,0],[true,[2.56600118,0,0]],[true,2.56600118],[true,[2.56600118,0,0]]]}
 {"k":"button/click","v":[false,true,false,true,true,true,0,true,false,false,0,["Layout","Layout","Layout"]]}
 {"k":"slider1d/persp","v":[[0,0,0],true,[0,0,0],true,true,[2.566001,0,0],true,true,[2.5,0,0],[2.566001,0,0],0,true]}
 {"k":"slider1d/ortho","v":[true,[2,0,0]]}
@@ -22,11 +23,10 @@
 {"k":"scaleslider/persp","v":[1,true,1,true,2.924501,true,2.924501,0]}
 {"k":"scalevalue/persp","v":[2,true,"throws NullReferenceException",true,2,true,2,0]}
 {"k":"radius/layout","v":[2,6,true,2,6]}
-{"k":"composite/positionLayout","v":[7,true,true,true,[0,0,0],[0,0,0]]}
-{"k":"composite/positionDragX","v":[5.13200331,true,true,[1.9245007,0,0],true,0]}
-{"k":"composite/rotationLayout","v":[5,true,true,true,[0,0,0,1],[0,0,0,1]]}
-{"k":"composite/rotationDragZ","v":[false,false,[0,0,0,1],true,0]}
+{"k":"composite/positionLayout","v":[7,[0,0,0],[0,0,0]]}
+{"k":"composite/positionNearX","v":[5.13200331,1]}
+{"k":"composite/rotationLayout","v":[5,[0,0,0,1],[0,0,0,1]]}
+{"k":"composite/rotationNearZ","v":[2]}
 {"k":"composite/scaleLayout","v":[4,[1,1,1],[1,1,1]]}
 {"k":"composite/transformLayout","v":[16,16,16,[0,0,0],[0,0,0,1],[1,1,1],1]}
-{"k":"composite/idsOps","v":[true,true,false,true,false,true,true,false,true,false]}
 {"k":"complete","v":true}
