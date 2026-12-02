@@ -1060,14 +1060,88 @@ public static class DomainClosingListener
             // MonoBehaviour does not pin the unloading AssemblyLoadContext.
             FrameBuilder.s_MotionRendered = true;
             FrameBuilder.EndFrameMotion();
+            FrameBuilder.s_MotionRendered = true;
             try
             {
                 DomainReloadClosesOpenPrefabStageHoldingDomainBehaviour();
+                Assert.False(FrameBuilder.s_MotionRendered);
             }
             finally
             {
                 FrameBuilder.s_MotionRendered = false;
                 FrameBuilder.EndFrameMotion();
+            }
+        }
+
+        [Fact]
+        public void DomainReloadCollectsDomainBehaviourAfterCameraRenderAndPendingMotionRenderer()
+        {
+            var prevProject = ProjectInfo.ProjectPath;
+            var prevUnbound = ProjectInfo.UnboundDirectoryPath;
+            var prevFilter = GameDomain.ImageFilter;
+            var project = Path.Combine(Path.GetTempPath(), "unbound-render-reload-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(project, "Assets"));
+                ProjectInfo.ProjectPath = project;
+                ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
+                GameDomain.ImageFilter = null;
+
+                var asmName = "RenderReloadTestAsm_" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                var dllPath = EmitAssembly(project, asmName, @"
+using UnityEngine;
+public sealed class DomainRenderedMarker : MonoBehaviour { }
+");
+                var gameAsm = new GameAssembly
+                {
+                    Name = asmName,
+                    Dll = dllPath,
+                    SourcePath = "Assets/Editor/DomainRenderedMarker.cs",
+                    Editor = true,
+                    Sources = new[] { "Assets/Editor/DomainRenderedMarker.cs" },
+                };
+                GameDomain.Load(new List<GameAssembly> { gameAsm }, facadeDir: null, collectible: true);
+
+                FrameBuilder.s_MotionRendered = true;
+                FrameBuilder.EndFrameMotion();
+                FrameBuilder.s_MotionRendered = true;
+
+                RenderAndDestroyDomainMeshRenderer(asmName);
+
+                bool collected = EditStartupDomainReload.Reload();
+                Assert.True(collected);
+                Assert.False(FrameBuilder.s_MotionRendered);
+            }
+            finally
+            {
+                FrameBuilder.s_MotionRendered = false;
+                FrameBuilder.EndFrameMotion();
+                GameDomain.ImageFilter = prevFilter;
+                ProjectInfo.ProjectPath = prevProject;
+                ProjectInfo.UnboundDirectoryPath = prevUnbound;
+                try { Directory.Delete(project, true); } catch { }
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void RenderAndDestroyDomainMeshRenderer(string asmName)
+        {
+            var asm = GameDomain.Find(asmName);
+            Assert.NotNull(asm);
+            var markerType = asm.GetType("DomainRenderedMarker");
+            var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            cube.AddComponent(markerType);
+            var camGo = new GameObject("ReloadRenderCam");
+            camGo.transform.position = new Vector3(0f, 0f, -5f);
+            var cam = camGo.AddComponent<Camera>();
+            try
+            {
+                cam.Render();
+            }
+            finally
+            {
+                Object.DestroyImmediate(cube);
+                Object.DestroyImmediate(camGo);
             }
         }
 
