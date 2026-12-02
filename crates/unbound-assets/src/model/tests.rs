@@ -2516,3 +2516,20 @@ fn a_model_read_error_names_the_file_as_the_editor_logs_it() {
         "ImportFBX Errors:\nCouldn't import file /project/Assets/Models/Garbage.fbx.\nFile is corrupted: 'Garbage.fbx'\n\n"
     );
 }
+
+#[test]
+fn model_settings_reads_last_human_description_avatar_source() {
+    let modern = meta(
+        "ModelImporter:\n  serializedVersion: 22200\n  avatarSetup: 2\n  lastHumanDescriptionAvatarSource: {fileID: 9000000, guid: a27eba44c20c79374a4695b6683fbfc6, type: 3}\n",
+    );
+    let settings = ModelSettings::read(&modern);
+    assert_eq!(settings.avatar_setup, 2);
+    let src = settings.source_avatar.expect("source_avatar should be parsed");
+    assert_eq!(src.file_id, 9000000);
+    assert_eq!(src.guid.to_string(), "a27eba44c20c79374a4695b6683fbfc6");
+
+    let null_ref = meta(
+        "ModelImporter:\n  serializedVersion: 22200\n  lastHumanDescriptionAvatarSource: {instanceID: 0}\n",
+    );
+    assert!(ModelSettings::read(&null_ref).source_avatar.is_none());
+}
