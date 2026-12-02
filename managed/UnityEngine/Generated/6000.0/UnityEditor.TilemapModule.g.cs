@@ -18,22 +18,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public override T GetTile<T>(global::UnityEngine.Vector3Int position) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorPreviewTilemap.GetTile"); return default; }
     }
     [global::Unbound.Stub]
-    public unsafe partial class TileBaseEditor : global::UnityEditor.Editor
-    {
-        [global::Unbound.Stub] public override global::UnityEngine.Texture2D RenderStaticPreview(string assetPath, global::UnityEngine.Object[] subAssets, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TileBaseEditor.RenderStaticPreview"); return default; }
-        [global::Unbound.Stub] public TileBaseEditor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TileBaseEditor.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class TileEditor : global::UnityEditor.TileBaseEditor
-    {
-        [global::Unbound.Stub] internal void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TileEditor.OnEnable"); }
-        [global::Unbound.Stub] public override void OnInspectorGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TileEditor.OnInspectorGUI"); }
-        [global::Unbound.Stub] internal static void DoTilePreview(global::UnityEngine.Sprite sprite, global::UnityEngine.Color color, global::UnityEngine.Matrix4x4 transform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TileEditor.DoTilePreview"); }
-        [global::Unbound.Stub] internal static global::UnityEngine.Matrix4x4 TransformMatrixOnGUI(global::UnityEngine.Matrix4x4 matrix) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TileEditor.TransformMatrixOnGUI"); return default; }
-        [global::Unbound.Stub] public override global::UnityEngine.Texture2D RenderStaticPreview(string assetPath, global::UnityEngine.Object[] subAssets, int width, int height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TileEditor.RenderStaticPreview"); return default; }
-        [global::Unbound.Stub] public TileEditor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TileEditor.ctor"); }
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class TilemapCollider2DEditor : global::UnityEditor.Collider2DEditorBase
     {
         [global::Unbound.Stub] public override void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TilemapCollider2DEditor.OnEnable"); }
