@@ -1768,9 +1768,10 @@ namespace Unbound.Runtime
         /// mip/GPU/texel/storage/usage helpers, <c>UnityEditor.SavedRenderTargetState</c>,
         /// <c>EditorGUIUtility.GUITextureBlit2SRGBMaterial</c>/<c>SetRenderTextureNoViewport</c>,
         /// <c>ShaderUtil.rawViewportRect</c>/<c>rawScissorRect</c>, <c>UnityEditor.SpriteUtility</c>,
-        /// and <c>UnityEditor.SpriteInspector</c> measured on Unity 6000.0.71f1
-        /// (<c>tests/projects/spriteeditorutils</c>). Other release families report
-        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        /// <c>UnityEditor.SpriteInspector</c>, <c>UnityEditor.TileBaseEditor</c>, and
+        /// <c>UnityEditor.TileEditor</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/spriteeditorutils</c>, <c>tests/projects/tileeditor</c>). Other release
+        /// families report <c>Stubs.NotImplemented</c> on the new members.</summary>
         internal const string EditorSpriteUtilsFamily = "6000.0";
         internal static bool EditorSpriteUtilsMeasured => Family == ReleaseFamily.Unity6000_0;
         /// <summary><c>VisualEffectUtility.GetExpression*</c> (all 12 typed queries),
