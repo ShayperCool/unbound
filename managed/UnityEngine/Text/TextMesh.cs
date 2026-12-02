@@ -56,7 +56,7 @@ namespace UnityEngine
         internal const int VerifiedSerializedVersion = 3;
 
         string m_Text = "";
-        Font m_Font;
+        internal Font m_Font;
         int m_FontSize;
         FontStyle m_FontStyle = FontStyle.Normal;
         float m_OffsetZ;

@@ -201,12 +201,14 @@ namespace Unbound.Runtime
                 shader.m_PipelineEditors.Add((m.Groups[1].Value, m.Groups[2].Value));
         }
 
-        /// <summary>The shader's top-level <c>Fallback "ShaderName"</c> target (null when absent or
-        /// <c>Fallback Off</c>). Ignores comments, program blocks, and nested blocks.</summary>
+        /// <summary>The shader's <c>Fallback "ShaderName"</c> target at top-level shader body or
+        /// enclosing <c>Category</c> scope (null when absent or <c>Fallback Off</c>). Ignores
+        /// comments, program blocks, and non-<c>Category</c> nested blocks.</summary>
         internal static string Fallback(string source)
         {
             if (string.IsNullOrEmpty(source)) return null;
-            int depth = 0;
+            var scopes = new List<bool>();
+            string prevWord = null;
             bool expectTarget = false;
             string result = null;
             for (var m = s_QueueScan.Match(source); m.Success; m = m.NextMatch())
@@ -215,12 +217,34 @@ namespace Unbound.Runtime
                 if (token.Length == 0 || token[0] == '/' || token.StartsWith("HLSL", StringComparison.Ordinal)
                     || token.StartsWith("CG", StringComparison.Ordinal) || token.StartsWith("GLSL", StringComparison.Ordinal))
                     continue;
-                if (token == "{") { depth++; expectTarget = false; continue; }
-                if (token == "}") { if (depth > 0) depth--; expectTarget = false; continue; }
-                if (depth != 1) { expectTarget = false; continue; }
+                if (token == "{")
+                {
+                    bool inScope = scopes.Count == 0
+                        ? string.Equals(prevWord, "Shader", StringComparison.OrdinalIgnoreCase)
+                        : scopes[^1] && string.Equals(prevWord, "Category", StringComparison.OrdinalIgnoreCase);
+                    scopes.Add(inScope);
+                    prevWord = null;
+                    expectTarget = false;
+                    continue;
+                }
+                if (token == "}")
+                {
+                    if (scopes.Count > 0) scopes.RemoveAt(scopes.Count - 1);
+                    prevWord = null;
+                    expectTarget = false;
+                    continue;
+                }
+                bool active = scopes.Count > 0 && scopes[^1];
+                if (!active)
+                {
+                    if (token[0] != '"' && token != "=") prevWord = token;
+                    expectTarget = false;
+                    continue;
+                }
                 if (expectTarget)
                 {
                     expectTarget = false;
+                    prevWord = null;
                     if (token[0] == '"' && token.Length >= 2)
                         result = token.Substring(1, token.Length - 2);
                     else if (token.Equals("Off", StringComparison.OrdinalIgnoreCase))
@@ -228,7 +252,14 @@ namespace Unbound.Runtime
                     continue;
                 }
                 if (token.Equals("Fallback", StringComparison.OrdinalIgnoreCase))
+                {
                     expectTarget = true;
+                    prevWord = null;
+                }
+                else if (token[0] != '"' && token != "=")
+                {
+                    prevWord = token;
+                }
             }
             return result;
         }

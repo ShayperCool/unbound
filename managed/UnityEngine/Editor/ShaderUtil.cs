@@ -224,6 +224,7 @@ namespace UnityEditor
             shader.m_Properties.AddRange(ShaderLab.Properties(source));
             ShaderLab.Editors(source, shader);
             shader.m_Fallback = ShaderLab.Fallback(source);
+            shader.m_FallbackParsed = true;
             shader.m_SourceInstancing = ShaderLab.HasInstancing(source);
             shader.PropertiesChanged();
             Shader.Register(shader);

@@ -9,8 +9,8 @@ using Object = UnityEngine.Object;
 
 /// <summary>
 /// Measures Unity 6000.0.71f1 Editor behaviour (batch mode) for EditorUtility.CollectDeepHierarchy,
-/// EditorUtility.CollectDependencies, AssetDatabase.FindAssetGUIDs,
-/// AssetDatabase.GetTextMetaDataPathFromAssetPath, and AssetDatabase.GetTypeFromPathAndFileID.
+/// EditorUtility.CollectDependencies, AssetDatabase.FindAssetGUIDs, and
+/// AssetDatabase.GetTextMetaDataPathFromAssetPath.
 /// </summary>
 public static class CollectHierarchyDepsProbe
 {
@@ -58,8 +58,6 @@ public static class CollectHierarchyDepsProbe
             Array.Sort(parts, StringComparer.Ordinal);
             return "n=" + objs.Length + "|[" + string.Join(",", parts) + "]";
         }
-
-        string DescribeType(Type t) => t == null ? "<null>" : t.FullName;
 
         var created = new List<Object>();
         T Track<T>(T o) where T : Object

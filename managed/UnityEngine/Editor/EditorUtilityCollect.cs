@@ -181,7 +181,8 @@ namespace UnityEditor
                 foreach (var tex in shader.m_NonModifiableTextures.Values)
                     enqueue(tex);
                 string fallback = shader.m_Fallback;
-                if (string.IsNullOrEmpty(fallback)
+                if (!shader.m_FallbackParsed
+                    && string.IsNullOrEmpty(fallback)
                     && ShaderPassInfo.Of(shader) is { Found: true } passInfo
                     && string.Equals(passInfo.DrawnShader, shader.SourceName, StringComparison.Ordinal))
                 {
@@ -232,8 +233,8 @@ namespace UnityEditor
                 }
                 else if (renderer is ParticleSystemRenderer psr)
                 {
-                    enqueue(psr.trailMaterial);
-                    enqueue(psr.mesh);
+                    for (int i = 0; i < psr.m_Meshes.Count; i++)
+                        enqueue(psr.m_Meshes[i]);
                 }
                 return;
             }
@@ -324,7 +325,7 @@ namespace UnityEditor
 
             if (obj is TextMesh textMesh)
             {
-                enqueue(textMesh.font);
+                enqueue(textMesh.m_Font);
                 return;
             }
 
@@ -396,7 +397,7 @@ namespace UnityEditor
                             var elem = items[i];
                             if (elem == null) continue;
                             WalkSerializedValue(elem, elementType, elementShape, null, Shape.Unsupported,
-                                enqueue, managedRefPath, nesting + 1);
+                                enqueue, managedRefPath, nesting);
                         }
                     }
                     break;

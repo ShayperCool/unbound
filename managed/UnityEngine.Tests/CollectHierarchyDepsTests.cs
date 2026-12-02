@@ -97,6 +97,18 @@ namespace UnityEngine.Tests
             public Texture2D leaf;
         }
 
+        [Serializable]
+        sealed class DeepNode
+        {
+            public List<DeepNode> children;
+            public Texture2D leaf;
+        }
+
+        sealed class DeepChainData : ScriptableObject
+        {
+            public List<DeepNode> roots;
+        }
+
         static string InvokeObsoleteMetaDataPath(string path)
         {
             var m = typeof(AssetDatabase).GetMethod("GetTextMetaDataPathFromAssetPath",
@@ -293,13 +305,85 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void ShaderLabFallbackParsesTopLevelFallbackAndIgnoresCommentsAndNestedBlocks()
+        public void ShaderLabFallbackParsesTopLevelAndCategoryFallbackAndIgnoresCommentsAndNestedBlocks()
         {
             Assert.Equal("Diffuse", ShaderLab.Fallback("Shader \"A\" { SubShader { Pass {} } Fallback \"Diffuse\" }"));
             Assert.Equal("Probe/Custom", ShaderLab.Fallback("Shader \"A\" { // Fallback \"Commented\"\n /* Fallback \"Block\" */\n FallBack \"Probe/Custom\" }"));
+            Assert.Equal("Diffuse", ShaderLab.Fallback("Shader \"A\" { Category { SubShader { Pass {} } Fallback \"Diffuse\" } }"));
+            Assert.Equal("VertexLit", ShaderLab.Fallback("Shader \"A\" { Fallback \"Diffuse\" Category { Tags { \"Queue\"=\"Geometry\" } Fallback \"VertexLit\" } }"));
+            Assert.Null(ShaderLab.Fallback("Shader \"A\" { SubShader { Category { Fallback \"Ignored\" } } }"));
             Assert.Null(ShaderLab.Fallback("Shader \"A\" { Fallback \"Diffuse\" Fallback Off }"));
             Assert.Null(ShaderLab.Fallback("Shader \"A\" { SubShader { Pass { CGPROGRAM\n Fallback \"Inside\"\n ENDCG } } }"));
             Assert.Null(ShaderLab.Fallback("Shader \"A\" { SubShader { Pass {} } }"));
+        }
+
+        [Fact]
+        public void CollectDependenciesPreservesClonedFallbackRespectsFallbackOffAndAvoidsTextMeshDefaultFont()
+        {
+            if (!Compat.CollectHierarchyDepsMeasured) return;
+
+            var fb = Track(Shader.Create("TestCollect/ClonedFb", 2000), persistent: true);
+            Shader.Register(fb);
+            m_RegisteredShaders.Add(fb);
+
+            var created = Track(ShaderUtil.CreateShaderAsset(
+                "Shader \"TestCollect/ClonedSrc\" { SubShader { Pass {} } Fallback \"TestCollect/ClonedFb\" }", false),
+                persistent: true);
+            m_RegisteredShaders.Add(created);
+            var cloned = Track(Object.Instantiate(created), persistent: true);
+
+            var clonedDeps = EditorUtility.CollectDependencies(new Object[] { cloned });
+            Assert.Contains(fb, clonedDeps);
+
+            // Updating a shader to Fallback Off must not fall through to stale ShaderPassInfo.Fallback.
+            ShaderPassInfo.ResetForTests();
+            try
+            {
+                ShaderPassInfo.s_CallForTests = _ =>
+                    "{\"shader\":\"TestCollect/ClonedSrc\",\"found\":true,\"known\":true,\"tags\":{},\"passes\":[],\"fallback\":\"TestCollect/ClonedFb\"}";
+                ShaderUtil.UpdateShaderAsset(created,
+                    "Shader \"TestCollect/ClonedSrc\" { SubShader { Pass {} } Fallback Off }", false);
+                var updatedDeps = EditorUtility.CollectDependencies(new Object[] { created });
+                Assert.DoesNotContain(fb, updatedDeps);
+            }
+            finally
+            {
+                ShaderPassInfo.ResetForTests();
+            }
+
+            // TextMesh with null m_Font must not call Font.GetDefault() / synthesize LegacyRuntime.ttf.
+            var textGo = Track(new GameObject("TextHost"));
+            var tm = textGo.AddComponent<TextMesh>();
+            tm.m_Font = null;
+            var mr = textGo.GetComponent<MeshRenderer>();
+            if (mr != null) mr.sharedMaterials = Array.Empty<Material>();
+            var textDeps = EditorUtility.CollectDependencies(new Object[] { textGo });
+            Assert.DoesNotContain(textDeps, o => o is Font);
+            Assert.DoesNotContain(textDeps, o => o is Material);
+
+            // ParticleSystemRenderer collects all meshes set via SetMeshes, not only index 0.
+            var psGo = Track(new GameObject("PsHost"));
+            var psr = psGo.AddComponent<ParticleSystemRenderer>();
+            psr.sharedMaterials = Array.Empty<Material>();
+            var mesh0 = Track(new Mesh { name = "PsMesh0" }, persistent: true);
+            var mesh1 = Track(new Mesh { name = "PsMesh1" }, persistent: true);
+            psr.SetMeshes(new[] { mesh0, mesh1 });
+            var psDeps = EditorUtility.CollectDependencies(new Object[] { psGo });
+            Assert.Contains(mesh0, psDeps);
+            Assert.Contains(mesh1, psDeps);
+
+            // 6-level List<DeepNode> chain does not double-increment nesting depth.
+            var deepTex = Track(new Texture2D(2, 2) { name = "DeepLeaf" }, persistent: true);
+            var n6 = new DeepNode { leaf = deepTex };
+            var n5 = new DeepNode { children = new List<DeepNode> { n6 } };
+            var n4 = new DeepNode { children = new List<DeepNode> { n5 } };
+            var n3 = new DeepNode { children = new List<DeepNode> { n4 } };
+            var n2 = new DeepNode { children = new List<DeepNode> { n3 } };
+            var n1 = new DeepNode { children = new List<DeepNode> { n2 } };
+            var chain = Track(ScriptableObject.CreateInstance<DeepChainData>(), persistent: true);
+            chain.roots = new List<DeepNode> { n1 };
+            var chainDeps = EditorUtility.CollectDependencies(new Object[] { chain });
+            Assert.Contains(deepTex, chainDeps);
         }
 
         [Fact]
@@ -337,6 +421,28 @@ namespace UnityEngine.Tests
             m_Logs.Lines.Clear();
             Assert.Empty(AssetDatabase.FindAssetGUIDs("t:Material", new[] { "Assets/NoSuchFolder" }));
             Assert.Equal(new[] { "Warning: AssetDatabase.FindAssets: Folder not found: 'Assets/NoSuchFolder'" }, m_Logs.Lines);
+
+            // Trailing slashes and backslashes are sanitized before warning text; non-folder assets yield 0 without warning.
+            m_Logs.Lines.Clear();
+            Assert.Empty(AssetDatabase.FindAssetGUIDs("t:Material", new[] { "Assets/NoSuchFolder/", "Assets\\NoSuchFolder\\" }));
+            Assert.Equal(new[]
+            {
+                "Warning: AssetDatabase.FindAssets: Folder not found: 'Assets/NoSuchFolder'",
+                "Warning: AssetDatabase.FindAssets: Folder not found: 'Assets/NoSuchFolder'",
+            }, m_Logs.Lines);
+
+            m_Logs.Lines.Clear();
+            Assert.Empty(AssetDatabase.FindAssetGUIDs("t:Material", new[] { "Assets/Deps/Mat.mat" }));
+            Assert.Empty(m_Logs.Lines);
+
+            // Only exact "Packages" is expanded; "Packages/" and "packages" warn as missing folders.
+            m_Logs.Lines.Clear();
+            Assert.Empty(AssetDatabase.FindAssetGUIDs("t:Material", new[] { "Packages/", "packages" }));
+            Assert.Equal(new[]
+            {
+                "Warning: AssetDatabase.FindAssets: Folder not found: 'Packages'",
+                "Warning: AssetDatabase.FindAssets: Folder not found: 'packages'",
+            }, m_Logs.Lines);
 
             // Mixed missing + valid folder still returns matches from the valid folder.
             m_Logs.Lines.Clear();

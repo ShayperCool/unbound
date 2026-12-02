@@ -10,6 +10,8 @@ namespace UnityEngine
             {
                 m_RenderQueue = m_RenderQueue,
                 m_CustomEditor = m_CustomEditor,
+                m_Fallback = m_Fallback,
+                m_FallbackParsed = m_FallbackParsed,
                 m_MaximumLOD = m_MaximumLOD,
                 m_QueueFromSource = m_QueueFromSource,
                 m_Variant = m_Variant,

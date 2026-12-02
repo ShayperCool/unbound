@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record and verify EditorUtility.CollectDeepHierarchy/CollectDependencies and AssetDatabase GUID/type helpers."""
+"""Record and verify EditorUtility.CollectDeepHierarchy/CollectDependencies and AssetDatabase GUID/meta helpers."""
 import argparse
 import os
 from pathlib import Path

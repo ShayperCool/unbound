@@ -58,8 +58,10 @@ namespace UnityEngine
         internal string m_CustomEditor;
         internal readonly List<(string Editor, string Pipeline)> m_PipelineEditors = new List<(string, string)>();
         /// <summary>The shader's top-level <c>Fallback "..."</c> shader name from ShaderLab source,
-        /// or null when none / <c>Fallback Off</c>.</summary>
+        /// or null when none / <c>Fallback Off</c>. <see cref="m_FallbackParsed"/> distinguishes
+        /// parsed-as-none from never parsed from source.</summary>
         internal string m_Fallback;
+        internal bool m_FallbackParsed;
         /// <summary>Whether an in-memory shader created from source declares GPU instancing (null: unknown or not created from source).</summary>
         internal bool? m_SourceInstancing;
 
@@ -1123,6 +1125,7 @@ namespace Unbound.Runtime
         {
             if (string.IsNullOrEmpty(source)) return;
             shader.m_Fallback = ShaderLab.Fallback(source);
+            shader.m_FallbackParsed = true;
             var properties = ShaderLab.Properties(source, out bool layoutKnown);
             if (properties.Count == 0 && !string.IsNullOrWhiteSpace(ShaderLab.PropertiesBlock(source))) return;
             ShaderLab.Editors(source, shader);

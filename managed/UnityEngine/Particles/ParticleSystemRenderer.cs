@@ -39,7 +39,7 @@ namespace UnityEngine
         bool m_FreeformStretching;
         bool m_RotateWithStretchDirection = true;
         ParticleSystemMeshDistribution m_MeshDistribution;
-        readonly List<Mesh> m_Meshes = new List<Mesh>();
+        internal readonly List<Mesh> m_Meshes = new List<Mesh>();
         readonly List<float> m_MeshWeightings = new List<float>();
         readonly List<ParticleSystemVertexStream> m_VertexStreams = new List<ParticleSystemVertexStream>
         {
