@@ -1779,10 +1779,10 @@ namespace Unbound.Runtime
         internal const string VfxResourceRestFamily = "6000.0";
         internal static bool VfxResourceRestMeasured => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Uncompressed 32-bit BGRA DDS imports keep <c>TextureFormat.ARGB32</c> storage
+        /// <summary>Uncompressed 32-bit BGRA 2D DDS imports keep <c>TextureFormat.ARGB32</c> storage
         /// (<c>graphicsFormat</c> 88/87 and ARGB raw bytes), measured on Unity 6000.0.71f1
-        /// (<c>tests/projects/ihvsources</c> <c>RGBA8.dds</c>). Other release families keep
-        /// <c>RGBA32</c> storage.</summary>
+        /// (<c>tests/projects/ihvsources</c> <c>RGBA8.dds</c>). Uncompressed BGRA DDS cubemaps and
+        /// other release families keep <c>RGBA32</c> storage.</summary>
         internal static bool IhvArgb32StorageMeasured => Family == ReleaseFamily.Unity6000_0;
 
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =

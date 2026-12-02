@@ -1497,6 +1497,22 @@ fn collapsed_bc1_endpoints_encode_truncated_mean_via_solid_table() {
         &compress_level(BlockFormat::Bc3, &three_color, 4, 4)[8..],
         &[0x00, 0x28, 0x00, 0x20, 0xff, 0xff, 0xff, 0xff]
     );
+
+    // Post-refine collapse: 15x [135, 0, 0] + 1x [136, 0, 0] initially yields distinct RGB565
+    // endpoints (0x8800 vs 0x8000), maps every texel to index 2, and collapses in refine() to
+    // r0 == r1 == 0x8000, triggering the post-refine encode_solid fallback on truncated mean 135.
+    let post_refine: Vec<u8> = std::iter::repeat_n([135u8, 0, 0, 255], 15)
+        .chain(std::iter::once([136, 0, 0, 255]))
+        .flatten()
+        .collect();
+    assert_eq!(
+        compress_level(BlockFormat::Bc1, &post_refine, 4, 4),
+        [0x00, 0x78, 0x00, 0x90, 0xaa, 0xaa, 0xaa, 0xaa]
+    );
+    assert_eq!(
+        &compress_level(BlockFormat::Bc3, &post_refine, 4, 4)[8..],
+        &[0x00, 0x88, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff]
+    );
 }
 
 #[test]
