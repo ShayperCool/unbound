@@ -1,0 +1,67 @@
+{"k": "v1.disk.hasDefaultList", "v": "True"}
+{"k": "v1.disk.hasDefaultPresets", "v": "False"}
+{"k": "v1.disk.hasSerializedV2", "v": "False"}
+{"k": "v1.api.allTypes", "v": "DefaultPresetImporter,PresetBehaviour,PresetScriptable,UnityEditor.TextureImporter,UnityEngine.BoxCollider,UnityEngine.Transform"}
+{"k": "v1.api.boxDefaults", "v": "[BoxBase|f=|e=True,BoxOverlay|f=|e=True]"}
+{"k": "v1.api.behDefaults", "v": "[BehaviourBase|f=|e=True,BehaviourOverlay|f=glob:\"Hero*\"|e=True,BehaviourDisabled|f=|e=False]"}
+{"k": "v1.api.transformDefaults", "v": "[TransformBase|f=glob:\"Hero*\"|e=True]"}
+{"k": "v1.api.texDefaults", "v": "[TexBase|f=|e=True]"}
+{"k": "v1.api.tuneDefaults", "v": "[TuneBase|f=|e=True]"}
+{"k": "edit.factory.hero.transform", "v": "pos=(1,2,3) scale=(2,2,2)"}
+{"k": "edit.factory.hero.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
+{"k": "edit.factory.hero.beh", "v": "10|7.5|overlay|20|awake=not-awoken"}
+{"k": "edit.factory.hero.events", "v": "Transform:pos=(1,2,3) scale=(2,2,2) | BoxCollider:size=(9,8,7) center=(1,2,3) trigger=True | PresetBehaviour:10|7.5|overlay|20|awake=not-awoken"}
+{"k": "edit.factory.plain.transform", "v": "pos=(0,0,0) scale=(1,1,1)"}
+{"k": "edit.factory.plain.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
+{"k": "edit.factory.plain.beh", "v": "10|5|base|20|awake=not-awoken"}
+{"k": "edit.factory.require.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
+{"k": "edit.factory.require.events", "v": "BoxCollider:size=(9,8,7) center=(1,2,3) trigger=True | NeedsBox:needs"}
+{"k": "edit.factory.activeAdd.beh", "v": "10|7.5|overlay|20|awake=not-awoken"}
+{"k": "edit.factory.activeAdd.events", "v": "PresetBehaviour:10|7.5|overlay|20|awake=not-awoken"}
+{"k": "edit.factory.scriptable", "v": "11|sbase"}
+{"k": "edit.factory.scriptable.lifecycle", "v": "11|11|11"}
+{"k": "edit.factory.primitive.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
+{"k": "edit.runtime.transform", "v": "pos=(0,0,0) scale=(1,1,1)"}
+{"k": "edit.runtime.box", "v": "size=(1,1,1) center=(0,0,0) trigger=False"}
+{"k": "edit.runtime.beh", "v": "3|1.5|initial|7|awake=not-awoken"}
+{"k": "edit.runtime.scriptable", "v": "4|initial"}
+{"k": "edit.runtime.scriptable.lifecycle", "v": "4|4|4"}
+{"k": "edit.import.existing.tex", "v": "imp(r=False,m=True,f=Bilinear,ppu=100) meta(r=0,m=1,f=1,ppu=100)"}
+{"k": "edit.import.existing.tune", "v": "imp(scale=2,tag=initial) asset=dp:2:initial meta(scale=2,tag=initial)"}
+{"k": "edit.import.startup.tex", "v": "imp(r=True,m=False,f=Point,ppu=32) meta(r=1,m=0,f=0,ppu=32)"}
+{"k": "edit.import.startup.texSub", "v": "imp(r=True,m=False,f=Point,ppu=32) meta(r=1,m=0,f=0,ppu=32)"}
+{"k": "edit.import.startup.tune", "v": "imp(scale=10,tag=tbase) asset=dp:10:tbase meta(scale=10,tag=tbase)"}
+{"k": "edit.import.fresh.tex", "v": "imp(r=True,m=False,f=Point,ppu=32) meta(r=1,m=0,f=0,ppu=32)"}
+{"k": "edit.import.fresh.tex.events", "v": "before:Assets/Textures/Fresh.png:missing=True readable=False mip=True filter=Bilinear ppu=100 | after:Assets/Textures/Fresh.png:missing=True readable=True mip=False filter=Point ppu=32"}
+{"k": "edit.import.fresh.texSub", "v": "imp(r=True,m=False,f=Point,ppu=32) meta(r=1,m=0,f=0,ppu=32)"}
+{"k": "edit.import.fresh.texSub.events", "v": "before:Assets/Textures/Sub/FreshSub.png:missing=True readable=False mip=True filter=Bilinear ppu=100 | after:Assets/Textures/Sub/FreshSub.png:missing=True readable=True mip=False filter=Point ppu=32"}
+{"k": "edit.import.fresh.texOther", "v": "imp(r=True,m=False,f=Point,ppu=32) meta(r=1,m=0,f=0,ppu=32)"}
+{"k": "edit.import.fresh.texOther.events", "v": "before:Assets/Other/FreshOther.png:missing=True readable=False mip=True filter=Bilinear ppu=100 | after:Assets/Other/FreshOther.png:missing=True readable=True mip=False filter=Point ppu=32"}
+{"k": "edit.import.fresh.tune", "v": "imp(scale=10,tag=tbase) asset=dp:10:tbase meta(scale=10,tag=tbase)"}
+{"k": "edit.import.fresh.tune.events", "v": "before:Assets/Tunes/Fresh.dp:missing=True scale=2 tag=initial | after:Assets/Tunes/Fresh.dp:missing=True scale=10 tag=tbase"}
+{"k": "edit.import.fresh.tuneSub", "v": "imp(scale=10,tag=tbase) asset=dp:10:tbase meta(scale=10,tag=tbase)"}
+{"k": "edit.import.fresh.tuneSub.events", "v": "before:Assets/Tunes/Sub/FreshSub.dp:missing=True scale=2 tag=initial | after:Assets/Tunes/Sub/FreshSub.dp:missing=True scale=10 tag=tbase"}
+{"k": "edit.import.refreshed.tex", "v": "imp(r=True,m=False,f=Point,ppu=32) meta(r=1,m=0,f=0,ppu=32)"}
+{"k": "edit.import.refreshed.tune", "v": "imp(scale=10,tag=tbase) asset=dp:10:tbase meta(scale=10,tag=tbase)"}
+{"k": "edit.import.reimport.tex", "v": "imp(r=False,m=False,f=Point,ppu=32) meta(r=0,m=0,f=0,ppu=32)"}
+{"k": "edit.import.reimport.tex.events", "v": "before:Assets/Textures/Fresh.png:missing=False readable=False mip=False filter=Point ppu=32 | after:Assets/Textures/Fresh.png:missing=False readable=False mip=False filter=Point ppu=32"}
+{"k": "play.factory.hero.transform", "v": "pos=(1,2,3) scale=(2,2,2)"}
+{"k": "play.factory.hero.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
+{"k": "play.factory.hero.beh", "v": "10|7.5|overlay|20|awake=10|7.5|overlay|20"}
+{"k": "play.factory.hero.events", "v": "Transform:pos=(1,2,3) scale=(2,2,2) | BoxCollider:size=(9,8,7) center=(1,2,3) trigger=True | PresetBehaviour:10|7.5|overlay|20|awake=not-awoken"}
+{"k": "play.factory.plain.transform", "v": "pos=(0,0,0) scale=(1,1,1)"}
+{"k": "play.factory.plain.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
+{"k": "play.factory.plain.beh", "v": "10|5|base|20|awake=10|5|base|20"}
+{"k": "play.factory.require.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
+{"k": "play.factory.require.events", "v": "BoxCollider:size=(9,8,7) center=(1,2,3) trigger=True | NeedsBox:needs"}
+{"k": "play.factory.activeAdd.beh", "v": "10|7.5|overlay|20|awake=10|7.5|overlay|20"}
+{"k": "play.factory.activeAdd.events", "v": "PresetBehaviour:10|7.5|overlay|20|awake=10|7.5|overlay|20"}
+{"k": "play.factory.scriptable", "v": "11|sbase"}
+{"k": "play.factory.scriptable.lifecycle", "v": "11|11|11"}
+{"k": "play.factory.primitive.box", "v": "size=(9,8,7) center=(1,2,3) trigger=True"}
+{"k": "play.runtime.transform", "v": "pos=(0,0,0) scale=(1,1,1)"}
+{"k": "play.runtime.box", "v": "size=(1,1,1) center=(0,0,0) trigger=False"}
+{"k": "play.runtime.beh", "v": "3|1.5|initial|7|awake=3|1.5|initial|7"}
+{"k": "play.runtime.scriptable", "v": "4|initial"}
+{"k": "play.runtime.scriptable.lifecycle", "v": "4|4|4"}
+{"k": "complete", "v": true}
