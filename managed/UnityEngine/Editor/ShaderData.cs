@@ -1,8 +1,41 @@
 using System;
+using Unbound.Runtime;
 using UnityEditor.Rendering;
 using UnityEngine;
 using UnityEngine.Assertions;
 using UnityEngine.Rendering;
+
+namespace UnityEngine.Rendering
+{
+    /// <summary>
+    /// Bitmask of built-in shader defines for a shader compiler target (Unity 6000.0, measured in
+    /// tests/projects/hdrreadbacksrp).
+    /// </summary>
+    public partial struct PlatformKeywordSet
+    {
+        internal ulong m_Bits;
+
+        static ulong ComputeKeywordMask(BuiltinShaderDefine define) => 1UL << (int)define;
+
+        public bool IsEnabled(BuiltinShaderDefine define)
+        {
+            if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEngine.Rendering.PlatformKeywordSet.IsEnabled"); return default; }
+            return (m_Bits & ComputeKeywordMask(define)) != 0UL;
+        }
+
+        public void Enable(BuiltinShaderDefine define)
+        {
+            if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEngine.Rendering.PlatformKeywordSet.Enable"); return; }
+            m_Bits |= ComputeKeywordMask(define);
+        }
+
+        public void Disable(BuiltinShaderDefine define)
+        {
+            if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEngine.Rendering.PlatformKeywordSet.Disable"); return; }
+            m_Bits &= ~ComputeKeywordMask(define);
+        }
+    }
+}
 
 namespace UnityEditor.Rendering
 {
@@ -17,6 +50,132 @@ namespace UnityEditor.Rendering
         [Obsolete("Please use ShaderType.RayTracing instead. ShaderType.Surface was added incorrectly, and is not supposed to be part of this enumeration. (UnityUpgradable) -> ShaderType.RayTracing", false)]
         Surface = 6,
         Count = 7,
+    }
+
+    [Flags]
+    public enum ShaderRequirements : long
+    {
+        None = 0L,
+        BaseShaders = 1L,
+        Interpolators10 = 2L,
+        Interpolators32 = 4L,
+        MRT4 = 8L,
+        MRT8 = 16L,
+        Derivatives = 32L,
+        SampleLOD = 64L,
+        FragCoord = 128L,
+        FragClipDepth = 256L,
+        Interpolators15Integers = 512L,
+        Texture2DArray = 1024L,
+        Instancing = 2048L,
+        Geometry = 4096L,
+        CubeArray = 8192L,
+        Compute = 16384L,
+        RandomWrite = 32768L,
+        TessellationCompute = 65536L,
+        TessellationShaders = 131072L,
+        SparseTexelResident = 262144L,
+        FramebufferFetch = 524288L,
+        MSAATextureSamples = 1048576L,
+        SetRTArrayIndexFromAnyShader = 2097152L,
+    }
+
+    /// <summary>
+    /// Per-variant shader compiler metadata passed to <c>IPreprocessShaders</c> /
+    /// <c>IPreprocessComputeShaders</c> (Unity 6000.0, measured in tests/projects/hdrreadbacksrp).
+    /// </summary>
+    public partial struct ShaderCompilerData
+    {
+        public ShaderKeywordSet shaderKeywordSet;
+        public PlatformKeywordSet platformKeywordSet;
+        internal ShaderRequirements m_ShaderRequirements;
+        internal GraphicsTier m_GraphicsTier;
+        internal ShaderCompilerPlatform m_ShaderCompilerPlatform;
+        internal BuildTarget m_BuildTarget;
+
+        public ShaderRequirements shaderRequirements
+        {
+            get
+            {
+                if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEditor.Rendering.ShaderCompilerData.shaderRequirements"); return default; }
+                return m_ShaderRequirements;
+            }
+        }
+
+        public GraphicsTier graphicsTier
+        {
+            get
+            {
+                if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEditor.Rendering.ShaderCompilerData.graphicsTier"); return default; }
+                return m_GraphicsTier;
+            }
+        }
+
+        public ShaderCompilerPlatform shaderCompilerPlatform
+        {
+            get
+            {
+                if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEditor.Rendering.ShaderCompilerData.shaderCompilerPlatform"); return default; }
+                return m_ShaderCompilerPlatform;
+            }
+        }
+
+        public BuildTarget buildTarget
+        {
+            get
+            {
+                if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEditor.Rendering.ShaderCompilerData.buildTarget"); return default; }
+                return m_BuildTarget;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Shader snippet metadata passed to <c>IPreprocessShaders</c> (Unity 6000.0, measured in
+    /// tests/projects/hdrreadbacksrp).
+    /// </summary>
+    public partial struct ShaderSnippetData
+    {
+        internal ShaderType m_ShaderType;
+        internal PassType m_PassType;
+        internal string m_PassName;
+        internal PassIdentifier m_Pass;
+
+        public ShaderType shaderType
+        {
+            get
+            {
+                if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEditor.Rendering.ShaderSnippetData.shaderType"); return default; }
+                return m_ShaderType;
+            }
+        }
+
+        public PassType passType
+        {
+            get
+            {
+                if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEditor.Rendering.ShaderSnippetData.passType"); return default; }
+                return m_PassType;
+            }
+        }
+
+        public string passName
+        {
+            get
+            {
+                if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEditor.Rendering.ShaderSnippetData.passName"); return default; }
+                return m_PassName;
+            }
+        }
+
+        public PassIdentifier pass
+        {
+            get
+            {
+                if (!Compat.HdrReadbackSrpMeasured) { Stubs.NotImplemented("UnityEditor.Rendering.ShaderSnippetData.pass"); return default; }
+                return m_Pass;
+            }
+        }
     }
 }
 

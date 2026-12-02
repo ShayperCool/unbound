@@ -5356,17 +5356,6 @@ namespace UnityEditor
         public static int originalKeyboardControl { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ColorPicker.originalKeyboardControl"); return default; } }
         public string currentPresetLibrary { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ColorPicker.currentPresetLibrary"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ColorPicker.currentPresetLibrary"); } }
     }
-    [global::System.Serializable]
-    [global::System.Obsolete]
-    [global::Unbound.Stub]
-    public unsafe partial class ColorPickerHDRConfig
-    {
-        [global::Unbound.Stub] public float minBrightness;
-        [global::Unbound.Stub] public float maxBrightness;
-        [global::Unbound.Stub] public float minExposureValue;
-        [global::Unbound.Stub] public float maxExposureValue;
-        [global::Unbound.Stub] public ColorPickerHDRConfig(float minBrightness, float maxBrightness, float minExposureValue, float maxExposureValue) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ColorPickerHDRConfig.ctor"); }
-    }
     [global::Unbound.Stub]
     internal unsafe partial class ColorPresetLibrary : global::UnityEditor.PresetLibrary
     {
@@ -7011,7 +7000,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static global::UnityEngine.Vector3 LinkedVector3Field(global::UnityEngine.Rect position, global::UnityEngine.GUIContent label, global::UnityEngine.GUIContent toggleContent, global::UnityEngine.Vector3 value, ref bool proportionalScale, global::UnityEngine.Vector3 initialScale, uint mixedValues, ref int axisModified, global::UnityEditor.SerializedProperty property = null, global::UnityEditor.SerializedProperty proportionalScaleProperty = null) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.LinkedVector3Field"); return default; }
         [global::Unbound.Stub] internal static void PropertiesField(global::UnityEngine.Rect position, global::UnityEngine.GUIContent label, global::UnityEditor.SerializedProperty[] properties, global::UnityEngine.GUIContent[] propertyLabels, float propertyLabelsWidth) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.PropertiesField"); }
         [global::Unbound.Stub] internal static int CycleButton(global::UnityEngine.Rect position, int selected, global::UnityEngine.GUIContent[] options, global::UnityEngine.GUIStyle style) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.CycleButton"); return default; }
-        [global::System.Obsolete("Use EditorGUI.ColorField(Rect position, GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr)")] [global::Unbound.Stub] public static global::UnityEngine.Color ColorField(global::UnityEngine.Rect position, global::UnityEngine.GUIContent label, global::UnityEngine.Color value, bool showEyedropper, bool showAlpha, bool hdr, global::UnityEditor.ColorPickerHDRConfig hdrConfig) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.ColorField"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Vector2 GetObjectIconDropDownSize(float width, float height) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.GetObjectIconDropDownSize"); return default; }
         [global::Unbound.Stub] internal static void ObjectIconDropDown(global::UnityEngine.Rect position, global::UnityEngine.Object[] targets, bool showLabelIcons, global::UnityEngine.Texture2D nullIcon, global::UnityEditor.SerializedProperty iconProperty) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.ObjectIconDropDown"); }
         [global::Unbound.Stub] internal static void RemovedComponentTitlebar(global::UnityEngine.Rect position, global::UnityEngine.GameObject instanceGo, global::UnityEngine.Component sourceComponent) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUI.RemovedComponentTitlebar"); }
@@ -7202,7 +7190,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static global::UnityEngine.Vector3 LinkedVector3Field(global::UnityEngine.GUIContent label, global::UnityEngine.Vector3 value, global::UnityEngine.Vector3 initialValue, ref bool proportionalScale, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.LinkedVector3Field"); return default; }
         [global::Unbound.Stub] internal static void PropertiesField(global::UnityEngine.GUIContent label, global::UnityEditor.SerializedProperty[] properties, global::UnityEngine.GUIContent[] propertyLabels, float propertyLabelsWidth, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.PropertiesField"); }
         [global::Unbound.Stub] internal static int CycleButton(int selected, global::UnityEngine.GUIContent[] contents, global::UnityEngine.GUIStyle style, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.CycleButton"); return default; }
-        [global::System.Obsolete("Use EditorGUILayout.ColorField(GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, params GUILayoutOption[] options)")] [global::Unbound.Stub] public static global::UnityEngine.Color ColorField(global::UnityEngine.GUIContent label, global::UnityEngine.Color value, bool showEyedropper, bool showAlpha, bool hdr, global::UnityEditor.ColorPickerHDRConfig hdrConfig, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.ColorField"); return default; }
         [global::Unbound.Stub] internal static bool ToggleTitlebar(bool foldout, global::UnityEngine.GUIContent label, ref bool toggleValue) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.ToggleTitlebar"); return default; }
         [global::Unbound.Stub] internal static bool ToggleTitlebar(bool foldout, global::UnityEngine.GUIContent label, global::UnityEditor.SerializedProperty property) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.ToggleTitlebar"); return default; }
         [global::Unbound.Stub] internal static bool FoldoutTitlebar(bool foldout, global::UnityEngine.GUIContent label, bool skipIconSpacing) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.FoldoutTitlebar"); return default; }
@@ -12057,7 +12044,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal override void OnHeaderIconGUI(global::UnityEngine.Rect iconRect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.OnHeaderIconGUI"); }
         [global::Unbound.Stub] internal override global::UnityEngine.Rect DrawHeaderHelpAndSettingsGUI(global::UnityEngine.Rect r) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.DrawHeaderHelpAndSettingsGUI"); return default; }
         [global::Unbound.Stub] internal static void AddAdditionalMaterialMenuItems(global::UnityEditor.GenericMenu menu) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.AddAdditionalMaterialMenuItems"); }
-        [global::System.Obsolete("Use TexturePropertyWithHDRColor(GUIContent label, MaterialProperty textureProp, MaterialProperty colorProperty, bool showAlpha)")] [global::Unbound.Stub] public global::UnityEngine.Rect TexturePropertyWithHDRColor(global::UnityEngine.GUIContent label, global::UnityEditor.MaterialProperty textureProp, global::UnityEditor.MaterialProperty colorProperty, global::UnityEditor.ColorPickerHDRConfig hdrConfig, bool showAlpha) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MaterialEditor.TexturePropertyWithHDRColor"); return default; }
         internal enum ConvertAction
         {
             None = 0,
@@ -36585,86 +36571,6 @@ namespace UnityEditor.Rendering
         [global::Unbound.Stub] internal global::System.Type renderPipelineType;
         [global::Unbound.Stub] public ScriptableRenderPipelineExtensionAttribute(global::System.Type rpAssetType) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ScriptableRenderPipelineExtensionAttribute.ctor"); }
         [global::System.Obsolete("ScriptableRenderPipelineExtensionAttribute.inUse is deprecated. Use SupportedOnRenderPipelineAttribute.isSupportedOnCurrentPipeline instead. #from(23.1) (UnityUpgradable) -> UnityEngine.Rendering.SupportedOnRenderPipelineAttribute.isSupportedOnCurrentPipeline")] public bool inUse { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ScriptableRenderPipelineExtensionAttribute.inUse"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct ShaderCompilerData
-    {
-        [global::Unbound.Stub] public global::UnityEngine.Rendering.ShaderKeywordSet shaderKeywordSet;
-        [global::Unbound.Stub] public global::UnityEngine.Rendering.PlatformKeywordSet platformKeywordSet;
-        public global::UnityEditor.Rendering.ShaderRequirements shaderRequirements { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ShaderCompilerData.shaderRequirements"); return default; } }
-        public global::UnityEngine.Rendering.GraphicsTier graphicsTier { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ShaderCompilerData.graphicsTier"); return default; } }
-        public global::UnityEditor.Rendering.ShaderCompilerPlatform shaderCompilerPlatform { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ShaderCompilerData.shaderCompilerPlatform"); return default; } }
-        public global::UnityEditor.BuildTarget buildTarget { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ShaderCompilerData.buildTarget"); return default; } }
-    }
-    [global::System.Flags]
-    public enum ShaderRequirements : long
-    {
-        None = 0L,
-        BaseShaders = 1L,
-        Interpolators10 = 2L,
-        Interpolators32 = 4L,
-        MRT4 = 8L,
-        MRT8 = 16L,
-        Derivatives = 32L,
-        SampleLOD = 64L,
-        FragCoord = 128L,
-        FragClipDepth = 256L,
-        Interpolators15Integers = 512L,
-        Texture2DArray = 1024L,
-        Instancing = 2048L,
-        Geometry = 4096L,
-        CubeArray = 8192L,
-        Compute = 16384L,
-        RandomWrite = 32768L,
-        TessellationCompute = 65536L,
-        TessellationShaders = 131072L,
-        SparseTexelResident = 262144L,
-        FramebufferFetch = 524288L,
-        MSAATextureSamples = 1048576L,
-        SetRTArrayIndexFromAnyShader = 2097152L,
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct ShaderSnippetData
-    {
-        public global::UnityEditor.Rendering.ShaderType shaderType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ShaderSnippetData.shaderType"); return default; } }
-        public global::UnityEngine.Rendering.PassType passType { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ShaderSnippetData.passType"); return default; } }
-        public string passName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ShaderSnippetData.passName"); return default; } }
-        public global::UnityEngine.Rendering.PassIdentifier pass { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.ShaderSnippetData.pass"); return default; } }
-    }
-}
-namespace UnityEditor.Rendering.Analytics
-{
-    [global::Unbound.Stub]
-    public unsafe partial class GraphicsToolLifetimeAnalytic
-    {
-        [global::Unbound.Stub] public static void WindowOpened<T>() where T : global::UnityEditor.EditorWindow { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.WindowOpened"); }
-        [global::Unbound.Stub] public static void WindowClosed<T>() where T : global::UnityEditor.EditorWindow { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.WindowClosed"); }
-        [global::Unbound.Stub] public GraphicsToolLifetimeAnalytic() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.ctor"); }
-        [global::Unbound.Stub]
-        internal unsafe partial class Analytic : global::UnityEngine.Analytics.IAnalytic
-        {
-            [global::Unbound.Stub] public Analytic(global::UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.WindowOpenedMetadata windowOpenedMetadata) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.Analytic.ctor"); }
-            [global::Unbound.Stub] public bool TryGatherData(out global::UnityEngine.Analytics.IAnalytic.IData data, out global::System.Exception error) { data = default; error = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.Analytic.TryGatherData"); return default; }
-        }
-        [global::Unbound.Stub]
-        internal unsafe partial struct WindowOpenedMetadata
-        {
-            [global::Unbound.Stub] public global::System.Type editorWindowType;
-            [global::Unbound.Stub] public global::System.Collections.Generic.List<string> openEditorWindows;
-            [global::Unbound.Stub] public global::System.DateTime openedTime;
-        }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class GraphicsToolUsageAnalytic
-    {
-        [global::Unbound.Stub] public static void ActionPerformed<T>(string action, string[] context) where T : global::UnityEditor.EditorWindow { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.ActionPerformed"); }
-        [global::Unbound.Stub] public GraphicsToolUsageAnalytic() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.ctor"); }
-        [global::Unbound.Stub]
-        internal unsafe partial class Analytic<T> : global::UnityEngine.Analytics.IAnalytic
-        {
-            [global::Unbound.Stub] public Analytic(string action, string[] context) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.Analytic<T>.ctor"); }
-            [global::Unbound.Stub] public bool TryGatherData(out global::UnityEngine.Analytics.IAnalytic.IData data, out global::System.Exception error) { data = default; error = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.Analytic<T>.TryGatherData"); return default; }
-        }
     }
 }
 namespace UnityEditor.Rendering.GraphicsSettingsInspectors

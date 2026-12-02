@@ -327,6 +327,7 @@ namespace UnityEditor
             Unbound.MonoMarshal.RemoveDomainDelegates(oldContext);
             PlayerLoopDriver.ResetForDomainReload(oldContext);
             UnityEngine.InputForUI.EventProvider.ClearDomainState(oldContext);
+            UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.ClearDomainState(oldContext);
             UnityEngine.UIElements.UIElementsUtility.ClearContainerStack();
         }
 
