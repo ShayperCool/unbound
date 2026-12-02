@@ -33,8 +33,10 @@ namespace UnityEngine
             Motions = FreeAxes,
         };
         bool m_MatchAnchors = true;
-        bool m_UnsupportedBodySettings;
         bool m_Immovable;
+        internal int m_IncludeLayers;
+        internal int m_ExcludeLayers;
+        CollisionDetectionMode m_CollisionDetectionMode;
         int m_SolverIterations = Physics.defaultSolverIterations;
         int m_SolverVelocityIterations = Physics.defaultSolverVelocityIterations;
 
@@ -92,6 +94,91 @@ namespace UnityEngine
         public float linearDamping { get => m_Settings.LinearDamping; set => SetDamping(ref m_Settings.LinearDamping, value); }
         public float angularDamping { get => m_Settings.AngularDamping; set => SetDamping(ref m_Settings.AngularDamping, value); }
         public float jointFriction { get => m_Settings.JointFriction; set => SetDamping(ref m_Settings.JointFriction, value); }
+        public LayerMask includeLayers
+        {
+            get
+            {
+                if (!Compat.ArticulationPhysicsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.ArticulationBody.includeLayers");
+                    return default;
+                }
+                return m_IncludeLayers;
+            }
+            set
+            {
+                if (!Compat.ArticulationPhysicsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.ArticulationBody.includeLayers");
+                    return;
+                }
+                if (m_IncludeLayers == value) return;
+                m_IncludeLayers = value;
+                RefilterAttachedColliders();
+            }
+        }
+
+        public LayerMask excludeLayers
+        {
+            get
+            {
+                if (!Compat.ArticulationPhysicsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.ArticulationBody.excludeLayers");
+                    return default;
+                }
+                return m_ExcludeLayers;
+            }
+            set
+            {
+                if (!Compat.ArticulationPhysicsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.ArticulationBody.excludeLayers");
+                    return;
+                }
+                if (m_ExcludeLayers == value) return;
+                m_ExcludeLayers = value;
+                RefilterAttachedColliders();
+            }
+        }
+
+        public CollisionDetectionMode collisionDetectionMode
+        {
+            get
+            {
+                if (!Compat.ArticulationPhysicsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode");
+                    return default;
+                }
+                MainThreadCheck.Check("get_collisionDetectionMode");
+                return m_CollisionDetectionMode;
+            }
+            set
+            {
+                if (!Compat.ArticulationPhysicsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode");
+                    return;
+                }
+                MainThreadCheck.Check("set_collisionDetectionMode");
+                if (m_CollisionDetectionMode == value) return;
+                m_CollisionDetectionMode = value;
+                if (m_Link != 0)
+                {
+                    PhysicsWorld.CompleteQueryJobs();
+                    B3.ua3_body_set_bullet(m_Link, (int)value);
+                }
+            }
+        }
+
+        void RefilterAttachedColliders()
+        {
+            if (m_Space is not { } space) return;
+            foreach (var c in space.Colliders)
+                if (ReferenceEquals(c.m_AttachedArticulation, this)) PhysicsWorld.Refilter(c);
+        }
+
         public int solverIterations { get => SolverRoot.m_SolverIterations; set => SetIterations(value, velocity: false); }
         public int solverVelocityIterations { get => SolverRoot.m_SolverVelocityIterations; set => SetIterations(value, velocity: true); }
 
@@ -228,6 +315,7 @@ namespace UnityEngine
             }
             PopulateLinkDrives(ref def);
             PopulateLinkLimits(ref def);
+            def.CollisionDetectionMode = Compat.ArticulationPhysicsMeasured ? (int)m_CollisionDetectionMode : 0;
             return def;
         }
 
@@ -348,7 +436,9 @@ namespace UnityEngine
         }
 
         internal string UnsupportedSettings =>
-            m_UnsupportedBodySettings ? "layer overrides or collision detection" : null;
+            !Compat.ArticulationPhysicsMeasured && (m_IncludeLayers != 0 || m_ExcludeLayers != 0 || m_CollisionDetectionMode != 0)
+                ? "layer overrides or collision detection"
+                : null;
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -374,9 +464,9 @@ namespace UnityEngine
             StoreMotion(5, (ArticulationDofLock)body.Int("m_LinearZ", (int)ArticulationDofLock.FreeMotion));
             ReadSerializedDrives(body);
             ReadSerializedMassProperties(body);
-            m_UnsupportedBodySettings =
-                Collider.ReadMask(body, "m_IncludeLayers", 0) != 0 || Collider.ReadMask(body, "m_ExcludeLayers", 0) != 0 ||
-                body.Int("m_CollisionDetectionMode") != 0;
+            m_IncludeLayers = Collider.ReadMask(body, "m_IncludeLayers", 0);
+            m_ExcludeLayers = Collider.ReadMask(body, "m_ExcludeLayers", 0);
+            m_CollisionDetectionMode = (CollisionDetectionMode)body.Int("m_CollisionDetectionMode");
 
             Quaternion ReadAnchorRotation(string key) =>
                 body.Get(key) == null ? s_DefaultAnchorRotation : body.Quaternion(key).normalized;
@@ -390,7 +480,9 @@ namespace UnityEngine
             m_MatchAnchors = original.m_MatchAnchors;
             CopyDrivesFrom(original);
             CopyMassPropertiesFrom(original);
-            m_UnsupportedBodySettings = original.m_UnsupportedBodySettings;
+            m_IncludeLayers = original.m_IncludeLayers;
+            m_ExcludeLayers = original.m_ExcludeLayers;
+            m_CollisionDetectionMode = original.m_CollisionDetectionMode;
             m_Immovable = original.m_Immovable;
             m_SolverIterations = original.m_SolverIterations;
             m_SolverVelocityIterations = original.m_SolverVelocityIterations;

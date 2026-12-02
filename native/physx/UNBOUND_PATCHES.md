@@ -22,6 +22,7 @@ identified separately where relevant.
 | Read accumulated velocity modifications | [PxRigidBody.h](include/PxRigidBody.h), `PxRigidBody::getAccumulatedVelocityMods`; [NpRigidBodyTemplate.h](source/physx/src/NpRigidBodyTemplate.h), `NpRigidBodyTemplate::getAccumulatedVelocityMods`; [ScbBody.h](source/physx/src/buffering/ScbBody.h), `Scb::Body::getAccumulatedVelocityMods`; [ScBodyCore.h](source/simulationcontroller/include/ScBodyCore.h) & [ScBodyCore.cpp](source/simulationcontroller/src/ScBodyCore.cpp), `Sc::BodyCore::getAccumulatedVelocityMods` | ArticulationBody dynamics |
 | Read articulation joint drive forces in cache | [PxArticulationReducedCoordinate.h](include/PxArticulationReducedCoordinate.h), `PxArticulationCache::eDRIVEFORCE` & `jointDriveForce`; [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::createCache` & `getCacheDataSize`; [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `FeatherstoneArticulation::copyInternalStateToCache` | ArticulationBody batch |
 | Align articulation cache scratch block size to 16 bytes | [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::getScratchMemorySize` | ArticulationBody inverse dynamics |
+| Clear speculative CCD articulation bit on teardown | [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::~ArticulationSim` | ArticulationBody layers & CCD |
 | Free-spinning twist motor | [PxD6Joint.h](include/extensions/PxD6Joint.h), drive flags; [ExtConstraintHelper.h](source/physxextensions/src/ExtConstraintHelper.h), angular drive helper; [ExtD6Joint.cpp](source/physxextensions/src/ExtD6Joint.cpp), twist drive preparation | Q06 |
 | Refresh Discrete bodies moved by CCD | [ScScene.cpp](source/simulationcontroller/src/ScScene.cpp), `Sc::Scene::postCCDPass` | Q145 |
 | Retain breaking force and torque | [ScConstraintCore.h](source/simulationcontroller/include/ScConstraintCore.h), `Sc::ConstraintCore::setBreakingForce`; [ScConstraintCore.cpp](source/simulationcontroller/src/ScConstraintCore.cpp), `Sc::ConstraintCore::getForce`; [ScConstraintSim.cpp](source/simulationcontroller/src/ScConstraintSim.cpp), `Sc::ConstraintSim::checkMaxForceExceeded` | `1b53e844` |
@@ -137,6 +138,27 @@ reference `tests/projects/jointprojection/Reference/unity-6000.0.71f1/articulati
 Rounding `getScratchMemorySize()` to 16 bytes is an internal PhysX alignment fix required for
 `PxcScratchAllocator` on trees with `totalDofs % 4 != 0`, not a claim about Unity's internal
 allocator.
+
+## Clear speculative CCD articulation bit on teardown
+
+`Sc::ArticulationSim::~ArticulationSim` calls
+`mScene.resetSpeculativeCCDArticulationLink(mIslandNodeIndex.index())` before removing the
+island node. `Sc::BodySim::setArticulation` sets the articulation's island node index in
+`Sc::Scene::mSpeculativeCDDArticulationBitMap` whenever a link has
+`PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD`, and `Sc::Scene::removeBody` explicitly skips
+clearing the speculative CCD bitmap for articulation links (`if (!sim->isArticulationLink())`),
+while `~ArticulationSim` never cleared it either. When an articulation using
+`CollisionDetectionMode.ContinuousSpeculative` was destroyed and another step ran in the same
+scene, `Sc::Scene::preRigidBodyNarrowPhase` iterated the stale bit and dereferenced the freed
+`ArticulationSim*`, segfaulting.
+
+Measured requirement: Unity 6000.0.71f1 Linux Editor destroys a `ContinuousSpeculative`
+`ArticulationBody` and continues stepping subsequent articulations in the same scene without
+crashing (`tests/projects/jointprojection`, `articulation-layers-ccd` profile, canonical
+reference `tests/projects/jointprojection/Reference/unity-6000.0.71f1/articulation-layers-ccd/values.jsonl`,
+keys `ccd/static-speculative` followed by `ccd/static-live-to-continuous` and `ccd/dynamic-*`).
+Clearing `mSpeculativeCDDArticulationBitMap` in `~ArticulationSim` is an internal PhysX
+teardown fix, not a claim about Unity's internal PhysX patch.
 
 ## Refresh Discrete bodies moved by CCD
 

@@ -47,7 +47,7 @@ using namespace physx;
 #endif
 
 // The version of this API; the managed side checks it.
-#define UA3_VERSION 24
+#define UA3_VERSION 25
 
 struct ua3_scene_def
 {
@@ -309,8 +309,8 @@ PxU32 ccd_mode_of( int value )
 
 // Continuous and ContinuousDynamic raise sweep CCD (which PhysX does not run for kinematic bodies,
 // so they get none), ContinuousSpeculative speculative CCD; which pairs are swept is the filter
-// shader's decision.
-void apply_ccd( PxRigidDynamic* body, PxU32 mode )
+// shader's decision. Works for both PxRigidDynamic and PxArticulationLink (PxRigidBody).
+void apply_ccd( PxRigidBody* body, PxU32 mode )
 {
 	body->userData = reinterpret_cast<void*>( static_cast<uintptr_t>( mode ) );
 	PxRigidBodyFlags flags = body->getRigidBodyFlags();
@@ -1477,8 +1477,9 @@ struct ua3_articulation_link_def
 	float maxAngularVelocity;
 	float maxDepenetrationVelocity;
 	uint32_t limitOverrides; // bit 0: maxLinearVelocity, bit 1: maxAngularVelocity, bit 2: maxDepenetrationVelocity
+	int32_t collisionDetectionMode;
 };
-static_assert( sizeof( ua3_articulation_link_def ) == 232, "articulation link ABI" );
+static_assert( sizeof( ua3_articulation_link_def ) == 236, "articulation link ABI" );
 
 static float articulation_deg_to_rad( float degrees )
 {
@@ -1641,6 +1642,7 @@ UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_li
 		if ( ( def.limitOverrides & 1u ) != 0 ) link->setMaxLinearVelocity( def.maxLinearVelocity );
 		link->setMaxAngularVelocity( def.maxAngularVelocity );
 		link->setMaxDepenetrationVelocity( def.maxDepenetrationVelocity );
+		apply_ccd( link, ccd_mode_of( def.collisionDetectionMode ) );
 		if ( parent == nullptr )
 		{
 			continue;
@@ -2725,23 +2727,32 @@ UA3_API void ua3_body_set_locks( uint64_t id, int locks )
 }
 
 // The body's collision detection mode (Unity's CollisionDetectionMode, 0-3; others are Discrete).
+// Works for both Rigidbody (PxRigidDynamic) and ArticulationBody (PxArticulationLink).
 // Its shapes carry it into the filter shader, so a change refilters their pairs.
 UA3_API void ua3_body_set_bullet( uint64_t id, int mode )
 {
-	PxRigidDynamic* body = dynamic_of( id );
+	PxRigidActor* actor = body_of( id );
+	PxRigidBody* body = actor != nullptr ? actor->is<PxRigidBody>() : nullptr;
 	if ( body == nullptr )
 	{
 		return;
 	}
 	apply_ccd( body, ccd_mode_of( mode ) );
-	std::vector<PxShape*> shapes( body->getNbShapes() );
-	body->getShapes( shapes.data(), static_cast<PxU32>( shapes.size() ) );
-	for ( PxShape* shape : shapes )
+	const PxU32 total = body->getNbShapes();
+	PxShape* stackShapes[8];
+	for ( PxU32 offset = 0; offset < total; )
 	{
-		if ( info( shape ) != nullptr && filter_flags( shape, body ) != shape->getSimulationFilterData().word2 )
+		const PxU32 n = body->getShapes( stackShapes, 8, offset );
+		if ( n == 0 ) break;
+		for ( PxU32 i = 0; i < n; ++i )
 		{
-			set_filter_flags( shape, body );
+			PxShape* shape = stackShapes[i];
+			if ( info( shape ) != nullptr && filter_flags( shape, body ) != shape->getSimulationFilterData().word2 )
+			{
+				set_filter_flags( shape, body );
+			}
 		}
+		offset += n;
 	}
 }
 

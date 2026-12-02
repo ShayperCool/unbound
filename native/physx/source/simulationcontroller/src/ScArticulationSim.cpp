@@ -91,6 +91,7 @@ Sc::ArticulationSim::~ArticulationSim()
 	if (!mLLArticulation)
 		return;
 
+	mScene.resetSpeculativeCCDArticulationLink(mIslandNodeIndex.index());
 	mScene.destroyLLArticulation(*mLLArticulation);
 
 	mScene.getSimpleIslandManager()->removeNode(mIslandNodeIndex);

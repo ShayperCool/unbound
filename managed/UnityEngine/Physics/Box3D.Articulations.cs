@@ -28,6 +28,7 @@ namespace Unbound.Box3D
             internal float MaxJointVelocity;
             internal float MaxLinearVelocity, MaxAngularVelocity, MaxDepenetrationVelocity;
             internal uint LimitOverrides;
+            internal int CollisionDetectionMode;
         }
 
         internal const uint ArticulationCacheVelocity = 1u << 0;
