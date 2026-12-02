@@ -1629,7 +1629,8 @@ impl Importer for TextureImporter {
     //     Default HDR RGBM bytes.
     // 60: BC1/BC3 blocks whose projected endpoints collapse to one RGB565 value encode the
     //     truncated block mean via the solid-colour table.
-    const VERSION: u32 = 60;
+    // 61: 24-bit truecolor TGAs with nonzero attribute bits decode as opaque RGB.
+    const VERSION: u32 = 61;
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTexture> {
         // A DDS, KTX or ASTC file keeps its own data (the IHVImageFormatImporter's).
@@ -2910,9 +2911,21 @@ fn decode(source: &Path, bytes: &[u8], remove_matte: bool, png_gamma: bool) -> R
         // The image crate reads only RGB(A) EXR layers; Unity also imports single-channel and
         // luminance ones.
         Err(_) if format == image::ImageFormat::OpenExr => return decode_exr_channels(bytes),
-        // Nor colour-mapped TGA.
+        // Nor colour-mapped TGA, nor 24-bit truecolor TGA with nonzero attribute bits (e.g.
+        // SpeedTree Modeler writes 0x08 in byte 17 of a 24-bit RGB TGA; Unity ignores the
+        // attribute bits when pixel depth is 24).
         Err(e) if format == image::ImageFormat::Tga => {
-            return decode_color_mapped_tga(bytes).ok_or(e).map_err(Into::into);
+            if bytes.len() >= 18
+                && matches!(bytes[2], 2 | 10)
+                && bytes[16] == 24
+                && (bytes[17] & 0x0f) != 0
+            {
+                let mut patched = bytes.to_vec();
+                patched[17] &= !0x0f;
+                image::load_from_memory_with_format(&patched, format)?
+            } else {
+                return decode_color_mapped_tga(bytes).ok_or(e).map_err(Into::into);
+            }
         }
         Err(e) => return Err(e.into()),
     };

@@ -2924,3 +2924,22 @@ fn an_oldest_section_without_a_default_entry_is_uncompressed() {
     // Settings without a texture section (no section to read) keep the platform settings' default.
     assert!(!measured("fileFormatVersion: 2\n").uncompressed);
 }
+
+#[test]
+fn decodes_24bit_tga_with_nonzero_attribute_bits() {
+    // 2x2 uncompressed 24-bit BGR TGA with image descriptor byte 0x08 (8 attribute bits, as
+    // SpeedTree Modeler writes on opaque 24-bit bark textures).
+    let mut tga = vec![0u8; 18 + 2 * 2 * 3];
+    tga[2] = 2; // uncompressed truecolor
+    tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+    tga[14..16].copy_from_slice(&2u16.to_le_bytes());
+    tga[16] = 24;
+    tga[17] = 0x08;
+    for px in tga[18..].chunks_exact_mut(3) {
+        px.copy_from_slice(&[0x30, 0x20, 0x10]); // BGR -> RGB(0x10, 0x20, 0x30)
+    }
+    let decoded = decode(Path::new("Bark.tga"), &tga, false, false).unwrap();
+    assert_eq!((decoded.width, decoded.height), (2, 2));
+    assert_eq!(&decoded.data[0..4], &[0x10, 0x20, 0x30, 255]);
+    assert!(!decoded.has_alpha());
+}

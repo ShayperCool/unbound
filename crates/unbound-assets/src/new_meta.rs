@@ -844,7 +844,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("unbound-st7-meta-{}", new_guid()));
         std::fs::create_dir_all(&dir).unwrap();
         let tree = dir.join("Beech.spm");
-        std::fs::write(&tree, crate::speedtree7_meta::tests::tree(3, true, &[0, 16])).unwrap();
+        std::fs::write(
+            &tree,
+            crate::speedtree7_meta::tests::tree(3, true, &[0, 16]),
+        )
+        .unwrap();
         let importer = importer_for(&tree, false).unwrap();
         let guid = new_guid();
         let text = text(importer, guid, &tree, &MetaContext::default());

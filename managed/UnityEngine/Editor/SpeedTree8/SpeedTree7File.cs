@@ -30,7 +30,7 @@ namespace Unbound.SpeedTree
         const int VertexPropertyStride = 13;
         const int VertexSizeOffset = 712;
 
-        // EVertexProperty indices in SVertexDecl::m_asProperties[19].
+        // Vertex property indices in each render state's 19-entry vertex declaration table.
         internal const int PropPosition = 0;
         internal const int PropDiffuseTexCoords = 1;
         internal const int PropNormal = 2;

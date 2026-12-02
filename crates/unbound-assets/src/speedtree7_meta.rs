@@ -21,7 +21,7 @@ const WIND_OPTIONS_OFFSET: usize = 1396;
 const WIND_OPTIONS_LEN: usize = 28;
 /// Offset of the string table right after the header (64) and wind block (1376).
 const STRING_TABLE_OFFSET: usize = 1440;
-/// Fixed size of one serialized `SRenderState` record in `SRT 07.0.0`.
+/// Fixed size of one serialized render state record in `SRT 07.0.0`.
 const RENDER_STATE_SIZE: usize = 720;
 /// Size of one collision object record (`pad`, `string_index`, 2x `vec3`, `radius`).
 const COLLISION_SIZE: usize = 36;
@@ -109,7 +109,8 @@ pub fn shape(bytes: &[u8]) -> Option<TreeShape> {
     if srt[16] != 0 || srt[17] != 3 {
         return None;
     }
-    let best_wind_quality = best_wind_quality(&srt[WIND_OPTIONS_OFFSET..WIND_OPTIONS_OFFSET + WIND_OPTIONS_LEN]);
+    let best_wind_quality =
+        best_wind_quality(&srt[WIND_OPTIONS_OFFSET..WIND_OPTIONS_OFFSET + WIND_OPTIONS_LEN]);
 
     // String table.
     let mut pos = STRING_TABLE_OFFSET;
@@ -250,7 +251,15 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            shape(&tree(2, true, &[OPT_GLOBAL_WIND, OPT_BRANCH_DIRECTIONAL_FROND_1, OPT_LEAF_TUMBLE_1])),
+            shape(&tree(
+                2,
+                true,
+                &[
+                    OPT_GLOBAL_WIND,
+                    OPT_BRANCH_DIRECTIONAL_FROND_1,
+                    OPT_LEAF_TUMBLE_1
+                ]
+            )),
             Some(TreeShape {
                 lods: 3,
                 last_lod_is_billboard: true,
@@ -258,7 +267,11 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            shape(&tree(2, false, &[OPT_GLOBAL_WIND, OPT_LEAF_RIPPLE_VERTEX_NORMAL_1])),
+            shape(&tree(
+                2,
+                false,
+                &[OPT_GLOBAL_WIND, OPT_LEAF_RIPPLE_VERTEX_NORMAL_1]
+            )),
             Some(TreeShape {
                 lods: 2,
                 last_lod_is_billboard: false,

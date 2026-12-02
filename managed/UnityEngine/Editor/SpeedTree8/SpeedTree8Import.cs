@@ -152,6 +152,89 @@ namespace Unbound.SpeedTree
             }
         }
 
+        /// <summary>Creates one collision child (<c>CollisionObject&lt;index&gt;</c>) under
+        /// <paramref name="parent"/>: a sphere when the two ends coincide, else a capsule along
+        /// local X from <paramref name="pos1"/> to <paramref name="pos2"/>.</summary>
+        internal static void CreateCollider(Transform parent, int index, SpeedTreeVector3 pos1, SpeedTreeVector3 pos2, float radius, float scale)
+        {
+            var go = new GameObject("CollisionObject" + index.ToString(CultureInfo.InvariantCulture));
+            go.transform.parent = parent;
+            var a = new Vector3(pos1.X, pos1.Y, pos1.Z) * scale;
+            var b = new Vector3(pos2.X, pos2.Y, pos2.Z) * scale;
+            float r = radius * scale;
+            go.transform.localPosition = (a + b) * 0.5f;
+            var along = b - a;
+            // Only ends that meet make a sphere: 0.0003 apart is a capsule (tests/projects/speedtree8
+            // Card_Spheres).
+            if (along.x == 0f && along.y == 0f && along.z == 0f)
+            {
+                go.AddComponent<SphereCollider>().radius = r;
+                return;
+            }
+            // A capsule along x from one end to the other.
+            go.transform.localRotation = Quaternion.FromToRotation(Vector3.right, along.normalized);
+            var capsule = go.AddComponent<CapsuleCollider>();
+            capsule.direction = 0;
+            capsule.radius = r;
+            capsule.height = along.magnitude + 2f * r;
+        }
+
+        /// <summary>Packs an imported SpeedTree's objects into a <see cref="LoadedFile"/> with
+        /// Unity's hide flags and file ids for <paramref name="fileIdType"/> (0 legacy class
+        /// counters, 1 name-hashed, 2 hierarchy-path-hashed).</summary>
+        internal static LoadedFile BuildLoadedFile(
+            GameObject root,
+            List<Mesh> meshes,
+            BillboardAsset billboard,
+            List<(string Identifier, Material Material)> materials,
+            SpeedTreeWindAsset wind,
+            int fileIdType,
+            bool hashMeshIds)
+        {
+            var file = new LoadedFile { MainObject = root, UnknownFileIds = true };
+            ScriptedImports.MarkImported(root);
+            foreach (var mesh in meshes) ScriptedImports.MarkImported(mesh);
+            if (billboard != null) ScriptedImports.MarkImported(billboard);
+            foreach (var (_, material) in materials) ScriptedImports.MarkImported(material);
+            // The wind asset is hidden, not read-only.
+            if (wind != null) wind.hideFlags = HideFlags.HideInHierarchy | HideFlags.HideInInspector;
+
+            var counters = new Dictionary<int, int>();
+            long Legacy(Object obj)
+            {
+                int classId = EngineTypes.EngineClassIdOf(obj.GetType());
+                counters.TryGetValue(classId, out int n);
+                counters[classId] = n + 1;
+                return classId * 100000L + 2L * n;
+            }
+            long Hashed(string type, string key) =>
+                (long)ScriptedImports.XxHash64(System.Text.Encoding.UTF8.GetBytes("Type:" + type + "->" + key + "0"));
+            void Walk(Transform t, string path, string key)
+            {
+                var go = t.gameObject;
+                file.Objects[fileIdType == 0 ? Legacy(go) : Hashed("GameObject", fileIdType == 2 ? path : key)] = go;
+                foreach (var component in go.GetComponents<Component>())
+                {
+                    string type = ObjectNames.GetClassName(component);
+                    file.Objects[fileIdType == 0 ? Legacy(component) : Hashed(type, fileIdType == 2 ? path + "/" + type : key)] = component;
+                }
+                for (int c = 0; c < t.childCount; c++)
+                {
+                    var child = t.GetChild(c);
+                    Walk(child, path + "/" + child.gameObject.m_Name, child.gameObject.m_Name);
+                }
+            }
+            Walk(root.transform, RootPath, RootKey);
+            for (int i = 0; i < meshes.Count; i++)
+                file.Objects[hashMeshIds && fileIdType != 0 ? Hashed("Mesh", meshes[i].name) : MeshFileId + 2 * i] = meshes[i];
+            if (billboard != null)
+                file.Objects[fileIdType == 0 ? SpeedTree7Imports.BillboardAssetFileId : Hashed("BillboardAsset", billboard.name)] = billboard;
+            foreach (var (identifier, material) in materials)
+                file.Objects[fileIdType == 0 ? Legacy(material) : Hashed("Material", identifier)] = material;
+            if (wind != null) file.Objects[WindFileId] = wind;
+            return file;
+        }
+
         const string ExtraTex = "_ExtraTex";
 
         static SpeedTree8File Read(string path)
@@ -474,26 +557,7 @@ namespace Unbound.SpeedTree
                 for (int i = 0; i < m_Tree.Collisions.Length; i++)
                 {
                     var collision = m_Tree.Collisions[i];
-                    var go = new GameObject("CollisionObject" + i.ToString(CultureInfo.InvariantCulture));
-                    go.transform.parent = Root.transform;
-                    var a = new Vector3(collision.Position.X, collision.Position.Y, collision.Position.Z) * m_Scale;
-                    var b = new Vector3(collision.Position2.X, collision.Position2.Y, collision.Position2.Z) * m_Scale;
-                    float radius = collision.Radius * m_Scale;
-                    go.transform.localPosition = (a + b) * 0.5f;
-                    var along = b - a;
-                    // Only ends that meet make a sphere: 0.0003 apart is a capsule (tests/projects/speedtree8
-                    // Card_Spheres).
-                    if (along.x == 0f && along.y == 0f && along.z == 0f)
-                    {
-                        go.AddComponent<SphereCollider>().radius = radius;
-                        continue;
-                    }
-                    // A capsule along x from one end to the other.
-                    go.transform.localRotation = Quaternion.FromToRotation(Vector3.right, along.normalized);
-                    var capsule = go.AddComponent<CapsuleCollider>();
-                    capsule.direction = 0;
-                    capsule.radius = radius;
-                    capsule.height = along.magnitude + 2f * radius;
+                    CreateCollider(Root.transform, i, collision.Position, collision.Position2, collision.Radius, m_Scale);
                 }
             }
 
@@ -529,46 +593,10 @@ namespace Unbound.SpeedTree
             /// <summary>The imported objects by file id, flagged as the Editor flags them.</summary>
             internal LoadedFile File()
             {
-                var file = new LoadedFile { MainObject = Root, UnknownFileIds = true };
-                ScriptedImports.MarkImported(Root);
-                foreach (var mesh in m_Meshes) ScriptedImports.MarkImported(mesh);
-                foreach (var (_, material) in m_Materials) ScriptedImports.MarkImported(material);
-                // The wind asset is hidden, not read-only.
-                m_Wind.hideFlags = HideFlags.HideInHierarchy | HideFlags.HideInInspector;
                 int kind = m_Importer.FileIdType;
                 if (kind == 0)
                     Stubs.Ignored("SpeedTree 8 fileIDType 0", "file ids (class number counters, in hierarchy order) are not measured for SpeedTree 8 trees: references to the tree's objects may not resolve");
-                var counters = new Dictionary<int, int>();
-                long Legacy(Object obj)
-                {
-                    int classId = EngineTypes.EngineClassIdOf(obj.GetType());
-                    counters.TryGetValue(classId, out int n);
-                    counters[classId] = n + 1;
-                    return classId * 100000L + 2L * n;
-                }
-                long Hashed(string type, string key) =>
-                    (long)ScriptedImports.XxHash64(System.Text.Encoding.UTF8.GetBytes("Type:" + type + "->" + key + "0"));
-                void Walk(Transform t, string path, string key)
-                {
-                    var go = t.gameObject;
-                    file.Objects[kind == 0 ? Legacy(go) : Hashed("GameObject", kind == 2 ? path : key)] = go;
-                    foreach (var component in go.GetComponents<Component>())
-                    {
-                        string type = ObjectNames.GetClassName(component);
-                        file.Objects[kind == 0 ? Legacy(component) : Hashed(type, kind == 2 ? path + "/" + type : key)] = component;
-                    }
-                    for (int c = 0; c < t.childCount; c++)
-                    {
-                        var child = t.GetChild(c);
-                        Walk(child, path + "/" + child.gameObject.m_Name, child.gameObject.m_Name);
-                    }
-                }
-                Walk(Root.transform, RootPath, RootKey);
-                for (int i = 0; i < m_Meshes.Count; i++) file.Objects[MeshFileId + 2 * i] = m_Meshes[i];
-                foreach (var (identifier, material) in m_Materials)
-                    file.Objects[kind == 0 ? Legacy(material) : Hashed("Material", identifier)] = material;
-                file.Objects[WindFileId] = m_Wind;
-                return file;
+                return BuildLoadedFile(Root, m_Meshes, billboard: null, m_Materials, m_Wind, kind, hashMeshIds: false);
             }
         }
     }

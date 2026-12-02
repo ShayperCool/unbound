@@ -99,6 +99,7 @@ namespace Unbound.Runtime
         {
             Register(TransformId, typeof(Transform));
             Register(RectTransformId, typeof(RectTransform));
+            s_ClassIdOf[typeof(GameObject)] = GameObjectId;
             s_ClassIdOf[typeof(Transform)] = TransformId;
             s_ClassIdOf[typeof(RectTransform)] = RectTransformId;
             foreach (var type in typeof(Object).Assembly.GetTypes())
