@@ -666,12 +666,13 @@ pub fn initialize(project: &Project) -> Result<&'static RuntimeState> {
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("asset"));
                 if !is_asset {
-                    // A ScriptedImporter's prefab (a SpeedTree 9 tree) or a SpeedTree 8 tree: the
-                    // managed engine runs the importer and writes the documents of its hierarchy.
-                    let is_speedtree8 = file
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("st"));
-                    if is_speedtree8 {
+                    // A ScriptedImporter's prefab (a SpeedTree 9 tree) or a SpeedTree 7/8 tree:
+                    // the managed engine runs the importer and writes the documents of its
+                    // hierarchy.
+                    let is_speedtree = file.extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("st") || e.eq_ignore_ascii_case("spm")
+                    });
+                    if is_speedtree {
                         return Some(crate::imported_prefabs::documents(guid));
                     }
                     let asset_path = state().db().by_guid(guid).map(|a| a.path.clone());
@@ -805,8 +806,8 @@ fn asset_kind(path: &str) -> &'static str {
         "compute" => "compute",
         "vfx" | "vfxoperator" | "vfxblock" => "vfx",
         "raytrace" => "raytrace",
-        // A SpeedTree 8 tree, which the managed SpeedTreeImporter builds.
-        "st" => "speedtree",
+        // A SpeedTree 7 or 8 tree, which the managed SpeedTreeImporter builds.
+        "st" | "spm" => "speedtree",
         "uxml" => "uxml",
         "uss" => "uss",
         "tss" => "tss",
@@ -2643,7 +2644,7 @@ fn native_importer(path: &str) -> Option<&'static str> {
             NewImporter::Font => "TrueTypeFontImporter",
             NewImporter::SpriteAtlas => "SpriteAtlasImporter",
             NewImporter::VisualEffect => "VisualEffectImporter",
-            NewImporter::SpeedTree8(_) => "SpeedTreeImporter",
+            NewImporter::SpeedTree7(_) | NewImporter::SpeedTree8(_) => "SpeedTreeImporter",
             NewImporter::Scripted { .. } | NewImporter::ProjectScripted { .. } => {
                 "ScriptedImporter"
             }
@@ -3426,7 +3427,7 @@ fn importer_of_path(path: &str) -> Option<&'static str> {
         }
         "dds" | "ktx" | "astc" => "IHVImageFormatImporter",
         "fbx" | "obj" | "dae" | "3ds" | "dxf" | "blend" => "ModelImporter",
-        "st" => "SpeedTreeImporter",
+        "st" | "spm" => "SpeedTreeImporter",
         "wav" | "mp3" | "ogg" | "aif" | "aiff" | "mod" | "it" | "s3m" | "xm" => "AudioImporter",
         // Native and managed libraries, platform sources and archives, and the folders that are
         // one plug-in each.
@@ -5104,17 +5105,21 @@ mod tests {
     }
 
     #[test]
-    fn speedtree8_trees_load_through_the_speedtree_importer() {
+    fn speedtree7_and_8_trees_load_through_the_speedtree_importer() {
         assert_eq!(asset_kind("Assets/Trees/Oak.st"), "speedtree");
         assert_eq!(asset_kind("Assets/Trees/Oak.ST"), "speedtree");
+        assert_eq!(asset_kind("Assets/Trees/Oak.spm"), "speedtree");
+        assert_eq!(asset_kind("Assets/Trees/Oak.SPM"), "speedtree");
         assert_eq!(
             importer_of_path("Assets/Trees/Oak.st"),
             Some("SpeedTreeImporter")
         );
-        // SpeedTree 9 trees stay ScriptedImporter assets, SpeedTree 7 ones unimported.
+        assert_eq!(
+            importer_of_path("Assets/Trees/Oak.spm"),
+            Some("SpeedTreeImporter")
+        );
+        // SpeedTree 9 trees stay ScriptedImporter assets.
         assert_eq!(asset_kind("Assets/Trees/Oak.st9"), "unknown");
-        assert_eq!(asset_kind("Assets/Trees/Oak.spm"), "unknown");
-        assert_eq!(importer_of_path("Assets/Trees/Oak.spm"), None);
     }
 
     #[test]

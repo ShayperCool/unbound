@@ -41,6 +41,7 @@ pub mod serialized;
 pub mod serialized_mesh;
 pub mod serialized_texture;
 pub mod serialized_writer;
+pub mod speedtree7_meta;
 pub mod speedtree8_meta;
 pub mod speedtree9_textures;
 mod speedtree_tables;

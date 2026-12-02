@@ -56,6 +56,12 @@ pub fn shape(bytes: &[u8]) -> Option<TreeShape> {
 /// The importer section of the new `.meta` of a tree of `shape` (after `fileFormatVersion` and
 /// `guid`), ending with the trailer every importer section has.
 pub fn section(shape: &TreeShape) -> String {
+    section_with_motion_vector(shape, 1)
+}
+
+/// Shared `.meta` section builder for SpeedTree 7 (`motionVectorModeEnumValue: -1`) and SpeedTree 8
+/// (`motionVectorModeEnumValue: 1`).
+pub(crate) fn section_with_motion_vector(shape: &TreeShape, motion_vector_mode: i32) -> String {
     let best = shape.best_wind_quality;
     let mut out = format!(
         "SpeedTreeImporter:\n  externalObjects: {{}}\n  serializedVersion: 7\n  mainColor: {{r: 1, g: 1, b: 1, a: 1}}\n  \
@@ -80,12 +86,12 @@ pub fn section(shape: &TreeShape) -> String {
         ));
         height *= 0.5;
     }
-    out.push_str(
+    out.push_str(&format!(
         "  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  \
-         scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: 1\n  generateColliders: 1\n  \
+         scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: {motion_vector_mode}\n  generateColliders: 1\n  \
          generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  \
-         assetBundleVariant: \n",
-    );
+         assetBundleVariant: \n"
+    ));
     out
 }
 
