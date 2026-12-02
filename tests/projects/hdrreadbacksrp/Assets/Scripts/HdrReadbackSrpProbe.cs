@@ -117,10 +117,24 @@ public sealed class HdrReadbackSrpProbe : MonoBehaviour
         Record("shader.platformKeywordSet",
             $"b0={b0}|b1={b1}|b2={b2}|other={bOther}|b3={b3}|b4={b4}");
 
+        // 2c. PlatformKeywordSet defines 31 and 32 (measures 32-bit shift truncation / sign-extension)
+        var pks31 = default(PlatformKeywordSet);
+        pks31.Enable(BuiltinShaderDefine.SHADER_API_GLES30);
+        bool g30On30 = pks31.IsEnabled(BuiltinShaderDefine.SHADER_API_GLES30);
+        bool g30On0 = pks31.IsEnabled(BuiltinShaderDefine.UNITY_NO_DXT5nm);
+        var pks32 = default(PlatformKeywordSet);
+        pks32.Enable(BuiltinShaderDefine.SHADER_API_GLES31);
+        bool g31On31 = pks32.IsEnabled(BuiltinShaderDefine.SHADER_API_GLES31);
+        bool g31On0 = pks32.IsEnabled(BuiltinShaderDefine.UNITY_NO_DXT5nm);
+        Record("shader.platformKeywordSet.highDefines",
+            $"g30On30={g30On30}|g30On0={g30On0}|g31On31={g31On31}|g31On0={g31On0}");
+
         // 3. GraphicsToolLifetimeAnalytic & GraphicsToolUsageAnalytic
         Record("analytic.lifetime.ctor", TryEval(() => { var _ = new GraphicsToolLifetimeAnalytic(); return "ok"; }));
         Record("analytic.lifetime.openClose", TryEval(() =>
         {
+            GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
+            // Repeat open preserves first metadata without throwing
             GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
             GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
             // Second close without open should not throw
@@ -132,23 +146,35 @@ public sealed class HdrReadbackSrpProbe : MonoBehaviour
         {
             GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>("click", new[] { "ctx1", "ctx2" });
             GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>(null, null);
+            GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>("", null);
             return "ok";
         }));
 
-        // Nested Analytic.TryGatherData
+        // Nested Analytic.TryGatherData + JSON payload schema + null-metadata control
         var lifeAnalyticType = typeof(GraphicsToolLifetimeAnalytic).GetNestedType("Analytic", BindingFlags.Public | BindingFlags.NonPublic);
         var lifeMetaType = typeof(GraphicsToolLifetimeAnalytic).GetNestedType("WindowOpenedMetadata", BindingFlags.Public | BindingFlags.NonPublic);
         if (lifeAnalyticType != null && lifeMetaType != null)
         {
+            Record("analytic.lifetime.nullMeta", TryEval(() =>
+            {
+                var emptyMeta = Activator.CreateInstance(lifeMetaType);
+                Activator.CreateInstance(lifeAnalyticType, new[] { emptyMeta });
+                return "ok";
+            }));
+
             var meta = Activator.CreateInstance(lifeMetaType);
             lifeMetaType.GetField("editorWindowType", AnyInst)?.SetValue(meta, typeof(EditorWindow));
-            lifeMetaType.GetField("openEditorWindows", AnyInst)?.SetValue(meta, new List<string> { "InspectorWindow" });
-            lifeMetaType.GetField("openedTime", AnyInst)?.SetValue(meta, DateTime.UtcNow);
+            lifeMetaType.GetField("openEditorWindows", AnyInst)?.SetValue(meta, new List<string> { "ProbeCustomWindow" });
+            lifeMetaType.GetField("openedTime", AnyInst)?.SetValue(meta, DateTime.Now - TimeSpan.FromSeconds(5));
             var a = (IAnalytic)Activator.CreateInstance(lifeAnalyticType, new[] { meta });
             bool ok = a.TryGatherData(out var data, out var err);
             var attr = lifeAnalyticType.GetCustomAttribute<AnalyticInfoAttribute>();
+            string json = data != null ? JsonUtility.ToJson(data) : "<null>";
+            bool hasWinId = json.Contains("\"window_id\":\"EditorWindow\"");
+            bool hasSec = json.Contains("\"seconds_opened\":5");
+            bool hasOther = json.Contains("\"other_open_windows\":") && json.Contains("\"ProbeCustomWindow\"");
             Record("analytic.lifetime.gather",
-                $"ok={ok}|dataNull={data == null}|errNull={err == null}|ev={(attr?.eventName ?? "<none>")}|vk={(attr?.vendorKey ?? "<none>")}|ver={attr?.version}");
+                $"ok={ok}|dataNull={data == null}|errNull={err == null}|ev={(attr?.eventName ?? "<none>")}|vk={(attr?.vendorKey ?? "<none>")}|ver={attr?.version}|winId={hasWinId}|sec5={hasSec}|other={hasOther}");
         }
 
         var usageAnalyticDef = typeof(GraphicsToolUsageAnalytic).GetNestedType("Analytic`1", BindingFlags.Public | BindingFlags.NonPublic);
@@ -158,8 +184,9 @@ public sealed class HdrReadbackSrpProbe : MonoBehaviour
             var a = (IAnalytic)Activator.CreateInstance(usageAnalyticType, new object[] { "act", new[] { "c1" } });
             bool ok = a.TryGatherData(out var data, out var err);
             var attr = usageAnalyticType.GetCustomAttribute<AnalyticInfoAttribute>();
+            string json = data != null ? JsonUtility.ToJson(data) : "<null>";
             Record("analytic.usage.gather",
-                $"ok={ok}|dataNull={data == null}|errNull={err == null}|ev={(attr?.eventName ?? "<none>")}|vk={(attr?.vendorKey ?? "<none>")}|ver={attr?.version}");
+                $"ok={ok}|dataNull={data == null}|errNull={err == null}|ev={(attr?.eventName ?? "<none>")}|vk={(attr?.vendorKey ?? "<none>")}|ver={attr?.version}|json={json}");
         }
     }
 
@@ -419,6 +446,32 @@ public sealed class HdrReadbackSrpProbe : MonoBehaviour
                     Record("readback.err.badRange", $"done={req.done}|err={req.hasError}");
                 }
                 finally { dst.Dispose(); }
+            }
+            {
+                // Cancel before GPU completion: canceling the Awaitable must not log an exception when the readback finishes.
+                var dstCancel = new NativeArray<uint>(4, Allocator.Persistent);
+                var dstFollow = new NativeArray<uint>(4, Allocator.Persistent);
+                string cancelLog = "none";
+                Application.LogCallback cb = (msg, st, t) =>
+                {
+                    if ((t == LogType.Exception || t == LogType.Error) && cancelLog == "none")
+                        cancelLog = msg;
+                };
+                Application.logMessageReceived += cb;
+                try
+                {
+                    var canceledAw = AsyncGPUReadback.RequestIntoNativeArrayAsync(ref dstCancel, compute);
+                    canceledAw.Cancel();
+                    // Await a second readback so at least one readback update completes after cancellation.
+                    var req = await AsyncGPUReadback.RequestIntoNativeArrayAsync(ref dstFollow, compute);
+                    Record("readback.array.cancelBeforeComplete", $"log={cancelLog}|followDone={req.done}|followErr={req.hasError}");
+                }
+                finally
+                {
+                    Application.logMessageReceived -= cb;
+                    dstCancel.Dispose();
+                    dstFollow.Dispose();
+                }
             }
         }
         catch (Exception e)

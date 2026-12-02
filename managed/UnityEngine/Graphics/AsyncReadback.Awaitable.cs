@@ -83,148 +83,166 @@ namespace UnityEngine.Rendering
             return default;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, ComputeBuffer src) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, ComputeBuffer src) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, ComputeBuffer src, int size, int offset) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, size, offset, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, size, offset, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, ComputeBuffer src, int size, int offset) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, size, offset, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, size, offset, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, GraphicsBuffer src) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, GraphicsBuffer src) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, GraphicsBuffer src, int size, int offset) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, size, offset, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, size, offset, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, GraphicsBuffer src, int size, int offset) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, size, offset, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, size, offset, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, Texture src, int mipIndex = 0) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, mipIndex, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, mipIndex, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, Texture src, int mipIndex = 0) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, mipIndex, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, mipIndex, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, Texture src, int mipIndex, TextureFormat dstFormat) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, mipIndex, dstFormat, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, mipIndex, dstFormat, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, Texture src, int mipIndex, TextureFormat dstFormat) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, mipIndex, dstFormat, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, mipIndex, dstFormat, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, Texture src, int mipIndex, GraphicsFormat dstFormat) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, mipIndex, dstFormat, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, mipIndex, dstFormat, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, Texture src, int mipIndex, GraphicsFormat dstFormat) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, mipIndex, dstFormat, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, mipIndex, dstFormat, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, Texture src, int mipIndex, int x, int width, int y, int height, int z, int depth, TextureFormat dstFormat) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, mipIndex, x, width, y, height, z, depth, dstFormat, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, mipIndex, x, width, y, height, z, depth, dstFormat, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, Texture src, int mipIndex, int x, int width, int y, int height, int z, int depth, TextureFormat dstFormat) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, mipIndex, x, width, y, height, z, depth, dstFormat, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, mipIndex, x, width, y, height, z, depth, dstFormat, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeArrayAsync<T>(ref NativeArray<T> output, Texture src, int mipIndex, int x, int width, int y, int height, int z, int depth, GraphicsFormat dstFormat) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeArray(ref output, src, mipIndex, x, width, y, height, z, depth, dstFormat, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeArray(ref output, src, mipIndex, x, width, y, height, z, depth, dstFormat, awaitable.SetResult);
+            return awaitable;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static Awaitable<AsyncGPUReadbackRequest> RequestIntoNativeSliceAsync<T>(ref NativeSlice<T> output, Texture src, int mipIndex, int x, int width, int y, int height, int z, int depth, GraphicsFormat dstFormat) where T : struct
         {
             if (!Compat.HdrReadbackSrpMeasured) return RequestIntoAsyncUnmeasured("UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync");
-            var completion = new AwaitableCompletionSource<AsyncGPUReadbackRequest>();
-            RequestIntoNativeSlice(ref output, src, mipIndex, x, width, y, height, z, depth, dstFormat, request => completion.SetResult(request));
-            return completion.Awaitable;
+            var awaitable = new Awaitable<AsyncGPUReadbackRequest>();
+            RequestIntoNativeSlice(ref output, src, mipIndex, x, width, y, height, z, depth, dstFormat, awaitable.SetResult);
+            return awaitable;
         }
     }
 }

@@ -1008,6 +1008,7 @@ namespace UnityEditor
             return r;
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         [Obsolete("Use TexturePropertyWithHDRColor(GUIContent label, MaterialProperty textureProp, MaterialProperty colorProperty, bool showAlpha)")]
         public Rect TexturePropertyWithHDRColor(GUIContent label, MaterialProperty textureProp, MaterialProperty colorProperty, ColorPickerHDRConfig hdrConfig, bool showAlpha)
         {

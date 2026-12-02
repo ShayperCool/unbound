@@ -89,6 +89,12 @@ namespace UnityEngine.Tests
                 pks.Disable(BuiltinShaderDefine.UNITY_NO_DXT5nm);
                 Assert.False(pks.IsEnabled(BuiltinShaderDefine.UNITY_NO_DXT5nm));
                 Assert.True(pks.IsEnabled(BuiltinShaderDefine.UNITY_ENABLE_REFLECTION_BUFFERS));
+
+                // Matches Unity 6000.0 PlatformKeywordSet.ComputeKeywordMask: 32-bit int shift cast to ulong
+                var pks32 = default(PlatformKeywordSet);
+                pks32.Enable(BuiltinShaderDefine.SHADER_API_GLES31);
+                Assert.True(pks32.IsEnabled(BuiltinShaderDefine.SHADER_API_GLES31));
+                Assert.True(pks32.IsEnabled(BuiltinShaderDefine.UNITY_NO_DXT5nm));
             }
         }
 
@@ -107,17 +113,26 @@ namespace UnityEngine.Tests
                 Assert.NotNull(u);
                 GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>("click", new[] { "a", "b" });
                 GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>(null, null);
+                GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>("", null);
+
+                // Null editorWindowType throws NullReferenceException eagerly in Analytic ctor (Unity 6000.0 C#)
+                Assert.Throws<NullReferenceException>(() => new GraphicsToolLifetimeAnalytic.Analytic(default));
 
                 var meta = new GraphicsToolLifetimeAnalytic.WindowOpenedMetadata
                 {
                     editorWindowType = typeof(EditorWindow),
                     openEditorWindows = new List<string> { "InspectorWindow" },
-                    openedTime = DateTime.UtcNow,
+                    openedTime = DateTime.Now - TimeSpan.FromSeconds(5),
                 };
                 var la = new GraphicsToolLifetimeAnalytic.Analytic(meta);
                 Assert.True(la.TryGatherData(out var lData, out var lErr));
                 Assert.NotNull(lData);
                 Assert.Null(lErr);
+                string lJson = JsonUtility.ToJson(lData);
+                Assert.Contains("\"window_id\":\"EditorWindow\"", lJson);
+                Assert.Contains("\"seconds_opened\":5", lJson);
+                Assert.Contains("\"other_open_windows\":", lJson);
+                Assert.Contains("\"InspectorWindow\"", lJson);
                 var lAttr = typeof(GraphicsToolLifetimeAnalytic.Analytic).GetCustomAttribute<AnalyticInfoAttribute>();
                 Assert.NotNull(lAttr);
                 Assert.Equal("uGraphicsToolLifetimeAnalytic", lAttr.eventName);
@@ -131,6 +146,7 @@ namespace UnityEngine.Tests
                 Assert.True(ua.TryGatherData(out var uData, out var uErr));
                 Assert.NotNull(uData);
                 Assert.Null(uErr);
+                Assert.Equal("{\"window_id\":\"EditorWindow\",\"action\":\"act\",\"context\":[\"ctx\"]}", JsonUtility.ToJson(uData));
                 var uAttr = typeof(GraphicsToolUsageAnalytic.Analytic<EditorWindow>).GetCustomAttribute<AnalyticInfoAttribute>();
                 Assert.NotNull(uAttr);
                 Assert.Equal("uGraphicsToolUsageAnalytic", uAttr.eventName);
@@ -140,7 +156,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(1000, uAttr.maxNumberOfElements);
                 Assert.Equal(AnalyticsResult.Ok, EditorAnalytics.SendAnalytic(ua));
 
-                // ClearDomainState strips collectible-domain EditorWindow entries while keeping host entries.
+                // Duplicate WindowOpened<T> preserves original metadata; ClearDomainState strips collectible-domain entries.
                 const string dynWinSrc = "public sealed class DynAnalyticWindow : UnityEditor.EditorWindow {}";
                 var refs = new List<MetadataReference>
                 {
@@ -162,13 +178,18 @@ namespace UnityEngine.Tests
 
                 var domainAlc = new AssemblyLoadContext("HdrReadbackSrpDomain", isCollectible: true);
                 var otherAlc = new AssemblyLoadContext("HdrReadbackSrpOther", isCollectible: true);
-                var openDictField = typeof(GraphicsToolLifetimeAnalytic).GetField("s_OpenWindows", BindingFlags.Static | BindingFlags.NonPublic);
+                var openDictField = typeof(GraphicsToolLifetimeAnalytic).GetField("s_WindowOpenedMetadata", BindingFlags.Static | BindingFlags.NonPublic);
                 var openDict = (System.Collections.IDictionary)openDictField.GetValue(null);
                 try
                 {
                     var dynType = domainAlc.LoadFromStream(pe).GetType("DynAnalyticWindow");
                     var openMethod = typeof(GraphicsToolLifetimeAnalytic).GetMethod("WindowOpened").MakeGenericMethod(dynType);
                     GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
+                    var firstEntry = (GraphicsToolLifetimeAnalytic.WindowOpenedMetadata)openDict[typeof(EditorWindow)];
+                    GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
+                    var secondEntry = (GraphicsToolLifetimeAnalytic.WindowOpenedMetadata)openDict[typeof(EditorWindow)];
+                    Assert.Equal(firstEntry.openedTime, secondEntry.openedTime);
+
                     openMethod.Invoke(null, null);
                     Assert.True(openDict.Contains(typeof(EditorWindow)));
                     Assert.True(openDict.Contains(dynType));
@@ -195,7 +216,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void AsyncGPUReadback_IntoNativeAsync_NullBufferThrowsOnMeasured()
+        public void AsyncGPUReadback_IntoNativeAsync_NullBufferAndCancelSafetyOnMeasured()
         {
             using (TestRelease.Pin(TestRelease.Measured))
             {
@@ -205,6 +226,13 @@ namespace UnityEngine.Tests
                     var slice = new NativeSlice<uint>(arr);
                     Assert.Throws<ArgumentNullException>(() => AsyncGPUReadback.RequestIntoNativeArrayAsync(ref arr, (ComputeBuffer)null));
                     Assert.Throws<ArgumentNullException>(() => AsyncGPUReadback.RequestIntoNativeSliceAsync(ref slice, (GraphicsBuffer)null));
+
+                    // Canceling an Awaitable<AsyncGPUReadbackRequest> before SetResult does not throw.
+                    var aw = new Awaitable<AsyncGPUReadbackRequest>();
+                    aw.Cancel();
+                    aw.SetResult(default);
+                    Assert.True(aw.GetAwaiter().IsCompleted);
+                    Assert.Throws<OperationCanceledException>(() => aw.GetAwaiter().GetResult());
                 }
                 finally { arr.Dispose(); }
             }
