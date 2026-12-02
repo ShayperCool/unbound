@@ -33,4 +33,5 @@
 {"k":"ccd/child-prismatic-discrete","v":[0,0]}
 {"k":"ccd/child-prismatic-continuous","v":[1,1]}
 {"k":"ccd/child-prismatic-speculative","v":[1,1]}
+{"k":"ccd/child-speculative-after-root-discrete","v":[0,0]}
 {"k":"complete","v":true}
