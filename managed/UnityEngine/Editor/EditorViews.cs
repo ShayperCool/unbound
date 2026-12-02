@@ -549,7 +549,44 @@ namespace UnityEditor
 
     internal partial class HostView : GUIView, IEditorWindowModel, IWindowModel
     {
+        static readonly Vector2 k_DockedMinSize = new Vector2(100f, 50f);
+        static readonly Vector2 k_DockedMaxSize = new Vector2(8096f, 8096f);
+
         [SerializeField] EditorWindow m_ActualView;
+
+        public HostView()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+                Stubs.NotImplemented("UnityEditor.HostView.ctor");
+        }
+
+        public override Vector2 minSize
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.HostView.minSize");
+                    return default;
+                }
+                return (actualView?.docked ?? false) ? k_DockedMinSize : base.minSize;
+            }
+        }
+
+        public override Vector2 maxSize
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.HostView.maxSize");
+                    return default;
+                }
+                return (actualView?.docked ?? false) ? k_DockedMaxSize : base.maxSize;
+            }
+        }
 
         internal EditorWindow actualView
         {
