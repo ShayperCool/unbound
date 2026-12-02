@@ -1,26 +1,4 @@
 {
-  "TerrainData.heightmapTexture and holesTexture are not made: the Editor's are render textures named TerrainHeightMap (heightmap resolution) and TerrainHolesMap (one texel less) holding the heights and holes. Q814 (terrain).": [
-    "terrainData.heightmapTexture.destination",
-    "terrainData.heightmapTexture.destinationFrame",
-    "terrainData.heightmapTexture.fixed",
-    "terrainData.heightmapTexture.frame",
-    "terrainData.heightmapTexture.new",
-    "terrainData.holesTexture.destination",
-    "terrainData.holesTexture.destinationFrame",
-    "terrainData.holesTexture.fixed",
-    "terrainData.holesTexture.frame",
-    "terrainData.holesTexture.new",
-    "terrainData.new.heightmapTexture.destination",
-    "terrainData.new.heightmapTexture.destinationFrame",
-    "terrainData.new.heightmapTexture.fixed",
-    "terrainData.new.heightmapTexture.frame",
-    "terrainData.new.heightmapTexture.new",
-    "terrainData.new.holesTexture.destination",
-    "terrainData.new.holesTexture.destinationFrame",
-    "terrainData.new.holesTexture.fixed",
-    "terrainData.new.holesTexture.frame",
-    "terrainData.new.holesTexture.new"
-  ],
   "BillboardRenderer.material over a material set: the Editor puts an instance of the default material in the slot (materials stays empty); Unbound instances the slot's material, because how the billboard then draws is not measured (a render capture needs the Linux GPU Editor). Q813 follow-up.": [
     "materials.billboardSet.new",
     "materials.billboardSet.fixed",

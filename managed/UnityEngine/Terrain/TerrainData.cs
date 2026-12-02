@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
+using UnityEngine.Experimental.Rendering;
 
 namespace UnityEngine
 {
@@ -127,6 +128,8 @@ namespace UnityEngine
                 // API, OverrideMaximumHeightError / OverrideMinMaxPatchHeights).
                 ClearLodOverrides();
                 m_Solid = Filled((resolution - 1) * (resolution - 1));
+                InvalidateHeightmapTexture();
+                InvalidateHolesTexture();
                 m_DirtyHeightmap.Clear();
                 m_DirtyHoles.Clear();
                 this.size = size;
@@ -254,6 +257,7 @@ namespace UnityEngine
             for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++)
                     m_Heights[(yBase + y) * m_Resolution + xBase + x] = (ushort)Mathf.RoundToInt(Mathf.Clamp01(heights[y, x]) * MaxHeight);
+            InvalidateHeightmapTexture();
             bool synched = !delayLod;
             var region = new RectInt(xBase, yBase, width, height);
             if (Compat.TerrainCallbacksMeasured && delayLod)
@@ -396,12 +400,69 @@ namespace UnityEngine
         /// (on nearly flat ground a last-digit difference of the normal shows: 0.8673 vs 0.8675).</summary>
         public float GetSteepness(float x, float y) => Mathf.Acos(Mathf.Clamp(GetInterpolatedNormal(x, y).y, -1f, 1f)) * Mathf.Rad2Deg;
 
+        RenderTexture m_HeightmapTexture;
+        Texture2D m_HeightmapUpload;
+        RenderTexture m_HolesTexture;
+        Texture2D m_HolesUpload;
+        byte[] m_HolesBytes;
+
+        /// <summary>The heightmap render texture (<c>TerrainHeightMap</c>, <c>R16_UNorm</c>,
+        /// bilinear, clamped, <c>HideFlags(125)</c>), populated with the raw 0..32766 height
+        /// samples (so height 1.0 reads as 32766/65535), recreated after height or resolution
+        /// changes and destroyed with this <see cref="TerrainData"/> (measured on Unity
+        /// 6000.0.71f1, <c>tests/projects/terraintextures</c>).</summary>
         public RenderTexture heightmapTexture
         {
+            [Unbound.ImplementedIn(Compat.TerrainTexturesFamily)]
             get
             {
-                ReportUnsupported("heightmapTexture");
-                return null;
+                ThrowIfDestroyed();
+                if (!Compat.TerrainTexturesMeasured)
+                {
+                    ReportUnsupported("heightmapTexture");
+                    return null;
+                }
+                if (m_HeightmapTexture == null) m_HeightmapTexture = MakeHeightmapTexture();
+                return m_HeightmapTexture;
+            }
+        }
+
+        RenderTexture MakeHeightmapTexture()
+        {
+            int n = m_Resolution;
+            var rt = new RenderTexture(n, n, 0, GraphicsFormat.R16_UNorm)
+            {
+                name = "TerrainHeightMap",
+                useMipMap = false,
+                autoGenerateMips = true,
+                filterMode = FilterMode.Bilinear,
+                wrapMode = TextureWrapMode.Clamp,
+                anisoLevel = 1,
+                hideFlags = (HideFlags)125,
+            };
+            rt.Create();
+            if (m_HeightmapUpload == null || m_HeightmapUpload.width != n || m_HeightmapUpload.height != n)
+            {
+                if (m_HeightmapUpload != null) DestroyImmediate(m_HeightmapUpload);
+                m_HeightmapUpload = new Texture2D(n, n, TextureFormat.R16, false, true)
+                {
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp,
+                    hideFlags = HideFlags.HideAndDontSave,
+                };
+            }
+            m_HeightmapUpload.SetPixelData(m_Heights, 0);
+            m_HeightmapUpload.Apply(false);
+            Graphics.CopyTexture(m_HeightmapUpload, rt);
+            return rt;
+        }
+
+        void InvalidateHeightmapTexture()
+        {
+            if (m_HeightmapTexture != null)
+            {
+                DestroyImmediate(m_HeightmapTexture);
+                m_HeightmapTexture = null;
             }
         }
 
@@ -516,6 +577,7 @@ namespace UnityEngine
             for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++)
                     m_Solid[(yBase + y) * n + xBase + x] = holes[y, x];
+            InvalidateHolesTexture();
             bool synched = !delayLod;
             var region = new RectInt(xBase, yBase, width, height);
             if (Compat.TerrainCallbacksMeasured)
@@ -530,13 +592,85 @@ namespace UnityEngine
             }
         }
 
+        /// <summary>The holes render texture (<c>TerrainHolesMap</c>, <c>R8_UNorm</c>, point,
+        /// clamped, <c>HideFlags(125)</c>), populated with 1 for solid cells and 0 for holes,
+        /// recreated after hole or resolution changes and destroyed with this
+        /// <see cref="TerrainData"/> (measured on Unity 6000.0.71f1,
+        /// <c>tests/projects/terraintextures</c>).</summary>
         public Texture holesTexture
         {
+            [Unbound.ImplementedIn(Compat.TerrainTexturesFamily)]
             get
             {
-                ReportUnsupported("holesTexture");
-                return null;
+                ThrowIfDestroyed();
+                if (!Compat.TerrainTexturesMeasured)
+                {
+                    ReportUnsupported("holesTexture");
+                    return null;
+                }
+                if (m_HolesTexture == null) m_HolesTexture = MakeHolesTexture();
+                return m_HolesTexture;
             }
+        }
+
+        RenderTexture MakeHolesTexture()
+        {
+            int n = holesResolution;
+            var rt = new RenderTexture(n, n, 0, GraphicsFormat.R8_UNorm)
+            {
+                name = "TerrainHolesMap",
+                useMipMap = false,
+                autoGenerateMips = true,
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp,
+                anisoLevel = 1,
+                hideFlags = (HideFlags)125,
+            };
+            rt.Create();
+            if (m_HolesUpload == null || m_HolesUpload.width != n || m_HolesUpload.height != n)
+            {
+                if (m_HolesUpload != null) DestroyImmediate(m_HolesUpload);
+                m_HolesUpload = new Texture2D(n, n, TextureFormat.R8, false, true)
+                {
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp,
+                    hideFlags = HideFlags.HideAndDontSave,
+                };
+            }
+            int count = n * n;
+            if (m_HolesBytes == null || m_HolesBytes.Length != count) m_HolesBytes = new byte[count];
+            for (int i = 0; i < count; i++) m_HolesBytes[i] = m_Solid[i] ? (byte)255 : (byte)0;
+            m_HolesUpload.SetPixelData(m_HolesBytes, 0);
+            m_HolesUpload.Apply(false);
+            Graphics.CopyTexture(m_HolesUpload, rt);
+            return rt;
+        }
+
+        void InvalidateHolesTexture()
+        {
+            if (m_HolesTexture != null)
+            {
+                DestroyImmediate(m_HolesTexture);
+                m_HolesTexture = null;
+            }
+        }
+
+        internal override void OnEngineDestroy()
+        {
+            base.OnEngineDestroy();
+            InvalidateHeightmapTexture();
+            InvalidateHolesTexture();
+            if (m_HeightmapUpload != null)
+            {
+                DestroyImmediate(m_HeightmapUpload);
+                m_HeightmapUpload = null;
+            }
+            if (m_HolesUpload != null)
+            {
+                DestroyImmediate(m_HolesUpload);
+                m_HolesUpload = null;
+            }
+            m_HolesBytes = null;
         }
 
         // ------------------------------------------------------------ splat maps
@@ -1036,6 +1170,8 @@ namespace UnityEngine
                     for (int k = 0; k < bytes.Length && k < m_Solid.Length; k++) m_Solid[k] = bytes[k] != 0;
                 }
                 m_EnableHolesTextureCompression = heightmap.Bool("m_EnableHolesTextureCompression", true);
+                InvalidateHeightmapTexture();
+                InvalidateHolesTexture();
             }
             var splat = body.Get("m_SplatDatabase");
             if (splat != null)

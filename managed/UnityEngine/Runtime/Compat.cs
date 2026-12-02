@@ -1811,6 +1811,13 @@ namespace Unbound.Runtime
         internal const string NavMeshEditorRestFamily = "6000.0";
         internal static bool NavMeshEditorRestMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.TerrainData.heightmapTexture"/> and
+        /// <see cref="UnityEngine.TerrainData.holesTexture"/> render textures and invalidation
+        /// lifecycle measured on Unity 6000.0.71f1 (<c>tests/projects/terraintextures</c>). Other
+        /// release families keep the unsupported warning and return null.</summary>
+        internal const string TerrainTexturesFamily = "6000.0";
+        internal static bool TerrainTexturesMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",
