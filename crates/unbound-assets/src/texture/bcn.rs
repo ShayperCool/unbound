@@ -1551,4 +1551,50 @@ fn runtime_dxt5_constant_rgb_with_varying_alpha_matches_fast_and_high_modes() {
         &compress_runtime_level(BlockFormat::Bc3, &solid, 4, 4, true)[8..],
         &expected_solid_colour
     );
+
+    // Constant black/white with varying alpha stays on stb_dxt's non-constant path (mask 0x00000000)
+    // in both fast and high modes, whereas constant alpha takes the solid fast path (mask 0xaaaaaaaa),
+    // matching Unity 6000.0.71f1 Texture2D.Compress.
+    let alphas = [0u8, 83, 255, 128];
+    let black_var: Vec<u8> = (0..16)
+        .flat_map(|i| [0u8, 0, 0, alphas[i % alphas.len()]])
+        .collect();
+    let white_var: Vec<u8> = (0..16)
+        .flat_map(|i| [255u8, 255, 255, alphas[i % alphas.len()]])
+        .collect();
+    let black_const: Vec<u8> = [0u8, 0, 0, 0].repeat(16);
+    let white_const: Vec<u8> = [255u8, 255, 255, 0].repeat(16);
+
+    for high_quality in [false, true] {
+        assert_eq!(
+            &compress_runtime_level(BlockFormat::Bc3, &black_var, 4, 4, high_quality)[8..],
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &compress_runtime_level(BlockFormat::Bc3, &white_var, 4, 4, high_quality)[8..],
+            &[0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            &compress_runtime_level(BlockFormat::Bc3, &black_const, 4, 4, high_quality)[8..],
+            &[0x00, 0x00, 0x00, 0x00, 0xaa, 0xaa, 0xaa, 0xaa]
+        );
+        assert_eq!(
+            &compress_runtime_level(BlockFormat::Bc3, &white_const, 4, 4, high_quality)[8..],
+            &[0xff, 0xff, 0xff, 0xff, 0xaa, 0xaa, 0xaa, 0xaa]
+        );
+    }
+
+    // Constant RGB (14, 100, 50) with varying alpha: fast mode differs from solid (mask 0xffffffff),
+    // and high mode dithers — both measured in Unity 6000.0.71f1 Texture2D.Compress.
+    let mid_var: Vec<u8> = (0..16)
+        .flat_map(|i| [14u8, 100, 50, alphas[i % alphas.len()]])
+        .collect();
+    assert_eq!(
+        &compress_runtime_level(BlockFormat::Bc3, &mid_var, 4, 4, false)[8..],
+        &[0x00, 0x28, 0xa9, 0x04, 0xff, 0xff, 0xff, 0xff]
+    );
+    assert_eq!(
+        &compress_runtime_level(BlockFormat::Bc3, &mid_var, 4, 4, true)[8..],
+        &[0x06, 0x23, 0x26, 0x0b, 0xff, 0xff, 0xff, 0xff]
+    );
 }

@@ -35,14 +35,6 @@ extern "C" void unbound_runtime_dxt_colour(const uint8_t* pixels, uint8_t* block
     // The colour routine reads whole pixels. Give it aligned local storage.
     uint32_t aligned[16];
     std::memcpy(aligned, pixels, sizeof(aligned));
-    if (!high_quality) {
-        // Fast runtime DXT treats constant-RGB blocks as solid regardless of alpha (Unity
-        // 6000.0.71f1, tests/projects/texturecompression compress.flat.rgba.fast); high quality
-        // keeps per-pixel alpha in stb_dxt's 4-byte constancy check so varying alpha still dithers.
-        auto* bytes = reinterpret_cast<unsigned char*>(aligned);
-        for (int i = 0; i < 16; ++i)
-            bytes[i * 4 + 3] = 0xFF;
-    }
     stb__CompressColorBlock(block, reinterpret_cast<unsigned char*>(aligned),
                            high_quality ? STB_DXT_DITHER : STB_DXT_NORMAL);
 }
