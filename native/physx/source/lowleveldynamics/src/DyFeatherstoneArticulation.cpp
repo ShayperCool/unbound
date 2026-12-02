@@ -363,6 +363,30 @@ namespace Dy
 			mArticulationData.getJointPositions(), mArticulationData.getJointForces(), flag);
 	}
 
+	static void copyDriveForcesRecursive(ArticulationData& data, const ArticulationInternalConstraint* constraints,
+		PxReal* jointDriveForce, PxU32 linkID, PxU32& constraintIdx, PxU32 constraintCount, PxReal dt)
+	{
+		const ArticulationJointCoreData& jointDatum = data.getJointData(linkID);
+		if (jointDatum.dofInternalConstraintMask)
+		{
+			for (PxU32 dof = 0; dof < jointDatum.dof && constraintIdx < constraintCount; ++dof)
+			{
+				if (jointDatum.dofInternalConstraintMask & (1 << dof))
+				{
+					const ArticulationInternalConstraint& constraint = constraints[constraintIdx++];
+					jointDriveForce[jointDatum.jointOffset + dof] = constraint.driveForce / dt;
+				}
+			}
+		}
+
+		const ArticulationLink& link = data.getLink(linkID);
+		for (ArticulationBitField children = link.children; children != 0 && constraintIdx < constraintCount; children &= (children - 1))
+		{
+			const PxU32 child = ArticulationLowestSetBit(children);
+			copyDriveForcesRecursive(data, constraints, jointDriveForce, child, constraintIdx, constraintCount, dt);
+		}
+	}
+
 	void FeatherstoneArticulation::copyInternalStateToCache(PxArticulationCache& cache,
 		const PxArticulationCacheFlags flag)
 	{
@@ -392,24 +416,15 @@ namespace Dy
 			PxMemZero(cache.jointDriveForce, sizeof(PxReal) * totalDofs);
 			const PxU32 constraintCount = mArticulationData.mInternalConstraints.size();
 			const PxReal dt = mArticulationData.getDt();
-			if (constraintCount > 0 && dt > 0.f)
+			if (constraintCount > 0 && dt > 0.f && mArticulationData.getLinkCount() > 1)
 			{
-				const PxU32 numLinks = mArticulationData.getLinkCount();
 				PxU32 constraintIdx = 0;
-				for (PxU32 linkID = 1; linkID < numLinks && constraintIdx < constraintCount; ++linkID)
+				const ArticulationInternalConstraint* constraints = mArticulationData.mInternalConstraints.begin();
+				const ArticulationLink& root = mArticulationData.getLink(0);
+				for (ArticulationBitField children = root.children; children != 0 && constraintIdx < constraintCount; children &= (children - 1))
 				{
-					const ArticulationJointCoreData& jointDatum = mArticulationData.getJointData(linkID);
-					if (jointDatum.dofInternalConstraintMask || jointDatum.lockedAxes)
-					{
-						for (PxU32 dof = 0; dof < jointDatum.dof && constraintIdx < constraintCount; ++dof)
-						{
-							if (jointDatum.dofInternalConstraintMask & (1 << dof))
-							{
-								const ArticulationInternalConstraint& constraint = mArticulationData.mInternalConstraints[constraintIdx++];
-								cache.jointDriveForce[jointDatum.jointOffset + dof] = constraint.driveForce / dt;
-							}
-						}
-					}
+					const PxU32 child = ArticulationLowestSetBit(children);
+					copyDriveForcesRecursive(mArticulationData, constraints, cache.jointDriveForce, child, constraintIdx, constraintCount, dt);
 				}
 			}
 		}

@@ -120,7 +120,11 @@ namespace UnityEngine.Tests
             try
             {
                 zero.SetJointPositions(new List<float>());
+                zero.SetJointPositions(null);
                 zero.SetDriveTargets(new List<float>());
+                zero.SetDriveTargets(null);
+                zero.SetDriveTargetVelocities(null);
+                setAcc.Invoke(zero, new object?[] { null });
                 setAcc.Invoke(root, new object[] { new List<float> { 1f, 2f, 3f, 4f } });
             }
             finally { logger.logHandler = prev; }
@@ -189,6 +193,154 @@ namespace UnityEngine.Tests
             Object.DestroyImmediate(zRootGo);
             Object.DestroyImmediate(zeroGo);
             Object.DestroyImmediate(rootGo);
+        }
+
+        [Fact]
+        public void BranchingTreeBreadthFirstDriveForcesMatchPerLinkLimits()
+        {
+            if (!Compat.ArticulationPhysicsMeasured) return;
+            var localScene = SceneManager.CreateScene("ArtBatchBranch", new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+            m_Scenes.Add(localScene);
+            var physicsScene = localScene.GetPhysicsScene();
+
+            // Breadth-first registration order: Root(0) -> LeftArm(1), RightArm(2); then LeftHand(3, parent=LeftArm).
+            var rootGo = new GameObject("BranchRoot");
+            SceneManager.MoveGameObjectToScene(rootGo, localScene);
+            rootGo.AddComponent<BoxCollider>();
+            var root = rootGo.AddComponent<ArticulationBody>();
+            root.immovable = true;
+            root.useGravity = false;
+
+            var leftArmGo = new GameObject("LeftArm");
+            leftArmGo.transform.SetParent(rootGo.transform, false);
+            leftArmGo.transform.localPosition = new Vector3(-2f, -1f, 0f);
+            leftArmGo.AddComponent<BoxCollider>();
+            var leftArm = leftArmGo.AddComponent<ArticulationBody>();
+            leftArm.jointType = ArticulationJointType.RevoluteJoint;
+            leftArm.useGravity = false;
+            leftArm.xDrive = new ArticulationDrive { stiffness = 10000f, damping = 0f, forceLimit = 10f, target = 90f, driveType = ArticulationDriveType.Force };
+
+            var rightArmGo = new GameObject("RightArm");
+            rightArmGo.transform.SetParent(rootGo.transform, false);
+            rightArmGo.transform.localPosition = new Vector3(2f, -1f, 0f);
+            rightArmGo.AddComponent<BoxCollider>();
+            var rightArm = rightArmGo.AddComponent<ArticulationBody>();
+            rightArm.jointType = ArticulationJointType.RevoluteJoint;
+            rightArm.useGravity = false;
+            rightArm.xDrive = new ArticulationDrive { stiffness = 10000f, damping = 0f, forceLimit = 20f, target = 90f, driveType = ArticulationDriveType.Force };
+
+            var leftHandGo = new GameObject("LeftHand");
+            leftHandGo.transform.SetParent(leftArmGo.transform, false);
+            leftHandGo.transform.localPosition = new Vector3(0f, -1f, 0f);
+            leftHandGo.AddComponent<BoxCollider>();
+            var leftHand = leftHandGo.AddComponent<ArticulationBody>();
+            leftHand.jointType = ArticulationJointType.RevoluteJoint;
+            leftHand.useGravity = false;
+            leftHand.xDrive = new ArticulationDrive { stiffness = 10000f, damping = 0f, forceLimit = 30f, target = 90f, driveType = ArticulationDriveType.Force };
+
+            physicsScene.Simulate(0.02f);
+
+            // Confirm breadth-first link indices (LeftArm=1, RightArm=2, LeftHand=3) so DFS constraint order differs.
+            Assert.Equal(1, leftArm.index);
+            Assert.Equal(2, rightArm.index);
+            Assert.Equal(3, leftHand.index);
+
+            var starts = new List<int>();
+            Assert.Equal(3, root.GetDofStartIndices(starts));
+            var driveForces = new List<float>();
+            Assert.Equal(3, root.GetDriveForces(driveForces));
+
+            Assert.Equal(10f, leftArm.driveForce[0], 3);
+            Assert.Equal(20f, rightArm.driveForce[0], 3);
+            Assert.Equal(30f, leftHand.driveForce[0], 3);
+            Assert.Equal(10f, driveForces[starts[leftArm.index]], 3);
+            Assert.Equal(20f, driveForces[starts[rightArm.index]], 3);
+            Assert.Equal(30f, driveForces[starts[leftHand.index]], 3);
+
+            Object.DestroyImmediate(rootGo);
+        }
+
+        [Fact]
+        public void LockedRevoluteJointAndNonFiniteBatchInputsAreHandledSafely()
+        {
+            if (!Compat.ArticulationPhysicsMeasured) return;
+            var localScene = SceneManager.CreateScene("ArtBatchEdge", new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+            m_Scenes.Add(localScene);
+
+            // 1. Single locked revolute child (0 total DOFs): GetDriveTargets == 0, SetDriveTargets([]) succeeds.
+            var lockOnlyRootGo = new GameObject("LockOnlyRoot");
+            SceneManager.MoveGameObjectToScene(lockOnlyRootGo, localScene);
+            lockOnlyRootGo.AddComponent<BoxCollider>();
+            var lockOnlyRoot = lockOnlyRootGo.AddComponent<ArticulationBody>();
+            lockOnlyRoot.immovable = true;
+
+            var lockOnlyChildGo = new GameObject("LockOnlyChild");
+            lockOnlyChildGo.transform.SetParent(lockOnlyRootGo.transform, false);
+            lockOnlyChildGo.transform.localPosition = new Vector3(0f, -1f, 0f);
+            lockOnlyChildGo.AddComponent<BoxCollider>();
+            var lockOnlyChild = lockOnlyChildGo.AddComponent<ArticulationBody>();
+            lockOnlyChild.jointType = ArticulationJointType.RevoluteJoint;
+            lockOnlyChild.twistLock = ArticulationDofLock.LockedMotion;
+
+            Assert.Equal(0, lockOnlyChild.dofCount);
+            var emptyBuf = new List<float>();
+            Assert.Equal(0, lockOnlyRoot.GetDriveTargets(emptyBuf));
+            Assert.Empty(emptyBuf);
+            lockOnlyRoot.SetDriveTargets(new List<float>());
+            lockOnlyRoot.SetDriveTargetVelocities(new List<float>());
+
+            // 2. Locked revolute followed by unlocked revolute (1 total DOF): indices align without throwing.
+            var unlockedChildGo = new GameObject("UnlockedChild");
+            unlockedChildGo.transform.SetParent(lockOnlyChildGo.transform, false);
+            unlockedChildGo.transform.localPosition = new Vector3(0f, -1f, 0f);
+            unlockedChildGo.AddComponent<BoxCollider>();
+            var unlockedChild = unlockedChildGo.AddComponent<ArticulationBody>();
+            unlockedChild.jointType = ArticulationJointType.RevoluteJoint;
+            unlockedChild.twistLock = ArticulationDofLock.FreeMotion;
+
+            var oneTarget = new List<float>();
+            Assert.Equal(1, lockOnlyRoot.GetDriveTargets(oneTarget));
+            Assert.Single(oneTarget);
+            lockOnlyRoot.SetDriveTargets(new List<float> { 0.5f });
+            lockOnlyRoot.SetDriveTargetVelocities(new List<float> { 1.0f });
+            Assert.Equal(0f, lockOnlyChild.xDrive.target, 4);
+            Assert.Equal(28.6479f, unlockedChild.xDrive.target, 3);
+            Assert.Equal(57.2958f, unlockedChild.xDrive.targetVelocity, 3);
+
+            // 3. Non-finite batch cache inputs do not corrupt prior finite state, and wrong length still logs mismatch.
+            lockOnlyRoot.SetJointPositions(new List<float> { 0.25f });
+            lockOnlyRoot.SetJointVelocities(new List<float> { 0.75f });
+            lockOnlyRoot.SetJointForces(new List<float> { 1.5f });
+
+            lockOnlyRoot.SetJointPositions(new List<float> { float.NaN });
+            lockOnlyRoot.SetJointPositions(new List<float> { float.PositiveInfinity });
+            lockOnlyRoot.SetJointVelocities(new List<float> { float.NegativeInfinity });
+            lockOnlyRoot.SetJointForces(new List<float> { float.NaN });
+
+            var pos = new List<float>();
+            var vel = new List<float>();
+            var frc = new List<float>();
+            Assert.Equal(1, lockOnlyRoot.GetJointPositions(pos));
+            Assert.Equal(1, lockOnlyRoot.GetJointVelocities(vel));
+            Assert.Equal(1, lockOnlyRoot.GetJointForces(frc));
+            Assert.Equal(0.25f, pos[0], 4);
+            Assert.Equal(0.75f, vel[0], 4);
+            Assert.Equal(1.5f, frc[0], 4);
+            Assert.True(float.IsFinite(unlockedChildGo.transform.position.y));
+
+            var logger = Debug.unityLogger;
+            var prev = logger.logHandler;
+            var capture = new LogCapture();
+            logger.logHandler = capture;
+            try
+            {
+                lockOnlyRoot.SetJointPositions(new List<float> { float.NaN, 1f });
+            }
+            finally { logger.logHandler = prev; }
+            Assert.Single(capture.Entries);
+            Assert.Contains("Articulation cache size (1) does not match supplied list size (2)", capture.Entries[0].Message);
+
+            Object.DestroyImmediate(lockOnlyRootGo);
         }
 
         [Fact]
