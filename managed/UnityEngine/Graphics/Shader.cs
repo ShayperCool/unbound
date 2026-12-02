@@ -1019,6 +1019,7 @@ namespace Unbound.Runtime
             "Hidden/CubeBlend",
             "Hidden/CubeBlur",
             "Hidden/CubeCopy",
+            "Hidden/Internal-CubemapToEquirect",
             "Hidden/VideoDecode",
             "Hidden/VideoComposite",
             "Hidden/TerrainEngine/BillboardTree",

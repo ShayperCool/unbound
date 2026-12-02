@@ -4489,7 +4489,7 @@ mod axes;
 pub mod blend;
 pub mod curves;
 mod fbx_smoothing;
-mod lightmap_uv;
+pub mod lightmap_uv;
 mod materials;
 mod mesh_order;
 mod normals;

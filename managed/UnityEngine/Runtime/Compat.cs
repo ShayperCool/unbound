@@ -1844,6 +1844,14 @@ namespace Unbound.Runtime
         internal const string EditorHandlesManipulatorsFamily = "6000.0";
         internal static bool EditorHandlesManipulatorsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><see cref="UnityEngine.RenderTexture.ConvertToEquirect"/>,
+        /// <see cref="UnityEditor.UnwrapParam"/>, <see cref="UnityEditor.Unwrapping"/>, and
+        /// <see cref="UnityEditor.MeshUtility.SetPerTriangleUV2"/> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/graphicscore2</c>). Other release families keep reporting
+        /// <c>Stubs.NotImplemented</c> on those members.</summary>
+        internal const string GraphicsCoreRestFamily = "6000.0";
+        internal static bool GraphicsCoreRestMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

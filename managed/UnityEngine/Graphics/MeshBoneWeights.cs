@@ -346,6 +346,36 @@ namespace UnityEngine
             m_LegacyProjectionRead = false;
         }
 
+        void RemapRuntimeSkinWeights(System.Collections.Generic.List<int> srcVertex, int oldCount)
+        {
+            if (RuntimeSkinWeights == null || RuntimeSkinWeights.Counts.Length != oldCount) return;
+            var oldCounts = RuntimeSkinWeights.Counts;
+            var oldWeights = RuntimeSkinWeights.Weights;
+            var oldOffsets = new int[oldCount];
+            int offset = 0;
+            for (int i = 0; i < oldCount; i++) { oldOffsets[i] = offset; offset += oldCounts[i]; }
+            int newCount = srcVertex.Count;
+            var newCounts = new byte[newCount];
+            int totalWeights = 0;
+            for (int i = 0; i < newCount; i++)
+            {
+                byte count = oldCounts[srcVertex[i]];
+                newCounts[i] = count;
+                totalWeights += count;
+            }
+            var newWeights = new BoneWeight1[totalWeights];
+            int write = 0;
+            for (int i = 0; i < newCount; i++)
+            {
+                int src = srcVertex[i];
+                int count = oldCounts[src];
+                Array.Copy(oldWeights, oldOffsets[src], newWeights, write, count);
+                write += count;
+            }
+            var layout = m_RuntimeSkinLayout ?? CurrentSkinWeightLayout;
+            RuntimeSkinWeights = MeshSkinWeightData.FromNative(newCounts, newWeights, layout);
+        }
+
         void ChangeBoneWeightVertexCount(int vertexCount)
         {
             // Vertex edits resize the per-vertex counts and legacy vertex attributes. The flat

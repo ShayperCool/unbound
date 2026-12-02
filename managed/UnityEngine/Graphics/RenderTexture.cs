@@ -443,6 +443,76 @@ namespace UnityEngine
             GfxStream.GenerateMips(EnsureCreated());
         }
 
+        static Material s_EquirectMaterial;
+        static bool s_EquirectMissingLogged;
+        static readonly Dictionary<int, object> s_EquirectProperties = new Dictionary<int, object>();
+        static readonly int s_EquirectMainTexId = Shader.PropertyToID("_MainTex");
+
+        static Material EquirectMaterial()
+        {
+            if (s_EquirectMaterial != null) return s_EquirectMaterial;
+            var shader = Shader.Find("Hidden/Internal-CubemapToEquirect");
+            if (shader == null)
+            {
+                if (!s_EquirectMissingLogged)
+                {
+                    s_EquirectMissingLogged = true;
+                    Debug.LogError("Unbound: built-in shader 'Hidden/Internal-CubemapToEquirect' is missing; RenderTexture.ConvertToEquirect cannot draw.");
+                }
+                return null;
+            }
+            using (ObjectRegistry.AsAssets())
+                s_EquirectMaterial = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+            return s_EquirectMaterial;
+        }
+
+        [Unbound.ImplementedIn(Compat.GraphicsCoreRestFamily)]
+        public void ConvertToEquirect(RenderTexture equirect, Camera.MonoOrStereoscopicEye eye = Camera.MonoOrStereoscopicEye.Mono)
+        {
+            if (!Compat.GraphicsCoreRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.RenderTexture.ConvertToEquirect");
+                return;
+            }
+            if (equirect == null)
+                throw new ArgumentNullException(nameof(equirect));
+            if (dimension != TextureDimension.Cube)
+                throw new ArgumentException("RenderTexture.ConvertToEquirect: source RenderTexture must have TextureDimension.Cube.");
+            if (equirect.dimension != TextureDimension.Tex2D)
+                throw new ArgumentException("RenderTexture.ConvertToEquirect: destination RenderTexture must have TextureDimension.Tex2D.");
+            if (eye != Camera.MonoOrStereoscopicEye.Mono && eye != Camera.MonoOrStereoscopicEye.Left && eye != Camera.MonoOrStereoscopicEye.Right)
+                throw new ArgumentException($"RenderTexture.ConvertToEquirect: unsupported eye {eye}.", nameof(eye));
+
+            EnsureCreated();
+            ulong destHandle = equirect.EnsureCreated();
+            active = equirect;
+
+            var mat = EquirectMaterial();
+            if (mat == null) return;
+
+            int halfH = equirect.height / 2;
+            Rect viewport = eye switch
+            {
+                Camera.MonoOrStereoscopicEye.Left => new Rect(0f, halfH, equirect.width, equirect.height - halfH),
+                Camera.MonoOrStereoscopicEye.Right => new Rect(0f, 0f, equirect.width, halfH),
+                _ => new Rect(0f, 0f, equirect.width, equirect.height),
+            };
+
+            var props = s_EquirectProperties;
+            props.Clear();
+            props[s_EquirectMainTexId] = this;
+            try
+            {
+                Immediate.BlitWith(destHandle, mat, 0, props, viewport: viewport);
+                if (eye != Camera.MonoOrStereoscopicEye.Mono)
+                    GfxStream.Viewport(new Rect(0f, 0f, equirect.width, equirect.height));
+            }
+            finally
+            {
+                props.Clear();
+            }
+        }
+
         public void ResolveAntiAliasedSurface()
         {
             if (Compat.RenderingMeasured && antiAliasing > 1 && IsCreated())

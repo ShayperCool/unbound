@@ -136,6 +136,31 @@ pub fn generate(
     unwrap_cleaned(input, &geometry, &params)
 }
 
+/// UV2 per triangle corner under explicit unwrap parameters (`UnityEditor.Unwrapping` with
+/// `UnwrapParam`). Shares cleanup, charting, and packing with [`generate`].
+pub fn generate_with_params(
+    input: &UnwrapInput,
+    params: &UnwrapParams,
+) -> Result<Vec<[[f32; 2]; 3]>, Failure> {
+    if input.triangles.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !input.positions.iter().flatten().all(|c| c.is_finite()) {
+        return Err("the mesh has positions that are not finite".into());
+    }
+    if !params.angle_error.is_finite()
+        || !params.area_error.is_finite()
+        || !params.hard_angle.is_finite()
+        || !params.pack_margin.is_finite()
+    {
+        return Err("unwrap parameters are not finite".into());
+    }
+    let Some(geometry) = cleanup::prepare(input.positions, input.triangles) else {
+        return Err(Failure::NothingLeft);
+    };
+    unwrap_cleaned(input, &geometry, params)
+}
+
 fn unwrap_cleaned(
     input: &UnwrapInput,
     geometry: &cleanup::Geometry,
@@ -408,5 +433,40 @@ mod margin_tests {
         large.min_lightmap_resolution = 1e6;
         let floor = UnwrapParams::new(&large, &input).unwrap();
         assert_eq!(floor.pack_margin, 0.0001 * 3.0);
+    }
+
+    #[test]
+    fn generate_with_params_matches_manual_margin_and_rejects_non_finite() {
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let input = UnwrapInput {
+            positions: &positions,
+            triangles: &triangles,
+            polygons: &[0, 1],
+            uvs: None,
+            sort: EditorSort::LibStdCxx,
+        };
+        let params = UnwrapParams {
+            angle_error: 0.08,
+            area_error: 0.15,
+            hard_angle: 88.0,
+            pack_margin: 4.0 / 1024.0,
+            sort: EditorSort::LibStdCxx,
+        };
+        let via_settings = generate(&input, &settings(0)).unwrap();
+        let via_params = generate_with_params(&input, &params).unwrap();
+        assert_eq!(via_params, via_settings);
+
+        let mut bad = params;
+        bad.pack_margin = f32::NAN;
+        assert!(matches!(
+            generate_with_params(&input, &bad),
+            Err(Failure::Unsupported(_))
+        ));
     }
 }
