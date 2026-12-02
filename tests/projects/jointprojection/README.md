@@ -102,17 +102,19 @@ rejection), `GetPointVelocity`/`GetRelativePointVelocity` on 90-degree rotated a
 non-finite no-error diagnostic), tree-wide `Sleep`/`IsSleeping`/`WakeUp`/zero-force no-wake/sleep-clears-forces/
 shared `sleepThreshold` natural-sleep controls, and `maxDepenetrationVelocity` overlap-separation speed clamping.
 
-The `articulation-mass` profile (93 values from two byte-identical Linux Unity 6000.0.71f1
+The `articulation-mass` profile (102 values from two byte-identical Linux Unity 6000.0.71f1
 batch Editor captures) measures default `automaticCenterOfMass` (`true`), `automaticInertiaTensor`
 (`true`), `centerOfMass`, `worldCenterOfMass`, `inertiaTensor`, and `inertiaTensorRotation` on
 colliderless, trigger-only, offset box, and scaled links; inactive zero/identity reads (including
 `worldInertiaTensorMatrix`) and serialized write persistence across enable; partial overrides
 (`centerOfMass` recomputing automatic inertia via parallel-axis theorem, `inertiaTensor` preserving
-automatic CoM, `inertiaTensorRotation` flipping `automaticInertiaTensor` and applying stored
-`m_InertiaTensor`, `mass` rescaling automatic vs preserving explicit inertia, `ResetCenterOfMass`,
-`ResetInertiaTensor`, `automatic*` toggles in both orders, and collider resize recomputing automatic
-vs preserving explicit mass); dynamics controls (custom CoM torque lever arm, rotated principal
-inertia axes, and rotated `worldInertiaTensorMatrix`); validation diagnostics (`Inertia tensor must
-be greater than zero in all coordinates.`, `Inertia tensor rotation components must be finite.`,
+automatic CoM and restoring stored `m_InertiaRotation` only when `automaticCenterOfMass` is true,
+`inertiaTensorRotation` flipping `automaticInertiaTensor` and applying stored `m_InertiaTensor`,
+`mass` rescaling automatic vs preserving explicit inertia, `ResetCenterOfMass`, `ResetInertiaTensor`
+from a diverged `inertiaTensorRotation`, `automatic*` toggles in both orders including full reverse
+toggle-off, and collider resize recomputing automatic vs preserving explicit mass); dynamics controls
+(custom CoM torque lever arm, rotated principal inertia axes, and rotated `worldInertiaTensorMatrix`);
+validation diagnostics (`Inertia tensor must be greater than zero in all coordinates.`, `Inertia tensor
+rotation components must be finite.`, `+Infinity` inertia tensor pass-through to zero readback,
 unnormalized/zero quaternion, non-finite CoM); sibling-rebuild persistence; and `Object.Instantiate`
 cloning.

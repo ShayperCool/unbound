@@ -48,8 +48,13 @@
 {"k":"mode/after-inertia-tensor","v":[3,4,5]}
 {"k":"mode/after-inertia-rot","v":[0,0,0,1]}
 {"k":"mode/mass24-explicit-inertia","v":[3,4,5]}
+{"k":"mode/before-reset-inertia-rot","v":[0,0.258819073,0,0.965925932]}
 {"k":"mode/after-reset-inertia-flag","v":true}
 {"k":"mode/after-reset-inertia","v":[16,16,16]}
+{"k":"mode/after-reset-inertia-rot","v":[0,0,0,1]}
+{"k":"mode/tensor-flip-explicit-com-rot","v":[0,0,0,1]}
+{"k":"mode/tensor-flip-explicit-com-inertia","v":[6,6.99999952,8]}
+{"k":"mode/tensor-flip-auto-com-rot","v":[0,0.258819073,0,0.965925932]}
 {"k":"mode/rot-flip-auto-inertia","v":false}
 {"k":"mode/rot-flip-inertia","v":[3,4,5]}
 {"k":"mode/rot-flip-rot","v":[0,0.258819073,0,0.965925932]}
@@ -60,8 +65,10 @@
 {"k":"mode/toggle-inertia-off-first-com","v":[1,0,0]}
 {"k":"mode/toggle-inertia-off-first-inertia","v":[3,4,5]}
 {"k":"mode/toggle-inertia-off-first-rot","v":[0,0.258819073,0,0.965925932]}
-{"k":"mode/resize-auto-com","v":[2,0,0]}
-{"k":"mode/resize-auto-inertia","v":[16,40,40]}
+{"k":"mode/toggle-com-off-second-com","v":[1,0,0]}
+{"k":"mode/toggle-com-off-second-inertia","v":[3,4,5]}
+{"k":"mode/resize-auto-com","v":[0.5,0,0]}
+{"k":"mode/resize-auto-inertia","v":[16,94,94]}
 {"k":"mode/resize-explicit-com","v":[0.5,0,0]}
 {"k":"mode/resize-explicit-inertia","v":[3,4,5]}
 {"k":"dyn/com-accum-torque","v":[0,200,0]}
@@ -77,6 +84,8 @@
 {"k":"val/log-2","v":"Error:Inertia tensor must be greater than zero in all coordinates."}
 {"k":"val/log-3","v":"Error:Inertia tensor rotation components must be finite."}
 {"k":"val/log-4","v":"Error:Inertia tensor rotation components must be finite."}
+{"k":"val/after-posinf-inertia","v":[0,1,1]}
+{"k":"val/posinf-logs","v":0}
 {"k":"val/unnorm-rot","v":[0,0,0,1]}
 {"k":"val/zero-rot","v":["NaN","NaN","NaN","NaN"]}
 {"k":"val/rot-edge-logs","v":0}

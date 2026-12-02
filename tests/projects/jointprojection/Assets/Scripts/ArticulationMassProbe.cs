@@ -184,12 +184,30 @@ public sealed class ArticulationMassProbe : MonoBehaviour
                 mode.mass = 24f;
                 Row(file, "mode/mass24-explicit-inertia", Vec3(mode.inertiaTensor));
 
-                // ResetInertiaTensor restores automatic inertia scaled to current mass (24)
+                // Diverge inertiaTensorRotation before ResetInertiaTensor so the reset is observable
+                mode.inertiaTensorRotation = Quaternion.Euler(0f, 30f, 0f);
+                Row(file, "mode/before-reset-inertia-rot", Quat(mode.inertiaTensorRotation));
+
+                // ResetInertiaTensor restores automatic inertia (scaled to mass 24) and identity rotation
                 mode.ResetInertiaTensor();
                 Row(file, "mode/after-reset-inertia-flag", B(mode.automaticInertiaTensor));
                 Row(file, "mode/after-reset-inertia", Vec3(mode.inertiaTensor));
+                Row(file, "mode/after-reset-inertia-rot", Quat(mode.inertiaTensorRotation));
+
+                // Explicit CoM (autoCom=false, autoInertia=true), then setting inertiaTensor flips autoInertia=false: measure whether stored m_InertiaRotation (30 deg Y) is applied
+                mode.centerOfMass = new Vector3(0.5f, 0f, 0f);
+                mode.inertiaTensor = new Vector3(6f, 7f, 8f);
+                Row(file, "mode/tensor-flip-explicit-com-rot", Quat(mode.inertiaTensorRotation));
+                Row(file, "mode/tensor-flip-explicit-com-inertia", Vec3(mode.inertiaTensor));
+
+                // Auto CoM (autoCom=true, autoInertia=true), then setting inertiaTensor flips autoInertia=false with stored non-identity m_InertiaRotation
+                mode.ResetCenterOfMass();
+                mode.ResetInertiaTensor();
+                mode.inertiaTensor = new Vector3(3f, 4f, 5f);
+                Row(file, "mode/tensor-flip-auto-com-rot", Quat(mode.inertiaTensorRotation));
 
                 // Explicit CoM (autoCom=false, autoInertia=true), then setting inertiaTensorRotation flips autoInertia=false and applies stored m_InertiaTensor (3,4,5)
+                mode.ResetInertiaTensor();
                 mode.centerOfMass = new Vector3(0.5f, 0f, 0f);
                 mode.inertiaTensorRotation = Quaternion.Euler(0f, 30f, 0f);
                 Row(file, "mode/rot-flip-auto-inertia", B(mode.automaticInertiaTensor));
@@ -206,13 +224,16 @@ public sealed class ArticulationMassProbe : MonoBehaviour
                 Row(file, "mode/toggle-both-off-com", Vec3(mode.centerOfMass));
                 Row(file, "mode/toggle-both-off-inertia", Vec3(mode.inertiaTensor));
 
-                // Toggling automaticInertiaTensor=false FIRST while automaticCenterOfMass==true
+                // Toggling automaticInertiaTensor=false FIRST while automaticCenterOfMass==true, then automaticCenterOfMass=false second
                 mode.automaticCenterOfMass = true;
                 mode.automaticInertiaTensor = true;
                 mode.automaticInertiaTensor = false;
                 Row(file, "mode/toggle-inertia-off-first-com", Vec3(mode.centerOfMass));
                 Row(file, "mode/toggle-inertia-off-first-inertia", Vec3(mode.inertiaTensor));
                 Row(file, "mode/toggle-inertia-off-first-rot", Quat(mode.inertiaTensorRotation));
+                mode.automaticCenterOfMass = false;
+                Row(file, "mode/toggle-com-off-second-com", Vec3(mode.centerOfMass));
+                Row(file, "mode/toggle-com-off-second-inertia", Vec3(mode.inertiaTensor));
 
                 // Collider resize recomputes when auto=true and preserves custom mass when auto=false
                 mode.automaticInertiaTensor = true;
@@ -278,6 +299,12 @@ public sealed class ArticulationMassProbe : MonoBehaviour
                 Row(file, "val/log-count", logs.Count.ToString(CultureInfo.InvariantCulture));
                 for (int i = 0; i < logs.Count; i++)
                     Row(file, $"val/log-{i}", S(logs[i]));
+
+                // +Infinity passes the > 0 check and becomes zero inverse-inertia (reads back as 0)
+                logs.Clear();
+                val.inertiaTensor = new Vector3(float.PositiveInfinity, 1f, 1f);
+                Row(file, "val/after-posinf-inertia", Vec3(val.inertiaTensor));
+                Row(file, "val/posinf-logs", logs.Count.ToString(CultureInfo.InvariantCulture));
 
                 // Unnormalized & zero quaternion, plus non-finite centerOfMass
                 logs.Clear();
