@@ -1149,6 +1149,13 @@ namespace Unbound.Runtime
                 foreach (var c in space.Colliders) Refilter(c);
         }
 
+        internal static void SyncGravity()
+        {
+            if (s_Default.World != 0) B3.ua3_world_set_gravity(s_Default.World, Physics.s_Gravity);
+            foreach (var space in s_Locals)
+                if (space.World != 0) B3.ua3_world_set_gravity(space.World, Physics.s_Gravity);
+        }
+
         internal static void MaterialChanged(Collider c)
         {
             CompleteQueryJobs();

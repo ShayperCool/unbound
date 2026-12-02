@@ -208,7 +208,7 @@ namespace UnityEngine
         public static Vector3 gravity
         {
             get { EnsureSettings(); return s_Gravity; }
-            set { EnsureSettings(); s_Gravity = value; }
+            set { EnsureSettings(); s_Gravity = value; PhysicsWorld.SyncGravity(); }
         }
 
         public static SimulationMode simulationMode
