@@ -47,7 +47,7 @@ using namespace physx;
 #endif
 
 // The version of this API; the managed side checks it.
-#define UA3_VERSION 21
+#define UA3_VERSION 22
 
 struct ua3_scene_def
 {
@@ -1701,19 +1701,30 @@ static bool articulation_link_has_mass_shape( PxArticulationLink* link )
 {
 	const PxU32 total = link->getNbShapes();
 	PxShape* buf[8];
+	bool hasMass = false;
 	for ( PxU32 offset = 0; offset < total; )
 	{
 		const PxU32 n = link->getShapes( buf, 8, offset );
 		if ( n == 0 ) break;
 		for ( PxU32 i = 0; i < n; ++i )
 		{
-			if ( !( buf[i]->getFlags() & PxShapeFlag::eTRIGGER_SHAPE ) &&
-				 buf[i]->getGeometryType() != PxGeometryType::eTRIANGLEMESH )
-				return true;
+			if ( !( buf[i]->getFlags() & PxShapeFlag::eSIMULATION_SHAPE ) )
+				continue;
+			switch ( buf[i]->getGeometryType() )
+			{
+				case PxGeometryType::eSPHERE:
+				case PxGeometryType::eBOX:
+				case PxGeometryType::eCAPSULE:
+				case PxGeometryType::eCONVEXMESH:
+					hasMass = true;
+					break;
+				default:
+					return false;
+			}
 		}
 		offset += n;
 	}
-	return false;
+	return hasMass;
 }
 
 UA3_API void ua3_articulation_set_mass( uint64_t handle, float mass )
@@ -1737,15 +1748,18 @@ UA3_API void ua3_articulation_recompute_mass( uint64_t handle, float mass, int e
 	if ( articulation_link_has_mass_shape( link ) )
 	{
 		const PxVec3 com = centerOfMass;
-		PxRigidBodyExt::setMassAndUpdateInertia( *link, mass, explicitCom != 0 ? &com : nullptr, false );
-		if ( explicitTensor != 0 )
+		if ( PxRigidBodyExt::setMassAndUpdateInertia( *link, mass, explicitCom != 0 ? &com : nullptr, false ) )
 		{
-			PxTransform cmass = link->getCMassLocalPose();
-			cmass.q = inertiaRotation;
-			link->setCMassLocalPose( cmass );
-			link->setMassSpaceInertiaTensor( inertiaTensor );
+			if ( explicitTensor != 0 )
+			{
+				PxTransform cmass = link->getCMassLocalPose();
+				cmass.q = inertiaRotation;
+				link->setCMassLocalPose( cmass );
+				link->setMassSpaceInertiaTensor( inertiaTensor );
+			}
+			return;
 		}
-		return;
+		link->setMass( mass );
 	}
 	PxTransform cmass = link->getCMassLocalPose();
 	cmass.p = explicitCom != 0 ? PxVec3( centerOfMass ) : PxVec3( 0.0f );
