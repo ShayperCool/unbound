@@ -1,0 +1,20 @@
+{
+  "commands": [
+    "python3 tests/projects/spriteeditorutils/run.py gate"
+  ],
+  "summary": "spriteeditorutils: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EditorGUI.PreviewTextures.cs",
+    "managed/UnityEngine/Editor/EditorPlayMode.cs",
+    "managed/UnityEngine/Editor/EditorSpriteUtils.cs",
+    "managed/UnityEngine/Editor/ShaderUtil.cs",
+    "managed/UnityEngine/Graphics/Immediate.cs",
+    "managed/UnityEngine/Profiling/MemorySizes.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/spriteeditorutils/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/",
+    "tests/projects/imguiskin/Packages/"
+  ]
+}
