@@ -98,6 +98,13 @@ namespace UnityEngine.Tests
             Assert.Equal(1, root.GetJointGravityForces(grav2));
             Assert.Equal(grav1[0] * 3f, grav2[0], 2);
 
+            // Control: mutating Physics.gravity takes effect immediately in GetJointGravityForces before Simulate.
+            Physics.gravity = new Vector3(0f, -19.62f, 0f);
+            var gravDouble = new List<float>();
+            Assert.Equal(1, root.GetJointGravityForces(gravDouble));
+            Assert.Equal(grav2[0] * 2f, gravDouble[0], 2);
+            Physics.gravity = new Vector3(0f, -9.81f, 0f);
+
             // Dense Jacobian on 1-DOF immovable-root tree: 6 rows x 1 col.
             var jac = default(ArticulationJacobian);
             Assert.Equal(6, root.GetDenseJacobian(ref jac));

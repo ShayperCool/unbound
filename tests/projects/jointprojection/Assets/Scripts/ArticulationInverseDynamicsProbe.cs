@@ -9,7 +9,11 @@ public sealed class ArticulationInverseDynamicsProbe : MonoBehaviour
 {
     const float Dt = 0.02f;
     static string Output => Environment.GetEnvironmentVariable("ARTICULATION_INVDYN_OUT");
-    static string F(float value) => value.ToString("R", CultureInfo.InvariantCulture);
+    static string F(float value) =>
+        float.IsNaN(value) ? "\"NaN\"" :
+        float.IsPositiveInfinity(value) ? "\"Infinity\"" :
+        float.IsNegativeInfinity(value) ? "\"-Infinity\"" :
+        value.ToString("R", CultureInfo.InvariantCulture);
     static string S(string value) => "\"" + (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r") + "\"";
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
@@ -159,13 +163,22 @@ public sealed class ArticulationInverseDynamicsProbe : MonoBehaviour
                 Row(file, "immov/grav0", Floats(buf));
                 Row(file, "immov/grav0-from-child", Floats(ReadList(l => foreA.GetJointGravityForces(l))));
 
+                // Control: mutating Physics.gravity takes effect immediately before Physics.Simulate
+                var savedG = Physics.gravity;
+                Physics.gravity = new Vector3(0f, -19.62f, 0f);
+                Row(file, "immov/grav0-double-g", Floats(ReadList(l => root.GetJointGravityForces(l))));
+                Physics.gravity = savedG;
+
                 // Coriolis at rest (all zeros)
                 Row(file, "immov/cor0-ret", root.GetJointCoriolisCentrifugalForces(buf).ToString(CultureInfo.InvariantCulture));
                 Row(file, "immov/cor0", Floats(buf));
 
-                // External forces before AddForce (all zeros)
+                // External forces before AddForce (all zeros) and step == 0f control (no pending forces -> NaN, 0 logs)
                 Row(file, "immov/ext0-ret", root.GetJointExternalForces(buf, Dt).ToString(CultureInfo.InvariantCulture));
                 Row(file, "immov/ext0", Floats(buf));
+                logs.Clear();
+                Row(file, "immov/ext-zero-dt-noforce", Floats(ReadList(l => root.GetJointExternalForces(l, 0f))));
+                Row(file, "immov/ext-zero-dt-noforce-logs", logs.Count.ToString(CultureInfo.InvariantCulture));
 
                 // Set non-zero positions & velocities, then re-read Jacobian, Gravity, Coriolis
                 // DOFs: ArmA(1), ArmB(3), ForeA(1) => 5 DOFs (verify via GetJointPositions count)
@@ -187,6 +200,9 @@ public sealed class ArticulationInverseDynamicsProbe : MonoBehaviour
                 foreA.AddForceAtPosition(new Vector3(6f, -3f, 0f), foreAGo.transform.position + new Vector3(0f, 0.5f, 0f), ForceMode.Force);
                 Row(file, "immov/ext-dt002", Floats(ReadList(l => root.GetJointExternalForces(l, 0.02f))));
                 Row(file, "immov/ext-dt01", Floats(ReadList(l => root.GetJointExternalForces(l, 0.1f))));
+                logs.Clear();
+                Row(file, "immov/ext-zero-dt-force", Floats(ReadList(l => root.GetJointExternalForces(l, 0f))));
+                Row(file, "immov/ext-zero-dt-force-logs", logs.Count.ToString(CultureInfo.InvariantCulture));
 
                 // GetJointForcesForAcceleration
                 Row(file, "immov/acc-arma", Space(armA.GetJointForcesForAcceleration(new ArticulationReducedSpace(2.5f))));
@@ -222,6 +238,11 @@ public sealed class ArticulationInverseDynamicsProbe : MonoBehaviour
                 foreA.PublishTransform();
                 Row(file, "pub/forea-pos-restored", Vec3(foreAGo.transform.position));
                 Row(file, "pub/forea-rot-restored", Quat(foreAGo.transform.rotation));
+
+                // Post-Simulate control for GetJointForcesForAcceleration
+                Physics.Simulate(Dt);
+                Row(file, "immov/acc-forea-postsim", Space(foreA.GetJointForcesForAcceleration(new ArticulationReducedSpace(-1.25f))));
+                Row(file, "immov/acc-arma-postsim", Space(armA.GetJointForcesForAcceleration(new ArticulationReducedSpace(2.5f))));
                 rootGo.SetActive(false);
 
                 // 3. Movable-root tree: MovRoot(6) -> MovRev(1)
