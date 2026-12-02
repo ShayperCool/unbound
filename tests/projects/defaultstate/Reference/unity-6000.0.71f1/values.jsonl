@@ -18219,4 +18219,14 @@
 {"key":"UnityEngine.TextCore.Text.SpriteGlyph/Property/UnityEngine.TextCore.Glyph/metrics","status":"value","value":"UnityEngine.TextCore.GlyphMetrics{height=0;horizontalAdvance=0;horizontalBearingX=0;horizontalBearingY=0;width=0}"}
 {"key":"UnityEngine.TextCore.Text.SpriteGlyph/Property/UnityEngine.TextCore.Glyph/scale","status":"value","value":"1"}
 {"key":"UnityEngine.TextCore.Text.SpriteGlyph/Field/UnityEngine.TextCore.Text.SpriteGlyph/sprite","status":"value","value":"null"}
+{"key":"UnityEditor.ApplicationTitleDescriptor/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.Callbacks.RunAfterAssemblyAttribute/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.Callbacks.RunAfterClassAttribute/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.Callbacks.RunAfterPackageAttribute/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.Callbacks.RunBeforeAssemblyAttribute/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.Callbacks.RunBeforeClassAttribute/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.Callbacks.RunBeforePackageAttribute/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.EditorGUIUtility+IconSizeScope/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.EditorGUIUtility+PropertyCallbackScope/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.PostProcessAttribute/@factory","status":"excluded","value":"abstract"}
 {"key":"complete","status":"value","value":"1"}
