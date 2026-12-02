@@ -62,6 +62,7 @@ namespace UnityEditor
             typeof(SceneHierarchyHooks),
             typeof(Lightmapping),
             typeof(SceneView),
+            typeof(SceneViewGrid),
             typeof(EditorWindow),
             typeof(PlayModeTintResolver),
             typeof(EditorBuildSettings),
