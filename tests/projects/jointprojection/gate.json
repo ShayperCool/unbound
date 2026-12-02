@@ -7,16 +7,19 @@
     "python3 tests/projects/jointprojection/articulations.py gate settings-$$ --profile articulation-settings",
     "python3 tests/projects/jointprojection/articulations.py gate runtime-$$ --profile articulation-runtime",
     "python3 tests/projects/jointprojection/articulations.py gate controls-$$ --profile articulation-controls",
-    "python3 tests/projects/jointprojection/articulations.py gate drives-$$ --profile articulation-drives"
+    "python3 tests/projects/jointprojection/articulations.py gate drives-$$ --profile articulation-drives",
+    "python3 tests/projects/jointprojection/articulations.py gate dynamics-$$ --profile articulation-dynamics"
   ],
-  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime|controls|drives))?: .*",
+  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime|controls|drives|dynamics))?: .*",
   "engine_paths": [
     "managed/UnityEngine/Physics/Joints.cs",
     "managed/UnityEngine/Physics/ArticulationBody.cs",
     "managed/UnityEngine/Physics/ArticulationBody.Drives.cs",
+    "managed/UnityEngine/Physics/ArticulationBody.Dynamics.cs",
     "managed/UnityEngine/Physics/Box3D.Articulations.cs",
     "managed/UnityEngine/Physics/PhysicsWorld.Articulations.cs",
     "native/physx/source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp",
+    "native/physx/source/simulationcontroller/src/ScBodySim.cpp",
     "native/unbound_physx.cpp",
     "managed/UnityEngine/Physics/Collider.cs",
     "managed/UnityEngine/Physics/PhysicsTypes.cs",
