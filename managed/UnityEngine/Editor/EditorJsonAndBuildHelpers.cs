@@ -479,6 +479,102 @@ namespace UnityEditor
             }
             return "";
         }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static string GetExtensionForBuildTarget(BuildTargetGroup targetGroup, BuildTarget target, BuildOptions options)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.GetExtensionForBuildTarget");
+                return default;
+            }
+            return GetExtensionForBuildTarget(target, EditorUserBuildSettings.GetActiveSubtargetFor(target), options);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static string GetExtensionForBuildTarget(BuildTarget target, BuildOptions options)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.GetExtensionForBuildTarget");
+                return default;
+            }
+            return GetExtensionForBuildTarget(target, EditorUserBuildSettings.GetActiveSubtargetFor(target), options);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static string GetExtensionForBuildTarget(BuildTarget target, int subtarget, BuildOptions options)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.GetExtensionForBuildTarget");
+                return default;
+            }
+            if (target == BuildTarget.NoTarget)
+                throw new ArgumentException("target must be valid");
+            return target switch
+            {
+                BuildTarget.Android => EditorUserBuildSettings.exportAsGoogleAndroidProject
+                    ? ""
+                    : (EditorUserBuildSettings.buildAppBundle ? "aab" : "apk"),
+                BuildTarget.StandaloneOSX => "app",
+                BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => "exe",
+                _ => "",
+            };
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static bool SupportsInstallInBuildFolder(BuildTarget target)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.SupportsInstallInBuildFolder");
+                return default;
+            }
+            if (target == BuildTarget.NoTarget)
+                throw new ArgumentException("target must be valid");
+            return target switch
+            {
+                BuildTarget.Android
+                    or BuildTarget.StandaloneOSX
+                    or BuildTarget.StandaloneLinux64
+                    or BuildTarget.StandaloneWindows
+                    or BuildTarget.StandaloneWindows64 => true,
+                _ => false,
+            };
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static bool SupportsLz4Compression(BuildTargetGroup targetGroup, BuildTarget target)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.SupportsLz4Compression");
+                return default;
+            }
+            return SupportsLz4Compression(target);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static bool SupportsLz4Compression(BuildTarget target)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PostprocessBuildPlayer.SupportsLz4Compression");
+                return default;
+            }
+            if (target == BuildTarget.NoTarget)
+                throw new ArgumentException("target must be valid");
+            return target switch
+            {
+                BuildTarget.Android
+                    or BuildTarget.StandaloneOSX
+                    or BuildTarget.StandaloneLinux64
+                    or BuildTarget.StandaloneWindows
+                    or BuildTarget.StandaloneWindows64 => true,
+                _ => false,
+            };
+        }
     }
 
     /// <summary>

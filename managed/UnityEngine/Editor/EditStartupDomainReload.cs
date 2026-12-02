@@ -289,6 +289,7 @@ namespace UnityEditor
             Tools.ClearDomainState();
             UnityEditorInternal.InternalEditorUtility.ClearDomainState();
             L10n.ClearDomainCaches();
+            EditorGUIUtility.CleanupDomainReloadResources();
             ObjectRegistry.UnregisterDomainObjects(oldContext);
 
             AssetPostprocessing.ClearDomainCaches(oldContext);

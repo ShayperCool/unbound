@@ -1038,5 +1038,111 @@ namespace UnityEditor
             if (!Compat.EditorToolsUtilsMeasured)
                 Stubs.NotImplemented("UnityEditor.EditorGUIUtility.RenderGameViewCameras");
         }
+
+        static readonly List<Object> s_DomainReloadCleanupResources = new List<Object>();
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static void RegisterResourceForCleanupOnDomainReload(Object obj)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.RegisterResourceForCleanupOnDomainReload");
+                return;
+            }
+            if (obj == null) return;
+            if (!s_DomainReloadCleanupResources.Contains(obj))
+                s_DomainReloadCleanupResources.Add(obj);
+        }
+
+        internal static void CleanupDomainReloadResources()
+        {
+            if (s_DomainReloadCleanupResources.Count == 0) return;
+            var items = s_DomainReloadCleanupResources.ToArray();
+            s_DomainReloadCleanupResources.Clear();
+            for (int i = 0; i < items.Length; i++)
+            {
+                var obj = items[i];
+                if (obj != null)
+                {
+                    try { Object.DestroyImmediate(obj); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static Texture2D LoadGeneratedIconOrNormalIcon(string name)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LoadGeneratedIconOrNormalIcon");
+                return default;
+            }
+            if (string.IsNullOrEmpty(name)) return null;
+            if (pixelsPerPoint > 1f)
+                Stubs.Ignored("UnityEditor.EditorGUIUtility.LoadGeneratedIconOrNormalIcon.HiDPI",
+                    "Unbound does not select @2x icons when pixelsPerPoint > 1 yet");
+            return InnerLoadIcon(name);
+        }
+
+        public partial class PropertyCallbackScope : IDisposable
+        {
+            Action<Rect, SerializedProperty> m_Callback;
+
+            public PropertyCallbackScope(Action<Rect, SerializedProperty> callback)
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.PropertyCallbackScope.ctor");
+                    return;
+                }
+                m_Callback = callback;
+                if (m_Callback != null)
+                    beginProperty += m_Callback;
+            }
+
+            public void Dispose()
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.PropertyCallbackScope.Dispose");
+                    return;
+                }
+                if (m_Callback != null)
+                {
+                    beginProperty -= m_Callback;
+                    m_Callback = null;
+                }
+            }
+        }
+
+        public partial class IconSizeScope : GUI.Scope
+        {
+            readonly Vector2 m_OriginalIconSize;
+            readonly bool m_Active;
+
+            public IconSizeScope(Vector2 iconSizeWithinScope)
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.IconSizeScope.ctor");
+                    return;
+                }
+                m_OriginalIconSize = GetIconSize();
+                SetIconSize(iconSizeWithinScope);
+                m_Active = true;
+            }
+
+            protected override void CloseScope()
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorGUIUtility.IconSizeScope.CloseScope");
+                    return;
+                }
+                if (m_Active)
+                    SetIconSize(m_OriginalIconSize);
+            }
+        }
     }
 }

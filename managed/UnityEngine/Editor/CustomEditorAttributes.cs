@@ -76,6 +76,14 @@ namespace UnityEditor
                 m_AssemblyCount = m_Assemblies.Count;
             }
 
+            internal void Invalidate()
+            {
+                m_CustomEditorCache.Clear();
+                m_Assemblies = null;
+                m_Generation = -1;
+                m_AssemblyCount = 0;
+            }
+
             internal void Add(Type target, MonoEditorType entry, bool multi)
             {
                 if (!m_CustomEditorCache.TryGetValue(target, out var storage))
@@ -160,7 +168,7 @@ namespace UnityEditor
 
         internal static void ClearForDomainReload()
         {
-            if (k_Instance.IsValueCreated) k_Instance.Value.m_Cache.Clear();
+            if (k_Instance.IsValueCreated) k_Instance.Value.m_Cache.Invalidate();
         }
 
         void Initialize()

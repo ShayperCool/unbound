@@ -1690,6 +1690,17 @@ namespace Unbound.Runtime
         internal const string CollectHierarchyDepsFamily = "6000.0";
         internal static bool CollectHierarchyDepsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>GameObjectUtility</c> (duplicate and missing-script helpers),
+        /// <c>UnityEditor.Callbacks</c> ordering attributes and <c>OrderedCallbackCollection</c>,
+        /// <c>EditorGUIUtility</c> scopes and resource-cleanup helpers,
+        /// <c>ApplicationTitleDescriptor</c> / <c>EditorApplication</c> main-window title helpers,
+        /// <c>AssetPreview</c> / <c>AssetPreviewUpdater</c>, <c>BuildPipeline</c> /
+        /// <c>PostprocessBuildPlayer</c> pure queries, and <c>EditorUtility.ParseMenuName</c>
+        /// measured on Unity 6000.0.71f1 (<c>tests/projects/editorgocallbacks</c>).
+        /// Other release families report <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string EditorGoCallbacksFamily = "6000.0";
+        internal static bool EditorGoCallbacksMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

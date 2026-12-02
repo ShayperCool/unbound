@@ -519,5 +519,27 @@ namespace UnityEditor
                 okButton ?? string.Empty,
                 "Cancel");
         }
+
+        /// <summary>Strips a trailing menu shortcut suffix (<c>" %s"</c>, <c>" #&amp;p"</c>,
+        /// <c>" _g"</c>, <c>" ^b"</c>) before trimming trailing spaces, matching Unity 6000.0.71f1
+        /// across 19 measured cases (<c>tests/projects/editorgocallbacks</c>).</summary>
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static string ParseMenuName(string menuName)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.ParseMenuName");
+                return default;
+            }
+            if (string.IsNullOrEmpty(menuName)) return string.Empty;
+            int lastSpace = menuName.LastIndexOf(' ');
+            if (lastSpace >= 0 && lastSpace + 1 < menuName.Length)
+            {
+                char c = menuName[lastSpace + 1];
+                if (c == '&' || c == '%' || c == '^' || c == '#' || c == '_')
+                    menuName = menuName.Substring(0, lastSpace);
+            }
+            return menuName.TrimEnd(' ');
+        }
     }
 }

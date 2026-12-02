@@ -283,6 +283,13 @@ namespace UnityEditor
         Server = 1,
     }
 
+    public enum PlayerConnectionInitiateMode
+    {
+        None = 0,
+        PlayerConnectsToHost = 1,
+        PlayerListens = 2,
+    }
+
     public partial class EditorUserBuildSettings
     {
         static StandaloneBuildSubtarget s_StandaloneBuildSubtarget = StandaloneBuildSubtarget.Player;
@@ -361,6 +368,256 @@ namespace UnityEditor
             if (target == host) return true;
             var directory = GetPlaybackEngineDirectory(target, BuildOptions.None, false);
             return directory.Length > 0 && Directory.Exists(directory);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static string GetPlaybackEngineDirectory(BuildTargetGroup buildTargetGroup, BuildTarget target, BuildOptions options)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.GetPlaybackEngineDirectory");
+                return default;
+            }
+            return GetPlaybackEngineDirectory(buildTargetGroup, target, options, true);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static string GetPlaybackEngineDirectory(BuildTargetGroup buildTargetGroup, BuildTarget target, BuildOptions options, bool assertUnsupportedPlatforms)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.GetPlaybackEngineDirectory");
+                return default;
+            }
+            return GetPlaybackEngineDirectory(target, options, assertUnsupportedPlatforms);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static string GetBuildToolsDirectory(BuildTarget target)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.GetBuildToolsDirectory");
+                return default;
+            }
+            return Path.Combine(GetPlaybackEngineDirectory(target, BuildOptions.None, false), "Tools");
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static bool IsBuildPlatformSupported(BuildTarget target)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.IsBuildPlatformSupported");
+                return default;
+            }
+            if (target == BuildTarget.NoTarget) return false;
+            return IsBuildTargetSupported(GetBuildTargetGroup(target), target);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static bool ValidateScenePaths(string[] scenes, out string errorMessage)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                errorMessage = default;
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.ValidateScenePaths");
+                return default;
+            }
+            if (scenes != null)
+            {
+                for (int i = 0; i < scenes.Length; i++)
+                {
+                    if (scenes[i] == null) continue;
+                    string scenePath = scenes[i].Replace('\\', '/');
+                    if (scenePath.Contains("///"))
+                    {
+                        errorMessage = string.Format("Scene path \"{0}\" contains invalid directory separators.", scenes[i]);
+                        return false;
+                    }
+                }
+            }
+            errorMessage = "";
+            return true;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static bool ValidateLocationPathNameForBuildTarget(string locationPathName, BuildTarget target, int subtarget, BuildOptions options, out string errorMessage)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                errorMessage = default;
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.ValidateLocationPathNameForBuildTarget");
+                return default;
+            }
+            if (string.IsNullOrEmpty(locationPathName))
+            {
+                bool willInstallInBuildFolder = (options & BuildOptions.InstallInBuildFolder) != 0
+                    && PostprocessBuildPlayer.SupportsInstallInBuildFolder(target);
+                if (!willInstallInBuildFolder)
+                {
+                    errorMessage = "The 'locationPathName' parameter for BuildPipeline.BuildPlayer should not be null or empty.";
+                    return false;
+                }
+            }
+            else if (string.IsNullOrEmpty(Path.GetFileName(locationPathName)))
+            {
+                string extensionForBuildTarget = PostprocessBuildPlayer.GetExtensionForBuildTarget(target, subtarget, options);
+                if (!string.IsNullOrEmpty(extensionForBuildTarget))
+                {
+                    errorMessage = string.Format(
+                        "For the '{0}' target the 'locationPathName' parameter for BuildPipeline.BuildPlayer should not end with a directory separator.\n" +
+                        "Provided path: '{1}', expected a path with the extension '.{2}'.",
+                        target, locationPathName, extensionForBuildTarget);
+                    return false;
+                }
+            }
+            errorMessage = "";
+            return true;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static PlayerConnectionInitiateMode GetPlayerConnectionInitiateMode(BuildTarget targetPlatform, BuildOptions buildOptions)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.GetPlayerConnectionInitiateMode");
+                return default;
+            }
+            bool connectProfilerOnStartup = (buildOptions & BuildOptions.ConnectWithProfiler) != 0;
+            bool connect = (buildOptions & BuildOptions.ConnectToHost) != 0
+                || (connectProfilerOnStartup && DoesBuildTargetSupportPlayerConnectionPlayerToEditor(targetPlatform));
+            return connect ? PlayerConnectionInitiateMode.PlayerConnectsToHost : PlayerConnectionInitiateMode.PlayerListens;
+        }
+
+        static bool DoesBuildTargetSupportPlayerConnectionPlayerToEditor(BuildTarget targetPlatform) => targetPlatform switch
+        {
+            BuildTarget.StandaloneOSX
+                or BuildTarget.StandaloneLinux64
+                or BuildTarget.StandaloneWindows
+                or BuildTarget.StandaloneWindows64
+                or BuildTarget.Android => IsBuildPlatformSupported(targetPlatform),
+            _ => false,
+        };
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static string CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel compatibilityLevel)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.CompatibilityProfileToClassLibFolder");
+                return default;
+            }
+            string suffix = PlatformProfileSuffix(EditorUserBuildSettings.activeBuildTarget);
+            switch (compatibilityLevel)
+            {
+                case ApiCompatibilityLevel.NET_Unity_4_8:
+                    return "unityjit-" + suffix;
+                case ApiCompatibilityLevel.NET_Standard:
+                    return "unityaot-" + suffix;
+                default:
+                    Debug.LogError($"Unknown API compatibility level: {compatibilityLevel}.");
+                    return "unityjit";
+            }
+        }
+
+        static string PlatformProfileSuffix(BuildTarget target) => target switch
+        {
+            BuildTarget.StandaloneOSX => "macos",
+            BuildTarget.StandaloneLinux64 or BuildTarget.EmbeddedLinux or BuildTarget.LinuxHeadlessSimulation => "linux",
+            BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => "win32",
+            BuildTarget.Android => "android",
+            BuildTarget.iOS => "ios",
+            BuildTarget.WebGL => "webgl",
+            BuildTarget.WSAPlayer => "uwp",
+            BuildTarget.tvOS => "tvos",
+            BuildTarget.VisionOS => "visionos",
+            _ => string.Empty,
+        };
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static bool GetCRCForAssetBundle(string targetPath, out uint crc)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                crc = default;
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.GetCRCForAssetBundle");
+                return default;
+            }
+            crc = 0;
+            if (string.IsNullOrEmpty(targetPath)) return false;
+            string manifestPath = targetPath + ".manifest";
+            if (!File.Exists(manifestPath)) return false;
+            try
+            {
+                foreach (var rawLine in File.ReadLines(manifestPath))
+                {
+                    var line = rawLine.Trim();
+                    if (line.StartsWith("CRC:", StringComparison.Ordinal))
+                    {
+                        var val = line.Substring(4).Trim();
+                        if (uint.TryParse(val, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out uint parsed))
+                        {
+                            crc = parsed;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
+            return false;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static bool GetHashForAssetBundle(string targetPath, out Hash128 hash)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                hash = default;
+                Stubs.NotImplemented("UnityEditor.BuildPipeline.GetHashForAssetBundle");
+                return default;
+            }
+            hash = default;
+            if (string.IsNullOrEmpty(targetPath)) return false;
+            string manifestPath = targetPath + ".manifest";
+            if (!File.Exists(manifestPath)) return false;
+            try
+            {
+                int sectionIndent = -1;
+                foreach (var rawLine in File.ReadLines(manifestPath))
+                {
+                    int indent = 0;
+                    while (indent < rawLine.Length && rawLine[indent] == ' ') indent++;
+                    var trimmed = rawLine.Substring(indent).TrimEnd();
+                    if (trimmed.Length == 0) continue;
+                    if (sectionIndent >= 0)
+                    {
+                        if (indent <= sectionIndent)
+                            break;
+                        if (trimmed.StartsWith("Hash:", StringComparison.Ordinal))
+                        {
+                            var hex = trimmed.Substring(5).Trim();
+                            if (hex.Length == 32)
+                            {
+                                var parsed = Hash128.Parse(hex);
+                                if (parsed.isValid)
+                                {
+                                    hash = parsed;
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }
+                    }
+                    else if (trimmed == "AssetFileHash:")
+                    {
+                        sectionIndent = indent;
+                    }
+                }
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
+            return false;
         }
     }
 

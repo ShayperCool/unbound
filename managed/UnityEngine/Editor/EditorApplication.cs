@@ -11,6 +11,123 @@ using Object = UnityEngine.Object;
 
 namespace UnityEditor
 {
+    public partial class ApplicationTitleDescriptor
+    {
+        public string title;
+        string m_ProjectName;
+        string m_UnityProductName;
+        string m_UnityVersion;
+        string m_ActiveSceneName;
+        string m_TargetName;
+        bool m_CodeCoverageEnabled;
+
+        [Obsolete("Do not create your own instance of ApplicationTitleDescriptor. Use the one provided by EditorApplication.updateMainWindowTitle instead.")]
+        public ApplicationTitleDescriptor(string projectName, string unityVersion, string activeSceneName, string targetName, bool codeCoverageEnabled)
+            : this(projectName, "Unity", unityVersion, activeSceneName, targetName, codeCoverageEnabled)
+        {
+        }
+
+        internal ApplicationTitleDescriptor(string projectName, string unityProductName, string unityVersion, string activeSceneName, string targetName, bool codeCoverageEnabled)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ApplicationTitleDescriptor.ctor");
+                return;
+            }
+            title = "";
+            this.projectName = projectName;
+            this.unityProductName = unityProductName;
+            this.unityVersion = unityVersion;
+            this.activeSceneName = activeSceneName;
+            this.targetName = targetName;
+            this.codeCoverageEnabled = codeCoverageEnabled;
+        }
+
+        public string projectName
+        {
+            get
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ApplicationTitleDescriptor.projectName");
+                    return default;
+                }
+                return m_ProjectName;
+            }
+            private set => m_ProjectName = value;
+        }
+
+        public string unityProductName
+        {
+            get
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ApplicationTitleDescriptor.unityProductName");
+                    return default;
+                }
+                return m_UnityProductName;
+            }
+            private set => m_UnityProductName = value;
+        }
+
+        public string unityVersion
+        {
+            get
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ApplicationTitleDescriptor.unityVersion");
+                    return default;
+                }
+                return m_UnityVersion;
+            }
+            private set => m_UnityVersion = value;
+        }
+
+        public string activeSceneName
+        {
+            get
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ApplicationTitleDescriptor.activeSceneName");
+                    return default;
+                }
+                return m_ActiveSceneName;
+            }
+            private set => m_ActiveSceneName = value;
+        }
+
+        public string targetName
+        {
+            get
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ApplicationTitleDescriptor.targetName");
+                    return default;
+                }
+                return m_TargetName;
+            }
+            private set => m_TargetName = value;
+        }
+
+        public bool codeCoverageEnabled
+        {
+            get
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ApplicationTitleDescriptor.codeCoverageEnabled");
+                    return default;
+                }
+                return m_CodeCoverageEnabled;
+            }
+            private set => m_CodeCoverageEnabled = value;
+        }
+    }
+
     /// <summary>The Editor application as Play mode code sees it: always playing; tick, update and
     /// delayCall run in the frame, as the Editor runs them.</summary>
     public sealed partial class EditorApplication
@@ -839,6 +956,95 @@ namespace UnityEditor
         public static void SetTemporaryProjectKeepPath(string path) { }
         [Unbound.EditorFaithful("Unbound's Editor has no main window title (as the batch-mode Editor)")]
         public static void UpdateMainWindowTitle() { }
+
+        static Action<ApplicationTitleDescriptor> s_UpdateMainWindowTitle;
+
+        public static event Action<ApplicationTitleDescriptor> updateMainWindowTitle
+        {
+            add
+            {
+                if (!Compat.EditorGoCallbacksMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorApplication.updateMainWindowTitle");
+                    return;
+                }
+                s_UpdateMainWindowTitle += value;
+            }
+            remove
+            {
+                if (!Compat.EditorGoCallbacksMeasured) return;
+                s_UpdateMainWindowTitle -= value;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static string GetDefaultMainWindowTitle(ApplicationTitleDescriptor desc)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.GetDefaultMainWindowTitle");
+                return default;
+            }
+            if (desc == null) throw new ArgumentNullException(nameof(desc));
+            string title = Application.platform == RuntimePlatform.OSXEditor
+                ? $"{desc.activeSceneName} - {desc.projectName}"
+                : $"{desc.projectName} - {desc.activeSceneName}";
+            if (!string.IsNullOrEmpty(desc.targetName))
+                title += $" - {desc.targetName}";
+            title += $" - {desc.unityProductName} ({desc.unityVersion})";
+            if (desc.codeCoverageEnabled)
+                title += " " + L10n.Tr("[CODE COVERAGE]");
+            return title;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static ApplicationTitleDescriptor GetApplicationTitleDescriptor()
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.GetApplicationTitleDescriptor");
+                return default;
+            }
+            string scenePath = SceneManager.GetActiveScene().path;
+            string activeSceneName = string.IsNullOrEmpty(scenePath)
+                ? L10n.Tr("Untitled")
+                : Path.GetFileNameWithoutExtension(scenePath);
+            string unityVersion = Unsupported.IsSourceBuild() || Unsupported.IsDeveloperMode()
+                ? UnityEditorInternal.InternalEditorUtility.GetUnityDisplayVersion()
+                : Application.unityVersion;
+            string projectName = EditorPrefs.GetBool("UseProjectPathInTitle", false)
+                ? (!string.IsNullOrEmpty(Application.dataPath)
+                    ? Path.GetFullPath(Path.Combine(Application.dataPath, ".."))
+                    : !string.IsNullOrEmpty(ProjectInfo.ProjectRootPath)
+                        ? ProjectInfo.ProjectRootPath
+                        : GetDefaultProjectName())
+                : GetDefaultProjectName();
+            string unityProductName = UnityEditorInternal.InternalEditorUtility.GetUnityProductName();
+            string targetName = BuildPipeline.GetBuildTargetGroupDisplayName(
+                BuildPipeline.GetBuildTargetGroup(EditorUserBuildSettings.activeBuildTarget));
+            var desc = new ApplicationTitleDescriptor(
+                projectName ?? "",
+                unityProductName ?? "",
+                unityVersion ?? "",
+                activeSceneName,
+                targetName ?? "",
+                false);
+            desc.title = GetDefaultMainWindowTitle(desc);
+            return desc;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static string BuildMainWindowTitle()
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorApplication.BuildMainWindowTitle");
+                return default;
+            }
+            var desc = GetApplicationTitleDescriptor();
+            s_UpdateMainWindowTitle?.Invoke(desc);
+            return desc.title;
+        }
 
         /// <summary>The Editor's exit, in Edit mode, before the dirty assets are saved
         /// (<see cref="Unbound.Runtime.Compat.QuitCallbacksMeasured"/>): TextMeshPro, for one, clears

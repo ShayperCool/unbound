@@ -498,6 +498,164 @@ namespace UnityEditor
             return ResolveTypeThumbnail(managedType);
         }
 
+        const int kSharedClientID = 0;
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static Texture2D GetAssetPreview(Object asset)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetAssetPreview"); return default; }
+            return asset != null ? GetAssetPreview(asset.GetInstanceID()) : null;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static Texture2D GetAssetPreview(int instanceID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetAssetPreview"); return default; }
+            return GetAssetPreview(instanceID, kSharedClientID);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static Texture2D GetAssetPreview(int instanceID, int clientID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetAssetPreview"); return default; }
+            if (instanceID != 0 && EditorUtility.InstanceIDToObject(instanceID) is Object obj && EditorUtility.IsPersistent(obj))
+                Stubs.Ignored("UnityEditor.AssetPreview.GetAssetPreview", "Unbound does not asynchronously render cached asset preview textures");
+            return null;
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static bool HasAssetPreview(int instanceID, int clientID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.HasAssetPreview"); return default; }
+            return false;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static Texture2D GetAssetPreviewFromGUID(string guid)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetAssetPreviewFromGUID"); return default; }
+            return GetAssetPreviewFromGUID(guid, kSharedClientID);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static Texture2D GetAssetPreviewFromGUID(string guid, int clientID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetAssetPreviewFromGUID"); return default; }
+            if (Native.IsReady && !string.IsNullOrEmpty(guid) && !string.IsNullOrEmpty(AssetDatabase.GUIDToAssetPath(guid)))
+                Stubs.Ignored("UnityEditor.AssetPreview.GetAssetPreviewFromGUID", "Unbound does not asynchronously render cached asset preview textures");
+            return null;
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static bool IsLoadingAssetPreview(int instanceID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.IsLoadingAssetPreview"); return default; }
+            return IsLoadingAssetPreview(instanceID, kSharedClientID);
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static bool IsLoadingAssetPreview(int instanceID, int clientID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.IsLoadingAssetPreview"); return default; }
+            return false;
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static bool IsLoadingAssetPreviews()
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.IsLoadingAssetPreviews"); return default; }
+            return IsLoadingAssetPreviews(kSharedClientID);
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static bool IsLoadingAssetPreviews(int clientID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.IsLoadingAssetPreviews"); return default; }
+            return false;
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static bool HasAnyNewPreviewTexturesAvailable()
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.HasAnyNewPreviewTexturesAvailable"); return default; }
+            return HasAnyNewPreviewTexturesAvailable(kSharedClientID);
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static bool HasAnyNewPreviewTexturesAvailable(int clientID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.HasAnyNewPreviewTexturesAvailable"); return default; }
+            return false;
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static void SetPreviewTextureCacheSize(int size)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.SetPreviewTextureCacheSize"); return; }
+            SetPreviewTextureCacheSize(size, kSharedClientID);
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static void SetPreviewTextureCacheSize(int size, int clientID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.SetPreviewTextureCacheSize"); return; }
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static void ClearTemporaryAssetPreviews()
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.ClearTemporaryAssetPreviews"); return; }
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound maintains no async asset preview texture cache")]
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static void DeletePreviewTextureManagerByID(int clientID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.DeletePreviewTextureManagerByID"); return; }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static Texture2D GetMiniTypeThumbnail(Object obj)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnail"); return default; }
+            return obj == null ? null : ResolveTypeThumbnail(obj.GetType());
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static Texture2D GetMiniTypeThumbnailFromClassID(int classID)
+        {
+            if (!Compat.EditorGoCallbacksMeasured) { Stubs.NotImplemented("UnityEditor.AssetPreview.GetMiniTypeThumbnailFromClassID"); return default; }
+            var type = ResolveTypeForClassId(classID);
+            return type != null ? ResolveTypeThumbnail(type) : null;
+        }
+
+        static Type ResolveTypeForClassId(int classID)
+        {
+            if (classID == EngineTypes.GameObjectId) return typeof(GameObject);
+            if (classID == EngineTypes.MonoBehaviourId) return typeof(MonoBehaviour);
+            if (classID == EngineTypes.MonoScriptId) return typeof(MonoScript);
+            var type = EngineTypes.ForClassId(classID, null, warn: false);
+            if (type != null) return type;
+            if (Compat.EditorClassTable(ProjectInfo.UnityVersion).TryGetValue(classID, out var entry))
+            {
+                var asm = typeof(Object).Assembly;
+                return asm.GetType("UnityEngine." + entry.Name, false)
+                    ?? asm.GetType("UnityEditor." + entry.Name, false)
+                    ?? typeof(DefaultAsset);
+            }
+            return null;
+        }
+
         static bool ReferencesCollectibleAssembly(Type type)
         {
             if (type == null) return false;
@@ -571,6 +729,49 @@ namespace UnityEditor
                 return icon;
             }
             return EditorIcons.ClassIcon(type);
+        }
+    }
+
+    internal static partial class AssetPreviewUpdater
+    {
+        public static Texture2D CreatePreviewForAsset(Object obj, Object[] subAssets, string assetPath)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetPreviewUpdater.CreatePreviewForAsset");
+                return default;
+            }
+            return CreatePreview(obj, subAssets, assetPath, 128, 128);
+        }
+
+        public static Texture2D CreatePreview(Object obj, Object[] subAssets, string assetPath, int width, int height)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetPreviewUpdater.CreatePreview");
+                return default;
+            }
+            var type = CustomEditorAttributes.FindCustomEditorType(obj, false);
+            if (type == null) return null;
+
+            var info = type.GetMethod("RenderStaticPreview");
+            if (info == null)
+            {
+                Debug.LogError("Fail to find RenderStaticPreview base method");
+                return null;
+            }
+            if (info.DeclaringType == typeof(Editor)) return null;
+
+            var editor = Editor.CreateEditor(obj);
+            if (editor == null) return null;
+            try
+            {
+                return editor.RenderStaticPreview(assetPath, subAssets, width, height);
+            }
+            finally
+            {
+                Object.DestroyImmediate(editor);
+            }
         }
     }
 
