@@ -134,46 +134,53 @@ namespace Unbound.Runtime
         static void CollectProjectorDraws(CameraContext camera, List<Renderer> visible, List<DrawItem> into)
         {
             if (Projector.s_Enabled.Count == 0) return;
-            foreach (var projector in Projector.s_Enabled.ToArray())
+            try
             {
-                if (!projector || !projector.isActiveAndEnabled || projector.material == null) continue;
-                var frustum = projector.ViewProjection(out _);
-                projector.Matrices(out var toTexture, out var toClip);
-                var material = projector.material;
-                foreach (var renderer in visible)
+                foreach (var projector in Projector.s_Enabled.ToArray())
                 {
-                    if (!renderer || !IsMeshLike(renderer)) continue;
-                    if ((projector.ignoreLayers & (1 << renderer.m_GameObject.m_Layer)) != 0) continue;
-                    if (!InFrustum(frustum, renderer.bounds)) continue;
-                    s_ProjectorScratch.Clear();
-                    try { renderer.CollectDraws(camera, s_ProjectorScratch); }
-                    catch (Exception e) { Debug.LogException(e, renderer); continue; }
-                    var done = new HashSet<(ulong, int)>();
-                    foreach (var draw in s_ProjectorScratch)
+                    if (!projector || !projector.isActiveAndEnabled || projector.material == null) continue;
+                    var frustum = projector.ViewProjection(out _);
+                    projector.Matrices(out var toTexture, out var toClip);
+                    var material = projector.material;
+                    foreach (var renderer in visible)
                     {
-                        if (!done.Add((draw.Mesh, draw.Submesh))) continue;
-                        var properties = draw.Properties != null ? new Dictionary<int, object>(draw.Properties) : new Dictionary<int, object>();
-                        properties[s_ProjectorId] = toTexture * draw.Model;
-                        properties[s_ProjectorClipId] = toClip * draw.Model;
-                        into.Add(new DrawItem
+                        if (!renderer || !IsMeshLike(renderer)) continue;
+                        if ((projector.ignoreLayers & (1 << renderer.m_GameObject.m_Layer)) != 0) continue;
+                        if (!InFrustum(frustum, renderer.bounds)) continue;
+                        s_ProjectorScratch.Clear();
+                        try { renderer.CollectDraws(camera, s_ProjectorScratch); }
+                        catch (Exception e) { Debug.LogException(e, renderer); continue; }
+                        var done = new HashSet<(ulong, int)>();
+                        foreach (var draw in s_ProjectorScratch)
                         {
-                            Mesh = draw.Mesh,
-                            Submesh = draw.Submesh,
-                            Material = material,
-                            Model = draw.Model,
-                            Color = Color.white,
-                            Queue = material.renderQueue,
-                            SortingLayer = draw.SortingLayer,
-                            SortingOrder = draw.SortingOrder,
-                            Distance = draw.Distance,
-                            Sequence = NextSequence(),
-                            Properties = properties,
-                            Setup = draw.Setup,
-                            Bounds = renderer.bounds,
-                            Layer = renderer.m_GameObject.m_Layer,
-                        });
+                            if (!done.Add((draw.Mesh, draw.Submesh))) continue;
+                            var properties = draw.Properties != null ? new Dictionary<int, object>(draw.Properties) : new Dictionary<int, object>();
+                            properties[s_ProjectorId] = toTexture * draw.Model;
+                            properties[s_ProjectorClipId] = toClip * draw.Model;
+                            into.Add(new DrawItem
+                            {
+                                Mesh = draw.Mesh,
+                                Submesh = draw.Submesh,
+                                Material = material,
+                                Model = draw.Model,
+                                Color = Color.white,
+                                Queue = material.renderQueue,
+                                SortingLayer = draw.SortingLayer,
+                                SortingOrder = draw.SortingOrder,
+                                Distance = draw.Distance,
+                                Sequence = NextSequence(),
+                                Properties = properties,
+                                Setup = draw.Setup,
+                                Bounds = renderer.bounds,
+                                Layer = renderer.m_GameObject.m_Layer,
+                            });
+                        }
                     }
                 }
+            }
+            finally
+            {
+                s_ProjectorScratch.Clear();
             }
         }
     }

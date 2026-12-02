@@ -1978,6 +1978,20 @@ namespace Unbound.Runtime
             s_Results.Clear();
             RendererLists.EndFrame();
         }
+
+        /// <summary>Clears culling results and scratch light/probe lists during Edit-startup domain
+        /// reload so destroyed lights, probes, or cameras cannot pin an unloading collectible
+        /// domain.</summary>
+        internal static void ClearDomainState()
+        {
+            EndFrame();
+            s_VisibleLights.Clear();
+            s_LocalLights.Clear();
+            s_Probes.Clear();
+            s_AnchoredProbes.Clear();
+            s_IndexCandidates.Clear();
+            s_InstancedLightRanges.Clear();
+        }
     }
 
     /// <summary>Renderer lists: what a pipeline asked to draw, drawn when a command buffer draws
