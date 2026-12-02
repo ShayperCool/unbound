@@ -328,5 +328,64 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(shader);
             }
         }
+
+        [Fact]
+        public void SortDrawCallsIsStableOnEqualVertexCounts()
+        {
+            var draws = new[]
+            {
+                new SpeedTree7File.DrawCall { RenderStateIndex = 0, VertexCount = 20 },
+                new SpeedTree7File.DrawCall { RenderStateIndex = 1, VertexCount = 10 },
+                new SpeedTree7File.DrawCall { RenderStateIndex = 2, VertexCount = 10 },
+                new SpeedTree7File.DrawCall { RenderStateIndex = 3, VertexCount = 5 },
+                new SpeedTree7File.DrawCall { RenderStateIndex = 4, VertexCount = 20 },
+            };
+            var sorted = SpeedTree7Imports.SortDrawCalls(draws);
+            Assert.Equal(new[] { 3, 1, 2, 0, 4 }, Array.ConvertAll(sorted, d => d.RenderStateIndex));
+        }
+
+        [Fact]
+        public void BuildLoadedFileOmitsNullWindAndUsesMeasuredFileIdRules()
+        {
+            var root = new GameObject("Tree");
+            var mesh = new Mesh { name = "Tree_LOD0" };
+            var bb = new BillboardAsset { name = "Tree_Billboard" };
+            try
+            {
+                var legacy = SpeedTree8Imports.BuildLoadedFile(
+                    root,
+                    new System.Collections.Generic.List<Mesh> { mesh },
+                    bb,
+                    new System.Collections.Generic.List<(string, Material)>(),
+                    wind: null,
+                    fileIdType: 0,
+                    hashMeshIds: true);
+                Assert.Same(root, legacy.Objects[100000]);
+                Assert.Same(root.transform, legacy.Objects[400000]);
+                Assert.Same(mesh, legacy.Objects[SpeedTree8Imports.MeshFileId]);
+                Assert.Same(bb, legacy.Objects[SpeedTree7Imports.BillboardAssetFileId]);
+                Assert.False(legacy.Objects.ContainsKey(SpeedTree8Imports.WindFileId));
+
+                var hashed = SpeedTree8Imports.BuildLoadedFile(
+                    root,
+                    new System.Collections.Generic.List<Mesh> { mesh },
+                    bb,
+                    new System.Collections.Generic.List<(string, Material)>(),
+                    wind: null,
+                    fileIdType: 2,
+                    hashMeshIds: true);
+                long meshId = (long)ScriptedImports.XxHash64(Encoding.UTF8.GetBytes("Type:Mesh->Tree_LOD00"));
+                long bbId = (long)ScriptedImports.XxHash64(Encoding.UTF8.GetBytes("Type:BillboardAsset->Tree_Billboard0"));
+                Assert.Same(mesh, hashed.Objects[meshId]);
+                Assert.Same(bb, hashed.Objects[bbId]);
+                Assert.False(hashed.Objects.ContainsKey(SpeedTree8Imports.WindFileId));
+            }
+            finally
+            {
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(bb);
+            }
+        }
     }
 }

@@ -3,7 +3,6 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Text;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEditor.AssetImporters;
@@ -41,7 +40,6 @@ namespace Unbound.SpeedTree
     internal static class SpeedTree7Imports
     {
         internal const long BillboardAssetFileId = 22600000;
-        const string RootPath = "//RootNode/root", RootKey = "//RootNode";
 
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info)
         {
@@ -102,6 +100,26 @@ namespace Unbound.SpeedTree
             return changed;
         }
 
+        /// <summary>Sorts a LOD's draw calls by vertex count ascending while preserving original
+        /// order on ties (matching Unity's stable submesh sort for SpeedTree 7).</summary>
+        internal static SpeedTree7File.DrawCall[] SortDrawCalls(SpeedTree7File.DrawCall[] drawCalls)
+        {
+            var sorted = new SpeedTree7File.DrawCall[drawCalls.Length];
+            Array.Copy(drawCalls, sorted, sorted.Length);
+            for (int i = 1; i < sorted.Length; i++)
+            {
+                var key = sorted[i];
+                int j = i - 1;
+                while (j >= 0 && sorted[j].VertexCount > key.VertexCount)
+                {
+                    sorted[j + 1] = sorted[j];
+                    j--;
+                }
+                sorted[j + 1] = key;
+            }
+            return sorted;
+        }
+
         static SpeedTree7File Read(string path)
         {
             var bytes = File.ReadAllBytes(path);
@@ -145,7 +163,9 @@ namespace Unbound.SpeedTree
                 if (m_Levels.Length != lodCount)
                     throw new NotSupportedException($"{m_Path}: its .meta has {m_Levels.Length} level settings for the file's {lodCount} levels; the Editor's settings for that are not measured");
 
-                m_Wind = new SpeedTreeWindAsset(SpeedTreeWindConfig8.From(m_Tree.WindConfig, m_Scale)) { name = "" };
+                m_Wind = m_Tree.WindConfig.BestWindQuality > 0
+                    ? new SpeedTreeWindAsset(SpeedTreeWindConfig8.From(m_Tree.WindConfig, m_Scale)) { name = "" }
+                    : null;
                 Root = new GameObject(m_Name);
                 var group = Root.AddComponent<LODGroup>();
                 if (m_Importer.generateRigidbody)
@@ -191,10 +211,7 @@ namespace Unbound.SpeedTree
                 var go = new GameObject(m_Name + "_LOD" + index.ToString(CultureInfo.InvariantCulture));
                 go.transform.parent = Root.transform;
 
-                // Unity sorts SpeedTree 7 submeshes within each LOD by vertex count ascending (stable).
-                var sorted = new SpeedTree7File.DrawCall[lod.DrawCalls.Length];
-                Array.Copy(lod.DrawCalls, sorted, sorted.Length);
-                Array.Sort(sorted, (a, b) => a.VertexCount.CompareTo(b.VertexCount));
+                var sorted = SortDrawCalls(lod.DrawCalls);
 
                 var mesh = CreateMesh(sorted, index);
                 var materials = new Material[sorted.Length];
@@ -433,7 +450,7 @@ namespace Unbound.SpeedTree
                 {
                     name = bbName,
                     width = vb.Width * m_Scale,
-                    height = (vb.Top - vb.Bottom) * m_Scale,
+                    height = vb.Top * m_Scale - vb.Bottom * m_Scale,
                     bottom = vb.Bottom * m_Scale,
                     material = BillboardMaterialFor(level),
                 };
@@ -594,23 +611,7 @@ namespace Unbound.SpeedTree
                 for (int i = 0; i < m_Tree.Collisions.Length; i++)
                 {
                     var collision = m_Tree.Collisions[i];
-                    var go = new GameObject("CollisionObject" + i.ToString(CultureInfo.InvariantCulture));
-                    go.transform.parent = Root.transform;
-                    var a = new Vector3(collision.Position.X, collision.Position.Y, collision.Position.Z) * m_Scale;
-                    var b = new Vector3(collision.Position2.X, collision.Position2.Y, collision.Position2.Z) * m_Scale;
-                    float radius = collision.Radius * m_Scale;
-                    go.transform.localPosition = (a + b) * 0.5f;
-                    var along = b - a;
-                    if (along.x == 0f && along.y == 0f && along.z == 0f)
-                    {
-                        go.AddComponent<SphereCollider>().radius = radius;
-                        continue;
-                    }
-                    go.transform.localRotation = Quaternion.FromToRotation(Vector3.right, along.normalized);
-                    var capsule = go.AddComponent<CapsuleCollider>();
-                    capsule.direction = 0;
-                    capsule.radius = radius;
-                    capsule.height = along.magnitude + 2f * radius;
+                    SpeedTree8Imports.CreateCollider(Root.transform, i, collision.Position, collision.Position2, collision.Radius, m_Scale);
                 }
             }
 
@@ -643,56 +644,11 @@ namespace Unbound.SpeedTree
                 foreach (var mesh in m_Meshes) Object.DestroyImmediate(mesh, true);
                 if (m_Billboard != null) Object.DestroyImmediate(m_Billboard, true);
                 foreach (var (_, material) in m_Materials) Object.DestroyImmediate(material, true);
-                Object.DestroyImmediate(m_Wind, true);
+                if (m_Wind != null) Object.DestroyImmediate(m_Wind, true);
             }
 
-            internal LoadedFile File()
-            {
-                var file = new LoadedFile { MainObject = Root, UnknownFileIds = true };
-                ScriptedImports.MarkImported(Root);
-                foreach (var mesh in m_Meshes) ScriptedImports.MarkImported(mesh);
-                if (m_Billboard != null) ScriptedImports.MarkImported(m_Billboard);
-                foreach (var (_, material) in m_Materials) ScriptedImports.MarkImported(material);
-                m_Wind.hideFlags = HideFlags.HideInHierarchy | HideFlags.HideInInspector;
-
-                int kind = m_Importer.FileIdType;
-                var counters = new Dictionary<int, int>();
-                long Legacy(Object obj)
-                {
-                    int classId = EngineTypes.EngineClassIdOf(obj.GetType());
-                    counters.TryGetValue(classId, out int n);
-                    counters[classId] = n + 1;
-                    return classId * 100000L + 2L * n;
-                }
-                long Hashed(string type, string key) =>
-                    (long)ScriptedImports.XxHash64(Encoding.UTF8.GetBytes("Type:" + type + "->" + key + "0"));
-
-                void Walk(Transform t, string path, string key)
-                {
-                    var go = t.gameObject;
-                    file.Objects[kind == 0 ? Legacy(go) : Hashed("GameObject", kind == 2 ? path : key)] = go;
-                    foreach (var component in go.GetComponents<Component>())
-                    {
-                        string type = ObjectNames.GetClassName(component);
-                        file.Objects[kind == 0 ? Legacy(component) : Hashed(type, kind == 2 ? path + "/" + type : key)] = component;
-                    }
-                    for (int c = 0; c < t.childCount; c++)
-                    {
-                        var child = t.GetChild(c);
-                        Walk(child, path + "/" + child.gameObject.m_Name, child.gameObject.m_Name);
-                    }
-                }
-                Walk(Root.transform, RootPath, RootKey);
-
-                for (int i = 0; i < m_Meshes.Count; i++)
-                    file.Objects[kind == 0 ? SpeedTree8Imports.MeshFileId + 2 * i : Hashed("Mesh", m_Meshes[i].name)] = m_Meshes[i];
-                if (m_Billboard != null)
-                    file.Objects[kind == 0 ? BillboardAssetFileId : Hashed("BillboardAsset", m_Billboard.name)] = m_Billboard;
-                foreach (var (identifier, material) in m_Materials)
-                    file.Objects[kind == 0 ? Legacy(material) : Hashed("Material", identifier)] = material;
-                file.Objects[SpeedTree8Imports.WindFileId] = m_Wind;
-                return file;
-            }
+            internal LoadedFile File() =>
+                SpeedTree8Imports.BuildLoadedFile(Root, m_Meshes, m_Billboard, m_Materials, m_Wind, m_Importer.FileIdType, hashMeshIds: true);
 
             static float ReadFloat(ReadOnlySpan<byte> buf, int offset) =>
                 BinaryPrimitives.ReadSingleLittleEndian(buf.Slice(offset, 4));
