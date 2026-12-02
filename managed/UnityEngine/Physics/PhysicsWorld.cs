@@ -1274,6 +1274,7 @@ namespace Unbound.Runtime
                 ApplyPendingKinematic(rb);
                 if (rb.m_MassDirty) rb.ApplyMass();
             }
+            UpdateArticulationMass();
         }
 
         /// <summary>Before a query: structural changes always apply, transform changes when
