@@ -49,7 +49,9 @@ pub enum NewImporter {
     /// A Visual Effect Graph or subgraph (`.vfx`, `.vfxoperator`, `.vfxblock`): the
     /// VisualEffectImporter with an empty template.
     VisualEffect,
-    /// A SpeedTree 8 tree, with what its `.meta` takes from the file.
+    /// A SpeedTree 7 (`.spm`) tree, with what its `.meta` takes from the file.
+    SpeedTree7(crate::speedtree8_meta::TreeShape),
+    /// A SpeedTree 8 (`.st`) tree, with what its `.meta` takes from the file.
     SpeedTree8(crate::speedtree8_meta::TreeShape),
     /// A ScriptedImporter of the Editor's own (UI Toolkit's style sheets, documents, themes):
     /// the importer script's file id in the built-in extra resources, and whether its settings
@@ -120,7 +122,12 @@ pub fn importer_for(path: &Path, is_dir: bool) -> Option<NewImporter> {
             NewImporter::Audio
         }
         "ttf" | "otf" | "ttc" | "dfont" => NewImporter::Font,
-        // A SpeedTree 8 tree of a measured version (another is left without a .meta, reported).
+        // A SpeedTree 7 or 8 tree of a measured layout/version (another is left without a .meta, reported).
+        "spm" => NewImporter::SpeedTree7(
+            std::fs::read(path)
+                .ok()
+                .and_then(|bytes| crate::speedtree7_meta::shape(&bytes))?,
+        ),
         "st" => NewImporter::SpeedTree8(
             std::fs::read(path)
                 .ok()
@@ -414,6 +421,7 @@ pub fn text(importer: NewImporter, guid: Guid, asset: &Path, context: &MetaConte
         NewImporter::VisualEffect => out.push_str(&format!(
             "VisualEffectImporter:\n  externalObjects: {{}}\n  serializedVersion: 1\n  template:\n    name: \n    category: \n    description: \n    icon: {{instanceID: 0}}\n    thumbnail: {{instanceID: 0}}\n{TRAILER}"
         )),
+        NewImporter::SpeedTree7(shape) => out.push_str(&crate::speedtree7_meta::section(&shape)),
         NewImporter::SpeedTree8(shape) => out.push_str(&crate::speedtree8_meta::section(&shape)),
         NewImporter::Scripted { script, validation } => {
             out.push_str(&scripted_section(
@@ -828,6 +836,30 @@ mod tests {
         assert_eq!(importer_for(&other, false), None);
         std::fs::write(&other, b"not a tree").unwrap();
         assert_eq!(importer_for(&other, false), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_speedtree7_tree_gets_its_measured_meta() {
+        let dir = std::env::temp_dir().join(format!("unbound-st7-meta-{}", new_guid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tree = dir.join("Beech.spm");
+        std::fs::write(&tree, crate::speedtree7_meta::tests::tree(3, true, &[0, 16])).unwrap();
+        let importer = importer_for(&tree, false).unwrap();
+        let guid = new_guid();
+        let text = text(importer, guid, &tree, &MetaContext::default());
+        assert!(text.starts_with(&format!(
+            "fileFormatVersion: 2\nguid: {guid}\nSpeedTreeImporter:\n  externalObjects: {{}}\n"
+        )));
+        assert!(text.contains("  motionVectorModeEnumValue: -1\n"));
+        assert!(text.contains("  hasBillboard: 1\n"));
+        assert!(text.contains("  bestWindQuality: 4\n"));
+        assert!(text.ends_with(
+            "  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"
+        ));
+        let bad = dir.join("Bad.spm");
+        std::fs::write(&bad, b"not a tree").unwrap();
+        assert_eq!(importer_for(&bad, false), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
