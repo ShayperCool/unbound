@@ -292,6 +292,7 @@ namespace UnityEditor
             EditorGUIUtility.CleanupDomainReloadResources();
             GUIUtility.ResetEditorScreenPointOffset();
             ObjectRegistry.UnregisterDomainObjects(oldContext);
+            FrameBuilder.ClearDomainState();
 
             AssetPostprocessing.ClearDomainCaches(oldContext);
             ModelMaterialImport.ClearDomainCache();

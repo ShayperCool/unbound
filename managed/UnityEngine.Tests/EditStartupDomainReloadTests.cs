@@ -1051,6 +1051,26 @@ public static class DomainClosingListener
             }
         }
 
+        [Fact]
+        public void DomainReloadCollectsDomainBehaviourWhenMotionTrackingIsSeeded()
+        {
+            // Regression test: once FrameBuilder seeds incremental motion tracking, any moved/instantiated
+            // Transform is queued in FrameBuilder.s_MotionDirtyTransforms until the next EndFrameMotion().
+            // ClearDomainState must drop those references so a destroyed PrefabStage holding a collectible-domain
+            // MonoBehaviour does not pin the unloading AssemblyLoadContext.
+            FrameBuilder.s_MotionRendered = true;
+            FrameBuilder.EndFrameMotion();
+            try
+            {
+                DomainReloadClosesOpenPrefabStageHoldingDomainBehaviour();
+            }
+            finally
+            {
+                FrameBuilder.s_MotionRendered = false;
+                FrameBuilder.EndFrameMotion();
+            }
+        }
+
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         static void OpenPrefabStageWithDomainBehaviour(string asmName, string pfPath)
         {
