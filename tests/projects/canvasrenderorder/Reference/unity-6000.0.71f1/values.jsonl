@@ -98,6 +98,12 @@
 {"k":"camNestZ.ro.SCB","v":1}
 {"k":"camNestZ.ro.SCNestFar","v":0}
 {"k":"camNestZ.ro.SCNestNear","v":3}
+{"k":"camCross.ro.SCA","v":2}
+{"k":"camCross.ro.SCB","v":0}
+{"k":"camCross.ro.SCNestFar","v":1}
+{"k":"camCross.ro.SCNestNear","v":3}
+{"k":"camFloatTie.ro.SCFA","v":0}
+{"k":"camFloatTie.ro.SCFB","v":1}
 {"k":"worldOrder.ro.WO","v":0}
 {"k":"worldOrder.ro.WA","v":2}
 {"k":"worldOrder.ro.WB","v":1}
