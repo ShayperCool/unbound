@@ -389,58 +389,6 @@
       }
     },
     {
-      "key": "UnityEngine.ArticulationBody/Property/UnityEngine.ArticulationBody/automaticCenterOfMass",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Public articulation mass-property controls remain outside the core tree slice. Preserve the measured default state and the stub value.",
-      "expected": {
-        "status": "value",
-        "value": "true"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
-      }
-    },
-    {
-      "key": "UnityEngine.ArticulationBody/Property/UnityEngine.ArticulationBody/automaticInertiaTensor",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Public articulation mass-property controls remain outside the core tree slice. Preserve the measured default state and the stub value.",
-      "expected": {
-        "status": "value",
-        "value": "true"
-      },
-      "actual": {
-        "status": "value",
-        "value": "false"
-      }
-    },
-    {
-      "key": "UnityEngine.ArticulationBody/Property/UnityEngine.ArticulationBody/inertiaTensor",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Public articulation mass-property controls remain outside the core tree slice. Preserve the measured default state and the stub value.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.Vector3{x=1;y=1;z=1}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.Vector3{x=0;y=0;z=0}"
-      }
-    },
-    {
-      "key": "UnityEngine.ArticulationBody/Property/UnityEngine.ArticulationBody/inertiaTensorRotation",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Public articulation mass-property controls remain outside the core tree slice. Preserve the measured default state and the stub value.",
-      "expected": {
-        "status": "value",
-        "value": "UnityEngine.Quaternion{x=0;y=0;z=0;w=1}"
-      },
-      "actual": {
-        "status": "value",
-        "value": "UnityEngine.Quaternion{x=0;y=0;z=0;w=0}"
-      }
-    },
-    {
       "key": "UnityEngine.DistanceJoint2D/Property/UnityEngine.Joint2D/reactionForce",
       "module": "UnityEngine.Physics2DModule",
       "reason": "Q403 variable creation state: independent GPU Editor repeats differ in this value. The raw row remains visible; only the named numeric leaves are variable. Queue an initialized-context or relational control; this entry does not establish a default contract.",
