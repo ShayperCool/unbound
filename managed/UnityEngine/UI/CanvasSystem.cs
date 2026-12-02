@@ -179,10 +179,15 @@ namespace Unbound.Runtime
             UpdateDepths();
         }
 
-        static void DriveRootRects()
+        internal static void DriveRootRects()
         {
             foreach (var canvas in s_Canvases.ToArray())
-                if (canvas && canvas.isActiveAndEnabled) DriveRootRect(canvas);
+            {
+                if (!canvas || !canvas.isActiveAndEnabled) continue;
+                DriveRootRect(canvas);
+                if (Compat.CanvasRenderOrderMeasured && canvas.renderMode == RenderMode.ScreenSpaceCamera)
+                    s_RenderOrderDirty = true;
+            }
         }
 
         /// <summary>Overlay and camera canvases cover the screen: their rect is the screen size divided

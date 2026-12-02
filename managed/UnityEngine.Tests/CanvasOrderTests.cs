@@ -170,6 +170,7 @@ namespace UnityEngine.Tests
                 scFar.sortingOrder = 50;
                 sc.planeDistance = 50f;
                 sc.sortingOrder = -50;
+                CanvasSystem.MarkLayoutDirty(sc);
                 var w2 = new GameObject("w2", typeof(RectTransform)).AddComponent<Canvas>();
                 w2.renderMode = RenderMode.WorldSpace;
                 w2.sortingOrder = 50;
@@ -180,6 +181,7 @@ namespace UnityEngine.Tests
                 scZ.renderMode = RenderMode.ScreenSpaceCamera;
                 scZ.worldCamera = camB;
                 scZ.planeDistance = 50f;
+                CanvasSystem.MarkLayoutDirty(scZ);
                 var scNestFar = new GameObject("scNestFar", typeof(RectTransform)).AddComponent<Canvas>();
                 scNestFar.transform.SetParent(sc.transform, false);
                 scNestFar.overrideSorting = true;
@@ -195,13 +197,22 @@ namespace UnityEngine.Tests
                     // Equal planeDistance (50) and equal camera-space depth (50): scZ (newer ID) < sc even after cam moves.
                     Assert.True(scZ.renderOrder < sc.renderOrder);
                     cam.transform.position = new Vector3(0f, 0f, 15f);
-                    CanvasSystem.MarkLayoutDirty(sc);
+                    CanvasSystem.DriveRootRects();
                     Assert.True(scZ.renderOrder < sc.renderOrder);
                     // Nested overriding canvases break equal planeDistance by camera-space Z descending (scNestFar < sc < scNestNear).
                     Assert.True(scNestFar.renderOrder < sc.renderOrder);
                     Assert.True(sc.renderOrder < scNestNear.renderOrder);
+                    // Moving scNestFar in front of scNestNear refreshes renderOrder on DriveRootRects (EarlyUpdate).
+                    scNestFar.transform.localPosition = new Vector3(0f, 0f, -100f);
+                    CanvasSystem.DriveRootRects();
+                    Assert.True(scNestNear.renderOrder < scNestFar.renderOrder);
+                    // Root planeDistance is primary over nested camera-space depth (scZ pd=60 < scNestFar under sc pd=50).
+                    scNestFar.transform.localPosition = new Vector3(0f, 0f, 500f);
+                    scZ.planeDistance = 60f;
+                    CanvasSystem.DriveRootRects();
+                    Assert.True(scZ.renderOrder < scNestFar.renderOrder);
                     cam.transform.position = Vector3.zero;
-                    CanvasSystem.MarkLayoutDirty(sc);
+                    CanvasSystem.DriveRootRects();
                 }
                 finally
                 {

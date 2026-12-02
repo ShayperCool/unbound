@@ -299,9 +299,40 @@ public sealed class CanvasRenderOrderProbe : MonoBehaviour
                 yield return null;
                 RecOrders("camNestZ", scA, scB, scNestFar, scNestNear);
 
+                // Crossed depth: SCB(pd=12) vs SCNestFar under SCA(pd=10, camZ > 12) -> proves root planeDistance is primary.
+                scB.planeDistance = 12f;
+                yield return null;
+                yield return null;
+                RecOrders("camCross", scA, scB, scNestFar, scNestNear);
+
                 ClearScene();
                 DestroyImmediate(camAGo);
                 DestroyImmediate(camBGo);
+                yield return null;
+                yield return null;
+
+                // Float32 roundtrip control: rotated/offset CamA vs identity CamB at equal planeDistance = 10.
+                var camFAGo = new GameObject("CamFA");
+                camFAGo.transform.position = new Vector3(0f, 0f, 100f);
+                camFAGo.transform.rotation = Quaternion.Euler(0f, 30f, 0f);
+                var camFA = camFAGo.AddComponent<Camera>();
+                camFA.enabled = false;
+                var camFBGo = new GameObject("CamFB");
+                camFBGo.transform.position = Vector3.zero;
+                var camFB = camFBGo.AddComponent<Camera>();
+                camFB.enabled = false;
+                var scFA = MakeRoot("SCFA", RenderMode.ScreenSpaceCamera, 0, Color.red);
+                scFA.worldCamera = camFA;
+                scFA.planeDistance = 10f;
+                var scFB = MakeRoot("SCFB", RenderMode.ScreenSpaceCamera, 0, Color.green);
+                scFB.worldCamera = camFB;
+                scFB.planeDistance = 10f;
+                yield return null;
+                yield return null;
+                RecOrders("camFloatTie", scFA, scFB);
+                ClearScene();
+                DestroyImmediate(camFAGo);
+                DestroyImmediate(camFBGo);
                 yield return null;
                 yield return null;
             }
