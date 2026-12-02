@@ -1,0 +1,515 @@
+#pragma warning disable CS0618
+using System;
+using System.Collections.Generic;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEngine.UIElements;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    /// <summary>Unit tests for non-visual SceneView, EditorWindow, PlayModeView, InspectorWindow,
+    /// GUIStyle, GUIUtility, and EditorGUILayout helpers (measured on Unity 6000.0.71f1 by
+    /// <c>tests/projects/sceneviewhelpers</c>).</summary>
+    [Collection("EditorState")]
+    public sealed class SceneViewHelpersTests : IDisposable
+    {
+        sealed class TestFloatData : ScriptableObject
+        {
+            public float amount = 3.25f;
+        }
+
+        sealed class TestBackingScaleWindow : EditorWindow
+        {
+            internal int ScaleCalls;
+
+            protected override void OnBackingScaleFactorChanged()
+            {
+                ScaleCalls++;
+                base.OnBackingScaleFactorChanged();
+            }
+
+            internal void InvokeScaleChanged() => OnBackingScaleFactorChanged();
+        }
+
+        sealed class TestModeWindow : EditorWindow { }
+
+        sealed class LogCapture : ILogHandler
+        {
+            internal readonly List<string> Messages = new List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Messages.Add(string.Format(format, args));
+            public void LogException(Exception exception, Object context) =>
+                Messages.Add(exception.Message);
+        }
+
+        readonly ILogHandler m_PrevLog = Debug.unityLogger.logHandler;
+        readonly LogCapture m_Logs = new LogCapture();
+        readonly List<Object> m_Created = new List<Object>();
+        readonly Object[] m_PrevSelection = Selection.objects;
+        readonly PivotMode m_PrevPivotMode = Tools.pivotMode;
+
+        public SceneViewHelpersTests()
+        {
+            Debug.unityLogger.logHandler = m_Logs;
+        }
+
+        public void Dispose()
+        {
+            Debug.unityLogger.logHandler = m_PrevLog;
+            Selection.objects = m_PrevSelection;
+            Tools.pivotMode = m_PrevPivotMode;
+            GUIUtility.ResetEditorScreenPointOffset();
+            GUI.tooltip = "";
+            GUIUtility.hotControl = 0;
+            for (int i = m_Created.Count - 1; i >= 0; i--)
+            {
+                var obj = m_Created[i];
+                if (obj != null)
+                    Object.DestroyImmediate(obj, true);
+            }
+            m_Created.Clear();
+        }
+
+        T Track<T>(T obj) where T : Object
+        {
+            m_Created.Add(obj);
+            return obj;
+        }
+
+        static void RunInGui(Event ev, Action body)
+        {
+            var prev = Event.current;
+            Event.current = ev;
+            GUIUtility.BeginGUI(1, 777123, 1);
+            try { body(); }
+            finally
+            {
+                GUIUtility.EndGUI(1);
+                Event.current = prev;
+            }
+        }
+
+        [Fact]
+        public void SceneViewCameraAndLifecycle_CreateRegisterAndDestroy()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            Assert.Null(SceneView.GetLastActiveSceneViewCamera());
+            Assert.Empty(SceneView.GetAllSceneCameras());
+
+            var sv1 = Track(ScriptableObject.CreateInstance<SceneView>());
+            var cam1 = sv1.camera;
+            Assert.NotNull(cam1);
+            Assert.Equal("SceneCamera", cam1.name);
+            Assert.Equal(HideFlags.HideAndDontSave, cam1.hideFlags);
+            Assert.Equal(HideFlags.HideAndDontSave, cam1.gameObject.hideFlags);
+            Assert.Equal(CameraType.SceneView, cam1.cameraType);
+            Assert.False(cam1.enabled);
+            Assert.Equal(60f, cam1.fieldOfView);
+            Assert.Equal(0.3f, cam1.nearClipPlane, 3);
+            Assert.Equal(1000f, cam1.farClipPlane, 3);
+            Assert.Equal(-1, cam1.cullingMask);
+
+            Assert.True(SceneView.sceneViews.Contains(sv1));
+            Assert.Same(sv1, SceneView.lastActiveSceneView);
+            Assert.Same(cam1, SceneView.GetLastActiveSceneViewCamera());
+            Assert.Contains(cam1, SceneView.GetAllSceneCameras());
+
+            var sv2 = Track(ScriptableObject.CreateInstance<SceneView>());
+            Assert.Same(sv1, SceneView.lastActiveSceneView);
+
+            Object.DestroyImmediate(sv1, true);
+            Assert.True(cam1 == null);
+            Assert.Same(sv2, SceneView.lastActiveSceneView);
+
+            Object.DestroyImmediate(sv2, true);
+            Assert.Null(SceneView.lastActiveSceneView);
+            Assert.Null(SceneView.GetLastActiveSceneViewCamera());
+            Assert.Empty(SceneView.GetAllSceneCameras());
+        }
+
+        [Fact]
+        public void SceneViewFilteringOutlineColorAndValidateCameraMode()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            Assert.Equal(new Color(1f, 0.4f, 0f, 0f), SceneView.selectedOutlineColor);
+
+            var sv = Track(ScriptableObject.CreateInstance<SceneView>());
+            Assert.False(sv.isUsingSceneFiltering);
+            sv.SetSceneViewFiltering(true);
+            Assert.True(sv.isUsingSceneFiltering);
+            sv.SetSceneViewFiltering(false);
+            Assert.False(sv.isUsingSceneFiltering);
+
+            var shaded = SceneView.GetBuiltinCameraMode(DrawCameraMode.Textured);
+            var wire = SceneView.GetBuiltinCameraMode(DrawCameraMode.Wireframe);
+            Assert.True(sv.IsCameraDrawModeEnabled(shaded));
+            Assert.True(sv.IsCameraDrawModeEnabled(wire));
+
+            int callsFirst = 0, callsSecond = 0;
+            Func<SceneView.CameraMode, bool> blockWire = m => { callsFirst++; return m.drawMode != DrawCameraMode.Wireframe; };
+            Func<SceneView.CameraMode, bool> allowAll = m => { callsSecond++; return true; };
+            sv.onValidateCameraMode += blockWire;
+            sv.onValidateCameraMode += allowAll;
+
+            Assert.True(sv.IsCameraDrawModeEnabled(shaded));
+            Assert.False(sv.IsCameraDrawModeEnabled(wire));
+            Assert.Equal(2, callsFirst);
+            Assert.Equal(1, callsSecond); // short-circuited on Wireframe
+
+            sv.onValidateCameraMode -= blockWire;
+            Assert.True(sv.IsCameraDrawModeEnabled(wire));
+            sv.onValidateCameraMode -= allowAll;
+        }
+
+        [Fact]
+        public void SceneViewFixNegativeSizeLookAtAndFrame()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var sv = Track(ScriptableObject.CreateInstance<SceneView>());
+
+            // Positive size unchanged
+            var rot = Quaternion.Euler(15f, 45f, 0f);
+            sv.pivot = new Vector3(1f, 2f, 3f);
+            sv.rotation = rot;
+            sv.size = 10f;
+            sv.FixNegativeSize();
+            Assert.Equal(new Vector3(1f, 2f, 3f), sv.pivot);
+            Assert.Equal(10f, sv.size);
+
+            // Negative size in perspective (60 deg)
+            sv.orthographic = false;
+            sv.size = -12f;
+            sv.FixNegativeSize();
+            Assert.Equal(12f, sv.size);
+            Assert.Equal(33.7846f, sv.pivot.x, 3);
+            Assert.Equal(-10.4233f, sv.pivot.y, 3);
+            Assert.Equal(35.7846f, sv.pivot.z, 3);
+
+            // Negative size with 90 deg FOV
+            sv.cameraSettings.fieldOfView = 90f;
+            sv.pivot = new Vector3(1f, 2f, 3f);
+            sv.size = -12f;
+            sv.FixNegativeSize();
+            Assert.Equal(12f, sv.size);
+            Assert.Equal(24.1822f, sv.pivot.x, 3);
+            Assert.Equal(-6.7846f, sv.pivot.y, 3);
+            Assert.Equal(26.1822f, sv.pivot.z, 3);
+            sv.cameraSettings.fieldOfView = 60f;
+
+            // LookAt instant vs animated
+            var rotB = Quaternion.Euler(35f, -60f, 0f);
+            sv.LookAt(new Vector3(10f, 20f, 30f), rotB, 18f, false, true);
+            Assert.Equal(new Vector3(10f, 20f, 30f), sv.pivot);
+            Assert.Equal(18f, sv.size);
+            Assert.False(sv.orthographic);
+
+            sv.LookAt(new Vector3(50f, 60f, 70f), rot, 40f, true, false);
+            Assert.Equal(new Vector3(10f, 20f, 30f), sv.pivot);
+            Assert.Equal(new Vector3(50f, 60f, 70f), sv.m_Position.target);
+            Assert.Equal(40f, sv.targetSize);
+            Assert.True(sv.m_Ortho.target);
+
+            // LookAtDirect
+            sv.LookAtDirect(new Vector3(8f, -2f, 4f), rot, 22f);
+            Assert.Equal(new Vector3(8f, -2f, 4f), sv.pivot);
+            Assert.Equal(22f, sv.size);
+
+            // Frame
+            Assert.True(sv.Frame(new Bounds(new Vector3(5f, 6f, 7f), new Vector3(4f, 6f, 8f)), true));
+            Assert.Equal(new Vector3(5f, 6f, 7f), sv.pivot);
+            Assert.Equal(Mathf.Sqrt(29f), sv.size, 4);
+
+            Assert.True(sv.Frame(new Bounds(new Vector3(1f, 2f, 3f), Vector3.zero), true));
+            Assert.Equal(10f, sv.size);
+
+            var beforePivot = sv.pivot;
+            var beforeSize = sv.size;
+            Assert.False(sv.Frame(new Bounds(Vector3.zero, new Vector3(float.PositiveInfinity, 1f, 1f)), true));
+            Assert.Equal(beforePivot, sv.pivot);
+            Assert.Equal(beforeSize, sv.size);
+        }
+
+        [Fact]
+        public void SceneViewMoveToViewAlignViewAndAddCursorRect()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var sv = Track(ScriptableObject.CreateInstance<SceneView>());
+            sv.LookAt(new Vector3(3f, 4f, 5f), Quaternion.identity, 10f, false, true);
+
+            var go1 = Track(new GameObject("Single"));
+            go1.transform.position = new Vector3(10f, 20f, 30f);
+            sv.MoveToView(go1.transform);
+            Assert.Equal(new Vector3(3f, 4f, 5f), go1.transform.position);
+            Assert.Throws<NullReferenceException>(() => sv.MoveToView(null));
+
+            var goA = Track(new GameObject("SelA"));
+            var goB = Track(new GameObject("SelB"));
+            Tools.pivotMode = PivotMode.Center;
+            goA.transform.position = new Vector3(2f, 0f, 0f);
+            goB.transform.position = new Vector3(10f, 0f, 0f);
+            Selection.objects = new Object[] { goB, goA };
+            sv.MoveToView();
+            Assert.Equal(new Vector3(-1f, 4f, 5f), goA.transform.position);
+            Assert.Equal(new Vector3(7f, 4f, 5f), goB.transform.position);
+
+            Tools.pivotMode = PivotMode.Pivot;
+            goA.transform.position = new Vector3(2f, 0f, 0f);
+            goB.transform.position = new Vector3(10f, 0f, 0f);
+            Selection.objects = new Object[] { goB, goA };
+            sv.MoveToView();
+            Assert.Equal(new Vector3(-5f, 4f, 5f), goA.transform.position);
+            Assert.Equal(new Vector3(3f, 4f, 5f), goB.transform.position);
+
+            // AlignViewToObject
+            var target = Track(new GameObject("Align"));
+            target.transform.position = new Vector3(2f, 3f, 4f);
+            target.transform.rotation = Quaternion.Euler(10f, 20f, 30f);
+            sv.LookAt(Vector3.zero, Quaternion.identity, 10f, false, true);
+            sv.AlignViewToObject(target.transform);
+            Assert.Equal(2f, sv.cameraTargetPosition.x, 3);
+            Assert.Equal(3f, sv.cameraTargetPosition.y, 3);
+            Assert.Equal(4f, sv.cameraTargetPosition.z, 3);
+            Assert.Throws<NullReferenceException>(() => sv.AlignViewToObject(null));
+
+            // AddCursorRect
+            Assert.Throws<NullReferenceException>(() => SceneView.AddCursorRect(new Rect(0, 0, 10, 10), MouseCursor.Link));
+            RunInGui(new Event { type = EventType.MouseDown }, () => SceneView.AddCursorRect(new Rect(0, 0, 10, 10), MouseCursor.Link));
+        }
+
+        [Fact]
+        public void EditorWindowPlayModeViewAndInspectorHelpers()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            PlayModeView.RepaintAll();
+
+            var w1 = EditorWindow.GetWindowDontShow<TestBackingScaleWindow>();
+            Track(w1);
+            Assert.NotNull(w1);
+            Assert.True(EditorWindow.HasOpenInstances<TestBackingScaleWindow>());
+            Assert.Same(w1, EditorWindow.GetWindowDontShow<TestBackingScaleWindow>());
+            Assert.Same(w1.rootVisualElement, w1.baseRootVisualElement);
+
+            w1.RepaintImmediately();
+            w1.OnResized();
+            w1.InvokeScaleChanged();
+            Assert.Equal(1, w1.ScaleCalls);
+            w1.DisableViewDataPersistence();
+            Assert.Equal("rootVisualContainer", w1.rootVisualElement.viewDataKey);
+            w1.ShowTooltip();
+            w1.Close();
+            Assert.False(EditorWindow.HasOpenInstances<TestBackingScaleWindow>());
+
+            var wm = Track(ScriptableObject.CreateInstance<TestModeWindow>());
+            wm.ShowWithMode(ShowMode.PopupMenu);
+            Assert.True(EditorWindow.HasOpenInstances<TestModeWindow>());
+            wm.Close();
+
+            var wm2 = Track(ScriptableObject.CreateInstance<TestModeWindow>());
+            wm2.ShowPopupWithMode(ShowMode.PopupMenu, false);
+            Assert.True(EditorWindow.HasOpenInstances<TestModeWindow>());
+            Assert.NotSame(wm2, EditorWindow.focusedWindow);
+            wm2.Close();
+
+            // InspectorWindow.isLocked & RefreshInspectors
+            Selection.objects = Array.Empty<Object>();
+            var emptyInsp = Track(ScriptableObject.CreateInstance<InspectorWindow>());
+            emptyInsp.isLocked = true;
+            Assert.False(emptyInsp.isLocked);
+            Object.DestroyImmediate(emptyInsp, true);
+
+            var selGo = Track(new GameObject("LockA"));
+            var otherGo = Track(new GameObject("LockB"));
+            Selection.activeGameObject = selGo;
+            var insp = Track(ScriptableObject.CreateInstance<InspectorWindow>());
+            Assert.False(insp.isLocked);
+            insp.isLocked = true;
+            Assert.True(insp.isLocked);
+            Selection.activeGameObject = otherGo;
+            var locked = new List<Object>();
+            ActiveEditorTracker.sharedTracker.GetObjectsLockedByThisTracker(locked);
+            Assert.Single(locked);
+            Assert.Same(selGo, locked[0]);
+            insp.isLocked = false;
+            Assert.False(insp.isLocked);
+            InspectorWindow.RefreshInspectors();
+        }
+
+        [Fact]
+        public void GuiStyleTooltipScreenOffsetAndLayoutControls()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+
+            // GUIStyle.SetMouseTooltip
+            GUI.tooltip = "";
+            GUIStyle.SetMouseTooltip("tip1", new Rect(0, 0, 10, 10));
+            Assert.Equal("tip1", GUI.tooltip);
+            GUIStyle.SetMouseTooltip("", new Rect(0, 0, 10, 10));
+            Assert.Equal("tip1", GUI.tooltip);
+            GUIStyle.SetMouseTooltip(null, new Rect(0, 0, 10, 10));
+            Assert.Equal("tip1", GUI.tooltip);
+
+            // GUIUtility.s_EditorScreenPointOffset
+            Assert.Equal(Vector2.zero, GUIUtility.s_EditorScreenPointOffset);
+            RunInGui(new Event { type = EventType.MouseDown }, () =>
+            {
+                var before = GUIUtility.GUIToScreenPoint(new Vector2(10f, 20f));
+                GUIUtility.s_EditorScreenPointOffset = new Vector2(15f, 25f);
+                Assert.Equal(new Vector2(15f, 25f), GUIUtility.s_EditorScreenPointOffset);
+                var after = GUIUtility.GUIToScreenPoint(new Vector2(10f, 20f));
+                Assert.Equal(new Vector2(15f, 25f), after - before);
+                Assert.Equal(new Vector2(10f, 20f), GUIUtility.ScreenToGUIPoint(after));
+            });
+            GUIUtility.ResetEditorScreenPointOffset();
+            Assert.Equal(Vector2.zero, GUIUtility.s_EditorScreenPointOffset);
+
+            // EditorGUI.IconButton
+            var rect = new Rect(10f, 10f, 80f, 20f);
+            var style = new GUIStyle { fixedWidth = 80f, fixedHeight = 20f };
+            int id = 4242;
+            var downHitEv = new Event { type = EventType.MouseDown, button = 0, mousePosition = rect.center };
+            RunInGui(downHitEv, () =>
+            {
+                Assert.True(EditorGUI.IconButton(id, rect, new GUIContent("G"), style));
+                Assert.Equal(id, GUIUtility.hotControl);
+                Assert.Equal(EventType.Used, downHitEv.type);
+            });
+            var upHitEv = new Event { type = EventType.MouseUp, button = 0, mousePosition = rect.center };
+            RunInGui(upHitEv, () =>
+            {
+                Assert.True(EditorGUI.IconButton(id, rect, new GUIContent("G"), style));
+                Assert.Equal(0, GUIUtility.hotControl);
+            });
+            var upNoDownEv = new Event { type = EventType.MouseUp, button = 0, mousePosition = rect.center };
+            RunInGui(upNoDownEv, () =>
+            {
+                Assert.False(EditorGUI.IconButton(id, rect, new GUIContent("G"), style));
+            });
+
+            // EditorGUILayout.PowerSlider, DelayedFloatField(SerializedProperty), and IconButton inside OnGUI
+            var data = Track(ScriptableObject.CreateInstance<TestFloatData>());
+            var so = new SerializedObject(data);
+            var prop = so.FindProperty("amount");
+            Assert.Throws<NullReferenceException>(() => EditorGUILayout.DelayedFloatField(prop));
+            Assert.Throws<ArgumentException>(() => EditorGUILayout.PowerSlider("P", 1f, 0f, 10f, 2f));
+
+            RunInGui(new Event { type = EventType.Layout }, () =>
+            {
+                EditorGUILayout.PowerSlider("Pow", 2.5f, 0f, 10f, 2f);
+                EditorGUILayout.PowerSlider(new GUIContent("PowC"), 4.25f, 0f, 10f, 3f);
+                EditorGUILayout.DelayedFloatField(prop);
+                EditorGUILayout.DelayedFloatField(prop, new GUIContent("Amt"));
+                EditorGUILayout.IconButton(9991, new GUIContent("L"), style, GUILayout.Width(80f), GUILayout.Height(20f));
+            });
+            RunInGui(new Event { type = EventType.MouseDown, button = 0, mousePosition = new Vector2(10f, 10f) }, () =>
+            {
+                Assert.Equal(2.5f, EditorGUILayout.PowerSlider("Pow", 2.5f, 0f, 10f, 2f));
+                Assert.Equal(4.25f, EditorGUILayout.PowerSlider(new GUIContent("PowC"), 4.25f, 0f, 10f, 3f));
+                EditorGUILayout.DelayedFloatField(prop);
+                Assert.True(EditorGUILayout.s_LastRect.height > 0f);
+                EditorGUILayout.DelayedFloatField(prop, new GUIContent("Amt"));
+                Assert.True(EditorGUILayout.s_LastRect.height > 0f);
+                Assert.Equal(3.25f, prop.floatValue);
+                EditorGUILayout.IconButton(9991, new GUIContent("L"), style, GUILayout.Width(80f), GUILayout.Height(20f));
+                Assert.True(EditorGUILayout.s_LastRect.width > 0f && EditorGUILayout.s_LastRect.height > 0f);
+            });
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseFamily_LogsStubsNotImplementedForAllNewMembers()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            var keys = new[]
+            {
+                "UnityEditor.SceneView.camera",
+                "UnityEditor.SceneView.selectedOutlineColor",
+                "UnityEditor.SceneView.isUsingSceneFiltering",
+                "UnityEditor.SceneView.SetSceneViewFiltering",
+                "UnityEditor.SceneView.onValidateCameraMode",
+                "UnityEditor.SceneView.IsCameraDrawModeEnabled",
+                "UnityEditor.SceneView.FixNegativeSize",
+                "UnityEditor.SceneView.LookAt",
+                "UnityEditor.SceneView.LookAtDirect",
+                "UnityEditor.SceneView.Frame",
+                "UnityEditor.SceneView.MoveToView",
+                "UnityEditor.SceneView.AlignViewToObject",
+                "UnityEditor.SceneView.AddCursorRect",
+                "UnityEditor.SceneView.OnDisable",
+                "UnityEditor.SceneView.OnDestroy",
+                "UnityEditor.SceneView.GetLastActiveSceneViewCamera",
+                "UnityEditor.PlayModeView.RepaintAll",
+                "UnityEditor.EditorWindow.baseRootVisualElement",
+                "UnityEditor.EditorWindow.GetWindowDontShow",
+                "UnityEditor.EditorWindow.ShowWithMode",
+                "UnityEditor.EditorWindow.ShowPopupWithMode",
+                "UnityEditor.EditorWindow.ShowTooltip",
+                "UnityEditor.EditorWindow.DisableViewDataPersistence",
+                "UnityEditor.EditorWindow.OnResized",
+                "UnityEditor.EditorWindow.OnBackingScaleFactorChanged",
+                "UnityEditor.EditorWindow.RepaintImmediately",
+                "UnityEditor.InspectorWindow.isLocked",
+                "UnityEditor.InspectorWindow.RefreshInspectors",
+                "UnityEditor.ActiveEditorTracker.isLocked",
+                "UnityEditor.ActiveEditorTracker.GetObjectsLockedByThisTracker",
+                "UnityEngine.GUIStyle.SetMouseTooltip",
+                "UnityEngine.GUIUtility.s_EditorScreenPointOffset",
+                "UnityEditor.EditorGUILayout.PowerSlider",
+                "UnityEditor.EditorGUI.IconButton",
+                "UnityEditor.EditorGUILayout.IconButton",
+                "UnityEditor.EditorGUILayout.DelayedFloatField",
+            };
+            foreach (var k in keys) Stubs.Forget(k);
+            m_Logs.Messages.Clear();
+
+            var sv = Track(ScriptableObject.CreateInstance<SceneView>());
+            Assert.Null(sv.camera);
+            Assert.Equal(default, SceneView.selectedOutlineColor);
+            Assert.False(sv.isUsingSceneFiltering);
+            sv.SetSceneViewFiltering(true);
+            Func<SceneView.CameraMode, bool> fn = _ => true;
+            sv.onValidateCameraMode += fn;
+            sv.onValidateCameraMode -= fn;
+            Assert.False(sv.IsCameraDrawModeEnabled(default));
+            sv.FixNegativeSize();
+            sv.LookAt(Vector3.zero);
+            sv.LookAtDirect(Vector3.zero, Quaternion.identity);
+            Assert.False(sv.Frame(new Bounds()));
+            sv.MoveToView();
+            sv.AlignViewToObject(null);
+            SceneView.AddCursorRect(Rect.zero, MouseCursor.Arrow);
+            sv.OnDisable();
+            sv.OnDestroy();
+            Assert.Null(SceneView.GetLastActiveSceneViewCamera());
+
+            PlayModeView.RepaintAll();
+
+            var w = Track(ScriptableObject.CreateInstance<TestBackingScaleWindow>());
+            Assert.Null(w.baseRootVisualElement);
+            Assert.Null(EditorWindow.GetWindowDontShow<TestBackingScaleWindow>());
+            w.ShowWithMode(ShowMode.PopupMenu);
+            w.ShowPopupWithMode(ShowMode.PopupMenu, false);
+            w.ShowTooltip();
+            w.DisableViewDataPersistence();
+            w.OnResized();
+            w.InvokeScaleChanged();
+            w.RepaintImmediately();
+
+            var insp = Track(ScriptableObject.CreateInstance<InspectorWindow>());
+            Assert.False(insp.isLocked);
+            InspectorWindow.RefreshInspectors();
+            var tracker = new ActiveEditorTracker();
+            Assert.False(tracker.isLocked);
+            tracker.GetObjectsLockedByThisTracker(new List<Object>());
+
+            GUIStyle.SetMouseTooltip("x", Rect.zero);
+            Assert.Equal(Vector2.zero, GUIUtility.s_EditorScreenPointOffset);
+            Assert.Equal(0f, EditorGUILayout.PowerSlider("P", 1f, 0f, 10f, 2f));
+            Assert.False(EditorGUI.IconButton(1, Rect.zero, GUIContent.none, GUIStyle.none));
+            Assert.False(EditorGUILayout.IconButton(1, GUIContent.none, GUIStyle.none));
+            EditorGUILayout.DelayedFloatField((SerializedProperty)null);
+
+            foreach (var k in keys)
+                Assert.Contains(m_Logs.Messages, m => m.Contains(k, StringComparison.Ordinal));
+        }
+    }
+}
