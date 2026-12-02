@@ -123,6 +123,21 @@ namespace UnityEditor
     {
         static readonly List<InspectorWindow> m_AllInspectors = new List<InspectorWindow>();
 
+        internal static void ClearDomainState() => m_AllInspectors.Clear();
+
+        static void PruneDestroyedInspectors()
+        {
+            int write = 0;
+            for (int i = 0; i < m_AllInspectors.Count; i++)
+            {
+                var inspector = m_AllInspectors[i];
+                if (inspector != null)
+                    m_AllInspectors[write++] = inspector;
+            }
+            if (write < m_AllInspectors.Count)
+                m_AllInspectors.RemoveRange(write, m_AllInspectors.Count - write);
+        }
+
         public bool isVisible
         {
             [Unbound.ImplementedIn("6000.0")]
@@ -205,6 +220,7 @@ namespace UnityEditor
                 m_Tracker.inspectorMode = m_InspectorMode;
                 return;
             }
+            PruneDestroyedInspectors();
             bool sharedInUse = false;
             for (int i = 0; i < m_AllInspectors.Count; i++)
             {
@@ -228,6 +244,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.InspectorWindow.AddInspectorWindow");
                 return default;
             }
+            PruneDestroyedInspectors();
             if (m_AllInspectors.Contains(window))
                 return false;
             m_AllInspectors.Add(window);
@@ -253,6 +270,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.InspectorWindow.GetInspectors");
                 return new List<InspectorWindow>();
             }
+            PruneDestroyedInspectors();
             return m_AllInspectors;
         }
 
@@ -264,6 +282,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.InspectorWindow.GetAllInspectorWindows");
                 return Array.Empty<InspectorWindow>();
             }
+            PruneDestroyedInspectors();
             return m_AllInspectors.ToArray();
         }
 

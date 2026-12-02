@@ -1565,6 +1565,7 @@ namespace Unbound.Runtime
             Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
             if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
             DestroyPlayModeObjects();
+            ActiveEditorTracker.OnExitPlayMode();
             EndLeavingPlayMode();
             s_VirtualPlayerEditScenes = null;
             s_VirtualPlayerRestoreProblem = null;

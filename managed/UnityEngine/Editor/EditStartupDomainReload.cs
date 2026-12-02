@@ -280,6 +280,8 @@ namespace UnityEditor
             Undo.ClearForDomainReload();
             Selection.EvictDomainObjects(oldContext);
             EditorWindow.ClearDomainState(oldContext);
+            InspectorWindow.ClearDomainState();
+            ActiveEditorTracker.ClearDomainState();
             SceneView.ClearDomainState();
             UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
             UnityEditor.EditorTools.EditorToolManager.ClearDomainState(oldContext);
