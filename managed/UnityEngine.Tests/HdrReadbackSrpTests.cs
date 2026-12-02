@@ -186,6 +186,7 @@ namespace UnityEditor { public sealed class UserSpoofedNsWindow : EditorWindow {
                 var openDictField = typeof(GraphicsToolLifetimeAnalytic).GetField("s_WindowOpenedMetadata", BindingFlags.Static | BindingFlags.NonPublic);
                 var openDict = (System.Collections.IDictionary)openDictField.GetValue(null);
                 EditorWindow internalWin = null;
+                EditorWindow postOpenInternalWin = null;
                 EditorWindow selfWin = null;
                 EditorWindow userWin = null;
                 EditorWindow userNsWin = null;
@@ -215,11 +216,17 @@ namespace UnityEditor { public sealed class UserSpoofedNsWindow : EditorWindow {
                     Assert.DoesNotContain("UserGlobalTitle", firstEntry.openEditorWindows);
                     Assert.DoesNotContain("UserSpoofedNsTitle", firstEntry.openEditorWindows);
 
-                    // Analytic ctor also unions GatherCurrentlyOpenWindowNames without duplicates.
+                    // Analytic ctor unions GatherCurrentlyOpenWindowNames (including post-open built-in
+                    // windows) without duplicating already-recorded window titles.
+                    postOpenInternalWin = ScriptableObject.CreateInstance<InspectorWindow>();
+                    postOpenInternalWin.titleContent = new GUIContent("BuiltinSecondInspectorTitle");
                     var filteredAnalytic = new GraphicsToolLifetimeAnalytic.Analytic(firstEntry);
                     Assert.True(filteredAnalytic.TryGatherData(out var filteredData, out _));
                     string filteredJson = JsonUtility.ToJson(filteredData);
-                    Assert.Contains("\"BuiltinInspectorTitle\"", filteredJson);
+                    int firstIdx = filteredJson.IndexOf("\"BuiltinInspectorTitle\"", StringComparison.Ordinal);
+                    Assert.True(firstIdx >= 0);
+                    Assert.Equal(firstIdx, filteredJson.LastIndexOf("\"BuiltinInspectorTitle\"", StringComparison.Ordinal));
+                    Assert.Contains("\"BuiltinSecondInspectorTitle\"", filteredJson);
                     Assert.DoesNotContain("\"SelfEditorWindowTitle\"", filteredJson);
                     Assert.DoesNotContain("\"UserGlobalTitle\"", filteredJson);
                     Assert.DoesNotContain("\"UserSpoofedNsTitle\"", filteredJson);
@@ -246,6 +253,7 @@ namespace UnityEditor { public sealed class UserSpoofedNsWindow : EditorWindow {
                 finally
                 {
                     if (internalWin != null) Object.DestroyImmediate(internalWin);
+                    if (postOpenInternalWin != null) Object.DestroyImmediate(postOpenInternalWin);
                     if (selfWin != null) Object.DestroyImmediate(selfWin);
                     if (userWin != null) Object.DestroyImmediate(userWin);
                     if (userNsWin != null) Object.DestroyImmediate(userNsWin);
@@ -276,7 +284,7 @@ namespace UnityEditor { public sealed class UserSpoofedNsWindow : EditorWindow {
                     Assert.True(aw.GetAwaiter().IsCompleted);
                     Assert.Throws<OperationCanceledException>(() => aw.GetAwaiter().GetResult());
 
-                    // A second SetResult after completion preserves the first result (fails without atomic guard).
+                    // A second SetResult after completion preserves the first result.
                     var awFirstWins = new Awaitable<int>();
                     awFirstWins.SetResult(42);
                     awFirstWins.SetResult(99);

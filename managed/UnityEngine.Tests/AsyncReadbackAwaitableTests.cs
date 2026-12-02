@@ -189,6 +189,55 @@ namespace UnityEngine.Tests
             AssertConsumed(awaited);
         }
 
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            public readonly List<string> Entries = new List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Error || logType == LogType.Assert || logType == LogType.Exception)
+                    Entries.Add(args == null || args.Length == 0 ? format : string.Format(format, args));
+            }
+            public void LogException(Exception exception, Object context) =>
+                Entries.Add(exception?.ToString() ?? "");
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        [InlineData(2)]
+        [InlineData(3)]
+        [InlineData(4)]
+        [InlineData(5)]
+        [InlineData(6)]
+        [InlineData(7)]
+        [InlineData(8)]
+        [InlineData(9)]
+        public void CancelBeforeCompletionCompletesSilentlyAndThrowsOperationCanceled(int overload)
+        {
+            using var compute = new ComputeBuffer(4, 4);
+            using var graphics = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, 4);
+            var texture = new Texture2D(2, 1, TextureFormat.RGBA32, false)
+                { m_NativeHandle = 1, m_PixelsDirty = false };
+            var handler = new CapturingLogHandler();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = handler;
+            try
+            {
+                var awaited = overload < 4 ? BufferAsync(compute, graphics, overload) : TextureAsync(texture, overload);
+                Assert.False(awaited.GetAwaiter().IsCompleted);
+                awaited.Cancel();
+                NextFrame();
+                NextFrame();
+                Assert.Empty(handler.Entries);
+                Assert.True(awaited.GetAwaiter().IsCompleted);
+                Assert.Throws<OperationCanceledException>(() => awaited.GetAwaiter().GetResult());
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+        }
+
         static void AssertConsumed(Awaitable<AsyncGPUReadbackRequest> awaited) =>
             Assert.Equal("Object reference not set to an instance of an object",
                 Assert.Throws<NullReferenceException>(() => awaited.GetAwaiter().GetResult()).Message);
