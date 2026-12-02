@@ -159,7 +159,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void TileEditorOnEnableBindsAllPropertiesAndOnInspectorGuiTriggersSpriteEditorButton()
+        public void TileEditorOnEnableBindsAllPropertiesAndOnInspectorGuiRespectsLockTransformAndSetDirty()
         {
             using var release = TestRelease.Pin("6000.0.71f1");
 
@@ -168,17 +168,13 @@ namespace UnityEngine.Tests
             tile.sprite = spr;
             tile.color = Color.white;
             tile.flags = TileFlags.LockTransform;
+            tile.transform = Matrix4x4.TRS(
+                new Vector3(1.23456f, 2.34567f, 3.45678f),
+                Quaternion.identity,
+                new Vector3(2.12345f, 1.56789f, 0.54321f));
             var ed = (TileEditor)Editor.CreateEditor(tile);
 
-            var prevSel = Selection.activeObject;
-            int showCalls = 0;
-            Object shownObj = null;
-            SpriteUtilityWindow.SetShowSpriteEditorWindowWithObject(obj =>
-            {
-                showCalls++;
-                shownObj = obj;
-                return true;
-            });
+            bool prevWide = EditorGUIUtility.wideMode;
             try
             {
                 var bf = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -209,13 +205,132 @@ namespace UnityEngine.Tests
                 tile.sprite = null;
                 Assert.Null(ed.RenderStaticPreview("", null, 32, 32));
                 Assert.Null(GameObject.Find("Preview"));
-                Assert.Equal(0, showCalls);
-                Assert.Null(shownObj);
+
+                // Exercise TileEditor.OnInspectorGUI() directly (with null sprite so headless tests
+                // do not require native editor checker textures; non-null sprite preview + "Sprite
+                // Editor" button click are verified against Unity 6000.0.71f1 in tests/projects/tileeditor).
+                var area = new Rect(0, 0, 320, 320);
+                EditorGUIUtility.wideMode = true;
+                var darkPopupField = typeof(EditorStyles).GetField("s_DarkPopup", BindingFlags.Static | BindingFlags.NonPublic);
+                var lightPopupField = typeof(EditorStyles).GetField("s_LightPopup", BindingFlags.Static | BindingFlags.NonPublic);
+                var savedDarkPopup = darkPopupField?.GetValue(null);
+                var savedLightPopup = lightPopupField?.GetValue(null);
+                var fakePopup = new GUIStyle { name = "MiniPopup", fixedHeight = 18 };
+                darkPopupField?.SetValue(null, fakePopup);
+                lightPopupField?.SetValue(null, fakePopup);
+                void WithBtnHeight(Action inner)
+                {
+                    float prevBtnH = GUI.skin.button.fixedHeight;
+                    float prevBtnW = GUI.skin.button.fixedWidth;
+                    GUI.skin.button.fixedHeight = 20f;
+                    GUI.skin.button.fixedWidth = 100f;
+                    try { inner(); }
+                    finally
+                    {
+                        GUI.skin.button.fixedHeight = prevBtnH;
+                        GUI.skin.button.fixedWidth = prevBtnW;
+                    }
+                }
+                try
+                {
+                    Rect inspRect = default;
+                    Rect lastScaleRect = default;
+                    GuiPass(new Event { type = EventType.Layout }, () => WithBtnHeight(() =>
+                    {
+                        GUILayout.BeginArea(area);
+                        inspRect = EditorGUILayout.BeginVertical();
+                        ed.OnInspectorGUI();
+                        lastScaleRect = GUILayoutUtility.GetLastRect();
+                        EditorGUILayout.EndVertical();
+                        GUILayout.EndArea();
+                    }), instanceId: 731);
+                    GuiPass(new Event { type = EventType.Repaint }, () => WithBtnHeight(() =>
+                    {
+                        GUILayout.BeginArea(area);
+                        inspRect = EditorGUILayout.BeginVertical();
+                        ed.OnInspectorGUI();
+                        lastScaleRect = GUILayoutUtility.GetLastRect();
+                        EditorGUILayout.EndVertical();
+                        GUILayout.EndArea();
+                    }), instanceId: 731);
+                    Assert.True(inspRect.height > 80f, $"inspRect={inspRect}");
+                    Assert.True(lastScaleRect.height > 0f, $"lastScaleRect={lastScaleRect}");
+
+                    // 1. With LockTransform OFF (LockColor), TransformMatrixOnGUI sits inside a
+                    //    DisabledGroupScope: editing Scale.x must NOT change tile.transform or dirty tile.
+                    float xFieldX = EditorGUIUtility.labelWidth + 25f;
+                    float scaleRowY = lastScaleRect.y + lastScaleRect.height * 0.5f;
+
+                    tile.flags = TileFlags.LockColor;
+                    EditorUtility.ClearDirty(tile);
+                    GUIUtility.keyboardControl = 0;
+                    GUIUtility.hotControl = 0;
+                    EditorGUI.s_RecycledEditor.EndEditing();
+                    var beforeLocked = tile.transform;
+                    foreach (var ev in new[]
+                    {
+                        new Event { type = EventType.Layout },
+                        new Event { type = EventType.Repaint },
+                        new Event { type = EventType.MouseDown, mousePosition = new Vector2(xFieldX, scaleRowY), button = 0, clickCount = 1 },
+                        new Event { type = EventType.MouseUp, mousePosition = new Vector2(xFieldX, scaleRowY), button = 0, clickCount = 1 },
+                        new Event { type = EventType.KeyDown, character = '9' },
+                        Event.KeyboardEvent("return"),
+                    })
+                    {
+                        GuiPass(ev, () => WithBtnHeight(() =>
+                        {
+                            GUILayout.BeginArea(area);
+                            EditorGUILayout.BeginVertical();
+                            ed.OnInspectorGUI();
+                            EditorGUILayout.EndVertical();
+                            GUILayout.EndArea();
+                        }), instanceId: 731);
+                    }
+                    Assert.Equal(beforeLocked, tile.transform);
+                    Assert.False(EditorUtility.IsDirty(tile));
+
+                    // 2. With LockTransform ON, editing Scale.x at the exact same coordinates updates
+                    //    tile.transform (with 3-decimal rounding) and marks tile dirty via SetDirty(tile).
+                    tile.flags = TileFlags.LockTransform;
+                    EditorUtility.ClearDirty(tile);
+                    GUIUtility.keyboardControl = 0;
+                    GUIUtility.hotControl = 0;
+                    EditorGUI.s_RecycledEditor.EndEditing();
+                    foreach (var ev in new[]
+                    {
+                        new Event { type = EventType.Layout },
+                        new Event { type = EventType.Repaint },
+                        new Event { type = EventType.MouseDown, mousePosition = new Vector2(xFieldX, scaleRowY), button = 0, clickCount = 1 },
+                        new Event { type = EventType.MouseUp, mousePosition = new Vector2(xFieldX, scaleRowY), button = 0, clickCount = 1 },
+                        new Event { type = EventType.KeyDown, character = '9' },
+                        Event.KeyboardEvent("return"),
+                    })
+                    {
+                        GuiPass(ev, () => WithBtnHeight(() =>
+                        {
+                            GUILayout.BeginArea(area);
+                            EditorGUILayout.BeginVertical();
+                            ed.OnInspectorGUI();
+                            EditorGUILayout.EndVertical();
+                            GUILayout.EndArea();
+                        }), instanceId: 731);
+                    }
+                    Assert.Equal(9f, tile.transform.lossyScale.x, 6);
+                    Assert.Equal(2.346f, tile.transform.GetColumn(3).y, 6);
+                    Assert.True(EditorUtility.IsDirty(tile));
+                }
+                finally
+                {
+                    darkPopupField?.SetValue(null, savedDarkPopup);
+                    lightPopupField?.SetValue(null, savedLightPopup);
+                    GUIUtility.keyboardControl = 0;
+                    GUIUtility.hotControl = 0;
+                    EditorGUI.s_RecycledEditor.EndEditing();
+                }
             }
             finally
             {
-                SpriteUtilityWindow.SetShowSpriteEditorWindowWithObject(null);
-                Selection.activeObject = prevSel;
+                EditorGUIUtility.wideMode = prevWide;
                 Object.DestroyImmediate(ed);
                 Object.DestroyImmediate(tile);
                 Object.DestroyImmediate(spr);
@@ -305,32 +420,17 @@ namespace UnityEngine.Tests
             }), instanceId: 733);
             Assert.Equal(Matrix4x4.identity, resetOut);
 
-            // Valid TRS edit via keyboard on Offset.x updates TRS with 3-decimal rounding, while
-            // editing Scale.x to 0 rejects the change and preserves the previous matrix.
+            // Valid TRS edit via keyboard on Offset.x updates TRS with 3-decimal rounding on every
+            // component, editing Scale.x to '3' updates scale (confirming the click focuses Scale.x),
+            // and editing Scale.x to '0' at the same coordinates rejects the change.
             GUIUtility.keyboardControl = 0;
             GUIUtility.hotControl = 0;
             EditorGUI.s_RecycledEditor.EndEditing();
             var editMat = Matrix4x4.TRS(
-                new Vector3(1.23456f, 2.0f, 3.0f),
+                new Vector3(1.23456f, 2.34567f, 3.45678f),
                 Quaternion.identity,
-                new Vector3(2.0f, 1.5f, 0.5f));
+                new Vector3(2.12345f, 1.56789f, 0.54321f));
             Rect editBox = default;
-            GuiPass(new Event { type = EventType.Layout }, () =>
-            {
-                GUILayout.BeginArea(area);
-                editBox = EditorGUILayout.BeginVertical();
-                TileEditor.TransformMatrixOnGUI(editMat);
-                EditorGUILayout.EndVertical();
-                GUILayout.EndArea();
-            }, instanceId: 734);
-            GuiPass(new Event { type = EventType.Repaint }, () =>
-            {
-                GUILayout.BeginArea(area);
-                editBox = EditorGUILayout.BeginVertical();
-                TileEditor.TransformMatrixOnGUI(editMat);
-                EditorGUILayout.EndVertical();
-                GUILayout.EndArea();
-            }, instanceId: 734);
 
             // First Vector3Field (Offset) is at the top of editBox; third (Scale) is near the bottom.
             // With wideMode = true, label + X/Y/Z share a single 18px row per Vector3Field.
@@ -338,11 +438,13 @@ namespace UnityEngine.Tests
             EditorGUIUtility.wideMode = true;
             try
             {
+                Rect scaleRect = default;
                 GuiPass(new Event { type = EventType.Layout }, () =>
                 {
                     GUILayout.BeginArea(area);
                     editBox = EditorGUILayout.BeginVertical();
                     TileEditor.TransformMatrixOnGUI(editMat);
+                    scaleRect = GUILayoutUtility.GetLastRect();
                     EditorGUILayout.EndVertical();
                     GUILayout.EndArea();
                 }, instanceId: 734);
@@ -351,13 +453,14 @@ namespace UnityEngine.Tests
                     GUILayout.BeginArea(area);
                     editBox = EditorGUILayout.BeginVertical();
                     TileEditor.TransformMatrixOnGUI(editMat);
+                    scaleRect = GUILayoutUtility.GetLastRect();
                     EditorGUILayout.EndVertical();
                     GUILayout.EndArea();
                 }, instanceId: 734);
 
                 float xFieldX = EditorGUIUtility.labelWidth + 25f;
                 float offsetRowY = editBox.y + 9f;
-                float scaleRowY = editBox.yMax - 9f;
+                float scaleRowY = scaleRect.y + scaleRect.height * 0.5f;
                 Matrix4x4 edited = editMat;
                 foreach (var ev in new[]
                 {
@@ -376,15 +479,48 @@ namespace UnityEngine.Tests
                         GUILayout.EndArea();
                     }, instanceId: 734);
                 }
-                Assert.Equal(7f, edited.GetColumn(3).x, 3);
-                Assert.Equal(2f, edited.GetColumn(3).y, 3);
-                Assert.Equal(3f, edited.GetColumn(3).z, 3);
+                Assert.Equal(7f, edited.GetColumn(3).x, 6);
+                Assert.Equal(2.346f, edited.GetColumn(3).y, 6);
+                Assert.Equal(3.457f, edited.GetColumn(3).z, 6);
+                Assert.Equal(2.123f, edited.lossyScale.x, 6);
+                Assert.Equal(1.568f, edited.lossyScale.y, 6);
+                Assert.Equal(0.543f, edited.lossyScale.z, 6);
 
-                // Now edit Scale X to '0' -> TransformMatrixOnGUI must reject zero scale and keep 'edited'.
+                // Confirm (xFieldX, scaleRowY) actually focuses Scale X by editing it to '3'.
                 GUIUtility.keyboardControl = 0;
                 GUIUtility.hotControl = 0;
                 EditorGUI.s_RecycledEditor.EndEditing();
-                Matrix4x4 zeroScaleAttempt = edited;
+                Matrix4x4 scaleEdited = edited;
+                int scaleFocusId = 0;
+                foreach (var ev in new[]
+                {
+                    new Event { type = EventType.MouseDown, mousePosition = new Vector2(xFieldX, scaleRowY), button = 0, clickCount = 1 },
+                    new Event { type = EventType.MouseUp, mousePosition = new Vector2(xFieldX, scaleRowY), button = 0, clickCount = 1 },
+                    new Event { type = EventType.KeyDown, character = '3' },
+                    Event.KeyboardEvent("return"),
+                })
+                {
+                    var origType = ev.type;
+                    GuiPass(ev, () =>
+                    {
+                        GUILayout.BeginArea(area);
+                        EditorGUILayout.BeginVertical();
+                        scaleEdited = TileEditor.TransformMatrixOnGUI(scaleEdited);
+                        EditorGUILayout.EndVertical();
+                        GUILayout.EndArea();
+                    }, instanceId: 734);
+                    if (origType == EventType.MouseDown)
+                        scaleFocusId = GUIUtility.keyboardControl;
+                }
+                Assert.NotEqual(0, scaleFocusId);
+                Assert.Equal(3f, scaleEdited.lossyScale.x, 6);
+
+                // Now edit Scale X at the same coordinates to '0' -> must reject zero scale and keep 'scaleEdited'.
+                GUIUtility.keyboardControl = 0;
+                GUIUtility.hotControl = 0;
+                EditorGUI.s_RecycledEditor.EndEditing();
+                Matrix4x4 zeroScaleAttempt = scaleEdited;
+                int zeroFocusId = 0;
                 foreach (var ev in new[]
                 {
                     new Event { type = EventType.MouseDown, mousePosition = new Vector2(xFieldX, scaleRowY), button = 0, clickCount = 1 },
@@ -393,6 +529,7 @@ namespace UnityEngine.Tests
                     Event.KeyboardEvent("return"),
                 })
                 {
+                    var origType = ev.type;
                     GuiPass(ev, () =>
                     {
                         GUILayout.BeginArea(area);
@@ -401,8 +538,11 @@ namespace UnityEngine.Tests
                         EditorGUILayout.EndVertical();
                         GUILayout.EndArea();
                     }, instanceId: 734);
+                    if (origType == EventType.MouseDown)
+                        zeroFocusId = GUIUtility.keyboardControl;
                 }
-                Assert.Equal(edited, zeroScaleAttempt);
+                Assert.Equal(scaleFocusId, zeroFocusId);
+                Assert.Equal(scaleEdited, zeroScaleAttempt);
             }
             finally
             {
@@ -429,17 +569,32 @@ namespace UnityEngine.Tests
 
             var tile = ScriptableObject.CreateInstance<Tile>();
             var custom = ScriptableObject.CreateInstance<TestCustomTile>();
-            Editor edBase = null, edTile = null;
+            Editor edFallbackBase = null, edFallbackTile = null, edBase = null, edTile = null;
             try
             {
-                edBase = Editor.CreateEditor(custom);
-                Assert.NotNull(edBase);
+                // On unmeasured releases, custom editor lookup skips TileBaseEditor/TileEditor
+                // so Editor.CreateEditor falls back to GenericInspector (matching pre-change behavior).
+                Assert.Null(CustomEditorAttributes.FindCustomEditorTypeByType(typeof(Tile), false));
+                Assert.Null(CustomEditorAttributes.FindCustomEditorTypeByType(typeof(Tile), true));
+                Assert.Null(CustomEditorAttributes.FindCustomEditorTypeByType(typeof(TestCustomTile), false));
+                Assert.Null(CustomEditorAttributes.FindCustomEditorTypeByType(typeof(TestCustomTile), true));
+
+                edFallbackBase = Editor.CreateEditor(custom);
+                edFallbackTile = Editor.CreateEditor(tile);
+                Assert.Equal("UnityEditor.GenericInspector", edFallbackBase.GetType().FullName);
+                Assert.Equal("UnityEditor.GenericInspector", edFallbackTile.GetType().FullName);
+                Assert.Equal(baseCtorBefore, StubHits("UnityEditor.TileBaseEditor.ctor"));
+                Assert.Equal(tileCtorBefore, StubHits("UnityEditor.TileEditor.ctor"));
+
+                // Direct / explicit construction still emits Stubs.NotImplemented on every member.
+                edBase = Editor.CreateEditor(custom, typeof(TileBaseEditor));
+                Assert.IsType<TileBaseEditor>(edBase);
                 Assert.Null(edBase.RenderStaticPreview("", null, 32, 32));
                 Assert.False(custom.Called);
                 Assert.Null(GameObject.Find("Preview"));
 
-                edTile = Editor.CreateEditor(tile);
-                Assert.NotNull(edTile);
+                edTile = Editor.CreateEditor(tile, typeof(TileEditor));
+                Assert.IsType<TileEditor>(edTile);
                 edTile.OnInspectorGUI();
                 Assert.Null(edTile.RenderStaticPreview("", null, 32, 32));
                 TileEditor.DoTilePreview(null, Color.white, Matrix4x4.identity);
@@ -456,6 +611,8 @@ namespace UnityEngine.Tests
             }
             finally
             {
+                if (edFallbackBase != null) Object.DestroyImmediate(edFallbackBase);
+                if (edFallbackTile != null) Object.DestroyImmediate(edFallbackTile);
                 if (edBase != null) Object.DestroyImmediate(edBase);
                 if (edTile != null) Object.DestroyImmediate(edTile);
                 Object.DestroyImmediate(tile);
