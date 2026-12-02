@@ -1063,9 +1063,18 @@ fn encode_bc1(block: &Block, bc3: bool) -> [u8; 8] {
     }
     let ordered = |a: u16, b: u16| if a < b { (b, a) } else { (a, b) };
     let (mut p0, mut p1) = ordered(rgb565(c0), rgb565(c1));
+    if p0 == p1 {
+        // Endpoints that collapse to one RGB565 value encode the truncated block mean with the
+        // solid-colour table instead of dividing by a zero axis length in fit_indices (measured on
+        // Unity 6000.0.71f1, tests/projects/texturecompression tex.WideNormal mip 5).
+        return encode_solid(dc.map(|v| truncate(v).clamp(0, 255) as u8), bc3);
+    }
     let mut bits = fit_indices(&texels, p0, p1);
     let (r0, r1) = refine(&texels, bits, dc);
     (p0, p1) = ordered(r0, r1);
+    if p0 == p1 {
+        return encode_solid(dc.map(|v| truncate(v).clamp(0, 255) as u8), bc3);
+    }
     bits = fix_indices(fit_indices(&texels, p0, p1));
     let mut out = [0u8; 8];
     out[..2].copy_from_slice(&p0.to_le_bytes());
@@ -1436,4 +1445,94 @@ fn channel_fit_ties_keep_two_values_or_choose_six_steps() {
             expected
         );
     }
+}
+
+#[test]
+fn collapsed_bc1_endpoints_encode_truncated_mean_via_solid_table() {
+    // Unity 6000.0.71f1: blocks whose projected endpoints collapse to one RGB565 value encode
+    // their truncated block mean with encode_solid (tests/projects/texturecompression
+    // tex.WideNormal mip 5 and 4x4 controls).
+    let a = [152u8, 154, 154, 124];
+    let b = [150u8, 152, 153, 128];
+    let pair: Vec<u8> = [a, b].into_iter().cycle().take(16).flatten().collect();
+    let expected_mean_151_153_153 = [0xd2, 0xac, 0xd3, 0x8c, 0xff, 0xff, 0xff, 0xff];
+    assert_eq!(
+        compress_level(BlockFormat::Bc1, &pair, 4, 4),
+        expected_mean_151_153_153
+    );
+    let bc3_pair = compress_level(BlockFormat::Bc3, &pair, 4, 4);
+    assert_eq!(&bc3_pair[8..], &expected_mean_151_153_153);
+
+    // 15x A + 1x B has mean [151.875, 153.875, 153.9375] -> truncated [151, 153, 153], not rounded.
+    let skew_a: Vec<u8> = std::iter::repeat_n(a, 15)
+        .chain(std::iter::once(b))
+        .flatten()
+        .collect();
+    assert_eq!(
+        compress_level(BlockFormat::Bc1, &skew_a, 4, 4),
+        expected_mean_151_153_153
+    );
+    // 15x B + 1x A has mean [150.125, 152.125, 153.0625] -> truncated [150, 152, 153].
+    let skew_b: Vec<u8> = std::iter::repeat_n(b, 15)
+        .chain(std::iter::once(a))
+        .flatten()
+        .collect();
+    assert_eq!(
+        compress_level(BlockFormat::Bc1, &skew_b, 4, 4),
+        [0xb2, 0x9c, 0xd3, 0x94, 0xff, 0xff, 0xff, 0xff]
+    );
+
+    // Three-colour mode still wins for BC1 (not BC3) when its error is smaller (mean [36, 0, 0]).
+    let three_color: Vec<u8> = [[35u8, 0, 0, 255], [37, 0, 0, 255]]
+        .into_iter()
+        .cycle()
+        .take(16)
+        .flatten()
+        .collect();
+    assert_eq!(
+        compress_level(BlockFormat::Bc1, &three_color, 4, 4),
+        [0x00, 0x18, 0x00, 0x30, 0xaa, 0xaa, 0xaa, 0xaa]
+    );
+    assert_eq!(
+        &compress_level(BlockFormat::Bc3, &three_color, 4, 4)[8..],
+        &[0x00, 0x28, 0x00, 0x20, 0xff, 0xff, 0xff, 0xff]
+    );
+}
+
+#[test]
+fn runtime_dxt5_constant_rgb_with_varying_alpha_matches_fast_and_high_modes() {
+    // Unity 6000.0.71f1: tests/projects/texturecompression compress.flat.rgba.{fast,high}.
+    let mut varying = Vec::with_capacity(16 * 4);
+    for y in 0..4 {
+        for x in 0..4 {
+            let alpha = if (x + y) % 3 == 0 {
+                0
+            } else if (x + y) % 2 == 0 {
+                83
+            } else {
+                255
+            };
+            varying.extend_from_slice(&[127, 65, 33, alpha]);
+        }
+    }
+    let solid: Vec<u8> = [127u8, 65, 33, 255].repeat(16);
+    let expected_solid_colour = [0x06, 0xbb, 0x00, 0x00, 0xaa, 0xaa, 0xaa, 0xaa];
+    let expected_dithered_colour = [0x04, 0x82, 0x04, 0x7a, 0xff, 0xbb, 0xff, 0xbb];
+
+    assert_eq!(
+        &compress_runtime_level(BlockFormat::Bc3, &varying, 4, 4, false)[8..],
+        &expected_solid_colour
+    );
+    assert_eq!(
+        &compress_runtime_level(BlockFormat::Bc3, &varying, 4, 4, true)[8..],
+        &expected_dithered_colour
+    );
+    assert_eq!(
+        &compress_runtime_level(BlockFormat::Bc3, &solid, 4, 4, false)[8..],
+        &expected_solid_colour
+    );
+    assert_eq!(
+        &compress_runtime_level(BlockFormat::Bc3, &solid, 4, 4, true)[8..],
+        &expected_solid_colour
+    );
 }
