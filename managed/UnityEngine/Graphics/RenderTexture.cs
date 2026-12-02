@@ -426,7 +426,7 @@ namespace UnityEngine
             {
                 SetFilterModeInStream(f);
                 filterChanged = true;
-                filterByte = (sbyte)f;
+                filterByte = (sbyte)Math.Clamp((int)f, 0, 2);
             }
             if ((modeChanged || filterChanged) && m_Created && m_NativeHandle != 0)
                 GfxStream.ShadowSamplingMode(m_NativeHandle, m_Descriptor.shadowSamplingMode == ShadowSamplingMode.CompareDepths, filterByte);
@@ -812,6 +812,8 @@ namespace UnityEngine
                     t.m_PooledFree = false;
                     t.m_PoolLease = ++s_NextPoolLease;
                     t.m_LastUsedFrame = Time.frameCount;
+                    if (ShadowSamplingMeasured && t.m_Descriptor.shadowSamplingMode != desc.shadowSamplingMode)
+                        t.ApplyShadowSamplingState(desc.shadowSamplingMode, null);
                     return t;
                 }
             }
@@ -838,7 +840,10 @@ namespace UnityEngine
             && a.dimension == b.dimension && a.volumeDepth == b.volumeDepth && a.useMipMap == b.useMipMap
             && (!a.useMipMap || (MipLevels(a) == MipLevels(b) && a.autoGenerateMips == b.autoGenerateMips))
             && a.enableRandomWrite == b.enableRandomWrite && a.memoryless == b.memoryless
-            && a.shadowSamplingMode == b.shadowSamplingMode && a.bindMS == b.bindMS
+            && (ShadowSamplingMeasured
+                ? (a.shadowSamplingMode == ShadowSamplingMode.None) == (b.shadowSamplingMode == ShadowSamplingMode.None)
+                : a.shadowSamplingMode == b.shadowSamplingMode)
+            && a.bindMS == b.bindMS
             && a.useDynamicScale == b.useDynamicScale && a.useDynamicScaleExplicit == b.useDynamicScaleExplicit;
 
         /// <summary>The mip levels a descriptor with mips gets (its mip count, the full chain when

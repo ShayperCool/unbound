@@ -495,13 +495,25 @@ namespace UnityEngine.Rendering
 
         // ------------------------------------------------------------ temporaries
 
+        static void ReleaseTemporaryForContext(Context c, RenderTexture rt)
+        {
+            if (c.ModifiedShadowMap == rt)
+            {
+                var savedFilter = c.SavedShadowFilterMode;
+                c.ModifiedShadowMap = null;
+                if (!c.KeepShadowSamplingMode)
+                    rt.ApplyShadowSamplingState(ShadowSamplingMode.CompareDepths, savedFilter);
+            }
+            RenderTexture.ReleaseTemporary(rt);
+        }
+
         /// <summary>A negative width or height divides the camera's pixel size.</summary>
         public void GetTemporaryRT(int nameID, RenderTextureDescriptor desc, [Internal.DefaultValue("FilterMode.Point")] FilterMode filter) => Add(c =>
         {
             var d = desc;
             if (d.width < 0) d.width = Math.Max(1, (c.Camera != null ? c.Camera.pixelWidth : Screen.width) / -d.width);
             if (d.height < 0) d.height = Math.Max(1, (c.Camera != null ? c.Camera.pixelHeight : Screen.height) / -d.height);
-            if (NamedTemporaries.TryGetValue(nameID, out var previous)) RenderTexture.ReleaseTemporary(previous);
+            if (NamedTemporaries.TryGetValue(nameID, out var previous)) ReleaseTemporaryForContext(c, previous);
             var rt = RenderTexture.GetTemporary(d);
             rt.filterMode = filter;
             NamedTemporaries[nameID] = rt;
@@ -614,7 +626,7 @@ namespace UnityEngine.Rendering
         {
             if (NamedTemporaries.TryGetValue(nameID, out var rt))
             {
-                RenderTexture.ReleaseTemporary(rt);
+                ReleaseTemporaryForContext(c, rt);
                 NamedTemporaries.Remove(nameID);
             }
         }, 8);
