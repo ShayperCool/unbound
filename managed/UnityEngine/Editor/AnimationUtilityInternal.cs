@@ -30,10 +30,126 @@ namespace UnityEditor
 
     public partial class AnimationMode
     {
+        static bool s_InAnimationPlaybackMode;
         static bool s_InAnimationRecordMode;
 
         internal static event Action onAnimationRecordingStart;
         internal static event Action onAnimationRecordingStop;
+
+        static Action s_OnAnimationPlaybackStart;
+        static Action s_OnAnimationPlaybackStop;
+        static Action s_OnAnimationSampleEnd;
+        static Action s_OnAnimationModeStop;
+
+        internal static event Action onAnimationPlaybackStart
+        {
+            add
+            {
+                if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+                {
+                    Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.onAnimationPlaybackStart");
+                    return;
+                }
+                s_OnAnimationPlaybackStart += value;
+            }
+            remove
+            {
+                if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured) return;
+                s_OnAnimationPlaybackStart -= value;
+            }
+        }
+
+        internal static event Action onAnimationPlaybackStop
+        {
+            add
+            {
+                if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+                {
+                    Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.onAnimationPlaybackStop");
+                    return;
+                }
+                s_OnAnimationPlaybackStop += value;
+            }
+            remove
+            {
+                if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured) return;
+                s_OnAnimationPlaybackStop -= value;
+            }
+        }
+
+        internal static event Action onAnimationSampleEnd
+        {
+            add
+            {
+                if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+                {
+                    Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.onAnimationSampleEnd");
+                    return;
+                }
+                s_OnAnimationSampleEnd += value;
+            }
+            remove
+            {
+                if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured) return;
+                s_OnAnimationSampleEnd -= value;
+            }
+        }
+
+        internal static event Action onAnimationModeStop
+        {
+            add
+            {
+                if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+                {
+                    Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.onAnimationModeStop");
+                    return;
+                }
+                s_OnAnimationModeStop += value;
+            }
+            remove
+            {
+                if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured) return;
+                s_OnAnimationModeStop -= value;
+            }
+        }
+
+        static void RaiseAnimationModeStop() => s_OnAnimationModeStop?.Invoke();
+        static void RaiseAnimationSampleEnd() => s_OnAnimationSampleEnd?.Invoke();
+
+        /// <summary>Unity's C#: a flag and its events, raised on every call, apart from Animation
+        /// mode (measured on Unity 6000.0.71f1: <c>tests/projects/textcoreevents</c>
+        /// <c>animplayback.*</c>).</summary>
+        internal static bool InAnimationPlaybackMode()
+        {
+            if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.InAnimationPlaybackMode");
+                return default;
+            }
+            return s_InAnimationPlaybackMode;
+        }
+
+        internal static void StartAnimationPlaybackMode()
+        {
+            if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.StartAnimationPlaybackMode");
+                return;
+            }
+            s_InAnimationPlaybackMode = true;
+            s_OnAnimationPlaybackStart?.Invoke();
+        }
+
+        internal static void StopAnimationPlaybackMode()
+        {
+            if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.StopAnimationPlaybackMode");
+                return;
+            }
+            s_InAnimationPlaybackMode = false;
+            s_OnAnimationPlaybackStop?.Invoke();
+        }
 
         /// <summary>Unity's C#: a flag and its events, raised on every call, apart from Animation
         /// mode (measured: tests/projects/animinternal record.*).</summary>

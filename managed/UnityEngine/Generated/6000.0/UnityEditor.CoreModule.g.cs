@@ -1392,9 +1392,6 @@ namespace UnityEditor
     }
     unsafe partial class AnimationMode
     {
-        [global::Unbound.Stub] internal static void StopAnimationPlaybackMode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.StopAnimationPlaybackMode"); }
-        [global::Unbound.Stub] internal static bool InAnimationPlaybackMode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.InAnimationPlaybackMode"); return default; }
-        [global::Unbound.Stub] internal static void StartAnimationPlaybackMode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.StartAnimationPlaybackMode"); }
         [global::Unbound.Stub] internal static void StartCandidateRecording(global::UnityEditor.AnimationModeDriver driver) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.StartCandidateRecording"); }
         [global::Unbound.Stub] internal static void AddCandidate(global::UnityEditor.EditorCurveBinding binding, global::UnityEditor.PropertyModification modification, bool keepPrefabOverride) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.AddCandidate"); }
         [global::Unbound.Stub] internal static void AddCandidates(global::UnityEngine.GameObject gameObject, global::UnityEngine.AnimationClip clip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.AddCandidates"); }
@@ -1408,10 +1405,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void RevertPropertyModificationsForObject(global::UnityEngine.Object target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.RevertPropertyModificationsForObject"); }
         [global::Unbound.Stub] internal static global::UnityEditor.EditorCurveBinding[] GetAllBindings(global::UnityEngine.GameObject root, global::UnityEngine.AnimationClip clip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.GetAllBindings"); return global::System.Array.Empty<global::UnityEditor.EditorCurveBinding>(); }
         [global::Unbound.Stub] internal static global::UnityEditor.EditorCurveBinding[] GetAnimatorBindings(global::UnityEngine.GameObject root) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.GetAnimatorBindings"); return global::System.Array.Empty<global::UnityEditor.EditorCurveBinding>(); }
-        internal static event global::System.Action onAnimationPlaybackStart { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.onAnimationPlaybackStart"); } [global::Unbound.Stub] remove { } }
-        internal static event global::System.Action onAnimationPlaybackStop { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.onAnimationPlaybackStop"); } [global::Unbound.Stub] remove { } }
-        internal static event global::System.Action onAnimationSampleEnd { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.onAnimationSampleEnd"); } [global::Unbound.Stub] remove { } }
-        internal static event global::System.Action onAnimationModeStop { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AnimationMode.onAnimationModeStop"); } [global::Unbound.Stub] remove { } }
     }
     unsafe partial class AnimationModeDriver
     {

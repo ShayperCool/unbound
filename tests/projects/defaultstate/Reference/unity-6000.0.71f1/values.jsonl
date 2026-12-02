@@ -18241,4 +18241,9 @@
 {"key":"UnityEngine.ArticulationReducedSpace/@factory","status":"value","value":"struct"}
 {"key":"UnityEngine.ArticulationReducedSpace/Field/UnityEngine.ArticulationReducedSpace/dofCount","status":"value","value":"0"}
 {"key":"UnityEngine.ArticulationReducedSpace/Property/UnityEngine.ArticulationReducedSpace/Item(System.Int32)","status":"not-readable","value":"indexer-requires-arguments"}
+{"key":"UnityEngine.TextCore.Text.FastAction/@factory","status":"value","value":"class"}
+{"key":"UnityEngine.TextCore.Text.FastAction`1/@factory","status":"excluded","value":"open-generic"}
+{"key":"UnityEngine.TextCore.Text.FastAction`2/@factory","status":"excluded","value":"open-generic"}
+{"key":"UnityEngine.TextCore.Text.FastAction`3/@factory","status":"excluded","value":"open-generic"}
+{"key":"UnityEngine.TextCore.Text.TextEventManager/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}

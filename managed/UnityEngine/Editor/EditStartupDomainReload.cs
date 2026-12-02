@@ -348,6 +348,7 @@ namespace UnityEditor
             UnityEditor.Connect.UnityConnect.RemoveDomainDelegates(oldContext);
             Toolbar.RemoveDomainSubToolbars(oldContext);
             StageNavigationManager.RemoveDomainDelegates(oldContext);
+            UnityEngine.TextCore.Text.TextEventManager.RemoveDomainDelegates(oldContext);
             DragAndDrop.ClearDropHandlers();
         }
 

@@ -1701,6 +1701,13 @@ namespace Unbound.Runtime
         internal const string EditorGoCallbacksFamily = "6000.0";
         internal static bool EditorGoCallbacksMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>TextEventManager</c>, <c>FastAction</c> family, <c>TextResourceManager</c>
+        /// cache rebuild/re-keying, <c>FontEngineEditorUtilities.SetAtlasTextureIsReadable</c>, and
+        /// <c>AnimationMode</c> playback mode and lifecycle events measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/textcoreevents</c>). Other release families keep reporting
+        /// <c>Stubs.NotImplemented</c> on those members and retain prior unmeasured behaviour.</summary>
+        internal static bool TextCoreAndAnimationEventsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

@@ -217,38 +217,6 @@ namespace UnityEngine.TextCore.Text
         public const uint LINE_FEED = 10U;
         public const uint CARRIAGE_RETURN = 13U;
     }
-    [global::Unbound.Stub]
-    public unsafe partial class FastAction
-    {
-        [global::Unbound.Stub] public void Add(global::System.Action rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction.Add"); }
-        [global::Unbound.Stub] public void Remove(global::System.Action rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction.Remove"); }
-        [global::Unbound.Stub] public void Call() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction.Call"); }
-        [global::Unbound.Stub] public FastAction() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class FastAction<A>
-    {
-        [global::Unbound.Stub] public void Add(global::System.Action<A> rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A>.Add"); }
-        [global::Unbound.Stub] public void Remove(global::System.Action<A> rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A>.Remove"); }
-        [global::Unbound.Stub] public void Call(A a) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A>.Call"); }
-        [global::Unbound.Stub] public FastAction() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A>.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class FastAction<A, B>
-    {
-        [global::Unbound.Stub] public void Add(global::System.Action<A, B> rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A, B>.Add"); }
-        [global::Unbound.Stub] public void Remove(global::System.Action<A, B> rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A, B>.Remove"); }
-        [global::Unbound.Stub] public void Call(A a, B b) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A, B>.Call"); }
-        [global::Unbound.Stub] public FastAction() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A, B>.ctor"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class FastAction<A, B, C>
-    {
-        [global::Unbound.Stub] public void Add(global::System.Action<A, B, C> rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A, B, C>.Add"); }
-        [global::Unbound.Stub] public void Remove(global::System.Action<A, B, C> rhs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A, B, C>.Remove"); }
-        [global::Unbound.Stub] public void Call(A a, B b, C c) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A, B, C>.Call"); }
-        [global::Unbound.Stub] public FastAction() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.FastAction<A, B, C>.ctor"); }
-    }
     unsafe partial class FontAsset
     {
         [global::Unbound.Stub] internal static uint[] k_GlyphIndexArray;
@@ -372,34 +340,6 @@ namespace UnityEngine.TextCore.Text
         [global::Unbound.Stub] public TextColorGradient(global::UnityEngine.Color color0, global::UnityEngine.Color color1, global::UnityEngine.Color color2, global::UnityEngine.Color color3) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextColorGradient.ctor"); }
     }
     [global::Unbound.Stub]
-    public unsafe static partial class TextEventManager
-    {
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<bool, global::UnityEngine.Material> MATERIAL_PROPERTY_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<bool, global::UnityEngine.Object> FONT_PROPERTY_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<bool, global::UnityEngine.Object> SPRITE_ASSET_PROPERTY_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<bool, global::UnityEngine.Object> TEXTMESHPRO_PROPERTY_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<global::UnityEngine.GameObject, global::UnityEngine.Material, global::UnityEngine.Material> DRAG_AND_DROP_MATERIAL_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<bool> TEXT_STYLE_PROPERTY_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<global::UnityEngine.Object> COLOR_GRADIENT_PROPERTY_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction TMP_SETTINGS_PROPERTY_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction RESOURCE_LOAD_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<bool, global::UnityEngine.Object> TEXTMESHPRO_UGUI_PROPERTY_EVENT;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction OnPreRenderObject_Event;
-        [global::Unbound.Stub] public static readonly global::UnityEngine.TextCore.Text.FastAction<global::UnityEngine.Object> TEXT_CHANGED_EVENT;
-        [global::Unbound.Stub] public static void ON_PRE_RENDER_OBJECT_CHANGED() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_PRE_RENDER_OBJECT_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_MATERIAL_PROPERTY_CHANGED(bool isChanged, global::UnityEngine.Material mat) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_MATERIAL_PROPERTY_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_FONT_PROPERTY_CHANGED(bool isChanged, global::UnityEngine.Object font) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_FONT_PROPERTY_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_SPRITE_ASSET_PROPERTY_CHANGED(bool isChanged, global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_SPRITE_ASSET_PROPERTY_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_TEXTMESHPRO_PROPERTY_CHANGED(bool isChanged, global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_TEXTMESHPRO_PROPERTY_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_DRAG_AND_DROP_MATERIAL_CHANGED(global::UnityEngine.GameObject sender, global::UnityEngine.Material currentMaterial, global::UnityEngine.Material newMaterial) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_DRAG_AND_DROP_MATERIAL_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_TEXT_STYLE_PROPERTY_CHANGED(bool isChanged) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_TEXT_STYLE_PROPERTY_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_COLOR_GRADIENT_PROPERTY_CHANGED(global::UnityEngine.Object gradient) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_COLOR_GRADIENT_PROPERTY_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_TEXT_CHANGED(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_TEXT_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_TMP_SETTINGS_CHANGED() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_TMP_SETTINGS_CHANGED"); }
-        [global::Unbound.Stub] public static void ON_RESOURCES_LOADED() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_RESOURCES_LOADED"); }
-        [global::Unbound.Stub] public static void ON_TEXTMESHPRO_UGUI_PROPERTY_CHANGED(bool isChanged, global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextEventManager.ON_TEXTMESHPRO_UGUI_PROPERTY_CHANGED"); }
-    }
-    [global::Unbound.Stub]
     internal unsafe static partial class TextGenerationInfo
     {
         [global::Unbound.Stub] public static global::System.IntPtr Create() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextGenerationInfo.Create"); return default; }
@@ -455,11 +395,6 @@ namespace UnityEngine.TextCore.Text
         {
             [global::Unbound.Stub] public static global::System.IntPtr ConvertToNative(global::UnityEngine.TextCore.Text.TextLib textLib) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextLib.BindingsMarshaller.ConvertToNative"); return default; }
         }
-    }
-    unsafe partial class TextResourceManager
-    {
-        [global::Unbound.Stub] public static void ClearFontAssetGlyphCache() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextResourceManager.ClearFontAssetGlyphCache"); }
-        [global::Unbound.Stub] internal static void RebuildFontAssetCache() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextResourceManager.RebuildFontAssetCache"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial class TextSelectionService

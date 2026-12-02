@@ -9271,6 +9271,30 @@
       "type": "UnityEngine.TextCore.Text.Character"
     },
     {
+      "category": "class",
+      "module": "UnityEngine.TextCoreTextEngineModule",
+      "status": "candidate",
+      "type": "UnityEngine.TextCore.Text.FastAction"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.TextCoreTextEngineModule",
+      "status": "open-generic",
+      "type": "UnityEngine.TextCore.Text.FastAction`1"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.TextCoreTextEngineModule",
+      "status": "open-generic",
+      "type": "UnityEngine.TextCore.Text.FastAction`2"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.TextCoreTextEngineModule",
+      "status": "open-generic",
+      "type": "UnityEngine.TextCore.Text.FastAction`3"
+    },
+    {
       "category": "scriptable",
       "module": "UnityEngine.TextCoreTextEngineModule",
       "status": "candidate",
@@ -9323,6 +9347,12 @@
       "module": "UnityEngine.TextCoreTextEngineModule",
       "status": "abstract",
       "type": "UnityEngine.TextCore.Text.TextElement"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.TextCoreTextEngineModule",
+      "status": "static",
+      "type": "UnityEngine.TextCore.Text.TextEventManager"
     },
     {
       "category": "scriptable",
