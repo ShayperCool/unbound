@@ -1425,6 +1425,8 @@ namespace Unbound.Runtime
             return o;
         }
 
+        internal static bool IsBuiltin(Object o) => o is not null && s_Builtins.TryGetValue(o, out _);
+
         /// <summary>Where each loaded asset object is, for writing many references at once (a
         /// save): built in once instead of searched per reference.</summary>
         internal sealed class Locations

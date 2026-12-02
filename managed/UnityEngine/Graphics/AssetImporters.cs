@@ -156,6 +156,7 @@ namespace Unbound.Runtime
             shader.m_Properties.Clear();
             shader.m_Properties.AddRange(ShaderLab.Properties(source, out bool layoutKnown));
             ShaderLab.Editors(source, shader);
+            shader.m_Fallback = ShaderLab.Fallback(source);
             shader.PropertiesChanged(layoutKnown && declared != null);
             shader.IsPersistentAsset = true;
             shader.m_ImporterTextures = ImporterTextures(info);

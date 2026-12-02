@@ -201,6 +201,38 @@ namespace Unbound.Runtime
                 shader.m_PipelineEditors.Add((m.Groups[1].Value, m.Groups[2].Value));
         }
 
+        /// <summary>The shader's top-level <c>Fallback "ShaderName"</c> target (null when absent or
+        /// <c>Fallback Off</c>). Ignores comments, program blocks, and nested blocks.</summary>
+        internal static string Fallback(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return null;
+            int depth = 0;
+            bool expectTarget = false;
+            string result = null;
+            for (var m = s_QueueScan.Match(source); m.Success; m = m.NextMatch())
+            {
+                var token = m.Value;
+                if (token.Length == 0 || token[0] == '/' || token.StartsWith("HLSL", StringComparison.Ordinal)
+                    || token.StartsWith("CG", StringComparison.Ordinal) || token.StartsWith("GLSL", StringComparison.Ordinal))
+                    continue;
+                if (token == "{") { depth++; expectTarget = false; continue; }
+                if (token == "}") { if (depth > 0) depth--; expectTarget = false; continue; }
+                if (depth != 1) { expectTarget = false; continue; }
+                if (expectTarget)
+                {
+                    expectTarget = false;
+                    if (token[0] == '"' && token.Length >= 2)
+                        result = token.Substring(1, token.Length - 2);
+                    else if (token.Equals("Off", StringComparison.OrdinalIgnoreCase))
+                        result = null;
+                    continue;
+                }
+                if (token.Equals("Fallback", StringComparison.OrdinalIgnoreCase))
+                    expectTarget = true;
+            }
+            return result;
+        }
+
         static readonly Regex s_NonNewline = new Regex(@"[^\r\n]", RegexOptions.Compiled);
         static readonly Regex s_SubShaderDecl = new Regex(@"\bSubShader\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex s_UsePassDecl = new Regex(@"\bUsePass\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);

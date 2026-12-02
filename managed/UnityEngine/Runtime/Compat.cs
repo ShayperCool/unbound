@@ -1682,6 +1682,14 @@ namespace Unbound.Runtime
         internal const string EditorToolsUtilsFamily = "6000.0";
         internal static bool EditorToolsUtilsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>EditorUtility.CollectDependencies</c>, <c>AssetDatabase.FindAssetGUIDs</c>,
+        /// and <c>AssetDatabase.GetTextMetaDataPathFromAssetPath</c> behaviour measured on Unity
+        /// 6000.0.71f1 (<c>tests/projects/collecthierarchydeps</c>). Other release families keep
+        /// reporting <c>Stubs.NotImplemented</c> on those members and retain prior unmeasured
+        /// <c>FindAssets</c> folder handling.</summary>
+        internal const string CollectHierarchyDepsFamily = "6000.0";
+        internal static bool CollectHierarchyDepsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

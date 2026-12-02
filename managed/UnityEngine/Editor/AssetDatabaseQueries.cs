@@ -18,6 +18,53 @@ namespace UnityEditor
         /// ".meta").</summary>
         public static string GetTextMetaFilePathFromAssetPath(string path) => (path ?? "").TrimEnd('/') + ".meta";
 
+        /// <summary>Obsolete renamed method; always returns <c>null</c> in Unity 6000.0.71f1
+        /// (<c>tests/projects/collecthierarchydeps</c> <c>metaAlias.*</c>).</summary>
+        [Obsolete("GetTextMetaDataPathFromAssetPath has been renamed to GetTextMetaFilePathFromAssetPath (UnityUpgradable) -> GetTextMetaFilePathFromAssetPath(*)", true)]
+        [Unbound.ImplementedIn(Compat.CollectHierarchyDepsFamily)]
+        public static string GetTextMetaDataPathFromAssetPath(string path)
+        {
+            if (!Compat.CollectHierarchyDepsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.GetTextMetaDataPathFromAssetPath");
+                return default;
+            }
+            return null;
+        }
+
+        /// <summary>Searches the asset database using <paramref name="filter"/> and returns matching
+        /// asset <see cref="GUID"/> values (matches Unity 6000.0.71f1,
+        /// <c>tests/projects/collecthierarchydeps</c> <c>findGuids.*</c>).</summary>
+        [Unbound.ImplementedIn(Compat.CollectHierarchyDepsFamily)]
+        public static GUID[] FindAssetGUIDs(string filter)
+        {
+            if (!Compat.CollectHierarchyDepsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.FindAssetGUIDs");
+                return Array.Empty<GUID>();
+            }
+            return FindAssetGUIDs(filter, null);
+        }
+
+        /// <summary>Searches the asset database within <paramref name="searchInFolders"/> using
+        /// <paramref name="filter"/> and returns matching asset <see cref="GUID"/> values (matches
+        /// Unity 6000.0.71f1, <c>tests/projects/collecthierarchydeps</c> <c>findGuids.*</c>).</summary>
+        [Unbound.ImplementedIn(Compat.CollectHierarchyDepsFamily)]
+        public static GUID[] FindAssetGUIDs(string filter, string[] searchInFolders)
+        {
+            if (!Compat.CollectHierarchyDepsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AssetDatabase.FindAssetGUIDs");
+                return Array.Empty<GUID>();
+            }
+            var hexes = FindAssets(filter, searchInFolders);
+            if (hexes.Length == 0) return Array.Empty<GUID>();
+            var guids = new GUID[hexes.Length];
+            for (int i = 0; i < hexes.Length; i++)
+                guids[i] = new GUID(hexes[i]);
+            return guids;
+        }
+
         /// <summary>Strips a trailing <c>.meta</c> suffix (case-insensitive) from <paramref name="path"/>
         /// without touching slashes or checking the filesystem (matches Unity 6000.0.71f1,
         /// tests/projects/assetdbhelpers fromMeta.*).</summary>
