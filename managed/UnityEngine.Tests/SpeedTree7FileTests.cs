@@ -1,0 +1,332 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using Unbound.Runtime;
+using Unbound.SpeedTree;
+using UnityEditor;
+using UnityEngine.Rendering;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    /// <summary>Unit tests for the SpeedTree 7 (.spm / SRT 07.0.0) reader, wind conversion,
+    /// importer defaults, and BillboardRenderer serialization.</summary>
+    public class SpeedTree7FileTests
+    {
+        static byte[] BuildSpm(
+            bool hasBillboard = true,
+            int[] windOptions = null,
+            bool bigEndian = false,
+            byte coordSys = 3,
+            byte vertexFormat = 0,
+            bool indices32Bit = false)
+        {
+            using var gzMs = new MemoryStream();
+            using (var gz = new GZipStream(gzMs, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            {
+                var xml = Encoding.UTF8.GetBytes("<?xml version=\"1.0\"?><SpeedTree Version=\"5\"/>");
+                gz.Write(xml, 0, xml.Length);
+            }
+            byte[] gzBytes = gzMs.ToArray();
+
+            using var srt = new MemoryStream();
+            var header = new byte[1440];
+            Array.Copy(SpeedTree7File.Signature, header, SpeedTree7File.Signature.Length);
+            header[16] = (byte)(bigEndian ? 1 : 0);
+            header[17] = coordSys;
+            // Bounds min/max at +20..+44.
+            WriteFloat(header, 20, -1f);
+            WriteFloat(header, 24, 0f);
+            WriteFloat(header, 28, -2f);
+            WriteFloat(header, 32, 3f);
+            WriteFloat(header, 36, 10f);
+            WriteFloat(header, 40, 4f);
+            // Distinct wind values: StrengthResponse=14, DirectionResponse=12, GlobalHeight=50,
+            // LeafGroup1.RollMaxScale=0.4, RollingBranchLightingAdjust=0.5, GustStrengthMin=0.25.
+            WriteFloat(header, 64 + 0 * 4, 14f);
+            WriteFloat(header, 64 + 1 * 4, 12f);
+            WriteFloat(header, 64 + 104 * 4, 50f);
+            WriteFloat(header, 64 + 106 * 4, 2f); // GlobalDistance[0]
+            WriteFloat(header, 64 + 126 * 4, 4f); // BranchLevels[0].Distance[0]
+            WriteFloat(header, 64 + 192 * 4, 6f); // LeafGroups[0].RippleDistance[0]
+            WriteFloat(header, 64 + (192 + 51) * 4, 0.4f); // LeafGroups[0].RollMaxScale
+            WriteFloat(header, 64 + (192 + 52) * 4, 0.1f); // LeafGroups[0].RollMinScale
+            WriteFloat(header, 64 + (192 + 53) * 4, 2.5f); // LeafGroups[0].RollSpeed
+            WriteFloat(header, 64 + (192 + 54) * 4, 0.7f); // LeafGroups[0].RollSeparation
+            WriteFloat(header, 64 + 304 * 4, 8f); // FrondRippleDistance[0]
+            WriteFloat(header, 64 + 316 * 4, 0.002f); // RollingNoiseSize
+            WriteFloat(header, 64 + 322 * 4, 0.5f); // RollingBranchLightingAdjust
+            WriteFloat(header, 64 + 327 * 4, 0.25f); // GustStrengthMin
+            if (windOptions != null)
+                foreach (int opt in windOptions)
+                    header[1396 + opt] = 1;
+            WriteFloat(header, 1424, -4f); // BranchWindAnchor.X
+            WriteFloat(header, 1428, 2f); // BranchWindAnchor.Y
+            WriteFloat(header, 1432, 10f); // BranchWindAnchor.Z
+            WriteFloat(header, 1436, 20f); // MaxBranchLevel1Length
+            srt.Write(header);
+
+            // String table: 3 strings ("", "Bark.tga", "Bark_Normal.tga").
+            string[] strings = { "", "Bark.tga", "Bark_Normal.tga" };
+            var encoded = new byte[strings.Length][];
+            WriteU32(srt, (uint)strings.Length);
+            for (int i = 0; i < strings.Length; i++)
+            {
+                var raw = Encoding.UTF8.GetBytes(strings[i]);
+                int padded = ((raw.Length + 1) + 3) & ~3;
+                encoded[i] = new byte[padded];
+                Array.Copy(raw, encoded[i], raw.Length);
+                WriteU32(srt, 0);
+                WriteU32(srt, (uint)padded);
+            }
+            foreach (var s in encoded) srt.Write(s);
+
+            // 1 collision capsule.
+            WriteU32(srt, 1);
+            WriteU32(srt, 0);
+            WriteU32(srt, 0);
+            WriteF32(srt, 0f); WriteF32(srt, 0f); WriteF32(srt, 0f);
+            WriteF32(srt, 0f); WriteF32(srt, 10f); WriteF32(srt, 0f);
+            WriteF32(srt, 2f);
+
+            // Vertical billboard.
+            WriteF32(srt, 40f); // width
+            WriteF32(srt, 30f); // top
+            WriteF32(srt, -2f); // bottom
+            if (hasBillboard)
+            {
+                WriteU32(srt, 2); // 2 images
+                WriteF32(srt, 0.25f); WriteF32(srt, 0.75f); WriteF32(srt, -0.25f); WriteF32(srt, -0.5f);
+                WriteF32(srt, 0.5f); WriteF32(srt, 1.0f); WriteF32(srt, 0.5f); WriteF32(srt, -0.5f);
+                srt.Write(new byte[] { 1, 0, 0, 0 }); // rotated[0]=true, rotated[1]=false, padded to 4
+                WriteU32(srt, 3); // 3 verts
+                WriteU32(srt, 3); // 3 indices
+                WriteF32(srt, 0f); WriteF32(srt, 0f);
+                WriteF32(srt, 1f); WriteF32(srt, 0f);
+                WriteF32(srt, 0.5f); WriteF32(srt, 1f);
+                WriteU16(srt, 0); WriteU16(srt, 1); WriteU16(srt, 2); WriteU16(srt, 0); // padded to 4
+            }
+            else
+            {
+                WriteU32(srt, 0);
+                WriteU32(srt, 0);
+                WriteU32(srt, 0);
+            }
+
+            // Horizontal billboard + custom data (104 bytes).
+            srt.Write(new byte[104]);
+
+            // Render states: 1 3D (Branches) + 1 Billboard.
+            WriteU32(srt, 1);
+            var rs0 = new byte[720];
+            WriteUInt(rs0, 8 + 4, 1); // tex[0] = Bark.tga
+            WriteUInt(rs0, 16 + 4, 2); // tex[1] = Bark_Normal.tga
+            rs0[236] = 1; // Branch
+            for (int p = 0; p < 19; p++)
+            {
+                int b = 465 + p * 13;
+                rs0[b] = 255;
+                for (int k = 1; k <= 8; k++) rs0[b + k] = 255;
+            }
+            // prop[0] Position: 3 floats at 0, 4, 8
+            SetProp(rs0, SpeedTree7File.PropPosition, vertexFormat, 0, 4, 8);
+            // prop[1] Diffuse UV: 2 floats at 12, 16
+            SetProp(rs0, SpeedTree7File.PropDiffuseTexCoords, vertexFormat, 12, 16);
+            // prop[2] Normal: 3 floats at 20, 24, 28
+            SetProp(rs0, SpeedTree7File.PropNormal, vertexFormat, 20, 24, 28);
+            rs0[712] = 32; // stride
+            srt.Write(rs0);
+
+            var rsBb = new byte[720];
+            WriteUInt(rsBb, 8 + 4, 1);
+            rsBb[712] = 24;
+            srt.Write(rsBb);
+
+            // Geometry: 1 LOD, 1 draw call, 3 verts, 3 indices.
+            WriteU32(srt, 0); WriteU32(srt, 0); WriteU32(srt, 0);
+            WriteU32(srt, 1); // n_lods
+            WriteU32(srt, 1); // lod[0].n_dc
+            srt.Write(new byte[20]);
+            var dc = new byte[40];
+            WriteUInt(dc, 8, 0); // rs_idx
+            WriteUInt(dc, 12, 3); // n_verts
+            WriteUInt(dc, 24, 3); // n_inds
+            dc[28] = (byte)(indices32Bit ? 1 : 0);
+            srt.Write(dc);
+            // 3 vertices * 32 bytes.
+            for (int v = 0; v < 3; v++)
+            {
+                WriteF32(srt, v); WriteF32(srt, v * 2f); WriteF32(srt, 0f);
+                WriteF32(srt, 0.25f); WriteF32(srt, 0.75f);
+                WriteF32(srt, 0f); WriteF32(srt, 1f); WriteF32(srt, 0f);
+            }
+            if (indices32Bit)
+            {
+                WriteU32(srt, 0); WriteU32(srt, 1); WriteU32(srt, 2);
+            }
+            else
+            {
+                WriteU16(srt, 0); WriteU16(srt, 1); WriteU16(srt, 2); WriteU16(srt, 0);
+            }
+
+            byte[] srtBody = srt.ToArray();
+            ushort chk = SpeedTree7File.Checksum(srtBody);
+            var full = new byte[gzBytes.Length + srtBody.Length + 2];
+            Array.Copy(gzBytes, 0, full, 0, gzBytes.Length);
+            Array.Copy(srtBody, 0, full, gzBytes.Length, srtBody.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(full.AsSpan(full.Length - 2, 2), chk);
+            return full;
+        }
+
+        static void SetProp(byte[] rs, int prop, byte fmt, params byte[] offsets)
+        {
+            int b = 465 + prop * 13;
+            rs[b] = fmt;
+            for (int i = 0; i < offsets.Length; i++)
+            {
+                rs[b + 1 + i] = (byte)i;
+                rs[b + 5 + i] = (byte)i;
+                rs[b + 9 + i] = offsets[i];
+            }
+        }
+
+        static void WriteFloat(byte[] buf, int off, float v) => BinaryPrimitives.WriteSingleLittleEndian(buf.AsSpan(off, 4), v);
+        static void WriteUInt(byte[] buf, int off, uint v) => BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(off, 4), v);
+        static void WriteU32(Stream s, uint v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32LittleEndian(b, v); s.Write(b); }
+        static void WriteU16(Stream s, ushort v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16LittleEndian(b, v); s.Write(b); }
+        static void WriteF32(Stream s, float v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteSingleLittleEndian(b, v); s.Write(b); }
+
+        [Fact]
+        public void ParsesValidSpmAndExtractsWindBillboardAndGeometry()
+        {
+            var data = BuildSpm(hasBillboard: true, windOptions: new[] { 0, 16 });
+            var file = SpeedTree7File.Read(data);
+            Assert.True(file.HasBillboard);
+            Assert.Equal(40f, file.Billboard.Width);
+            Assert.Equal(30f, file.Billboard.Top);
+            Assert.Equal(-2f, file.Billboard.Bottom);
+            Assert.Equal(2, file.Billboard.TexCoords.Length);
+            Assert.True(file.Billboard.Rotated[0]);
+            Assert.False(file.Billboard.Rotated[1]);
+            Assert.Single(file.Collisions);
+            Assert.Equal(2f, file.Collisions[0].Radius);
+            Assert.Single(file.RenderStates);
+            Assert.Equal(SpeedTree7File.GeometryKind.Branch, file.RenderStates[0].Kind);
+            Assert.Equal("Bark.tga", file.RenderStates[0].Textures[0]);
+            Assert.Equal("Bark_Normal.tga", file.RenderStates[0].Textures[1]);
+            Assert.Single(file.Lods);
+            Assert.Single(file.Lods[0].DrawCalls);
+            Assert.Equal(3, file.Lods[0].DrawCalls[0].VertexCount);
+            Assert.Equal(new uint[] { 0, 1, 2 }, file.Lods[0].DrawCalls[0].Indices);
+            Assert.Equal(4, file.WindConfig.BestWindQuality);
+
+            // 32-bit index buffer support.
+            var data32 = BuildSpm(hasBillboard: false, windOptions: new[] { 0, 2 }, indices32Bit: true);
+            var file32 = SpeedTree7File.Read(data32);
+            Assert.False(file32.HasBillboard);
+            Assert.Equal(3, file32.WindConfig.BestWindQuality);
+            Assert.Equal(new uint[] { 0, 1, 2 }, file32.Lods[0].DrawCalls[0].Indices);
+        }
+
+        [Theory]
+        [InlineData(new int[0], 0)]
+        [InlineData(new[] { 16 }, 0)]
+        [InlineData(new[] { 0 }, 1)]
+        [InlineData(new[] { 0, 14 }, 2)]
+        [InlineData(new[] { 0, 2 }, 3)]
+        [InlineData(new[] { 0, 2, 14 }, 3)]
+        [InlineData(new[] { 0, 16 }, 4)]
+        [InlineData(new[] { 0, 4, 16 }, 5)]
+        public void BestWindQualityMatchesMeasuredPriority(int[] options, int expected)
+        {
+            var file = SpeedTree7File.Read(BuildSpm(windOptions: options));
+            Assert.Equal(expected, file.WindConfig.BestWindQuality);
+        }
+
+        [Fact]
+        public void WindConfigScalesAnchorAndDividesRollingBranchLightingAdjust()
+        {
+            var file = SpeedTree7File.Read(BuildSpm(windOptions: new[] { 0, 16 }));
+            var cfg = SpeedTreeWindConfig8.From(file.WindConfig, 0.5f);
+            Assert.Equal(14f, cfg.StrengthResponse);
+            Assert.Equal(12f, cfg.DirectionResponse);
+            Assert.Equal(0.25f, cfg.GustStrengthMin);
+            Assert.Equal(25f, cfg.GlobalHeight);
+            Assert.Equal(1f, cfg.GlobalDistance[0]);
+            Assert.Equal(2f, cfg.BranchLevels[0].Distance[0]);
+            Assert.Equal(3f, cfg.LeafGroups[0].RippleDistance[0]);
+            Assert.Equal(0.4f, cfg.LeafGroups[0].RollMaxScale);
+            Assert.Equal(0.1f, cfg.LeafGroups[0].RollMinScale);
+            Assert.Equal(2.5f, cfg.LeafGroups[0].RollSpeed);
+            Assert.Equal(0.7f, cfg.LeafGroups[0].RollSeparation);
+            Assert.Equal(4f, cfg.FrondRippleDistance[0]);
+            Assert.Equal(0.002f, cfg.RollingNoiseSize);
+            Assert.Equal(1.0f, cfg.RollingBranchLightingAdjust); // 0.5 / 0.5
+            Assert.Equal(new Vector3(-2f, 1f, 5f), cfg.BranchWindAnchor);
+            Assert.Equal(10f, cfg.MaxBranchLevel1Length);
+        }
+
+        [Fact]
+        public void RejectsCorruptChecksumInvalidHeaderAndUnmeasuredLayouts()
+        {
+            var badChk = BuildSpm();
+            badChk[^1] ^= 0xff;
+            Assert.Throws<FormatException>(() => SpeedTree7File.Read(badChk));
+            Assert.Throws<FormatException>(() => SpeedTree7File.Read(Encoding.ASCII.GetBytes("not gzip at all")));
+            Assert.Throws<NotSupportedException>(() => SpeedTree7File.Read(BuildSpm(bigEndian: true)));
+            Assert.Throws<NotSupportedException>(() => SpeedTree7File.Read(BuildSpm(coordSys: 1)));
+            Assert.Throws<NotSupportedException>(() => SpeedTree7File.Read(BuildSpm(vertexFormat: 1)));
+        }
+
+        [Fact]
+        public void SpeedTree7ImporterDefaultsToMotionVectorMinusOneAndIsNotV8()
+        {
+            var importer = (SpeedTreeImporter)AssetImporter.FromMeta(
+                "Assets/Trees/Beech.spm",
+                "8123456789abcdef0123456789abcdef",
+                "SpeedTreeImporter",
+                TestYaml.DocumentBody("SpeedTreeImporter:\n  serializedVersion: 6\n  scaleFactor: 0.3048\n  userData: \n"));
+            Assert.False(importer.isV8);
+            Assert.Equal(-1, importer.MotionVectorMode);
+            Assert.Equal("Assets/Trees/Beech Materials", importer.materialFolderPath);
+        }
+
+        [Fact]
+        public void BillboardRendererKeepsSharedMaterialsNullAndSerializesBillboardRef()
+        {
+            var go = new GameObject("TreeBillboard");
+            var asset = new BillboardAsset { name = "Tree_Billboard", width = 10f, height = 12f, bottom = -1f };
+            var shader = ShaderUtil.CreateShaderAsset("Shader \"Test/Billboard\" { SubShader { Pass { } } }");
+            var mat = new Material(shader) { name = "BillboardMat" };
+            asset.material = mat;
+            try
+            {
+                var br = go.AddComponent<BillboardRenderer>();
+                br.billboard = asset;
+                Assert.Single(br.sharedMaterials);
+                Assert.Null(br.sharedMaterials[0]);
+                Assert.Same(mat, br.sharedMaterial);
+                Assert.Same(mat, br.DrawnMaterial(0, null));
+
+                var file = new LoadedFile { Guid = "99999999999999999999999999999999", Path = "Assets/Tree.spm", MainObject = go };
+                file.Objects[100000] = go;
+                file.Objects[400000] = go.transform;
+                file.Objects[22700000] = br;
+                file.Objects[22600000] = asset;
+                string yaml = ImportedPrefabDocuments.Write(file, go);
+                Assert.Contains("BillboardRenderer:", yaml);
+                Assert.Contains("m_Billboard: {fileID: 22600000, guid: 99999999999999999999999999999999, type: 3}", yaml);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(asset);
+                Object.DestroyImmediate(mat);
+                Object.DestroyImmediate(shader);
+            }
+        }
+    }
+}

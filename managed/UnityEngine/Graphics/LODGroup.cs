@@ -268,7 +268,7 @@ namespace UnityEngine
                     // renderer's root bone, a billboard's scale): not measured.
                     Bounds local;
                     Matrix4x4 toGroup;
-                    if (r.GetType() == typeof(MeshRenderer))
+                    if (r.GetType() == typeof(MeshRenderer) || r.GetType() == typeof(BillboardRenderer))
                     {
                         local = r.localBounds;
                         toGroup = toLocal * r.BoundsMatrix;

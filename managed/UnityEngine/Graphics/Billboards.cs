@@ -86,16 +86,20 @@ namespace UnityEngine
         /// measured (a residual of defaultcontrols).</summary>
         internal override bool NoMaterialInstances => Compat.DefaultConstructorStateMeasured;
 
-        /// <summary>The asset; its material becomes the renderer's when it has one.</summary>
+        /// <summary>The billboard asset. Setting it does not populate <c>sharedMaterials</c> (which
+        /// stays <c>[null]</c> in Unity 6000.0.71f1), while <c>sharedMaterial</c> and drawing fall
+        /// back to <see cref="BillboardAsset.material"/>.</summary>
         public BillboardAsset billboard
         {
             get => m_Billboard;
-            set
-            {
-                m_Billboard = value;
-                if (value != null && value.material != null) sharedMaterial = value.material;
-            }
+            set => m_Billboard = value;
         }
+
+        internal override Material GetSharedMaterial() =>
+            m_Materials.Length > 0 && m_Materials[0] != null ? m_Materials[0] : m_Billboard?.material;
+
+        internal override Material DrawnMaterial(int i, Material material) =>
+            base.DrawnMaterial(i, material ?? m_Billboard?.material);
 
         /// <summary>The billboard's box at the object's position, unrotated: width by height by
         /// width from its bottom (measured: tests/projects/builtinfx billboard.bounds).</summary>
@@ -190,6 +194,12 @@ namespace UnityEngine
             ReadRendererData(body, resolver);
             var billboard = body.Ref("m_Billboard");
             m_Billboard = billboard.IsNull ? null : resolver.Resolve(billboard, typeof(BillboardAsset)) as BillboardAsset;
+        }
+
+        internal override void WriteSerialized(UnityYamlWriter.Writer w)
+        {
+            WriteRendererData(w);
+            w.Ref("m_Billboard", m_Billboard);
         }
     }
 

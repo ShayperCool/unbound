@@ -39,65 +39,22 @@ namespace UnityEditor
         /// <summary>The callbacks Unbound does not run yet (<see cref="ScriptMessages.NotSent"/>,
         /// which <c>unbound doctor</c> lists too): animated user properties and the camera and light
         /// descriptions of models (Unbound imports neither), the 2D array and 3D texture
-        /// postprocessors, the SpeedTree ones of SpeedTree 7 trees and asset bundle name changes. Each
-        /// postprocessor declaring one is reported once as the editor domain loads (the SpeedTree ones
-        /// only in a project that holds a SpeedTree 7 asset, <see cref="SpeedTreeCallbacks"/>: a
-        /// SpeedTree 8 tree's import sends them).</summary>
+        /// postprocessors, and asset bundle name changes. Each postprocessor declaring one is
+        /// reported once as the editor domain loads. SpeedTree 7 (<c>.spm</c>) and 8 (<c>.st</c>)
+        /// imports send <c>OnPreprocessSpeedTree</c> and <c>OnPostprocessSpeedTree</c>.</summary>
         internal static readonly string[] Unsupported =
         {
             "OnPostprocessGameObjectWithAnimatedUserProperties", "OnPreprocessCameraDescription", "OnPreprocessLightDescription",
-            "OnPostprocessTexture2DArray", "OnPostprocessTexture3D", "OnPreprocessSpeedTree", "OnPostprocessSpeedTree",
+            "OnPostprocessTexture2DArray", "OnPostprocessTexture3D",
             "OnPostprocessAssetbundleNameChanged",
         };
 
-        /// <summary>The callbacks of a SpeedTree 7 (<c>.spm</c>) or 8 (<c>.st</c>) asset's import, which
-        /// the Editor makes only as such an asset imports (Unity 6000.0 Scripting API,
-        /// AssetPostprocessor.OnPreprocessSpeedTree and OnPostprocessSpeedTree; a SpeedTree 9 tree's
-        /// import calls its importer's MaterialSettingsCallback methods instead, Unity's own
-        /// SpeedTree9Importer C#, which Unbound runs).</summary>
-        internal static readonly string[] SpeedTreeCallbacks = { "OnPreprocessSpeedTree", "OnPostprocessSpeedTree" };
+        static void ReportUnsupported() => ReportUnsupported(PostprocessorTypes());
 
-        /// <summary>The SpeedTree 7 (<c>.spm</c>) assets among the asset files <paramref name="files"/>
-        /// (no folders), which the Editor's SpeedTreeImporter imports and Unbound does not (it imports
-        /// SpeedTree 8 <c>.st</c> files).</summary>
-        internal static List<string> SpeedTreeAssets(IEnumerable<string> files)
+        /// <summary>Reports, once each, the not-sent callbacks the postprocessors declare.</summary>
+        internal static void ReportUnsupported(IEnumerable<Type> postprocessors)
         {
-            var trees = new List<string>();
-            foreach (var path in files)
-                if (string.Equals(System.IO.Path.GetExtension(path), ".spm", StringComparison.OrdinalIgnoreCase))
-                    trees.Add(path);
-            return trees;
-        }
-
-        /// <summary>The not-sent callbacks (<see cref="Unsupported"/>) nothing in the project could
-        /// get unsent, given its SpeedTree 7 assets: without one, the SpeedTree callbacks (no tree
-        /// gets them, or SpeedTree 8 trees do); else none (null). <c>unbound doctor</c> lists by the
-        /// same rule.</summary>
-        internal static string[] Unreachable(IReadOnlyCollection<string> speedTrees) =>
-            speedTrees.Count == 0 ? SpeedTreeCallbacks : null;
-
-        // Without the native side (unit tests' domain loads) there is no project whose assets to read.
-        static void ReportUnsupported() =>
-            ReportUnsupported(PostprocessorTypes(), Native.IsReady ? ProjectSpeedTreeAssets() : new List<string>());
-
-        /// <summary>The project's SpeedTree 7 assets (its packages' too; folders are not).</summary>
-        internal static List<string> ProjectSpeedTreeAssets()
-        {
-            var files = new List<string>();
-            foreach (var path in AssetDatabase.GetAllAssetPaths())
-                if (AssetDatabase.Kind(path) != "folder") files.Add(path);
-            return SpeedTreeAssets(files);
-        }
-
-        /// <summary>Reports, once each, the SpeedTree 7 assets Unbound does not import and the
-        /// not-sent callbacks the postprocessors declare that something in the project could
-        /// get.</summary>
-        internal static void ReportUnsupported(IEnumerable<Type> postprocessors, IReadOnlyList<string> speedTrees)
-        {
-            if (speedTrees.Count > 0)
-                Stubs.Ignored("SpeedTree 7 assets", $"are not imported ({speedTrees[0]}{(speedTrees.Count > 1 ? $" and {speedTrees.Count - 1} more" : "")}): Unbound makes no tree of them and their postprocessors' {string.Join(" and ", SpeedTreeCallbacks)} are not called");
-            var skipped = Unreachable(speedTrees);
-            foreach (var type in postprocessors) ScriptMessages.WarnNotSent(type, skipped);
+            foreach (var type in postprocessors) ScriptMessages.WarnNotSent(type);
         }
 
         static IEnumerable<Type> PostprocessorTypes()
