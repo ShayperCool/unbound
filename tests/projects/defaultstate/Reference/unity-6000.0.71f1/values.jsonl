@@ -18202,4 +18202,5 @@
 {"key":"UnityEditor.HostView/Property/UnityEngine.Object/name","status":"value","value":"string:"}
 {"key":"UnityEditor.Overlays.Overlay/@factory","status":"excluded","value":"abstract"}
 {"key":"UnityEditor.Overlays.OverlayCanvas/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
+{"key":"UnityEditor.TransformUtils/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}

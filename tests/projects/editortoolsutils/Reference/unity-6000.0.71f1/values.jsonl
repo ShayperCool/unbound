@@ -1,0 +1,235 @@
+{"k":"assetsMenu.tpl.0.CSharp_NewBehaviourScript","v":"<CONTENTS>/Resources/ScriptTemplates/1-Scripting__MonoBehaviour Script-NewMonoBehaviourScript.cs.txt|exists=True"}
+{"k":"assetsMenu.tpl.1.CSharp_NewPlayableBehaviour","v":"<CONTENTS>/Resources/ScriptTemplates/1-Scripting__Playables__Playable Behaviour Script-NewPlayableBehaviour.cs.txt|exists=True"}
+{"k":"assetsMenu.tpl.2.Shader_NewSurfaceShader","v":"<CONTENTS>/Resources/ScriptTemplates/1-Shader__Standard Surface Shader-NewSurfaceShader.shader.txt|exists=True"}
+{"k":"assetsMenu.tpl.3.CSharp_NewSceneTemplatePipelineScript","v":"<CONTENTS>/Resources/ScriptTemplates/103-Scene__Scene Template Pipeline-NewSceneTemplatePipeline.cs.txt|exists=True"}
+{"k":"assetsMenu.tpl.4.CSharp_NewPlayableAsset","v":"<CONTENTS>/Resources/ScriptTemplates/2-Scripting__Playables__Playable Asset Script-NewPlayableAsset.cs.txt|exists=True"}
+{"k":"assetsMenu.tpl.5.CSharp_NewScriptableObjectScript","v":"<CONTENTS>/Resources/ScriptTemplates/2-Scripting__ScriptableObject Script-NewScriptableObjectScript.cs.txt|exists=True"}
+{"k":"assetsMenu.tpl.6.Shader_NewUnlitShader","v":"<CONTENTS>/Resources/ScriptTemplates/2-Shader__Unlit Shader-NewUnlitShader.shader.txt|exists=True"}
+{"k":"assetsMenu.tpl.7.AsmDef_NewEditModeTestAssembly","v":"<CONTENTS>/Resources/ScriptTemplates/20-Scripting__Assembly Definition-NewEditModeTestAssembly.asmdef.txt|exists=True"}
+{"k":"assetsMenu.tpl.8.AsmDef_NewTestAssembly","v":"<CONTENTS>/Resources/ScriptTemplates/21-Scripting__Assembly Definition-NewTestAssembly.asmdef.txt|exists=True"}
+{"k":"assetsMenu.tpl.9.AsmDef_NewAssembly","v":"<CONTENTS>/Resources/ScriptTemplates/22-Scripting__Assembly Definition-NewAssembly.asmdef.txt|exists=True"}
+{"k":"assetsMenu.tpl.10.AsmRef_NewAssemblyReference","v":"<CONTENTS>/Resources/ScriptTemplates/23-Scripting__Assembly Definition Reference-NewAssemblyReference.asmref.txt|exists=True"}
+{"k":"assetsMenu.tpl.11.CSharp_NewEmptyScript","v":"<CONTENTS>/Resources/ScriptTemplates/3-Scripting__Empty C# Script-NewEmptyCSharpScript.cs.txt|exists=True"}
+{"k":"assetsMenu.tpl.12.CSharp_NewTestScript","v":"<CONTENTS>/Resources/ScriptTemplates/3-Scripting__MonoBehaviour Script-NewTestScript.cs.txt|exists=True"}
+{"k":"assetsMenu.tpl.13.Shader_NewImageEffectShader","v":"<CONTENTS>/Resources/ScriptTemplates/3-Shader__Image Effect Shader-NewImageEffectShader.shader.txt|exists=True"}
+{"k":"assetsMenu.tpl.14.Shader_NewComputeShader","v":"<CONTENTS>/Resources/ScriptTemplates/4-Shader__Compute Shader-NewComputeShader.compute.txt|exists=True"}
+{"k":"assetsMenu.tpl.15.Shader_NewRayTracingShader","v":"<CONTENTS>/Resources/ScriptTemplates/5-Shader__Ray Tracing Shader-NewRayTracingShader.raytrace.txt|exists=True"}
+{"k":"assetsMenu.tpl.16.CSharp_NewStateMachineBehaviourScript","v":"<CONTENTS>/Resources/ScriptTemplates/6-Scripting__MonoBehaviour Script-NewStateMachineBehaviourScript.cs.txt|exists=True"}
+{"k":"assetsMenu.tpl.17.CSharp_NewSubStateMachineBehaviourScript","v":"<CONTENTS>/Resources/ScriptTemplates/6-Scripting__MonoBehaviour Script-NewSubStateMachineBehaviourScript.cs.txt|exists=True"}
+{"k":"assetsMenu.imm.empty","v":"False"}
+{"k":"assetsMenu.imm.sceneGo","v":"False"}
+{"k":"assetsMenu.imm.scriptAsset","v":"True|False"}
+{"k":"assetsMenu.imm.pkgAsset","v":"True"}
+{"k":"assetsMenu.imm.mixed","v":"True"}
+{"k":"tu.rot.initial","v":"0,0,0"}
+{"k":"tu.rot.afterSet","v":"370,-45,725"}
+{"k":"tu.rot.localEuler","v":"10,315,5"}
+{"k":"tu.rot.yxz","v":"30,60,90"}
+{"k":"tu.rot.yxzQuat","v":"-0.183,0.5,0.683,0.5"}
+{"k":"tu.rot.getNull","v":"NullReferenceException:Object reference not set to an instance of an object"}
+{"k":"tu.rot.setNull","v":"NullReferenceException:Object reference not set to an instance of an object"}
+{"k":"tu.cp.init1","v":"False"}
+{"k":"tu.cp.initArr","v":"False"}
+{"k":"tu.cp.emptyArr","v":"True"}
+{"k":"tu.cp.nullArrGet","v":"ArgumentNullException:targetObjects:Value cannot be null.\nParameter name: targetObjects"}
+{"k":"tu.cp.nullElemGet.val","v":"False"}
+{"k":"tu.cp.nullElemGet","v":"ok"}
+{"k":"tu.cp.afterTrue1","v":"True|False"}
+{"k":"tu.cp.mixedArr","v":"False"}
+{"k":"tu.cp.bothTrueArr","v":"True"}
+{"k":"tu.cp.bothFalseArr","v":"False|False"}
+{"k":"tu.cp.nullSingleSet","v":"ArgumentNullException:transform:One or more transforms are null\nParameter name: transform"}
+{"k":"tu.cp.nullElemSet","v":"ArgumentNullException:transform:One or more transforms are null\nParameter name: transform"}
+{"k":"tu.cp.nullArrSet","v":"NullReferenceException:Object reference not set to an instance of an object"}
+{"k":"tu.cp.emptyArrSet","v":"ok"}
+{"k":"tu.selDoAll.gos","v":"True"}
+{"k":"tu.selDoAll.transforms","v":"True"}
+{"k":"tu.selDoAll.nonGo","v":"False"}
+{"k":"tu.selDoAll.empty","v":"True"}
+{"k":"tools.locked.initial","v":"0"}
+{"k":"tools.locked.set","v":"32"}
+{"k":"tools.locked.all","v":"-1"}
+{"k":"tools.locked.zero","v":"0"}
+{"k":"tools.guiSetVis","v":"<none>|vis=-1"}
+{"k":"tools.guiSetLock","v":"<none>|lock=0"}
+{"k":"tools.onToolChanged","v":"Move->Rotate,Rotate->Scale,Scale->Move"}
+{"k":"tools.syncToolEnum","v":"<none>"}
+{"k":"tools.repaintAll","v":"<none>"}
+{"k":"tools.handleRect.noView","v":"NullReferenceException:Object reference not set to an instance of an object"}
+{"k":"tools.handleRectRot.noView","v":"NullReferenceException:Object reference not set to an instance of an object"}
+{"k":"tools.lockRect.noView","v":"NullReferenceException:Object reference not set to an instance of an object"}
+{"k":"tools.unlockRect","v":"ok"}
+{"k":"tools.vertexDragEvt.init","v":"KeyDown|V|None"}
+{"k":"tools.vertexDragEvt.set","v":"KeyDown|V"}
+{"k":"tools.vertexDragEvt.afterNull","v":"KeyDown|V|None"}
+{"k":"ed.kLineHeight","v":"18"}
+{"k":"ed.canMulti.single","v":"False"}
+{"k":"ed.canMulti.multi","v":"True"}
+{"k":"ed.canMulti.derived","v":"False"}
+{"k":"ed.isEnabled.sceneGo","v":"True"}
+{"k":"ed.isOpen.sceneGo","v":"True"}
+{"k":"ed.hasLarge.sceneGo","v":"False"}
+{"k":"ed.shouldHideOpen.default","v":"False"}
+{"k":"ed.canOpenMulti.default","v":"True"}
+{"k":"ed.shouldMakeEditable.default","v":"True"}
+{"k":"ed.isEnabled.notEditable","v":"False"}
+{"k":"ed.isOpen.notEditable","v":"True"}
+{"k":"ed.isAppOpen.null","v":"False"}
+{"k":"ed.isAppOpen.sceneGo","v":"True"}
+{"k":"ed.isAppOpen.scriptAsset","v":"True"}
+{"k":"ed.isEnabled.scriptAsset","v":"True"}
+{"k":"ed.hasLarge.scriptAsset","v":"True"}
+{"k":"ed.isAppOpen.pkgAsset","v":"False"}
+{"k":"ed.isEnabled.pkgAsset","v":"False"}
+{"k":"ed.isOpen.pkgAsset","v":"False"}
+{"k":"ed.hasLarge.pkgAsset","v":"True"}
+{"k":"ed.setHidden.true","v":"True"}
+{"k":"ed.setHidden.false","v":"False"}
+{"k":"ed.setCtx.context","v":"True"}
+{"k":"ed.setCtx.afterSo","v":"False|True"}
+{"k":"ed.dirty.init","v":"True"}
+{"k":"ed.dirty.setTrue","v":"True"}
+{"k":"ed.dirty.setFalse","v":"False"}
+{"k":"ed.viewer.init","v":"True"}
+{"k":"ed.forceReload","v":"ok"}
+{"k":"ed.bounds.go","v":"0,0,0|0,0,0"}
+{"k":"ed.bounds.transform","v":"11,1,1|4,6,8"}
+{"k":"ed.bounds.meshRenderer","v":"11,1,1|4,6,8"}
+{"k":"ed.bounds.so","v":"0,0,0|0,0,0"}
+{"k":"ed.tmo.bounds","v":"0,0,0|0,0,0"}
+{"k":"ed.tmo.boundsMulti","v":"16,1,1|14,6,8"}
+{"k":"ed.tmo.survives","v":"False"}
+{"k":"ed.tmo.idMatches","v":"True"}
+{"k":"ed.tmo.avail","v":"True"}
+{"k":"ed.tmo.availScript","v":"False"}
+{"k":"ed.optBlock","v":"False|-1"}
+{"k":"ed.onOpt","v":"False|Error:Not supported"}
+{"k":"ed.cleanupPropEd","v":"ok"}
+{"k":"ed.onPostIconGui.init","v":"True"}
+{"k":"ed.isEnabled.destroyed","v":"False"}
+{"k":"ed.soExc","v":"SerializedObjectNotCreatableException|bad target"}
+{"k":"gui.setCursor","v":"Error:EditorGUIUtility.SetCurrentViewCursor called outside an editor OnGUI"}
+{"k":"gui.clrCursor","v":"Error:EditorGUIUtility.ClearCurrentViewCursor called outside an editor OnGUI"}
+{"k":"gui.loadIcon.null","v":"True"}
+{"k":"gui.loadIcon.empty","v":"True"}
+{"k":"gui.loadIcon.moveLight","v":"MoveTool"}
+{"k":"gui.loadIcon.moveDark","v":"d_MoveTool"}
+{"k":"gui.loadIcon.missing","v":"True"}
+{"k":"gui.rgvc.count","v":"3"}
+{"k":"gui.rgvc.3","v":"ok"}
+{"k":"gui.rgvc.4","v":"ok"}
+{"k":"gui.rgvc.5","v":"ok"}
+{"k":"ieu.count.0","v":"0.0"}
+{"k":"ieu.count.1","v":"1.0"}
+{"k":"ieu.count.499","v":"499.0"}
+{"k":"ieu.count.500","v":"0.5k"}
+{"k":"ieu.count.999","v":"1.0k"}
+{"k":"ieu.count.1000","v":"1.0k"}
+{"k":"ieu.count.1500","v":"1.5k"}
+{"k":"ieu.count.499999","v":"500.0k"}
+{"k":"ieu.count.500000","v":"0.5M"}
+{"k":"ieu.count.1000000","v":"1.0M"}
+{"k":"ieu.count.499999999","v":"0.5G"}
+{"k":"ieu.count.500000000","v":"0.5G"}
+{"k":"ieu.count.1000000000","v":"1.0G"}
+{"k":"ieu.count.2500000000","v":"2.5G"}
+{"k":"ieu.passV2","v":"1.5,-2.25"}
+{"k":"ieu.passC32","v":"10,20,30,40"}
+{"k":"ieu.appExt.osx","v":"app"}
+{"k":"ieu.appExt.win","v":"exe"}
+{"k":"ieu.appExt.linux","v":""}
+{"k":"ieu.appExt.android","v":""}
+{"k":"ieu.isScript.null","v":"False"}
+{"k":"ieu.isScript.empty","v":"False"}
+{"k":"ieu.isScript.cs","v":"True"}
+{"k":"ieu.isScript.csUpper","v":"True"}
+{"k":"ieu.isScript.txt","v":"False"}
+{"k":"ieu.isScript.missingDll","v":"False"}
+{"k":"ieu.isScript.managedDll","v":"True"}
+{"k":"ieu.scriptGuids.hasProbe","v":"True"}
+{"k":"ieu.scriptGuids.noPkg","v":"True"}
+{"k":"ieu.isUnityAsm.go","v":"True"}
+{"k":"ieu.isUnityAsm.ed","v":"True"}
+{"k":"ieu.isUnityAsm.str","v":"False"}
+{"k":"ieu.isUnityAsm.probe","v":"False"}
+{"k":"ieu.sl.count","v":"1"}
+{"k":"ieu.sl.name0","v":"Default"}
+{"k":"ieu.sl.nameOob","v":"<unknown layer>"}
+{"k":"ieu.sl.nameNeg","v":"<unknown layer>"}
+{"k":"ieu.sl.id0","v":"0"}
+{"k":"ieu.sl.idOob","v":"0"}
+{"k":"ieu.sl.fromId0","v":"Default"}
+{"k":"ieu.sl.fromIdBad","v":"<unknown layer>"}
+{"k":"ieu.sl.locked0","v":"False"}
+{"k":"ieu.sl.isDef0","v":"True"}
+{"k":"ieu.sl.isDefOob","v":"False"}
+{"k":"ieu.sl.names","v":"Default"}
+{"k":"ieu.sl.ids","v":"0"}
+{"k":"ieu.exp.initNonNull","v":"True"}
+{"k":"ieu.exp.afterSet","v":"101,202"}
+{"k":"ieu.exp.afterEmpty","v":"0"}
+{"k":"ieu.exp.setNull","v":"ok|len=0"}
+{"k":"ieu.screen.def","v":"1920x1080"}
+{"k":"ieu.screen.web","v":"960x600"}
+{"k":"ieu.screen.remote","v":"0x0"}
+{"k":"ieu.depth.same","v":"0"}
+{"k":"ieu.depth.parentChild","v":"-1"}
+{"k":"ieu.depth.childParent","v":"1"}
+{"k":"ieu.depth.rootGrand","v":"-1"}
+{"k":"ieu.depth.grandRoot","v":"1"}
+{"k":"ieu.depth.sibAB","v":"-1"}
+{"k":"ieu.depth.sibBA","v":"1"}
+{"k":"ieu.depth.gcVsUncle","v":"0"}
+{"k":"ieu.depth.uncleVsGc","v":"0"}
+{"k":"ieu.depth.cousins","v":"-1"}
+{"k":"ieu.depth.deepCousin","v":"0"}
+{"k":"ieu.depth.cousinDeep","v":"0"}
+{"k":"ieu.depth.rootsAB","v":"0"}
+{"k":"ieu.depth.rootsBA","v":"0"}
+{"k":"ieu.dll.null","v":"Native|False|False"}
+{"k":"ieu.dll.empty","v":"Native|False|False"}
+{"k":"ieu.dll.missing","v":"Unknown|False|False"}
+{"k":"ieu.dll.text","v":"Native|False|False"}
+{"k":"ieu.dll.managed","v":"ManagedNET40|True|True"}
+{"k":"eu.yaml.null","v":"False"}
+{"k":"eu.yaml.empty","v":"False"}
+{"k":"eu.yaml.plain","v":"True"}
+{"k":"eu.yaml.headerOnly","v":"True"}
+{"k":"eu.yaml.headerTag","v":"True"}
+{"k":"eu.yaml.validGo","v":"True"}
+{"k":"eu.yaml.noHeaderDoc","v":"True"}
+{"k":"eu.yaml.malformed","v":"False"}
+{"k":"eu.yaml.tabIndent","v":"True"}
+{"k":"eu.yaml.tabSecondKey","v":"True"}
+{"k":"eu.yaml.unclosedQuote","v":"True"}
+{"k":"eu.yaml.unclosedQuoteStart","v":"True"}
+{"k":"eu.yaml.unclosedSingleQuote","v":"True"}
+{"k":"eu.yaml.unclosedBrace","v":"False"}
+{"k":"eu.yaml.unclosedBracket","v":"False"}
+{"k":"eu.yaml.badIndent","v":"True"}
+{"k":"eu.yaml.doubleColon","v":"True"}
+{"k":"eu.yaml.whitespaceOnly","v":"True"}
+{"k":"eu.yaml.docUnclosedQuote","v":"True"}
+{"k":"eu.yaml.extraCloseBrace","v":"True"}
+{"k":"eu.yaml.extraCloseBracket","v":"True"}
+{"k":"eu.yaml.mismatchedFlow","v":"False"}
+{"k":"eu.yaml.quotedBrace","v":"True"}
+{"k":"eu.yaml.commentBrace","v":"True"}
+{"k":"eu.yaml.badDirective","v":"True"}
+{"k":"eu.cdh.null.len","v":"0"}
+{"k":"eu.cdh.null","v":"ok"}
+{"k":"eu.cdh.empty","v":"0"}
+{"k":"eu.cdh.root","v":"GameObject:CDH_Child,GameObject:CDH_Grand,GameObject:CDH_Root,MeshFilter:CDH_Child,Transform:CDH_Child,Transform:CDH_Grand,Transform:CDH_Root"}
+{"k":"eu.cdh.rootAndChild","v":"GameObject:CDH_Child,GameObject:CDH_Grand,GameObject:CDH_Root,MeshFilter:CDH_Child,Transform:CDH_Child,Transform:CDH_Grand,Transform:CDH_Root"}
+{"k":"eu.cdh.component","v":"GameObject:CDH_Child,GameObject:CDH_Grand,MeshFilter:CDH_Child,Transform:CDH_Child,Transform:CDH_Grand"}
+{"k":"eu.cdh.withNull","v":"TUHelperSO:CDH_SO"}
+{"k":"eu.cdh.so","v":"TUHelperSO:CDH_SO"}
+{"k":"eu.camAnim.ok","v":"<none>"}
+{"k":"eu.camAnim.null","v":"ArgumentNullException:camera:Value cannot be null.\nParameter name: camera"}
+{"k":"eu.camAnimTime.null","v":"ArgumentNullException:camera:Value cannot be null.\nParameter name: camera"}
+{"k":"eu.selState.ok","v":"<none>"}
+{"k":"eu.selState.null","v":"ok"}
+{"k":"eu.selWf.ok","v":"<none>"}
+{"k":"eu.warnPrefab.go.val","v":"True"}
+{"k":"eu.warnPrefab.go","v":"<none>"}
+{"k":"complete","v":true}

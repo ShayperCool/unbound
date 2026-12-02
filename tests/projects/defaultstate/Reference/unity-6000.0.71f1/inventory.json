@@ -3080,6 +3080,12 @@
     },
     {
       "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditor.TransformUtils"
+    },
+    {
+      "category": "class",
       "module": "UnityEditor.TextRenderingModule",
       "status": "candidate",
       "type": "UnityEditor.TrueTypeFontImporter"
