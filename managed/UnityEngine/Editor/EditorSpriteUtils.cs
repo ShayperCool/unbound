@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using Unbound.Runtime;
@@ -129,22 +130,31 @@ namespace UnityEditorInternal
                     continue;
                 }
 
-                bool handled = false;
+                bool subsumed = false;
+                int replacedIdx = -1;
                 for (int i = 0; i < largeRects.Count; i++)
                 {
                     if (ContainsRect(bounds, largeRects[i]))
                     {
-                        largeRects[i] = bounds;
-                        handled = true;
-                        break;
+                        if (replacedIdx < 0)
+                        {
+                            largeRects[i] = bounds;
+                            replacedIdx = i;
+                        }
+                        else
+                        {
+                            largeRects.RemoveAt(i);
+                            i--;
+                        }
+                        continue;
                     }
-                    if (ContainsRect(largeRects[i], bounds))
+                    if (replacedIdx < 0 && ContainsRect(largeRects[i], bounds))
                     {
-                        handled = true;
+                        subsumed = true;
                         break;
                     }
                 }
-                if (!handled)
+                if (replacedIdx < 0 && !subsumed)
                     largeRects.Add(bounds);
             }
 
@@ -319,12 +329,13 @@ namespace UnityEditor
         }
     }
 
-    /// <summary>Saves and restores the active render texture and raw viewport rect
-    /// (Unity 6000.0.71f1, <c>tests/projects/spriteeditorutils</c> <c>savedRT.*</c>).</summary>
+    /// <summary>Saves and restores the GL matrix stack, active render texture, raw viewport rect,
+    /// and raw scissor rect (Unity 6000.0.71f1, <c>tests/projects/spriteeditorutils</c> <c>savedRT.*</c>).</summary>
     internal partial class SavedRenderTargetState
     {
         readonly RenderTexture m_SavedRenderTexture;
         readonly Rect m_SavedViewport;
+        readonly Rect m_SavedScissor;
 
         internal SavedRenderTargetState()
         {
@@ -333,8 +344,11 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SavedRenderTargetState.ctor");
                 return;
             }
-            m_SavedRenderTexture = RenderTexture.active;
+            GL.PushMatrix();
+            if (ShaderUtil.hardwareSupportsRectRenderTexture)
+                m_SavedRenderTexture = RenderTexture.active;
             m_SavedViewport = ShaderUtil.rawViewportRect;
+            m_SavedScissor = ShaderUtil.rawScissorRect;
         }
 
         [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
@@ -345,8 +359,11 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SavedRenderTargetState.Restore");
                 return;
             }
-            EditorGUIUtility.SetRenderTextureNoViewport(m_SavedRenderTexture);
+            if (ShaderUtil.hardwareSupportsRectRenderTexture)
+                EditorGUIUtility.SetRenderTextureNoViewport(m_SavedRenderTexture);
             ShaderUtil.rawViewportRect = m_SavedViewport;
+            ShaderUtil.rawScissorRect = m_SavedScissor;
+            GL.PopMatrix();
         }
     }
 
@@ -576,16 +593,7 @@ namespace UnityEditor
             if (textureImporter.spriteImportMode == SpriteImportMode.None)
             {
                 textureImporter.spriteImportMode = SpriteImportMode.Single;
-                AssetDatabase.WriteImportSettingsIfDirty(assetPath);
-                try
-                {
-                    AssetDatabase.StartAssetEditing();
-                    AssetDatabase.ImportAsset(assetPath);
-                }
-                finally
-                {
-                    AssetDatabase.StopAssetEditing();
-                }
+                textureImporter.SaveAndReimport();
             }
 
             return AssetDatabase.LoadAllAssetsAtPath(assetPath).FirstOrDefault(t => t is Sprite) as Sprite;
@@ -629,6 +637,7 @@ namespace UnityEditor
 
         void OnEnable()
         {
+            if (!Compat.EditorSpriteUtilsMeasured) return;
             m_ElementStringBuilder = new StringBuilder();
             if (targets == null || targets.Length == 0 || sprite == null) return;
             var so = serializedObject;
@@ -643,8 +652,8 @@ namespace UnityEditor
                 : new Vector2(
                     sprite.rect.width > 0f ? sprite.pivot.x / sprite.rect.width : 0f,
                     sprite.rect.height > 0f ? sprite.pivot.y / sprite.rect.height : 0f);
-            m_SpriteAlignmentContent = new GUIContent(string.Format(Styles.spriteAlignmentText.text, normalizedPivot.x, normalizedPivot.y));
-            m_SpriteBorderContent = new GUIContent(string.Format(Styles.borderText.text, m_BorderValue.x, m_BorderValue.y, m_BorderValue.z, m_BorderValue.w));
+            m_SpriteAlignmentContent = new GUIContent(string.Format(CultureInfo.InvariantCulture, Styles.spriteAlignmentText.text, normalizedPivot.x, normalizedPivot.y));
+            m_SpriteBorderContent = new GUIContent(string.Format(CultureInfo.InvariantCulture, Styles.borderText.text, m_BorderValue.x, m_BorderValue.y, m_BorderValue.z, m_BorderValue.w));
         }
 
         void CheckBorderHasSameValue()
@@ -714,7 +723,7 @@ namespace UnityEditor
                 var pf = (ObjectField)element;
                 m_ElementStringBuilder ??= new StringBuilder();
                 m_ElementStringBuilder.Clear();
-                m_ElementStringBuilder.AppendFormat(Styles.elementText.text, i);
+                m_ElementStringBuilder.AppendFormat(CultureInfo.InvariantCulture, Styles.elementText.text, i);
                 pf.label = m_ElementStringBuilder.ToString();
                 var objReference = m_ScriptableObjects.GetArrayElementAtIndex(i).objectReferenceValue;
                 pf.SetValueWithoutNotify(objReference);
@@ -937,12 +946,12 @@ namespace UnityEditor
             if (!Compat.EditorSpriteUtilsMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.SpriteInspector.GetInfoString");
-                return default;
+                return "";
             }
             if (targets == null || targets.Length == 0 || target == null) return "";
             Sprite spr = target as Sprite;
             if (spr == null) return "";
-            return string.Format("({0}x{1})", (int)spr.rect.width, (int)spr.rect.height);
+            return string.Format(CultureInfo.InvariantCulture, "({0}x{1})", (int)spr.rect.width, (int)spr.rect.height);
         }
     }
 }

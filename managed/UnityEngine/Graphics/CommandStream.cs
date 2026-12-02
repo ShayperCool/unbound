@@ -579,6 +579,22 @@ namespace Unbound.Runtime
             Rect(pixels);
         }
 
+        /// <summary>The active GPU viewport rectangle in pixels, resolving the full-target
+        /// sentinel written by <see cref="SetTarget"/> to the active render target (or screen)
+        /// dimensions.</summary>
+        internal static Rect EffectiveViewport()
+        {
+            var vp = s_State.Viewport;
+            if (vp.width < float.MaxValue * 0.5f && vp.height < float.MaxValue * 0.5f)
+                return vp;
+            var active = RenderTexture.ActiveTarget;
+            if (active != null)
+                return new Rect(0, 0, active.width, active.height);
+            return new Rect(0, 0, Screen.width, Screen.height);
+        }
+
+        internal static void SetViewportStateOnly(Rect pixels) => s_State.Viewport = pixels;
+
         internal static void Camera(in Matrix4x4 view, in Matrix4x4 projection, uint flags = 0)
         {
             s_State.View = view;

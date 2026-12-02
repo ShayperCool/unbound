@@ -9,7 +9,9 @@
 {"k":"isu.grid.fractional","v":"4:(1,9.6,5.6,4.4);(7,9.6,5.6,4.4);(1,4.6,5.6,4.4);(7,4.6,5.6,4.4)"}
 {"k":"isu.grid.negOffset","v":"2:(-2,9,8,8);(6,1,8,8)"}
 {"k":"isu.grid.negPad","v":"4:(0,8,8,8);(6,8,8,8);(0,2,8,8);(6,2,8,8)"}
+{"k":"isu.grid.fracNegPad","v":"9:(1,9.5,5.5,5.5);(5,9.5,5.5,5.5);(9,9.5,5.5,5.5);(1,5.5,5.5,5.5);(5,5.5,5.5,5.5);(9,5.5,5.5,5.5);(1,1.5,5.5,5.5);(5,1.5,5.5,5.5);(9,1.5,5.5,5.5)"}
 {"k":"isu.grid.largerThanTex","v":"0:"}
+{"k":"isu.grid.fracKeepFalse","v":"2:(1,4.6,5.6,4.4);(7,4.6,5.6,4.4)"}
 {"k":"isu.grid.emptyFalse","v":"0:"}
 {"k":"isu.grid.emptyTrue","v":"4:(0,8,8,8);(8,8,8,8);(0,0,8,8);(8,0,8,8)"}
 {"k":"isu.auto.empty","v":"0:"}
@@ -21,6 +23,11 @@
 {"k":"isu.auto.negParams","v":"5:(4,20,6,6);(18,22,6,6);(2,2,6,6);(16,4,2,2);(20,2,6,6)"}
 {"k":"isu.auto.diag8","v":"1:(2,2,8,8)"}
 {"k":"isu.auto.nested","v":"1:(2,2,14,14)"}
+{"k":"isu.auto.arch2","v":"1:(2,2,18,10)"}
+{"k":"isu.auto.touchExtrude","v":"2:(0,0,8,8);(8,8,8,8)"}
+{"k":"isu.auto.unionDown","v":"3:(0,2,4,4);(14,2,4,14);(22,11,4,4)"}
+{"k":"isu.auto.alpha1","v":"1:(2,2,6,6)"}
+{"k":"isu.auto.distMetric","v":"2:(0,0,23,4);(25,0,4,4)"}
 {"k":"isu.auto.sameXTie","v":"3:(2,8,4,4);(10,2,4,12);(2,2,4,4)"}
 {"k":"isu.auto.extrudeClamp","v":"1:(0,0,9,9)"}
 {"k":"isu.grid.unreadableRuntime","v":"1:(0,0,8,8)"}
@@ -68,6 +75,12 @@
 {"k":"tu.linearSampled.null","v":"EX:ArgumentNullException"}
 {"k":"tu.linearSampled.srgb","v":"False"}
 {"k":"tu.linearSampled.linear","v":"True"}
+{"k":"tu.linearSampled.tArrSrgb","v":"False"}
+{"k":"tu.linearSampled.tArrLin","v":"True"}
+{"k":"tu.linearSampled.t3d","v":"True"}
+{"k":"tu.linearSampled.cube","v":"True"}
+{"k":"tu.linearSampled.rtSrgb","v":"True"}
+{"k":"tu.linearSampled.rtLin","v":"True"}
 {"k":"tu.texelSize.null","v":"EX:ArgumentNullException"}
 {"k":"tu.texelSize.t2d","v":"(0.0625,0.0313,16,32)"}
 {"k":"tu.texelSize.rt","v":"(0.0313,0.0625,32,16)"}
@@ -104,7 +117,16 @@
 {"k":"tu.isDoubleLDR.SingleChannelRed","v":"False"}
 {"k":"tu.isRGBM.SingleChannelAlpha","v":"False"}
 {"k":"tu.isDoubleLDR.SingleChannelAlpha","v":"False"}
+{"k":"vp.afterSetActive","v":"(0,0,128,128)"}
+{"k":"vp.afterGLViewport","v":"(8,12,32,24)"}
+{"k":"vp.noVpTarget","v":"True"}
+{"k":"vp.noVpPreserved","v":"(8,12,32,24)"}
+{"k":"scissor.afterSet","v":"(0,0,0,0)"}
+{"k":"scissor.afterEnable","v":"(2,4,14,12)"}
 {"k":"savedRT.restored","v":"True"}
+{"k":"savedRT.vpRestored","v":"(5,7,30,20)"}
+{"k":"savedRT.scissorRestored","v":"(2,4,14,12)"}
+{"k":"savedRT.modelviewRestored","v":"True"}
 {"k":"egu.blit2srgb.nonNull","v":"True"}
 {"k":"egu.blit2srgb.shader","v":"Hidden/GUITextureBlit2SRGB"}
 {"k":"egu.blit2srgb.manualFloat","v":"0"}
@@ -131,6 +153,9 @@
 {"k":"su.t2ss.null","v":"0:"}
 {"k":"su.t2s.single","v":"ProbeSingleSprite"}
 {"k":"su.t2s.default","v":"True"}
+{"k":"su.t2ss.modeNoneBefore","v":"0"}
+{"k":"su.t2ss.modeNone","v":"1:ProbeSpriteModeNone"}
+{"k":"su.t2ss.modeNoneAfterMode","v":"Single"}
 {"k":"su.getSprites.sprite","v":"1:ProbeSingleSprite"}
 {"k":"su.getSprites.tex","v":"2:TileA,TileB"}
 {"k":"su.getSprites.runtime","v":"0:"}
@@ -141,6 +166,7 @@
 {"k":"su.drop.unnamed","v":"Sprite"}
 {"k":"su.dup.null","v":"True"}
 {"k":"su.dup.rtRestored","v":"True"}
+{"k":"su.dup.vpRestored","v":"(4,6,12,10)"}
 {"k":"su.dup.8x8.meta","v":"8x8:RGBA32:mips=1:alpha=True"}
 {"k":"su.dup.8x8.pixels","v":"BL=255,0,0,255|BR=0,255,0,255|TL=0,0,255,255|TR=255,255,0,255"}
 {"k":"su.dup.4x4mip.meta","v":"4x4:RGBA32:mips=3"}
@@ -169,6 +195,17 @@
 {"k":"si.editor.gui.lv.name","v":"unity-list-m_ScriptableObjects"}
 {"k":"si.editor.gui.lv.headerTitle","v":"ScriptableObjects"}
 {"k":"si.editor.gui.lv.bindingPath","v":"m_ScriptableObjects"}
+{"k":"si.editor.gui.lv.userDataIsProp","v":"True"}
+{"k":"si.editor.gui.lv.userDataPath","v":"m_ScriptableObjects"}
+{"k":"si.so.pivotFound","v":"True"}
+{"k":"si.so.pivotType","v":"Vector2"}
+{"k":"si.so.pivotVal","v":"(0.25,0.75)"}
+{"k":"si.so.objsFound","v":"True"}
+{"k":"si.so.objsIsArray","v":"True"}
+{"k":"si.so.objsSize","v":"1"}
+{"k":"si.so.objs0Name","v":"ProbeSO"}
+{"k":"si.custom.alignText","v":"X:0.25, Y:0.75"}
+{"k":"si.custom.lvUserDataSize","v":"1"}
 {"k":"si.multi.count","v":"2"}
 {"k":"si.multi.info","v":"(8x8)"}
 {"k":"si.multi.hasPreview","v":"True"}

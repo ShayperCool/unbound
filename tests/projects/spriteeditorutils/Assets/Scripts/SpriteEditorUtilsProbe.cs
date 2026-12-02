@@ -197,7 +197,16 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         Row("isu.grid.fractional", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(gridTex, new Vector2(1.7f, 2.3f), new Vector2(5.6f, 4.4f), new Vector2(1.5f, 1.5f), true)));
         Row("isu.grid.negOffset", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(gridTex, new Vector2(-2, -1), new Vector2(8, 8), Vector2.zero, false)));
         Row("isu.grid.negPad", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(gridTex, Vector2.zero, new Vector2(8, 8), new Vector2(-2, -2), true)));
+        Row("isu.grid.fracNegPad", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(gridTex, new Vector2(1, 1), new Vector2(5.5f, 5.5f), new Vector2(-0.5f, -0.5f), true)));
         Row("isu.grid.largerThanTex", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(gridTex, Vector2.zero, new Vector2(32, 32), Vector2.zero, true)));
+
+        // Fractional keepEmptyRects=false boundary check
+        var fracKeepTex = MakeClear(16, 16);
+        fracKeepTex.SetPixel(4, 5, new Color32(255, 255, 255, 255));
+        fracKeepTex.SetPixel(9, 6, new Color32(255, 255, 255, 255));
+        fracKeepTex.Apply(false, false);
+        Row("isu.grid.fracKeepFalse", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(fracKeepTex, new Vector2(1.7f, 2.3f), new Vector2(5.6f, 4.4f), new Vector2(1.5f, 1.5f), false)));
+        DestroyImmediate(fracKeepTex);
 
         // Completely transparent texture
         var emptyTex = MakeClear(16, 16);
@@ -243,6 +252,51 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         FillRect(nestTex, 7, 7, 4, 4, new Color32(0, 255, 0, 255));
         nestTex.Apply(false, false);
         Row("isu.auto.nested", Rects(InternalSpriteUtility.GenerateAutomaticSpriteRectangles(nestTex, 4, 0)));
+
+        // Arch scanned after two earlier inner islands (tests replacing/removing ALL contained rects)
+        var archTex = MakeClear(24, 16);
+        FillRect(archTex, 4, 2, 4, 4, new Color32(255, 0, 0, 255));
+        FillRect(archTex, 10, 2, 4, 4, new Color32(0, 255, 0, 255));
+        FillRect(archTex, 18, 2, 2, 10, new Color32(0, 0, 255, 255));
+        FillRect(archTex, 2, 10, 18, 2, new Color32(0, 0, 255, 255));
+        FillRect(archTex, 2, 3, 2, 9, new Color32(0, 0, 255, 255));
+        archTex.Apply(false, false);
+        Row("isu.auto.arch2", Rects(InternalSpriteUtility.GenerateAutomaticSpriteRectangles(archTex, 4, 0)));
+        DestroyImmediate(archTex);
+
+        // Touching extruded rows: (2,2,4,4) and (10,10,4,4) with extrudeSize=2 -> y=[0..8] and y=[8..16]
+        var touchTex = MakeClear(24, 24);
+        FillRect(touchTex, 2, 2, 4, 4, new Color32(255, 0, 0, 255));
+        FillRect(touchTex, 10, 10, 4, 4, new Color32(0, 255, 0, 255));
+        touchTex.Apply(false, false);
+        Row("isu.auto.touchExtrude", Rects(InternalSpriteUtility.GenerateAutomaticSpriteRectangles(touchTex, 4, 2)));
+        DestroyImmediate(touchTex);
+
+        // Downward UnionRect pivot ordering test (S=(14,2,2,2) merges with C=(14,12,4,4) at dist 8 vs A=(0,2,4,4) at dist 10 and B=(22,11,4,4) at dist 9.22)
+        var unionDownTex = MakeClear(28, 20);
+        FillRect(unionDownTex, 0, 2, 4, 4, new Color32(255, 0, 0, 255));
+        FillRect(unionDownTex, 22, 11, 4, 4, new Color32(0, 255, 0, 255));
+        FillRect(unionDownTex, 14, 12, 4, 4, new Color32(0, 0, 255, 255));
+        FillRect(unionDownTex, 14, 2, 2, 2, new Color32(255, 255, 255, 255));
+        unionDownTex.Apply(false, false);
+        Row("isu.auto.unionDown", Rects(InternalSpriteUtility.GenerateAutomaticSpriteRectangles(unionDownTex, 4, 0)));
+        DestroyImmediate(unionDownTex);
+
+        // Automatic alpha=1 threshold test
+        var alpha1Tex = MakeClear(16, 16);
+        FillRect(alpha1Tex, 2, 2, 6, 6, new Color32(255, 255, 255, 1));
+        alpha1Tex.Apply(false, false);
+        Row("isu.auto.alpha1", Rects(InternalSpriteUtility.GenerateAutomaticSpriteRectangles(alpha1Tex, 4, 0)));
+        DestroyImmediate(alpha1Tex);
+
+        // Small-island absorption distance metric: edge picks A(0,0,20,4), center picks B(25,0,4,4)
+        var distTex = MakeClear(32, 8);
+        FillRect(distTex, 0, 0, 20, 4, new Color32(255, 0, 0, 255));
+        FillRect(distTex, 25, 0, 4, 4, new Color32(0, 255, 0, 255));
+        FillRect(distTex, 21, 0, 2, 2, new Color32(255, 255, 255, 255));
+        distTex.Apply(false, false);
+        Row("isu.auto.distMetric", Rects(InternalSpriteUtility.GenerateAutomaticSpriteRectangles(distTex, 4, 0)));
+        DestroyImmediate(distTex);
 
         // Same-x vertical stacking in one row-band (tests yMax tie-breaker)
         var tieTex = MakeClear(24, 24);
@@ -353,6 +407,11 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         var cube = new Cubemap(8, TextureFormat.RGBA32, true);
         var t3d = new Texture3D(4, 4, 4, TextureFormat.RGBA32, false);
         var tArr = new Texture2DArray(8, 8, 3, TextureFormat.RGBA32, true);
+        var tArrLin = new Texture2DArray(8, 8, 3, TextureFormat.RGBA32, false, true);
+        var rtLin = new RenderTexture(16, 16, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+        rtLin.Create();
+        var rtSrgb = new RenderTexture(16, 16, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
+        rtSrgb.Create();
         var impSingle = AssetDatabase.LoadAssetAtPath<Texture2D>(singlePath);
 
         Row("tu.mipCount.null", TryType(() => M("GetMipmapCount").Invoke(null, new object[] { null }).ToString()));
@@ -384,6 +443,12 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         Row("tu.linearSampled.null", TryType(() => M("GetLinearSampled").Invoke(null, new object[] { null }).ToString()));
         Row("tu.linearSampled.srgb", M("GetLinearSampled").Invoke(null, new object[] { tPotNoMip }));
         Row("tu.linearSampled.linear", M("GetLinearSampled").Invoke(null, new object[] { tPotMip }));
+        Row("tu.linearSampled.tArrSrgb", M("GetLinearSampled").Invoke(null, new object[] { tArr }));
+        Row("tu.linearSampled.tArrLin", M("GetLinearSampled").Invoke(null, new object[] { tArrLin }));
+        Row("tu.linearSampled.t3d", M("GetLinearSampled").Invoke(null, new object[] { t3d }));
+        Row("tu.linearSampled.cube", M("GetLinearSampled").Invoke(null, new object[] { cube }));
+        Row("tu.linearSampled.rtSrgb", M("GetLinearSampled").Invoke(null, new object[] { rtSrgb }));
+        Row("tu.linearSampled.rtLin", M("GetLinearSampled").Invoke(null, new object[] { rtLin }));
 
         Row("tu.texelSize.null", TryType(() => V4((Vector4)M("GetTexelSizeVector").Invoke(null, new object[] { null }))));
         Row("tu.texelSize.t2d", V4((Vector4)M("GetTexelSizeVector").Invoke(null, new object[] { tPotNoMip })));
@@ -414,24 +479,64 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         DestroyImmediate(cube);
         DestroyImmediate(t3d);
         DestroyImmediate(tArr);
+        DestroyImmediate(tArrLin);
+        rtLin.Release();
+        DestroyImmediate(rtLin);
+        rtSrgb.Release();
+        DestroyImmediate(rtSrgb);
     }
+
+    static string R4(Rect r) => string.Format(CultureInfo.InvariantCulture, "({0:0.###},{1:0.###},{2:0.###},{3:0.###})", r.x, r.y, r.width, r.height);
 
     static void RecordSavedRenderTargetAndBlitMaterial()
     {
         var editorAsm = typeof(Editor).Assembly;
         var savedRtType = editorAsm.GetType("UnityEditor.SavedRenderTargetState");
         var restore = savedRtType.GetMethod("Restore", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        var rawVpProp = typeof(ShaderUtil).GetProperty("rawViewportRect", BindingFlags.Static | BindingFlags.NonPublic);
+        var rawScissorProp = typeof(ShaderUtil).GetProperty("rawScissorRect", BindingFlags.Static | BindingFlags.NonPublic);
+        var setRtNoVp = typeof(EditorGUIUtility).GetMethod("SetRenderTextureNoViewport", BindingFlags.Static | BindingFlags.NonPublic);
 
-        var rtA = RenderTexture.GetTemporary(16, 16, 0);
-        var rtB = RenderTexture.GetTemporary(16, 16, 0);
+        var rtA = RenderTexture.GetTemporary(128, 128, 0);
+        var rtB = RenderTexture.GetTemporary(64, 64, 0);
         var origActive = RenderTexture.active;
         try
         {
             RenderTexture.active = rtA;
+            Row("vp.afterSetActive", R4((Rect)rawVpProp.GetValue(null)));
+
+            GL.Viewport(new Rect(8, 12, 32, 24));
+            Row("vp.afterGLViewport", R4((Rect)rawVpProp.GetValue(null)));
+
+            setRtNoVp.Invoke(null, new object[] { rtB });
+            Row("vp.noVpTarget", ReferenceEquals(RenderTexture.active, rtB));
+            Row("vp.noVpPreserved", R4((Rect)rawVpProp.GetValue(null)));
+
+            RenderTexture.active = rtA;
+            GL.Viewport(new Rect(5, 7, 30, 20));
+            rawScissorProp.SetValue(null, new Rect(1, 2, 10, 10));
+            Row("scissor.afterSet", R4((Rect)rawScissorProp.GetValue(null)));
+            var cb = new UnityEngine.Rendering.CommandBuffer();
+            cb.EnableScissorRect(new Rect(2, 4, 14, 12));
+            Graphics.ExecuteCommandBuffer(cb);
+            Row("scissor.afterEnable", R4((Rect)rawScissorProp.GetValue(null)));
+            GL.LoadIdentity();
+
             var saved = Activator.CreateInstance(savedRtType, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, null, null);
             RenderTexture.active = rtB;
+            GL.Viewport(new Rect(0, 0, 16, 16));
+            rawScissorProp.SetValue(null, new Rect(3, 4, 6, 8));
+            GL.MultMatrix(Matrix4x4.Translate(new Vector3(10, 20, 30)));
             restore.Invoke(saved, null);
+
             Row("savedRT.restored", ReferenceEquals(RenderTexture.active, rtA));
+            Row("savedRT.vpRestored", R4((Rect)rawVpProp.GetValue(null)));
+            Row("savedRT.scissorRestored", R4((Rect)rawScissorProp.GetValue(null)));
+            Row("savedRT.modelviewRestored", GL.modelview == Matrix4x4.identity);
+            cb.Clear();
+            cb.DisableScissorRect();
+            Graphics.ExecuteCommandBuffer(cb);
+            cb.Dispose();
         }
         finally
         {
@@ -500,6 +605,23 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         Row("su.t2s.single", ((Sprite)t2sFn.Invoke(null, new object[] { impSingleTex }))?.name ?? "<null>");
         Row("su.t2s.default", t2sFn.Invoke(null, new object[] { impDefaultTex }) == null);
 
+        // GenerateDefaultSprite reimport branch (TextureImporterType.Sprite with SpriteImportMode.None)
+        const string modeNonePath = "Assets/Sprites/ProbeSpriteModeNone.png";
+        AssetDatabase.CopyAsset(defaultPath, modeNonePath);
+        var modeNoneImp = AssetImporter.GetAtPath(modeNonePath) as TextureImporter;
+        if (modeNoneImp != null)
+        {
+            modeNoneImp.textureType = TextureImporterType.Sprite;
+            modeNoneImp.spriteImportMode = SpriteImportMode.None;
+            modeNoneImp.SaveAndReimport();
+        }
+        var modeNoneTex = AssetDatabase.LoadAssetAtPath<Texture2D>(modeNonePath);
+        Row("su.t2ss.modeNoneBefore", AssetDatabase.LoadAllAssetsAtPath(modeNonePath).OfType<Sprite>().Count());
+        Row("su.t2ss.modeNone", Names((List<Sprite>)t2ssFn.Invoke(null, new object[] { modeNoneTex })));
+        var modeNoneImpAfter = AssetImporter.GetAtPath(modeNonePath) as TextureImporter;
+        Row("su.t2ss.modeNoneAfterMode", modeNoneImpAfter != null ? modeNoneImpAfter.spriteImportMode.ToString() : "<null>");
+        AssetDatabase.DeleteAsset(modeNonePath);
+
         // GetSpriteFromPathsOrObjects
         var getSpritesFn = M("GetSpriteFromPathsOrObjects");
         Row("su.getSprites.sprite", Names((List<Sprite>)getSpritesFn.Invoke(null, new object[] { new UnityEngine.Object[] { impSingleSprite }, Array.Empty<string>(), EventType.DragUpdated })));
@@ -526,12 +648,15 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         var dupFn = M("CreateTemporaryDuplicate");
         Row("su.dup.null", dupFn.Invoke(null, new object[] { null, 8, 8 }) == null);
 
+        var rawVpProp = typeof(ShaderUtil).GetProperty("rawViewportRect", BindingFlags.Static | BindingFlags.NonPublic);
         var origActive = RenderTexture.active;
-        var sentinelRt = RenderTexture.GetTemporary(4, 4, 0);
+        var sentinelRt = RenderTexture.GetTemporary(32, 32, 0);
         RenderTexture.active = sentinelRt;
+        GL.Viewport(new Rect(4, 6, 12, 10));
         runtimeTex.alphaIsTransparency = true;
         var dup8 = (Texture2D)dupFn.Invoke(null, new object[] { runtimeTex, 8, 8 });
         Row("su.dup.rtRestored", ReferenceEquals(RenderTexture.active, sentinelRt));
+        Row("su.dup.vpRestored", R4((Rect)rawVpProp.GetValue(null)));
         RenderTexture.active = origActive;
         RenderTexture.ReleaseTemporary(sentinelRt);
 
@@ -632,12 +757,50 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
                     Row("si.editor.gui.lv.name", lv.name);
                     Row("si.editor.gui.lv.headerTitle", lv.headerTitle);
                     Row("si.editor.gui.lv.bindingPath", lv.bindingPath);
+                    var udProp = lv.userData as SerializedProperty;
+                    Row("si.editor.gui.lv.userDataIsProp", udProp != null);
+                    Row("si.editor.gui.lv.userDataPath", udProp != null ? udProp.propertyPath : "<null>");
                 }
             }
         }
         finally
         {
             DestroyImmediate(ed);
+        }
+
+        // Sprite SerializedObject m_Pivot & m_ScriptableObjects + SpriteInspector binding
+        var customTex = MakeQuadrants(16, 8);
+        var customSprite = Sprite.Create(customTex, new Rect(0, 0, 16, 8), new Vector2(0.25f, 0.75f), 100f);
+        var attachedSo = ScriptableObject.CreateInstance<SpriteProbeData>();
+        attachedSo.name = "ProbeSO";
+        customSprite.AddScriptableObject(attachedSo);
+        var soSprite = new SerializedObject(customSprite);
+        var pPivot = soSprite.FindProperty("m_Pivot");
+        var pObjs = soSprite.FindProperty("m_ScriptableObjects");
+        Row("si.so.pivotFound", pPivot != null);
+        Row("si.so.pivotType", pPivot != null ? pPivot.propertyType.ToString() : "<null>");
+        Row("si.so.pivotVal", pPivot != null ? string.Format(CultureInfo.InvariantCulture, "({0:0.###},{1:0.###})", pPivot.vector2Value.x, pPivot.vector2Value.y) : "<null>");
+        Row("si.so.objsFound", pObjs != null);
+        Row("si.so.objsIsArray", pObjs != null && pObjs.isArray);
+        Row("si.so.objsSize", pObjs != null ? pObjs.arraySize : -1);
+        Row("si.so.objs0Name", pObjs != null && pObjs.arraySize > 0 ? (pObjs.GetArrayElementAtIndex(0).objectReferenceValue?.name ?? "<null>") : "<null>");
+        var edCustom = Editor.CreateEditor(customSprite);
+        try
+        {
+            var alignField = siType.GetField("m_SpriteAlignmentContent", BindingFlags.Instance | BindingFlags.NonPublic);
+            var alignContent = alignField?.GetValue(edCustom) as GUIContent;
+            Row("si.custom.alignText", alignContent != null ? alignContent.text : "<null>");
+            var veCustom = edCustom.CreateInspectorGUI();
+            var lvCustom = veCustom != null && veCustom.childCount >= 2 ? veCustom[1] as ListView : null;
+            var udCustom = lvCustom?.userData as SerializedProperty;
+            Row("si.custom.lvUserDataSize", udCustom != null ? udCustom.arraySize : -1);
+        }
+        finally
+        {
+            DestroyImmediate(edCustom);
+            DestroyImmediate(attachedSo);
+            DestroyImmediate(customSprite);
+            DestroyImmediate(customTex);
         }
 
         // Non-readable multi-sprite sub-asset preview
@@ -653,3 +816,5 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
     }
 #endif
 }
+
+public class SpriteProbeData : ScriptableObject { }

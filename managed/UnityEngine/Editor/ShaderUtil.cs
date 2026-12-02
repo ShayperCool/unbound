@@ -63,26 +63,46 @@ namespace UnityEditor
         [Unbound.EditorFaithful("true on the measured Linux GPU Editor (tests/projects/graphicscore su.npot.val); follows SystemInfo.npotSupport")]
         internal static bool hardwareSupportsFullNPOT => SystemInfo.npotSupport == NPOTSupport.Full;
 
-        /// <summary>The raw graphics viewport rectangle tracked across immediate draws and render target
-        /// saves (Unity 6000.0.71f1, tests/projects/spriteeditorutils).</summary>
+        /// <summary>The raw graphics viewport rectangle tracked by <see cref="GfxStream"/>
+        /// (Unity 6000.0.71f1, tests/projects/spriteeditorutils vp.*, savedRT.*).</summary>
         internal static Rect rawViewportRect
         {
             [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
             get
             {
                 if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.ShaderUtil.rawViewportRect"); return default; }
-                return Immediate.RawViewport;
+                return GfxStream.EffectiveViewport();
             }
             [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
             set
             {
                 if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.ShaderUtil.rawViewportRect"); return; }
-                Immediate.RawViewport = value;
-                if (Native.IsReady && value.width > 0f && value.height > 0f)
-                {
-                    Immediate.EnsureActiveTarget();
+                if (value.width > 0f && value.height > 0f)
                     GfxStream.Viewport(value);
-                }
+                else
+                    GfxStream.SetViewportStateOnly(value);
+            }
+        }
+
+        /// <summary>The active raw graphics scissor rectangle tracked by <see cref="GfxStream"/>
+        /// (zero when scissor testing is disabled; setting while disabled does not enable scissor;
+        /// Unity 6000.0.71f1, tests/projects/spriteeditorutils scissor.*, savedRT.*).</summary>
+        internal static Rect rawScissorRect
+        {
+            [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+            get
+            {
+                if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.ShaderUtil.rawScissorRect"); return default; }
+                return GfxStream.Current.Scissor ?? default;
+            }
+            [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+            set
+            {
+                if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.ShaderUtil.rawScissorRect"); return; }
+                if (value.width <= 0f || value.height <= 0f)
+                    GfxStream.Scissor(null);
+                else if (GfxStream.Current.Scissor.HasValue)
+                    GfxStream.Scissor(value);
             }
         }
 
