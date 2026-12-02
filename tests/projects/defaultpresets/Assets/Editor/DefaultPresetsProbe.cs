@@ -14,6 +14,7 @@ using UnityEngine;
 public static class DefaultPresetsProbe
 {
     const string Variable = "DEFAULT_PRESETS_OUT";
+    const string ProfileVariable = "DEFAULT_PRESETS_PROFILE";
     static readonly byte[] PngBytes = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAL0lEQVR42hXKMQEAMBACMYQhjBFR+PtepyyR1Fq94FByz26DQymMMHD5Y4wxcPgAuL0fObgpuyQAAAAASUVORK5CYII=");
 
@@ -103,11 +104,21 @@ public static class DefaultPresetsProbe
         s_Out = new StreamWriter(Path.Combine(dir, "values.jsonl"), false, new UTF8Encoding(false));
         try
         {
-            RecordObjects(mode);
-            if (mode == "edit")
+            string profile = Environment.GetEnvironmentVariable(ProfileVariable) ?? "";
+            if (profile == "legacy-v1")
             {
-                RecordFilters(mode);
-                RecordImports(mode);
+                if (mode == "edit") RecordLegacyV1Meta();
+                RecordObjects(mode);
+                if (mode == "edit") RecordImports(mode);
+            }
+            else
+            {
+                RecordObjects(mode);
+                if (mode == "edit")
+                {
+                    RecordFilters(mode);
+                    RecordImports(mode);
+                }
             }
         }
         catch (Exception e)
@@ -116,6 +127,36 @@ public static class DefaultPresetsProbe
         }
         s_Out.Write("{\"k\":\"complete\",\"v\":true}\n");
         s_Out.Dispose();
+    }
+
+    static string DefaultPresetSummary(DefaultPreset[] list) =>
+        list == null ? "null" : "[" + string.Join(",", list.Select(d => $"{(d.preset == null ? "null" : d.preset.name)}|f={d.filter ?? "<null>"}|e={d.enabled}")) + "]";
+
+    static void RecordLegacyV1Meta()
+    {
+        string pmPath = "ProjectSettings/PresetManager.asset";
+        string text = File.Exists(pmPath) ? File.ReadAllText(pmPath) : "";
+        Row("v1.disk.hasDefaultList", text.Contains("m_DefaultList:").ToString());
+        Row("v1.disk.hasDefaultPresets", text.Contains("m_DefaultPresets:").ToString());
+        Row("v1.disk.hasSerializedV2", text.Contains("serializedVersion: 2").ToString());
+
+        var types = Preset.GetAllDefaultTypes();
+        Row("v1.api.allTypes", string.Join(",", types.Select(t => t.GetManagedTypeName()).OrderBy(s => s, StringComparer.Ordinal)));
+
+        var probeGo = new GameObject("V1ApiProbe");
+        try
+        {
+            var box = probeGo.AddComponent<BoxCollider>();
+            var beh = probeGo.AddComponent<PresetBehaviour>();
+            Row("v1.api.boxDefaults", DefaultPresetSummary(Preset.GetDefaultPresetsForType(new PresetType(box))));
+            Row("v1.api.behDefaults", DefaultPresetSummary(Preset.GetDefaultPresetsForType(new PresetType(beh))));
+            Row("v1.api.transformDefaults", DefaultPresetSummary(Preset.GetDefaultPresetsForType(new PresetType(probeGo.transform))));
+            var ti = AssetImporter.GetAtPath("Assets/Textures/Existing.png");
+            Row("v1.api.texDefaults", DefaultPresetSummary(Preset.GetDefaultPresetsForType(new PresetType(ti))));
+            var dp = AssetImporter.GetAtPath("Assets/Tunes/Existing.dp");
+            Row("v1.api.tuneDefaults", DefaultPresetSummary(Preset.GetDefaultPresetsForType(new PresetType(dp))));
+        }
+        finally { UnityEngine.Object.DestroyImmediate(probeGo); }
     }
 
     static void RecordObjects(string mode)
