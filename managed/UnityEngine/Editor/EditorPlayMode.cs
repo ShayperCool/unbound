@@ -385,7 +385,9 @@ namespace UnityEditor
         }
 
         internal static bool ShowSpriteEditorWindow(Object obj = null) =>
-            s_ShowSpriteEditor != null ? s_ShowSpriteEditor(obj) : (s_ShowSpriteEditorNoArg?.Invoke() ?? false);
+            s_ShowSpriteEditor != null
+                ? s_ShowSpriteEditor(obj != null ? obj : Selection.activeObject)
+                : (s_ShowSpriteEditorNoArg?.Invoke() ?? false);
 
         [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
         internal static void ApplySpriteEditorWindow()

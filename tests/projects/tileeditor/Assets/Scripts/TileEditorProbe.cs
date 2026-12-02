@@ -18,7 +18,15 @@ public class TileEditorProbe : MonoBehaviour
     bool m_Done;
     bool m_GuiReady;
     bool m_LayoutDone;
+    bool m_RepaintDone;
     bool m_MouseDownDone;
+    int m_GuiStage;
+    Texture2D m_ClickTex;
+    Sprite m_ClickSpr;
+    Tile m_ClickTile;
+    Editor m_ClickEd;
+    int m_ClickShowCalls;
+    UnityEngine.Object m_ClickShownObj;
     string m_OutDir;
     RenderTexture m_PanelRt;
     static readonly List<string> s_Rows = new List<string>();
@@ -77,17 +85,6 @@ public class TileEditorProbe : MonoBehaviour
             return "EX:" + tie.InnerException.GetType().Name;
         }
         catch (Exception e) { return "EX:" + e.GetType().Name; }
-    }
-
-    static string Mat(Matrix4x4 m)
-    {
-        var sb = new StringBuilder();
-        for (int i = 0; i < 16; i++)
-        {
-            if (i > 0) sb.Append(',');
-            sb.Append(m[i].ToString("0.####", CultureInfo.InvariantCulture));
-        }
-        return sb.ToString();
     }
 
     static string C32(Color32 c) => string.Format(CultureInfo.InvariantCulture, "{0},{1},{2},{3}", c.r, c.g, c.b, c.a);
@@ -334,15 +331,71 @@ public class TileEditorProbe : MonoBehaviour
         yield return null;
         yield return null;
 
-        var ev = new Event { type = EventType.MouseDown, mousePosition = new Vector2(10, 10), button = 0, clickCount = 1 };
-        using (var evt = MouseDownEvent.GetPooled(ev))
+        // Stage 0: Layout + MouseDown on RecordTileEditorGui inside IMGUIContainer.
+        SendMouseDown(container, new Vector2(10, 10));
+        yield return null;
+
+        // Stage 1: Repaint on RecordTileEditorGui inside IMGUIContainer (covers DoTilePreview
+        // textField border + DrawTextureTransparent).
+        m_GuiStage = 1;
+        SendMouseDown(container, new Vector2(10, 10));
+        yield return null;
+
+        // Stage 2-3: Click the "Sprite Editor" button inside TileEditor.OnInspectorGUI() with a
+        // real non-null sprite, verifying Selection.activeObject and ShowSpriteEditorWindow().
+        var suwType = typeof(Editor).Assembly.GetType("UnityEditor.SpriteUtilityWindow");
+        var setShowWithObj = suwType?.GetMethod("SetShowSpriteEditorWindowWithObject", BindingFlags.Static | BindingFlags.NonPublic);
+        var prevSel = Selection.activeObject;
+        m_ClickTex = MakeQuadrants(16, 16);
+        m_ClickSpr = Sprite.Create(m_ClickTex, new Rect(0, 0, 16, 16), new Vector2(0.5f, 0.5f), 16f);
+        m_ClickTile = ScriptableObject.CreateInstance<Tile>();
+        m_ClickTile.sprite = m_ClickSpr;
+        m_ClickTile.color = Color.white;
+        m_ClickEd = Editor.CreateEditor(m_ClickTile);
+        m_ClickShowCalls = 0;
+        m_ClickShownObj = null;
+        Selection.activeObject = null;
+        Func<UnityEngine.Object, bool> hook = obj =>
+        {
+            m_ClickShowCalls++;
+            m_ClickShownObj = obj;
+            return true;
+        };
+        setShowWithObj?.Invoke(null, new object[] { hook });
+
+        // "Sprite Editor" button is right-aligned directly below DoTilePreview (32px) + Sprite field (~18px).
+        var btnPos = new Vector2(280f, 62f);
+        m_GuiStage = 2;
+        SendMouseDown(container, btnPos);
+        m_GuiStage = 3;
+        SendMouseDown(container, btnPos);
+        yield return null;
+
+        m_GuiStage = 4;
+        Row("gui.click.spriteBtn.showCalls", m_ClickShowCalls);
+        Row("gui.click.spriteBtn.shownObjMatchesSprite", ReferenceEquals(m_ClickShownObj, m_ClickSpr));
+        Row("gui.click.spriteBtn.selectionMatchesSprite", ReferenceEquals(Selection.activeObject, m_ClickSpr));
+        Selection.activeObject = prevSel;
+        if (m_ClickEd != null) DestroyImmediate(m_ClickEd);
+        if (m_ClickTile != null) DestroyImmediate(m_ClickTile);
+        if (m_ClickSpr != null) DestroyImmediate(m_ClickSpr);
+        if (m_ClickTex != null) DestroyImmediate(m_ClickTex);
+        m_ClickEd = null;
+        m_ClickTile = null;
+        m_ClickSpr = null;
+        m_ClickTex = null;
+
+        yield return null;
+        Finish();
+    }
+
+    static void SendMouseDown(IMGUIContainer container, Vector2 pos)
+    {
+        using (var evt = MouseDownEvent.GetPooled(new Event { type = EventType.MouseDown, mousePosition = pos, button = 0, clickCount = 1 }))
         {
             evt.target = container;
             container.SendEvent(evt);
         }
-        yield return null;
-        yield return null;
-        Finish();
     }
 
     void RunInsideGui()
@@ -350,18 +403,67 @@ public class TileEditorProbe : MonoBehaviour
         if (m_Done || !m_GuiReady) return;
         try
         {
-            var evt = Event.current.type;
-            if (evt == EventType.Layout)
+            var origEv = Event.current;
+            if (origEv == null) return;
+
+            if (m_GuiStage == 0)
             {
-                if (m_LayoutDone) return;
-                m_LayoutDone = true;
-                RecordTileEditorGui("gui.layout.");
+                if (origEv.type == EventType.Layout)
+                {
+                    if (m_LayoutDone) return;
+                    m_LayoutDone = true;
+                    RecordTileEditorGui("gui.layout.");
+                }
+                else if (origEv.type == EventType.MouseDown)
+                {
+                    if (m_MouseDownDone) return;
+                    m_MouseDownDone = true;
+                    RecordTileEditorGui("gui.mouseDown.");
+                }
+                return;
             }
-            else if (evt == EventType.MouseDown)
+
+            if (m_GuiStage == 1)
             {
-                if (m_MouseDownDone) return;
-                m_MouseDownDone = true;
-                RecordTileEditorGui("gui.mouseDown.");
+                if (origEv.type == EventType.Layout)
+                {
+                    RecordTilePreviewRepaint(null);
+                    return;
+                }
+                if (m_RepaintDone) return;
+                m_RepaintDone = true;
+                var prev = Event.current;
+                Event.current = new Event { type = EventType.Repaint };
+                try { RecordTilePreviewRepaint("gui.repaint."); }
+                finally { Event.current = prev; }
+                return;
+            }
+
+            if ((m_GuiStage == 2 || m_GuiStage == 3) && m_ClickEd != null)
+            {
+                if (origEv.type == EventType.Layout)
+                {
+                    EditorGUILayout.BeginVertical();
+                    m_ClickEd.OnInspectorGUI();
+                    EditorGUILayout.EndVertical();
+                    return;
+                }
+                var prev = Event.current;
+                Event.current = new Event
+                {
+                    type = m_GuiStage == 2 ? EventType.MouseDown : EventType.MouseUp,
+                    mousePosition = new Vector2(280f, 62f),
+                    button = 0,
+                    clickCount = 1,
+                };
+                try
+                {
+                    EditorGUILayout.BeginVertical();
+                    m_ClickEd.OnInspectorGUI();
+                    EditorGUILayout.EndVertical();
+                }
+                finally { Event.current = prev; }
+                return;
             }
         }
         catch (Exception e)
@@ -371,8 +473,50 @@ public class TileEditorProbe : MonoBehaviour
         }
     }
 
+    static void RecordTilePreviewRepaint(string pfx)
+    {
+        void Emit(string suffix, object value)
+        {
+            if (pfx != null) Row(pfx + suffix, value);
+        }
+        var mDoPreview = typeof(TileEditor).GetMethod("DoTilePreview", BindingFlags.Static | BindingFlags.NonPublic);
+        var tex = MakeQuadrants(16, 16);
+        var spr = Sprite.Create(tex, new Rect(0, 0, 16, 16), new Vector2(0.5f, 0.5f), 16f);
+        try
+        {
+            Rect rNull = default;
+            string logsNull = CaptureLogs(() =>
+            {
+                rNull = EditorGUILayout.BeginVertical();
+                mDoPreview.Invoke(null, new object[] { null, Color.white, Matrix4x4.identity });
+                EditorGUILayout.EndVertical();
+            });
+            Emit("preview.null.logs", logsNull);
+            Emit("preview.null.hasHeight", rNull.height > 0f);
+
+            Rect rSpr = default;
+            string logsSpr = CaptureLogs(() =>
+            {
+                rSpr = EditorGUILayout.BeginVertical();
+                mDoPreview.Invoke(null, new object[] { spr, Color.white, Matrix4x4.identity });
+                EditorGUILayout.EndVertical();
+            });
+            Emit("preview.spr.logs", logsSpr);
+            Emit("preview.spr.ge32", rSpr.height >= 32f);
+        }
+        finally
+        {
+            DestroyImmediate(spr);
+            DestroyImmediate(tex);
+        }
+    }
+
     static void RecordTileEditorGui(string pfx)
     {
+        void Emit(string suffix, object value)
+        {
+            if (pfx != null) Row(pfx + suffix, value);
+        }
         var mDoPreview = typeof(TileEditor).GetMethod("DoTilePreview", BindingFlags.Static | BindingFlags.NonPublic);
         var mTransform = typeof(TileEditor).GetMethod("TransformMatrixOnGUI", BindingFlags.Static | BindingFlags.NonPublic);
 
@@ -406,8 +550,8 @@ public class TileEditorProbe : MonoBehaviour
                 mDoPreview.Invoke(null, new object[] { null, Color.white, Matrix4x4.identity });
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "preview.null.logs", logsNull);
-            Row(pfx + "preview.null.hasHeight", rNull.height > 0f);
+            Emit("preview.null.logs", logsNull);
+            Emit("preview.null.hasHeight", rNull.height > 0f);
 
             Rect rSpr = default;
             string logsSpr = CaptureLogs(() =>
@@ -416,8 +560,8 @@ public class TileEditorProbe : MonoBehaviour
                 mDoPreview.Invoke(null, new object[] { spr, Color.white, Matrix4x4.identity });
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "preview.spr.logs", logsSpr);
-            Row(pfx + "preview.spr.ge32", rSpr.height >= 32f);
+            Emit("preview.spr.logs", logsSpr);
+            Emit("preview.spr.ge32", rSpr.height >= 32f);
 
             // 2. TransformMatrixOnGUI: valid TRS (unchanged when no GUI edit)
             var validIn = Matrix4x4.TRS(new Vector3(1.23456f, -2.34567f, 3.45678f), Quaternion.Euler(15f, 30f, 45f), new Vector3(2f, 1.5f, 0.5f));
@@ -429,9 +573,9 @@ public class TileEditorProbe : MonoBehaviour
                 validOut = (Matrix4x4)mTransform.Invoke(null, new object[] { validIn });
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "xform.valid.logs", logsValid);
-            Row(pfx + "xform.valid.unchanged", validOut == validIn);
-            Row(pfx + "xform.valid.hasHeight", rValid.height > 0f);
+            Emit("xform.valid.logs", logsValid);
+            Emit("xform.valid.unchanged", validOut == validIn);
+            Emit("xform.valid.hasHeight", rValid.height > 0f);
 
             // 3. TransformMatrixOnGUI: invalid TRS (zero matrix and sheared matrix)
             var zeroIn = Matrix4x4.zero;
@@ -443,10 +587,10 @@ public class TileEditorProbe : MonoBehaviour
                 zeroOut = (Matrix4x4)mTransform.Invoke(null, new object[] { zeroIn });
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "xform.zero.validTrs", zeroIn.ValidTRS());
-            Row(pfx + "xform.zero.logs", logsZero);
-            Row(pfx + "xform.zero.unchanged", zeroOut == zeroIn);
-            Row(pfx + "xform.zero.hasHeight", rZero.height > 0f);
+            Emit("xform.zero.validTrs", zeroIn.ValidTRS());
+            Emit("xform.zero.logs", logsZero);
+            Emit("xform.zero.unchanged", zeroOut == zeroIn);
+            Emit("xform.zero.hasHeight", rZero.height > 0f);
 
             var projIn = Matrix4x4.Perspective(60f, 1f, 0.1f, 10f);
             Matrix4x4 projOut = default;
@@ -456,9 +600,9 @@ public class TileEditorProbe : MonoBehaviour
                 projOut = (Matrix4x4)mTransform.Invoke(null, new object[] { projIn });
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "xform.proj.validTrs", projIn.ValidTRS());
-            Row(pfx + "xform.proj.logs", logsProj);
-            Row(pfx + "xform.proj.unchanged", projOut == projIn);
+            Emit("xform.proj.validTrs", projIn.ValidTRS());
+            Emit("xform.proj.logs", logsProj);
+            Emit("xform.proj.unchanged", projOut == projIn);
 
             // 4. TileEditor.OnInspectorGUI: with sprite + LockTransform, with sprite + LockColor, without sprite, multi-object
             Rect rInspWith = default;
@@ -469,9 +613,9 @@ public class TileEditorProbe : MonoBehaviour
                 edWith.OnInspectorGUI();
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "insp.withSprite.logs", logsInspWith);
-            Row(pfx + "insp.withSprite.hasHeight", rInspWith.height > 0f);
-            Row(pfx + "insp.withSprite.xformUnchanged", tileWithSprite.transform == beforeMat);
+            Emit("insp.withSprite.logs", logsInspWith);
+            Emit("insp.withSprite.hasHeight", rInspWith.height > 0f);
+            Emit("insp.withSprite.xformUnchanged", tileWithSprite.transform == beforeMat);
 
             Rect rInspLocked = default;
             string logsInspLocked = CaptureLogs(() =>
@@ -480,8 +624,8 @@ public class TileEditorProbe : MonoBehaviour
                 edLocked.OnInspectorGUI();
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "insp.locked.logs", logsInspLocked);
-            Row(pfx + "insp.locked.hasHeight", rInspLocked.height > 0f);
+            Emit("insp.locked.logs", logsInspLocked);
+            Emit("insp.locked.hasHeight", rInspLocked.height > 0f);
 
             Rect rInspNoSprite = default;
             string logsInspNoSprite = CaptureLogs(() =>
@@ -490,8 +634,8 @@ public class TileEditorProbe : MonoBehaviour
                 edNoSprite.OnInspectorGUI();
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "insp.noSprite.logs", logsInspNoSprite);
-            Row(pfx + "insp.noSprite.shorterThanWithSprite", rInspNoSprite.height > 0f && rInspNoSprite.height < rInspWith.height);
+            Emit("insp.noSprite.logs", logsInspNoSprite);
+            Emit("insp.noSprite.shorterThanWithSprite", rInspNoSprite.height > 0f && rInspNoSprite.height < rInspWith.height);
 
             Rect rInspMulti = default;
             string logsInspMulti = CaptureLogs(() =>
@@ -500,8 +644,8 @@ public class TileEditorProbe : MonoBehaviour
                 edMulti.OnInspectorGUI();
                 EditorGUILayout.EndVertical();
             });
-            Row(pfx + "insp.multi.logs", logsInspMulti);
-            Row(pfx + "insp.multi.hasHeight", rInspMulti.height > 0f);
+            Emit("insp.multi.logs", logsInspMulti);
+            Emit("insp.multi.hasHeight", rInspMulti.height > 0f);
         }
         finally
         {

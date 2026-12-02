@@ -78,4 +78,11 @@
 {"k":"gui.mouseDown.insp.noSprite.shorterThanWithSprite","v":"True"}
 {"k":"gui.mouseDown.insp.multi.logs","v":"<none>"}
 {"k":"gui.mouseDown.insp.multi.hasHeight","v":"True"}
+{"k":"gui.repaint.preview.null.logs","v":"<none>"}
+{"k":"gui.repaint.preview.null.hasHeight","v":"False"}
+{"k":"gui.repaint.preview.spr.logs","v":"<none>"}
+{"k":"gui.repaint.preview.spr.ge32","v":"True"}
+{"k":"gui.click.spriteBtn.showCalls","v":"1"}
+{"k":"gui.click.spriteBtn.shownObjMatchesSprite","v":"True"}
+{"k":"gui.click.spriteBtn.selectionMatchesSprite","v":"True"}
 {"k":"complete","v":true}
