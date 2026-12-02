@@ -124,6 +124,12 @@ namespace UnityEngine.Rendering
             /// <summary>An executed command set the render targets, even if it selected the same images.</summary>
             internal bool BoundTargets;
             internal bool MeasureImmediateMaterialDraws;
+            /// <summary>ScriptableRenderContext.ExecuteCommandBuffer leaves SetShadowSamplingMode
+            /// changes active after the buffer finishes; Graphics.ExecuteCommandBuffer and built-in
+            /// camera/light events restore CompareDepths and the saved filterMode (tests/projects/shadowsampling).</summary>
+            internal bool KeepShadowSamplingMode;
+            internal RenderTexture ModifiedShadowMap;
+            internal FilterMode SavedShadowFilterMode;
 
             internal void ObserveMaterialDraw(Material material)
             {
@@ -210,10 +216,29 @@ namespace UnityEngine.Rendering
         /// <summary>Runs the commands now within a camera's rendering.</summary>
         internal void ExecuteIn(Context context)
         {
-            foreach (var command in m_Commands)
+            context.ModifiedShadowMap = null;
+            try
             {
-                try { command(context); }
-                catch (Exception e) { Debug.LogException(e); }
+                foreach (var command in m_Commands)
+                {
+                    try { command(context); }
+                    catch (Exception e) { Debug.LogException(e); }
+                }
+            }
+            finally
+            {
+                if (!context.KeepShadowSamplingMode && context.ModifiedShadowMap != null)
+                {
+                    var shadowMap = context.ModifiedShadowMap;
+                    var savedFilter = context.SavedShadowFilterMode;
+                    context.ModifiedShadowMap = null;
+                    shadowMap.SetShadowSamplingMode(ShadowSamplingMode.CompareDepths);
+                    shadowMap.filterMode = savedFilter;
+                }
+                else
+                {
+                    context.ModifiedShadowMap = null;
+                }
             }
         }
 

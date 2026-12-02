@@ -1354,7 +1354,6 @@ namespace UnityEngine
     }
     unsafe partial class RenderTexture
     {
-        [global::Unbound.Stub] internal void SetShadowSamplingMode(global::UnityEngine.Rendering.ShadowSamplingMode samplingMode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderTexture.SetShadowSamplingMode"); }
         [global::Unbound.Stub] public void ConvertToEquirect(global::UnityEngine.RenderTexture equirect, global::UnityEngine.Camera.MonoOrStereoscopicEye eye = (global::UnityEngine.Camera.MonoOrStereoscopicEye)2) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderTexture.ConvertToEquirect"); }
         [global::Unbound.Stub] internal void SetSRGBReadWrite(bool srgb) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderTexture.SetSRGBReadWrite"); }
         [global::Unbound.Stub] internal static global::UnityEngine.Experimental.Rendering.GraphicsFormat GetDepthStencilFormatLegacy(int depthBits, global::UnityEngine.Experimental.Rendering.GraphicsFormat colorFormat) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.RenderTexture.GetDepthStencilFormatLegacy"); return default; }

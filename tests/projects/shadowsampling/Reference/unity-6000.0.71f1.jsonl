@@ -1,0 +1,47 @@
+{"k":"device.reversedZ","v":"false"}
+{"k":"exec.before.mode","v":"CompareDepths"}
+{"k":"exec.before.filter","v":"Bilinear"}
+{"k":"exec.before.cmp","v":"6"}
+{"k":"exec.before.raw","v":"8"}
+{"k":"exec.inCmd.cmp","v":"5"}
+{"k":"exec.inCmd.raw","v":"5"}
+{"k":"exec.after.mode","v":"CompareDepths"}
+{"k":"exec.after.filter","v":"Bilinear"}
+{"k":"exec.after.cmp","v":"6"}
+{"k":"exec.after.raw","v":"8"}
+{"k":"toggle.step1.cmp","v":"6"}
+{"k":"toggle.step2.raw","v":"5"}
+{"k":"toggle.step3.cmpAgain","v":"0"}
+{"k":"toggle.after.mode","v":"CompareDepths"}
+{"k":"toggle.after.filter","v":"Point"}
+{"k":"rawToCmp.before.mode","v":"RawDepth"}
+{"k":"rawToCmp.before.cmp","v":"8"}
+{"k":"rawToCmp.inCmd.cmp","v":"6"}
+{"k":"rawToCmp.after.mode","v":"CompareDepths"}
+{"k":"rawToCmp.after.filter","v":"Bilinear"}
+{"k":"temp.before.cmp","v":"6"}
+{"k":"temp.afterRaw.cmp","v":"5"}
+{"k":"temp.afterRaw.raw","v":"5"}
+{"k":"afterShadowMap.copy.hasDepthContrast","v":"true"}
+{"k":"afterShadowMap.cam.hasShadowContrast","v":"true"}
+{"k":"srp.inCmd.cmp","v":"5"}
+{"k":"srp.inCmd.raw","v":"5"}
+{"k":"srp.after.mode","v":"RawDepth"}
+{"k":"srp.after.filter","v":"Point"}
+{"k":"direct.uncreated.mode","v":"RawDepth"}
+{"k":"direct.uncreated.logs","v":"0"}
+{"k":"direct.createdRawToCmp.mode","v":"CompareDepths"}
+{"k":"direct.createdRawToCmp.cmp","v":"6"}
+{"k":"diag.createdNone.mode","v":"None"}
+{"k":"diag.createdNone.logCount","v":"2"}
+{"k":"diag.createdNone.log0","v":"Warning:You cannot set the shadow sampling mode to kShadowSamplingRawDepth or kShadowSamplingCompareDepths if the texture was previously created using kShadowSamplingNone. Please re-create the texture with one of the shadow sampling modes."}
+{"k":"diag.colorRt.logCount","v":"1"}
+{"k":"diag.colorRt.log0","v":"Warning:CommandBuffer.SetShadowSamplingMode should be used on a depth-only texture."}
+{"k":"diag.shadowToNone.logCount","v":"1"}
+{"k":"diag.shadowToNone.log0","v":"Warning:You cannot set the shadow sampling mode to kShadowSamplingRawDepth or kShadowSamplingCompareDepths if the texture was previously created using kShadowSamplingNone. Please re-create the texture with one of the shadow sampling modes."}
+{"k":"diag.shadowToNone.afterMode","v":"None"}
+{"k":"diag.shadowToNone.afterFilter","v":"Bilinear"}
+{"k":"diag.shadowToNone.inCmd.cmp","v":"8"}
+{"k":"diag.tex2d.logCount","v":"1"}
+{"k":"diag.tex2d.log0","v":"Error:PPtr cast failed when dereferencing! Casting from Texture2D to RenderTexture!"}
+{"k":"complete","v":true}

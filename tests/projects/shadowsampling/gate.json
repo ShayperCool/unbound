@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/shadowsampling/run.py check",
+    "python3 tests/projects/shadowsampling/run.py check --device vulkan"
+  ],
+  "summary": "\\d+/\\d+ records match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Graphics/CommandBuffer.cs",
+    "managed/UnityEngine/Graphics/CommandStream.cs",
+    "managed/UnityEngine/Graphics/RenderTexture.cs",
+    "managed/UnityEngine/Graphics/Srp/Keywords.cs",
+    "managed/UnityEngine/Graphics/FrameBuilder.Shadows.cs",
+    "crates/unbound-runtime/src/render_commands.rs",
+    "crates/unbound-app/src/render/executor.rs",
+    "crates/unbound-app/src/render/resources.rs"
+  ]
+}

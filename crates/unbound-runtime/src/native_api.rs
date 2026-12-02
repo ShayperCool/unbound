@@ -117,7 +117,9 @@ use std::ffi::c_void;
 /// 100: native audio spatializer and ambisonic decoder plugins (`source_matrix` / `listener_matrix`
 /// on audio packets, `SPATIALIZE_POST_EFFECTS` flag, and direct plugin registration & parameter calls).
 /// 101: allocation-free SDL gamepad dual-motor rumble (`gamepads_rumble`).
-pub const NATIVE_API_VERSION: u32 = 101;
+/// 102: the `SetShadowSamplingMode` render command (`CommandBuffer.SetShadowSamplingMode`,
+/// `RenderTexture.SetShadowSamplingMode`).
+pub const NATIVE_API_VERSION: u32 = 102;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]

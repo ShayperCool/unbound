@@ -366,6 +366,12 @@ pub enum Command {
     /// never negative): how many top mips the textures that follow it drop, each at most its own
     /// limit (`texture-mipmap-limit`).
     MipmapLimit(i32),
+    /// Toggles depth-comparison sampling on a depth-only render texture
+    /// (`CommandBuffer.SetShadowSamplingMode`, `RenderTexture.SetShadowSamplingMode`).
+    SetShadowSamplingMode {
+        texture: u64,
+        compare: bool,
+    },
     Draw(Box<Draw>),
     /// A buffer (GraphicsBuffer, ComputeBuffer) of `size` bytes, zeroed; [`buffer`] usage flags.
     MeshBuffers(Box<MeshBuffers>),
@@ -518,6 +524,8 @@ mod op {
     pub const RESOLVE_FRAMEBUFFER: u8 = 38;
     // NativeApi 97.
     pub const MIPMAP_LIMIT: u8 = 39;
+    // NativeApi 102.
+    pub const SHADOW_SAMPLING_MODE: u8 = 40;
     pub const MESH_BUFFERS: u8 = 31;
 }
 
@@ -840,6 +848,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 global_max: r.i32()?,
             },
             op::MIPMAP_LIMIT => Command::MipmapLimit(r.i32()?),
+            op::SHADOW_SAMPLING_MODE => Command::SetShadowSamplingMode {
+                texture: r.texture("SetShadowSamplingMode")?,
+                compare: r.u8()? != 0,
+            },
             op::DEPTH_BIAS => Command::DepthBias {
                 bias: r.f32()?,
                 slope: r.f32()?,
@@ -1325,6 +1337,11 @@ impl Writer {
                 self.bytes.push(op::MIPMAP_LIMIT);
                 self.bytes.extend_from_slice(&limit.to_le_bytes());
             }
+            Command::SetShadowSamplingMode { texture, compare } => {
+                self.bytes.push(op::SHADOW_SAMPLING_MODE);
+                self.bytes.extend_from_slice(&texture.to_le_bytes());
+                self.bytes.push(u8::from(*compare));
+            }
             Command::StateOverride(None) => self.bytes.extend_from_slice(&[op::STATE_OVERRIDE, 0]),
             Command::StateOverride(Some(s)) => {
                 self.bytes.extend_from_slice(&[op::STATE_OVERRIDE, 1]);
@@ -1734,6 +1751,14 @@ mod tests {
                 global_max: 16,
             },
             Command::MipmapLimit(2),
+            Command::SetShadowSamplingMode {
+                texture: 42,
+                compare: false,
+            },
+            Command::SetShadowSamplingMode {
+                texture: 42,
+                compare: true,
+            },
             Command::Draw(Box::new(Draw {
                 mesh: 7,
                 submesh: 1,
@@ -1884,6 +1909,13 @@ mod tests {
         assert!(encode(set_target(depth, 0)).is_err());
         assert!(encode(set_target(7, depth)).is_err());
         assert!(encode(Command::GenerateMips { texture: depth }).is_err());
+        assert!(
+            encode(Command::SetShadowSamplingMode {
+                texture: depth,
+                compare: true,
+            })
+            .is_err()
+        );
         assert!(
             encode(Command::ResolveTexture {
                 texture: depth,
@@ -2115,7 +2147,7 @@ mod tests {
     /// 41 the native plugin calls, 42 glyph bearings, 43 zone startup and 44 Pitch Shifter Max channels, 45 precomputed realtime GI, 46 driver capabilities, 48 the realtime GI update threshold, 49 realtime GI light probes, 50 the screen's stand-in, 51 the realtime GI environment, 52 directional realtime lightmaps, 53 the realtime GI lights' falloff, 60 BatchRendererGroup draws, 63 TextCore glyph loads, 65 mesh instances' call counts, 73 BatchRendererGroup indirect draws, 81 a texture's size before dynamic scaling, 82 screen-ordered textures, 83 the virtual audio clock's frame-start advance, 84 the scripted frame step, 85 a draw's topology and base vertex (`DrawShape`), 86 a target binding nothing, 87 packed targets' channel bits, 88 a draw's renderer color flags, 89 generated textures, 90 the engine's stencil bits in a state override, 91 B8G8R8A8 textures' flag, 92 the job system, 93 automatic realtime UV ways, 94 the frame input's known pointer and 95 resolving the framebuffer.
     #[test]
     fn draw_indices_need_native_api_18() {
-        assert_eq!(crate::native_api::NATIVE_API_VERSION, 101);
+        assert_eq!(crate::native_api::NATIVE_API_VERSION, 102);
         assert!(parse(&draw_indices_bytes(7, 2, 0, 3)).is_ok());
         let wide = draw_indices_bytes(7, 4, 2, 3);
         let commands = parse(&wide).unwrap();
