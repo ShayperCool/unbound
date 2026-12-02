@@ -187,6 +187,23 @@ namespace Unbound.Runtime
             ApplyExecutionOrders();
         }
 
+        internal static void SetExecutionOrder(string guid, int order)
+        {
+            if (string.IsNullOrEmpty(guid)) return;
+            s_ExecutionOrders ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            s_ExecutionOrders[guid] = order;
+            var type = ResolveScript(guid, 11500000);
+            if (type != null) ScriptMessages.ExecutionOrders[type] = order;
+        }
+
+        internal static bool TryGetExecutionOrder(string guid, out int order)
+        {
+            if (!string.IsNullOrEmpty(guid) && s_ExecutionOrders != null && s_ExecutionOrders.TryGetValue(guid, out order))
+                return true;
+            order = 0;
+            return false;
+        }
+
         static void ApplyExecutionOrders()
         {
             if (s_ExecutionOrders == null || s_Assemblies.Count == 0) return;
