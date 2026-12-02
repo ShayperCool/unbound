@@ -1037,3 +1037,10 @@ rows match Unbound directly, and the two queued `SpriteAsset` entries
 (`spriteCharacterTable` and `spriteCharacterLookupTable`) leave `debt.json`.
 Neither new type allocates a `ScriptableObject` or `UnityEngine.Object`, so no
 existing reference row or queued `instanceID` changes.
+
+The `ArticulationBody` drives slice adds two `UnityEngine.PhysicsModule` struct
+entries (`UnityEngine.ArticulationDrive` and `UnityEngine.ArticulationReducedSpace`)
+and 12 rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All
+12 new rows match directly, and the three queued `ArticulationBody` drive rows
+(`xDrive`, `yDrive`, `zDrive`) leave `debt.json`. Neither struct allocates a
+`UnityEngine.Object`, so no existing reference row or queued `instanceID` changes.
