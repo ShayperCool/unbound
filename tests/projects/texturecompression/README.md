@@ -149,16 +149,17 @@ Measured import block totals, Gamma / Linear, including every mip:
 | Format | Exact / total, Gamma | Exact / total, Linear |
 |---|---:|---:|
 | DXT1 | 5401 / 5401 | 5401 / 5401 |
-| DXT5 | 5591 / 5592 | 5591 / 5592 |
+| DXT5 | 5592 / 5592 | 5592 / 5592 |
 | BC4 | 2417 / 2417 | 2417 / 2417 |
 | BC5 | 1149 / 1149 | 1149 / 1149 |
 | BC6H | 4317 / 4376 | 4349 / 4376 |
 | BC7 | 6904 / 6964 | 6904 / 6964 |
 
-The one DXT5 residual is WideNormal's 2x1 mip, whose source filtering differs.
+DXT1, DXT5, BC4 and BC5 match every current import block (including WideNormal's 2x1 mip once
+collapsed RGB565 endpoints encode the truncated block mean through the solid-colour table).
 BC7 residuals are in CutoutBC7, FlatBC7 and SoftHigh. The largest level-0 channel difference
 is 195/255 in CutoutBC7, and a lower FlatBC7 level reaches 109/255. These remain unresolved.
-BC4/BC5 match every current import block. BC6H retains
+BC6H retains
 encoding differences and its existing CPU float-read limitation. The comparator lists every
 raw discrepancy; residual declarations for these imports name exact keys rather than globs.
 
@@ -581,8 +582,7 @@ residuals remain visible with the same comparator and tolerances.
 |---|---|
 | BC6H import fitting and CPU float reads | 59/4376 raw blocks differ in Gamma and 27/4376 in Linear; CPU float-read limits are separate residuals. |
 | BC7 alpha-heavy fitting | 60/6964 import blocks differ; decoded channel error reaches 195/255 at level zero. |
-| DXT5 import filtering | WideNormal has one differing 2x1 mip block, 1/5592 import blocks. |
-| Runtime colour fitting | DXT1 differs in 2/353 blocks per quality; DXT5 differs in 7/628 Fast and 2/628 High. |
+| Runtime colour fitting | DXT1 matches 706/706 blocks (353/353 per quality); DXT5 differs in 1/628 Fast (NoiseRGBA32 2x2 mip) and matches 628/628 High. |
 | ISPC Fast ASTC | The format/quality tables retain each differing block, including visible Flat6 errors; ordinary-image Fast counts are also listed. |
 | ETC/EAC fitting | Independent approximate fitting remains counted for ETC1/ETC2/ETC2_RGBA1/EAC_R/EAC_RG imports and runtime compression. Restricted encoder source stays outside scope. |
 | EAC GPU quantization | 45 of the 2048 channel values differ by one UNorm16 step; raw blocks and CPU bytes match. |

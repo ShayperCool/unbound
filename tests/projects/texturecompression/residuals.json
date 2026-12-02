@@ -2520,21 +2520,8 @@
     "write.view1.raw": "made from an ETC import's blocks or texels (Unbound's own ETC encoder): the Editor's texels differ slightly (follow-up)"
   },
   "Gamma": {
-    "compress.flat.rgba.fast.gpu": "Runtime DXT5: constant RGB with changing alpha retains a fast colour-fit difference (GPU channel error up to 2/255)",
-    "compress.flat.rgba.fast.raw": "Runtime DXT5: constant RGB with changing alpha retains a fast colour-fit difference (GPU channel error up to 2/255)",
-    "compress.rect.rgb.fast.raw": "Runtime DXT1: the 3x2 partial mip retains an unresolved colour/padding difference (decoded channel error up to 35/255)",
-    "compress.rect.rgb.high.raw": "Runtime DXT1: the 3x2 partial mip retains an unresolved colour/padding difference (decoded channel error up to 35/255)",
-    "compress.rect.rgba.fast.pixels4": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rect.rgba.fast.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rect.rgba.high.pixels4": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rect.rgba.high.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgb24.fast.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgb24.high.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
     "compress.rgba32.fast.pixels5": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgba32.fast.pixels6": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
     "compress.rgba32.fast.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgba32.high.pixels6": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgba32.high.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
     "copy.mip.gpu": "Blocks of 205 (a new DXT1 texture's) decode in three-colour mode; the Editor's OpenGL device samples DXT1 as RGB, its fourth colour opaque black, wgpu's BC1 as transparent black (CPU reads match)",
     "copy.region.gpu": "Blocks of 205 (a new DXT1 texture's) decode in three-colour mode; the Editor's OpenGL device samples DXT1 as RGB, its fourth colour opaque black, wgpu's BC1 as transparent black (CPU reads match)",
     "copy.unaligned.gpu": "Blocks of 205 (a new DXT1 texture's) decode in three-colour mode; the Editor's OpenGL device samples DXT1 as RGB, its fourth colour opaque black, wgpu's BC1 as transparent black (CPU reads match)",
@@ -2607,26 +2594,11 @@
     "tex.SoftHigh.gpu": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible",
     "tex.SoftHigh.pixels0": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible",
     "tex.SoftHigh.pixels1": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible",
-    "tex.SoftHigh.raw": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible",
-    "tex.WideNormal.pixels5": "the 2x1 level of a 64x16 texture: Unbound's source texels of that level differ from the Editor's (its blocks then do); follow-up in mip generation",
-    "tex.WideNormal.raw": "the 2x1 level of a 64x16 texture: Unbound's source texels of that level differ from the Editor's (its blocks then do); follow-up in mip generation"
+    "tex.SoftHigh.raw": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible"
   },
   "Linear": {
-    "compress.flat.rgba.fast.gpu": "Runtime DXT5: constant RGB with changing alpha retains a fast colour-fit difference (GPU channel error up to 2/255)",
-    "compress.flat.rgba.fast.raw": "Runtime DXT5: constant RGB with changing alpha retains a fast colour-fit difference (GPU channel error up to 2/255)",
-    "compress.rect.rgb.fast.raw": "Runtime DXT1: the 3x2 partial mip retains an unresolved colour/padding difference (decoded channel error up to 35/255)",
-    "compress.rect.rgb.high.raw": "Runtime DXT1: the 3x2 partial mip retains an unresolved colour/padding difference (decoded channel error up to 35/255)",
-    "compress.rect.rgba.fast.pixels4": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rect.rgba.fast.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rect.rgba.high.pixels4": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rect.rgba.high.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgb24.fast.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgb24.high.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
     "compress.rgba32.fast.pixels5": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgba32.fast.pixels6": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
     "compress.rgba32.fast.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgba32.high.pixels6": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
-    "compress.rgba32.high.raw": "Runtime DXT colour fitting retains small-mip differences; block counts and raw texel discrepancies remain visible",
     "copy.mip.gpu": "Blocks of 205 (a new DXT1 texture's) decode in three-colour mode; the Editor's OpenGL device samples DXT1 as RGB, its fourth colour opaque black, wgpu's BC1 as transparent black (CPU reads match)",
     "copy.region.gpu": "Blocks of 205 (a new DXT1 texture's) decode in three-colour mode; the Editor's OpenGL device samples DXT1 as RGB, its fourth colour opaque black, wgpu's BC1 as transparent black (CPU reads match)",
     "copy.unaligned.gpu": "Blocks of 205 (a new DXT1 texture's) decode in three-colour mode; the Editor's OpenGL device samples DXT1 as RGB, its fourth colour opaque black, wgpu's BC1 as transparent black (CPU reads match)",
@@ -2717,8 +2689,6 @@
     "tex.SoftHigh.gpu": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible",
     "tex.SoftHigh.pixels0": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible",
     "tex.SoftHigh.pixels1": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible",
-    "tex.SoftHigh.raw": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible",
-    "tex.WideNormal.pixels5": "the 2x1 level of a 64x16 texture: Unbound's source texels of that level differ from the Editor's (its blocks then do); follow-up in mip generation",
-    "tex.WideNormal.raw": "the 2x1 level of a 64x16 texture: Unbound's source texels of that level differ from the Editor's (its blocks then do); follow-up in mip generation"
+    "tex.SoftHigh.raw": "BC7: remaining bc7e fitting of alpha-heavy blocks; exact block counts and raw texel discrepancies remain visible"
   }
 }

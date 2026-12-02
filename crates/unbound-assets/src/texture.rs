@@ -1627,7 +1627,9 @@ impl Importer for TextureImporter {
     // 58: a DDS, KTX or ASTC source file keeps its own data (the IHVImageFormatImporter's).
     // 59: Android imports produce EAC_R, EAC_RG, ETC2_RGBA1 blocks and uncompressed Automatic 2D
     //     Default HDR RGBM bytes.
-    const VERSION: u32 = 59;
+    // 60: BC1/BC3 blocks whose projected endpoints collapse to one RGB565 value encode the
+    //     truncated block mean via the solid-colour table.
+    const VERSION: u32 = 60;
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedTexture> {
         // A DDS, KTX or ASTC file keeps its own data (the IHVImageFormatImporter's).
