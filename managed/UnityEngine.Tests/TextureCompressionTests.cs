@@ -568,19 +568,24 @@ namespace UnityEngine.Tests
         [Fact]
         public void ImportedArgb32PreservesStorageOnMeasuredReleaseAndFallsBackWhenUnmeasured()
         {
-            var info = new ImportedTextureInfo
+            var info2d = new ImportedTextureInfo
             {
                 Width = 2,
                 Height = 1,
                 MipCount = 1,
+                Dimension = (int)UnityEngine.Rendering.TextureDimension.Tex2D,
                 Format = 0,
                 TextureFormat = (int)TextureFormat.ARGB32,
                 Readable = 1,
                 Srgb = 1,
             };
+            var infoCube = info2d;
+            infoCube.Dimension = (int)UnityEngine.Rendering.TextureDimension.Cube;
             using (TestRelease.Pin("6000.0.71f1"))
             {
-                Assert.Equal(TextureFormat.ARGB32, PixelFormats.ImportedFormat(info));
+                Assert.Equal(TextureFormat.ARGB32, PixelFormats.ImportedFormat(info2d));
+                // Uncompressed 32-bit BGRA DDS cubemaps remain unmeasured and keep RGBA32 storage.
+                Assert.Equal(TextureFormat.RGBA32, PixelFormats.ImportedFormat(infoCube));
                 Assert.Equal((UnityEngine.Experimental.Rendering.GraphicsFormat)88,
                     UnityEngine.Experimental.Rendering.GraphicsFormatUtility.Texture2DGraphicsFormat(TextureFormat.ARGB32, false));
                 Assert.Equal((UnityEngine.Experimental.Rendering.GraphicsFormat)87,
@@ -596,7 +601,8 @@ namespace UnityEngine.Tests
             }
             using (TestRelease.Pin(TestRelease.Unmeasured))
             {
-                Assert.Equal(TextureFormat.RGBA32, PixelFormats.ImportedFormat(info));
+                Assert.Equal(TextureFormat.RGBA32, PixelFormats.ImportedFormat(info2d));
+                Assert.Equal(TextureFormat.RGBA32, PixelFormats.ImportedFormat(infoCube));
             }
         }
     }
