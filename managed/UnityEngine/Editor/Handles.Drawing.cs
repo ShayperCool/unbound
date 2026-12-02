@@ -759,7 +759,6 @@ namespace UnityEditor
             s_CubeMesh ??= Resources.GetBuiltinResource<Mesh>("Cube.fbx");
             s_SphereMesh ??= Resources.GetBuiltinResource<Mesh>("New-Sphere.fbx");
             s_CylinderMesh ??= Resources.GetBuiltinResource<Mesh>("New-Cylinder.fbx");
-            s_QuadMesh ??= Resources.GetBuiltinResource<Mesh>("Quad.fbx");
             if (s_ConeMesh == null)
                 Stubs.Ignored("Handles.ConeHandleCap", "SceneView/HandlesGO.fbx did not provide a Cone mesh");
         }
