@@ -89,7 +89,6 @@ namespace UnityEditor
 
         [SerializeField] bool m_SceneIsLit;
         [SerializeField] bool m_Gizmos;
-        [SerializeField] bool m_ShowGrid;
         [SerializeField] SceneViewGrid m_Grid;
         [SerializeField] bool m_2DMode;
         [SerializeField] internal AnimatedValues.AnimVector3 m_Position;
@@ -118,7 +117,6 @@ namespace UnityEditor
             depthBufferBits = 32;
             m_SceneIsLit = true;
             m_Gizmos = true;
-            m_ShowGrid = true;
             m_Position = new AnimatedValues.AnimVector3(Vector3.zero);
             m_Rotation = new AnimatedValues.AnimQuaternion(kDefaultRotation);
             m_Size = new AnimatedValues.AnimFloat(kDefaultViewSize);
@@ -460,12 +458,11 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SceneView.ResetGridPivot");
                 return;
             }
-            sceneViewGrids?.SetAllGridsPivot(Vector3.zero);
+            sceneViewGrids.SetAllGridsPivot(Vector3.zero);
         }
 
         void GridOnGridVisibilityChanged(bool visible)
         {
-            m_ShowGrid = visible;
             m_GridVisibilityChanged?.Invoke(visible);
         }
 
@@ -478,7 +475,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.showGrid");
                     return default;
                 }
-                return Compat.SceneViewHelpersMeasured && m_Grid != null ? m_Grid.showGrid : m_ShowGrid;
+                return sceneViewGrids.showGrid;
             }
             set
             {
@@ -487,14 +484,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.showGrid");
                     return;
                 }
-                if (Compat.SceneViewHelpersMeasured && m_Grid != null)
-                {
-                    m_Grid.showGrid = value;
-                    return;
-                }
-                if (m_ShowGrid == value) return;
-                m_ShowGrid = value;
-                m_GridVisibilityChanged?.Invoke(value);
+                sceneViewGrids.showGrid = value;
             }
         }
 
@@ -1209,11 +1199,9 @@ namespace UnityEditor
             {
                 if (m_Grid == null)
                     m_Grid = new SceneViewGrid();
-                m_Grid.OnEnable(this);
+                sceneViewGrids.OnEnable(this);
                 ResetGridPivot();
-                m_Grid.gridVisibilityChanged -= GridOnGridVisibilityChanged;
-                m_Grid.gridVisibilityChanged += GridOnGridVisibilityChanged;
-                m_ShowGrid = m_Grid.showGrid;
+                sceneViewGrids.gridVisibilityChanged += GridOnGridVisibilityChanged;
                 CreateCamera();
                 if (!s_SceneViews.Contains(this))
                     s_SceneViews.Add(this);
@@ -1230,8 +1218,8 @@ namespace UnityEditor
             }
             if (m_Grid != null)
             {
-                m_Grid.gridVisibilityChanged -= GridOnGridVisibilityChanged;
-                m_Grid.OnDisable(this);
+                sceneViewGrids.gridVisibilityChanged -= GridOnGridVisibilityChanged;
+                sceneViewGrids.OnDisable(this);
             }
             DestroyCamera();
             UnregisterSceneView();

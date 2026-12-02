@@ -1,7 +1,8 @@
 using System;
-using System.Linq;
+using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEditor;
+using UnityEditor.AnimatedValues;
 using UnityEngine;
 using Xunit;
 using Object = UnityEngine.Object;
@@ -10,8 +11,23 @@ namespace UnityEngine.Tests
 {
     public sealed class EditorSceneViewGridTests
     {
-        static int StubHits(string key) =>
-            Stubs.HitReport().FirstOrDefault(h => h.Key == key).Value;
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            public readonly List<string> Lines = new();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Lines.Add(string.Format(format, args));
+            public void LogException(Exception exception, Object context) =>
+                Lines.Add(exception.ToString());
+        }
+
+        static void ClearGridPrefs()
+        {
+            EditorPrefs.DeleteKey("GridSizeX");
+            EditorPrefs.DeleteKey("GridSizeY");
+            EditorPrefs.DeleteKey("GridSizeZ");
+            EditorPrefs.DeleteKey("GridMultiplier");
+            GridSettings.ResetPrefCachesForTests();
+        }
 
         [Fact]
         public void StandaloneGridDefaultsClampingEventsPivotsAndResetMatchUnity6000_0()
@@ -113,7 +129,7 @@ namespace UnityEngine.Tests
         {
             using var release = TestRelease.Pin("6000.0.71f1");
 
-            var prevSize = GridSettings.size;
+            ClearGridPrefs();
             var camGo = new GameObject("GridTestCam");
             var cam = camGo.AddComponent<Camera>();
             try
@@ -180,23 +196,30 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                GridSettings.size = prevSize;
+                ClearGridPrefs();
                 Object.DestroyImmediate(camGo);
             }
         }
 
         [Fact]
-        public void SceneViewWiringSyncsShowGridEventsPivotSnappingAndCloneLifecycle()
+        public void SceneViewWiringSyncsShowGridEventsPivotSnappingCloneAndDomainReload()
         {
             using var release = TestRelease.Pin("6000.0.71f1");
 
-            var prevSize = GridSettings.size;
+            ClearGridPrefs();
             var sv = ScriptableObject.CreateInstance<SceneView>();
             try
             {
                 Assert.NotNull(sv.sceneViewGrids);
                 Assert.True(sv.showGrid);
                 Assert.True(sv.sceneViewGrids.showGrid);
+
+                // SceneView has no top-level legacy m_ShowGrid serialized property; state lives in m_Grid.
+                using (var so = new SerializedObject(sv))
+                {
+                    Assert.Null(so.FindProperty("m_ShowGrid"));
+                    Assert.NotNull(so.FindProperty("m_Grid"));
+                }
 
                 int svEvts = 0;
                 bool svLast = true;
@@ -214,11 +237,6 @@ namespace UnityEngine.Tests
                 Assert.Equal(2, svEvts);
                 Assert.True(svLast);
 
-                // Re-calling OnEnable does not double-subscribe gridVisibilityChanged.
-                sv.OnEnable();
-                sv.showGrid = false;
-                Assert.Equal(3, svEvts);
-
                 // GridSettings.sizeChanged snaps pivots; ResetGridPivot zeroes them.
                 sv.sceneViewGrids.SetAllGridsPivot(new Vector3(1.4f, 2.6f, -3.2f));
                 GridSettings.size = new Vector3(1f, 2f, 4f);
@@ -227,6 +245,7 @@ namespace UnityEngine.Tests
                 Assert.Equal(Vector3.zero, sv.sceneViewGrids.GetPivot(SceneViewGrid.GridRenderAxis.X));
 
                 // Cloning preserves serialized m_Grid settings and resets pivot in OnEnable.
+                sv.showGrid = false;
                 sv.sceneViewGrids.gridAxis = SceneViewGrid.GridRenderAxis.Z;
                 sv.sceneViewGrids.gridOpacity = 0.75f;
                 sv.sceneViewGrids.SetAllGridsPivot(new Vector3(5, 6, 7));
@@ -244,17 +263,27 @@ namespace UnityEngine.Tests
                     Object.DestroyImmediate(clone);
                 }
 
-                // After OnDisable, GridSettings.sizeChanged no longer snaps pivots.
+                // After OnDisable, GridSettings.sizeChanged no longer snaps pivots and showGrid stays in sync with m_Grid.
                 sv.sceneViewGrids.SetAllGridsPivot(new Vector3(1.4f, 2.6f, -3.2f));
                 sv.OnDisable();
                 GridSettings.size = new Vector3(3f, 3f, 3f);
                 Assert.Equal(new Vector3(1.4f, 2.6f, -3.2f), sv.sceneViewGrids.GetPivot(SceneViewGrid.GridRenderAxis.X));
+                sv.showGrid = true;
+                Assert.True(sv.sceneViewGrids.showGrid);
+                Assert.True(sv.showGrid);
                 sv.OnEnable();
                 sv.gridVisibilityChanged -= OnSvVis;
+
+                // Domain reload clears mutated SceneViewGrid.kViewGridColor back to default.
+                SceneViewGrid.kViewGridColor.Color = Color.red;
+                Assert.Equal(Color.red, (Color)SceneViewGrid.kViewGridColor);
+                EditStartupDomainReload.ClearDomainState(null);
+                Assert.Equal(new Color(0.5f, 0.5f, 0.5f, 0.4f), (Color)SceneViewGrid.kViewGridColor);
             }
             finally
             {
-                GridSettings.size = prevSize;
+                ClearGridPrefs();
+                SceneViewGrid.ResetDomainState();
                 Object.DestroyImmediate(sv);
             }
         }
@@ -264,100 +293,105 @@ namespace UnityEngine.Tests
         {
             using var release = TestRelease.Pin(TestRelease.Unmeasured);
 
-            int ctorBefore = StubHits("UnityEditor.SceneViewGrid.ctor");
-            int gridCtorBefore = StubHits("UnityEditor.SceneViewGrid.Grid.ctor");
-            int showBefore = StubHits("UnityEditor.SceneViewGrid.showGrid");
-            int opacityBefore = StubHits("UnityEditor.SceneViewGrid.gridOpacity");
-            int axisBefore = StubHits("UnityEditor.SceneViewGrid.gridAxis");
-            int activeBefore = StubHits("UnityEditor.SceneViewGrid.activeGrid");
-            int getPivotBefore = StubHits("UnityEditor.SceneViewGrid.GetPivot");
-            int setPivotBefore = StubHits("UnityEditor.SceneViewGrid.SetPivot");
-            int setAllBefore = StubHits("UnityEditor.SceneViewGrid.SetAllGridsPivot");
-            int resetPivotBefore = StubHits("UnityEditor.SceneViewGrid.ResetPivot");
-            int updateVisBefore = StubHits("UnityEditor.SceneViewGrid.UpdateGridsVisibility");
-            int skipBefore = StubHits("UnityEditor.SceneViewGrid.SkipFading");
-            int prepareBefore = StubHits("UnityEditor.SceneViewGrid.PrepareGridRender");
-            int resetBefore = StubHits("UnityEditor.SceneViewGrid.Reset");
-            int updateColorBefore = StubHits("UnityEditor.SceneViewGrid.UpdateGridColor");
-            int onEnableBefore = StubHits("UnityEditor.SceneViewGrid.OnEnable");
-            int onDisableBefore = StubHits("UnityEditor.SceneViewGrid.OnDisable");
-            int visEvtBefore = StubHits("UnityEditor.SceneViewGrid.gridVisibilityChanged");
-            int axisEvtBefore = StubHits("UnityEditor.SceneViewGrid.gridRenderAxisChanged");
-            int svGridsBefore = StubHits("UnityEditor.SceneView.sceneViewGrids");
-            int svResetPivotBefore = StubHits("UnityEditor.SceneView.ResetGridPivot");
+            var expectedKeys = new[]
+            {
+                "UnityEditor.SceneViewGrid.ctor",
+                "UnityEditor.SceneViewGrid.showGrid",
+                "UnityEditor.SceneViewGrid.gridOpacity",
+                "UnityEditor.SceneViewGrid.gridAxis",
+                "UnityEditor.SceneViewGrid.activeGrid",
+                "UnityEditor.SceneViewGrid.GetPivot",
+                "UnityEditor.SceneViewGrid.SetPivot",
+                "UnityEditor.SceneViewGrid.SetAllGridsPivot",
+                "UnityEditor.SceneViewGrid.ResetPivot",
+                "UnityEditor.SceneViewGrid.UpdateGridsVisibility",
+                "UnityEditor.SceneViewGrid.SkipFading",
+                "UnityEditor.SceneViewGrid.PrepareGridRender",
+                "UnityEditor.SceneViewGrid.Reset",
+                "UnityEditor.SceneViewGrid.UpdateGridColor",
+                "UnityEditor.SceneViewGrid.OnEnable",
+                "UnityEditor.SceneViewGrid.OnDisable",
+                "UnityEditor.SceneViewGrid.gridVisibilityChanged",
+                "UnityEditor.SceneViewGrid.gridRenderAxisChanged",
+                "UnityEditor.SceneViewGrid.Grid.ctor",
+                "UnityEditor.SceneViewGrid.Grid.fade",
+                "UnityEditor.SceneViewGrid.Grid.color",
+                "UnityEditor.SceneViewGrid.Grid.pivot",
+                "UnityEditor.SceneViewGrid.Grid.size",
+                "UnityEditor.SceneViewGrid.Grid.PrepareGridRender",
+                "UnityEditor.SceneView.sceneViewGrids",
+                "UnityEditor.SceneView.ResetGridPivot",
+                "UnityEditor.SceneView.showGrid",
+            };
 
-            var g = new SceneViewGrid();
-            _ = g.showGrid;
-            _ = g.gridOpacity;
-            _ = g.gridAxis;
-            _ = g.activeGrid;
-            _ = g.GetPivot(SceneViewGrid.GridRenderAxis.X);
-            g.SetPivot(SceneViewGrid.GridRenderAxis.X, Vector3.one);
-            g.SetAllGridsPivot(Vector3.one);
-            g.ResetPivot(SceneViewGrid.GridRenderAxis.All);
-            g.UpdateGridsVisibility(Quaternion.identity, false);
-            g.SkipFading();
-            _ = g.PrepareGridRender(null, Vector3.zero, Quaternion.identity, 10f, false);
-            g.Reset();
-            g.UpdateGridColor();
-            g.OnEnable(null);
-            g.OnDisable(null);
-            Action<bool> vh = _ => { };
-            Action<SceneViewGrid.GridRenderAxis> ah = _ => { };
-            g.gridVisibilityChanged += vh;
-            g.gridVisibilityChanged -= vh;
-            g.gridRenderAxisChanged += ah;
-            g.gridRenderAxisChanged -= ah;
-
-            var grid = new SceneViewGrid.Grid();
-            int gFadeBefore = StubHits("UnityEditor.SceneViewGrid.Grid.fade");
-            int gColBefore = StubHits("UnityEditor.SceneViewGrid.Grid.color");
-            int gPivBefore = StubHits("UnityEditor.SceneViewGrid.Grid.pivot");
-            int gSizeBefore = StubHits("UnityEditor.SceneViewGrid.Grid.size");
-            int gPrepBefore = StubHits("UnityEditor.SceneViewGrid.Grid.PrepareGridRender");
-            _ = grid.fade;
-            _ = grid.color;
-            _ = grid.pivot;
-            _ = grid.size;
-            _ = grid.PrepareGridRender(0, 0.5f);
-
-            var sv = ScriptableObject.CreateInstance<SceneView>();
+            var capture = new CapturingLogHandler();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = capture;
             try
             {
-                Assert.Null(sv.sceneViewGrids);
-                sv.ResetGridPivot();
+                foreach (var k in expectedKeys) Stubs.Forget(k);
+
+                var g = new SceneViewGrid();
+                _ = g.showGrid;
+                g.showGrid = false;
+                _ = g.gridOpacity;
+                g.gridOpacity = 0.25f;
+                _ = g.gridAxis;
+                g.gridAxis = SceneViewGrid.GridRenderAxis.X;
+                _ = g.activeGrid;
+                _ = g.GetPivot(SceneViewGrid.GridRenderAxis.X);
+                g.SetPivot(SceneViewGrid.GridRenderAxis.X, Vector3.one);
+                g.SetAllGridsPivot(Vector3.one);
+                g.ResetPivot(SceneViewGrid.GridRenderAxis.All);
+                g.UpdateGridsVisibility(Quaternion.identity, false);
+                g.SkipFading();
+                _ = g.PrepareGridRender(null, Vector3.zero, Quaternion.identity, 10f, false);
+                g.Reset();
+                g.UpdateGridColor();
+                g.OnEnable(null);
+                g.OnDisable(null);
+                Action<bool> vh = _ => { };
+                Action<SceneViewGrid.GridRenderAxis> ah = _ => { };
+                g.gridVisibilityChanged += vh;
+                g.gridVisibilityChanged -= vh;
+                g.gridRenderAxisChanged += ah;
+                g.gridRenderAxisChanged -= ah;
+
+                // Forget Grid.ctor after SceneViewGrid's 3 field initializers so direct Grid construction is independently verified.
+                Stubs.Forget("UnityEditor.SceneViewGrid.Grid.ctor");
+                capture.Lines.RemoveAll(l => l.Contains("UnityEditor.SceneViewGrid.Grid.ctor", StringComparison.Ordinal));
+                var grid = new SceneViewGrid.Grid();
+                _ = grid.fade;
+                grid.fade = new AnimBool();
+                _ = grid.color;
+                grid.color = Color.white;
+                _ = grid.pivot;
+                grid.pivot = Vector3.one;
+                _ = grid.size;
+                grid.size = Vector2.one;
+                _ = grid.PrepareGridRender(0, 0.5f);
+
+                var sv = ScriptableObject.CreateInstance<SceneView>();
+                try
+                {
+                    Assert.Null(sv.sceneViewGrids);
+                    sv.ResetGridPivot();
+                    Assert.False(sv.showGrid);
+                    sv.showGrid = true;
+                }
+                finally
+                {
+                    Object.DestroyImmediate(sv);
+                }
+
+                foreach (var k in expectedKeys)
+                    Assert.Contains(capture.Lines, l => l.Contains(k + " is not implemented yet", StringComparison.Ordinal));
             }
             finally
             {
-                Object.DestroyImmediate(sv);
+                Debug.unityLogger.logHandler = prevHandler;
+                foreach (var k in expectedKeys) Stubs.Forget(k);
             }
-
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.ctor") > ctorBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.Grid.ctor") > gridCtorBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.showGrid") > showBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.gridOpacity") > opacityBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.gridAxis") > axisBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.activeGrid") > activeBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.GetPivot") > getPivotBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.SetPivot") > setPivotBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.SetAllGridsPivot") > setAllBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.ResetPivot") > resetPivotBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.UpdateGridsVisibility") > updateVisBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.SkipFading") > skipBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.PrepareGridRender") > prepareBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.Reset") > resetBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.UpdateGridColor") > updateColorBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.OnEnable") > onEnableBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.OnDisable") > onDisableBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.gridVisibilityChanged") > visEvtBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.gridRenderAxisChanged") > axisEvtBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.Grid.fade") > gFadeBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.Grid.color") > gColBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.Grid.pivot") > gPivBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.Grid.size") > gSizeBefore);
-            Assert.True(StubHits("UnityEditor.SceneViewGrid.Grid.PrepareGridRender") > gPrepBefore);
-            Assert.True(StubHits("UnityEditor.SceneView.sceneViewGrids") > svGridsBefore);
-            Assert.True(StubHits("UnityEditor.SceneView.ResetGridPivot") > svResetPivotBefore);
         }
     }
 }

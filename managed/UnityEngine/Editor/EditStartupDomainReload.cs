@@ -62,7 +62,6 @@ namespace UnityEditor
             typeof(SceneHierarchyHooks),
             typeof(Lightmapping),
             typeof(SceneView),
-            typeof(SceneViewGrid),
             typeof(EditorWindow),
             typeof(PlayModeTintResolver),
             typeof(EditorBuildSettings),
@@ -284,6 +283,7 @@ namespace UnityEditor
             InspectorWindow.ClearDomainState();
             ActiveEditorTracker.ClearDomainState();
             SceneView.ClearDomainState();
+            SceneViewGrid.ResetDomainState();
             UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
             UnityEditor.EditorTools.EditorToolManager.ClearDomainState(oldContext);
             UnityEditor.EditorTools.EditorToolUtility.ClearDomainCaches();
