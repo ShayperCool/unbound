@@ -183,6 +183,31 @@ namespace UnityEngine.Tests
             Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.ArticulationBody.worldInertiaTensorMatrix"));
             Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.ArticulationBody.ResetCenterOfMass"));
             Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.ArticulationBody.ResetInertiaTensor"));
+
+            // Also verify all 5 property setters remain guarded by Compat.ArticulationPhysicsMeasured.
+            capture.Entries.Clear();
+            logger.logHandler = capture;
+            try
+            {
+                Stubs.Forget("UnityEngine.ArticulationBody.automaticCenterOfMass");
+                Stubs.Forget("UnityEngine.ArticulationBody.automaticInertiaTensor");
+                Stubs.Forget("UnityEngine.ArticulationBody.centerOfMass");
+                Stubs.Forget("UnityEngine.ArticulationBody.inertiaTensor");
+                Stubs.Forget("UnityEngine.ArticulationBody.inertiaTensorRotation");
+
+                ab.automaticCenterOfMass = false;
+                ab.automaticInertiaTensor = false;
+                ab.centerOfMass = Vector3.one;
+                ab.inertiaTensor = Vector3.one;
+                ab.inertiaTensorRotation = Quaternion.identity;
+            }
+            finally { logger.logHandler = prev; }
+
+            Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.ArticulationBody.automaticCenterOfMass"));
+            Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.ArticulationBody.automaticInertiaTensor"));
+            Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.ArticulationBody.centerOfMass"));
+            Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.ArticulationBody.inertiaTensor"));
+            Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.ArticulationBody.inertiaTensorRotation"));
         }
     }
 }
