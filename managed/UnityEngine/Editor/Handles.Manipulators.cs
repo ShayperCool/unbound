@@ -59,7 +59,7 @@ namespace UnityEditor
 
         static float s_HandleLength;
         static bool s_ProportionalScale;
-        static bool s_PositionHandleIsDragging;
+        static Vector3 s_ScaleHandleStart = Vector3.one;
 
         static bool ManipMeasured(string member)
         {
@@ -230,8 +230,6 @@ namespace UnityEditor
             Vector3 worldPos = matrix.MultiplyPoint3x4(position);
             return (worldPos - cam.transform.position).normalized;
         }
-
-        static bool IsViewToolOrDisabled() => !GUI.enabled || Tools.viewToolActive;
 
         // ------------------------------------------------------------ Button
 
@@ -477,21 +475,24 @@ namespace UnityEditor
             }
 
             Color prev = color;
-            float snap = EditorSnapSettings.scale;
-            for (int i = 0; i < 6; i++)
+            try
             {
-                int id = GUIUtility.GetControlID(s_RadiusHandleHash, FocusType.Passive);
-                Vector3 dir = rotation * s_RadiusNormals[i];
-                Vector3 handlePos = position + dir * radius;
-                bool backfacing = Vector3.Dot(dir, forward) > 0f;
-                color = backfacing ? new Color(prev.r, prev.g, prev.b, prev.a * backfaceAlphaMultiplier) : prev;
-                float size = HandleUtility.GetHandleSize(handlePos) * 0.03f;
-                GUI.changed = false;
-                Vector3 moved = Slider1D.Do(id, handlePos, dir, size, DotHandleCap, snap);
-                if (GUI.changed)
-                    radius = Mathf.Max(0f, Vector3.Dot(moved - position, dir));
+                float snap = EditorSnapSettings.scale;
+                for (int i = 0; i < 6; i++)
+                {
+                    int id = GUIUtility.GetControlID(s_RadiusHandleHash, FocusType.Passive);
+                    Vector3 dir = rotation * s_RadiusNormals[i];
+                    Vector3 handlePos = position + dir * radius;
+                    bool backfacing = Vector3.Dot(dir, forward) > 0f;
+                    color = backfacing ? new Color(prev.r, prev.g, prev.b, prev.a * backfaceAlphaMultiplier) : prev;
+                    float size = HandleUtility.GetHandleSize(handlePos) * 0.03f;
+                    EditorGUI.BeginChangeCheck();
+                    Vector3 moved = Slider1D.Do(id, handlePos, dir, size, DotHandleCap, snap);
+                    if (EditorGUI.EndChangeCheck())
+                        radius = Mathf.Max(0f, Vector3.Dot(moved - position, dir));
+                }
             }
-            color = prev;
+            finally { color = prev; }
             return radius;
         }
 
@@ -530,53 +531,45 @@ namespace UnityEditor
         static Vector3 DoPositionHandleCore(int idX, int idY, int idZ, int idXY, int idXZ, int idYZ, int idXYZ, Vector3 position, Quaternion rotation)
         {
             RequireSceneGUI();
-            Event evt = Event.current;
             float size = HandleUtility.GetHandleSize(position);
             Color prevColor = color;
-            bool isHot = GUIUtility.hotControl == idX || GUIUtility.hotControl == idY || GUIUtility.hotControl == idZ
-                || GUIUtility.hotControl == idXY || GUIUtility.hotControl == idXZ || GUIUtility.hotControl == idYZ
-                || GUIUtility.hotControl == idXYZ;
-
-            if (evt.type == EventType.MouseUp && isHot)
-                s_PositionHandleIsDragging = false;
-            else if (evt.type == EventType.MouseDrag && isHot)
-                s_PositionHandleIsDragging = true;
-
-            Vector3 snap = EditorSnapSettings.move;
-            int[] axisIds = { idX, idY, idZ };
-            float[] axisSnaps = { snap.x, snap.y, snap.z };
-            for (int i = 0; i < 3; i++)
+            try
             {
-                Vector3 dir = rotation * s_AxisVector[i];
-                color = GetColorByAxis(i);
-                position = Slider1D.Do(axisIds[i], position, dir, size, ArrowHandleCap, axisSnaps[i]);
+                Vector3 snap = EditorSnapSettings.move;
+                int[] axisIds = { idX, idY, idZ };
+                float[] axisSnaps = { snap.x, snap.y, snap.z };
+                for (int i = 0; i < 3; i++)
+                {
+                    Vector3 dir = rotation * s_AxisVector[i];
+                    color = GetColorByAxis(i);
+                    position = Slider1D.Do(axisIds[i], position, dir, size, ArrowHandleCap, axisSnaps[i]);
+                }
+
+                // Plane handles (XY, YZ, XZ)
+                float planeSize = size * 0.15f;
+                float planeOffset = size * 0.25f;
+                (int id, int a, int b, int n)[] planes =
+                {
+                    (idXY, 0, 1, 2),
+                    (idYZ, 1, 2, 0),
+                    (idXZ, 2, 0, 1),
+                };
+                foreach (var p in planes)
+                {
+                    Vector3 dirA = rotation * s_AxisVector[p.a];
+                    Vector3 dirB = rotation * s_AxisVector[p.b];
+                    Vector3 normal = rotation * s_AxisVector[p.n];
+                    Vector3 offset = (dirA + dirB) * planeOffset;
+                    color = GetColorByAxis(p.n);
+                    position = UnityEditorInternal.Slider2D.Do(p.id, position, offset, normal, dirA, dirB, planeSize, RectangleHandleCap,
+                        new Vector2(axisSnaps[p.a], axisSnaps[p.b]), false);
+                }
+
+                // FreeMove center handle
+                color = centerColor;
+                position = FreeMove.Do(idXYZ, position, size * 0.15f, snap, RectangleHandleCap);
             }
-
-            // Plane handles (XY, YZ, XZ)
-            float planeSize = size * 0.15f;
-            float planeOffset = size * 0.25f;
-            (int id, int a, int b, int n)[] planes =
-            {
-                (idXY, 0, 1, 2),
-                (idYZ, 1, 2, 0),
-                (idXZ, 2, 0, 1),
-            };
-            foreach (var p in planes)
-            {
-                Vector3 dirA = rotation * s_AxisVector[p.a];
-                Vector3 dirB = rotation * s_AxisVector[p.b];
-                Vector3 normal = rotation * s_AxisVector[p.n];
-                Vector3 offset = (dirA + dirB) * planeOffset;
-                color = GetColorByAxis(p.n);
-                position = UnityEditorInternal.Slider2D.Do(p.id, position, offset, normal, dirA, dirB, planeSize, RectangleHandleCap,
-                    new Vector2(axisSnaps[p.a], axisSnaps[p.b]), false);
-            }
-
-            // FreeMove center handle (active when shift / vertex snap or center clicked)
-            color = centerColor;
-            position = FreeMove.Do(idXYZ, position, size * 0.15f, snap, RectangleHandleCap);
-
-            color = prevColor;
+            finally { color = prevColor; }
             return position;
         }
 
@@ -600,24 +593,26 @@ namespace UnityEditor
             RequireSceneGUI();
             float size = HandleUtility.GetHandleSize(position);
             Color prevColor = color;
-            float snap = EditorSnapSettings.rotate;
-
-            int[] axisIds = { idX, idY, idZ };
-            for (int i = 0; i < 3; i++)
+            try
             {
-                color = GetColorByAxis(i);
-                rotation = UnityEditorInternal.Disc.Do(axisIds[i], rotation, position, rotation * s_AxisVector[i], size, true, snap);
+                float snap = EditorSnapSettings.rotate;
+
+                int[] axisIds = { idX, idY, idZ };
+                for (int i = 0; i < 3; i++)
+                {
+                    color = GetColorByAxis(i);
+                    rotation = UnityEditorInternal.Disc.Do(axisIds[i], rotation, position, rotation * s_AxisVector[i], size, true, snap);
+                }
+
+                // Camera-aligned outer ring
+                color = centerColor;
+                Vector3 camAxis = Camera.current != null ? Camera.current.transform.forward : Vector3.forward;
+                rotation = UnityEditorInternal.Disc.Do(idCam, rotation, position, camAxis, size * 1.1f, false, snap);
+
+                // Inner free-rotate sphere
+                rotation = FreeRotate.Do(idXYZ, rotation, position, size);
             }
-
-            // Camera-aligned outer ring
-            color = centerColor;
-            Vector3 camAxis = Camera.current != null ? Camera.current.transform.forward : Vector3.forward;
-            rotation = UnityEditorInternal.Disc.Do(idCam, rotation, position, camAxis, size * 1.1f, false, snap);
-
-            // Inner free-rotate sphere
-            rotation = FreeRotate.Do(idXYZ, rotation, position, size);
-
-            color = prevColor;
+            finally { color = prevColor; }
             return rotation;
         }
 
@@ -660,23 +655,32 @@ namespace UnityEditor
         static Vector3 DoScaleHandleCore(int idX, int idY, int idZ, int idXYZ, Vector3 scale, Vector3 position, Quaternion rotation, float size, bool isProportionalScale)
         {
             RequireSceneGUI();
+            Event evt = Event.current;
+            if (evt.type == EventType.MouseDown && evt.button == 0)
+            {
+                int nearest = HandleUtility.nearestControl;
+                if (nearest == idX || nearest == idY || nearest == idZ || nearest == idXYZ)
+                    s_ScaleHandleStart = scale;
+            }
+
             Color prevColor = color;
-            float snap = EditorSnapSettings.scale;
+            try
+            {
+                float snap = EditorSnapSettings.scale;
+                int[] axisIds = { idX, idY, idZ };
+                for (int i = 0; i < 3; i++)
+                {
+                    color = GetColorByAxis(i);
+                    scale = SliderScale.DoAxis(axisIds[i], scale, i, position, rotation * s_AxisVector[i], rotation, size, snap, 0f, 1f, s_ScaleHandleStart, isProportionalScale);
+                }
 
-            color = xAxisColor;
-            scale.x = SliderScale.DoAxis(idX, scale.x, position, rotation * Vector3.right, rotation, size, snap);
-            color = yAxisColor;
-            scale.y = SliderScale.DoAxis(idY, scale.y, position, rotation * Vector3.up, rotation, size, snap);
-            color = zAxisColor;
-            scale.z = SliderScale.DoAxis(idZ, scale.z, position, rotation * Vector3.forward, rotation, size, snap);
-
-            color = centerColor;
-            EditorGUI.BeginChangeCheck();
-            float uniform = SliderScale.DoCenter(idXYZ, 1f, position, rotation, size * 0.15f, CubeHandleCap, snap);
-            if (EditorGUI.EndChangeCheck())
-                scale *= uniform;
-
-            color = prevColor;
+                color = centerColor;
+                EditorGUI.BeginChangeCheck();
+                float uniform = SliderScale.DoCenter(idXYZ, 1f, position, rotation, size * 0.15f, CubeHandleCap, snap);
+                if (EditorGUI.EndChangeCheck())
+                    scale = s_ScaleHandleStart * uniform;
+            }
+            finally { color = prevColor; }
             return scale;
         }
 
@@ -721,7 +725,10 @@ namespace UnityEditor
             float size = HandleUtility.GetHandleSize(position);
             position = DoPositionHandleCore(posIds.x, posIds.y, posIds.z, posIds.xy, posIds.xz, posIds.yz, posIds.xyz, position, rotation);
             rotation = DoRotationHandleCore(rotIds.x, rotIds.y, rotIds.z, rotIds.cameraAxis, rotIds.xyz, rotation, position);
-            uniformScale = SliderScale.DoCenter(scaleIds.xyz, uniformScale, position, rotation, size * 0.15f, CubeHandleCap, EditorSnapSettings.scale);
+            Color prevColor = color;
+            color = centerColor;
+            try { uniformScale = SliderScale.DoCenter(scaleIds.xyz, uniformScale, position, rotation, size * 0.15f, CubeHandleCap, EditorSnapSettings.scale); }
+            finally { color = prevColor; }
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesManipulatorsFamily)]
@@ -953,6 +960,8 @@ namespace UnityEditorInternal
                 case EventType.MouseDrag:
                     if (GUIUtility.hotControl == id)
                     {
+                        // Measured in tests/projects/handlesmanipulators slider1d/persp: consecutive
+                        // MouseDrag events at the same mousePosition do not accumulate evt.delta.
                         s_CurrentMousePosition = evt.mousePosition;
                         float dist = HandleUtility.CalcLineTranslation(s_StartMousePosition, s_CurrentMousePosition, s_StartPosition, slideDirection);
                         dist = Handles.SnapValue(dist, snap);
@@ -1045,6 +1054,8 @@ namespace UnityEditorInternal
                 case EventType.MouseDrag:
                     if (GUIUtility.hotControl == id)
                     {
+                        // Measured in tests/projects/handlesmanipulators slider2d/persp: consecutive
+                        // MouseDrag events at the same mousePosition do not accumulate evt.delta.
                         s_CurrentMousePosition = evt.mousePosition;
                         Vector2 currentOffset = CalcDeltaAlongDirections(s_CurrentMousePosition, s_StartPosition, offset, handleDir, slideDir1, slideDir2);
                         Vector2 delta = currentOffset - s_StartPlaneOffset;
@@ -1332,8 +1343,6 @@ namespace UnityEditorInternal
 
     internal partial class FreeRotate
     {
-        static Vector2 s_CurrentMousePosition;
-
         static bool Measured(string member)
         {
             if (Compat.EditorHandlesManipulatorsMeasured) return true;
@@ -1370,7 +1379,6 @@ namespace UnityEditorInternal
                     if (HandleUtility.nearestControl == id && evt.button == 0)
                     {
                         GUIUtility.hotControl = id;
-                        s_CurrentMousePosition = evt.mousePosition;
                         evt.Use();
                         EditorGUIUtility.SetWantsMouseJumping(1);
                     }
@@ -1379,7 +1387,6 @@ namespace UnityEditorInternal
                     if (GUIUtility.hotControl == id)
                     {
                         bool shift = evt.shift;
-                        s_CurrentMousePosition += evt.delta;
                         if (Camera.current != null)
                         {
                             Vector3 right = Camera.current.transform.right;
@@ -1429,6 +1436,7 @@ namespace UnityEditorInternal
         static float s_StartScale;
         static float s_ScaleDrawLength = 1f;
         static float s_ValueDrag;
+        static bool s_HasCenterDragStart;
         static Vector2 s_StartMousePosition;
         static Vector2 s_CurrentMousePosition;
 
@@ -1513,15 +1521,23 @@ namespace UnityEditorInternal
         internal static Vector3 DoAxis(int id, Vector3 scale, int scaleItemIndex, Vector3 position, Vector3 direction, Quaternion rotation, float size, float snap, float handleOffset, float lineScale, Vector3 initialScale, bool constrainProportionsScaling)
         {
             if (!Measured(nameof(DoAxis))) return default;
+            EditorGUI.BeginChangeCheck();
             float before = scale[scaleItemIndex];
             float after = DoAxis(id, before, position, direction, rotation, size, snap, handleOffset, lineScale);
-            if (!constrainProportionsScaling || Mathf.Abs(before) < 1e-6f)
+            if (!EditorGUI.EndChangeCheck())
+                return scale;
+            if (!constrainProportionsScaling)
             {
                 scale[scaleItemIndex] = after;
                 return scale;
             }
-            float ratio = after / before;
-            return scale * ratio;
+            float refComponent = initialScale[scaleItemIndex];
+            if (Mathf.Abs(refComponent) > 1e-6f)
+                return initialScale * (after / refComponent);
+            if (Mathf.Abs(before) > 1e-6f)
+                return scale * (after / before);
+            scale[scaleItemIndex] = after;
+            return scale;
         }
 
         [Unbound.ImplementedIn(Compat.EditorHandlesManipulatorsFamily)]
@@ -1541,15 +1557,17 @@ namespace UnityEditorInternal
                         GUIUtility.hotControl = id;
                         s_StartScale = value;
                         s_ValueDrag = 0f;
+                        s_HasCenterDragStart = false;
                         evt.Use();
                         EditorGUIUtility.SetWantsMouseJumping(1);
-                        // Unity's DoCenter reads s_StartPosition = Handles.matrix.MultiplyPoint(position)
-                        // and queries SceneView.currentDrawingSceneView on MouseDown after setting
-                        // hotControl (throws NullReferenceException when no SceneView is drawing,
-                        // measured in tests/projects/handlesmanipulators scalevalue/persp).
+                        // On MouseDown, Unity sets hotControl and consumes the event before
+                        // querying SceneView.currentDrawingSceneView, throwing NullReferenceException
+                        // when no SceneView is drawing (measured in tests/projects/handlesmanipulators
+                        // scalevalue/persp).
                         var sv = SceneView.currentDrawingSceneView;
                         if (sv == null)
                             throw new NullReferenceException("Object reference not set to an instance of an object");
+                        s_HasCenterDragStart = true;
                     }
                     break;
                 case EventType.MouseDrag:
@@ -1558,7 +1576,7 @@ namespace UnityEditorInternal
                         s_ValueDrag += HandleUtility.niceMouseDelta * 0.01f;
                         // When MouseDown threw before initializing the drag anchor (no SceneView),
                         // Unity keeps value unchanged on drag (measured in scalevalue/persp).
-                        if (SceneView.currentDrawingSceneView != null)
+                        if (s_HasCenterDragStart)
                         {
                             value = Handles.SnapValue(s_ValueDrag, snap) + s_StartScale;
                             s_ScaleDrawLength = value / (Mathf.Abs(s_StartScale) > 1e-6f ? s_StartScale : 1f);
@@ -1572,6 +1590,7 @@ namespace UnityEditorInternal
                     {
                         GUIUtility.hotControl = 0;
                         s_ScaleDrawLength = 1f;
+                        s_HasCenterDragStart = false;
                         evt.Use();
                         EditorGUIUtility.SetWantsMouseJumping(0);
                     }
@@ -1580,8 +1599,8 @@ namespace UnityEditorInternal
                     Color temp = Handles.color;
                     if (id == GUIUtility.hotControl && GUI.enabled)
                         Handles.color = Handles.selectedColor;
-                    capFunction?.Invoke(id, position, rotation, size, EventType.Repaint);
-                    Handles.color = temp;
+                    try { capFunction?.Invoke(id, position, rotation, size, EventType.Repaint); }
+                    finally { Handles.color = temp; }
                     break;
             }
             return value;
