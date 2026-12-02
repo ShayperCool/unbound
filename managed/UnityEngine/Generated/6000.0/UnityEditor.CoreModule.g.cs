@@ -18122,7 +18122,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal global::UnityEngine.Vector2 GetDynamicClipPlanes() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.GetDynamicClipPlanes"); return default; }
         [global::Unbound.Stub] public void SetSceneViewShaderReplace(global::UnityEngine.Shader shader, string replaceString) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SetSceneViewShaderReplace"); }
         [global::Unbound.Stub] internal override void SetSearchFilter(string searchFilter, global::UnityEditor.SearchableEditorWindow.SearchMode mode, bool setAll, bool delayed) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SetSearchFilter"); }
-        [global::Unbound.Stub] internal void OnLostFocus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnLostFocus"); }
         [global::Unbound.Stub] internal void OnAddedAsTab() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnAddedAsTab"); }
         [global::Unbound.Stub] protected virtual bool SupportsStageHandling() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SupportsStageHandling"); return default; }
         [global::Unbound.Stub] internal static void PlaceGameObjectInFrontOfSceneView(global::UnityEngine.GameObject go) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.PlaceGameObjectInFrontOfSceneView"); }

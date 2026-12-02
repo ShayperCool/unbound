@@ -177,9 +177,8 @@ namespace UnityEditor
         void CreateCamera()
         {
             if (m_Camera != null) return;
-            var go = new GameObject("SceneCamera");
-            go.hideFlags = HideFlags.HideAndDontSave;
-            var cam = go.AddComponent<Camera>();
+            var go = EditorUtility.CreateGameObjectWithHideFlags("SceneCamera", HideFlags.HideAndDontSave, typeof(Camera));
+            var cam = go.GetComponent<Camera>();
             cam.enabled = false;
             cam.cameraType = CameraType.SceneView;
             cam.hideFlags = HideFlags.HideAndDontSave;
@@ -651,7 +650,7 @@ namespace UnityEditor
         static Camera RequireLiveCamera(Camera cam)
         {
             if (ReferenceEquals(cam, null)) throw new NullReferenceException();
-            if (!cam) throw ObjectErrors.Argument(cam, "camera");
+            if (!cam) throw ObjectErrors.Receiver(cam);
             return cam;
         }
 
@@ -1195,6 +1194,22 @@ namespace UnityEditor
             if (!Compat.SceneViewHelpersMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.SceneView.OnDestroy");
+                return;
+            }
+        }
+
+        void OnFocus()
+        {
+            if (Compat.SceneViewHelpersMeasured)
+                lastActiveSceneView = this;
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal void OnLostFocus()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.OnLostFocus");
                 return;
             }
         }
