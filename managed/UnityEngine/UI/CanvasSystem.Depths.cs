@@ -124,6 +124,7 @@ namespace Unbound.Runtime
         /// longer the one that numbered it, or is disabled or inactive, gets -1 at once.</summary>
         internal static void ReleaseDepths(Transform t)
         {
+            MarkRenderOrderDirty();
             if (s_Numbered.Count == 0 || t == null) return;
             Canvas nearest = null, root = null;
             bool dead = false;

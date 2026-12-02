@@ -19,7 +19,15 @@ namespace Unbound.Runtime
         static readonly Vector3[] s_Corners = new Vector3[4];
         static long s_RegistrationOrder;
         static readonly Dictionary<Canvas, long> s_Order = new Dictionary<Canvas, long>();
+        static readonly List<Canvas> s_SortedCanvases = new List<Canvas>();
+        static readonly List<Canvas> s_OverlayBuffer = new List<Canvas>();
+        static readonly Comparison<Canvas> s_MeasuredOrder = CompareMeasuredOrder;
+        static bool s_RenderOrderDirty = true;
+        static bool s_HasLiveWorldCamera;
+        static int s_ActiveSortingCount;
         static readonly int s_AlphaTexProperty = Shader.PropertyToID("_AlphaTex");
+
+        internal static void MarkRenderOrderDirty() => s_RenderOrderDirty = true;
 
         static CanvasSystem()
         {
@@ -76,6 +84,7 @@ namespace Unbound.Runtime
                 s_Canvases.Add(canvas);
                 s_Order[canvas] = s_RegistrationOrder++;
             }
+            s_RenderOrderDirty = true;
         }
 
         internal static void Unregister(Canvas canvas)
@@ -83,14 +92,87 @@ namespace Unbound.Runtime
             s_Canvases.Remove(canvas);
             s_Order.Remove(canvas);
             s_RenderOrder.Remove(canvas);
+            s_SortedCanvases.Remove(canvas);
+            s_OverlayBuffer.Remove(canvas);
+            s_RenderOrderDirty = true;
         }
 
         internal static void MarkLayoutDirty(Canvas canvas) => DriveRootRect(canvas);
 
-        /// <summary><c>Canvas.renderOrder</c>: the canvas's place in the drawing order (overlay
-        /// canvases; camera and world ones are ordered among their camera's draws).</summary>
-        internal static int RenderOrderOf(Canvas canvas) =>
-            s_RenderOrder.TryGetValue(canvas, out var order) ? order : s_Canvases.IndexOf(canvas);
+        static int CompareMeasuredOrder(Canvas a, Canvas b)
+        {
+            var modeA = a.renderMode;
+            var modeB = b.renderMode;
+            int c = ((int)modeA).CompareTo((int)modeB);
+            if (c != 0) return c;
+            if (modeA == RenderMode.ScreenSpaceOverlay)
+            {
+                c = a.sortingOrder.CompareTo(b.sortingOrder);
+                if (c != 0) return c;
+            }
+            else if (modeA == RenderMode.ScreenSpaceCamera)
+            {
+                c = b.rootCanvas.m_PlaneDistance.CompareTo(a.rootCanvas.m_PlaneDistance);
+                if (c != 0) return c;
+                c = b.transform.position.z.CompareTo(a.transform.position.z);
+                if (c != 0) return c;
+            }
+            return a.m_InstanceID.CompareTo(b.m_InstanceID);
+        }
+
+        /// <summary>Computes <c>Canvas.renderOrder</c> across all active sorting canvases (roots
+        /// and enabled <c>overrideSorting</c> nested canvases) as Unity 6000.0.71f1 does
+        /// (tests/projects/canvasrenderorder): grouped by render mode (Overlay, ScreenSpaceCamera,
+        /// WorldSpace), then sortingOrder ascending for Overlay or planeDistance/world-Z descending
+        /// for ScreenSpaceCamera, then instance ID ascending. Inactive, disabled, and non-overriding
+        /// nested canvases receive <see cref="s_ActiveSortingCount"/>.</summary>
+        static void EnsureRenderOrder()
+        {
+            if (!s_RenderOrderDirty && s_HasLiveWorldCamera)
+            {
+                for (int i = 0; i < s_SortedCanvases.Count; i++)
+                {
+                    var root = s_SortedCanvases[i].rootCanvas;
+                    if (root.m_RenderMode == RenderMode.ScreenSpaceCamera && !ReferenceEquals(root.m_Camera, null) && root.m_Camera.m_Destroyed)
+                    {
+                        s_RenderOrderDirty = true;
+                        break;
+                    }
+                }
+            }
+            if (!s_RenderOrderDirty) return;
+            s_SortedCanvases.Clear();
+            s_RenderOrder.Clear();
+            s_HasLiveWorldCamera = false;
+            for (int i = 0; i < s_Canvases.Count; i++)
+            {
+                var canvas = s_Canvases[i];
+                if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
+                if (!canvas.m_OverrideSorting && !canvas.isRootCanvas) continue;
+                s_SortedCanvases.Add(canvas);
+                var root = canvas.rootCanvas;
+                if (root.m_RenderMode == RenderMode.ScreenSpaceCamera && !ReferenceEquals(root.m_Camera, null) && !root.m_Camera.m_Destroyed)
+                    s_HasLiveWorldCamera = true;
+            }
+            s_SortedCanvases.Sort(s_MeasuredOrder);
+            s_ActiveSortingCount = s_SortedCanvases.Count;
+            for (int i = 0; i < s_ActiveSortingCount; i++)
+                s_RenderOrder[s_SortedCanvases[i]] = i;
+            s_RenderOrderDirty = false;
+        }
+
+        /// <summary><c>Canvas.renderOrder</c>: on Unity 6000.0, the canvas's place among all active
+        /// sorting canvases (or their count when inactive, disabled, or non-overriding); on
+        /// unmeasured releases, the overlay drawing order index.</summary>
+        internal static int RenderOrderOf(Canvas canvas)
+        {
+            if (Compat.CanvasRenderOrderMeasured)
+            {
+                EnsureRenderOrder();
+                return canvas != null && s_RenderOrder.TryGetValue(canvas, out var measured) ? measured : s_ActiveSortingCount;
+            }
+            return s_RenderOrder.TryGetValue(canvas, out var order) ? order : s_Canvases.IndexOf(canvas);
+        }
 
         internal static void SendWillRenderCanvases()
         {
@@ -103,6 +185,7 @@ namespace Unbound.Runtime
         /// measured: tests/projects/uidepth <c>forced.now</c>).</summary>
         static void UpdateCanvases()
         {
+            s_RenderOrderDirty = true;
             SendWillRenderCanvases();
             UpdateDepths();
         }
@@ -200,9 +283,11 @@ namespace Unbound.Runtime
         static List<Canvas> DrawnCanvases(Func<Canvas, bool> mode)
         {
             var list = new List<Canvas>();
+            bool measured = Compat.CanvasRenderOrderMeasured;
             foreach (var canvas in s_Canvases)
             {
-                if (!canvas || !canvas.isActiveAndEnabled || UnderDisabledCanvas(canvas)) continue;
+                if (!canvas || !canvas.isActiveAndEnabled) continue;
+                if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
                 var root = canvas.rootCanvas;
                 if (canvas != root && !canvas.m_OverrideSorting) continue;
                 if (!mode(root)) continue;
@@ -228,6 +313,18 @@ namespace Unbound.Runtime
         /// <c>renderOrder</c>).</summary>
         internal static List<Canvas> OverlayCanvases()
         {
+            if (Compat.CanvasRenderOrderMeasured)
+            {
+                EnsureRenderOrder();
+                s_OverlayBuffer.Clear();
+                for (int i = 0; i < s_SortedCanvases.Count; i++)
+                {
+                    var c = s_SortedCanvases[i];
+                    if (c.renderMode != RenderMode.ScreenSpaceOverlay) break;
+                    s_OverlayBuffer.Add(c);
+                }
+                return s_OverlayBuffer;
+            }
             var overlay = DrawnCanvases(root => root.m_RenderMode == RenderMode.ScreenSpaceOverlay ||
                                                 (root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == null));
             for (int i = 0; i < overlay.Count; i++) s_RenderOrder[overlay[i]] = i;

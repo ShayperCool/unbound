@@ -1633,6 +1633,15 @@ namespace Unbound.Runtime
             throw new InvalidOperationException($"Unbound: the engine's shader property names of {family} have no builtin/before_project row");
         }
 
+        /// <summary>Canvas.renderOrder across all active sorting canvases (mode group -> sortingOrder
+        /// ascending for Overlay, planeDistance/world-Z descending for ScreenSpaceCamera -> instance ID
+        /// ascending, with inactive/disabled/non-overriding canvases returning the active sorting count),
+        /// sortingLayerID setter ignoring Overlay and non-overriding nested writes and validating known
+        /// layer IDs, disabled nested Canvas breaking ParentCanvas() inheritance, and overriding canvases
+        /// drawing under disabled parents measured on Unity 6000.0.71f1 (tests/projects/canvasrenderorder).
+        /// Other release families keep the earlier overlay-only renderOrder and draw ordering.</summary>
+        internal static bool CanvasRenderOrderMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>The keywords of a shader's keyword space whose type is built-in (the four stereo
         /// keywords every space starts with; canonical *.space.keywords, 6000.0.71f1). Null for a
         /// release whose types are not measured: every keyword is then user-defined.</summary>
