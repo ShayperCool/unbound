@@ -202,7 +202,12 @@ namespace Unbound.Runtime
                             continue;
                         }
                         var type = ComponentTypeOf(doc, guid, kind);
-                        if (type == null) continue;
+                        if (type == null)
+                        {
+                            if (doc.ClassId == EngineTypes.MonoBehaviourId)
+                                entry.Go.m_MissingScriptCount++;
+                            continue;
+                        }
                         if (kind == Kind.Scene && EditorSession.IsPlaying && DisabledModules.Contains(type))
                         {
                             deleted[doc.FileId] = type;

@@ -24,6 +24,7 @@ namespace UnityEngine
         internal uint m_StaticEditorFlags;
         internal uint m_NavMeshLayer;
         internal Texture2D m_Icon;
+        internal int m_MissingScriptCount;
         [NonSerialized] internal int m_ActivationTransitionDepth;
         // Scene-authored objects are loaded but inactive during BeforeSceneLoad.
         internal bool m_AwaitingSceneAwake;

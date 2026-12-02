@@ -11,6 +11,89 @@ namespace UnityEditor
 {
     public sealed partial class GameObjectUtility
     {
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        internal static string GetFirstItemPathAfterGameObjectCreationMenuItems()
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetFirstItemPathAfterGameObjectCreationMenuItems");
+                return default;
+            }
+            return "GameObject/Center On Children";
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static int GetMonoBehavioursWithMissingScriptCount(GameObject go)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GameObjectUtility.GetMonoBehavioursWithMissingScriptCount");
+                return default;
+            }
+            if (go == null) throw new ArgumentNullException(nameof(go));
+            return go.m_MissingScriptCount;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static int RemoveMonoBehavioursWithMissingScript(GameObject go)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GameObjectUtility.RemoveMonoBehavioursWithMissingScript");
+                return default;
+            }
+            if (go == null) throw new ArgumentNullException(nameof(go));
+            int removed = go.m_MissingScriptCount;
+            if (removed > 0)
+            {
+                go.m_MissingScriptCount = 0;
+                EditorUtility.SetDirty(go);
+            }
+            return removed;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static GameObject[] DuplicateGameObjects(GameObject[] gameObjects)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GameObjectUtility.DuplicateGameObjects");
+                return Array.Empty<GameObject>();
+            }
+            if (gameObjects == null)
+                throw new ArgumentNullException("gameObjects array is null");
+            if (gameObjects.Length == 0)
+                return Array.Empty<GameObject>();
+
+            for (int i = 0; i < gameObjects.Length; i++)
+            {
+                var go = gameObjects[i];
+                if (go == null)
+                    throw new ArgumentNullException("GameObject in gameObjects array is null");
+                if (EditorUtility.IsPersistent(go) || go.m_IsPrefabAsset)
+                    throw new ArgumentException("Duplicating Assets is unsupported by this function. Use AssetDatabase.CopyAsset to duplicate Assets.");
+            }
+
+            return Instantiation.CloneMultipleForDuplicate(gameObjects);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static GameObject DuplicateGameObject(GameObject gameObject)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GameObjectUtility.DuplicateGameObject");
+                return default;
+            }
+            if (gameObject == null)
+                throw new ArgumentNullException("gameObject is null");
+            if (EditorUtility.IsPersistent(gameObject) || gameObject.m_IsPrefabAsset)
+                throw new ArgumentException("Duplicating Assets is unsupported by this function. Use AssetDatabase.CopyAsset to duplicate Assets.");
+
+            var clones = Instantiation.CloneMultipleForDuplicate(new[] { gameObject });
+            return clones.Length != 0 ? clones[0] : null;
+        }
+
         /// <summary>"Gets the StaticEditorFlags of the GameObject specified" (Scripting API 6000.0):
         /// the flags its scene or prefab file gives it (m_StaticEditorFlags).</summary>
         public static StaticEditorFlags GetStaticEditorFlags(GameObject go)

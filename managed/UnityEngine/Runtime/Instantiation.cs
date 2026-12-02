@@ -94,6 +94,151 @@ namespace Unbound.Runtime
             return clone.RootGo;
         }
 
+        /// <summary>Duplicates one or more scene GameObjects for
+        /// <see cref="UnityEditor.GameObjectUtility.DuplicateGameObjects"/>: deduplicates repeated
+        /// entries and descendants whose ancestor is already in <paramref name="sources"/>, clones
+        /// all surviving hierarchies with one shared reference-remapping table so cross-references
+        /// between duplicated peers point at each other's copies, places each clone right after its
+        /// original sibling with a unique sibling name, registers Undo, and activates copies.</summary>
+        internal static GameObject[] CloneMultipleForDuplicate(GameObject[] sources)
+        {
+            var uniqueSet = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+            var ordered = new List<GameObject>(sources.Length);
+            for (int i = 0; i < sources.Length; i++)
+            {
+                var go = sources[i];
+                if (go != null && uniqueSet.Add(go))
+                    ordered.Add(go);
+            }
+
+            var roots = new List<GameObject>(ordered.Count);
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var go = ordered[i];
+                bool hasAncestorInSet = false;
+                for (var p = go.m_Transform?.m_Parent; p != null; p = p.m_Parent)
+                {
+                    if (uniqueSet.Contains(p.m_GameObject))
+                    {
+                        hasAncestorInSet = true;
+                        break;
+                    }
+                }
+                if (!hasAncestorInSet)
+                    roots.Add(go);
+            }
+
+            if (roots.Count == 0)
+                return Array.Empty<GameObject>();
+
+            var map = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+            var pairs = new List<(Component Source, Component Clone)>();
+            var entries = new List<(GameObject Source, Transform CloneRoot, Transform Parent, SceneHandle Scene)>(roots.Count);
+
+            for (int i = 0; i < roots.Count; i++)
+            {
+                var src = roots[i];
+                var parent = src.m_Transform?.m_Parent;
+                var scene = parent != null ? parent.m_GameObject.m_Scene
+                    : SceneRegistry.Get(src.m_Scene) != null ? src.m_Scene : TargetScene(null, default);
+                var rootClone = CloneTree(src.m_Transform, null, scene, map, pairs);
+                rootClone.InitializeHierarchyStorage(allocated: false);
+                entries.Add((src, rootClone, parent, scene));
+            }
+
+            Object Remap(Object o) => o != null && map.TryGetValue(o, out var clone) ? clone : o;
+            var copier = new SerializedCopier(Remap);
+            foreach (var (src, dst) in pairs)
+            {
+                try
+                {
+                    if (src is MonoBehaviour)
+                    {
+                        ((Behaviour)dst).m_Enabled = ((Behaviour)src).m_Enabled;
+                        copier.CopyScriptObject(src, dst);
+                    }
+                    else
+                    {
+                        dst.CopyFrom(src, Remap);
+                    }
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e, src);
+                }
+            }
+
+            foreach (var (from, to) in map)
+                if (to is GameObject || to is Component)
+                    to.CopyHideFlags(from);
+
+            foreach (var (_, dst) in pairs)
+                if (dst is Transform moved)
+                    moved.InitializePoseSnapshot();
+
+            string undoName = roots.Count == 1
+                ? "Paste " + roots[0].m_Name
+                : $"Paste {roots.Count} Objects";
+
+            var result = new GameObject[entries.Count];
+            var parentsToNotify = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+            using (PrefabRecordTiming.QuietScope.Begin())
+            {
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    var (src, cloneRoot, parent, scene) = entries[i];
+                    var cloneGo = cloneRoot.m_GameObject;
+                    int targetSiblingIndex = src.m_Transform != null ? src.m_Transform.GetSiblingIndex() + 1 : -1;
+                    if (parent != null)
+                    {
+                        AttachCloneRoot(cloneRoot, parent);
+                        if (targetSiblingIndex >= 0 && targetSiblingIndex < parent.m_Children.Count)
+                        {
+                            parent.m_Children.RemoveAt(parent.m_Children.Count - 1);
+                            parent.m_Children.Insert(targetSiblingIndex, cloneRoot);
+                        }
+                        parentsToNotify.Add(parent.m_GameObject);
+                    }
+                    else
+                    {
+                        var data = SceneRegistry.Get(scene) ?? SceneRegistry.DefaultCreationScene();
+                        cloneGo.m_Scene = data.Handle;
+                        int insertAt = targetSiblingIndex >= 0 && targetSiblingIndex <= data.Roots.Count
+                            ? targetSiblingIndex
+                            : data.Roots.Count;
+                        data.Roots.Insert(insertAt, cloneGo);
+                        UnityEditor.EditorApplication.MarkHierarchyDirty(cloneGo);
+                    }
+                    cloneRoot.InitializePoseSnapshot();
+                    cloneRoot.MarkChanged(deferDirty: false);
+                    UnityEditor.GameObjectUtility.EnsureUniqueNameForSibling(cloneGo);
+                    UnityEditor.Undo.RegisterCreatedObjectUndo(cloneGo, undoName);
+                    result[i] = cloneGo;
+                }
+            }
+
+            foreach (var (_, dst) in pairs)
+                if (dst is Transform t)
+                    t.OnHierarchyChanged();
+
+            foreach (var (_, dst) in pairs)
+                if (dst is Rigidbody rb)
+                    rb.CaptureInactivePose();
+
+            var activeComponents = new List<Component>();
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                var dst = pairs[i].Clone;
+                if (!dst.m_Destroyed && dst.m_GameObject.activeInHierarchy)
+                    activeComponents.Add(dst);
+            }
+            if (activeComponents.Count > 0)
+                Lifecycle.Activate(activeComponents);
+            foreach (var parentGo in parentsToNotify)
+                Messaging.SendFast(parentGo, "OnTransformChildrenChanged");
+            return result;
+        }
+
         /// <summary>A copied hierarchy that is in no scene and has not woken up yet: the first half of
         /// Instantiate, which InstantiateAsync does when it is called.</summary>
         internal sealed class Prepared
@@ -290,6 +435,7 @@ namespace Unbound.Runtime
             go.m_StaticEditorFlags = sourceGo.m_StaticEditorFlags;
             go.m_NavMeshLayer = sourceGo.m_NavMeshLayer;
             go.m_Icon = sourceGo.m_Icon;
+            go.m_MissingScriptCount = sourceGo.m_MissingScriptCount;
             map[sourceGo] = go;
             Transform transformClone = null;
             foreach (var c in sourceGo.m_Components)
