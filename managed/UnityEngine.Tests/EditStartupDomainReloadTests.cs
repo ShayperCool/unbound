@@ -1079,13 +1079,20 @@ public static class DomainClosingListener
             var prevProject = ProjectInfo.ProjectPath;
             var prevUnbound = ProjectInfo.UnboundDirectoryPath;
             var prevFilter = GameDomain.ImageFilter;
+            var prevMvMode = UnityEngine.Rendering.GraphicsSettings.GetShaderMode(UnityEngine.Rendering.BuiltinShaderType.MotionVectors);
+            var prevMvShader = UnityEngine.Rendering.GraphicsSettings.GetCustomShader(UnityEngine.Rendering.BuiltinShaderType.MotionVectors);
             var project = Path.Combine(Path.GetTempPath(), "unbound-render-reload-" + Guid.NewGuid().ToString("N"));
+            Shader mvShader = null;
             try
             {
                 Directory.CreateDirectory(Path.Combine(project, "Assets"));
                 ProjectInfo.ProjectPath = project;
                 ProjectInfo.UnboundDirectoryPath = Path.Combine(project, "LibraryUnbound");
                 GameDomain.ImageFilter = null;
+
+                mvShader = ShaderUtil.CreateShaderAsset("Shader \"Tests/ReloadMotionVectors\" { SubShader { Pass { } } }");
+                UnityEngine.Rendering.GraphicsSettings.SetCustomShader(UnityEngine.Rendering.BuiltinShaderType.MotionVectors, mvShader);
+                UnityEngine.Rendering.GraphicsSettings.SetShaderMode(UnityEngine.Rendering.BuiltinShaderType.MotionVectors, UnityEngine.Rendering.BuiltinShaderMode.UseCustom);
 
                 var asmName = "RenderReloadTestAsm_" + Guid.NewGuid().ToString("N").Substring(0, 8);
                 var dllPath = EmitAssembly(project, asmName, @"
@@ -1114,6 +1121,9 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
             }
             finally
             {
+                UnityEngine.Rendering.GraphicsSettings.SetShaderMode(UnityEngine.Rendering.BuiltinShaderType.MotionVectors, prevMvMode);
+                UnityEngine.Rendering.GraphicsSettings.SetCustomShader(UnityEngine.Rendering.BuiltinShaderType.MotionVectors, prevMvShader);
+                if (mvShader != null) Object.DestroyImmediate(mvShader);
                 FrameBuilder.s_MotionRendered = false;
                 FrameBuilder.EndFrameMotion();
                 GameDomain.ImageFilter = prevFilter;
@@ -1131,9 +1141,14 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
             var markerType = asm.GetType("DomainRenderedMarker");
             var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cube.AddComponent(markerType);
+            var lightGo = new GameObject("ReloadRenderLight");
+            lightGo.AddComponent<Light>().type = LightType.Directional;
+            lightGo.AddComponent(markerType);
             var camGo = new GameObject("ReloadRenderCam");
             camGo.transform.position = new Vector3(0f, 0f, -5f);
+            camGo.AddComponent(markerType);
             var cam = camGo.AddComponent<Camera>();
+            cam.depthTextureMode = DepthTextureMode.MotionVectors;
             try
             {
                 cam.Render();
@@ -1141,6 +1156,7 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
             finally
             {
                 Object.DestroyImmediate(cube);
+                Object.DestroyImmediate(lightGo);
                 Object.DestroyImmediate(camGo);
             }
         }

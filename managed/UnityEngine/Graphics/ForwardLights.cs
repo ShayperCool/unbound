@@ -78,6 +78,13 @@ namespace Unbound.Runtime
         /// with their importance.</summary>
         static readonly List<LightImportance.Candidate> s_Candidates = new List<LightImportance.Candidate>();
 
+        internal static void ClearDomainState()
+        {
+            s_Main = null;
+            s_Lights.Clear();
+            s_Candidates.Clear();
+        }
+
         /// <summary>Adds the light (one of <see cref="s_Lights"/>, -1 the main one) to the candidates when its
         /// culling mask has the layer and it reaches the bounds (<see cref="LightImportance"/>).</summary>
         static void AddCandidate(int index, Bounds bounds, int layer)
