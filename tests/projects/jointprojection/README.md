@@ -131,3 +131,12 @@ read/write access, radian/degree conversion on angular drives, Force/Acceleratio
 drive forces and `forceLimit` clamping, cache-size mismatch error diagnostics, `null` list handling,
 non-finite drive-target rejection per link, inactive-body zero returns, and 0-DOF/6-DOF single-body
 trees.
+
+The `articulation-invdyn` profile (78 values from two byte-identical Linux Unity 6000.0.71f1 batch Editor
+captures) measures `ArticulationJacobian`, `GetDenseJacobian`, `GetJointGravityForces`,
+`GetJointCoriolisCentrifugalForces`, `GetJointExternalForces`, `GetJointForcesForAcceleration`,
+`GetClosestPoint`, `PublishTransform`, and `SnapAnchorToClosestContact` across immovable-root
+branching trees (Revolute, Prismatic, 2-unlocked-axis Spherical), movable-root trees, single-body
+trees, inactive bodies, null list arguments, DOF-mismatch diagnostics, diverged-transform
+`PublishTransform` restoration, compound/trigger/no-collider `GetClosestPoint`, and parent-chain
+`SnapAnchorToClosestContact`.

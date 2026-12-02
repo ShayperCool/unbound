@@ -4456,6 +4456,12 @@
       "category": "struct",
       "module": "UnityEngine.PhysicsModule",
       "status": "candidate",
+      "type": "UnityEngine.ArticulationJacobian"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
       "type": "UnityEngine.ArticulationReducedSpace"
     },
     {
