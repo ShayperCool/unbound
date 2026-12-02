@@ -261,11 +261,18 @@ namespace UnityEditor
             if (!Measured(nameof(OnEnable))) return;
             UpdateGridColor();
 
+            GridSettings.sizeChanged -= GridSizeChanged;
             GridSettings.sizeChanged += GridSizeChanged;
 
-            xGrid.fade.valueChanged.AddListener(view.Repaint);
-            yGrid.fade.valueChanged.AddListener(view.Repaint);
-            zGrid.fade.valueChanged.AddListener(view.Repaint);
+            if (view != null)
+            {
+                xGrid.fade.valueChanged.RemoveListener(view.Repaint);
+                xGrid.fade.valueChanged.AddListener(view.Repaint);
+                yGrid.fade.valueChanged.RemoveListener(view.Repaint);
+                yGrid.fade.valueChanged.AddListener(view.Repaint);
+                zGrid.fade.valueChanged.RemoveListener(view.Repaint);
+                zGrid.fade.valueChanged.AddListener(view.Repaint);
+            }
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -274,9 +281,12 @@ namespace UnityEditor
             if (!Measured(nameof(OnDisable))) return;
             GridSettings.sizeChanged -= GridSizeChanged;
 
-            xGrid.fade.valueChanged.RemoveListener(view.Repaint);
-            yGrid.fade.valueChanged.RemoveListener(view.Repaint);
-            zGrid.fade.valueChanged.RemoveListener(view.Repaint);
+            if (view != null)
+            {
+                xGrid.fade.valueChanged.RemoveListener(view.Repaint);
+                yGrid.fade.valueChanged.RemoveListener(view.Repaint);
+                zGrid.fade.valueChanged.RemoveListener(view.Repaint);
+            }
         }
 
         void GridSizeChanged(Vector3 size)
