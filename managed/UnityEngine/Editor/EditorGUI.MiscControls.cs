@@ -384,6 +384,108 @@ namespace UnityEditor
             }
             return false;
         }
+
+        internal const int kLargeButtonHeight = 24;
+        const float kDropDownButtonWidth = 20f;
+        const int kLargeSplitDropDownWidth = 18;
+        static GUIStyle s_LargeSplitLeftStyle;
+        static GUIStyle s_LargeSplitRightStyle;
+        static GUIContent s_IconDropDown;
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        public static bool LargeSplitButtonWithDropdownList(GUIContent content, string[] buttonNames, GenericMenu.MenuFunction2 callback)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.LargeSplitButtonWithDropdownList");
+                return default;
+            }
+            return LargeSplitButtonWithDropdownList(content, buttonNames, callback, false);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        public static bool LargeSplitButtonWithDropdownList(GUIContent content, string[] buttonNames, GenericMenu.MenuFunction2 callback, bool disableMainButton)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.LargeSplitButtonWithDropdownList");
+                return default;
+            }
+            RequireGUI();
+            if (s_LargeSplitLeftStyle == null)
+                s_LargeSplitLeftStyle = new GUIStyle(EditorStyles.miniButtonLeft) { fixedHeight = kLargeButtonHeight };
+            if (s_LargeSplitRightStyle == null)
+                s_LargeSplitRightStyle = new GUIStyle(EditorStyles.miniButtonRight) { fixedHeight = kLargeButtonHeight };
+            if (s_IconDropDown == null)
+                s_IconDropDown = EditorGUIUtility.IconContent("icon dropdown");
+
+            s_IconDropDown.tooltip = !string.IsNullOrEmpty(content.tooltip) ? content.tooltip : string.Empty;
+
+            EditorGUILayout.BeginHorizontal();
+            bool clicked;
+            using (new DisabledScope(disableMainButton))
+            {
+                clicked = GUILayout.Button(content, s_LargeSplitLeftStyle);
+            }
+
+            if (GUILayout.Button(s_IconDropDown, s_LargeSplitRightStyle, GUILayout.Width(kLargeSplitDropDownWidth)))
+            {
+                var menu = new GenericMenu();
+                for (int i = 0; i != buttonNames.Length; i++)
+                    menu.AddItem(new GUIContent(buttonNames[i]), false, callback, i);
+                menu.DropDown(GUILayoutUtility.GetLastRect());
+            }
+
+            EditorGUILayout.EndHorizontal();
+            return clicked;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static bool ButtonWithDropdownList(string buttonName, string[] buttonNames, GenericMenu.MenuFunction2 callback, params GUILayoutOption[] options)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.ButtonWithDropdownList");
+                return default;
+            }
+            return ButtonWithDropdownList(EditorGUIUtility.TempContent(buttonName), buttonNames, callback, options);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static bool ButtonWithDropdownList(GUIContent content, string[] buttonNames, GenericMenu.MenuFunction2 callback, params GUILayoutOption[] options)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.ButtonWithDropdownList");
+                return default;
+            }
+            var rect = GUILayoutUtility.GetRect(content, GUI.skin.button, options);
+            var dropDownRect = rect;
+            dropDownRect.xMin = dropDownRect.xMax - kDropDownButtonWidth;
+
+            if (Event.current.type == EventType.MouseDown && dropDownRect.Contains(Event.current.mousePosition))
+            {
+                var menu = new GenericMenu();
+                for (int i = 0; i != buttonNames.Length; i++)
+                    menu.AddItem(new GUIContent(buttonNames[i]), false, callback, i);
+                menu.DropDown(rect);
+                Event.current.Use();
+                return false;
+            }
+
+            return GUI.Button(rect, content, EditorStyles.dropDownList);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static void DrawDelimiterLine(Rect rect)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.DrawDelimiterLine");
+                return;
+            }
+            DrawRect(rect, kSplitLineSkinnedColor.color);
+        }
     }
 
     public sealed partial class EditorGUILayout

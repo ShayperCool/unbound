@@ -28,6 +28,54 @@ namespace UnityEditor
         static GUIContent HelpIcon => s_HelpIcon ??= EditorGUIUtility.IconContent("_Help");
         static GUIContent PresetIcon => s_PresetIcon ??= EditorGUIUtility.IconContent("Preset.Context");
 
+        internal sealed partial class GUIContents
+        {
+            [AttributeUsage(AttributeTargets.Property)]
+            sealed class IconName : Attribute
+            {
+                public string name { get; }
+                public IconName(string name) => this.name = name;
+            }
+
+            public GUIContents()
+            {
+                if (!Compat.EditorHeaderDropdownsMeasured)
+                    Stubs.NotImplemented("UnityEditor.EditorGUI.GUIContents.ctor");
+            }
+
+            [IconName("_Popup")]
+            internal static GUIContent titleSettingsIcon
+            {
+                [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+                get
+                {
+                    if (!Compat.EditorHeaderDropdownsMeasured)
+                    {
+                        Stubs.NotImplemented("UnityEditor.EditorGUI.GUIContents.titleSettingsIcon");
+                        return default;
+                    }
+                    return TitleSettingsIcon;
+                }
+                private set => s_TitleSettingsIcon = value;
+            }
+
+            [IconName("_Help")]
+            internal static GUIContent helpIcon
+            {
+                [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+                get
+                {
+                    if (!Compat.EditorHeaderDropdownsMeasured)
+                    {
+                        Stubs.NotImplemented("UnityEditor.EditorGUI.GUIContents.helpIcon");
+                        return default;
+                    }
+                    return HelpIcon;
+                }
+                private set => s_HelpIcon = value;
+            }
+        }
+
         /// <summary>A titlebar without a foldout.</summary>
         public static void InspectorTitlebar(Rect position, Object[] targetObjs)
         {
@@ -406,8 +454,21 @@ namespace UnityEditor
         }
 
         /// <summary>The help button of a titlebar's header, for an object with a reference page.</summary>
+        [EditorHeaderItem(typeof(Object), -1000)]
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static bool HelpIconButton(Rect position, Object[] objs)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.HelpIconButton");
+                return default;
+            }
+            return DrawHelpButton(position, objs);
+        }
+
         static bool DrawHelpButton(Rect position, Object[] objs)
         {
+            if (objs == null || objs.Length == 0) return false;
             var obj = objs[0];
             if (!Help.HasHelpForObject(obj)) return false;
             bool wasEditorDisabled = GUI.enabled;
@@ -421,6 +482,18 @@ namespace UnityEditor
         /// <summary>The header items, right to left in their callback order: the preset button, then
         /// the help button.</summary>
         internal static readonly Func<Rect, Object[], bool>[] s_EditorHeaderItems = { DrawPresetButton, DrawHelpButton };
+    }
+
+    [AttributeUsage(AttributeTargets.Method, AllowMultiple = true)]
+    internal sealed partial class EditorHeaderItemAttribute : CallbackOrderAttribute
+    {
+        public Type TargetType;
+
+        public EditorHeaderItemAttribute(Type targetType, int priority = 1)
+        {
+            TargetType = targetType;
+            m_CallbackOrder = priority;
+        }
     }
 
     public sealed partial class EditorGUIUtility

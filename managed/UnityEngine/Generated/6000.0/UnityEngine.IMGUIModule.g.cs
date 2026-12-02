@@ -68,7 +68,6 @@ namespace UnityEngine
         internal static int scrollTroughSide { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUI.scrollTroughSide"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUI.scrollTroughSide"); } }
         internal static global::System.DateTime nextScrollStepTime { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUI.nextScrollStepTime"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUI.nextScrollStepTime"); } }
         protected static global::UnityEngine.Rect tooltipRect { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUI.tooltipRect"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUI.tooltipRect"); } }
-        internal static global::UnityEngineInternal.GenericStack scrollViewStates { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUI.scrollViewStates"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.GUI.scrollViewStates"); } }
         internal unsafe delegate void CustomSelectionGridItemGUI(int item, global::UnityEngine.Rect rect, global::UnityEngine.GUIStyle style, int controlID);
         unsafe partial class Scope
         {

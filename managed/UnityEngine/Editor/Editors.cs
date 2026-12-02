@@ -37,8 +37,12 @@ namespace UnityEditor
     [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class Editor : ScriptableObject, IToolModeOwner
     {
         internal static float kLineHeight = 18f;
+        const float kImageSectionWidth = 44f;
+        internal const float k_WideModeMinWidth = 330f;
+        internal const float k_HeaderHeight = 21f;
         internal delegate void OnEditorGUIDelegate(Editor editor, Rect drawRect);
         internal static OnEditorGUIDelegate OnPostIconGUI;
+        public static event Action<Editor> finishedDefaultHeaderGUI;
 
         internal partial class SerializedObjectNotCreatableException : Exception
         {
@@ -237,6 +241,8 @@ namespace UnityEditor
         /// <summary>The fields of the targets, each with its own control: only inside an OnGUI.</summary>
         public bool DrawDefaultInspector()
         {
+            if (Compat.EditorHeaderDropdownsMeasured)
+                return DoDrawDefaultInspector();
             EditorGUI.RequireGUI();
             var so = serializedObject;
             if (so == null || !so.isValid) return false;
@@ -250,6 +256,444 @@ namespace UnityEditor
             }
             so.ApplyModifiedProperties();
             return EditorGUI.EndChangeCheck();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static bool DoDrawDefaultInspector(SerializedObject obj)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DoDrawDefaultInspector");
+                return default;
+            }
+            EditorGUI.RequireGUI();
+            if (obj == null) throw new NullReferenceException("Object reference not set to an instance of an object");
+            EditorGUI.BeginChangeCheck();
+            obj.UpdateIfRequiredOrScript();
+            SerializedProperty property = obj.GetIterator();
+            bool expanded = true;
+            while (property.NextVisible(expanded))
+            {
+                using (new EditorGUI.DisabledScope("m_Script" == property.propertyPath))
+                {
+                    EditorGUILayout.PropertyField(property, true);
+                }
+                expanded = false;
+            }
+            obj.ApplyModifiedProperties();
+            return EditorGUI.EndChangeCheck();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal bool DoDrawDefaultInspector()
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DoDrawDefaultInspector");
+                return default;
+            }
+            EditorGUI.RequireGUI();
+            var so = serializedObject;
+            if (so == null || !so.isValid) return false;
+            return DoDrawDefaultInspector(so);
+        }
+
+        static GUIContent s_HeaderOpenContent;
+        static GUIStyle s_HeaderCenterStyle;
+
+        static GUIContent HeaderOpenContent => s_HeaderOpenContent ??= EditorGUIUtility.TrTextContent("Open");
+        static GUIStyle HeaderCenterStyle => s_HeaderCenterStyle ??= new GUIStyle { alignment = TextAnchor.MiddleCenter };
+        static GUIStyle PostLargeHeaderBackground => GUI.skin.FindStyle("IN BigTitle Post") ?? GUIStyle.none;
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        public void DrawHeader()
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DrawHeader");
+                return;
+            }
+            EditorGUI.RequireGUI();
+            var hierarchyMode = EditorGUIUtility.hierarchyMode;
+            if (hierarchyMode)
+                DrawHeaderFromInsideHierarchy();
+            else
+                OnHeaderGUI();
+
+            if (finishedDefaultHeaderGUI != null)
+            {
+                if (hierarchyMode)
+                {
+                    EditorGUILayout.EndVertical();
+                    EditorGUILayout.BeginVertical(GUILayoutUtility.topLevel.style);
+                }
+                EditorGUIUtility.labelWidth = 0f;
+                EditorGUIUtility.fieldWidth = 0f;
+
+                var bigStyle = EditorStyles.inspectorBig;
+                GUILayout.Space(-1f - bigStyle.margin.bottom - bigStyle.padding.bottom - bigStyle.overflow.bottom);
+
+                EditorGUIUtility.hierarchyMode = true;
+                EditorGUIUtility.wideMode = EditorGUIUtility.contextWidth > k_WideModeMinWidth;
+                EditorGUILayout.BeginVertical(PostLargeHeaderBackground, GUILayout.ExpandWidth(true));
+                finishedDefaultHeaderGUI(this);
+                EditorGUILayout.EndVertical();
+                if (hierarchyMode)
+                {
+                    EditorGUILayout.EndVertical();
+                    EditorGUILayout.BeginVertical(UseDefaultMargins() ? EditorStyles.inspectorDefaultMargins : GUIStyle.none);
+                }
+            }
+
+            EditorGUIUtility.hierarchyMode = hierarchyMode;
+        }
+
+        void DrawHeaderFromInsideHierarchy()
+        {
+            var style = GUILayoutUtility.topLevel.style;
+            EditorGUILayout.EndVertical();
+            OnHeaderGUI();
+            EditorGUILayout.BeginVertical(style);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        protected virtual void OnHeaderGUI()
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.OnHeaderGUI");
+                return;
+            }
+            DrawHeaderGUI(this, targetTitle);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal virtual void OnHeaderControlsGUI()
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.OnHeaderControlsGUI");
+                return;
+            }
+            EditorGUI.RequireGUI();
+            GUILayoutUtility.GetRect(10f, 10f, 16f, 16f, EditorStyles.layerMaskField);
+            GUILayout.FlexibleSpace();
+
+            bool showOpenButton = true;
+            var importerEditor = this as AssetImporters.AssetImporterEditor;
+            if (importerEditor == null && m_Targets != null && m_Targets.Length > 0)
+            {
+                var assetPath = AssetDatabase.GetAssetPath(m_Targets[0]);
+                if (!AssetDatabase.IsMainAsset(m_Targets[0]))
+                    showOpenButton = false;
+                if (showOpenButton && !string.IsNullOrEmpty(assetPath))
+                {
+                    AssetImporter importer = AssetImporter.GetAtPath(assetPath);
+                    if (importer != null && importer.GetType() != typeof(AssetImporter))
+                        showOpenButton = false;
+                }
+            }
+            else if (importerEditor == null)
+            {
+                showOpenButton = false;
+            }
+
+            if (showOpenButton && !ShouldHideOpenButton())
+            {
+                var assets = importerEditor != null ? importerEditor.assetTargets : targets;
+                var disabled = importerEditor != null && importerEditor.assetTarget == null;
+                ShowOpenButton(assets, !disabled);
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void ShowOpenButton(Object[] assets, bool enableCondition = true)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.ShowOpenButton");
+                return;
+            }
+            EditorGUI.RequireGUI();
+            int assetCount = assets != null ? assets.Length : 0;
+            enableCondition &= (CanOpenMultipleObjects() || assetCount == 1);
+            bool previousGUIState = GUI.enabled;
+            GUI.enabled = enableCondition;
+
+            if (GUILayout.Button(HeaderOpenContent, EditorStyles.miniButton))
+            {
+                AssetDatabase.OpenAsset(assets);
+                GUIUtility.ExitGUI();
+            }
+
+            GUI.enabled = previousGUIState;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal virtual void OnHeaderIconGUI(Rect iconRect)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.OnHeaderIconGUI");
+                return;
+            }
+            EditorGUI.RequireGUI();
+            Texture2D icon = null;
+            if (target != null)
+            {
+                bool isLoadingAssetPreview = AssetPreview.IsLoadingAssetPreview(target.GetInstanceID());
+                icon = AssetPreview.GetAssetPreview(target);
+                if (!icon)
+                {
+                    if (isLoadingAssetPreview)
+                        Repaint();
+                    icon = AssetPreview.GetMiniThumbnail(target);
+                }
+            }
+            GUI.Label(iconRect, icon, HeaderCenterStyle);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal virtual void OnHeaderTitleGUI(Rect titleRect, string header)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.OnHeaderTitleGUI");
+                return;
+            }
+            EditorGUI.RequireGUI();
+            titleRect.yMin -= 2f;
+            titleRect.yMax += 2f;
+            GUI.Label(titleRect, header, EditorStyles.largeLabel);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal virtual Rect DrawHeaderHelpAndSettingsGUI(Rect r)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DrawHeaderHelpAndSettingsGUI");
+                return default;
+            }
+            EditorGUI.RequireGUI();
+            var settingsSize = EditorStyles.iconButton.CalcSize(EditorGUI.GUIContents.titleSettingsIcon);
+            float currentOffset = settingsSize.x;
+            const int kTopMargin = 5;
+            Rect settingsRect = new Rect(r.xMax - currentOffset, r.y + kTopMargin, settingsSize.x, settingsSize.y);
+            var wasEnabled = GUI.enabled;
+            GUI.enabled = true;
+            var showMenu = EditorGUI.DropdownButton(settingsRect, GUIContent.none, FocusType.Passive, EditorStyles.optionsButtonStyle);
+            GUI.enabled = wasEnabled;
+            if (showMenu)
+                EditorUtility.DisplayObjectContextMenu(settingsRect, targets, 0);
+
+            currentOffset += settingsSize.x;
+            return EditorGUIUtility.DrawEditorHeaderItems(new Rect(r.xMax - currentOffset, r.y + kTopMargin, settingsSize.x, settingsSize.y), targets);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static Rect DrawHeaderGUI(Editor editor, string header)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DrawHeaderGUI");
+                return default;
+            }
+            return DrawHeaderGUI(editor, header, 0f);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static Rect DrawHeaderGUI(Editor editor, string header, float leftMargin)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DrawHeaderGUI");
+                return default;
+            }
+            EditorGUI.RequireGUI();
+            GUILayout.BeginHorizontal(EditorStyles.inspectorBig);
+            GUILayout.Space(kImageSectionWidth - 6f);
+            GUILayout.BeginVertical();
+            GUILayout.Space(k_HeaderHeight);
+            GUILayout.BeginHorizontal();
+            if (leftMargin > 0f)
+                GUILayout.Space(leftMargin);
+            if (editor)
+                editor.OnHeaderControlsGUI();
+            else
+                EditorGUILayout.GetControlRect();
+            GUILayout.EndHorizontal();
+            GUILayout.EndVertical();
+            GUILayout.EndHorizontal();
+            Rect fullRect = GUILayoutUtility.GetLastRect();
+
+            Rect r = new Rect(fullRect.x + leftMargin, fullRect.y, fullRect.width - leftMargin, fullRect.height);
+            Rect iconRect = new Rect(r.x + 6f, r.y + 6f, 32f, 32f);
+
+            if (editor)
+                editor.OnHeaderIconGUI(iconRect);
+            else
+                GUI.Label(iconRect, AssetPreview.GetMiniTypeThumbnail(typeof(Object)), HeaderCenterStyle);
+
+            if (editor)
+                editor.DrawPostIconContent(iconRect);
+
+            Rect titleRect;
+            var titleHeight = EditorGUI.kSingleLineHeight;
+            if (editor)
+            {
+                Rect helpAndSettingsRect = editor.DrawHeaderHelpAndSettingsGUI(r);
+                float rectX = r.x + kImageSectionWidth;
+                titleRect = new Rect(rectX, r.y + 6f, (helpAndSettingsRect.x - rectX) - 4f, titleHeight);
+            }
+            else
+            {
+                titleRect = new Rect(r.x + kImageSectionWidth, r.y + 6f, r.width - kImageSectionWidth, titleHeight);
+            }
+
+            if (editor && editor.hasUnsavedChanges && !string.IsNullOrEmpty(header))
+                header += " *";
+
+            if (editor)
+                editor.OnHeaderTitleGUI(titleRect, header);
+            else
+                GUI.Label(titleRect, header, EditorStyles.largeLabel);
+
+            CheckForMainObjectNameMismatch(editor);
+
+            var wasEnabled = GUI.enabled;
+            GUI.enabled = true;
+            Event evt = Event.current;
+            var showMenu = editor != null && evt.type == EventType.MouseDown && evt.button == 1 && r.Contains(evt.mousePosition);
+            GUI.enabled = wasEnabled;
+
+            if (showMenu)
+            {
+                EditorUtility.DisplayObjectContextMenu(new Rect(evt.mousePosition.x, evt.mousePosition.y, 0f, 0f), editor.targets, 0);
+                evt.Use();
+            }
+
+            return fullRect;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static void CheckForMainObjectNameMismatch(Editor editor)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.CheckForMainObjectNameMismatch");
+                return;
+            }
+            if (editor && editor.target && AssetDatabase.IsNativeAsset(editor.target) && AssetDatabase.IsMainAsset(editor.target))
+            {
+                var mainObjectName = editor.target.name;
+                var assetPath = AssetDatabase.GetAssetPath(editor.target);
+                var fileName = FileUtil.GetLastPathNameComponent(assetPath);
+                var expectedMainObjectName = FileUtil.GetPathWithoutExtension(fileName);
+                if (!string.IsNullOrEmpty(expectedMainObjectName) && mainObjectName != expectedMainObjectName)
+                {
+                    var warningText = $"The main object name '{mainObjectName}' should match the asset filename '{expectedMainObjectName}'.\nPlease fix to avoid errors.";
+                    var image = EditorGUIUtility.GetHelpIcon(MessageType.Warning);
+                    DrawNotification(image, warningText, "Fix object name", () =>
+                    {
+                        editor.target.name = expectedMainObjectName;
+                        AssetDatabase.SaveAssetIfDirty(editor.target);
+                    });
+                }
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal static void DrawNotification(Texture image, string text, string btnText, Action onBtnClick)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DrawNotification");
+                return;
+            }
+            EditorGUI.RequireGUI();
+            using (new GUILayout.VerticalScope(EditorStyles.helpBox))
+            {
+                using (new GUILayout.HorizontalScope())
+                {
+                    GUILayout.Label(image, GUILayout.ExpandWidth(false));
+                    using (new GUILayout.VerticalScope())
+                    {
+                        GUILayout.FlexibleSpace();
+                        GUILayout.Label(text, EditorStyles.wordWrappedLabel);
+                        GUILayout.FlexibleSpace();
+                    }
+
+                    GUILayout.FlexibleSpace();
+
+                    if (onBtnClick != null)
+                    {
+                        using (new GUILayout.VerticalScope())
+                        {
+                            GUILayout.FlexibleSpace();
+                            if (GUILayout.Button(btnText, EditorStyles.miniButtonRight, GUILayout.ExpandWidth(false)))
+                                onBtnClick.Invoke();
+                            GUILayout.FlexibleSpace();
+                        }
+                    }
+                }
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void DrawPostIconContent(Rect iconRect)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DrawPostIconContent");
+                return;
+            }
+            if (OnPostIconGUI != null && Event.current.type == EventType.Repaint)
+            {
+                const float k_Size = 16f;
+                Rect drawRect = iconRect;
+                drawRect.x = (drawRect.xMax - k_Size) + 4f;
+                drawRect.y = (drawRect.yMax - k_Size) + 1f;
+                drawRect.width = k_Size;
+                drawRect.height = k_Size;
+                OnPostIconGUI(this, drawRect);
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        public static void DrawFoldoutInspector(Object target, ref Editor editor)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.DrawFoldoutInspector");
+                return;
+            }
+            if (editor != null && (editor.target != target || target == null))
+            {
+                DestroyImmediate(editor);
+                editor = null;
+            }
+
+            if (editor == null && target != null)
+                editor = CreateEditor(target);
+
+            if (editor == null)
+                return;
+
+            const float kSpaceForFoldoutArrow = 10f;
+            Rect titleRect = DrawHeaderGUI(editor, editor.targetTitle, kSpaceForFoldoutArrow);
+            int id = GUIUtility.GetControlID(45678, FocusType.Passive);
+
+            Rect renderRect = EditorGUI.GetInspectorTitleBarObjectFoldoutRenderRect(titleRect);
+            renderRect.y = titleRect.yMax - 17f;
+            bool oldVisible = UnityEditorInternal.InternalEditorUtility.GetIsInspectorExpanded(target);
+            bool newVisible = EditorGUI.DoObjectFoldout(oldVisible, titleRect, renderRect, editor.targets, id);
+
+            if (newVisible != oldVisible)
+                UnityEditorInternal.InternalEditorUtility.SetIsInspectorExpanded(target, newVisible);
+
+            if (newVisible)
+                editor.OnInspectorGUI();
         }
 
         [Unbound.EditorFaithful("no inspector window draws editors (as the batch-mode Editor)")]
@@ -1113,34 +1557,166 @@ namespace UnityEditor
     /// <summary>A context or drop-down menu: its items, shown by nothing (Unbound has no editor windows).</summary>
     public sealed partial class GenericMenu
     {
-        readonly List<(GUIContent Content, bool Separator, bool On, bool Enabled, MenuFunction Func, MenuFunction2 Func2, object Data)> m_Items =
-            new List<(GUIContent, bool, bool, bool, MenuFunction, MenuFunction2, object)>();
+        internal sealed partial class MenuItem
+        {
+            public GUIContent content;
+            public bool separator;
+            public bool on;
+            public MenuFunction func;
+            public MenuFunction2 func2;
+            public object userData;
+
+            public MenuItem(GUIContent _content, bool _separator, bool _on, MenuFunction _func)
+            {
+                if (!Compat.EditorHeaderDropdownsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GenericMenu.MenuItem.ctor");
+                    return;
+                }
+                content = _content;
+                separator = _separator;
+                on = _on;
+                func = _func;
+            }
+
+            public MenuItem(GUIContent _content, bool _separator, bool _on, MenuFunction2 _func, object _userData)
+            {
+                if (!Compat.EditorHeaderDropdownsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GenericMenu.MenuItem.ctor");
+                    return;
+                }
+                content = _content;
+                separator = _separator;
+                on = _on;
+                func2 = _func;
+                userData = _userData;
+            }
+
+            internal MenuItem(GUIContent _content, bool _separator, bool _on, MenuFunction _func, MenuFunction2 _func2, object _userData)
+            {
+                content = _content;
+                separator = _separator;
+                on = _on;
+                func = _func;
+                func2 = _func2;
+                userData = _userData;
+            }
+
+            [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+            public override string ToString()
+            {
+                if (!Compat.EditorHeaderDropdownsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GenericMenu.MenuItem.ToString");
+                    return default;
+                }
+                var label = content?.text;
+                if (separator)
+                    return label + "[separator]";
+                return label;
+            }
+        }
+
+        readonly List<MenuItem> m_MenuItems = new List<MenuItem>();
 
         public GenericMenu() { }
 
         public bool allowDuplicateNames { get; set; }
 
+        internal List<MenuItem> menuItems
+        {
+            [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+            get
+            {
+                if (!Compat.EditorHeaderDropdownsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.GenericMenu.menuItems");
+                    return new List<MenuItem>();
+                }
+                return m_MenuItems;
+            }
+        }
+
         public delegate void MenuFunction();
 
         public delegate void MenuFunction2(object userData);
 
-        public void AddItem(GUIContent content, bool on, MenuFunction func) => m_Items.Add((content, false, on, true, func, null, null));
+        public void AddItem(GUIContent content, bool on, MenuFunction func) => m_MenuItems.Add(new MenuItem(content, false, on, func, null, null));
 
-        public void AddItem(GUIContent content, bool on, MenuFunction2 func, object userData) => m_Items.Add((content, false, on, true, null, func, userData));
+        public void AddItem(GUIContent content, bool on, MenuFunction2 func, object userData) => m_MenuItems.Add(new MenuItem(content, false, on, null, func, userData));
 
-        public void AddDisabledItem(GUIContent content) => m_Items.Add((content, false, false, false, null, null, null));
+        public void AddDisabledItem(GUIContent content) => m_MenuItems.Add(new MenuItem(content, false, false, null, null, null));
 
-        public void AddDisabledItem(GUIContent content, bool on) => m_Items.Add((content, false, on, false, null, null, null));
+        public void AddDisabledItem(GUIContent content, bool on) => m_MenuItems.Add(new MenuItem(content, false, on, null, null, null));
 
-        public void AddSeparator(string path) => m_Items.Add((new GUIContent(path), true, false, false, null, null, null));
+        public void AddSeparator(string path) => m_MenuItems.Add(new MenuItem(new GUIContent(path), true, false, null, null, null));
 
-        public int GetItemCount() => m_Items.Count;
+        public int GetItemCount() => m_MenuItems.Count;
 
         [Unbound.EditorFaithful("no window shows the menu (measured: tests/projects/editorui GenericMenu.ShowAsContext)")]
-        public void ShowAsContext() { }
+        public void ShowAsContext()
+        {
+            if (Event.current == null)
+                return;
+            DropDown(new Rect(Event.current.mousePosition, Vector2.zero));
+        }
 
         [Unbound.EditorFaithful("no window shows the menu (measured: tests/projects/editorui GenericMenu.DropDown)")]
-        public void DropDown(Rect position) { }
+        public void DropDown(Rect position)
+        {
+            if (Compat.EditorHeaderDropdownsMeasured)
+                DropDown(position, false);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void DropDown(Rect position, bool shouldDiscardMenuOnSecondClick)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GenericMenu.DropDown");
+                return;
+            }
+            Vector2 temp = GUIUtility.GUIToScreenPoint(new Vector2(position.x, position.y));
+            position.x = temp.x;
+            position.y = temp.y;
+            DropDownScreenSpace(position, shouldDiscardMenuOnSecondClick);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void DropDownScreenSpace(Rect position, bool shouldDiscardMenuOnSecondClick)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GenericMenu.DropDownScreenSpace");
+                return;
+            }
+            for (int idx = 0; idx < m_MenuItems.Count; idx++)
+                _ = m_MenuItems[idx].content.text;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void Popup(Rect position, int selectedIndex)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GenericMenu.Popup");
+                return;
+            }
+            DropDown(position);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void ObjectContextDropDown(Rect position, Object[] context, int contextUserData)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.GenericMenu.ObjectContextDropDown");
+                return;
+            }
+            for (int idx = 0; idx < m_MenuItems.Count; idx++)
+                _ = m_MenuItems[idx].content.text;
+        }
     }
 
     /// <summary>Marks an editor that can inspect several objects at once.</summary>
