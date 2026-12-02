@@ -295,6 +295,39 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void CrossSceneReparentMigratesBeforeArticulationFlush()
+        {
+            if (!Compat.ArticulationPhysicsMeasured) return;
+            var localScene = SceneManager.CreateScene("ArtCrossScene", new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+            m_Scenes.Add(localScene);
+
+            var root = CreateBody("CrossRoot", new Vector3(0f, 30f, 0f));
+            root.useGravity = false;
+            var sibling = CreateBody("CrossSibling", Vector3.right * 2f, root.transform);
+            sibling.useGravity = false;
+            sibling.jointType = ArticulationJointType.RevoluteJoint;
+
+            var childGo = new GameObject("CrossChild");
+            SceneManager.MoveGameObjectToScene(childGo, localScene);
+            childGo.transform.position = new Vector3(0f, 30f, 2f);
+            childGo.AddComponent<BoxCollider>();
+            var child = childGo.AddComponent<ArticulationBody>();
+            child.useGravity = false;
+            child.jointType = ArticulationJointType.RevoluteJoint;
+
+            // Reparent child across physics scenes into root's hierarchy, then write sibling.jointPosition + root.TeleportRoot.
+            childGo.transform.SetParent(root.transform, false);
+            sibling.jointPosition = new ArticulationReducedSpace(0.5f);
+            root.TeleportRoot(new Vector3(60f, 35f, -5f), Quaternion.identity);
+            Physics.Simulate(0.02f);
+
+            Assert.Equal(0.5f, sibling.jointPosition[0], 2);
+            Assert.Equal(60f, root.transform.position.x, 2);
+            Assert.Equal(35f, root.transform.position.y, 2);
+            Assert.Equal(-5f, root.transform.position.z, 2);
+        }
+
+        [Fact]
         public void UnmeasuredReleaseRetainsLoudStubs()
         {
             using var _ = TestRelease.Pin(TestRelease.Unmeasured);

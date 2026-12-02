@@ -338,7 +338,9 @@ namespace Unbound.Runtime
         {
             CompleteQueryJobs();
             if (s_Stepping) return;
-            if (s_Locals.Count > 0 && body.m_Space != null && !ReferenceEquals(SpaceOf(body.m_GameObject), body.m_Space))
+            if (s_Locals.Count > 0 && (s_MigrationPending || body.m_Space == null ||
+                !ReferenceEquals(SpaceOf(body.m_GameObject), body.m_Space) ||
+                body.m_Space.StructureDirty || body.m_Space.ArticulationsDirty))
                 Migrate();
             var space = body.m_Space;
             if (space == null) return;

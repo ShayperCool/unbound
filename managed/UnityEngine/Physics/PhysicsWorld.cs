@@ -236,6 +236,10 @@ namespace Unbound.Runtime
             s_Released[sceneHandle] = space;
         }
 
+        internal static bool s_MigrationPending;
+
+        internal static void MarkSceneMembershipDirty() => s_MigrationPending = true;
+
         /// <summary>GameObjects moved to another scene (SceneManager.MoveGameObjectToScene, a scene
         /// merge, DontDestroyOnLoad or a new parent) take their bodies and colliders to that scene's
         /// physics scene. Without local physics scenes every component is in the default one.</summary>
@@ -247,6 +251,7 @@ namespace Unbound.Runtime
 
         static void Migrate()
         {
+            s_MigrationPending = false;
             List<Rigidbody> bodies = null;
             List<ArticulationBody> articulations = null;
             List<Collider> colliders = null;
