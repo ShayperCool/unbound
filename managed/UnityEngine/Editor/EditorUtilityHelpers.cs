@@ -351,7 +351,7 @@ namespace UnityEditor
                     lineStart = i + 1;
                     continue;
                 }
-                if (c == '\'' || c == '"')
+                if ((c == '\'' || c == '"') && IsYamlScalarStart(text, i))
                 {
                     quote = c;
                     escape = false;
@@ -374,6 +374,14 @@ namespace UnityEditor
                 }
             }
             return expectedClosing.Count == 0;
+        }
+
+        static bool IsYamlScalarStart(string text, int index)
+        {
+            if (index == 0) return true;
+            char prev = text[index - 1];
+            return prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n'
+                || prev == ':' || prev == ',' || prev == '[' || prev == '{' || prev == '-';
         }
 
         [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
@@ -492,7 +500,6 @@ namespace UnityEditor
                     : EditorSelectedRenderState.Wireframe | EditorSelectedRenderState.Highlight);
         }
 
-        [Unbound.EditorFaithful("headless/batch Unbound shows no prefab warning dialog; returns true for non-prefab instances as Unity 6000.0.71f1")]
         [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
         public static bool WarnPrefab(Object target, string title, string warning, string okButton)
         {
@@ -504,7 +511,12 @@ namespace UnityEditor
             if (target == null) return true;
             if (!PrefabUtility.IsPartOfPrefabInstance(target))
                 return true;
-            return DisplayDialog(title ?? string.Empty, warning ?? string.Empty, okButton ?? string.Empty, "Cancel");
+            const string k_PrefabSuffix = "\n\nYou can open the Prefab in Prefab Mode to restructure the Prefab Asset itself, or unpack the Prefab instance to remove its Prefab connection.";
+            return DisplayDialog(
+                title ?? string.Empty,
+                (warning ?? string.Empty) + k_PrefabSuffix,
+                okButton ?? string.Empty,
+                "Cancel");
         }
     }
 }

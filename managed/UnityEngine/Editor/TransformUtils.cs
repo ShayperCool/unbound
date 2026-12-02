@@ -123,13 +123,16 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.ConstrainProportionsTransformScale.SetConstrainProportions");
                 return;
             }
-            if (objects == null) return;
+            if (objects == null) throw MonoExceptions.NullReference();
             for (int i = 0; i < objects.Length; i++)
             {
                 var obj = objects[i];
                 Transform t = obj as Transform ?? (obj as GameObject)?.transform;
                 if (t != null)
+                {
+                    Undo.RecordObject(t, "Proportional Scale Toggle Changed");
                     t.m_ConstrainProportionsScale = value;
+                }
             }
         }
     }

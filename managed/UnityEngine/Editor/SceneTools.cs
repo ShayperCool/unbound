@@ -61,12 +61,8 @@ namespace UnityEditor
         static bool s_HandlePositionComputed;
         static Vector3 s_LockHandlePosition;
         static bool s_LockHandlePositionActive;
-        static int s_LockHandleRectAxis;
-        static bool s_LockHandleRectAxisActive;
         static int s_LockedLayers;
         static Event s_VertexDraggingShortcutEvent;
-
-        internal Quaternion m_GlobalHandleRotation = Quaternion.identity;
 
 #pragma warning disable 618
         [Obsolete("Use EditorTools.activeToolDidChange or EditorTools.activeToolWillChange")]
@@ -88,8 +84,6 @@ namespace UnityEditor
 
         internal static void ClearDomainState()
         {
-            s_LockHandleRectAxis = 0;
-            s_LockHandleRectAxisActive = false;
             s_VertexDraggingShortcutEvent = null;
         }
 
@@ -362,61 +356,6 @@ namespace UnityEditor
             SceneView.RepaintAll();
         }
 
-        static Bounds CalculateSelectionBoundsFallback()
-        {
-            var t = Selection.activeTransform;
-            if (t == null) return new Bounds();
-            var renderers = t.GetComponentsInChildren<Renderer>();
-            if (renderers.Length == 0) return new Bounds(t.position, Vector3.zero);
-            Bounds b = renderers[0].bounds;
-            for (int i = 1; i < renderers.Length; i++) b.Encapsulate(renderers[i].bounds);
-            return b;
-        }
-
-        static int GetRectAxisForViewDir(Bounds bounds, Quaternion rotation, Vector3 viewDir)
-        {
-            if (s_LockHandleRectAxisActive)
-                return s_LockHandleRectAxis;
-            if (viewDir == Vector3.zero)
-                return 2;
-            if (bounds.size == Vector3.zero)
-                bounds.size = Vector3.one;
-            int axis = -1;
-            float bestScore = -1f;
-            for (int normalAxis = 0; normalAxis < 3; normalAxis++)
-            {
-                Vector3 edge1 = Vector3.zero;
-                Vector3 edge2 = Vector3.zero;
-                int axis1 = (normalAxis + 1) % 3;
-                int axis2 = (normalAxis + 2) % 3;
-                edge1[axis1] = bounds.size[axis1];
-                edge2[axis2] = bounds.size[axis2];
-                float score = Vector3.Cross(
-                    Vector3.ProjectOnPlane(rotation * edge1, viewDir),
-                    Vector3.ProjectOnPlane(rotation * edge2, viewDir)).magnitude;
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    axis = normalAxis;
-                }
-            }
-            return axis;
-        }
-
-        static Rect GetRectFromBoundsForAxis(Bounds bounds, int axis) => axis switch
-        {
-            0 => new Rect(-bounds.max.z, bounds.min.y, bounds.size.z, bounds.size.y),
-            1 => new Rect(bounds.min.x, -bounds.max.z, bounds.size.x, bounds.size.z),
-            _ => new Rect(bounds.min.x, bounds.min.y, bounds.size.x, bounds.size.y),
-        };
-
-        static Quaternion GetRectRotationForAxis(Quaternion rotation, int axis) => axis switch
-        {
-            0 => rotation * Quaternion.Euler(0f, 90f, 0f),
-            1 => rotation * Quaternion.Euler(-90f, 0f, 0f),
-            _ => rotation,
-        };
-
         public static Rect handleRect
         {
             [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
@@ -427,11 +366,9 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.Tools.handleRect");
                     return default;
                 }
-                var view = SceneView.currentDrawingSceneView;
-                if (view == null) throw MonoExceptions.NullReference();
-                var bounds = CalculateSelectionBoundsFallback();
-                int axis = GetRectAxisForViewDir(bounds, handleRotation, view.rotation * Vector3.forward);
-                return GetRectFromBoundsForAxis(bounds, axis);
+                if (SceneView.currentDrawingSceneView == null) throw MonoExceptions.NullReference();
+                Stubs.NotImplemented("UnityEditor.Tools.handleRect");
+                return default;
             }
         }
 
@@ -445,11 +382,9 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.Tools.handleRectRotation");
                     return default;
                 }
-                var view = SceneView.currentDrawingSceneView;
-                if (view == null) throw MonoExceptions.NullReference();
-                var bounds = CalculateSelectionBoundsFallback();
-                int axis = GetRectAxisForViewDir(bounds, handleRotation, view.rotation * Vector3.forward);
-                return GetRectRotationForAxis(handleRotation, axis);
+                if (SceneView.currentDrawingSceneView == null) throw MonoExceptions.NullReference();
+                Stubs.NotImplemented("UnityEditor.Tools.handleRectRotation");
+                return default;
             }
         }
 
@@ -461,11 +396,8 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.Tools.LockHandleRectRotation");
                 return;
             }
-            var view = SceneView.currentDrawingSceneView;
-            if (view == null) throw MonoExceptions.NullReference();
-            var bounds = CalculateSelectionBoundsFallback();
-            s_LockHandleRectAxis = GetRectAxisForViewDir(bounds, handleRotation, view.rotation * Vector3.forward);
-            s_LockHandleRectAxisActive = true;
+            if (SceneView.currentDrawingSceneView == null) throw MonoExceptions.NullReference();
+            Stubs.NotImplemented("UnityEditor.Tools.LockHandleRectRotation");
         }
 
         [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
@@ -476,7 +408,6 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.Tools.UnlockHandleRectRotation");
                 return;
             }
-            s_LockHandleRectAxisActive = false;
         }
     }
 }

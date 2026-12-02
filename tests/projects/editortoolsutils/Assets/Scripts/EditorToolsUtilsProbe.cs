@@ -236,6 +236,21 @@ public class EditorToolsUtilsProbe : MonoBehaviour
             Row("tu.cp.nullArrSet", CatchTypeAndMessage(() => TransformUtils.SetConstrainProportions((Transform[])null, true)));
             Row("tu.cp.emptyArrSet", CatchTypeAndMessage(() => TransformUtils.SetConstrainProportions(Array.Empty<Transform>(), true)));
 
+            // Undo recording via TransformUtils.SetConstrainProportions and direct null call on ConstrainProportionsTransformScale
+            TransformUtils.SetConstrainProportions(t1, false);
+            Undo.FlushUndoRecordObjects();
+            Undo.IncrementCurrentGroup();
+            TransformUtils.SetConstrainProportions(t1, true);
+            Undo.FlushUndoRecordObjects();
+            string undoGroupName = Undo.GetCurrentGroupName();
+            bool beforeUndo = TransformUtils.GetConstrainProportions(t1);
+            Undo.PerformUndo();
+            bool afterUndo = TransformUtils.GetConstrainProportions(t1);
+            Row("tu.cp.undo", undoGroupName + "|" + beforeUndo + "|" + afterUndo);
+            var cpType = editorAsm.GetType("UnityEditor.ConstrainProportionsTransformScale", true);
+            var cpSet = cpType.GetMethod("SetConstrainProportions", BindingFlags.NonPublic | BindingFlags.Static);
+            Row("tu.cp.directNull", CatchTypeAndMessage(() => cpSet.Invoke(null, new object[] { null, true })));
+
             // Selection.DoAllGOsHaveConstrainProportionsEnabled
             var doAll = typeof(Selection).GetMethod("DoAllGOsHaveConstrainProportionsEnabled", BindingFlags.NonPublic | BindingFlags.Static);
             TransformUtils.SetConstrainProportions(t1, true);
@@ -442,6 +457,10 @@ public class EditorToolsUtilsProbe : MonoBehaviour
             Row("ed.bounds.transform", Bnd((Bounds)getBounds.Invoke(edSingle, new object[] { go1.transform })));
             Row("ed.bounds.meshRenderer", Bnd((Bounds)getBounds.Invoke(edSingle, new object[] { mr })));
             Row("ed.bounds.so", Bnd((Bounds)getBounds.Invoke(edSingle, new object[] { soSingle })));
+            var bareGo = new GameObject("EdBare");
+            bareGo.transform.position = new Vector3(10f, 2f, 3f);
+            Row("ed.bounds.noRenderer", Bnd((Bounds)getBounds.Invoke(edSingle, new object[] { bareGo.transform })));
+            UnityEngine.Object.DestroyImmediate(bareGo);
             var toolModeOwnerType = editorAsm.GetType("UnityEditor.IToolModeOwner", true);
             var getTargetsBounds = toolModeOwnerType.GetMethod("GetWorldBoundsOfTargets");
             var survives = toolModeOwnerType.GetMethod("ModeSurvivesSelectionChange");
@@ -610,6 +629,8 @@ public class EditorToolsUtilsProbe : MonoBehaviour
         var r2 = new GameObject("DO_R2");
         var c1 = new GameObject("DO_C1");
         var c2 = new GameObject("DO_C2");
+        var c3 = new GameObject("DO_C3");
+        var r2c1 = new GameObject("DO_R2C1");
         var gc1 = new GameObject("DO_GC1");
         var gc2 = new GameObject("DO_GC2");
         var ggc1 = new GameObject("DO_GGC1");
@@ -617,6 +638,8 @@ public class EditorToolsUtilsProbe : MonoBehaviour
         {
             c1.transform.SetParent(r1.transform);
             c2.transform.SetParent(r1.transform);
+            c3.transform.SetParent(r1.transform);
+            r2c1.transform.SetParent(r2.transform);
             gc1.transform.SetParent(c1.transform);
             gc2.transform.SetParent(c2.transform);
             ggc1.transform.SetParent(gc1.transform);
@@ -627,6 +650,9 @@ public class EditorToolsUtilsProbe : MonoBehaviour
             Row("ieu.depth.grandRoot", InternalEditorUtility.DetermineDepthOrder(gc1.transform, r1.transform));
             Row("ieu.depth.sibAB", InternalEditorUtility.DetermineDepthOrder(c1.transform, c2.transform));
             Row("ieu.depth.sibBA", InternalEditorUtility.DetermineDepthOrder(c2.transform, c1.transform));
+            Row("ieu.depth.sib02", InternalEditorUtility.DetermineDepthOrder(c1.transform, c3.transform));
+            Row("ieu.depth.sib20", InternalEditorUtility.DetermineDepthOrder(c3.transform, c1.transform));
+            Row("ieu.depth.diffRootChildren", InternalEditorUtility.DetermineDepthOrder(c1.transform, r2c1.transform));
             Row("ieu.depth.gcVsUncle", InternalEditorUtility.DetermineDepthOrder(gc1.transform, c2.transform));
             Row("ieu.depth.uncleVsGc", InternalEditorUtility.DetermineDepthOrder(c2.transform, gc1.transform));
             Row("ieu.depth.cousins", InternalEditorUtility.DetermineDepthOrder(gc1.transform, gc2.transform));
@@ -685,6 +711,11 @@ public class EditorToolsUtilsProbe : MonoBehaviour
         Row("eu.yaml.quotedBrace", EditorUtility.IsValidUnityYAML("a: \"{\"\n"));
         Row("eu.yaml.commentBrace", EditorUtility.IsValidUnityYAML("a: # {\n"));
         Row("eu.yaml.badDirective", EditorUtility.IsValidUnityYAML("%YAML 9.9\n--- !u!1 &1\n"));
+        Row("eu.yaml.apostropheInFlow", EditorUtility.IsValidUnityYAML("a: {name: Player's, x: 1}\n"));
+        Row("eu.yaml.apostropheThenUnclosed", EditorUtility.IsValidUnityYAML("m_Name: Player's\nm_Bad: {unclosed\n"));
+        Row("eu.yaml.unclosedQuoteThenBrace", EditorUtility.IsValidUnityYAML("a: \"hello\nb: {x: 1\n"));
+        Row("eu.yaml.unclosedSingleThenBrace", EditorUtility.IsValidUnityYAML("a: 'hello\nb: {x: 1\n"));
+        Row("eu.yaml.escapedQuoteBrace", EditorUtility.IsValidUnityYAML("a: \"\\\"{\"\n"));
 
         // CollectDeepHierarchy
         var root = new GameObject("CDH_Root");
@@ -736,8 +767,28 @@ public class EditorToolsUtilsProbe : MonoBehaviour
             var setWf = typeof(EditorUtility).GetMethod("SetSelectedWireframeHidden", BindingFlags.Public | BindingFlags.Static);
             Row("eu.selWf.ok", CaptureLogs(() => setWf.Invoke(null, new object[] { rend, true })));
 
-            // WarnPrefab in batch mode on non-prefab GO (null crashes natively in Unity)
+            // WarnPrefab in batch mode on non-prefab GO, prefab asset, and prefab instance (null crashes natively in Unity)
             Row("eu.warnPrefab.go", CaptureLogs(() => Row("eu.warnPrefab.go.val", EditorUtility.WarnPrefab(root, "T", "W", "OK"))));
+            const string tmpPrefabPath = "Assets/_TempWarnPrefab.prefab";
+            GameObject prefabSrc = new GameObject("WarnPrefabSrc");
+            GameObject prefabInst = null;
+            try
+            {
+                var prefabAsset = PrefabUtility.SaveAsPrefabAsset(prefabSrc, tmpPrefabPath);
+                if (prefabAsset != null)
+                {
+                    Row("eu.warnPrefab.asset", CaptureLogs(() => Row("eu.warnPrefab.asset.val", EditorUtility.WarnPrefab(prefabAsset, "T", "W", "OK"))));
+                    prefabInst = (GameObject)PrefabUtility.InstantiatePrefab(prefabAsset);
+                    Row("eu.warnPrefab.instance", CaptureLogs(() => Row("eu.warnPrefab.instance.val", EditorUtility.WarnPrefab(prefabInst, "T", "W", "OK"))));
+                }
+            }
+            finally
+            {
+                if (prefabInst != null) UnityEngine.Object.DestroyImmediate(prefabInst);
+                UnityEngine.Object.DestroyImmediate(prefabSrc);
+                if (!string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(tmpPrefabPath)))
+                    AssetDatabase.DeleteAsset(tmpPrefabPath);
+            }
         }
         finally
         {

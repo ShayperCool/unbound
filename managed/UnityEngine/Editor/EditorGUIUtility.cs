@@ -169,6 +169,19 @@ namespace UnityEditor
             return tex;
         }
 
+        static Texture2D LoadIconForSkinCore(string name, int skinIndex)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            if (pixelsPerPoint > 1f)
+                Unbound.Runtime.Stubs.Ignored("UnityEditor.EditorGUIUtility.LoadIcon.HiDPI", "Unbound does not select @2x icons when pixelsPerPoint > 1 yet");
+            if (skinIndex == 0) return InnerLoadIcon(name);
+            int slash = name.LastIndexOf('/');
+            string darkName = slash < 0 ? "d_" + name : name.Substring(0, slash + 1) + "d_" + name.Substring(slash + 1);
+            var tex = InnerLoadIcon(darkName);
+            if (!tex) tex = InnerLoadIcon(name);
+            return tex;
+        }
+
         [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
         internal static Texture2D LoadIcon(string name)
         {
@@ -177,15 +190,7 @@ namespace UnityEditor
                 Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LoadIcon");
                 return default;
             }
-            if (string.IsNullOrEmpty(name)) return null;
-            if (pixelsPerPoint > 1f)
-                Unbound.Runtime.Stubs.Ignored("UnityEditor.EditorGUIUtility.LoadIcon.HiDPI", "Unbound does not select @2x icons when pixelsPerPoint > 1 yet");
-            if (!isProSkin) return InnerLoadIcon(name);
-            int slash = name.LastIndexOf('/');
-            string darkName = slash < 0 ? "d_" + name : name.Substring(0, slash + 1) + "d_" + name.Substring(slash + 1);
-            var tex = InnerLoadIcon(darkName);
-            if (!tex) tex = InnerLoadIcon(name);
-            return tex;
+            return LoadIconForSkinCore(name, isProSkin ? 1 : 0);
         }
 
         [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorGuiHelpersFamily)]
@@ -978,6 +983,8 @@ namespace UnityEditor
             }
             if (GUIUtility.guiDepth <= 0 || GUIUtility.s_SkinMode != 1)
                 Debug.LogError("EditorGUIUtility.SetCurrentViewCursor called outside an editor OnGUI");
+            else
+                Stubs.Ignored("UnityEditor.EditorGUIUtility.SetCurrentViewCursor", "Setting view cursor inside an editor OnGUI is not supported in headless/batch Unbound.");
         }
 
         [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
@@ -990,6 +997,8 @@ namespace UnityEditor
             }
             if (GUIUtility.guiDepth <= 0 || GUIUtility.s_SkinMode != 1)
                 Debug.LogError("EditorGUIUtility.ClearCurrentViewCursor called outside an editor OnGUI");
+            else
+                Stubs.Ignored("UnityEditor.EditorGUIUtility.ClearCurrentViewCursor", "Clearing view cursor inside an editor OnGUI is not supported in headless/batch Unbound.");
         }
 
         [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
@@ -1000,15 +1009,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LoadIconForSkin");
                 return default;
             }
-            if (string.IsNullOrEmpty(name))
-                return null;
-            if (in_SkinIndex == 0)
-                return InnerLoadIcon(name);
-            int slash = name.LastIndexOf('/');
-            string darkName = slash < 0 ? "d_" + name : name.Substring(0, slash + 1) + "d_" + name.Substring(slash + 1);
-            var tex = InnerLoadIcon(darkName);
-            if (!tex) tex = InnerLoadIcon(name);
-            return tex;
+            return LoadIconForSkinCore(name, in_SkinIndex);
         }
 
         [Obsolete("RenderGameViewCameras is no longer supported.Consider rendering cameras manually.", true)]
