@@ -131,6 +131,26 @@ namespace UnityEngine.VFX
         /// compile, its overrides kept, as when the asset is set.</summary>
         internal void AssetRebuilt() => visualEffectAsset = m_Asset;
 
+        /// <summary>Reloads non-overridden constant expressions after <see cref="VisualEffectResource.SetValueSheet"/>.</summary>
+        internal void RefreshConstants()
+        {
+            if (m_Values == null || m_Data == null) return;
+            for (int e = 0; e < m_Data.ConstantOf.Length; e++)
+            {
+                if (m_Data.ConstantOf[e] < 0) continue;
+                bool overridden = false;
+                for (int i = 0; i < m_Overridden.Length; i++)
+                {
+                    if (m_Overridden[i] && m_Data.Exposed[i].mapping.index == e)
+                    {
+                        overridden = true;
+                        break;
+                    }
+                }
+                if (!overridden) m_Values.LoadConstant(e);
+            }
+        }
+
         // Measured in Unity 6000.0.71f1 (tests/projects/vfxprof): a newly created asset-less
         // VisualEffect starts with IsRegisteredForProfiling() == true, UnregisterForProfiling()
         // clears it to false, and RegisterForProfiling() leaves it false (does not re-register

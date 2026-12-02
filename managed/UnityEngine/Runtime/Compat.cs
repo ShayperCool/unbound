@@ -1771,6 +1771,13 @@ namespace Unbound.Runtime
         /// <c>Stubs.NotImplemented</c> on the new members.</summary>
         internal const string EditorSpriteUtilsFamily = "6000.0";
         internal static bool EditorSpriteUtilsMeasured => Family == ReleaseFamily.Unity6000_0;
+        /// <summary><c>VisualEffectUtility.GetExpression*</c> (all 12 typed queries),
+        /// <c>VisualEffectResource.{SetValueSheet,ValidateAsset,SetAssetPath,DeleteAtPath,ShowGeneratedShaderFile}</c>,
+        /// and <c>VFXManager.ResyncMaterials</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/vfxresourcerest</c>). Other release families keep reporting
+        /// <c>Stubs.NotImplemented</c> on those members.</summary>
+        internal const string VfxResourceRestFamily = "6000.0";
+        internal static bool VfxResourceRestMeasured => Family == ReleaseFamily.Unity6000_0;
 
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
