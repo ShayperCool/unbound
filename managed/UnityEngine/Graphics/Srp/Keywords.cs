@@ -226,8 +226,30 @@ namespace UnityEngine.Rendering
                 texture.IncrementUpdateCount();
         }, 16);
 
-        public void SetShadowSamplingMode(RenderTargetIdentifier shadowmap, ShadowSamplingMode mode) =>
-            Unbound.Runtime.Stubs.Ignored("CommandBuffer.SetShadowSamplingMode", "is not honoured yet: the shadow map keeps its sampling mode");
+        public void SetShadowSamplingMode(RenderTargetIdentifier shadowmap, ShadowSamplingMode mode) => Add(c =>
+        {
+            if (!Unbound.Runtime.Compat.RenderingMeasured)
+            {
+                Unbound.Runtime.Stubs.Ignored("CommandBuffer.SetShadowSamplingMode", "is not honoured yet: the shadow map keeps its sampling mode");
+                return;
+            }
+            var resolved = Resolve(shadowmap, c);
+            if (resolved == null) return;
+            if (resolved is not RenderTexture rt)
+            {
+                Debug.LogError($"PPtr cast failed when dereferencing! Casting from {resolved.GetType().Name} to RenderTexture!");
+                return;
+            }
+            if (!rt.IsDepthOnly)
+            {
+                Debug.LogWarning("CommandBuffer.SetShadowSamplingMode should be used on a depth-only texture.", rt);
+                return;
+            }
+            rt.SetShadowSamplingMode(mode);
+            c.ModifiedShadowMap = rt;
+            c.SavedShadowFilterMode = rt.filterMode;
+            if (mode == ShadowSamplingMode.RawDepth) rt.filterMode = FilterMode.Point;
+        });
 
         /// <summary>Draws a renderer list (made by ScriptableRenderContext.CreateRendererList).</summary>
         public void DrawRendererList(RendererList rendererList) => Add(c => Unbound.Runtime.RendererLists.Draw(rendererList), 32);

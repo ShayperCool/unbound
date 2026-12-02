@@ -40,7 +40,9 @@ namespace Unbound.Runtime
             // NativeApi 94.
             ResolveFramebufferOp = 38,
             // NativeApi 97.
-            MipmapLimitOp = 39;
+            MipmapLimitOp = 39,
+            // NativeApi 102.
+            ShadowSamplingModeOp = 40;
 
         /// <summary><see cref="DrawShape"/>'s topology byte for the drawn submesh's own.</summary>
         const byte DrawShapeMeshTopology = 0xFF;
@@ -291,6 +293,15 @@ namespace Unbound.Runtime
         {
             U8(MipmapLimitOp);
             I32(limit);
+        }
+
+        /// <summary>Toggles depth-comparison sampling on a created depth-only render texture
+        /// (<see cref="UnityEngine.Rendering.CommandBuffer.SetShadowSamplingMode"/>).</summary>
+        internal static void ShadowSamplingMode(ulong texture, bool compare)
+        {
+            U8(ShadowSamplingModeOp);
+            U64(texture);
+            U8(compare ? (byte)1 : (byte)0);
         }
 
         /// <summary>Ends the frame (the screen is shown) and hands it over.</summary>

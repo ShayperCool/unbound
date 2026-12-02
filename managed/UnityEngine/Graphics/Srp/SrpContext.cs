@@ -1176,7 +1176,7 @@ namespace UnityEngine.Rendering
         public void ExecuteCommandBuffer(CommandBuffer commandBuffer)
         {
             if (commandBuffer == null) throw new ArgumentNullException(nameof(commandBuffer));
-            commandBuffer.ExecuteIn(new CommandBuffer.Context { Camera = s_Camera, CameraTarget = s_Camera != null ? s_Camera.targetTexture : null });
+            commandBuffer.ExecuteIn(new CommandBuffer.Context { Camera = s_Camera, CameraTarget = s_Camera != null ? s_Camera.targetTexture : null, KeepShadowSamplingMode = true });
         }
 
         public void ExecuteCommandBufferAsync(CommandBuffer commandBuffer, ComputeQueueType queueType) => ExecuteCommandBuffer(commandBuffer);

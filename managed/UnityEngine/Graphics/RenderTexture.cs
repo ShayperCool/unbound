@@ -380,6 +380,25 @@ namespace UnityEngine
         [global::System.@ObsoleteAttribute("This function has no effect.", false)] [Unbound.EditorFaithful("only silences a tile-GPU restore warning: nothing a game observes")]
         public void MarkRestoreExpected() { }
 
+        internal bool IsDepthOnly =>
+            m_Descriptor.graphicsFormat == GraphicsFormat.None && m_Descriptor.depthStencilFormat != GraphicsFormat.None;
+
+        const string ShadowSamplingNoneWarning =
+            "You cannot set the shadow sampling mode to kShadowSamplingRawDepth or kShadowSamplingCompareDepths if the texture was previously created using kShadowSamplingNone. Please re-create the texture with one of the shadow sampling modes.";
+
+        internal void SetShadowSamplingMode(ShadowSamplingMode samplingMode)
+        {
+            if (m_Descriptor.shadowSamplingMode == samplingMode) return;
+            if (m_Created && samplingMode != ShadowSamplingMode.None && m_Descriptor.shadowSamplingMode == ShadowSamplingMode.None)
+            {
+                Debug.LogWarning(ShadowSamplingNoneWarning, this);
+                return;
+            }
+            m_Descriptor.shadowSamplingMode = samplingMode;
+            if (m_Created && m_NativeHandle != 0 && Compat.RenderingMeasured)
+                GfxStream.ShadowSamplingMode(m_NativeHandle, samplingMode == ShadowSamplingMode.CompareDepths);
+        }
+
         public void GenerateMips()
         {
             if (!useMipMap) { Debug.LogError("RenderTexture.GenerateMips: the render texture has no mip maps."); return; }

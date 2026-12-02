@@ -4719,6 +4719,20 @@ impl UnityRenderer {
                             }
                         }
                     }
+                    Command::SetShadowSamplingMode { texture, compare } => {
+                        self.evict_texture_groups(texture);
+                        if let Some(t) = self.textures.get_mut(&texture)
+                            && t.depth_texture.is_some()
+                        {
+                            if t.depth_compare != Some(compare) {
+                                self.compute_bindings.release_sampler(&t.texture);
+                            }
+                            self.generation += 1;
+                            t.depth_compare = Some(compare);
+                            t.generation = self.generation;
+                            t.bind_groups = [None, None];
+                        }
+                    }
                     Command::Anisotropy {
                         mode,
                         forced_min,
