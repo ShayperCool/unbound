@@ -798,7 +798,6 @@ namespace UnityEditor
                     {
                         m_IsLocked = false;
                         m_LockedTargets = null;
-                        m_IsDirty = true;
                     }
                     return;
                 }

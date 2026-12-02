@@ -18,6 +18,9 @@ public sealed class SceneViewHelpersData : ScriptableObject
 public sealed class ProbeAuxWindow : EditorWindow
 {
     public int BackingScaleCalls;
+    public int FocusCalls;
+
+    void OnFocus() => FocusCalls++;
 
     protected override void OnBackingScaleFactorChanged()
     {
@@ -499,6 +502,7 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
                 Put("sceneView.camera.hideFlags", (int)cam.hideFlags);
                 Put("sceneView.camera.goName", cam.gameObject.name);
                 Put("sceneView.camera.goHideFlags", (int)cam.gameObject.hideFlags);
+                Put("sceneView.camera.goSceneValid", cam.gameObject.scene.IsValid());
                 Put("sceneView.camera.cameraType", (int)cam.cameraType);
                 Put("sceneView.camera.enabled", cam.enabled);
                 Put("sceneView.camera.orthographic", cam.orthographic);
@@ -897,6 +901,9 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         var w1 = getDontShow?.Invoke(null, null) as ProbeAuxWindow;
         Put("editorWindow.getDontShow.notNull", w1 != null);
         Put("editorWindow.getDontShow.hasOpen", EditorWindow.HasOpenInstances<ProbeAuxWindow>());
+        EditorWindow.FocusWindowIfItsOpen<ProbeAuxWindow>();
+        Put("editorWindow.focusIfOpen.unshownFocusCalls", w1.FocusCalls);
+        Put("editorWindow.focusIfOpen.nullType", Catch(() => EditorWindow.FocusWindowIfItsOpen(null)));
         var w2 = getDontShow?.Invoke(null, null) as ProbeAuxWindow;
         Put("editorWindow.getDontShow.reusesSame", ReferenceEquals(w1, w2));
 
@@ -984,20 +991,33 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
             Put("inspector.isLocked.emptySelection", (bool)s_InspectorIsLocked.GetValue(inspEmpty));
             DestroyImmediate(inspEmpty);
 
-            // Standalone ActiveEditorTracker lock/unlock with empty vs non-empty selection
+            // Standalone ActiveEditorTracker lock/unlock with empty vs non-empty selection + isDirty + destroyed locked target
             var standalone = new ActiveEditorTracker();
             Selection.activeGameObject = null;
             standalone.isLocked = true;
             Put("tracker.standalone.lockEmpty", standalone.isLocked);
             Selection.activeGameObject = selGo;
+            standalone.ClearDirty();
             standalone.isLocked = true;
             Put("tracker.standalone.lockSelected", standalone.isLocked);
+            Put("tracker.standalone.dirtyAfterLock", standalone.isDirty);
             Selection.activeGameObject = otherGo;
             var standaloneLocked = new System.Collections.Generic.List<Object>();
             s_GetObjectsLockedByThisTracker?.Invoke(standalone, new object[] { standaloneLocked });
             Put("tracker.standalone.lockedTarget", standaloneLocked.Count > 0 && standaloneLocked[0] != null ? standaloneLocked[0].name : "none");
+            standalone.ClearDirty();
             standalone.isLocked = false;
             Put("tracker.standalone.afterUnlock", standalone.isLocked);
+            Put("tracker.standalone.dirtyAfterUnlock", standalone.isDirty);
+
+            var ephemeralGo = new GameObject("InspEphemeralLock");
+            Selection.activeGameObject = ephemeralGo;
+            standalone.isLocked = true;
+            DestroyImmediate(ephemeralGo);
+            var destroyedLocked = new System.Collections.Generic.List<Object>();
+            s_GetObjectsLockedByThisTracker?.Invoke(standalone, new object[] { destroyedLocked });
+            Put("tracker.standalone.afterDestroyLockedCount", destroyedLocked.Count);
+            Put("tracker.standalone.afterDestroyStillLocked", standalone.isLocked);
             standalone.Destroy();
 
             Selection.activeGameObject = selGo;

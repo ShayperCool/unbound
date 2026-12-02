@@ -43,7 +43,7 @@ namespace UnityEditor
         internal GUIContent m_TitleContent = new GUIContent();
         bool m_Shown;
         bool m_ShownAsFocusedInspector;
-        bool m_DisableViewDataPersistence;
+        bool m_EnableViewDataPersistence = true;
         VisualElement m_UIRootElement;
         Panel m_Panel;
         [SerializeField] [HideInInspector] internal DataModeController m_SerializedDataModeController;
@@ -559,7 +559,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorWindow.DisableViewDataPersistence");
                 return;
             }
-            m_DisableViewDataPersistence = true;
+            m_EnableViewDataPersistence = false;
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -582,10 +582,11 @@ namespace UnityEditor
             }
         }
 
-        /// <summary>Focuses the window; a focused window gets no OnFocus again (measured:
-        /// tests/projects/editorwindowgui window.laterFrame).</summary>
+        /// <summary>Focuses the window if it is shown; a focused window gets no OnFocus again (measured:
+        /// tests/projects/editorwindowgui window.laterFrame, tests/projects/sceneviewhelpers editorWindow.focusIfOpen.*).</summary>
         public void Focus()
         {
+            if (!m_Shown) return;
             if (m_ShownAsFocusedInspector && Compat.FocusedPropertyEditorMacHostMeasured)
                 Stubs.Ignored("UnityEditor.EditorWindow.Focus on a focused inspector", "explicit inspector focus and its close effects are unsupported on macOS");
             if (s_Focused == this) return;

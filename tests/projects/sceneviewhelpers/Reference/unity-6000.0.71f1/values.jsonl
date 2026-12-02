@@ -7,6 +7,7 @@
 {"k":"sceneView.camera.hideFlags","v":61}
 {"k":"sceneView.camera.goName","v":"SceneCamera"}
 {"k":"sceneView.camera.goHideFlags","v":61}
+{"k":"sceneView.camera.goSceneValid","v":false}
 {"k":"sceneView.camera.cameraType","v":2}
 {"k":"sceneView.camera.enabled","v":false}
 {"k":"sceneView.camera.orthographic","v":false}
@@ -139,6 +140,8 @@
 {"k":"playModeView.repaintAll","v":"ok"}
 {"k":"editorWindow.getDontShow.notNull","v":true}
 {"k":"editorWindow.getDontShow.hasOpen","v":true}
+{"k":"editorWindow.focusIfOpen.unshownFocusCalls","v":0}
+{"k":"editorWindow.focusIfOpen.nullType","v":"NullReferenceException"}
 {"k":"editorWindow.getDontShow.reusesSame","v":true}
 {"k":"editorWindow.getDontShow.nsTitle","v":"ProbeNs.NamespacedAuxWindow"}
 {"k":"editorWindow.getDontShow.thenGetWindowSame","v":true}
@@ -176,8 +179,12 @@
 {"k":"inspector.isLocked.emptySelection","v":false}
 {"k":"tracker.standalone.lockEmpty","v":false}
 {"k":"tracker.standalone.lockSelected","v":true}
+{"k":"tracker.standalone.dirtyAfterLock","v":false}
 {"k":"tracker.standalone.lockedTarget","v":"InspLockTarget"}
 {"k":"tracker.standalone.afterUnlock","v":false}
+{"k":"tracker.standalone.dirtyAfterUnlock","v":false}
+{"k":"tracker.standalone.afterDestroyLockedCount","v":1}
+{"k":"tracker.standalone.afterDestroyStillLocked","v":true}
 {"k":"inspector.trackerNotNull","v":true}
 {"k":"inspector.isLocked.init","v":false}
 {"k":"inspector.isLocked.afterTrue","v":true}

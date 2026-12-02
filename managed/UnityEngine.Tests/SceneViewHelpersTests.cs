@@ -106,13 +106,16 @@ namespace UnityEngine.Tests
             SceneView sv1;
             try
             {
+                EditorApplication.ConsumeHierarchyDirty();
                 sv1 = Track(ScriptableObject.CreateInstance<SceneView>());
+                Assert.False(EditorApplication.ConsumeHierarchyDirty());
                 Assert.Equal(0, createChanges);
                 var cam1 = sv1.camera;
                 Assert.NotNull(cam1);
                 Assert.Equal("SceneCamera", cam1.name);
                 Assert.Equal(HideFlags.HideAndDontSave, cam1.hideFlags);
                 Assert.Equal(HideFlags.HideAndDontSave, cam1.gameObject.hideFlags);
+                Assert.False(cam1.gameObject.scene.IsValid());
                 Assert.Equal(CameraType.SceneView, cam1.cameraType);
                 Assert.False(cam1.enabled);
                 Assert.Equal(60f, cam1.fieldOfView);
@@ -138,15 +141,28 @@ namespace UnityEngine.Tests
             Assert.Same(sv1, SceneView.lastActiveSceneView);
 
             int lastActiveChanges = 0;
-            Action<SceneView, SceneView> onChanged = (_, _) => lastActiveChanges++;
+            SceneView lastOld = null, lastNew = null;
+            Action<SceneView, SceneView> onChanged = (o, n) => { lastActiveChanges++; lastOld = o; lastNew = n; };
             SceneView.lastActiveSceneViewChanged += onChanged;
             try
             {
+                // Showing/focusing sv2 invokes SceneView.OnFocus() -> updates lastActiveSceneView and fires event
+                sv2.Show();
+                Assert.Same(sv2, SceneView.lastActiveSceneView);
+                Assert.Same(sv2.camera, SceneView.GetLastActiveSceneViewCamera());
+                Assert.Same(sv1, lastOld);
+                Assert.Same(sv2, lastNew);
+                Assert.Equal(1, lastActiveChanges);
+
+                sv1.Show();
+                Assert.Same(sv1, SceneView.lastActiveSceneView);
+                Assert.Equal(2, lastActiveChanges);
+
                 var cam1 = sv1.camera;
                 Object.DestroyImmediate(sv1, true);
                 Assert.True(cam1 == null);
                 Assert.Same(sv2, SceneView.lastActiveSceneView);
-                Assert.Equal(1, lastActiveChanges);
+                Assert.Equal(3, lastActiveChanges);
 
                 // Direct OnDestroy() does not destroy camera or remove from sceneViews; OnDisable() does
                 var cam2 = sv2.camera;
@@ -158,7 +174,7 @@ namespace UnityEngine.Tests
                 sv2.OnDisable();
                 Assert.True(cam2 == null);
                 Assert.Null(SceneView.lastActiveSceneView);
-                Assert.Equal(2, lastActiveChanges);
+                Assert.Equal(4, lastActiveChanges);
 
                 Object.DestroyImmediate(sv2, true);
                 Assert.Null(SceneView.GetLastActiveSceneViewCamera());
@@ -448,15 +464,26 @@ namespace UnityEngine.Tests
             using var _ = TestRelease.Pin(TestRelease.Measured);
             PlayModeView.RepaintAll();
 
+            // FocusWindowIfItsOpen does NOT focus an unshown window, and DOES focus a shown window
+            var shownPrior = Track(ScriptableObject.CreateInstance<TestModeWindow>());
+            shownPrior.Show();
+            Assert.Same(shownPrior, EditorWindow.focusedWindow);
+
             var w1 = EditorWindow.GetWindowDontShow<TestBackingScaleWindow>();
             Track(w1);
             Assert.NotNull(w1);
             Assert.True(EditorWindow.HasOpenInstances<TestBackingScaleWindow>());
             Assert.Equal(typeof(TestBackingScaleWindow).ToString(), w1.titleContent.text);
             Assert.Same(w1, EditorWindow.GetWindowDontShow<TestBackingScaleWindow>());
+            EditorWindow.FocusWindowIfItsOpen<TestBackingScaleWindow>();
+            Assert.Same(shownPrior, EditorWindow.focusedWindow);
             Assert.Same(w1, EditorWindow.GetWindow<TestBackingScaleWindow>(false, null, false));
+            w1.Show();
+            shownPrior.Focus();
+            Assert.Same(shownPrior, EditorWindow.focusedWindow);
             EditorWindow.FocusWindowIfItsOpen<TestBackingScaleWindow>();
             Assert.Same(w1, EditorWindow.focusedWindow);
+            shownPrior.Close();
             Assert.Throws<NullReferenceException>(() => EditorWindow.FocusWindowIfItsOpen(null));
             Assert.Same(w1.rootVisualElement, w1.baseRootVisualElement);
 
@@ -534,7 +561,7 @@ namespace UnityEngine.Tests
             InspectorWindow.RefreshInspectors();
             Assert.True(ActiveEditorTracker.sharedTracker.isDirty);
 
-            // Standalone ActiveEditorTracker lock/unlock with empty vs non-empty selection
+            // Standalone ActiveEditorTracker lock/unlock with empty vs non-empty selection + isDirty + destroyed target
             var standalone = new ActiveEditorTracker();
             try
             {
@@ -542,15 +569,27 @@ namespace UnityEngine.Tests
                 standalone.isLocked = true;
                 Assert.False(standalone.isLocked);
                 Selection.activeGameObject = selGo;
+                standalone.ClearDirty();
                 standalone.isLocked = true;
                 Assert.True(standalone.isLocked);
+                Assert.False(standalone.isDirty);
                 Selection.activeGameObject = otherGo;
                 var stLocked = new List<Object>();
                 standalone.GetObjectsLockedByThisTracker(stLocked);
                 Assert.Single(stLocked);
                 Assert.Same(selGo, stLocked[0]);
+                standalone.ClearDirty();
                 standalone.isLocked = false;
                 Assert.False(standalone.isLocked);
+                Assert.False(standalone.isDirty);
+
+                var ephemeral = Track(new GameObject("EphemeralLocked"));
+                Selection.activeGameObject = ephemeral;
+                standalone.isLocked = true;
+                Object.DestroyImmediate(ephemeral, true);
+                standalone.GetObjectsLockedByThisTracker(stLocked);
+                Assert.Single(stLocked);
+                Assert.True(standalone.isLocked);
             }
             finally
             {
@@ -711,6 +750,7 @@ namespace UnityEngine.Tests
                 "UnityEditor.SceneView.AddCursorRect",
                 "UnityEditor.SceneView.OnDisable",
                 "UnityEditor.SceneView.OnDestroy",
+                "UnityEditor.SceneView.OnLostFocus",
                 "UnityEditor.SceneView.GetLastActiveSceneViewCamera",
                 "UnityEditor.PlayModeView.RepaintAll",
                 "UnityEditor.EditorWindow.baseRootVisualElement",
@@ -755,6 +795,7 @@ namespace UnityEngine.Tests
             SceneView.AddCursorRect(Rect.zero, MouseCursor.Arrow);
             sv.OnDisable();
             sv.OnDestroy();
+            sv.OnLostFocus();
             Assert.Null(SceneView.GetLastActiveSceneViewCamera());
 
             PlayModeView.RepaintAll();
