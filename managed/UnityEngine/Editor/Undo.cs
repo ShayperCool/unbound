@@ -120,9 +120,12 @@ namespace UnityEditor
             operation.NoteChanges(undone: false);
             s_Redo.Clear();
             Current(true).Operations.Add(operation);
-            // Object and property records name their group once flushed; the others at once
-            // (a selection change names it in the same frame: tests/projects/editor undo.f0).
-            if (operation is StateOperation || operation is PropertiesOperation) s_Unpublished.Add(operation);
+            // Object and property records name their group once flushed; complete-object
+            // registrations and other operations name their group at once (tests/projects/editor
+            // undo.f0, tests/projects/terrainpaintcontext tpue.undo.*).
+            if ((operation is StateOperation || operation is PropertiesOperation)
+                && (!Unbound.Runtime.Compat.EditorTerrainPaintContextMeasured || operation.Batch == Operation.Unlisted))
+                s_Unpublished.Add(operation);
             else operation.Published = true;
             if (operation is StateOperation state) s_Unflushed.Add(state);
         }

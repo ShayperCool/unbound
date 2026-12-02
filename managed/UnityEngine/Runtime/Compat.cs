@@ -1820,6 +1820,17 @@ namespace Unbound.Runtime
         internal const string TerrainTexturesFamily = "6000.0";
         internal static bool TerrainTexturesMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Terrain paint context, brush utilities, detail brush helpers, and sprite
+        /// metadata (<c>UnityEngine.TerrainTools.BrushTransform</c>, <c>PaintContext</c>,
+        /// <c>TerrainPaintUtility</c>, <c>UnityEditor.TerrainTools.TerrainPaintUtilityEditor</c>,
+        /// <c>PaintTreesDetailsContext</c>, <c>DetailBrushBounds</c>,
+        /// <c>DetailBrushRepresentation</c>, <c>OnInspectorGUIContext</c>, <c>OnPaintContext</c>,
+        /// <c>OnSceneGUIContext</c>, and <c>UnityEditor.SpriteMetaData</c>) measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/terrainpaintcontext</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string EditorTerrainPaintContextFamily = "6000.0";
+        internal static bool EditorTerrainPaintContextMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

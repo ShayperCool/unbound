@@ -756,7 +756,12 @@ namespace UnityEngine
 
         public Texture2D GetAlphamapTexture(int index)
         {
-            if (index < 0 || index >= m_AlphaTextures.Length) throw new ArgumentException("Invalid alphamap texture index.");
+            if (index < 0 || index >= m_AlphaTextures.Length)
+            {
+                if (Compat.EditorTerrainPaintContextMeasured)
+                    return Texture2D.blackTexture;
+                throw new ArgumentException("Invalid alphamap texture index.");
+            }
             return m_AlphaTextures[index];
         }
 

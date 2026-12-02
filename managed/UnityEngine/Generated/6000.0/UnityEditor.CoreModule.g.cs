@@ -19647,16 +19647,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static void DrawPreview(global::UnityEngine.Rect r, global::UnityEngine.Sprite frame, global::UnityEngine.Material spriteRendererMaterial, bool isPolygon) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SpriteInspector.DrawPreview"); }
     }
     [global::Unbound.Stub]
-    public unsafe partial struct SpriteMetaData
-    {
-        [global::Unbound.Stub] public string name;
-        [global::Unbound.Stub] public global::UnityEngine.Rect rect;
-        [global::Unbound.Stub] public int alignment;
-        [global::Unbound.Stub] public global::UnityEngine.Vector2 pivot;
-        [global::Unbound.Stub] public global::UnityEngine.Vector4 border;
-        [global::Unbound.Stub] internal string customData;
-    }
-    [global::Unbound.Stub]
     internal unsafe partial class SpriteRendererEditor : global::UnityEditor.RendererEditorBase
     {
         [global::Unbound.Stub] public override void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SpriteRendererEditor.OnEnable"); }

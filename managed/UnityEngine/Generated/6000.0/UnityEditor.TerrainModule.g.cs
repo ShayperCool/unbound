@@ -517,23 +517,6 @@ namespace UnityEditor.TerrainTools
         public override global::UnityEditor.TerrainTools.TerrainCategory Category { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.CreateTerrainTool.Category"); return default; } }
         public override bool HasToolSettings { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.CreateTerrainTool.HasToolSettings"); return default; } }
     }
-    [global::Unbound.Stub]
-    public unsafe readonly partial struct DetailBrushBounds
-    {
-        [global::Unbound.Stub] public DetailBrushBounds(global::UnityEngine.TerrainData terrainData, global::UnityEditor.TerrainTools.PaintTreesDetailsContext ctx, int size, int uvIndex = 0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushBounds.ctor"); }
-        [global::Unbound.Stub] public global::UnityEngine.Vector2Int GetBrushOffset(int xPos, int yPos) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushBounds.GetBrushOffset"); return default; }
-        public global::UnityEngine.Vector2Int min { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushBounds.min"); return default; } }
-        public global::UnityEngine.Vector2Int max { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushBounds.max"); return default; } }
-        public global::UnityEngine.RectInt bounds { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushBounds.bounds"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class DetailBrushRepresentation
-    {
-        [global::Unbound.Stub] public float GetStrength(int ix, int iy) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushRepresentation.GetStrength"); return default; }
-        [global::Unbound.Stub] public float GetStrength(global::UnityEngine.Vector2Int position) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushRepresentation.GetStrength"); return default; }
-        [global::Unbound.Stub] public void Update(global::UnityEngine.Texture2D brushTex, int size, bool forceUpdate = false) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushRepresentation.Update"); }
-        [global::Unbound.Stub] public DetailBrushRepresentation() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.DetailBrushRepresentation.ctor"); }
-    }
     public enum FoliageIndex
     {
         PaintDetails = 10,
@@ -546,54 +529,6 @@ namespace UnityEditor.TerrainTools
     public enum NeighborTerrainsIndex
     {
         CreateTerrain = 10,
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class OnInspectorGUIContext : global::UnityEditor.TerrainTools.IOnInspectorGUI
-    {
-        [global::Unbound.Stub] public OnInspectorGUIContext() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnInspectorGUIContext.ctor"); }
-        [global::Unbound.Stub] public void ShowBrushesGUI(int spacing = 5, global::UnityEditor.TerrainTools.BrushGUIEditFlags flags = (global::UnityEditor.TerrainTools.BrushGUIEditFlags)15, int textureResolutionPerTile = 0) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnInspectorGUIContext.ShowBrushesGUI"); }
-        [global::Unbound.Stub] public void Repaint(global::UnityEditor.TerrainTools.RepaintFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnInspectorGUIContext.Repaint"); }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class OnPaintContext : global::UnityEditor.TerrainTools.IOnPaint
-    {
-        [global::Unbound.Stub] internal global::UnityEngine.Texture m_BrushTexture;
-        [global::Unbound.Stub] internal global::UnityEngine.Vector2 m_UV;
-        [global::Unbound.Stub] internal float m_BrushStrength;
-        [global::Unbound.Stub] internal float m_BrushSize;
-        [global::Unbound.Stub] internal bool m_HitValidTerrain;
-        [global::Unbound.Stub] internal global::UnityEngine.RaycastHit m_RaycastHit;
-        [global::Unbound.Stub] public OnPaintContext(global::UnityEngine.RaycastHit raycastHit, global::UnityEngine.Texture brushTexture, global::UnityEngine.Vector2 uv, float brushStrength, float brushSize) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.ctor"); }
-        [global::Unbound.Stub] public global::UnityEditor.TerrainTools.OnPaintContext Set(bool hitValidTerrain, global::UnityEngine.RaycastHit raycastHit, global::UnityEngine.Texture brushTexture, global::UnityEngine.Vector2 uv, float brushStrength, float brushSize) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.Set"); return default; }
-        [global::Unbound.Stub] public void RepaintAllInspectors() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.RepaintAllInspectors"); }
-        [global::Unbound.Stub] public void Repaint(global::UnityEditor.TerrainTools.RepaintFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.Repaint"); }
-        public global::UnityEngine.Texture brushTexture { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.brushTexture"); return default; } }
-        public global::UnityEngine.Vector2 uv { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.uv"); return default; } }
-        public float brushStrength { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.brushStrength"); return default; } }
-        public float brushSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.brushSize"); return default; } }
-        public bool hitValidTerrain { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.hitValidTerrain"); return default; } }
-        public global::UnityEngine.RaycastHit raycastHit { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnPaintContext.raycastHit"); return default; } }
-    }
-    [global::Unbound.Stub]
-    internal unsafe partial class OnSceneGUIContext : global::UnityEditor.TerrainTools.IOnSceneGUI
-    {
-        [global::Unbound.Stub] internal global::UnityEditor.SceneView m_SceneView;
-        [global::Unbound.Stub] internal global::UnityEngine.Texture m_BrushTexture;
-        [global::Unbound.Stub] internal float m_BrushStrength;
-        [global::Unbound.Stub] internal float m_BrushSize;
-        [global::Unbound.Stub] internal bool m_HitValidTerrain;
-        [global::Unbound.Stub] internal global::UnityEngine.RaycastHit m_RaycastHit;
-        [global::Unbound.Stub] internal int m_ControlId;
-        [global::Unbound.Stub] public OnSceneGUIContext(global::UnityEditor.SceneView sceneView, global::UnityEngine.RaycastHit raycastHit, global::UnityEngine.Texture brushTexture, float brushStrength, float brushSize, int controlId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.ctor"); }
-        [global::Unbound.Stub] public global::UnityEditor.TerrainTools.OnSceneGUIContext Set(global::UnityEditor.SceneView sceneView, bool hitValidTerrain, global::UnityEngine.RaycastHit raycastHit, global::UnityEngine.Texture brushTexture, float brushStrength, float brushSize, int controlId) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.Set"); return default; }
-        [global::Unbound.Stub] public void Repaint(global::UnityEditor.TerrainTools.RepaintFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.Repaint"); }
-        public global::UnityEditor.SceneView sceneView { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.sceneView"); return default; } }
-        public global::UnityEngine.Texture brushTexture { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.brushTexture"); return default; } }
-        public float brushStrength { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.brushStrength"); return default; } }
-        public float brushSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.brushSize"); return default; } }
-        public bool hitValidTerrain { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.hitValidTerrain"); return default; } }
-        public global::UnityEngine.RaycastHit raycastHit { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.raycastHit"); return default; } }
-        public int controlId { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.OnSceneGUIContext.controlId"); return default; } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class PaintDetailsTool : global::UnityEditor.TerrainTools.TerrainPaintToolWithOverlays<global::UnityEditor.TerrainTools.PaintDetailsTool>
@@ -678,13 +613,6 @@ namespace UnityEditor.TerrainTools
         public override bool HasToolSettings { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintTextureTool.HasToolSettings"); return default; } }
         public override bool HasBrushMask { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintTextureTool.HasBrushMask"); return default; } }
         public override bool HasBrushAttributes { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintTextureTool.HasBrushAttributes"); return default; } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial class PaintTreesDetailsContext
-    {
-        [global::Unbound.Stub] public static global::UnityEditor.TerrainTools.PaintTreesDetailsContext Create(global::UnityEngine.Terrain terrain, global::UnityEngine.Vector2 uv) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintTreesDetailsContext.Create"); return default; }
-        public global::UnityEngine.Terrain[] neighborTerrains { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintTreesDetailsContext.neighborTerrains"); return global::System.Array.Empty<global::UnityEngine.Terrain>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintTreesDetailsContext.neighborTerrains"); } }
-        public global::UnityEngine.Vector2[] neighborUvs { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintTreesDetailsContext.neighborUvs"); return global::System.Array.Empty<global::UnityEngine.Vector2>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintTreesDetailsContext.neighborUvs"); } }
     }
     [global::Unbound.Stub]
     internal unsafe partial class PaintTreesTool : global::UnityEditor.TerrainTools.TerrainPaintToolWithOverlays<global::UnityEditor.TerrainTools.PaintTreesTool>
@@ -784,19 +712,6 @@ namespace UnityEditor.TerrainTools
         public override bool HasToolSettings { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.StampTool.HasToolSettings"); return default; } }
         public override bool HasBrushMask { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.StampTool.HasBrushMask"); return default; } }
         public override bool HasBrushAttributes { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.StampTool.HasBrushAttributes"); return default; } }
-    }
-    public enum TerrainBrushPreviewMode
-    {
-        SourceRenderTexture = 0,
-        DestinationRenderTexture = 1,
-    }
-    [global::Unbound.Stub]
-    public unsafe static partial class TerrainPaintUtilityEditor
-    {
-        [global::Unbound.Stub] public static void UpdateTerrainDataUndo(global::UnityEngine.TerrainData terrainData, string undoName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainPaintUtilityEditor.UpdateTerrainDataUndo"); }
-        [global::Unbound.Stub] public static void ShowDefaultPreviewBrush(global::UnityEngine.Terrain terrain, global::UnityEngine.Texture brushTexture, float brushSize) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainPaintUtilityEditor.ShowDefaultPreviewBrush"); }
-        [global::Unbound.Stub] public static global::UnityEngine.Material GetDefaultBrushPreviewMaterial() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainPaintUtilityEditor.GetDefaultBrushPreviewMaterial"); return default; }
-        [global::Unbound.Stub] public static void DrawBrushPreview(global::UnityEngine.TerrainTools.PaintContext heightmapPC, global::UnityEditor.TerrainTools.TerrainBrushPreviewMode previewTexture, global::UnityEngine.Texture brushTexture, global::UnityEngine.TerrainTools.BrushTransform brushXform, global::UnityEngine.Material proceduralMaterial, int materialPassIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainPaintUtilityEditor.DrawBrushPreview"); }
     }
     [global::Unbound.Stub]
     internal unsafe partial class TerrainToolEditor : global::UnityEditor.Editor, global::UnityEditor.Overlays.ICreateHorizontalToolbar
