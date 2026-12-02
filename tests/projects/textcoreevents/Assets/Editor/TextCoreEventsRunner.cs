@@ -433,13 +433,18 @@ public static class TextCoreEventsRunner
         var fa = FontAsset.CreateFontAsset(legacyFont, 24, 4, GlyphRenderMode.SDFAA, 64, 64, AtlasPopulationMode.Dynamic, false);
         try
         {
+            // First expand the 1x1 dynamic atlas to its full m_AtlasWidth x m_AtlasHeight size so the
+            // measured ClearFontAssetData(false) call genuinely takes the same-size path without resizing.
+            fa.ClearFontAssetData(false);
             fa.atlasTextures[0].Apply(false, true);
+            int bw = fa.atlasTextures[0].width;
+            int bh = fa.atlasTextures[0].height;
             bool beforeSame = fa.atlasTextures[0].isReadable;
             string clearSameRes = TryEval(() => { fa.ClearFontAssetData(false); return "ok"; });
             bool afterSame = fa.atlasTextures[0].isReadable;
             int sw = fa.atlasTextures[0].width;
             int sh = fa.atlasTextures[0].height;
-            Emit("fontatlas.clearFontAssetDataSameSizeUnreadable", $"before={beforeSame}|res={clearSameRes}|after={afterSame}|size={sw}x{sh}");
+            Emit("fontatlas.clearFontAssetDataSameSizeUnreadable", $"beforeSize={bw}x{bh}|before={beforeSame}|res={clearSameRes}|after={afterSame}|size={sw}x{sh}");
 
             fa.atlasTextures[0].Apply(false, true);
             bool beforeReadable = fa.atlasTextures[0].isReadable;

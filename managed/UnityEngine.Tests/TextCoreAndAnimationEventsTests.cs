@@ -346,6 +346,25 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(alpha);
             }
 
+            // Never-applied texture control: SetAtlasTextureIsReadable(false) uploads pending CPU
+            // data before dropping CPU arrays so the texture stays valid and preserves pixels.
+            var fresh = new Texture2D(4, 4, TextureFormat.RGBA32, false) { name = "NeverAppliedAtlas" };
+            try
+            {
+                fresh.SetPixel(0, 0, new Color32(44, 55, 66, 255));
+                Assert.Equal(0u, fresh.updateCount);
+                FontEngineEditorUtilities.SetAtlasTextureIsReadable(fresh, false);
+                Assert.False(fresh.isReadable);
+                Assert.True(fresh.updateCount > 0u);
+                FontEngineEditorUtilities.SetAtlasTextureIsReadable(fresh, true);
+                Assert.True(fresh.isReadable);
+                Assert.Equal(new Color32(44, 55, 66, 255), fresh.GetPixels32()[0]);
+            }
+            finally
+            {
+                Object.DestroyImmediate(fresh);
+            }
+
             // Same-size unreadable atlas control: ClearAtlasTextures(false) skips ReplaceImage and
             // requires FontAsset.SetAtlasTextureIsReadable wiring before ApplyQuietly().
             var atlas = new Texture2D(16, 16, TextureFormat.Alpha8, false) { name = "SameSizeAtlas" };
