@@ -6456,18 +6456,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public DefaultAssetInspector() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultAssetInspector.ctor"); }
     }
     [global::Unbound.Stub]
-    internal unsafe partial class DefaultExternalCodeEditor : global::Unity.CodeEditor.IExternalCodeEditor
-    {
-        [global::Unbound.Stub] public bool TryGetInstallationForPath(string editorPath, out global::Unity.CodeEditor.CodeEditor.Installation installation) { installation = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultExternalCodeEditor.TryGetInstallationForPath"); return default; }
-        [global::Unbound.Stub] public void OnGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultExternalCodeEditor.OnGUI"); }
-        [global::Unbound.Stub] public void SyncIfNeeded(string[] addedFiles, string[] deletedFiles, string[] movedFiles, string[] movedFromFiles, string[] importedFiles) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultExternalCodeEditor.SyncIfNeeded"); }
-        [global::Unbound.Stub] public void SyncAll() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultExternalCodeEditor.SyncAll"); }
-        [global::Unbound.Stub] public void Initialize(string editorInstallationPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultExternalCodeEditor.Initialize"); }
-        [global::Unbound.Stub] public bool OpenProject(string path, int line, int column) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultExternalCodeEditor.OpenProject"); return default; }
-        [global::Unbound.Stub] public DefaultExternalCodeEditor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultExternalCodeEditor.ctor"); }
-        public global::Unity.CodeEditor.CodeEditor.Installation[] Installations { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultExternalCodeEditor.Installations"); return global::System.Array.Empty<global::Unity.CodeEditor.CodeEditor.Installation>(); } }
-    }
-    [global::Unbound.Stub]
     public unsafe partial class DefaultLightingExplorerExtension : global::UnityEditor.ILightingExplorerExtension
     {
         [global::Unbound.Stub] public virtual global::UnityEditor.LightingExplorerTab[] GetContentTabs() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DefaultLightingExplorerExtension.GetContentTabs"); return global::System.Array.Empty<global::UnityEditor.LightingExplorerTab>(); }
@@ -7696,7 +7684,6 @@ namespace UnityEditor
     {
         [global::Unbound.Stub] internal global::UnityEngine.Rect m_Pos;
         [global::Unbound.Stub] internal bool m_IsPresented;
-        [global::Unbound.Stub] internal global::UnityEditor.HostView m_Parent;
         [global::Unbound.Stub] internal global::UnityEngine.GUIContent m_Notification;
         [global::Unbound.Stub] internal float m_FadeoutTime;
         [global::System.Obsolete("Use windowFocusChanged instead.")] [global::Unbound.Stub] public static global::System.Action focusedWindowChanged;
@@ -7746,7 +7733,6 @@ namespace UnityEditor
         internal virtual bool liveReloadPreferenceDefault { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.liveReloadPreferenceDefault"); return default; } }
         internal virtual global::UnityEngine.UIElements.BindingLogLevel defaultBindingLogLevel { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.defaultBindingLogLevel"); return default; } }
         internal bool isUIToolkitWindow { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.isUIToolkitWindow"); return default; } }
-        public global::UnityEditor.Overlays.OverlayCanvas overlayCanvas { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.overlayCanvas"); return default; } }
         internal global::UnityEditor.UIElements.SerializableJsonDictionary viewDataDictionary { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.viewDataDictionary"); return default; } }
         internal static global::System.Collections.Generic.List<global::UnityEditor.EditorWindow> activeEditorWindows { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.activeEditorWindows"); return new global::System.Collections.Generic.List<global::UnityEditor.EditorWindow>(); } }
         internal bool disableInputEvents { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.disableInputEvents"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorWindow.disableInputEvents"); } }
@@ -9825,8 +9811,7 @@ namespace UnityEditor
         [global::Unbound.Stub] public static global::System.IDisposable DoLayout() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HorizontalLayout.DoLayout"); return default; }
         [global::Unbound.Stub] void global::System.IDisposable.Dispose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HorizontalLayout.Dispose"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe partial class HostView : global::UnityEditor.GUIView, global::UnityEditor.IEditorWindowModel, global::UnityEditor.IWindowModel
+    unsafe partial class HostView
     {
         [global::Unbound.Stub] protected readonly global::UnityEngine.RectOffset m_BorderSize;
         [global::Unbound.Stub] protected global::UnityEditor.HostView.EditorWindowDelegate m_OnGUI;
@@ -9883,9 +9868,7 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void AddWindowActionMenu(global::UnityEditor.GenericMenu menu, global::UnityEditor.EditorWindow view) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.AddWindowActionMenu"); }
         [global::Unbound.Stub] internal void Reload(object userData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.Reload"); }
         [global::Unbound.Stub] protected virtual void AddDefaultItemsToMenu(global::UnityEditor.GenericMenu menu, global::UnityEditor.EditorWindow window) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.AddDefaultItemsToMenu"); }
-        [global::Unbound.Stub] public HostView() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.ctor"); }
         internal bool showGenericMenu { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.showGenericMenu"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.showGenericMenu"); } }
-        internal global::UnityEditor.EditorWindow actualView { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.actualView"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.actualView"); } }
         public override global::UnityEngine.Vector2 minSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.minSize"); return default; } }
         public override global::UnityEngine.Vector2 maxSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.maxSize"); return default; } }
         public global::UnityEditor.IEditorWindowBackend editorWindowBackend { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.editorWindowBackend"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.HostView.editorWindowBackend"); } }
@@ -10122,13 +10105,13 @@ namespace UnityEditor
         global::UnityEditor.IWindowBackend GetBackendForWindow(global::UnityEditor.IWindowModel model);
         bool ValidateBackendCompatibility(global::UnityEditor.IWindowBackend backend, global::UnityEditor.IWindowModel model, ref bool isCompatible);
     }
-    internal unsafe partial interface IEditorWindowModel : global::UnityEditor.IWindowModel
+    unsafe partial interface IEditorWindowModel
     {
-        global::UnityEditor.EditorWindow window { get; }
-        global::UnityEngine.RectOffset viewMargins { get; }
-        bool notificationVisible { get; }
-        global::System.Action onSplitterGUIHandler { get; set; }
-        global::UnityEditor.IEditorWindowBackend editorWindowBackend { get; set; }
+        global::UnityEditor.EditorWindow window { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IEditorWindowModel.window"); return default; } }
+        global::UnityEngine.RectOffset viewMargins { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IEditorWindowModel.viewMargins"); return default; } }
+        bool notificationVisible { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IEditorWindowModel.notificationVisible"); return default; } }
+        global::System.Action onSplitterGUIHandler { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IEditorWindowModel.onSplitterGUIHandler"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IEditorWindowModel.onSplitterGUIHandler"); } }
+        global::UnityEditor.IEditorWindowBackend editorWindowBackend { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IEditorWindowModel.editorWindowBackend"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IEditorWindowModel.editorWindowBackend"); } }
     }
     internal unsafe partial interface IFlexibleMenuItemProvider
     {
@@ -10382,13 +10365,13 @@ namespace UnityEditor
         void ResetPanelRenderingOnAssetChangeChanged();
         object visualTree { get; }
     }
-    internal unsafe partial interface IWindowModel
+    unsafe partial interface IWindowModel
     {
-        global::UnityEngine.Vector2 size { get; }
-        global::UnityEngine.EventInterests eventInterests { get; }
-        global::System.Action onGUIHandler { get; }
-        global::UnityEditor.IWindowBackend windowBackend { get; set; }
-        bool resetPanelRenderingOnAssetChange { get; }
+        global::UnityEngine.Vector2 size { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IWindowModel.size"); return default; } }
+        global::UnityEngine.EventInterests eventInterests { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IWindowModel.eventInterests"); return default; } }
+        global::System.Action onGUIHandler { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IWindowModel.onGUIHandler"); return default; } }
+        global::UnityEditor.IWindowBackend windowBackend { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IWindowModel.windowBackend"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IWindowModel.windowBackend"); } }
+        bool resetPanelRenderingOnAssetChange { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IWindowModel.resetPanelRenderingOnAssetChange"); return default; } }
     }
     public enum IconDrawStyle
     {
@@ -10778,7 +10761,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal override global::UnityEngine.Object GetInspectedObject() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetInspectedObject"); return default; }
         [global::Unbound.Stub] internal global::UnityEngine.Object[] GetInspectedObjects() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetInspectedObjects"); return global::System.Array.Empty<global::UnityEngine.Object>(); }
         public bool isLocked { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.isLocked"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.isLocked"); } }
-        public bool isVisible { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.isVisible"); return default; } }
         [global::Unbound.Stub]
         internal unsafe partial class TestHelper
         {
@@ -29553,8 +29535,7 @@ namespace UnityEditor.Overlays
         Panel = 4,
         All = 7,
     }
-    [global::Unbound.Stub]
-    public unsafe abstract partial class Overlay
+    unsafe partial class Overlay
     {
         [global::Unbound.Stub] public static readonly string ussClassName;
         internal const string headerTitle = "overlay-header__title";
@@ -29574,7 +29555,7 @@ namespace UnityEditor.Overlays
         [global::Unbound.Stub] internal global::UnityEngine.GUIContent GetCollapsedIconContent() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.GetCollapsedIconContent"); return default; }
         [global::Unbound.Stub] internal bool IsResizable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.IsResizable"); return default; }
         [global::Unbound.Stub] public global::UnityEngine.UIElements.VisualElement CreateContent(global::UnityEditor.Overlays.Layout requestedLayout) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.CreateContent"); return default; }
-        public abstract global::UnityEngine.UIElements.VisualElement CreatePanelContent();
+        [global::Unbound.Stub] public virtual global::UnityEngine.UIElements.VisualElement CreatePanelContent() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.CreatePanelContent"); return default; }
         [global::Unbound.Stub] public virtual void OnCreated() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.OnCreated"); }
         [global::Unbound.Stub] public virtual void OnWillBeDestroyed() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.OnWillBeDestroyed"); }
         [global::Unbound.Stub] public void Close() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.Close"); }
@@ -29594,7 +29575,6 @@ namespace UnityEditor.Overlays
         [global::Unbound.Stub] internal void SetSnappingOffset(global::UnityEngine.Vector2 snapOffset, global::UnityEngine.Vector2 snapOffsetDelta) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.SetSnappingOffset"); }
         [global::Unbound.Stub] internal void OnGeometryChanged(global::UnityEngine.UIElements.GeometryChangedEvent evt) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.OnGeometryChanged"); }
         [global::Unbound.Stub] internal void UpdateAbsolutePosition() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.UpdateAbsolutePosition"); }
-        [global::Unbound.Stub] protected Overlay() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.ctor"); }
         internal bool dontSaveInLayout { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.dontSaveInLayout"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.dontSaveInLayout"); } }
         public global::UnityEditor.EditorWindow containerWindow { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.containerWindow"); return default; } }
         internal global::UnityEditor.Overlays.OverlayCanvas canvas { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.canvas"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.Overlay.canvas"); } }
@@ -29678,9 +29658,7 @@ namespace UnityEditor.Overlays
         internal global::UnityEngine.Vector2 maxSize { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayAttribute.maxSize"); return default; } }
         public int priority { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayAttribute.priority"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayAttribute.priority"); } }
     }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe sealed partial class OverlayCanvas : global::UnityEngine.ISerializationCallbackReceiver
+    unsafe partial class OverlayCanvas
     {
         [global::Unbound.Stub] internal static readonly string ussClassName;
         internal const string k_StyleCommon = "StyleSheets/Overlays/OverlayCommon.uss";
@@ -29693,7 +29671,6 @@ namespace UnityEditor.Overlays
         [global::Unbound.Stub] internal global::System.Func<global::UnityEditor.Overlays.OverlayUtilities.OverlayEditorWindowAssociation, bool> filterOverlays;
         [global::Unbound.Stub] internal static global::UnityEditor.Overlays.DockZone GetDockZone(global::UnityEditor.Overlays.OverlayContainer container) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.GetDockZone"); return default; }
         [global::Unbound.Stub] internal global::UnityEditor.Overlays.OverlayContainer GetDockZoneContainer(global::UnityEditor.Overlays.DockZone zone) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.GetDockZoneContainer"); return default; }
-        [global::Unbound.Stub] internal OverlayCanvas() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.ctor"); }
         [global::Unbound.Stub] internal void OnContainerWindowDisabled() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.OnContainerWindowDisabled"); }
         [global::Unbound.Stub] internal global::UnityEngine.Rect ClampToOverlayWindow(global::UnityEngine.Rect rect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.ClampToOverlayWindow"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Rect ClampRectToBounds(global::UnityEngine.Rect boundary, global::UnityEngine.Rect rectToClamp) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.ClampRectToBounds"); return default; }
@@ -29701,8 +29678,6 @@ namespace UnityEditor.Overlays
         [global::Unbound.Stub] internal bool HasTransientOverlays() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.HasTransientOverlays"); return default; }
         [global::Unbound.Stub] internal bool IsTransient(global::UnityEditor.Overlays.Overlay overlay) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.IsTransient"); return default; }
         [global::Unbound.Stub] internal void Initialize(global::UnityEditor.EditorWindow window) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.Initialize"); }
-        [global::Unbound.Stub] public void OnBeforeSerialize() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.OnBeforeSerialize"); }
-        [global::Unbound.Stub] public void OnAfterDeserialize() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.OnAfterDeserialize"); }
         [global::Unbound.Stub] internal void CopySaveData(out global::UnityEditor.Overlays.SaveData[] saveData) { saveData = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.CopySaveData"); }
         [global::Unbound.Stub] internal void SetLastAppliedPresetName(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.SetLastAppliedPresetName"); }
         [global::Unbound.Stub] internal void ApplyPreset(global::UnityEditor.Overlays.IOverlayPreset preset) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.ApplyPreset"); }
@@ -29728,10 +29703,8 @@ namespace UnityEditor.Overlays
         internal global::UnityEditor.Overlays.Overlay hoveredOverlay { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.hoveredOverlay"); return default; } }
         internal global::UnityEditor.Overlays.OverlayDockArea dockArea { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.dockArea"); return default; } }
         internal global::System.Collections.Generic.IEnumerable<global::UnityEditor.Overlays.OverlayContainer> containers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.containers"); return global::System.Array.Empty<global::UnityEditor.Overlays.OverlayContainer>(); } }
-        public global::System.Collections.Generic.IEnumerable<global::UnityEditor.Overlays.Overlay> overlays { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.overlays"); return global::System.Array.Empty<global::UnityEditor.Overlays.Overlay>(); } }
         internal global::System.Collections.Generic.IEnumerable<global::UnityEditor.Overlays.Overlay> transientOverlays { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.transientOverlays"); return global::System.Array.Empty<global::UnityEditor.Overlays.Overlay>(); } }
         internal global::UnityEngine.UIElements.VisualElement windowRoot { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.windowRoot"); return default; } }
-        public bool overlaysEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.overlaysEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.overlaysEnabled"); } }
         internal bool overlaysSupportEnabled { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.overlaysSupportEnabled"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.overlaysSupportEnabled"); } }
         internal event global::System.Action<bool> overlaysEnabledChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.overlaysEnabledChanged"); } [global::Unbound.Stub] remove { } }
         internal event global::System.Action<bool> overlaysSupportEnabledChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Overlays.OverlayCanvas.overlaysSupportEnabledChanged"); } [global::Unbound.Stub] remove { } }

@@ -36,6 +36,22 @@ namespace UnityEditor
         [SerializeField] [HideInInspector] internal DataModeController m_SerializedDataModeController;
         [HideInInspector] int m_AntiAliasing = 1;
         [HideInInspector] bool m_ResetPanelRenderingOnAssetChange = true;
+        [HideInInspector] [SerializeField] UnityEditor.Overlays.OverlayCanvas m_OverlayCanvas;
+        [NonSerialized] internal HostView m_Parent;
+
+        public UnityEditor.Overlays.OverlayCanvas overlayCanvas
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorWindow.overlayCanvas");
+                    return default;
+                }
+                return m_OverlayCanvas;
+            }
+        }
 
         public IDataModeController dataModeController
         {
@@ -89,6 +105,7 @@ namespace UnityEditor
             var typeName = GetType().ToString();
             m_TitleContent.text = typeName;
             saveChangesMessage = typeName + " has unsaved changes.";
+            m_OverlayCanvas = new UnityEditor.Overlays.OverlayCanvas();
         }
 
         internal override void PrepareCreationCallbacks()
