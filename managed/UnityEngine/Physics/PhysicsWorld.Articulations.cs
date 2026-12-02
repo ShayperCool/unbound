@@ -340,8 +340,12 @@ namespace Unbound.Runtime
 
         static void FlushArticulationSettings(Space space)
         {
-            if (!space.ArticulationSettingsDirty || space.World == 0) return;
-            using (Enter(space)) UpdateArticulationSettings();
+            if ((!space.ArticulationSettingsDirty && !space.ArticulationMassDirty) || space.World == 0) return;
+            using (Enter(space))
+            {
+                UpdateArticulationMass();
+                UpdateArticulationSettings();
+            }
         }
 
         static void UpdateArticulationSettings()
@@ -360,6 +364,7 @@ namespace Unbound.Runtime
                 tree.HasStepped = true;
                 foreach (var body in tree.Members)
                 {
+                    body.ClearAccumulatedForces();
                     if (body.m_Link == 0) continue;
                     B3.ua3_body_get_transform(body.m_Link, out var position, out var rotation);
                     var t = body.transform;

@@ -1473,8 +1473,11 @@ struct ua3_articulation_link_def
 	uint32_t motions; // two bits per PxArticulationAxis
 	ua3_articulation_drive_def drives[3];
 	float maxJointVelocity;
+	float maxLinearVelocity;
+	float maxAngularVelocity;
+	float maxDepenetrationVelocity;
 };
-static_assert( sizeof( ua3_articulation_link_def ) == 216, "articulation link ABI" );
+static_assert( sizeof( ua3_articulation_link_def ) == 228, "articulation link ABI" );
 
 static float articulation_deg_to_rad( float degrees )
 {
@@ -1610,6 +1613,7 @@ UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_li
 	tree->setArticulationFlag( PxArticulationFlag::eFIX_BASE, fixedBase != 0 );
 	tree->setArticulationFlag( PxArticulationFlag::eDRIVE_LIMITS_ARE_FORCES, true );
 	tree->setSolverIterationCounts( positionIterations, velocityIterations );
+	tree->setSleepThreshold( s_sleepThreshold );
 	PxArticulationLink* links[maxLinks]{};
 	for ( uint32_t i = 0; i < count; ++i )
 	{
@@ -1632,6 +1636,9 @@ UA3_API uint64_t ua3_articulation_create( uint32_t id, const ua3_articulation_li
 		link->setLinearDamping( def.linearDamping );
 		link->setAngularDamping( def.angularDamping );
 		link->setActorFlag( PxActorFlag::eDISABLE_GRAVITY, def.useGravity == 0 );
+		if ( !std::isnan( def.maxLinearVelocity ) ) link->setMaxLinearVelocity( def.maxLinearVelocity );
+		if ( !std::isnan( def.maxAngularVelocity ) ) link->setMaxAngularVelocity( def.maxAngularVelocity );
+		link->setMaxDepenetrationVelocity( !std::isnan( def.maxDepenetrationVelocity ) ? def.maxDepenetrationVelocity : s_maxDepenetration );
 		if ( parent == nullptr )
 		{
 			continue;
@@ -1811,6 +1818,177 @@ UA3_API void ua3_articulation_set_joint_dofs( uint64_t handle, uint32_t cacheFla
 	{
 		for ( uint32_t i = 0; i < linkCount; ++i ) channel[offset + i] = values[i];
 		tree.applyCache( *cache, flags, true );
+	}
+}
+
+static PxArticulationLink* articulation_link_of( uint64_t handle )
+{
+	auto* actor = body_of( handle );
+	return actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+}
+
+UA3_API ua3_vec3 ua3_articulation_get_linear_velocity( uint64_t handle )
+{
+	auto* link = articulation_link_of( handle );
+	return link != nullptr ? ua3_vec3( link->getLinearVelocity() ) : ua3_vec3( PxVec3( 0.0f ) );
+}
+
+UA3_API void ua3_articulation_set_linear_velocity( uint64_t handle, ua3_vec3 velocity )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link != nullptr && link->getScene() != nullptr )
+		link->setLinearVelocity( velocity, true );
+}
+
+UA3_API ua3_vec3 ua3_articulation_get_angular_velocity( uint64_t handle )
+{
+	auto* link = articulation_link_of( handle );
+	return link != nullptr ? ua3_vec3( link->getAngularVelocity() ) : ua3_vec3( PxVec3( 0.0f ) );
+}
+
+UA3_API void ua3_articulation_set_angular_velocity( uint64_t handle, ua3_vec3 velocity )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link != nullptr && link->getScene() != nullptr )
+		link->setAngularVelocity( velocity, true );
+}
+
+UA3_API ua3_vec3 ua3_articulation_get_point_velocity( uint64_t handle, ua3_vec3 point, int local )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return ua3_vec3( PxVec3( 0.0f ) );
+	return local != 0
+		? ua3_vec3( PxRigidBodyExt::getLocalVelocityAtLocalPos( *link, point ) )
+		: ua3_vec3( PxRigidBodyExt::getVelocityAtPos( *link, point ) );
+}
+
+UA3_API int ua3_articulation_add_force( uint64_t handle, ua3_vec3 forceIn, int mode, int relative,
+	int hasPosition, ua3_vec3 positionIn, ua3_vec3* appliedForceOut, ua3_vec3* appliedTorqueOut )
+{
+	if ( appliedForceOut != nullptr ) *appliedForceOut = ua3_vec3( PxVec3( 0.0f ) );
+	if ( appliedTorqueOut != nullptr ) *appliedTorqueOut = ua3_vec3( PxVec3( 0.0f ) );
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr || link->getScene() == nullptr ) return 0;
+
+	PxVec3 force = forceIn;
+	if ( relative != 0 ) force = link->getGlobalPose().q.rotate( force );
+
+	PxForceMode::Enum pxMode = PxForceMode::eFORCE;
+	if ( mode == 1 )
+	{
+		pxMode = PxForceMode::eIMPULSE;
+	}
+	else if ( mode == 2 )
+	{
+		force *= link->getMass();
+		pxMode = PxForceMode::eIMPULSE;
+	}
+	else if ( mode == 5 )
+	{
+		force *= link->getMass();
+		pxMode = PxForceMode::eFORCE;
+	}
+
+	link->addForce( force, pxMode, true );
+	if ( appliedForceOut != nullptr ) *appliedForceOut = ua3_vec3( force );
+	if ( hasPosition != 0 )
+	{
+		const PxTransform pose = link->getGlobalPose();
+		const PxVec3 worldCom = pose.transform( link->getCMassLocalPose().p );
+		const PxVec3 torque = ( PxVec3( positionIn ) - worldCom ).cross( force );
+		link->addTorque( torque, pxMode, true );
+		if ( appliedTorqueOut != nullptr ) *appliedTorqueOut = ua3_vec3( torque );
+	}
+	return pxMode == PxForceMode::eIMPULSE ? 1 : 0;
+}
+
+UA3_API int ua3_articulation_add_torque( uint64_t handle, ua3_vec3 torqueIn, int mode, int relative,
+	ua3_vec3* appliedTorqueOut )
+{
+	if ( appliedTorqueOut != nullptr ) *appliedTorqueOut = ua3_vec3( PxVec3( 0.0f ) );
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr || link->getScene() == nullptr ) return 0;
+
+	PxVec3 torque = torqueIn;
+	if ( relative != 0 ) torque = link->getGlobalPose().q.rotate( torque );
+
+	PxForceMode::Enum pxMode = PxForceMode::eFORCE;
+	if ( mode == 1 )
+	{
+		pxMode = PxForceMode::eIMPULSE;
+	}
+	else if ( mode == 2 || mode == 5 )
+	{
+		const PxQuat worldFrame = link->getGlobalPose().q * link->getCMassLocalPose().q;
+		const PxVec3 local = worldFrame.rotateInv( torque );
+		const PxVec3 inertia = link->getMassSpaceInertiaTensor();
+		torque = worldFrame.rotate( PxVec3( local.x * inertia.x, local.y * inertia.y, local.z * inertia.z ) );
+		pxMode = mode == 2 ? PxForceMode::eIMPULSE : PxForceMode::eFORCE;
+	}
+
+	link->addTorque( torque, pxMode, true );
+	if ( appliedTorqueOut != nullptr ) *appliedTorqueOut = ua3_vec3( torque );
+	return pxMode == PxForceMode::eIMPULSE ? 1 : 0;
+}
+
+UA3_API void ua3_articulation_teleport_root( uint64_t handle, ua3_vec3 position, ua3_quat rotation )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr || link->getInboundJoint() != nullptr ) return;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return;
+	PxVec3 p = position;
+	PxQuat q = rotation;
+	if ( !p.isFinite() || !q.isFinite() ) return;
+	if ( q.magnitudeSquared() > 0.0f ) q.normalize();
+	else q = PxQuat( PxIdentity );
+	tree.teleportRootLink( PxTransform( p, q ), true );
+}
+
+UA3_API void ua3_articulation_set_awake( uint64_t handle, int awake )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return;
+	if ( awake != 0 ) tree.wakeUp();
+	else tree.putToSleep();
+}
+
+UA3_API int ua3_articulation_is_sleeping( uint64_t handle )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return 0;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return 0;
+	return tree.isSleeping() ? 1 : 0;
+}
+
+UA3_API int ua3_articulation_get_limits( uint64_t handle, float* maxLinear, float* maxAngular,
+	float* maxDepenetration, float* sleepThreshold )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return 0;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( maxLinear != nullptr ) *maxLinear = link->getMaxLinearVelocity();
+	if ( maxAngular != nullptr ) *maxAngular = link->getMaxAngularVelocity();
+	if ( maxDepenetration != nullptr ) *maxDepenetration = link->getMaxDepenetrationVelocity();
+	if ( sleepThreshold != nullptr ) *sleepThreshold = tree.getSleepThreshold();
+	return 1;
+}
+
+UA3_API void ua3_articulation_set_limit( uint64_t handle, int kind, float value )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	switch ( kind )
+	{
+		case 0: link->setMaxLinearVelocity( value ); break;
+		case 1: link->setMaxAngularVelocity( value ); break;
+		case 2: link->setMaxDepenetrationVelocity( value ); break;
+		case 3: tree.setSleepThreshold( value ); break;
+		default: break;
 	}
 }
 

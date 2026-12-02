@@ -222,6 +222,7 @@ namespace UnityEngine
                 ScaleJointOffsets(ref def, parent);
             }
             PopulateLinkDrives(ref def);
+            PopulateLinkLimits(ref def);
             return def;
         }
 
@@ -277,6 +278,7 @@ namespace UnityEngine
             m_JointFramesDirty = false;
             m_DrivesDirty = false;
             m_SimulationSettingsDirty = false;
+            ClearAccumulatedForces();
         }
 
         internal void ApplySimulationSettings()
@@ -325,8 +327,17 @@ namespace UnityEngine
             m_Settings.ParentAnchorRotation = s_DefaultAnchorRotation;
         }
 
-        internal override void OnEngineDisable() => PhysicsWorld.Remove(this);
-        internal override void OnEngineDestroy() => PhysicsWorld.Remove(this);
+        internal override void OnEngineDisable()
+        {
+            ResetTransientLimits();
+            PhysicsWorld.Remove(this);
+        }
+
+        internal override void OnEngineDestroy()
+        {
+            ResetTransientLimits();
+            PhysicsWorld.Remove(this);
+        }
 
         internal string UnsupportedSettings =>
             m_UnsupportedBodySettings ? "custom mass properties, layer overrides or collision detection" : null;
