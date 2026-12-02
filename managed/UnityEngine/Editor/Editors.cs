@@ -1709,6 +1709,7 @@ namespace UnityEditor
         }
 
         [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        [Unbound.EditorFaithful("no window shows the menu; validates items and clears mouse-down state (measured: tests/projects/editorui GenericMenu.DropDown, tests/projects/editorheaderdropdowns)")]
         internal void DropDownScreenSpace(Rect position, bool shouldDiscardMenuOnSecondClick)
         {
             if (!Compat.EditorHeaderDropdownsMeasured)
@@ -1718,6 +1719,7 @@ namespace UnityEditor
             }
             for (int idx = 0; idx < m_MenuItems.Count; idx++)
                 _ = m_MenuItems[idx].content.text;
+            EditorUtility.ClearMouseDownState();
         }
 
         [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
@@ -1741,6 +1743,7 @@ namespace UnityEditor
             }
             for (int idx = 0; idx < m_MenuItems.Count; idx++)
                 _ = m_MenuItems[idx].content.text;
+            Stubs.Ignored("UnityEditor.GenericMenu.ObjectContextDropDown", "an object's context menu is not shown: Unbound has no editor views");
         }
     }
 

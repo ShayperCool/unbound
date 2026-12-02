@@ -486,15 +486,71 @@ namespace UnityEngine.Tests
                 Assert.Null(nullItem.ToString());
                 Assert.Equal("[separator]", nullSep.ToString());
 
-                menu.DropDown(new Rect(0, 0, 20, 20), true);
-                menu.DropDownScreenSpace(new Rect(0, 0, 20, 20), true);
-                menu.Popup(new Rect(0, 0, 20, 20), 0);
-                menu.ObjectContextDropDown(new Rect(0, 0, 20, 20), new Object[] { cam }, 0);
+                // DropDown/DropDownScreenSpace/Popup clear Tools.s_ButtonDown (-1) and GUIUtility.hotControl (0) without warning logs (matching editorui logs:[]),
+                // while ObjectContextDropDown preserves them and logs Stubs.Ignored (measured in editorheaderdropdowns).
+                void AssertClearsMouseStateSilently(Action call)
+                {
+                    int prevHot = GUIUtility.hotControl;
+                    int prevBtn = Tools.s_ButtonDown;
+                    try
+                    {
+                        logs.Messages.Clear();
+                        GUIUtility.hotControl = 99;
+                        Tools.s_ButtonDown = 4;
+                        call();
+                        Assert.Equal(0, GUIUtility.hotControl);
+                        Assert.Equal(-1, Tools.s_ButtonDown);
+                        Assert.Empty(logs.Messages);
+                    }
+                    finally
+                    {
+                        GUIUtility.hotControl = prevHot;
+                        Tools.s_ButtonDown = prevBtn;
+                    }
+                }
 
-                // Null content item throws NullReferenceException on DropDownScreenSpace (matches Unity GenericMenu.cs:138)
+                AssertClearsMouseStateSilently(() => menu.DropDown(new Rect(0, 0, 20, 20)));
+                AssertClearsMouseStateSilently(() => menu.DropDown(new Rect(0, 0, 20, 20), true));
+                AssertClearsMouseStateSilently(() => menu.DropDownScreenSpace(new Rect(0, 0, 20, 20), true));
+                AssertClearsMouseStateSilently(() => menu.Popup(new Rect(0, 0, 20, 20), 0));
+
+                int prevHotCtx = GUIUtility.hotControl;
+                int prevBtnCtx = Tools.s_ButtonDown;
+                try
+                {
+                    Stubs.Forget("UnityEditor.GenericMenu.ObjectContextDropDown");
+                    logs.Messages.Clear();
+                    GUIUtility.hotControl = 99;
+                    Tools.s_ButtonDown = 4;
+                    menu.ObjectContextDropDown(new Rect(0, 0, 20, 20), new Object[] { cam }, 0);
+                    Assert.Equal(99, GUIUtility.hotControl);
+                    Assert.Equal(4, Tools.s_ButtonDown);
+                    Assert.Contains(logs.Messages, m => m.Contains("UnityEditor.GenericMenu.ObjectContextDropDown"));
+                }
+                finally
+                {
+                    GUIUtility.hotControl = prevHotCtx;
+                    Tools.s_ButtonDown = prevBtnCtx;
+                }
+
+                // Null content item throws NullReferenceException on DropDownScreenSpace BEFORE resetting mouse state
                 var badMenu = new GenericMenu();
                 badMenu.AddItem(null, false, () => { });
-                Assert.Throws<NullReferenceException>(() => badMenu.DropDownScreenSpace(new Rect(0, 0, 10, 10), false));
+                int prevHotBad = GUIUtility.hotControl;
+                int prevBtnBad = Tools.s_ButtonDown;
+                try
+                {
+                    GUIUtility.hotControl = 77;
+                    Tools.s_ButtonDown = 3;
+                    Assert.Throws<NullReferenceException>(() => badMenu.DropDownScreenSpace(new Rect(0, 0, 10, 10), false));
+                    Assert.Equal(77, GUIUtility.hotControl);
+                    Assert.Equal(3, Tools.s_ButtonDown);
+                }
+                finally
+                {
+                    GUIUtility.hotControl = prevHotBad;
+                    Tools.s_ButtonDown = prevBtnBad;
+                }
 
                 // EditorGUI.GUIContents & EditorHeaderItemAttribute
                 var gcInst = new EditorGUI.GUIContents();
@@ -523,6 +579,12 @@ namespace UnityEngine.Tests
                     GUI.enabled = false;
                     Assert.True(EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), new Object[] { cam }));
                     Assert.False(GUI.enabled);
+                    var prevMouseHelp = Event.current.mousePosition;
+                    Event.current.mousePosition = new Vector2(8f, 8f);
+                    Assert.True(EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), new Object[] { cam }));
+                    if (Event.current.type == EventType.Repaint)
+                        Assert.Equal("Open Reference for Camera.", GUI.tooltip);
+                    Event.current.mousePosition = prevMouseHelp;
                     Assert.False(EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), new Object[] { null }));
                     Assert.Throws<IndexOutOfRangeException>(() => EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), Array.Empty<Object>()));
                     Assert.Throws<NullReferenceException>(() => EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), null));

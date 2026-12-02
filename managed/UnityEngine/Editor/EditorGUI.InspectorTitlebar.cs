@@ -472,7 +472,13 @@ namespace UnityEditor
             if (!Help.HasHelpForObject(obj)) return false;
             bool wasEditorDisabled = GUI.enabled;
             GUI.enabled = true;
-            if (GUI.Button(position, GUIContent.Temp(HelpIcon.image), EditorStyles.iconButton))
+            var content = GUIContent.Temp(HelpIcon.image);
+            if (Compat.EditorHeaderDropdownsMeasured && Event.current != null && position.Contains(Event.current.mousePosition))
+            {
+                string helpTopic = Help.GetNiceHelpNameForObject(obj, true);
+                content.tooltip = string.Format("Open Reference for {0}.", ObjectNames.NicifyVariableName(helpTopic));
+            }
+            if (GUI.Button(position, content, EditorStyles.iconButton))
                 Help.ShowHelpForObject(obj);
             GUI.enabled = wasEditorDisabled;
             return true;

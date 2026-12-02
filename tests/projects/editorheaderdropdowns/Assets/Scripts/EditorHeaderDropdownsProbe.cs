@@ -629,6 +629,11 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         GUI.enabled = false;
         bool helpOnCam = (bool)s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), new Object[] { cam } });
         bool enabledAfterHelpCam = GUI.enabled;
+        var prevMouseHelp = evt.mousePosition;
+        evt.mousePosition = new Vector2(8f, 8f);
+        s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), new Object[] { cam } });
+        string helpHoverTooltip = GUI.tooltip;
+        evt.mousePosition = prevMouseHelp;
         bool helpOnSo = (bool)s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), new Object[] { m_TargetA } });
         bool helpOnNull = (bool)s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), new Object[] { null } });
         string helpOnEmptyArr = Catch(() => s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), Array.Empty<Object>() }));
@@ -730,6 +735,7 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         Put("editorGui.guiContents.helpHasImage", helpIcon != null && helpIcon.image != null);
         Put("editorGui.helpIconButton.cam", helpOnCam);
         Put("editorGui.helpIconButton.restoresEnabled", !enabledAfterHelpCam);
+        Put("editorGui.helpIconButton.hoverTooltip", helpHoverTooltip);
         Put("editorGui.helpIconButton.so", helpOnSo);
         Put("editorGui.helpIconButton.nullObj", helpOnNull);
         Put("editorGui.helpIconButton.emptyArr", helpOnEmptyArr);
@@ -819,10 +825,35 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         Put("genericMenu.ctor.nullToString", mNull.ToString());
         Put("genericMenu.ctor.nullSepToString", mNullSep.ToString());
 
+        var buttonDownField = typeof(Tools).GetField("s_ButtonDown", StaticAny);
+        string MeasureReset(Action call)
+        {
+            int prevHot = GUIUtility.hotControl;
+            int prevBtn = buttonDownField != null ? (int)buttonDownField.GetValue(null) : -99;
+            try
+            {
+                GUIUtility.hotControl = 99;
+                buttonDownField?.SetValue(null, 4);
+                call();
+                int btnAfter = buttonDownField != null ? (int)buttonDownField.GetValue(null) : -99;
+                return btnAfter + "|" + GUIUtility.hotControl;
+            }
+            finally
+            {
+                GUIUtility.hotControl = prevHot;
+                buttonDownField?.SetValue(null, prevBtn);
+            }
+        }
+
+        Put("genericMenu.dropDown1.reset", MeasureReset(() => menu.DropDown(new Rect(10, 20, 30, 40))));
         Put("genericMenu.dropDown2", Catch(() => s_MenuDropDown2.Invoke(menu, new object[] { new Rect(10, 20, 30, 40), true })));
+        Put("genericMenu.dropDown2.reset", MeasureReset(() => s_MenuDropDown2.Invoke(menu, new object[] { new Rect(10, 20, 30, 40), true })));
         Put("genericMenu.dropDownScreen", Catch(() => s_MenuDropDownScreen.Invoke(menu, new object[] { new Rect(10, 20, 30, 40), true })));
+        Put("genericMenu.dropDownScreen.reset", MeasureReset(() => s_MenuDropDownScreen.Invoke(menu, new object[] { new Rect(10, 20, 30, 40), true })));
         Put("genericMenu.popup", Catch(() => s_MenuPopup.Invoke(menu, new object[] { new Rect(10, 20, 30, 40), 1 })));
+        Put("genericMenu.popup.reset", MeasureReset(() => s_MenuPopup.Invoke(menu, new object[] { new Rect(10, 20, 30, 40), 1 })));
         Put("genericMenu.objectContext", Catch(() => s_MenuObjectContext.Invoke(menu, new object[] { new Rect(10, 20, 30, 40), new Object[] { m_TargetA }, 0 })));
+        Put("genericMenu.objectContext.reset", MeasureReset(() => s_MenuObjectContext.Invoke(menu, new object[] { new Rect(10, 20, 30, 40), new Object[] { m_TargetA }, 0 })));
     }
 
     void RecordDropDownWindows()

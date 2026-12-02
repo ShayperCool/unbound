@@ -209,7 +209,12 @@ namespace UnityEngine
         {
             if (content != null && !string.IsNullOrEmpty(content.tooltip) && Event.current?.type == EventType.Repaint &&
                 position.Contains(Event.current.mousePosition))
-                s_MouseTooltip = content.tooltip;
+            {
+                if (Compat.EditorHeaderDropdownsMeasured)
+                    SetMouseTooltipInternal(content.tooltip);
+                else
+                    s_MouseTooltip = content.tooltip;
+            }
         }
 
         // ------------------------------------------------------------------ names and focus

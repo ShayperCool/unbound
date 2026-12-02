@@ -146,10 +146,15 @@ namespace UnityEditor
             Stubs.Ignored(member, "cannot show an Editor context menu");
         }
 
-        internal static void ResetMouseDown()
+        internal static void ClearMouseDownState()
         {
             Tools.s_ButtonDown = -1;
             GUIUtility.hotControl = 0;
+        }
+
+        internal static void ResetMouseDown()
+        {
+            ClearMouseDownState();
             Stubs.Ignored("UnityEditor.EditorUtility.ResetMouseDown", "cannot reset Editor shortcuts or deliver mouse-reset notifications");
         }
     }
