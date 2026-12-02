@@ -11,7 +11,7 @@ namespace Unbound.Runtime
             internal readonly List<ArticulationBody> Members;
             internal ulong Handle;
             internal ulong[] Links;
-            internal bool Remove, HasStepped;
+            internal bool Remove, HasStepped, SettingsDirty;
 
             internal ArticulationTree(List<ArticulationBody> members) => Members = members;
         }
@@ -336,6 +336,7 @@ namespace Unbound.Runtime
 
         internal static void FlushArticulation(ArticulationBody body)
         {
+            CompleteQueryJobs();
             if (s_Stepping) return;
             if (s_Locals.Count > 0 && body.m_Space != null && !ReferenceEquals(SpaceOf(body.m_GameObject), body.m_Space))
                 Migrate();
@@ -355,16 +356,23 @@ namespace Unbound.Runtime
                 body.m_MassDirty = false;
                 B3.ua3_articulation_link_mass(body.m_Link, body.mass);
             }
-            if (body.m_SimulationSettingsDirty) body.ApplySimulationSettings();
-            if (body.m_ParentBody != null && body.m_Tree is { Members.Count: > 0 } tree &&
-                tree.Members[0] is { m_SimulationSettingsDirty: true } root)
-                root.ApplySimulationSettings();
+            if (body.m_Tree is { SettingsDirty: true } tree)
+            {
+                tree.SettingsDirty = false;
+                foreach (var member in tree.Members)
+                    if (member.m_SimulationSettingsDirty) member.ApplySimulationSettings();
+            }
+            else if (body.m_SimulationSettingsDirty)
+            {
+                body.ApplySimulationSettings();
+            }
         }
 
         static void UpdateArticulationSettings()
         {
             if (!s_Space.ArticulationSettingsDirty) return;
             s_Space.ArticulationSettingsDirty = false;
+            foreach (var tree in s_Space.ArticulationTrees.Values) tree.SettingsDirty = false;
             foreach (var body in s_Space.Articulations)
                 if (body.m_SimulationSettingsDirty) body.ApplySimulationSettings();
         }

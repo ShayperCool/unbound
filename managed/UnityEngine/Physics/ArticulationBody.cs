@@ -271,6 +271,7 @@ namespace UnityEngine
             if (m_Space is not { } space) return;
             m_SimulationSettingsDirty = true;
             space.ArticulationSettingsDirty = true;
+            if (m_Tree != null) m_Tree.SettingsDirty = true;
         }
 
         internal void SetNativeLink(ulong link)
