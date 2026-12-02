@@ -26,6 +26,8 @@ namespace UnityEngine.Tests
             foreach (var o in m_Objects) Object.DestroyImmediate(o);
             if (m_Material != null) Object.DestroyImmediate(m_Material);
             Object.DestroyImmediate(m_Shader);
+            FrameBuilder.s_MotionRendered = false;
+            FrameBuilder.EndFrameMotion();
             Culling.EndFrame();
         }
 

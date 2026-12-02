@@ -396,13 +396,20 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>Clears transient motion-tracking queues and destroyed-camera motion textures during
-        /// Edit-startup domain reload so destroyed transforms/renderers/cameras cannot pin the unloading
-        /// collectible <see cref="System.Runtime.Loader.AssemblyLoadContext"/>.</summary>
+        /// <summary>Clears transient render lists, motion-tracking queues, and destroyed-camera motion
+        /// textures during Edit-startup domain reload so destroyed transforms, renderers, or cameras
+        /// cannot pin the unloading collectible <see cref="System.Runtime.Loader.AssemblyLoadContext"/>.</summary>
         internal static void ClearDomainState()
         {
+            s_MotionRendered = false;
             ForgetMotionChanges();
             PurgeMotionTextures();
+            s_Items.Clear();
+            s_Visible.Clear();
+            s_Casters.Clear();
+            s_Queued.Clear();
+            s_CubeCamera.Clear();
+            s_SingleSampleStacks.Clear();
         }
 
         static void ForgetMotionChanges()
