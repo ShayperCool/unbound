@@ -102,6 +102,27 @@ namespace UnityEngine
                 m_Continuation = null;
                 affinity = m_Affinity;
             }
+            FinishComplete(affinity, continuation);
+        }
+
+        internal void CompleteWithResult<T>(ref T target, T value)
+        {
+            Action continuation;
+            AwaiterCompletionThreadAffinity affinity;
+            lock (m_Lock)
+            {
+                if (m_Completed) return;
+                target = value;
+                m_Completed = true;
+                continuation = m_Continuation;
+                m_Continuation = null;
+                affinity = m_Affinity;
+            }
+            FinishComplete(affinity, continuation);
+        }
+
+        void FinishComplete(AwaiterCompletionThreadAffinity affinity, Action continuation)
+        {
             m_Cancellation.Dispose();
             // Only frame waits enter the scheduler lists; builder awaitables have an affinity.
             if (affinity == AwaiterCompletionThreadAffinity.None)
@@ -374,12 +395,7 @@ namespace UnityEngine
 
         internal Awaitable() { }
 
-        internal void SetResult(T value)
-        {
-            if (m_Inner.IsLogicallyCompleted) return;
-            m_Result = value;
-            m_Inner.Complete();
-        }
+        internal void SetResult(T value) => m_Inner.CompleteWithResult(ref m_Result, value);
 
         internal void SetException(Exception exception) => m_Inner.Complete(ExceptionDispatchInfo.Capture(exception));
 
