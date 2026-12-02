@@ -101,9 +101,11 @@ namespace Unbound.Runtime
         const uint MaterialsSinceVersion = 3;
 
         static bool s_WarnedNoPackage, s_WarnedVariantLock;
+        static readonly HashSet<string> s_EvictedResources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info, Action<LoadedFile> publish)
         {
+            s_EvictedResources.Remove(info.Guid);
             var documents = Native.LoadDocuments(info.Guid);
             VisualEffectObject main = null;
             var file = ObjectGraphBuilder.Build(documents, info.Path, info.Guid, ObjectGraphBuilder.Kind.Asset, null, created =>
@@ -126,6 +128,7 @@ namespace Unbound.Runtime
                 if (!ReferenceEquals(o, resource) && !ReferenceEquals(o, main)) contents.Add(o);
             resource.m_Contents = contents.ToArray();
             resource.m_Object = main;
+            resource.m_AssetGuid = info.Guid;
             // The asset is what the import makes: the file's own objects are its source.
             file.SourceObjects = new HashSet<Object>(contents, ReferenceEqualityComparer.Instance) { resource };
             if (main is VisualEffectAsset asset) Build(resource, asset, file, null);
@@ -155,14 +158,62 @@ namespace Unbound.Runtime
             return null;
         }
 
+        /// <summary>Marks a loaded graph file's cached resource as evicted so the next
+        /// <see cref="ResourceAtPath"/> reloads the resource from disk while preserving the imported
+        /// <see cref="VisualEffectAsset"/> and its compiled shaders/materials (measured:
+        /// tests/projects/vfxresourcerest resource.deleteAtPath.{existing,compiled}).</summary>
+        internal static void EvictResource(string guid)
+        {
+            if (!string.IsNullOrEmpty(guid) && AssetDatabaseRuntime.IsMainLoaded(guid))
+                s_EvictedResources.Add(guid);
+        }
+
+        static VisualEffectResource ReloadResource(string guid, string path, LoadedFile file)
+        {
+            var documents = Native.LoadDocuments(guid);
+            var fresh = ObjectGraphBuilder.Build(documents, path, guid, ObjectGraphBuilder.Kind.Asset, null, null);
+            var resource = FindResource(fresh);
+            if (resource == null) return FindResource(file);
+
+            var main = file.MainObject as VisualEffectObject;
+            var contents = new List<Object>();
+            foreach (var o in fresh.Objects.Values)
+                if (!ReferenceEquals(o, resource) && !ReferenceEquals(o, main)) contents.Add(o);
+            resource.m_Contents = contents.ToArray();
+            resource.m_Object = main;
+            resource.m_AssetGuid = guid;
+
+            var removed = new List<long>();
+            if (file.SourceObjects != null)
+            {
+                var toRemove = new List<long>();
+                foreach (var pair in file.Objects)
+                    if (pair.Key != AssetFileId && file.SourceObjects.Contains(pair.Value))
+                        toRemove.Add(pair.Key);
+                foreach (long id in toRemove)
+                {
+                    file.Objects.Remove(id);
+                    if (!fresh.Objects.ContainsKey(id)) removed.Add(id);
+                }
+            }
+            foreach (var pair in fresh.Objects)
+                if (pair.Key != AssetFileId)
+                    file.Objects[pair.Key] = pair.Value;
+            file.SourceObjects = new HashSet<Object>(contents, ReferenceEqualityComparer.Instance) { resource };
+            AssetDatabaseRuntime.RefreshObjects(file, removed);
+            return resource;
+        }
+
         /// <summary>The resource of the graph file at a path; null for another asset.</summary>
         internal static VisualEffectResource ResourceAtPath(string path)
         {
             if (string.IsNullOrEmpty(path)) return null;
-            var guid = AssetDatabase.AssetPathToGUID(path);
+            var guid = AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets);
             if (string.IsNullOrEmpty(guid) || !IsGraphPath(path)) return null;
             var file = AssetDatabaseRuntime.LoadFile(guid);
-            return file != null ? FindResource(file) : null;
+            if (file == null) return null;
+            if (s_EvictedResources.Remove(guid)) return ReloadResource(guid, path, file);
+            return FindResource(file);
         }
 
         /// <summary>Whether the graph file of a GUID imports an object of a type (a shader, a
@@ -193,7 +244,9 @@ namespace Unbound.Runtime
             var guid = AssetDatabase.AssetPathToGUID(path);
             if (string.IsNullOrEmpty(guid) || !AssetDatabaseRuntime.IsMainLoaded(guid)) return false;
             var file = AssetDatabaseRuntime.LoadFile(guid);
-            var resource = file != null ? FindResource(file) : null;
+            var resource = file != null
+                ? (s_EvictedResources.Remove(guid) ? ReloadResource(guid, path, file) : FindResource(file))
+                : null;
             if (resource == null) return false;
             if (s_NoReimport > 0) return true;
             if (AssetDatabase.Editing)

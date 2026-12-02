@@ -27,8 +27,9 @@
 {"k":"resource.setAssetPath.new","v":"res=ok|err=Invalid path:Assets/Graphs/VfxResourceRestCustom.vfx|assetPath=|atCustom=False|fileCustom=False"}
 {"k":"resource.setAssetPath","v":"res=ok|err=Invalid path:Assets/Graphs/VfxResourceRestMoved.vfx|assetPath=Assets/Graphs/VfxResourceRestTmp.vfx|atOld=True|atNew=False|fileOld=True|fileNew=False"}
 {"k":"resource.setAssetPath.own","v":"res=ok|err="}
-{"k":"resource.deleteAtPath.existing","v":"res=ok|before=True|alive=True|atTmp=True|sameRef=False|stepAfter=0|fileTmp=True"}
+{"k":"resource.deleteAtPath.existing","v":"res=ok|before=True|alive=True|atTmp=True|sameRef=False|sameAsset=True|loadedSameAsset=True|assetPathOld=Assets/Graphs/VfxResourceRestTmp.vfx|resPathOld=Assets/Graphs/VfxResourceRestTmp.vfx|stepAfter=0|fileTmp=True"}
 {"k":"resource.deleteMissing","v":"ok"}
-{"k":"vfxmgr.resync.valid","v":"res=ok|hasMat=True|setupCalls=0|dirtyAfter=False|rqChanged=False|renOrig=1|renBefore=1|renAfter=1"}
+{"k":"vfxmgr.resync.valid","v":"res=ok|hasMat=True|setupCalls=0|matDirty=False|rqChanged=False|renDirty=False|scPreserved=True|recvPreserved=True|renMats=1"}
 {"k":"vfxmgr.resync.null","v":"ERR:ArgumentNullException"}
+{"k":"resource.deleteAtPath.compiled","v":"res=ok|sameRes=False|sameAsset=True|loadedSame=True|assetPathOld=Assets/Graphs/BoundsAuto.vfx|matAlive=True"}
 {"k":"complete","v":true}

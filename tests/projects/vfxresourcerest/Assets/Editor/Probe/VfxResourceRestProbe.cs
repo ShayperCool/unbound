@@ -317,63 +317,84 @@ public static class VfxResourceRestProbe
                         string ownSetPath = TryEval(() => { tmpRes.SetAssetPath(tmpPath); return "ok"; });
                         Row("resource.setAssetPath.own", $"res={ownSetPath}|err={string.Join(";", errLogs)}");
 
-                        // DeleteAtPath live resource + unsaved state control
+                        // DeleteAtPath live resource + unsaved state + VisualEffectAsset identity control
                         uint origStep = tmpRes.preWarmStepCount;
                         tmpRes.preWarmStepCount = 42u;
                         bool tmpExistedBefore = File.Exists(tmpPath);
                         string delExistingRes = TryEval(() => { VisualEffectResource.DeleteAtPath(tmpPath); return "ok"; });
                         var afterDelRes = VisualEffectResource.GetResourceAtPath(tmpPath);
+                        var loadedTmpAsset = AssetDatabase.LoadAssetAtPath<VisualEffectAsset>(tmpPath);
                         Row("resource.deleteAtPath.existing",
-                            $"res={delExistingRes}|before={tmpExistedBefore}|alive={tmpRes != null}|atTmp={afterDelRes != null}|sameRef={ReferenceEquals(afterDelRes, tmpRes)}|stepAfter={(afterDelRes != null ? afterDelRes.preWarmStepCount.ToString(Inv) : "null")}|fileTmp={File.Exists(tmpPath)}");
+                            $"res={delExistingRes}|before={tmpExistedBefore}|alive={tmpRes != null}|atTmp={afterDelRes != null}|sameRef={ReferenceEquals(afterDelRes, tmpRes)}|sameAsset={ReferenceEquals(afterDelRes?.asset, tmpAsset)}|loadedSameAsset={ReferenceEquals(loadedTmpAsset, tmpAsset)}|assetPathOld={AssetDatabase.GetAssetPath(tmpAsset)}|resPathOld={AssetDatabase.GetAssetPath(tmpRes)}|stepAfter={(afterDelRes != null ? afterDelRes.preWarmStepCount.ToString(Inv) : "null")}|fileTmp={File.Exists(tmpPath)}");
                         if (afterDelRes != null) afterDelRes.preWarmStepCount = origStep;
 
                         string delMissing = TryEval(() => { VisualEffectResource.DeleteAtPath("Assets/Graphs/DoesNotExist.vfx"); return "ok"; });
                         Row("resource.deleteMissing", delMissing);
+
+                        // 4. VFXManager.ResyncMaterials: hook onSetupMaterial and inspect output material & VFXRenderer settings/dirty
+                        var assetVfx = goAsset.AddComponent<VisualEffect>();
+                        assetVfx.visualEffectAsset = asset;
+                        var vfxRen = goAsset.GetComponent<VFXRenderer>();
+                        Material targetMat = null;
+                        foreach (var sub in AssetDatabase.LoadAllAssetsAtPath(AssetDatabase.GetAssetPath(asset)))
+                            if (sub is Material mSub) { targetMat = mSub; break; }
+                        int rqOrig = targetMat != null ? targetMat.renderQueue : -1;
+                        if (targetMat != null)
+                        {
+                            targetMat.renderQueue = 3123;
+                            EditorUtility.ClearDirty(targetMat);
+                        }
+                        var origSc = vfxRen != null ? vfxRen.shadowCastingMode : ShadowCastingMode.Off;
+                        bool origRecv = vfxRen != null && vfxRen.receiveShadows;
+                        if (vfxRen != null)
+                        {
+                            vfxRen.shadowCastingMode = ShadowCastingMode.TwoSided;
+                            vfxRen.receiveShadows = !origRecv;
+                            EditorUtility.ClearDirty(vfxRen);
+                        }
+                        int setupCalls = 0;
+                        Action<VisualEffectResource, Material, Object> prevSetup = VisualEffectResource.onSetupMaterial;
+                        VisualEffectResource.onSetupMaterial = (r, mat, model) =>
+                        {
+                            setupCalls++;
+                            prevSetup?.Invoke(r, mat, model);
+                        };
+                        string resyncValid;
+                        try
+                        {
+                            resyncValid = TryEval(() => { UnityEngine.VFX.VFXManager.ResyncMaterials(asset); return "ok"; });
+                        }
+                        finally
+                        {
+                            VisualEffectResource.onSetupMaterial = prevSetup;
+                        }
+                        bool matDirtyAfter = targetMat != null && EditorUtility.IsDirty(targetMat);
+                        int rqAfter = targetMat != null ? targetMat.renderQueue : -1;
+                        bool renDirtyAfter = vfxRen != null && EditorUtility.IsDirty(vfxRen);
+                        bool scPreserved = vfxRen != null && vfxRen.shadowCastingMode == ShadowCastingMode.TwoSided;
+                        bool recvPreserved = vfxRen != null && vfxRen.receiveShadows == !origRecv;
+                        if (targetMat != null) targetMat.renderQueue = rqOrig;
+                        if (vfxRen != null)
+                        {
+                            vfxRen.shadowCastingMode = origSc;
+                            vfxRen.receiveShadows = origRecv;
+                            EditorUtility.ClearDirty(vfxRen);
+                        }
+                        Row("vfxmgr.resync.valid",
+                            $"res={resyncValid}|hasMat={targetMat != null}|setupCalls={setupCalls}|matDirty={matDirtyAfter}|rqChanged={rqAfter != 3123}|renDirty={renDirtyAfter}|scPreserved={scPreserved}|recvPreserved={recvPreserved}|renMats={(vfxRen != null ? vfxRen.sharedMaterials.Length : -1)}");
+                        Row("vfxmgr.resync.null", TryEval(() => { UnityEngine.VFX.VFXManager.ResyncMaterials(null); return "ok"; }));
+
+                        // 5. DeleteAtPath on compiled graph with output shaders/material
+                        string delCompiled = TryEval(() => { VisualEffectResource.DeleteAtPath(GraphPath); return "ok"; });
+                        var afterCompRes = VisualEffectResource.GetResourceAtPath(GraphPath);
+                        var loadedCompAsset = AssetDatabase.LoadAssetAtPath<VisualEffectAsset>(GraphPath);
+                        Row("resource.deleteAtPath.compiled",
+                            $"res={delCompiled}|sameRes={ReferenceEquals(afterCompRes, resource)}|sameAsset={ReferenceEquals(afterCompRes?.asset, asset)}|loadedSame={ReferenceEquals(loadedCompAsset, asset)}|assetPathOld={AssetDatabase.GetAssetPath(asset)}|matAlive={targetMat != null}");
                     }
                     finally
                     {
                         Application.logMessageReceived -= onLog;
                     }
-
-                    // 4. VFXManager.ResyncMaterials: hook onSetupMaterial and inspect output material & VFXRenderer
-                    var assetVfx = goAsset.AddComponent<VisualEffect>();
-                    assetVfx.visualEffectAsset = asset;
-                    var vfxRen = goAsset.GetComponent<VFXRenderer>();
-                    int renMatsOrig = vfxRen != null ? vfxRen.sharedMaterials.Length : -1;
-                    if (vfxRen != null) vfxRen.sharedMaterials = Array.Empty<Material>();
-                    int renMatsBefore = vfxRen != null ? vfxRen.sharedMaterials.Length : -1;
-                    Material targetMat = null;
-                    foreach (var sub in AssetDatabase.LoadAllAssetsAtPath(AssetDatabase.GetAssetPath(asset)))
-                        if (sub is Material mSub) { targetMat = mSub; break; }
-                    int rqOrig = targetMat != null ? targetMat.renderQueue : -1;
-                    if (targetMat != null)
-                    {
-                        targetMat.renderQueue = 3123;
-                        EditorUtility.ClearDirty(targetMat);
-                    }
-                    int setupCalls = 0;
-                    Action<VisualEffectResource, Material, Object> prevSetup = VisualEffectResource.onSetupMaterial;
-                    VisualEffectResource.onSetupMaterial = (r, mat, model) =>
-                    {
-                        setupCalls++;
-                        prevSetup?.Invoke(r, mat, model);
-                    };
-                    string resyncValid;
-                    try
-                    {
-                        resyncValid = TryEval(() => { UnityEngine.VFX.VFXManager.ResyncMaterials(asset); return "ok"; });
-                    }
-                    finally
-                    {
-                        VisualEffectResource.onSetupMaterial = prevSetup;
-                    }
-                    int renMatsAfter = vfxRen != null ? vfxRen.sharedMaterials.Length : -1;
-                    bool matDirtyAfter = targetMat != null && EditorUtility.IsDirty(targetMat);
-                    int rqAfter = targetMat != null ? targetMat.renderQueue : -1;
-                    if (targetMat != null) targetMat.renderQueue = rqOrig;
-                    Row("vfxmgr.resync.valid",
-                        $"res={resyncValid}|hasMat={targetMat != null}|setupCalls={setupCalls}|dirtyAfter={matDirtyAfter}|rqChanged={rqAfter != 3123}|renOrig={renMatsOrig}|renBefore={renMatsBefore}|renAfter={renMatsAfter}");
-                    Row("vfxmgr.resync.null", TryEval(() => { UnityEngine.VFX.VFXManager.ResyncMaterials(null); return "ok"; }));
                 }
                 finally
                 {

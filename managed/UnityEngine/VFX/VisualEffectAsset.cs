@@ -240,29 +240,70 @@ namespace Unbound.Runtime
         /// <summary>The layout of the events' attributes: the first CPU buffer, by attribute name id.</summary>
         internal int[] EventAttributeIds = Array.Empty<int>();
 
+        static bool ContainerMatchesType(VFXExpressionValueContainerDesc entry, VFXValueType type) => entry switch
+        {
+            VFXExpressionValueContainerDesc<int> => type == VFXValueType.Int32,
+            VFXExpressionValueContainerDesc<uint> => type == VFXValueType.Uint32,
+            VFXExpressionValueContainerDesc<float> => type == VFXValueType.Float,
+            VFXExpressionValueContainerDesc<Vector2> => type == VFXValueType.Float2,
+            VFXExpressionValueContainerDesc<Vector3> => type == VFXValueType.Float3,
+            VFXExpressionValueContainerDesc<Vector4> => type == VFXValueType.Float4,
+            VFXExpressionValueContainerDesc<Matrix4x4> => type == VFXValueType.Matrix4x4,
+            VFXExpressionValueContainerDesc<bool> => type == VFXValueType.Boolean,
+            VFXExpressionValueContainerDesc<AnimationCurve> => type == VFXValueType.Curve,
+            VFXExpressionValueContainerDesc<Gradient> => type == VFXValueType.ColorGradient,
+            VFXExpressionValueContainerDesc<Texture> => IsTextureType(type),
+            VFXExpressionObjectValueContainerDesc<Texture> => IsTextureType(type),
+            VFXExpressionValueContainerDesc<Mesh> => type == VFXValueType.Mesh,
+            VFXExpressionObjectValueContainerDesc<Mesh> => type == VFXValueType.Mesh,
+            VFXExpressionObjectValueContainerDesc<SkinnedMeshRenderer> => type == VFXValueType.SkinnedMeshRenderer,
+            VFXExpressionValueContainerDesc<GraphicsBuffer> => type == VFXValueType.Buffer,
+            _ => false,
+        };
+
         /// <summary>Merges incoming constant values into the compiled graph's value sheet by
-        /// expression index, preserving omitted constants for both live and newly bound effects
-        /// (measured: tests/projects/vfxresourcerest setValueSheet.partial).</summary>
+        /// expression index (supporting both sealed and unsealed compiled data), preserving omitted
+        /// constants for both live and newly bound effects (measured: tests/projects/vfxresourcerest
+        /// setValueSheet.partial).</summary>
         internal void UpdateValues(VFXExpressionValueContainerDesc[] incoming)
         {
             if (incoming == null || incoming.Length == 0) return;
             var merged = new List<VFXExpressionValueContainerDesc>(Values.Length);
             for (int i = 0; i < Values.Length; i++) merged.Add(Values[i]);
+            bool sealedData = ConstantOf.Length > 0;
+            int exprCount = Expressions.Length + ExpressionsPerSpawnEventAttribute.Length;
             for (int i = 0; i < incoming.Length; i++)
             {
                 var entry = incoming[i];
                 if (entry == null) continue;
                 uint idx = entry.expressionIndex;
-                if (idx >= (uint)ConstantOf.Length) continue;
-                int existing = ConstantOf[idx];
-                if (existing >= 0 && existing < merged.Count)
+                if (sealedData)
                 {
-                    merged[existing] = entry;
+                    if (idx >= (uint)ConstantOf.Length) continue;
+                    if (Operations[idx] != VFXExpressionOperation.Value || !ContainerMatchesType(entry, ExpressionTypes[idx])) continue;
+                    int existing = ConstantOf[idx];
+                    if (existing >= 0 && existing < merged.Count)
+                    {
+                        merged[existing] = entry;
+                    }
+                    else
+                    {
+                        ConstantOf[idx] = merged.Count;
+                        merged.Add(entry);
+                    }
                 }
                 else
                 {
-                    ConstantOf[idx] = merged.Count;
-                    merged.Add(entry);
+                    if (idx >= (uint)exprCount) continue;
+                    var desc = idx < (uint)Expressions.Length ? Expressions[idx] : ExpressionsPerSpawnEventAttribute[idx - Expressions.Length];
+                    if (desc.op != VFXExpressionOperation.Value || !ContainerMatchesType(entry, ExpressionType((int)idx))) continue;
+                    int found = -1;
+                    for (int k = 0; k < merged.Count; k++)
+                    {
+                        if (merged[k] != null && merged[k].expressionIndex == idx) { found = k; break; }
+                    }
+                    if (found >= 0) merged[found] = entry;
+                    else merged.Add(entry);
                 }
             }
             Values = merged.ToArray();

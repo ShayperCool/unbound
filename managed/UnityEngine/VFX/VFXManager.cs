@@ -22,8 +22,6 @@ namespace UnityEngine.VFX
             reflectionProbeUsage = UnityEngine.Rendering.ReflectionProbeUsage.Off;
         }
 
-        internal override bool RejectsScriptMaterialWrites => Compat.VfxResourceRestMeasured;
-
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver) => ReadRendererData(body, resolver);
 
         /// <summary>The draws of the effect's outputs, system by system.</summary>
@@ -194,12 +192,13 @@ namespace UnityEngine.VFX
                 return;
             }
             Object.ThrowIfNullArgument(asset, nameof(asset));
+            var materials = VFXRendererSetup.OutputMaterials(asset.m_Data);
             foreach (var o in ObjectRegistry.All(typeof(VisualEffect)))
             {
                 if (o is VisualEffect effect && !effect.IsPersistentAsset && effect.visualEffectAsset == asset
                     && effect.TryGetComponent<VFXRenderer>(out var renderer))
                 {
-                    VFXRendererSetup.Apply(renderer, asset);
+                    renderer.m_Materials = materials.Length == 0 ? Array.Empty<Material>() : (Material[])materials.Clone();
                 }
             }
         }
