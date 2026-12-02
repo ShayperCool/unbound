@@ -119,14 +119,24 @@ namespace UnityEngine.Tests
             Assert.Empty(m_Logs.Lines);
             const string v2 = "m_DefaultPresets:\n  - first:\n      m_NativeTypeID: 1006\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    second:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}\n      m_Filter: \n      m_Disabled: 0";
             const string v1 = "m_DefaultList:\n  - type:\n      m_NativeTypeID: 108\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    defaultPresets:\n    - m_Preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}";
+            const string v1Unrecognized = "m_DefaultList:\n  - type:\n      m_NativeTypeID: 108\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n    preset: {fileID: 2655988077585873504, guid: 0123456789abcdef0123456789abcdef, type: 2}";
 
-            // Measured release: v2 m_DefaultPresets are applied silently; legacy v1 m_DefaultList keeps its notice.
+            // Measured release: empty m_DefaultList, v2 m_DefaultPresets, and recognized v1 m_DefaultList
+            // (type + defaultPresets) are applied silently; unrecognized v1 entries keep their notice.
+            Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
+            UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings("m_DefaultList: []"))[0].Body);
+            Assert.Empty(m_Logs.Lines);
+
             Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
             UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(v2))[0].Body);
             Assert.Empty(m_Logs.Lines);
 
             Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
             UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(v1))[0].Body);
+            Assert.Empty(m_Logs.Lines);
+
+            Stubs.Forget(UnityEditor.Presets.PresetManager.DefaultPresetsNotice);
+            UnityEditor.Presets.PresetManager.Loaded(UnityYamlText.Parse(Settings(v1Unrecognized))[0].Body);
             Assert.Equal(new[] { "Warning: Unbound: PresetManager default presets are not applied to new imports or objects yet" }, m_Logs.Lines);
 
             // Unmeasured release: both v2 and v1 report loudly.

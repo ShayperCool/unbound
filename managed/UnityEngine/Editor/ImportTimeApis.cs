@@ -132,8 +132,10 @@ namespace UnityEditor
 namespace UnityEditor.Presets
 {
     /// <summary>The project's preset settings (ProjectSettings/PresetManager.asset): read as an
-    /// object when the project loads. On the measured release family v2 default presets are applied
-    /// to new imports and objects; legacy v1 and unmeasured release families report loudly.</summary>
+    /// object when the project loads. On the measured release family v2 <c>m_DefaultPresets</c> and
+    /// legacy v1 <c>m_DefaultList</c> (<c>type</c> + <c>defaultPresets</c>) default presets are
+    /// applied to new imports and objects; unrecognized v1 entries and unmeasured release families
+    /// report loudly.</summary>
     internal partial class PresetManager : UnityEditorInternal.ProjectSettingsBase
     {
         public PresetManager() { }
@@ -141,17 +143,30 @@ namespace UnityEditor.Presets
         internal const string DefaultPresetsNotice = "PresetManager default presets";
 
         /// <summary>The settings file was read: on the measured release family v2
-        /// <c>m_DefaultPresets</c> are applied to new imports and objects, while legacy v1
-        /// <c>m_DefaultList</c> (and any default presets on unmeasured release families) are not
-        /// applied and keep the notice.</summary>
+        /// <c>m_DefaultPresets</c> and legacy v1 <c>m_DefaultList</c> (<c>type</c> +
+        /// <c>defaultPresets</c>) are applied to new imports and objects without rewriting the
+        /// file on disk; unrecognized legacy v1 entries and any default presets on unmeasured
+        /// release families keep the notice.</summary>
         internal static void Loaded(Unbound.Runtime.YText body)
         {
-            bool hasV2 = Sets(body?.Get("m_DefaultPresets"));
-            bool hasV1 = Sets(body?.Get("m_DefaultList"));
-            if (!Unbound.Runtime.Compat.EditorTitlebarMeasured ? (hasV2 || hasV1) : (hasV1 && !hasV2))
+            var v2 = body?.Get("m_DefaultPresets");
+            var v1 = body?.Get("m_DefaultList");
+            bool hasV2 = HasEntries(v2);
+            bool hasV1 = HasEntries(v1);
+            if (!Unbound.Runtime.Compat.EditorTitlebarMeasured ? (hasV2 || hasV1) : (!hasV2 && hasV1 && HasUnrecognizedV1Entry(v1)))
                 Unbound.Runtime.Stubs.Ignored(DefaultPresetsNotice, "are not applied to new imports or objects yet");
         }
 
-        static bool Sets(Unbound.Runtime.YText list) => list != null && (list.Keys.Count > 0 || list.Items.Count > 0);
+        internal static bool HasEntries(Unbound.Runtime.YText list) => list != null && (list.Keys.Count > 0 || list.Items.Count > 0);
+
+        static bool HasUnrecognizedV1Entry(Unbound.Runtime.YText list)
+        {
+            if (list == null) return false;
+            if (list.Items.Count == 0 && list.Keys.Count > 0) return true;
+            for (int i = 0; i < list.Items.Count; i++)
+                if (list.Items[i]?.Get("defaultPresets") == null)
+                    return true;
+            return false;
+        }
     }
 }
