@@ -1028,3 +1028,12 @@ entries leave `debt.json` (`CodeEditor.CurrentCodeEditor`,
 expected value, and the two queued TextCore `instanceID` entries shift by -42
 (two per `ScriptableObject` across `HostView`'s 21 property rows: `-24284` ->
 `-24326` and `-24310` -> `-24352`). Every earlier reference row stays unchanged.
+
+The `SpriteAsset`, `SpriteCharacter`, and `SpriteGlyph` slice adds two inventory
+entries (`UnityEngine.TextCore.Text.SpriteCharacter` and
+`UnityEngine.TextCore.Text.SpriteGlyph`, both `class`) and 16 byte-identical
+rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All 16 new
+rows match Unbound directly, and the two queued `SpriteAsset` entries
+(`spriteCharacterTable` and `spriteCharacterLookupTable`) leave `debt.json`.
+Neither new type allocates a `ScriptableObject` or `UnityEngine.Object`, so no
+existing reference row or queued `instanceID` changes.

@@ -9229,6 +9229,18 @@
       "type": "UnityEngine.TextCore.Text.SpriteAsset"
     },
     {
+      "category": "class",
+      "module": "UnityEngine.TextCoreTextEngineModule",
+      "status": "candidate",
+      "type": "UnityEngine.TextCore.Text.SpriteCharacter"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.TextCoreTextEngineModule",
+      "status": "candidate",
+      "type": "UnityEngine.TextCore.Text.SpriteGlyph"
+    },
+    {
       "category": "scriptable",
       "module": "UnityEngine.TextCoreTextEngineModule",
       "status": "abstract",
