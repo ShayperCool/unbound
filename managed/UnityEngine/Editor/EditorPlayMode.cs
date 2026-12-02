@@ -353,11 +353,46 @@ namespace UnityEditor
     internal partial class SpriteUtilityWindow : EditorWindow
     {
         static Func<Object, bool> s_ShowSpriteEditor;
+        static Func<bool> s_ShowSpriteEditorNoArg;
+        static Action s_ApplySpriteEditorWindow;
+
+        [Obsolete("Use SpriteUtility.SetShowSpriteEditorWindowWithObject instead")]
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        internal static void SetShowSpriteEditorWindow(Func<bool> spriteEditorWindow)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.SpriteUtilityWindow.SetShowSpriteEditorWindow"); return; }
+            if (spriteEditorWindow != null)
+            {
+                s_ShowSpriteEditor = null;
+                s_ShowSpriteEditorNoArg = spriteEditorWindow;
+            }
+        }
+
         internal static void SetShowSpriteEditorWindowWithObject(Func<Object, bool> spriteEditorWindow)
         {
-            if (spriteEditorWindow != null) s_ShowSpriteEditor = spriteEditorWindow;
+            if (spriteEditorWindow != null)
+            {
+                s_ShowSpriteEditorNoArg = null;
+                s_ShowSpriteEditor = spriteEditorWindow;
+            }
         }
-        internal static bool ShowSpriteEditorWindow(Object obj = null) => s_ShowSpriteEditor?.Invoke(obj) ?? false;
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        internal static void SetApplySpriteEditorWindow(Action action)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.SpriteUtilityWindow.SetApplySpriteEditorWindow"); return; }
+            s_ApplySpriteEditorWindow = action;
+        }
+
+        internal static bool ShowSpriteEditorWindow(Object obj = null) =>
+            s_ShowSpriteEditor != null ? s_ShowSpriteEditor(obj) : (s_ShowSpriteEditorNoArg?.Invoke() ?? false);
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        internal static void ApplySpriteEditorWindow()
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.SpriteUtilityWindow.ApplySpriteEditorWindow"); return; }
+            s_ApplySpriteEditorWindow?.Invoke();
+        }
     }
 }
 namespace UnityEditor.SceneManagement

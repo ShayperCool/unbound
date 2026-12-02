@@ -280,6 +280,38 @@ namespace UnityEditor
             material.SetMatrix("unity_GUIClipTextureMatrix", Matrix4x4.zero);
             return s_PreviewMaterials[index] = material;
         }
+
+        internal static Material s_GUITextureBlit2SRGBMaterial;
+
+        /// <summary>Blit material converting linear render-texture samples to sRGB when the active
+        /// colour space is Linear (Unity 6000.0.71f1, tests/projects/spriteeditorutils egu.blit2srgb.*).</summary>
+        internal static Material GUITextureBlit2SRGBMaterial
+        {
+            [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+            get
+            {
+                if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.EditorGUIUtility.GUITextureBlit2SRGBMaterial"); return default; }
+                if (!s_GUITextureBlit2SRGBMaterial)
+                {
+                    var shader = BuiltinShaders.Internal("Hidden/GUITextureBlit2SRGB");
+                    using (ObjectRegistry.AsAssets())
+                        s_GUITextureBlit2SRGBMaterial = new Material(shader);
+                    s_GUITextureBlit2SRGBMaterial.hideFlags |= HideFlags.DontSaveInEditor;
+                    RegisterResourceForCleanupOnDomainReload(s_GUITextureBlit2SRGBMaterial);
+                }
+                s_GUITextureBlit2SRGBMaterial.SetFloat("_ManualTex2SRGB", QualitySettings.activeColorSpace == ColorSpace.Linear ? 1.0f : 0.0f);
+                return s_GUITextureBlit2SRGBMaterial;
+            }
+        }
+
+        /// <summary>Activates a render texture without resetting the current raw viewport rect
+        /// (Unity 6000.0.71f1, tests/projects/spriteeditorutils).</summary>
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        internal static void SetRenderTextureNoViewport(RenderTexture rt)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.EditorGUIUtility.SetRenderTextureNoViewport"); return; }
+            RenderTexture.active = rt;
+        }
     }
 
     internal enum TextureUsageMode
@@ -314,6 +346,98 @@ namespace UnityEditor
 
         public static bool IsNormalMapUsageMode(TextureUsageMode usageMode) =>
             usageMode == TextureUsageMode.NormalmapDXT5nm || usageMode == TextureUsageMode.NormalmapPlain || usageMode == TextureUsageMode.NormalmapASTCnm;
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static bool IsRGBMUsageMode(TextureUsageMode usageMode)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.IsRGBMUsageMode"); return default; }
+            return usageMode == TextureUsageMode.BakedLightmapRGBM
+                || usageMode == TextureUsageMode.RGBMEncoded
+                || usageMode == TextureUsageMode.RealtimeLightmapRGBM;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static bool IsDoubleLDRUsageMode(TextureUsageMode usageMode)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.IsDoubleLDRUsageMode"); return default; }
+            return usageMode == TextureUsageMode.BakedLightmapDoubleLDR
+                || usageMode == TextureUsageMode.DoubleLDR;
+        }
+
+        /// <summary>A texture's mipmap count (Unity 6000.0.71f1, tests/projects/spriteeditorutils tu.mipCount.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static int GetMipmapCount(Texture t)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.GetMipmapCount"); return default; }
+            if (t == null) throw new ArgumentNullException(nameof(t));
+            return t.mipmapCount;
+        }
+
+        /// <summary>Whether a texture has more than one mip level (Unity 6000.0.71f1, tests/projects/spriteeditorutils tu.hasMip.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static bool HasMipMap(Texture t)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.HasMipMap"); return default; }
+            if (t == null) throw new ArgumentNullException(nameof(t));
+            return t is RenderTexture rt ? rt.useMipMap : t.mipmapCount > 1;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static int GetGPUWidth(Texture t)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.GetGPUWidth"); return default; }
+            if (t == null) throw new ArgumentNullException(nameof(t));
+            return t.width;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static int GetGPUHeight(Texture t)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.GetGPUHeight"); return default; }
+            if (t == null) throw new ArgumentNullException(nameof(t));
+            return t.height;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static bool IsNonPowerOfTwo(Texture2D t)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.IsNonPowerOfTwo"); return default; }
+            if (t == null) throw new ArgumentNullException(nameof(t));
+            return !Mathf.IsPowerOfTwo(t.width) || !Mathf.IsPowerOfTwo(t.height);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static int GetDefaultCompressionQuality()
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.GetDefaultCompressionQuality"); return default; }
+            return 50;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static bool GetLinearSampled(Texture t)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.GetLinearSampled"); return default; }
+            if (t == null) throw new ArgumentNullException(nameof(t));
+            return !t.isDataSRGB;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static Vector4 GetTexelSizeVector(Texture t)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.GetTexelSizeVector"); return default; }
+            if (t == null) throw new ArgumentNullException(nameof(t));
+            return new Vector4(t.width > 0 ? 1f / t.width : 0f, t.height > 0 ? 1f / t.height : 0f, t.width, t.height);
+        }
+
+        /// <summary>A texture's CPU/storage mip-chain byte size (0 for RenderTexture; matches Unity
+        /// 6000.0.71f1, tests/projects/spriteeditorutils tu.storageMem.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+        public static long GetStorageMemorySizeLong(Texture t)
+        {
+            if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.TextureUtil.GetStorageMemorySizeLong"); return default; }
+            if (t == null) throw new ArgumentNullException(nameof(t));
+            return MemorySizes.StorageSize(t);
+        }
 
         /// <summary>A texture's format: its own for the texture classes that have one, else the
         /// format of its graphics format.</summary>

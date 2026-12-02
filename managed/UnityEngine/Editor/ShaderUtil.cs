@@ -63,6 +63,29 @@ namespace UnityEditor
         [Unbound.EditorFaithful("true on the measured Linux GPU Editor (tests/projects/graphicscore su.npot.val); follows SystemInfo.npotSupport")]
         internal static bool hardwareSupportsFullNPOT => SystemInfo.npotSupport == NPOTSupport.Full;
 
+        /// <summary>The raw graphics viewport rectangle tracked across immediate draws and render target
+        /// saves (Unity 6000.0.71f1, tests/projects/spriteeditorutils).</summary>
+        internal static Rect rawViewportRect
+        {
+            [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+            get
+            {
+                if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.ShaderUtil.rawViewportRect"); return default; }
+                return Immediate.RawViewport;
+            }
+            [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
+            set
+            {
+                if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.ShaderUtil.rawViewportRect"); return; }
+                Immediate.RawViewport = value;
+                if (Native.IsReady && value.width > 0f && value.height > 0f)
+                {
+                    Immediate.EnsureActiveTarget();
+                    GfxStream.Viewport(value);
+                }
+            }
+        }
+
         static bool s_AllowAsyncCompilation;
 
         /// <summary>Whether the Editor compiles shaders asynchronously (matches default false and

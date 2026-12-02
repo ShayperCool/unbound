@@ -180,6 +180,20 @@ namespace Unbound.Runtime
             Chain(w, h, d, volume, mips, format, gpu: false, faces)
             + (hasGpu ? Chain(w, h, d, volume, mips, format, gpu: true, faces, decompressedBytesPerPixel) : 0);
 
+        /// <summary>A texture's CPU/storage mip-chain byte size (without GPU copy or object header):
+        /// 0 for RenderTexture (matches Unity 6000.0.71f1 <c>TextureUtil.GetStorageMemorySizeLong</c>,
+        /// tests/projects/spriteeditorutils tu.storageMem.*).</summary>
+        internal static long StorageSize(Texture texture) => texture switch
+        {
+            Texture2D t => Chain(t.width, t.height, 1, false, t.mipmapCount, t.format, gpu: false, faces: 1),
+            Texture2DArray t => Chain(t.width, t.height, t.depth, false, t.mipmapCount, t.format, gpu: false, faces: 1),
+            Texture3D t => Chain(t.width, t.height, t.depth, true, t.mipmapCount, t.format, gpu: false, faces: 1),
+            Cubemap t => Chain(t.width, t.height, 1, false, t.mipmapCount, t.format, gpu: false, faces: 6),
+            CubemapArray t => Chain(t.width, t.height, t.cubemapCount, false, t.mipmapCount, t.format, gpu: false, faces: 6),
+            RenderTexture => 0,
+            _ => 0,
+        };
+
         /// <summary>A texture's mip chain in <paramref name="format"/>; the GPU copy of a format the
         /// device does not sample uses the caller's decompressed texel size.</summary>
         static long Chain(int w, int h, int d, bool volume, int mips, TextureFormat format, bool gpu, int faces,

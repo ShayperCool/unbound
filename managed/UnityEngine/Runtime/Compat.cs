@@ -1761,6 +1761,16 @@ namespace Unbound.Runtime
         /// <c>Stubs.NotImplemented</c> on the new members.</summary>
         internal const string SceneViewHelpersFamily = "6000.0";
         internal static bool SceneViewHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
+        /// <summary><c>UnityEditorInternal.InternalSpriteUtility</c>, <c>UnityEditor.PreviewHelpers</c>,
+        /// <c>UnityEditor.SpriteUtilityWindow</c> apply/show callbacks, <c>UnityEditor.TextureUtil</c>
+        /// mip/GPU/texel/storage/usage helpers, <c>UnityEditor.SavedRenderTargetState</c>,
+        /// <c>EditorGUIUtility.GUITextureBlit2SRGBMaterial</c>/<c>SetRenderTextureNoViewport</c>,
+        /// <c>ShaderUtil.rawViewportRect</c>, <c>UnityEditor.SpriteUtility</c>, and
+        /// <c>UnityEditor.SpriteInspector</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/spriteeditorutils</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string EditorSpriteUtilsFamily = "6000.0";
+        internal static bool EditorSpriteUtilsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
