@@ -72,3 +72,13 @@ activation and damping, live `matchAnchors` re-enabling on displaced prismatic a
 links, public `Physics.ContactEvent` exit reporting when a touching articulation link is
 disabled, and the exact nonconvex `MeshCollider` error diagnostics under an `ArticulationBody`
 and after re-enabling under a dynamic `Rigidbody`.
+
+The `articulation-drives` profile (45 values from two byte-identical Linux Unity 6000.0.71f1
+batch Editor captures) measures default `xDrive`/`yDrive`/`zDrive` (`forceLimit = float.MaxValue`)
+and `maxJointVelocity` (`0` on root, `100` on child), non-finite property rejection and
+`lowerLimit <= upperLimit` clamping, revolute limits stopping a gravity swing, Force drives
+(uncapped vs low `forceLimit`, requiring `eDRIVE_LIMITS_ARE_FORCES`), mass-independent Acceleration
+drives, Target and Velocity drives with live `SetDrive*` updates, `maxJointVelocity` clamping on
+Force drives, prismatic X/Y/Z drives and velocity direction, 3-DOF spherical drives/limits,
+multi-link per-link `jointPosition`/`jointVelocity`/`jointAcceleration`/`jointForce` read/write
+isolation, and `ArticulationReducedSpace` bounds exceptions.

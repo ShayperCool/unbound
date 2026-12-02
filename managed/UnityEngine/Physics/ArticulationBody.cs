@@ -33,7 +33,6 @@ namespace UnityEngine
             Motions = FreeAxes,
         };
         bool m_MatchAnchors = true;
-        uint m_DrivenAxes;
         bool m_UnsupportedBodySettings;
         bool m_Immovable;
         int m_SolverIterations = Physics.defaultSolverIterations;
@@ -222,6 +221,7 @@ namespace UnityEngine
                 if (m_MatchAnchors) MatchParentAnchors(ref def, parent);
                 ScaleJointOffsets(ref def, parent);
             }
+            PopulateLinkDrives(ref def);
             return def;
         }
 
@@ -275,6 +275,7 @@ namespace UnityEngine
             // A new link starts with the current definition. Pending updates were for its predecessor.
             m_Link = link;
             m_JointFramesDirty = false;
+            m_DrivesDirty = false;
             m_SimulationSettingsDirty = false;
         }
 
@@ -282,7 +283,9 @@ namespace UnityEngine
         {
             m_SimulationSettingsDirty = false;
             bool updateFrames = m_JointFramesDirty;
+            bool updateDrives = m_DrivesDirty;
             m_JointFramesDirty = false;
+            m_DrivesDirty = false;
             if (m_Link == 0) return;
             B3.ua3_articulation_link_settings(m_Link, linearDamping, angularDamping, jointFriction, m_Settings.UseGravity,
                 m_ParentBody == null ? m_SolverIterations : 0, m_SolverVelocityIterations, immovable ? 1 : 0);
@@ -293,6 +296,7 @@ namespace UnityEngine
                 B3.ua3_articulation_joint_frames(m_Link, frames.ParentAnchorPosition, frames.ParentAnchorRotation,
                     frames.ChildAnchorPosition, frames.ChildAnchorRotation);
             }
+            if (updateDrives && m_ParentBody != null) ApplyDriveSettings();
         }
 
         internal void Changed()
@@ -324,16 +328,8 @@ namespace UnityEngine
         internal override void OnEngineDisable() => PhysicsWorld.Remove(this);
         internal override void OnEngineDestroy() => PhysicsWorld.Remove(this);
 
-        internal string UnsupportedSettings
-        {
-            get
-            {
-                if (m_UnsupportedBodySettings) return "custom mass properties, layer overrides or collision detection";
-                if (m_ParentBody == null) return null;
-                uint active = ActiveAxes();
-                return (active & ~FreeAxes) != 0 || (active & m_DrivenAxes) != 0 ? "active joint drives or limits" : null;
-            }
-        }
+        internal string UnsupportedSettings =>
+            m_UnsupportedBodySettings ? "custom mass properties, layer overrides or collision detection" : null;
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -357,18 +353,13 @@ namespace UnityEngine
             StoreMotion(3, (ArticulationDofLock)body.Int("m_LinearX", (int)ArticulationDofLock.FreeMotion));
             StoreMotion(4, (ArticulationDofLock)body.Int("m_LinearY", (int)ArticulationDofLock.FreeMotion));
             StoreMotion(5, (ArticulationDofLock)body.Int("m_LinearZ", (int)ArticulationDofLock.FreeMotion));
-            m_DrivenAxes = DriveAxes(body.Get("m_XDrive"), 0, 3) |
-                DriveAxes(body.Get("m_YDrive"), 1, 4) | DriveAxes(body.Get("m_ZDrive"), 2, 5);
+            ReadSerializedDrives(body);
             m_UnsupportedBodySettings = !body.Bool("m_ImplicitCom", true) || !body.Bool("m_ImplicitTensor", true) ||
                 Collider.ReadMask(body, "m_IncludeLayers", 0) != 0 || Collider.ReadMask(body, "m_ExcludeLayers", 0) != 0 ||
                 body.Int("m_CollisionDetectionMode") != 0;
 
             Quaternion ReadAnchorRotation(string key) =>
                 body.Get(key) == null ? s_DefaultAnchorRotation : body.Quaternion(key).normalized;
-
-            static uint DriveAxes(YNode drive, int rotation, int translation) =>
-                drive != null && (drive.Float("stiffness") != 0 || drive.Float("damping") != 0 || drive.Int("driveType") != 0)
-                    ? (3u << (rotation * 2)) | (3u << (translation * 2)) : 0;
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)
@@ -377,7 +368,7 @@ namespace UnityEngine
             var original = (ArticulationBody)source;
             m_Settings = original.m_Settings;
             m_MatchAnchors = original.m_MatchAnchors;
-            m_DrivenAxes = original.m_DrivenAxes;
+            CopyDrivesFrom(original);
             m_UnsupportedBodySettings = original.m_UnsupportedBodySettings;
             m_Immovable = original.m_Immovable;
             m_SolverIterations = original.m_SolverIterations;
