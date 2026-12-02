@@ -23,6 +23,59 @@ namespace UnityEngine.TerrainUtils
     /// <summary>Utility functions of the terrain tools.</summary>
     public static partial class TerrainUtility
     {
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorTerrainToolsStaticFamily)]
+        internal static bool ValidTerrainsExist()
+        {
+            if (!Unbound.Runtime.Compat.EditorTerrainToolsStaticMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainUtils.TerrainUtility.ValidTerrainsExist");
+                return default;
+            }
+            return Terrain.activeTerrains != null && Terrain.activeTerrains.Length > 0;
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorTerrainToolsStaticFamily)]
+        internal static void ClearConnectivity()
+        {
+            if (!Unbound.Runtime.Compat.EditorTerrainToolsStaticMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainUtils.TerrainUtility.ClearConnectivity");
+                return;
+            }
+            foreach (Terrain terrain in Terrain.activeTerrains)
+            {
+                if (terrain.allowAutoConnect)
+                    terrain.SetNeighbors(null, null, null, null);
+            }
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorTerrainToolsStaticFamily)]
+        internal static Dictionary<int, TerrainMap> CollectTerrains(bool onlyAutoConnectedTerrains = true)
+        {
+            if (!Unbound.Runtime.Compat.EditorTerrainToolsStaticMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainUtils.TerrainUtility.CollectTerrains");
+                return new Dictionary<int, TerrainMap>();
+            }
+            if (!ValidTerrainsExist())
+                return null;
+
+            var groups = new Dictionary<int, TerrainMap>();
+            foreach (Terrain t in Terrain.activeTerrains)
+            {
+                if (onlyAutoConnectedTerrains && !t.allowAutoConnect)
+                    continue;
+
+                if (!groups.ContainsKey(t.groupingID))
+                {
+                    TerrainMap map = TerrainMap.CreateFromPlacement(t, x => (x.groupingID == t.groupingID) && !(onlyAutoConnectedTerrains && !x.allowAutoConnect));
+                    if (map != null)
+                        groups.Add(t.groupingID, map);
+                }
+            }
+            return groups.Count != 0 ? groups : null;
+        }
+
         /// <summary>
         /// Connects neighbouring terrains now, with the auto-connect pass of <see cref="Terrain"/>:
         /// each grouping ID's placement map of the terrains that allow auto-connect gives every

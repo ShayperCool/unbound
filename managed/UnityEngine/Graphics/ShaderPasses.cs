@@ -287,6 +287,32 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Whether a pass of the active SubShader declares a vertex <c>TANGENT</c> input
+        /// channel, for <paramref name="api"/> (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/terraintoolsstatic su.hasTan.*).</summary>
+        internal bool HasTangentChannelPass(string api)
+        {
+            var decl = Unbound.Runtime.ShaderDeclarations.Of(this);
+            if (!decl.SubShadersKnown)
+            {
+                if (m_SourceTangentChannel.HasValue) return m_SourceTangentChannel.Value;
+                Unbound.Runtime.Stubs.Ignored(api + " of a shader Unbound cannot read", "answers false (its SubShaders are not known)");
+                return false;
+            }
+            var active = ActiveSubShader(api, "answers false");
+            if (active == null) return false;
+            bool unknown = false;
+            foreach (var code in active.SourceCodes)
+            {
+                if (code == null) { unknown = true; continue; }
+                if (Unbound.Runtime.ShaderLab.HasTangentChannel(code)) return true;
+            }
+            if (unknown)
+                Unbound.Runtime.Stubs.Ignored(api + " of a shader whose pass sources are not all read",
+                    "answers false for passes without source code (serialized built-in shaders, UsePass, surface passes)");
+            return false;
+        }
+
         /// <summary>
         /// The SubShader Shader.passCount, Shader.renderQueue and Material.GetTag without
         /// fallbacks answer from: the first of its own then its Fallback chain's SubShaders that

@@ -41,6 +41,21 @@ namespace UnityEditor
             return s.HasInstancingPass("ShaderUtil.HasInstancing");
         }
 
+        /// <summary>Whether a pass of the shader's active SubShader requires the mesh tangent
+        /// vertex channel; no shader: ArgumentNullException (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/terraintoolsstatic su.hasTan.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
+        internal static bool HasTangentChannel(Shader s)
+        {
+            if (!Compat.EditorTerrainToolsStaticMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ShaderUtil.HasTangentChannel");
+                return default;
+            }
+            if (s == null) throw new ArgumentNullException(nameof(s));
+            return s.HasTangentChannelPass("ShaderUtil.HasTangentChannel");
+        }
+
         /// <summary>True, as the Unity 6000.0.71f1 Editor answers on the measured GPU (tests/projects/smallstubs).</summary>
         [Unbound.EditorFaithful("true on the measured Linux GPU Editor (tests/projects/smallstubs shader.hardwareSupportsRectRenderTexture); the macOS Metal Editor's answer is unmeasured")]
         public static bool hardwareSupportsRectRenderTexture => true;
@@ -226,6 +241,7 @@ namespace UnityEditor
             shader.m_Fallback = ShaderLab.Fallback(source);
             shader.m_FallbackParsed = true;
             shader.m_SourceInstancing = ShaderLab.HasInstancing(source);
+            shader.m_SourceTangentChannel = ShaderLab.HasTangentChannel(source);
             shader.PropertiesChanged();
             Shader.Register(shader);
         }

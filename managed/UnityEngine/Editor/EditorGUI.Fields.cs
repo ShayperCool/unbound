@@ -1498,6 +1498,28 @@ namespace UnityEditor
         public static float Slider(GUIContent label, float value, float leftValue, float rightValue, params GUILayoutOption[] options) =>
             EditorGUI.Slider(GetSliderRect(true, options), label, value, leftValue, rightValue);
 
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorTerrainToolsStaticFamily)]
+        internal static float PowerSlider(string label, float value, float leftValue, float rightValue, float power, params GUILayoutOption[] options)
+        {
+            if (!Unbound.Runtime.Compat.EditorTerrainToolsStaticMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.PowerSlider");
+                return default;
+            }
+            return PowerSlider(EditorGUIUtility.TempContent(label), value, leftValue, rightValue, power, options);
+        }
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.EditorTerrainToolsStaticFamily)]
+        internal static float PowerSlider(GUIContent label, float value, float leftValue, float rightValue, float power, params GUILayoutOption[] options)
+        {
+            if (!Unbound.Runtime.Compat.EditorTerrainToolsStaticMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.PowerSlider");
+                return default;
+            }
+            return EditorGUI.PowerSlider(GetSliderRect(true, options), label, value, leftValue, rightValue, power);
+        }
+
         public static int IntSlider(int value, int leftValue, int rightValue, params GUILayoutOption[] options) =>
             EditorGUI.IntSlider(GetSliderRect(false, options), value, leftValue, rightValue);
         public static int IntSlider(string label, int value, int leftValue, int rightValue, params GUILayoutOption[] options) =>

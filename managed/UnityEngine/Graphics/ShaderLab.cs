@@ -270,9 +270,18 @@ namespace Unbound.Runtime
         static readonly Regex s_FallbackDecl = new Regex(@"\bFallback\s+""[^""]+""", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex s_RenderPipelineTag = new Regex(@"""RenderPipeline""\s*=", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex s_LodDecl = new Regex(@"\bLOD\s+\d+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_TangentSemantic = new Regex(@":\s*TANGENT\b|\bappdata_(?:tan|full)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         static string BlankComments(string source) =>
             s_SourceTrivia.Replace(source, m => m.Value[0] == '"' ? m.Value : s_NonNewline.Replace(m.Value, " "));
+
+        /// <summary>Whether shader program source declares a vertex <c>TANGENT</c> semantic or
+        /// standard tangent vertex input struct (<c>appdata_tan</c>/<c>appdata_full</c>).</summary>
+        internal static bool HasTangentChannel(string source)
+        {
+            if (string.IsNullOrEmpty(source)) return false;
+            return s_TangentSemantic.IsMatch(BlankComments(source));
+        }
 
         /// <summary>Whether simple single-SubShader in-memory ShaderLab source declares GPU instancing
         /// (<c>#pragma multi_compile_instancing</c> or <c>#pragma surface ...</c> without <c>noinstancing</c>).
