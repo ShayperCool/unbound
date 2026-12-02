@@ -86,6 +86,7 @@ namespace physx
 			eLINKVELOCITY		= (1 << 4),		//!< The link velocities this frame.
 			eLINKACCELERATION	= (1 << 5),		//!< The link accelerations this frame.
 			eROOT				= (1 << 6),		//!< Root link transform, velocity and acceleration. Note, when the application call applyCache with eROOT flag, it won't apply root link's acceleration to the simulation
+			eDRIVEFORCE			= (1 << 7),		//!< The joint drive forces applied by the solver this frame.
 			eALL				= (eVELOCITY | eACCELERATION | ePOSITION| eLINKVELOCITY | eLINKACCELERATION | eROOT )
 		};
 		PxArticulationCache() :
@@ -96,6 +97,7 @@ namespace physx
 			jointAcceleration	(NULL),
 			jointPosition		(NULL),
 			jointForce			(NULL),
+			jointDriveForce		(NULL),
 			rootLinkData		(NULL),
 			coefficientMatrix	(NULL),
 			lambda				(NULL),
@@ -111,6 +113,7 @@ namespace physx
 		PxReal*						jointAcceleration;		// N = getDofs()
 		PxReal*						jointPosition;			// N = getDofs()
 		PxReal*						jointForce;				// N = getDofs()
+		PxReal*						jointDriveForce;		// N = getDofs()
 		PxSpatialVelocity*			linkVelocity;			// N = getNbLinks()
 		PxSpatialVelocity*			linkAcceleration;		// N = getNbLinks()
 		PxArticulationRootLinkData*	rootLinkData;			// root link Data
