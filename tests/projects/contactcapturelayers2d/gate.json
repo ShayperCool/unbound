@@ -1,0 +1,12 @@
+{
+  "commands": [
+    "python3 tests/projects/contactcapturelayers2d/run.py gate"
+  ],
+  "summary": "contactcapturelayers2d: .*",
+  "engine_paths": [
+    "managed/UnityEngine/Physics2D/Physics2DWorld.cs",
+    "managed/UnityEngine/Physics2D/Collider2D.cs",
+    "managed/UnityEngine/Physics2D/Physics2D.cs",
+    "managed/UnityEngine/Physics2D/Box2D/Dynamics/Contacts/Contact.cs"
+  ]
+}
