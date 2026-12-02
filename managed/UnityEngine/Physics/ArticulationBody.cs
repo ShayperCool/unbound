@@ -86,7 +86,7 @@ namespace UnityEngine
                 m_Settings.Mass = next;
                 m_MassScalarDirty = true;
                 if (m_ImplicitTensor) m_MassDirty = true;
-                if (m_Space is { } space) space.ArticulationMassDirty = true;
+                PhysicsWorld.MarkArticulationMassDirty(this);
             }
         }
         public float linearDamping { get => m_Settings.LinearDamping; set => SetDamping(ref m_Settings.LinearDamping, value); }

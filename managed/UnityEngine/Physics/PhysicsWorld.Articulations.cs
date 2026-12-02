@@ -11,7 +11,7 @@ namespace Unbound.Runtime
             internal readonly List<ArticulationBody> Members;
             internal ulong Handle;
             internal ulong[] Links;
-            internal bool Remove, HasStepped, SettingsDirty;
+            internal bool Remove, HasStepped, SettingsDirty, MassDirty;
 
             internal ArticulationTree(List<ArticulationBody> members) => Members = members;
         }
@@ -260,6 +260,7 @@ namespace Unbound.Runtime
                 var tree = new ArticulationTree(pair.Value);
                 BuildArticulation(tree);
                 trees.Add(root, tree);
+                tree.MassDirty = true;
                 s_Space.ArticulationMassDirty = true;
             }
             s_Space.ArticulationTrees = trees;
@@ -322,10 +323,17 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static void MarkArticulationMassDirty(ArticulationBody body)
+        {
+            if (body.m_Tree != null) body.m_Tree.MassDirty = true;
+            if (body.m_Space is { } space) space.ArticulationMassDirty = true;
+        }
+
         static void UpdateArticulationMass()
         {
             if (!s_Space.ArticulationMassDirty) return;
             s_Space.ArticulationMassDirty = false;
+            foreach (var tree in s_Space.ArticulationTrees.Values) tree.MassDirty = false;
             foreach (var body in s_Space.Articulations)
                 body.FlushMassIfDirty();
         }
@@ -350,8 +358,9 @@ namespace Unbound.Runtime
                 FlushSpace(space);
             }
             if (body.m_Link == 0) return;
-            if (body.m_Tree is { } massTree && space.ArticulationMassDirty)
+            if (body.m_Tree is { MassDirty: true } massTree)
             {
+                massTree.MassDirty = false;
                 foreach (var member in massTree.Members)
                     member.FlushMassIfDirty();
             }
