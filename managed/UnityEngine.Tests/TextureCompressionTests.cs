@@ -564,5 +564,40 @@ namespace UnityEngine.Tests
             Assert.Throws<UnityException>(() => texture.GetPixelData<byte>(0));
             Object.DestroyImmediate(texture);
         }
+
+        [Fact]
+        public void ImportedArgb32PreservesStorageOnMeasuredReleaseAndFallsBackWhenUnmeasured()
+        {
+            var info = new ImportedTextureInfo
+            {
+                Width = 2,
+                Height = 1,
+                MipCount = 1,
+                Format = 0,
+                TextureFormat = (int)TextureFormat.ARGB32,
+                Readable = 1,
+                Srgb = 1,
+            };
+            using (TestRelease.Pin("6000.0.71f1"))
+            {
+                Assert.Equal(TextureFormat.ARGB32, PixelFormats.ImportedFormat(info));
+                Assert.Equal((UnityEngine.Experimental.Rendering.GraphicsFormat)88,
+                    UnityEngine.Experimental.Rendering.GraphicsFormatUtility.Texture2DGraphicsFormat(TextureFormat.ARGB32, false));
+                Assert.Equal((UnityEngine.Experimental.Rendering.GraphicsFormat)87,
+                    UnityEngine.Experimental.Rendering.GraphicsFormatUtility.Texture2DGraphicsFormat(TextureFormat.ARGB32, true));
+
+                var texture = new Texture2D(2, 1, TextureFormat.ARGB32, false) { hideFlags = HideFlags.HideAndDontSave };
+                try
+                {
+                    texture.SetPixels32(new[] { new Color32(200, 199, 216, 8), new Color32(10, 20, 30, 40) });
+                    Assert.Equal(new byte[] { 8, 200, 199, 216, 40, 10, 20, 30 }, texture.GetRawTextureData());
+                }
+                finally { Object.DestroyImmediate(texture); }
+            }
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                Assert.Equal(TextureFormat.RGBA32, PixelFormats.ImportedFormat(info));
+            }
+        }
     }
 }

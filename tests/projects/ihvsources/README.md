@@ -20,8 +20,7 @@ down to the Editor's bottom-up rows (a level of one block's height left as it is
 rows reversed within the block); BC7, KTX and ASTC data is kept as in the file; 32-bit BGRA texels
 become ARGB32.
 
-`residuals.json` names the open differences: a BC6H DDS's raw data (the Editor's is a fill) and the
-uncompressed DDS's ARGB32 storage.
+`residuals.json` names the open difference: a BC6H DDS's raw data (the Editor's is a fill).
 
 Record and gate:
 
