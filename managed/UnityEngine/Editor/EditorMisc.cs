@@ -479,6 +479,18 @@ namespace UnityEditor
         public static int GetExecutionOrder(MonoScript script)
         {
             if (script == null) throw new ArgumentNullException(nameof(script));
+            if (Compat.MonoShaderImportersMeasured)
+            {
+                ResolveScriptLocation(script, out var guid, out var path);
+                if (!string.IsNullOrEmpty(guid) && GameDomain.TryGetExecutionOrder(guid, out var byGuid))
+                    return byGuid;
+                var cls = script.GetClass();
+                if (cls != null && ScriptMessages.ExecutionOrders.TryGetValue(cls, out var classOrder))
+                    return classOrder;
+                if (!string.IsNullOrEmpty(path) && AssetImporter.GetAtPath(path) is MonoImporter importer)
+                    return importer.m_ExecutionOrder;
+                return 0;
+            }
             var type = script.GetClass();
             return type != null && ScriptMessages.ExecutionOrders.TryGetValue(type, out var order) ? order : 0;
         }

@@ -759,6 +759,12 @@ namespace Unbound.Runtime
         internal const string AssetDbHelpersFamily = "6000.0";
         internal static bool AssetDbHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>MonoImporter (SetExecutionOrder, default references, icon) and ShaderImporter
+        /// (GetShader, default/non-modifiable textures) measured on Unity 6000.0.71f1 by
+        /// tests/projects/monoshaderimporters.</summary>
+        internal const string MonoShaderImportersFamily = "6000.0";
+        internal static bool MonoShaderImportersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>Play-mode edits to TagManager are discarded on returning to Edit mode.
         /// Measured with tag additions and layer edits on Unity 6000.0.71f1.</summary>
         internal static bool TagManagerPlayStateMeasured => Family == ReleaseFamily.Unity6000_0;

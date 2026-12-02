@@ -13348,16 +13348,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public global::UnityEditor.IFileOpenInfo TryGetCecilFileOpenInfo(global::System.Type type, global::System.Reflection.MethodInfo methodInfo) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoCecilHelper.TryGetCecilFileOpenInfo"); return default; }
         [global::Unbound.Stub] public MonoCecilHelper() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoCecilHelper.ctor"); }
     }
-    unsafe partial class MonoImporter
-    {
-        [global::Unbound.Stub] public void SetDefaultReferences(string[] name, global::UnityEngine.Object[] target) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoImporter.SetDefaultReferences"); }
-        [global::Unbound.Stub] internal static void GetDefaultReferencesInternal(global::UnityEditor.MonoScript script, global::System.Collections.Generic.List<string> names, global::System.Collections.Generic.List<global::UnityEngine.Object> targets) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoImporter.GetDefaultReferencesInternal"); }
-        [global::Unbound.Stub] public static void SetExecutionOrder(global::UnityEditor.MonoScript script, int order) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoImporter.SetExecutionOrder"); }
-        [global::Unbound.Stub] public global::UnityEngine.Object GetDefaultReference(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoImporter.GetDefaultReference"); return default; }
-        [global::Unbound.Stub] internal global::UnityEngine.Object GetDefaultReference(string name, out int instanceId) { instanceId = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoImporter.GetDefaultReference"); return default; }
-        [global::Unbound.Stub] public void SetIcon(global::UnityEngine.Texture2D icon) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoImporter.SetIcon"); }
-        [global::Unbound.Stub] public global::UnityEngine.Texture2D GetIcon() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MonoImporter.GetIcon"); return default; }
-    }
     [global::Unbound.Stub]
     internal unsafe sealed partial class MonoManager : global::UnityEditorInternal.ProjectSettingsBase
     {
@@ -19635,11 +19625,6 @@ namespace UnityEditor
     }
     unsafe partial class ShaderImporter
     {
-        [global::Unbound.Stub] public global::UnityEngine.Shader GetShader() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderImporter.GetShader"); return default; }
-        [global::Unbound.Stub] public void SetDefaultTextures(string[] name, global::UnityEngine.Texture[] textures) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderImporter.SetDefaultTextures"); }
-        [global::Unbound.Stub] public global::UnityEngine.Texture GetDefaultTexture(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderImporter.GetDefaultTexture"); return default; }
-        [global::Unbound.Stub] public void SetNonModifiableTextures(string[] name, global::UnityEngine.Texture[] textures) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderImporter.SetNonModifiableTextures"); }
-        [global::Unbound.Stub] public global::UnityEngine.Texture GetNonModifiableTexture(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderImporter.GetNonModifiableTexture"); return default; }
         public global::UnityEditor.PreprocessorOverride preprocessorOverride { [global::Unbound.Stub] get { if (global::Unbound.Runtime.Compat.RemovedEditorSettingsMeasured) return (global::UnityEditor.PreprocessorOverride)0; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderImporter.preprocessorOverride"); return default; } [global::Unbound.Stub] set { if (global::Unbound.Runtime.Compat.RemovedEditorSettingsMeasured) return; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderImporter.preprocessorOverride"); } }
     }
     [global::Unbound.Stub]
