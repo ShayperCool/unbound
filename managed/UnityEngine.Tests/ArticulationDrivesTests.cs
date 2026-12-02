@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -81,7 +82,7 @@ namespace UnityEngine.Tests
             }
             finally { logger.logHandler = prev; }
 
-            Assert.Equal(7, capture.Entries.Count);
+            Assert.Equal(6, capture.Entries.Count);
             Assert.Equal(LogType.Error, capture.Entries[0].Type);
             Assert.Equal("The supplied joint drive has non-finite values. The drive was not set.", capture.Entries[0].Message);
             for (int i = 1; i < capture.Entries.Count; i++)
@@ -91,11 +92,29 @@ namespace UnityEngine.Tests
             }
             Assert.Equal(30f, body.xDrive.stiffness);
             Assert.Equal(10f, body.xDrive.target);
+            Assert.Equal(0f, body.zDrive.lowerLimit);
+            Assert.Equal(0f, body.zDrive.upperLimit);
 
-            // SetDriveLimits ignores deltas smaller than 1e-6 (matches Unity 6000.0.71f1)
+            // All SetDrive* mutators ignore absolute deltas below 1e-6 and apply >= 1e-6
             body.SetDriveLimits(ArticulationDriveAxis.Y, 0f, 5e-7f);
             Assert.Equal(0f, body.yDrive.lowerLimit);
             Assert.Equal(0f, body.yDrive.upperLimit);
+            body.SetDriveLimits(ArticulationDriveAxis.Y, 0f, 2e-6f);
+            Assert.Equal(2e-6f, body.yDrive.upperLimit);
+            body.SetDriveLimits(ArticulationDriveAxis.Y, 100f, 100f);
+            body.SetDriveLimits(ArticulationDriveAxis.Y, 100f, 100.00005f);
+            Assert.Equal(100.00005f, body.yDrive.upperLimit);
+            body.SetDriveTarget(ArticulationDriveAxis.Y, 5e-7f);
+            body.SetDriveTargetVelocity(ArticulationDriveAxis.Y, 5e-7f);
+            body.SetDriveStiffness(ArticulationDriveAxis.Y, 5e-7f);
+            body.SetDriveDamping(ArticulationDriveAxis.Y, 5e-7f);
+            body.SetDriveForceLimit(ArticulationDriveAxis.Y, 0f);
+            body.SetDriveForceLimit(ArticulationDriveAxis.Y, 5e-7f);
+            Assert.Equal(0f, body.yDrive.target);
+            Assert.Equal(0f, body.yDrive.targetVelocity);
+            Assert.Equal(0f, body.yDrive.stiffness);
+            Assert.Equal(0f, body.yDrive.damping);
+            Assert.Equal(0f, body.yDrive.forceLimit);
 
             // SetDrive* helpers update matching axis and ignore invalid enum axis safely
             body.SetDriveTarget(ArticulationDriveAxis.Y, 22f);
@@ -248,6 +267,38 @@ namespace UnityEngine.Tests
                 Assert.False(child.m_SimulationSettingsDirty);
                 Assert.Equal(1, child.jointPosition.dofCount);
                 Assert.InRange(child.jointPosition[0], 0.399f, 0.401f);
+            }
+
+            // LocalPhysicsMode.Physics3D scene flushes articulation settings before reads and DOF writes
+            var localScene = SceneManager.CreateScene("ArticulationLocalDrives", new CreateSceneParameters(LocalPhysicsMode.Physics3D));
+            try
+            {
+                var localRootGo = new GameObject("LocalRoot");
+                SceneManager.MoveGameObjectToScene(localRootGo, localScene);
+                var localRoot = localRootGo.AddComponent<ArticulationBody>();
+                localRoot.immovable = true;
+
+                var localChildGo = new GameObject("LocalChild");
+                localChildGo.transform.SetParent(localRootGo.transform, false);
+                var localChild = localChildGo.AddComponent<ArticulationBody>();
+                localChild.jointType = ArticulationJointType.RevoluteJoint;
+                localChild.useGravity = false;
+
+                localScene.GetPhysicsScene().Simulate(0.02f);
+                localChild.maxJointVelocity = 5f;
+                Assert.Equal(Compat.ArticulationPhysicsMeasured ? 5f : 0f, localChild.maxJointVelocity);
+
+                localChild.anchorPosition = new Vector3(-1f, 0f, 0f);
+                localChild.jointPosition = new ArticulationReducedSpace(0.35f);
+                if (Compat.ArticulationPhysicsMeasured)
+                {
+                    Assert.False(localChild.m_SimulationSettingsDirty);
+                    Assert.InRange(localChild.jointPosition[0], 0.349f, 0.351f);
+                }
+            }
+            finally
+            {
+                SceneManager.UnloadSceneAsync(localScene);
             }
         }
 

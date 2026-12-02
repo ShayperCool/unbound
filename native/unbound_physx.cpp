@@ -26,6 +26,7 @@
 	#include <execinfo.h>
 	#include <unistd.h>
 #endif
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>

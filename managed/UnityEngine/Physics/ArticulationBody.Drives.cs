@@ -74,9 +74,10 @@ namespace UnityEngine
 
     public partial class ArticulationBody
     {
-        // Unity 6000.0.71f1 ignores SetDriveLimits updates whose deltas are below 1e-6
-        // (tests/projects/jointprojection articulation-drives validate/small-limits-y).
-        const float LimitEpsilon = 1e-6f;
+        // Unity 6000.0.71f1 ignores SetDrive* updates whose absolute delta is below 1e-6
+        // (tests/projects/jointprojection articulation-drives validate/small-limits-y,
+        // validate/small-limits-2e6, validate/small-limits-large-mag, validate/small-siblings-y).
+        const float DriveEpsilon = 1e-6f;
         const string NonFiniteDriveStructError = "The supplied joint drive has non-finite values. The drive was not set.";
         const string NonFiniteDrivePropertyError = "Supplied Articulation Body Drive property is not finite. The drive property was not set.";
 
@@ -154,24 +155,22 @@ namespace UnityEngine
         public void SetDriveTarget(ArticulationDriveAxis axis, float value)
         {
             ref var drive = ref DriveSlot(axis, out bool valid);
-            if (!valid || !CheckFinite(value) || value.Equals(drive.target)) return;
-            drive.target = value;
-            DrivesChanged();
+            if (valid) UpdateDriveValue(ref drive.target, value);
         }
 
         public void SetDriveTargetVelocity(ArticulationDriveAxis axis, float value)
         {
             ref var drive = ref DriveSlot(axis, out bool valid);
-            if (!valid || !CheckFinite(value) || value.Equals(drive.targetVelocity)) return;
-            drive.targetVelocity = value;
-            DrivesChanged();
+            if (valid) UpdateDriveValue(ref drive.targetVelocity, value);
         }
 
         public void SetDriveLimits(ArticulationDriveAxis axis, float lower, float upper)
         {
             ref var drive = ref DriveSlot(axis, out bool valid);
-            if (!valid || !CheckFinite(lower) || !CheckFinite(upper)) return;
-            if (Mathf.Abs(lower - drive.lowerLimit) < LimitEpsilon && Mathf.Abs(upper - drive.upperLimit) < LimitEpsilon)
+            // Matches Unity 6000.0.71f1: SetDriveLimits ignores non-finite bounds silently
+            // (articulation-drives validate/error-message-limits).
+            if (!valid || !float.IsFinite(lower) || !float.IsFinite(upper)) return;
+            if (Mathf.Abs(lower - drive.lowerLimit) < DriveEpsilon && Mathf.Abs(upper - drive.upperLimit) < DriveEpsilon)
                 return;
             drive.upperLimit = upper;
             drive.lowerLimit = Mathf.Min(lower, upper);
@@ -181,24 +180,25 @@ namespace UnityEngine
         public void SetDriveStiffness(ArticulationDriveAxis axis, float value)
         {
             ref var drive = ref DriveSlot(axis, out bool valid);
-            if (!valid || !CheckFinite(value) || value.Equals(drive.stiffness)) return;
-            drive.stiffness = value;
-            DrivesChanged();
+            if (valid) UpdateDriveValue(ref drive.stiffness, value);
         }
 
         public void SetDriveDamping(ArticulationDriveAxis axis, float value)
         {
             ref var drive = ref DriveSlot(axis, out bool valid);
-            if (!valid || !CheckFinite(value) || value.Equals(drive.damping)) return;
-            drive.damping = value;
-            DrivesChanged();
+            if (valid) UpdateDriveValue(ref drive.damping, value);
         }
 
         public void SetDriveForceLimit(ArticulationDriveAxis axis, float value)
         {
             ref var drive = ref DriveSlot(axis, out bool valid);
-            if (!valid || !CheckFinite(value) || value.Equals(drive.forceLimit)) return;
-            drive.forceLimit = value;
+            if (valid) UpdateDriveValue(ref drive.forceLimit, value);
+        }
+
+        void UpdateDriveValue(ref float field, float value)
+        {
+            if (!CheckFinite(value) || Mathf.Abs(value - field) < DriveEpsilon) return;
+            field = value;
             DrivesChanged();
         }
 

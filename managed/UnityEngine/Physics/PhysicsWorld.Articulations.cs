@@ -332,8 +332,16 @@ namespace Unbound.Runtime
 
         internal static void FlushArticulationSettings()
         {
+            if (s_Stepping) return;
             Flush();
-            if (s_Space != null) UpdateArticulationSettings();
+            FlushArticulationSettings(s_Default);
+            for (int i = 0; i < s_Locals.Count; i++) FlushArticulationSettings(s_Locals[i]);
+        }
+
+        static void FlushArticulationSettings(Space space)
+        {
+            if (!space.ArticulationSettingsDirty || space.World == 0) return;
+            using (Enter(space)) UpdateArticulationSettings();
         }
 
         static void UpdateArticulationSettings()
