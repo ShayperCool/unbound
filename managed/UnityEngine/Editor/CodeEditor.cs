@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using Unbound.Runtime;
 
 namespace Unity.CodeEditor
@@ -173,12 +172,10 @@ namespace UnityEditor
                 installation = new Unity.CodeEditor.CodeEditor.Installation { Name = "", Path = "" };
                 return false;
             }
-            var friendly = Path.GetFileNameWithoutExtension(editorPath);
-            if (string.IsNullOrEmpty(friendly))
-                friendly = editorPath;
+            Stubs.Ignored("UnityEditor.OSUtil.GetAppFriendlyName", "OSUtil.GetAppFriendlyName is unmeasured; returning raw editorPath as Installation.Name");
             installation = new Unity.CodeEditor.CodeEditor.Installation
             {
-                Name = friendly + " (internal)",
+                Name = editorPath,
                 Path = editorPath,
             };
             return true;

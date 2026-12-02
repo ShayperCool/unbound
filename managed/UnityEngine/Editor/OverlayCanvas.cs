@@ -2,11 +2,16 @@ using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace UnityEditor.Overlays
 {
     public abstract partial class Overlay
     {
+        [global::Unbound.Stub]
+        protected Overlay() => Stubs.NotImplemented("UnityEditor.Overlays.Overlay.ctor");
+
+        public abstract VisualElement CreatePanelContent();
     }
 
     [Serializable]
