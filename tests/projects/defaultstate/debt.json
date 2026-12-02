@@ -441,58 +441,6 @@
       }
     },
     {
-      "key": "UnityEngine.ArticulationBody/Property/UnityEngine.ArticulationBody/maxAngularVelocity",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Public articulation velocity and sleep tuning remain outside the core tree slice. Preserve the measured default and the stub value.",
-      "expected": {
-        "status": "value",
-        "value": "50"
-      },
-      "actual": {
-        "status": "value",
-        "value": "0"
-      }
-    },
-    {
-      "key": "UnityEngine.ArticulationBody/Property/UnityEngine.ArticulationBody/maxDepenetrationVelocity",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Public articulation velocity and sleep tuning remain outside the core tree slice. Preserve the measured default and the stub value.",
-      "expected": {
-        "status": "value",
-        "value": "10"
-      },
-      "actual": {
-        "status": "value",
-        "value": "0"
-      }
-    },
-    {
-      "key": "UnityEngine.ArticulationBody/Property/UnityEngine.ArticulationBody/maxLinearVelocity",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Public articulation velocity and sleep tuning remain outside the core tree slice. Preserve the measured default and the stub value.",
-      "expected": {
-        "status": "value",
-        "value": "100"
-      },
-      "actual": {
-        "status": "value",
-        "value": "0"
-      }
-    },
-    {
-      "key": "UnityEngine.ArticulationBody/Property/UnityEngine.ArticulationBody/sleepThreshold",
-      "module": "UnityEngine.PhysicsModule",
-      "reason": "Public articulation velocity and sleep tuning remain outside the core tree slice. Preserve the measured default and the stub value.",
-      "expected": {
-        "status": "value",
-        "value": "0.00499999989"
-      },
-      "actual": {
-        "status": "value",
-        "value": "0"
-      }
-    },
-    {
       "key": "UnityEngine.DistanceJoint2D/Property/UnityEngine.Joint2D/reactionForce",
       "module": "UnityEngine.Physics2DModule",
       "reason": "Q403 variable creation state: independent GPU Editor repeats differ in this value. The raw row remains visible; only the named numeric leaves are variable. Queue an initialized-context or relational control; this entry does not establish a default contract.",

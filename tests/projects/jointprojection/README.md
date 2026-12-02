@@ -85,3 +85,17 @@ drives, Target and Velocity drives with live `SetDrive*` updates, `maxJointVeloc
 Force drives, prismatic X/Y/Z drives and velocity direction, 3-DOF spherical drives/limits,
 multi-link per-link `jointPosition`/`jointVelocity`/`jointAcceleration`/`jointForce` read/write
 isolation, and `ArticulationReducedSpace` bounds exceptions.
+
+The `articulation-dynamics` profile (117 values from two byte-identical Linux Unity 6000.0.71f1
+batch Editor captures) measures default `linearVelocity`/`angularVelocity`/`velocity`/`maxLinearVelocity`
+(`100`)/`maxAngularVelocity` (`50`)/`maxDepenetrationVelocity` (`10`)/`sleepThreshold` (`0.005`) and
+`IsSleeping()` (`false`), inactive body zero-returns and dropped writes on re-enable, live velocity
+read/write/clamping, negative-limit write behavior and sibling-rebuild persistence (`maxLinearVelocity`/
+`maxAngularVelocity`/`maxDepenetrationVelocity` preserved, `sleepThreshold` reset to `0.005`), non-finite
+velocity/force/torque/position error diagnostics, `AddForce`/`AddRelativeForce`/`AddTorque`/`AddRelativeTorque`
+across all four `ForceMode`s plus invalid `ForceMode` fallback, `GetAccumulatedForce`/`GetAccumulatedTorque`
+(including `step == 0` error and post-step clearing), `AddForceAtPosition` (Force/Impulse torque generation and
+Acceleration/VelocityChange rejection), `GetPointVelocity`/`GetRelativePointVelocity` on a 90-degree rotated
+link, `TeleportRoot` (deferred transform sync, wake-on-teleport, immovable root teleport, non-root error),
+tree-wide `Sleep`/`IsSleeping`/`WakeUp`/zero-force no-wake/sleep-clears-forces/shared `sleepThreshold`
+natural-sleep controls, and `maxDepenetrationVelocity` overlap-separation speed clamping.

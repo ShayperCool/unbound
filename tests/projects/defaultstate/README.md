@@ -1045,6 +1045,12 @@ and 12 rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All
 (`xDrive`, `yDrive`, `zDrive`) leave `debt.json`. Neither struct allocates a
 `UnityEngine.Object`, so no existing reference row or queued `instanceID` changes.
 
+The `ArticulationBody` dynamics slice retires the four queued `ArticulationBody`
+velocity and sleep tuning rows (`maxAngularVelocity`, `maxDepenetrationVelocity`,
+`maxLinearVelocity`, and `sleepThreshold`) from `debt.json`; all four now match
+the existing Unity 6000.0.71f1 reference values (`50`, `10`, `100`, `0.005`)
+directly. No new types are added and no existing reference rows change.
+
 The `FastAction` and `TextEventManager` slice adds five inventory entries
 (`UnityEngine.TextCore.Text.FastAction` `class`, `FastAction`1`, `FastAction`2`,
 `FastAction`3` `open-generic`, and `UnityEngine.TextCore.Text.TextEventManager`

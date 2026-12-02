@@ -1,0 +1,118 @@
+{"k":"defaults/root-linvel","v":[0,0,0]}
+{"k":"defaults/root-angvel","v":[0,0,0]}
+{"k":"defaults/root-vel","v":[0,0,0]}
+{"k":"defaults/root-maxlin","v":100}
+{"k":"defaults/root-maxang","v":50}
+{"k":"defaults/root-maxdep","v":10}
+{"k":"defaults/root-sleep-thresh","v":0.005}
+{"k":"defaults/root-sleeping","v":false}
+{"k":"defaults/child-maxlin","v":100}
+{"k":"defaults/child-sleep-thresh","v":0.005}
+{"k":"inactive/maxlin","v":0}
+{"k":"inactive/maxang","v":0}
+{"k":"inactive/maxdep","v":0}
+{"k":"inactive/sleep-thresh","v":0}
+{"k":"inactive/sleeping","v":false}
+{"k":"inactive/pointvel","v":[0,0,0]}
+{"k":"inactive/relpointvel","v":[0,0,0]}
+{"k":"inactive/after-enable-maxlin","v":100}
+{"k":"inactive/after-enable-maxang","v":50}
+{"k":"inactive/after-enable-maxdep","v":10}
+{"k":"inactive/after-enable-sleep-thresh","v":0.005}
+{"k":"inactive/after-enable-linvel","v":[0,0,0]}
+{"k":"inactive/after-enable-sleeping","v":false}
+{"k":"vel/lin-readback","v":[3,-2,1]}
+{"k":"vel/alias-readback","v":[3,-2,1]}
+{"k":"vel/alias-write-lin","v":[2,0,-1]}
+{"k":"vel/ang-readback","v":[0.5,1.5,-0.5]}
+{"k":"vel/after-step-pos","v":[10.2,30,-0.099999994]}
+{"k":"vel/after-step-lin","v":[2,0,-1]}
+{"k":"vel/after-step-ang","v":[0.5,1.5,-0.5]}
+{"k":"vel/pre-clamp-lin","v":[10,0,0]}
+{"k":"vel/clamped-lin","v":[4,0,0]}
+{"k":"vel/clamped-ang","v":[-1.11758771E-08,1.99999714,1.32434064E-08]}
+{"k":"vel/after-sibling-limits","v":[7,6,3.5,0.005]}
+{"k":"vel/after-negative-limits","v":[5,3,-2,-1]}
+{"k":"vel/nonfinite-log-count","v":2}
+{"k":"vel/nonfinite-lin-log","v":"Error:articulationBody.velocity assign attempt for 'VelRoot' is not valid. Input velocity is { NaN, 1.000000, 2.000000 }."}
+{"k":"vel/nonfinite-ang-log","v":"Error:articulationBody.velocity assign attempt for 'VelRoot' is not valid. Input velocity is { 1.000000, Infinity, 2.000000 }."}
+{"k":"force/force-accum-default","v":[4,0,0]}
+{"k":"force/force-accum-dt01","v":[4,0,0]}
+{"k":"force/force-vel","v":[0.04,0,0]}
+{"k":"force/force-accum-after-step","v":[0,0,0]}
+{"k":"force/accel-accum-dt002","v":[0,12,0]}
+{"k":"force/accel-vel","v":[0,0.12,0]}
+{"k":"force/impulse-accum-dt002","v":[0,0,200]}
+{"k":"force/impulse-accum-dt01","v":[0,0,40]}
+{"k":"force/impulse-vel","v":[0,0,2]}
+{"k":"force/velchange-accum-dt002","v":[300,0,0]}
+{"k":"force/velchange-vel","v":[3,0,0]}
+{"k":"force/combo-accum-dt002","v":[2,50,0]}
+{"k":"force/combo-accum-dt005","v":[2,20,0]}
+{"k":"force/combo-vel","v":[0.02,0.5,0]}
+{"k":"force/rel-accum-dt002","v":[-2.38418579E-05,0,-250.000031]}
+{"k":"force/rel-vel","v":[-2.38418579E-07,0,-2.50000024]}
+{"k":"torque/force-accum-dt002","v":[0,4,0]}
+{"k":"torque/force-angvel","v":[0,0.24,0]}
+{"k":"torque/force-accum-after-step","v":[0,0,0]}
+{"k":"torque/accel-accum-dt002","v":[0,1.00000072,0]}
+{"k":"torque/accel-angvel","v":[0,0.0600000024,0]}
+{"k":"torque/impulse-accum-dt002","v":[0,50.0000076,0]}
+{"k":"torque/impulse-accum-dt01","v":[0,10.000001,0]}
+{"k":"torque/impulse-angvel","v":[0,2.999998,0]}
+{"k":"torque/velchange-accum-dt002","v":[0,33.33335,0]}
+{"k":"torque/velchange-angvel","v":[0,2,0]}
+{"k":"torque/rel-accum-dt002","v":[5.96046448E-06,0,-99.99999]}
+{"k":"torque/rel-angvel","v":[3.5762767E-07,0,-5.99999666]}
+{"k":"diag/accum-force-zero-dt","v":[0,0,0]}
+{"k":"diag/accum-torque-zero-dt","v":[0,0,0]}
+{"k":"diag/invalid-mode-vel","v":[0.04,0,0]}
+{"k":"diag/force-log-count","v":5}
+{"k":"diag/force-log-0","v":"Error:Delta time cannot be 0!"}
+{"k":"diag/force-log-1","v":"Error:Delta time cannot be 0!"}
+{"k":"diag/force-log-2","v":"Error:ArticulationBody.force assign attempt for 'ForceRoot' is not valid. Input force is { NaN, 0.000000, 0.000000 }."}
+{"k":"diag/force-log-3","v":"Error:ArticulationBody.torque assign attempt for 'ForceRoot' is not valid. Input torque is { 0.000000, -Infinity, 0.000000 }."}
+{"k":"diag/force-log-4","v":"Error:[PhysX - Backend] Invalid Physics::ForceMode provided, falling back to physx::PxForceMode::eFORCE."}
+{"k":"forcepos/impulse-accum-f","v":[0,0,200]}
+{"k":"forcepos/impulse-accum-t","v":[0,-200,0]}
+{"k":"forcepos/impulse-linvel","v":[0,0,2]}
+{"k":"forcepos/impulse-angvel","v":[0,-11.9999981,0]}
+{"k":"forcepos/force-accum-f","v":[0,0,4]}
+{"k":"forcepos/force-accum-t","v":[0,-4,0]}
+{"k":"forcepos/force-linvel","v":[0,0,0.04]}
+{"k":"forcepos/force-angvel","v":[0,-0.23999998,0]}
+{"k":"forcepos/rejected-linvel","v":[0,0,0]}
+{"k":"forcepos/log-count","v":4}
+{"k":"forcepos/log-0","v":"Error:Acceleration and Velocity Change aren't supported by the AddForceAtPosition function"}
+{"k":"forcepos/log-1","v":"Error:Acceleration and Velocity Change aren't supported by the AddForceAtPosition function"}
+{"k":"forcepos/log-2","v":"Error:ArticulationBody.force assign attempt for 'ForcePosRoot' is not valid. Input force is { NaN, 0.000000, 0.000000 }."}
+{"k":"forcepos/log-3","v":"Error:ArticulationBody.position assign attempt for 'ForcePosRoot' is not valid. Input position is { 31.000000, NaN, 0.000000 }."}
+{"k":"pointvel/world","v":[1,2,1]}
+{"k":"pointvel/relative","v":[-1.00000024,2,3]}
+{"k":"teleport/before-sleeping","v":true}
+{"k":"teleport/immediate-root-pos","v":[50,30,0]}
+{"k":"teleport/immediate-child-pos","v":[52,30,0]}
+{"k":"teleport/immediate-sleeping","v":false}
+{"k":"teleport/post-step-root-pos","v":[60,35,-5]}
+{"k":"teleport/post-step-root-rot","v":[0,0.7071068,0,0.7071068]}
+{"k":"teleport/post-step-child-pos","v":[60,35,-7.00000048]}
+{"k":"teleport/immovable-root-pos","v":[70,40,0]}
+{"k":"teleport/immovable-child-pos","v":[72,40,0]}
+{"k":"teleport/nonroot-log-count","v":1}
+{"k":"teleport/nonroot-log","v":"Error:Only the root body of this articulation can be teleported."}
+{"k":"teleport/nonroot-root-pos","v":[70,40,0]}
+{"k":"sleep/initial","v":[false,false]}
+{"k":"sleep/after-root-sleep","v":[true,true]}
+{"k":"sleep/after-zero-force","v":true}
+{"k":"sleep/after-child-wakeup","v":[false,false]}
+{"k":"sleep/after-child-sleep","v":[true,true]}
+{"k":"sleep/after-child-impulse","v":[false,false]}
+{"k":"sleep/accum-after-sleep","v":[0,0,0]}
+{"k":"sleep/linvel-after-sleep","v":[0,0,0]}
+{"k":"sleep/shared-thresh-root","v":5}
+{"k":"sleep/high-thresh-sleeping","v":true}
+{"k":"sleep/zero-thresh-sleeping","v":false}
+{"k":"depen/slow-y","v":1.02}
+{"k":"depen/fast-y","v":1.39999318}
+{"k":"depen/fast-gt-slow","v":true}
+{"k":"complete","v":true}
