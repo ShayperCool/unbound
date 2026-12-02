@@ -381,8 +381,14 @@ public static class ModelAudioImportersProbe
         m.sourceAvatar = rigAvatar;
         steps.Add($"setSrcWhileNoAvatar=>setup={(int)m.avatarSetup},src={ObjDesc(m.sourceAvatar)}");
         m.sourceAvatar = null;
+        steps.Add($"setSrcNull=>setup={(int)m.avatarSetup},src={ObjDesc(m.sourceAvatar)}");
+        m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
         m.animationType = ModelImporterAnimationType.None;
         steps.Add($"setAnimNone=>type={(int)m.animationType},setup={(int)m.avatarSetup}");
+        m.animationType = ModelImporterAnimationType.Generic;
+        m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
+        m.animationType = ModelImporterAnimationType.Legacy;
+        steps.Add($"setAnimLegacy=>type={(int)m.animationType},setup={(int)m.avatarSetup}");
         m.animationType = ModelImporterAnimationType.Generic;
         m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
         steps.Add($"setSetupCreate=>type={(int)m.animationType},setup={(int)m.avatarSetup},src={ObjDesc(m.sourceAvatar)}");
