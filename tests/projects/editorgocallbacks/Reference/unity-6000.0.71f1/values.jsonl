@@ -20,14 +20,17 @@
 {"k":"go.dups.peers.crossRemap","v":"True|True|False"}
 {"k":"go.dups.parentChild","v":"1|PCParent (1)"}
 {"k":"go.dups.sameElem","v":"1|SameElem (1)"}
+{"k":"go.dups.twoSiblings","v":"2|Sib0,Sib1,Sib1 (1),Sib2,Sib2 (1),Sib3"}
 {"k":"go.missing.countNull","v":"EX:ArgumentNullException"}
 {"k":"go.missing.removeNull","v":"EX:ArgumentNullException"}
 {"k":"go.missing.countClean","v":"0"}
 {"k":"go.missing.removeClean","v":"0"}
 {"k":"go.missing.prefabAsset","v":"2"}
 {"k":"go.missing.inst","v":"2|2|0|0"}
-{"k":"cb.runAfterClass","v":"True|True|True"}
-{"k":"cb.runBeforeClass","v":"True|True|True"}
+{"k":"cb.runAfterClass","v":"True|True|True|True"}
+{"k":"cb.runAfterClass.null","v":"EX:ArgumentNullException"}
+{"k":"cb.runBeforeClass","v":"True|True|True|True"}
+{"k":"cb.runBeforeClass.null","v":"EX:ArgumentNullException"}
 {"k":"cb.names","v":"MyAsm|OtherAsm|com.unity.test|com.unity.other"}
 {"k":"cb.registerPlugins","v":"1|7"}
 {"k":"cb.postProcess","v":"5|15"}
@@ -75,19 +78,38 @@
 {"k":"bp.valLoc.dirSlashAndroid","v":"False|For the 'Android' target the 'locationPathName' parameter for BuildPipeline.BuildPlayer should not end with a directory separator.\nProvided path: 'Builds/And/', expected a path with the extension '.apk'."}
 {"k":"bp.valLoc.dirSlashWebGL","v":"True|"}
 {"k":"bp.valLoc.fileAndroid","v":"True|"}
-{"k":"bp.connMode.host","v":"PlayerListens|PlayerConnectsToHost|PlayerConnectsToHost"}
+{"k":"bp.connMode.host","v":"match"}
 {"k":"bp.connMode.Android","v":"PlayerListens|PlayerConnectsToHost|PlayerConnectsToHost"}
-{"k":"bp.connMode.iOS","v":"PlayerListens|PlayerConnectsToHost|PlayerListens"}
+{"k":"bp.connMode.iOS","v":"match"}
 {"k":"bp.connMode.WebGL","v":"PlayerListens|PlayerConnectsToHost|PlayerListens"}
+{"k":"bp.connMode.StandaloneWindows64","v":"PlayerListens|PlayerConnectsToHost|PlayerListens"}
 {"k":"bp.connMode.NoTarget","v":"PlayerListens|PlayerConnectsToHost|PlayerListens"}
+{"k":"bp.profileSuffix.host","v":"match"}
+{"k":"bp.profileSuffix.Android","v":"linux"}
+{"k":"bp.profileSuffix.iOS","v":"match"}
+{"k":"bp.profileSuffix.WebGL","v":""}
+{"k":"bp.profileSuffix.StandaloneWindows64","v":""}
+{"k":"bp.profileSuffix.WSAPlayer","v":""}
+{"k":"bp.profileSuffix.tvOS","v":""}
+{"k":"bp.profileSuffix.VisionOS","v":""}
+{"k":"bp.profileSuffix.NoTarget","v":""}
+{"k":"bp.playbackDir.matchGroup","v":"True|True"}
+{"k":"bp.playbackDir.mismatchGroup","v":"True|True"}
+{"k":"bp.buildToolsDir.host","v":"True"}
 {"k":"bp.compatProfile.jit","v":"match"}
 {"k":"bp.compatProfile.aot","v":"match"}
 {"k":"bp.compatProfile.bad","v":"unityjit|Error:Unknown API compatibility level: 999."}
 {"k":"bp.isPlatSupported.noTarget","v":"False"}
 {"k":"bp.isPlatSupported.host","v":"True"}
+{"k":"bp.isPlatSupported.win64","v":"False"}
 {"k":"pbp.Android","v":"apk|True|True"}
-{"k":"pbp.iOS","v":"|False|False"}
+{"k":"pbp.iOS","v":"match"}
+{"k":"pbp.StandaloneWindows64","v":"|False|False"}
 {"k":"pbp.NoTarget","v":"EX:ArgumentException:target must be valid|EX:ArgumentException:target must be valid|EX:ArgumentException:target must be valid"}
+{"k":"pbp.host","v":"match|True|True"}
+{"k":"pbp.host.server","v":"match"}
+{"k":"pbp.Android.aab","v":"aab"}
+{"k":"pbp.Android.export","v":""}
 {"k":"bp.manifest.missing","v":"False|0|False|00000000000000000000000000000000"}
 {"k":"bp.manifest.valid","v":"False|0|False|00000000000000000000000000000000"}
 {"k":"bp.manifest.fromBundlePath","v":"True|3456789012|True|0123456789abcdef0123456789abcdef"}
@@ -108,6 +130,8 @@
 {"k":"eu.parseMenu.bareMod","v":"Tools/Run"}
 {"k":"eu.parseMenu.bareUnderscore","v":"Tools/Run"}
 {"k":"eu.parseMenu.ampersandInWord","v":"A&B/Item"}
+{"k":"eu.parseMenu.singleAmp","v":"Tools/Run"}
+{"k":"eu.parseMenu.modBeforeSlash","v":"Tools/Foo"}
 {"k":"eu.parseMenu.slashSpace","v":"A / B"}
 {"k":"eu.parseMenu.doubleSpaceMod","v":"Tools/Run"}
 {"k":"complete","v":true}

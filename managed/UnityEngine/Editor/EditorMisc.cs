@@ -428,7 +428,6 @@ namespace UnityEditor
             {
                 for (int i = 0; i < scenes.Length; i++)
                 {
-                    if (scenes[i] == null) continue;
                     string scenePath = scenes[i].Replace('\\', '/');
                     if (scenePath.Contains("///"))
                     {
@@ -490,15 +489,19 @@ namespace UnityEditor
             return connect ? PlayerConnectionInitiateMode.PlayerConnectsToHost : PlayerConnectionInitiateMode.PlayerListens;
         }
 
-        static bool DoesBuildTargetSupportPlayerConnectionPlayerToEditor(BuildTarget targetPlatform) => targetPlatform switch
+        static bool DoesBuildTargetSupportPlayerConnectionPlayerToEditor(BuildTarget targetPlatform)
         {
-            BuildTarget.StandaloneOSX
-                or BuildTarget.StandaloneLinux64
-                or BuildTarget.StandaloneWindows
-                or BuildTarget.StandaloneWindows64
-                or BuildTarget.Android => IsBuildPlatformSupported(targetPlatform),
-            _ => false,
-        };
+            if (!IsBuildPlatformSupported(targetPlatform)) return false;
+            return targetPlatform switch
+            {
+                BuildTarget.StandaloneOSX
+                    or BuildTarget.StandaloneWindows
+                    or BuildTarget.StandaloneWindows64
+                    or BuildTarget.Android
+                    or BuildTarget.iOS => true,
+                _ => false,
+            };
+        }
 
         [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
         internal static string CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel compatibilityLevel)
@@ -508,7 +511,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.BuildPipeline.CompatibilityProfileToClassLibFolder");
                 return default;
             }
-            string suffix = PlatformProfileSuffix(EditorUserBuildSettings.activeBuildTarget);
+            string suffix = BuildTargetDiscovery.GetPlatformProfileSuffix(EditorUserBuildSettings.activeBuildTarget);
             switch (compatibilityLevel)
             {
                 case ApiCompatibilityLevel.NET_Unity_4_8:
@@ -520,20 +523,6 @@ namespace UnityEditor
                     return "unityjit";
             }
         }
-
-        static string PlatformProfileSuffix(BuildTarget target) => target switch
-        {
-            BuildTarget.StandaloneOSX => "macos",
-            BuildTarget.StandaloneLinux64 or BuildTarget.EmbeddedLinux or BuildTarget.LinuxHeadlessSimulation => "linux",
-            BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => "win32",
-            BuildTarget.Android => "android",
-            BuildTarget.iOS => "ios",
-            BuildTarget.WebGL => "webgl",
-            BuildTarget.WSAPlayer => "uwp",
-            BuildTarget.tvOS => "tvos",
-            BuildTarget.VisionOS => "visionos",
-            _ => string.Empty,
-        };
 
         [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
         public static bool GetCRCForAssetBundle(string targetPath, out uint crc)
@@ -618,6 +607,36 @@ namespace UnityEditor
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { }
             return false;
+        }
+    }
+
+    internal static partial class BuildTargetDiscovery
+    {
+        /// <summary>Root system profile suffix for a loaded build target (<c>"macos"</c>,
+        /// <c>"win32"</c>, or <c>"linux"</c> matching Unity's <c>BaseBuildTarget.RootSystemType</c>),
+        /// or empty when the target's support module is not installed
+        /// (measured on Unity 6000.0.71f1 macOS and Linux, <c>tests/projects/editorgocallbacks</c>).</summary>
+        [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
+        public static string GetPlatformProfileSuffix(BuildTarget buildTarget)
+        {
+            if (!Compat.EditorGoCallbacksMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.GetPlatformProfileSuffix");
+                return default;
+            }
+            if (!BuildPipeline.IsBuildPlatformSupported(buildTarget))
+                return string.Empty;
+            return buildTarget switch
+            {
+                BuildTarget.StandaloneOSX
+                    or BuildTarget.iOS
+                    or BuildTarget.tvOS
+                    or BuildTarget.VisionOS => "macos",
+                BuildTarget.StandaloneWindows
+                    or BuildTarget.StandaloneWindows64
+                    or BuildTarget.WSAPlayer => "win32",
+                _ => "linux",
+            };
         }
     }
 

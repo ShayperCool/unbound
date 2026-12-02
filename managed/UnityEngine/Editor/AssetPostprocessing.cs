@@ -366,52 +366,20 @@ namespace UnityEditor
                         }
                     }
             }
-            var ordered = new List<MethodInfo>(n);
-            var queue = new Queue<int>();
             var waiting = new int[n];
             for (int i = 0; i < n; i++)
-            {
                 waiting[i] = incoming[i].Count;
-                if (waiting[i] == 0) queue.Enqueue(i);
-            }
-            while (queue.Count > 0)
-            {
-                int at = queue.Dequeue();
-                ordered.Add(callbacks[at]);
-                foreach (var o in outgoing[at])
-                    if (--waiting[o] == 0) queue.Enqueue(o);
-            }
-            if (ordered.Count != n) Debug.LogError(CycleMessage(callbacks, outgoing, waiting));
-            return ordered;
+            return UnityEditor.Callbacks.OrderedCallbackCollection.SortDependencyGraph(
+                callbacks,
+                AllAssets,
+                static m => m.DeclaringType.FullName,
+                i => outgoing[i],
+                waiting);
         }
 
         /// <summary>The kinds of ordering attribute in the order Unity's C# adds their edges.</summary>
         static readonly string[] s_Relations =
             { "RunAfterClass", "RunBeforeClass", "RunAfterPackage", "RunBeforePackage", "RunAfterAssembly", "RunBeforeAssembly" };
-
-        /// <summary>Unity's error for callbacks in a cycle: each one left, with what follows it.</summary>
-        static string CycleMessage(List<MethodInfo> callbacks, List<int>[] outgoing, int[] waiting)
-        {
-            var sb = new System.Text.StringBuilder();
-            sb.Append($"Found cycles in callback dependency graph for {AllAssets}.\nThe following nodes could not be added:\n");
-            var visited = new HashSet<string>(StringComparer.Ordinal);
-            void Print(int node, int depth)
-            {
-                var name = callbacks[node].DeclaringType.FullName;
-                if (visited.Contains(name))
-                {
-                    if (depth != 0) sb.Append(new string('-', depth)).AppendLine($"<color=red>{name}</color>");
-                    return;
-                }
-                visited.Add(name);
-                if (depth != 0) sb.Append(new string('-', depth));
-                sb.AppendLine(name);
-                foreach (var o in outgoing[node]) Print(o, depth + 1);
-            }
-            for (int i = 0; i < callbacks.Count; i++)
-                if (waiting[i] != 0) Print(i, 0);
-            return sb.ToString();
-        }
 
         /// <summary>A callback's ordering attributes (read without making them: Unbound has no
         /// classes of its own for them), as (attribute name, its class, assembly or package).</summary>

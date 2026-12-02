@@ -73,6 +73,15 @@ namespace UnityEngine.Tests
             public override IEnumerable<T> GetCustomAttributes<T>() => m_Attributes.OfType<T>();
         }
 
+        sealed class CapturingLogHandler : ILogHandler
+        {
+            public readonly List<(LogType Type, string Message)> Entries = new();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+                => Entries.Add((logType, args != null && args.Length > 0 ? string.Format(format, args) : format));
+            public void LogException(Exception exception, Object context)
+                => Entries.Add((LogType.Exception, exception.ToString()));
+        }
+
         sealed class FakeCollection : OrderedCallbackCollection
         {
             readonly string m_Name;
@@ -205,6 +214,22 @@ namespace UnityEngine.Tests
                 Assert.Single(pcDups);
                 Assert.Equal("PCParent (1)", pcDups[0].name);
                 Assert.Equal(1, pcDups[0].transform.childCount);
+
+                // Two siblings under a parent: each duplicate is inserted right after its original.
+                var sibParent = new GameObject("SibParent");
+                toClean.Add(sibParent);
+                var sib0 = new GameObject("Sib0");
+                var sib1 = new GameObject("Sib1");
+                var sib2 = new GameObject("Sib2");
+                var sib3 = new GameObject("Sib3");
+                foreach (var s in new[] { sib0, sib1, sib2, sib3 })
+                    s.transform.SetParent(sibParent.transform, false);
+                var sibDups = GameObjectUtility.DuplicateGameObjects(new[] { sib1, sib2 });
+                Assert.Equal(2, sibDups.Length);
+                var sibOrder = Enumerable.Range(0, sibParent.transform.childCount)
+                    .Select(i => sibParent.transform.GetChild(i).name)
+                    .ToArray();
+                Assert.Equal(new[] { "Sib0", "Sib1", "Sib1 (1)", "Sib2", "Sib2 (1)", "Sib3" }, sibOrder);
             }
             finally
             {
@@ -221,16 +246,22 @@ namespace UnityEngine.Tests
             var raType = new RunAfterClassAttribute(typeof(string));
             var raAqn = new RunAfterClassAttribute(typeof(int).AssemblyQualifiedName);
             var raBad = new RunAfterClassAttribute("No.Such.Type, NoSuchAsm");
+            var raEmpty = new RunAfterClassAttribute("");
             Assert.Equal(typeof(string), raType.classType);
             Assert.Equal(typeof(int), raAqn.classType);
             Assert.Null(raBad.classType);
+            Assert.Null(raEmpty.classType);
+            Assert.Throws<ArgumentNullException>(() => new RunAfterClassAttribute((string)null));
 
             var rbType = new RunBeforeClassAttribute(typeof(string));
             var rbAqn = new RunBeforeClassAttribute(typeof(int).AssemblyQualifiedName);
-            var rbBad = new RunBeforeClassAttribute((string)null);
+            var rbBad = new RunBeforeClassAttribute("No.Such.Type, NoSuchAsm");
+            var rbEmpty = new RunBeforeClassAttribute("");
             Assert.Equal(typeof(string), rbType.classType);
             Assert.Equal(typeof(int), rbAqn.classType);
             Assert.Null(rbBad.classType);
+            Assert.Null(rbEmpty.classType);
+            Assert.Throws<ArgumentNullException>(() => new RunBeforeClassAttribute((string)null));
 
             Assert.Equal("MyAsm", new RunAfterAssemblyAttribute("MyAsm").assemblyName);
             Assert.Equal("OtherAsm", new RunBeforeAssemblyAttribute("OtherAsm").assemblyName);
@@ -257,24 +288,73 @@ namespace UnityEngine.Tests
             Assert.Equal(new[] { "NodeC", "NodeB", "NodeA" }, sorted.Select(c => c.name).ToArray());
             Assert.Same(sorted, col.sortedCallbacks);
 
-            // Cycle detection omits cyclic nodes and logs error; diagram writes a valid .dot file.
+            // Assembly ordering: RunAfterAssembly and RunBeforeAssembly across distinct assemblies.
+            string coreAsmName = typeof(string).Assembly.GetName().Name;
+            string engineAsmName = typeof(GameObject).Assembly.GetName().Name;
+            var asmCol = new FakeCollection("AsmPass", () => new List<OrderedCallbackCollection.Callback>
+            {
+                new FakeCallback(typeof(NodeA), "AfterCore", new RunAfterAssemblyAttribute(coreAsmName)),
+                new FakeCallback(typeof(string), "CoreType"),
+                new FakeCallback(typeof(GameObject), "BeforeCore", new RunBeforeAssemblyAttribute(coreAsmName)),
+            });
+            Assert.Equal(new[] { "BeforeCore", "CoreType", "AfterCore" }, asmCol.sortedCallbacks.Select(c => c.name).ToArray());
+
+            // Package ordering: RunAfterPackage and RunBeforePackage using each callback's packageName.
+            var pkgField = typeof(OrderedCallbackCollection.Callback).GetField("m_PackageName", BindingFlags.Instance | BindingFlags.NonPublic);
+            FakeCallback WithPkg(Type t, string n, string pkg, params Attribute[] attrs)
+            {
+                var cb = new FakeCallback(t, n, attrs);
+                pkgField.SetValue(cb, pkg);
+                return cb;
+            }
+            var pkgCol = new FakeCollection("PkgPass", () => new List<OrderedCallbackCollection.Callback>
+            {
+                WithPkg(typeof(NodeA), "PkgAfter", "com.test.a", new RunAfterPackageAttribute("com.test.mid")),
+                WithPkg(typeof(NodeB), "PkgMid", "com.test.mid"),
+                WithPkg(typeof(NodeC), "PkgBefore", "com.test.z", new RunBeforePackageAttribute("com.test.mid")),
+            });
+            Assert.Equal(new[] { "PkgBefore", "PkgMid", "PkgAfter" }, pkgCol.sortedCallbacks.Select(c => c.name).ToArray());
+            Assert.Equal(engineAsmName, typeof(GameObject).Assembly.GetName().Name);
+
+            // Cycle detection omits cyclic nodes, logs Unity's exact cycle error format, and diagram writes .dot + logs Stubs.Ignored.
             var cyclic = new FakeCollection("CyclePass", () => new List<OrderedCallbackCollection.Callback>
             {
                 new FakeCallback(typeof(CycleX), "CycleX", new RunAfterClassAttribute(typeof(CycleY))),
                 new FakeCallback(typeof(CycleY), "CycleY", new RunAfterClassAttribute(typeof(CycleX))),
                 new FakeCallback(typeof(NodeA), "NodeA"),
             });
-            var cycleSorted = cyclic.GenerateSortedCallbacks();
-            Assert.Equal(new[] { "NodeA" }, cycleSorted.Select(c => c.name).ToArray());
-
-            string dotPath = Path.Combine(Path.GetTempPath(), $"unbound_cb_{Guid.NewGuid():N}.dot");
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            List<OrderedCallbackCollection.Callback> cycleSorted;
             try
             {
-                cyclic.GenerateDependencyDiagram(dotPath);
+                cycleSorted = cyclic.GenerateSortedCallbacks();
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+            Assert.Equal(new[] { "NodeA" }, cycleSorted.Select(c => c.name).ToArray());
+            var cycleErr = Assert.Single(capture.Entries, e => e.Type == LogType.Error);
+            Assert.Contains("Found cycles in callback dependency graph for CyclePass.\nThe following nodes could not be added:\n", cycleErr.Message);
+            Assert.Contains("CycleX", cycleErr.Message);
+            Assert.Contains("CycleY", cycleErr.Message);
+            Assert.Contains("<color=red>CycleX</color>", cycleErr.Message);
+
+            string dotPath = Path.Combine(Path.GetTempPath(), $"unbound_cb_{Guid.NewGuid():N}.dot");
+            int dotIgnoredBefore = StubHits("UnityEditor.Callbacks.OrderedCallbackCollection.GenerateDependencyDiagram");
+            try
+            {
+                prevHandler = Debug.unityLogger.logHandler;
+                Debug.unityLogger.logHandler = new CapturingLogHandler();
+                try { cyclic.GenerateDependencyDiagram(dotPath); }
+                finally { Debug.unityLogger.logHandler = prevHandler; }
                 string dot = File.ReadAllText(dotPath);
                 Assert.Contains("digraph DependenciesDiagram {", dot);
                 Assert.Contains("<CycleX>", dot);
                 Assert.Contains("<CycleY>", dot);
+                Assert.True(StubHits("UnityEditor.Callbacks.OrderedCallbackCollection.GenerateDependencyDiagram") > dotIgnoredBefore);
             }
             finally
             {
@@ -322,6 +402,19 @@ namespace UnityEngine.Tests
             Assert.Null(EditorGUIUtility.LoadGeneratedIconOrNormalIcon(""));
             Assert.Null(EditorGUIUtility.LoadGeneratedIconOrNormalIcon("NoSuchIcon_XYZ_12345"));
 
+            float prevPpp = GUIUtility.pixelsPerPoint;
+            int hidpiIgnoredBefore = StubHits("UnityEditor.EditorGUIUtility.LoadGeneratedIconOrNormalIcon.HiDPI");
+            try
+            {
+                GUIUtility.pixelsPerPoint = 2f;
+                Assert.Null(EditorGUIUtility.LoadGeneratedIconOrNormalIcon("NoSuchIcon_XYZ_12345"));
+                Assert.True(StubHits("UnityEditor.EditorGUIUtility.LoadGeneratedIconOrNormalIcon.HiDPI") > hidpiIgnoredBefore);
+            }
+            finally
+            {
+                GUIUtility.pixelsPerPoint = prevPpp;
+            }
+
             var tmp = new Texture2D(2, 2);
             EditorGUIUtility.RegisterResourceForCleanupOnDomainReload(tmp);
             EditorGUIUtility.RegisterResourceForCleanupOnDomainReload(tmp);
@@ -354,7 +447,7 @@ namespace UnityEngine.Tests
                 : "ProjA - SceneB - UnityPro (6000.0.71f1) [CODE COVERAGE]";
             Assert.Equal(expected5, EditorApplication.GetDefaultMainWindowTitle(d5));
             Assert.Equal(expected6, EditorApplication.GetDefaultMainWindowTitle(d6));
-            Assert.Throws<ArgumentNullException>(() => EditorApplication.GetDefaultMainWindowTitle(null));
+            Assert.Throws<NullReferenceException>(() => EditorApplication.GetDefaultMainWindowTitle(null));
 
             var cur = EditorApplication.GetApplicationTitleDescriptor();
             Assert.Equal("Unity 6.0", cur.unityProductName);
@@ -401,6 +494,17 @@ namespace UnityEngine.Tests
                 Assert.False(AssetPreview.HasAssetPreview(go.GetInstanceID(), 0));
                 Assert.Null(AssetPreview.GetAssetPreview(null));
                 Assert.Null(AssetPreview.GetAssetPreview(go));
+                int previewIgnoredBefore = StubHits("UnityEditor.AssetPreview.GetAssetPreview");
+                custom.IsPersistentAsset = true;
+                try
+                {
+                    Assert.Null(AssetPreview.GetAssetPreview(custom));
+                    Assert.True(StubHits("UnityEditor.AssetPreview.GetAssetPreview") > previewIgnoredBefore);
+                }
+                finally
+                {
+                    custom.IsPersistentAsset = false;
+                }
                 Assert.Null(AssetPreview.GetAssetPreviewFromGUID(""));
                 Assert.Null(AssetPreview.GetAssetPreviewFromGUID("00000000000000000000000000000000", 0));
                 AssetPreview.SetPreviewTextureCacheSize(32);
@@ -467,50 +571,74 @@ namespace UnityEngine.Tests
             Assert.Equal("Scene path \"Assets///Bad.unity\" contains invalid directory separators.", err);
             Assert.False(BuildPipeline.ValidateScenePaths(new[] { "Assets\\\\\\Bad.unity" }, out err));
             Assert.Equal("Scene path \"Assets\\\\\\Bad.unity\" contains invalid directory separators.", err);
+            Assert.Throws<NullReferenceException>(() => BuildPipeline.ValidateScenePaths(new string[] { null }, out _));
 
-            Assert.False(BuildPipeline.ValidateLocationPathNameForBuildTarget("", BuildTarget.Android, 0, BuildOptions.None, out err));
-            Assert.Equal("The 'locationPathName' parameter for BuildPipeline.BuildPlayer should not be null or empty.", err);
-            Assert.True(BuildPipeline.ValidateLocationPathNameForBuildTarget("", BuildTarget.Android, 0, BuildOptions.InstallInBuildFolder, out err) && err == "");
-            Assert.False(BuildPipeline.ValidateLocationPathNameForBuildTarget("", BuildTarget.iOS, 0, BuildOptions.InstallInBuildFolder, out err));
-            Assert.False(BuildPipeline.ValidateLocationPathNameForBuildTarget("Builds/And/", BuildTarget.Android, 0, BuildOptions.None, out err));
-            Assert.Contains("expected a path with the extension '.apk'.", err);
-            Assert.True(BuildPipeline.ValidateLocationPathNameForBuildTarget("Builds/Web/", BuildTarget.WebGL, 0, BuildOptions.None, out err));
-            Assert.True(BuildPipeline.ValidateLocationPathNameForBuildTarget("Builds/And/Game.apk", BuildTarget.Android, 0, BuildOptions.None, out err));
-
-            var hostTarget = OperatingSystem.IsMacOS() ? BuildTarget.StandaloneOSX : BuildTarget.StandaloneLinux64;
-            Assert.False(BuildPipeline.IsBuildPlatformSupported(BuildTarget.NoTarget));
-            Assert.True(BuildPipeline.IsBuildPlatformSupported(hostTarget));
-            Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(hostTarget, BuildOptions.None));
-            Assert.Equal(PlayerConnectionInitiateMode.PlayerConnectsToHost, BuildPipeline.GetPlayerConnectionInitiateMode(hostTarget, BuildOptions.ConnectToHost));
-            Assert.Equal(PlayerConnectionInitiateMode.PlayerConnectsToHost, BuildPipeline.GetPlayerConnectionInitiateMode(hostTarget, BuildOptions.ConnectWithProfiler));
-            Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.iOS, BuildOptions.ConnectWithProfiler));
-            Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.WebGL, BuildOptions.ConnectWithProfiler));
-            Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.NoTarget, BuildOptions.ConnectWithProfiler));
-
+            // Use a controlled fake DataPath with AndroidPlayer and iOSSupport installed (and Win64/WebGL uninstalled).
+            string fakeRoot = Path.Combine(Path.GetTempPath(), $"unbound_unity_data_{Guid.NewGuid():N}");
+            string fakeData = Path.Combine(fakeRoot, "Unity.app", "Contents");
+            Directory.CreateDirectory(Path.Combine(fakeData, "PlaybackEngines", "AndroidPlayer"));
+            Directory.CreateDirectory(Path.Combine(fakeData, "PlaybackEngines", "iOSSupport"));
+            string prevDataPath = UnityInstallInfo.DataPath;
             var prevTarget = EditorUserBuildSettingsInfo.ActiveBuildTarget;
-            try
-            {
-                EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.StandaloneOSX;
-                Assert.Equal("unityjit-macos", BuildPipeline.CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel.NET_Unity_4_8));
-                Assert.Equal("unityaot-macos", BuildPipeline.CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel.NET_Standard));
-                EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.StandaloneLinux64;
-                Assert.Equal("unityjit-linux", BuildPipeline.CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel.NET_Unity_4_8));
-                Assert.Equal("unityjit", BuildPipeline.CompatibilityProfileToClassLibFolder((ApiCompatibilityLevel)999));
-            }
-            finally
-            {
-                EditorUserBuildSettingsInfo.ActiveBuildTarget = prevTarget;
-            }
-
-            Assert.EndsWith("Tools", BuildPipeline.GetBuildToolsDirectory(hostTarget));
-            Assert.Equal(
-                BuildPipeline.GetPlaybackEngineDirectory(hostTarget, BuildOptions.None, false),
-                BuildPipeline.GetPlaybackEngineDirectory(BuildTargetGroup.Standalone, hostTarget, BuildOptions.None, false));
-
             bool prevAab = EditorUserBuildSettings.buildAppBundle;
             bool prevExport = EditorUserBuildSettings.exportAsGoogleAndroidProject;
             try
             {
+                UnityInstallInfo.DataPath = fakeData;
+
+                var hostTarget = OperatingSystem.IsMacOS() ? BuildTarget.StandaloneOSX : BuildTarget.StandaloneLinux64;
+                Assert.False(BuildPipeline.IsBuildPlatformSupported(BuildTarget.NoTarget));
+                Assert.True(BuildPipeline.IsBuildPlatformSupported(hostTarget));
+                Assert.True(BuildPipeline.IsBuildPlatformSupported(BuildTarget.Android));
+                Assert.True(BuildPipeline.IsBuildPlatformSupported(BuildTarget.iOS));
+                Assert.False(BuildPipeline.IsBuildPlatformSupported(BuildTarget.StandaloneWindows64));
+                Assert.False(BuildPipeline.IsBuildPlatformSupported(BuildTarget.WebGL));
+
+                Assert.Equal(OperatingSystem.IsMacOS() ? "macos" : "linux", BuildTargetDiscovery.GetPlatformProfileSuffix(hostTarget));
+                Assert.Equal("linux", BuildTargetDiscovery.GetPlatformProfileSuffix(BuildTarget.Android));
+                Assert.Equal("macos", BuildTargetDiscovery.GetPlatformProfileSuffix(BuildTarget.iOS));
+                Assert.Equal("", BuildTargetDiscovery.GetPlatformProfileSuffix(BuildTarget.StandaloneWindows64));
+                Assert.Equal("", BuildTargetDiscovery.GetPlatformProfileSuffix(BuildTarget.WebGL));
+                Assert.Equal("", BuildTargetDiscovery.GetPlatformProfileSuffix(BuildTarget.NoTarget));
+
+                Assert.False(BuildPipeline.ValidateLocationPathNameForBuildTarget("", BuildTarget.Android, 0, BuildOptions.None, out err));
+                Assert.Equal("The 'locationPathName' parameter for BuildPipeline.BuildPlayer should not be null or empty.", err);
+                Assert.True(BuildPipeline.ValidateLocationPathNameForBuildTarget("", BuildTarget.Android, 0, BuildOptions.InstallInBuildFolder, out err) && err == "");
+                Assert.False(BuildPipeline.ValidateLocationPathNameForBuildTarget("", BuildTarget.WebGL, 0, BuildOptions.InstallInBuildFolder, out err));
+                Assert.False(BuildPipeline.ValidateLocationPathNameForBuildTarget("Builds/And/", BuildTarget.Android, 0, BuildOptions.None, out err));
+                Assert.Contains("expected a path with the extension '.apk'.", err);
+                Assert.True(BuildPipeline.ValidateLocationPathNameForBuildTarget("Builds/Web/", BuildTarget.WebGL, 0, BuildOptions.None, out err));
+                Assert.True(BuildPipeline.ValidateLocationPathNameForBuildTarget("Builds/And/Game.apk", BuildTarget.Android, 0, BuildOptions.None, out err));
+
+                Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(hostTarget, BuildOptions.None));
+                Assert.Equal(PlayerConnectionInitiateMode.PlayerConnectsToHost, BuildPipeline.GetPlayerConnectionInitiateMode(hostTarget, BuildOptions.ConnectToHost));
+                var expectedHostProf = OperatingSystem.IsMacOS()
+                    ? PlayerConnectionInitiateMode.PlayerConnectsToHost
+                    : PlayerConnectionInitiateMode.PlayerListens;
+                Assert.Equal(expectedHostProf, BuildPipeline.GetPlayerConnectionInitiateMode(hostTarget, BuildOptions.ConnectWithProfiler));
+                Assert.Equal(PlayerConnectionInitiateMode.PlayerConnectsToHost, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.Android, BuildOptions.ConnectWithProfiler));
+                Assert.Equal(PlayerConnectionInitiateMode.PlayerConnectsToHost, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.iOS, BuildOptions.ConnectWithProfiler));
+                Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.StandaloneWindows64, BuildOptions.ConnectWithProfiler));
+                Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.WebGL, BuildOptions.ConnectWithProfiler));
+                Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.NoTarget, BuildOptions.ConnectWithProfiler));
+
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.Android;
+                Assert.Equal("unityjit-linux", BuildPipeline.CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel.NET_Unity_4_8));
+                Assert.Equal("unityaot-linux", BuildPipeline.CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel.NET_Standard));
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.iOS;
+                Assert.Equal("unityjit-macos", BuildPipeline.CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel.NET_Unity_4_8));
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = BuildTarget.StandaloneWindows64;
+                Assert.Equal("unityjit-", BuildPipeline.CompatibilityProfileToClassLibFolder(ApiCompatibilityLevel.NET_Unity_4_8));
+                Assert.Equal("unityjit", BuildPipeline.CompatibilityProfileToClassLibFolder((ApiCompatibilityLevel)999));
+
+                Assert.EndsWith("Tools", BuildPipeline.GetBuildToolsDirectory(hostTarget));
+                Assert.Equal(
+                    BuildPipeline.GetPlaybackEngineDirectory(hostTarget, BuildOptions.None, false),
+                    BuildPipeline.GetPlaybackEngineDirectory(BuildTargetGroup.Standalone, hostTarget, BuildOptions.None, false));
+                Assert.Equal(
+                    BuildPipeline.GetPlaybackEngineDirectory(hostTarget, BuildOptions.None, false),
+                    BuildPipeline.GetPlaybackEngineDirectory(BuildTargetGroup.iOS, hostTarget, BuildOptions.None, false));
+
                 EditorUserBuildSettings.buildAppBundle = false;
                 EditorUserBuildSettings.exportAsGoogleAndroidProject = false;
                 Assert.Equal("apk", PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.Android, 0, BuildOptions.None));
@@ -521,21 +649,30 @@ namespace UnityEngine.Tests
                 EditorUserBuildSettings.exportAsGoogleAndroidProject = true;
                 Assert.Equal("", PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.Android, 0, BuildOptions.None));
                 Assert.Equal("", PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.iOS, 0, BuildOptions.None));
-                Assert.Equal("app", PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.StandaloneOSX, 0, BuildOptions.None));
-                Assert.Equal("exe", PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.StandaloneWindows64, 0, BuildOptions.None));
+                Assert.Equal(OperatingSystem.IsMacOS() ? "app" : "x86_64", PostprocessBuildPlayer.GetExtensionForBuildTarget(hostTarget, 0, BuildOptions.None));
+                Assert.Equal(OperatingSystem.IsMacOS() ? "" : "x86_64", PostprocessBuildPlayer.GetExtensionForBuildTarget(hostTarget, (int)StandaloneBuildSubtarget.Server, BuildOptions.None));
+                // Uninstalled target returns empty extension and false for capabilities.
+                Assert.Equal("", PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.StandaloneWindows64, 0, BuildOptions.None));
+                Assert.False(PostprocessBuildPlayer.SupportsInstallInBuildFolder(BuildTarget.StandaloneWindows64));
+                Assert.False(PostprocessBuildPlayer.SupportsLz4Compression(BuildTarget.StandaloneWindows64));
                 Assert.True(PostprocessBuildPlayer.SupportsInstallInBuildFolder(BuildTarget.Android));
-                Assert.False(PostprocessBuildPlayer.SupportsInstallInBuildFolder(BuildTarget.iOS));
+                Assert.True(PostprocessBuildPlayer.SupportsInstallInBuildFolder(BuildTarget.iOS));
+                Assert.True(PostprocessBuildPlayer.SupportsInstallInBuildFolder(hostTarget));
                 Assert.True(PostprocessBuildPlayer.SupportsLz4Compression(BuildTarget.Android));
                 Assert.True(PostprocessBuildPlayer.SupportsLz4Compression(BuildTargetGroup.Android, BuildTarget.Android));
-                Assert.False(PostprocessBuildPlayer.SupportsLz4Compression(BuildTarget.iOS));
+                Assert.True(PostprocessBuildPlayer.SupportsLz4Compression(BuildTarget.iOS));
+                Assert.True(PostprocessBuildPlayer.SupportsLz4Compression(hostTarget));
                 Assert.Throws<ArgumentException>(() => PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.NoTarget, 0, BuildOptions.None));
                 Assert.Throws<ArgumentException>(() => PostprocessBuildPlayer.SupportsInstallInBuildFolder(BuildTarget.NoTarget));
                 Assert.Throws<ArgumentException>(() => PostprocessBuildPlayer.SupportsLz4Compression(BuildTarget.NoTarget));
             }
             finally
             {
+                UnityInstallInfo.DataPath = prevDataPath;
+                EditorUserBuildSettingsInfo.ActiveBuildTarget = prevTarget;
                 EditorUserBuildSettings.buildAppBundle = prevAab;
                 EditorUserBuildSettings.exportAsGoogleAndroidProject = prevExport;
+                if (Directory.Exists(fakeRoot)) Directory.Delete(fakeRoot, true);
             }
 
             string bundlePath = Path.Combine(Path.GetTempPath(), $"unbound_bundle_{Guid.NewGuid():N}");
@@ -585,6 +722,8 @@ namespace UnityEngine.Tests
             Assert.Equal("Tools/Run", EditorUtility.ParseMenuName("Tools/Run %"));
             Assert.Equal("Tools/Run", EditorUtility.ParseMenuName("Tools/Run _"));
             Assert.Equal("A&B/Item", EditorUtility.ParseMenuName("A&B/Item"));
+            Assert.Equal("Tools/Run", EditorUtility.ParseMenuName("Tools/Run &a"));
+            Assert.Equal("Tools/Foo", EditorUtility.ParseMenuName("Tools/Foo #1/Bar"));
             Assert.Equal("A / B", EditorUtility.ParseMenuName("A / B %#x"));
             Assert.Equal("Tools/Run", EditorUtility.ParseMenuName("Tools/Run  %g"));
         }
@@ -657,6 +796,10 @@ namespace UnityEngine.Tests
                 int b14 = StubHits("UnityEditor.EditorUtility.ParseMenuName");
                 Assert.Null(EditorUtility.ParseMenuName("File/Save %s"));
                 Assert.True(StubHits("UnityEditor.EditorUtility.ParseMenuName") > b14);
+
+                int b15 = StubHits("UnityEditor.BuildTargetDiscovery.GetPlatformProfileSuffix");
+                Assert.Null(BuildTargetDiscovery.GetPlatformProfileSuffix(BuildTarget.Android));
+                Assert.True(StubHits("UnityEditor.BuildTargetDiscovery.GetPlatformProfileSuffix") > b15);
             }
             finally
             {

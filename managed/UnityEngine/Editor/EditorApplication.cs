@@ -985,7 +985,6 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorApplication.GetDefaultMainWindowTitle");
                 return default;
             }
-            if (desc == null) throw new ArgumentNullException(nameof(desc));
             string title = Application.platform == RuntimePlatform.OSXEditor
                 ? $"{desc.activeSceneName} - {desc.projectName}"
                 : $"{desc.projectName} - {desc.activeSceneName}";

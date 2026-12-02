@@ -173,8 +173,8 @@ namespace UnityEditor.Callbacks
 
         internal static Type ResolveCallbackType(string assemblyQualifiedName)
         {
-            if (string.IsNullOrEmpty(assemblyQualifiedName)) return null;
-            return Type.GetType(assemblyQualifiedName, false) ?? GameDomain.ResolveType(assemblyQualifiedName);
+            return Type.GetType(assemblyQualifiedName, false)
+                ?? (string.IsNullOrEmpty(assemblyQualifiedName) ? null : GameDomain.ResolveType(assemblyQualifiedName));
         }
     }
 
@@ -579,39 +579,80 @@ namespace UnityEditor.Callbacks
         List<Callback> PerformTopologicalSortingKahnAlgorithm(List<Callback> dependencyGraph, HashSet<string> cyclicNodes = null)
         {
             int n = dependencyGraph.Count;
-            var ordered = new List<Callback>(n);
-            var q = new Queue<Callback>();
-
-            foreach (var node in dependencyGraph)
+            var indexOf = new Dictionary<Callback, int>(n);
+            var inDegree = new int[n];
+            for (int i = 0; i < n; i++)
             {
-                if (node.incoming.Count == 0)
-                    q.Enqueue(node);
+                indexOf[dependencyGraph[i]] = i;
+                inDegree[i] = dependencyGraph[i].incoming.Count;
             }
 
-            while (q.Count != 0)
+            IEnumerable<int> GetOutgoing(int idx)
             {
-                var at = q.Dequeue();
-                ordered.Add(at);
+                foreach (var o in dependencyGraph[idx].outgoing)
+                    if (indexOf.TryGetValue(o, out int targetIdx))
+                        yield return targetIdx;
+            }
 
-                foreach (var o in at.outgoing)
+            return SortDependencyGraph(
+                dependencyGraph,
+                name,
+                static cb => cb.name,
+                GetOutgoing,
+                inDegree,
+                at =>
                 {
-                    o.incoming.Remove(at);
-                    if (o.incoming.Count == 0)
-                        q.Enqueue(o);
-                }
-                at.outgoing.Clear();
+                    var node = dependencyGraph[at];
+                    foreach (var o in node.outgoing)
+                        o.incoming.Remove(node);
+                    node.outgoing.Clear();
+                },
+                cyclicNodes);
+        }
+
+        /// <summary>Shared Kahn topological sort and Unity cycle-error formatter used by both
+        /// <see cref="OrderedCallbackCollection"/> and <see cref="Unbound.Runtime.AssetPostprocessing"/>.</summary>
+        internal static List<T> SortDependencyGraph<T>(
+            IReadOnlyList<T> nodes,
+            string collectionName,
+            Func<T, string> getName,
+            Func<int, IEnumerable<int>> getOutgoing,
+            int[] inDegree,
+            Action<int> onDequeue = null,
+            HashSet<string> cyclicNodes = null)
+        {
+            int n = nodes.Count;
+            var ordered = new List<T>(n);
+            var queue = new Queue<int>();
+            for (int i = 0; i < n; i++)
+            {
+                if (inDegree[i] == 0)
+                    queue.Enqueue(i);
             }
 
-            if (ordered.Count != dependencyGraph.Count)
+            while (queue.Count != 0)
+            {
+                int at = queue.Dequeue();
+                ordered.Add(nodes[at]);
+
+                foreach (int o in getOutgoing(at))
+                {
+                    if (--inDegree[o] == 0)
+                        queue.Enqueue(o);
+                }
+                onDequeue?.Invoke(at);
+            }
+
+            if (ordered.Count != n)
             {
                 var sb = new StringBuilder();
-                sb.Append($"Found cycles in callback dependency graph for {name}.\nThe following nodes could not be added:\n");
+                sb.Append($"Found cycles in callback dependency graph for {collectionName}.\nThe following nodes could not be added:\n");
 
-                var visited = cyclicNodes ?? new HashSet<string>();
-                foreach (var node in dependencyGraph)
+                var visited = cyclicNodes ?? new HashSet<string>(StringComparer.Ordinal);
+                for (int i = 0; i < n; i++)
                 {
-                    if (node.incoming.Count == 0) continue;
-                    PrintChildren(node, sb, visited, 0);
+                    if (inDegree[i] == 0) continue;
+                    PrintCycleChildren(i, nodes, getName, getOutgoing, sb, visited, 0);
                 }
                 Debug.LogError(sb.ToString());
             }
@@ -619,27 +660,35 @@ namespace UnityEditor.Callbacks
             return ordered;
         }
 
-        static void PrintChildren(Callback callback, StringBuilder stringBuilder, HashSet<string> visited, int depth)
+        static void PrintCycleChildren<T>(
+            int nodeIndex,
+            IReadOnlyList<T> nodes,
+            Func<T, string> getName,
+            Func<int, IEnumerable<int>> getOutgoing,
+            StringBuilder stringBuilder,
+            HashSet<string> visited,
+            int depth)
         {
-            if (visited.Contains(callback.name))
+            string nodeName = getName(nodes[nodeIndex]);
+            if (visited.Contains(nodeName))
             {
                 if (depth != 0)
                 {
                     stringBuilder.Append(new string('-', depth));
-                    stringBuilder.AppendLine($"<color=red>{callback.name}</color>");
+                    stringBuilder.AppendLine($"<color=red>{nodeName}</color>");
                 }
                 return;
             }
 
-            visited.Add(callback.name);
+            visited.Add(nodeName);
 
             if (depth != 0)
                 stringBuilder.Append(new string('-', depth));
 
-            stringBuilder.AppendLine(callback.name);
+            stringBuilder.AppendLine(nodeName);
 
-            foreach (var node in callback.outgoing)
-                PrintChildren(node, stringBuilder, visited, depth + 1);
+            foreach (int next in getOutgoing(nodeIndex))
+                PrintCycleChildren(next, nodes, getName, getOutgoing, stringBuilder, visited, depth + 1);
         }
 
         public void GenerateDependencyDiagram(string path = "DependenciesDiagram.dot")
