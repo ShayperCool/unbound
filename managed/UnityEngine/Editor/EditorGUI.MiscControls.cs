@@ -433,7 +433,7 @@ namespace UnityEditor
                 var menu = new GenericMenu();
                 for (int i = 0; i != buttonNames.Length; i++)
                     menu.AddItem(new GUIContent(buttonNames[i]), false, callback, i);
-                menu.DropDown(GUILayoutUtility.GetLastRect());
+                menu.DropDown(GUILayoutUtility.topLevel.GetLast());
             }
 
             EditorGUILayout.EndHorizontal();

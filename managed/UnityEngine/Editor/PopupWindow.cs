@@ -63,12 +63,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.PopupWindow.Show");
                 return;
             }
-            if (Compat.EditorHeaderDropdownsMeasured)
-            {
-                Show(activatorRect, windowContent, null);
-                return;
-            }
-            ShowCore(activatorRect, windowContent, null, ShowMode.PopupMenu, useInit: false);
+            Show(activatorRect, windowContent, null);
         }
 
         [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
@@ -90,10 +85,10 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.PopupWindow.Show");
                 return;
             }
-            ShowCore(activatorRect, windowContent, locationPriorityOrder, showMode, useInit: true);
+            ShowCore(activatorRect, windowContent, locationPriorityOrder, showMode);
         }
 
-        static void ShowCore(Rect activatorRect, PopupWindowContent windowContent, PopupLocation[] locationPriorityOrder, ShowMode showMode, bool useInit)
+        static void ShowCore(Rect activatorRect, PopupWindowContent windowContent, PopupLocation[] locationPriorityOrder, ShowMode showMode)
         {
             if (windowContent != null)
             {
@@ -112,8 +107,7 @@ namespace UnityEditor
             var window = CreateInstance<PopupWindow>();
             try
             {
-                if (useInit) window.Init(activatorRect, windowContent, locationPriorityOrder, showMode, true);
-                else window.OpenContent(activatorRect, windowContent);
+                window.Init(activatorRect, windowContent, locationPriorityOrder, showMode, true);
             }
             catch
             {
@@ -192,37 +186,10 @@ namespace UnityEditor
             if (this != null && m_LastWantedSize != wantedSize)
             {
                 m_LastWantedSize = wantedSize;
-                minSize = wantedSize;
-                maxSize = wantedSize;
-                position = new Rect(position.position, wantedSize);
+                Rect screenRect = ShowAsDropDownFitToScreen(m_ActivatorRect, wantedSize, m_LocationPriorityOrder);
+                position = screenRect;
+                minSize = maxSize = new Vector2(screenRect.width, screenRect.height);
             }
-        }
-
-        void OpenContent(Rect activatorRect, PopupWindowContent content)
-        {
-            hideFlags = HideFlags.DontSave;
-            wantsMouseMove = true;
-            m_Content = content;
-            m_UserContent = null;
-            content.editorWindow = this;
-            content.OnOpen();
-            if (this == null) return;
-
-            ShowAsDropDown(GUIUtility.GUIToScreenRect(activatorRect), Vector2.zero);
-            Focus();
-            if (this == null) return;
-
-            m_UserContent = content.CreateGUI();
-            if (this == null) return;
-            if (m_UserContent != null)
-            {
-                var popupRoot = new VisualElement();
-                popupRoot.Add(m_UserContent);
-                return;
-            }
-
-            var size = content.GetWindowSize();
-            if (this != null) position = new Rect(position.position, size);
         }
 
         protected virtual void OnEnable() => AssemblyReloadEvents.beforeAssemblyReload += Close;

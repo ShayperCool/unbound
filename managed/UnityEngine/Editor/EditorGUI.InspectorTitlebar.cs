@@ -468,7 +468,6 @@ namespace UnityEditor
 
         static bool DrawHelpButton(Rect position, Object[] objs)
         {
-            if (objs == null || objs.Length == 0) return false;
             var obj = objs[0];
             if (!Help.HasHelpForObject(obj)) return false;
             bool wasEditorDisabled = GUI.enabled;

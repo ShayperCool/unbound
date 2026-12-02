@@ -550,7 +550,7 @@ namespace UnityEditor
                 return;
             }
             position = ShowAsDropDownFitToScreen(buttonRect, windowSize, locationPriorityOrder);
-            if (IsPopupShowMode(mode))
+            if (mode == ShowMode.PopupMenu)
                 ShowPopupWithMode(mode, giveFocus);
             else
                 ShowWithMode(mode);
@@ -585,9 +585,6 @@ namespace UnityEditor
             }
             return new Rect(buttonRect.x, buttonRect.yMax, windowSize.x, windowSize.y);
         }
-
-        static bool IsPopupShowMode(ShowMode mode) =>
-            mode == ShowMode.PopupMenu || mode == ShowMode.NoShadow || mode == ShowMode.Tooltip;
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
         internal void ShowWithMode(ShowMode mode)

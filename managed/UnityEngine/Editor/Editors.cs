@@ -422,8 +422,29 @@ namespace UnityEditor
 
             if (GUILayout.Button(HeaderOpenContent, EditorStyles.miniButton))
             {
-                AssetDatabase.OpenAsset(assets);
-                GUIUtility.ExitGUI();
+                if (assets == null)
+                    throw new ArgumentNullException(nameof(assets));
+
+                var paths = new string[assetCount];
+                for (int i = 0; i < assetCount; i++)
+                    paths[i] = AssetDatabase.GetAssetPath(assets[i]);
+
+                bool openAssets = AssetDatabase.MakeEditable(paths,
+                    "Do you want to check out " +
+                    (assetCount > 1 ? string.Format("these {0} files?", assetCount) : "this file?"));
+
+                if (openAssets && assetCount > 1)
+                {
+                    openAssets = EditorUtility.DisplayDialog("Open Selected Assets?",
+                        string.Format("Are you sure you want to open {0} selected assets?", assetCount), "Open",
+                        "Cancel");
+                }
+
+                if (openAssets)
+                {
+                    AssetDatabase.OpenAsset(assets);
+                    GUIUtility.ExitGUI();
+                }
             }
 
             GUI.enabled = previousGUIState;
@@ -539,7 +560,7 @@ namespace UnityEditor
                 editor.DrawPostIconContent(iconRect);
 
             Rect titleRect;
-            var titleHeight = EditorGUI.kSingleLineHeight;
+            var titleHeight = EditorGUI.lineHeight;
             if (editor)
             {
                 Rect helpAndSettingsRect = editor.DrawHeaderHelpAndSettingsGUI(r);
@@ -584,7 +605,8 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.Editor.CheckForMainObjectNameMismatch");
                 return;
             }
-            if (editor && editor.target && AssetDatabase.IsNativeAsset(editor.target) && AssetDatabase.IsMainAsset(editor.target))
+            if (editor && editor.target && AssetDatabase.IsNativeAsset(editor.target) && AssetDatabase.IsMainAsset(editor.target)
+                && !Unsupported.GetSerializedAssetInterfaceSingleton(editor.target.name))
             {
                 var mainObjectName = editor.target.name;
                 var assetPath = AssetDatabase.GetAssetPath(editor.target);
