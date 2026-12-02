@@ -699,9 +699,7 @@ namespace UnityEngine.VFX
         public void SetAnimationCurve(int nameID, AnimationCurve c)
         {
             RequireValue(c, nameof(c));
-            var copy = new AnimationCurve();
-            copy.CopyFrom(c);
-            SetObject(nameID, VFXValueType.Curve, copy);
+            SetObject(nameID, VFXValueType.Curve, Copy(c));
         }
 
         /// <summary>The property takes a copy of the gradient.</summary>

@@ -70,6 +70,10 @@ namespace UnityEditor.VFX
         /// <summary>Every object the file serializes besides the resource itself.</summary>
         internal Object[] m_Contents = Array.Empty<Object>();
 
+        /// <summary>The asset GUID this resource was loaded from (kept after <see cref="DeleteAtPath"/>
+        /// evicts it so <see cref="AssetDatabase.GetAssetPath(Object)"/> still reports the path).</summary>
+        internal string m_AssetGuid;
+
         public VisualEffectResource() { }
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
@@ -516,14 +520,14 @@ namespace UnityEditor.VFX
                 Stubs.NotImplemented("UnityEditor.VFX.VisualEffectResource.DeleteAtPath");
                 return;
             }
-            // Measured on Unity 6000.0.71f1 (tests/projects/vfxresourcerest resource.deleteAtPath.existing):
-            // DeleteAtPath leaves the .vfx file on disk and keeps existing managed references alive,
-            // while evicting the cached loaded resource so a subsequent GetResourceAtPath reloads fresh
-            // from disk with unsaved edits discarded.
+            // Measured on Unity 6000.0.71f1 (tests/projects/vfxresourcerest resource.deleteAtPath.{existing,compiled}):
+            // DeleteAtPath leaves the .vfx file on disk, preserves the imported VisualEffectAsset and its
+            // compiled shaders/materials, and keeps existing managed references alive, while evicting the
+            // cached VisualEffectResource so the next GetResourceAtPath reloads fresh from disk.
             if (string.IsNullOrEmpty(path) || !VisualEffectImports.IsGraphPath(path)) return;
-            var guid = AssetDatabase.AssetPathToGUID(path);
+            var guid = AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets);
             if (!string.IsNullOrEmpty(guid))
-                AssetDatabaseRuntime.Invalidate(guid);
+                VisualEffectImports.EvictResource(guid);
         }
 
         [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
@@ -534,7 +538,7 @@ namespace UnityEditor.VFX
                 Stubs.NotImplemented("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
                 return;
             }
-            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(path)))
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets)))
             {
                 Debug.LogError($"Invalid path:{path}");
                 return;

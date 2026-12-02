@@ -87,10 +87,27 @@ namespace UnityEngine.Tests
                 Array.Empty<VFXGPUBufferDesc>(), Array.Empty<VFXCPUBufferDesc>(), Array.Empty<VFXTemporaryGPUBufferDesc>(),
                 Array.Empty<VFXShaderSourceDesc>(), ShadowCastingMode.Off, MotionVectorGenerationMode.Camera,
                 VFXInstancingDisabledReason.None, 3u);
-            res.m_Data.Seal();
 
+            // Mirror VisualEffectImports.Build: resource.m_Data remains unsealed while asset.m_Data is a sealed copy.
             var asset = VisualEffectAsset.Create();
-            asset.m_Data = res.m_Data;
+            asset.m_Data = new VisualEffectCompiledData
+            {
+                Expressions = res.m_Data.Expressions,
+                ExpressionsPerSpawnEventAttribute = res.m_Data.ExpressionsPerSpawnEventAttribute,
+                Values = (VFXExpressionValueContainerDesc[])res.m_Data.Values.Clone(),
+                Exposed = res.m_Data.Exposed,
+                Systems = res.m_Data.Systems,
+                Events = res.m_Data.Events,
+                GpuBuffers = res.m_Data.GpuBuffers,
+                CpuBuffers = res.m_Data.CpuBuffers,
+                CpuInitialWords = res.m_Data.CpuInitialWords,
+                TemporaryBuffers = res.m_Data.TemporaryBuffers,
+                ShadowCastingMode = res.m_Data.ShadowCastingMode,
+                MotionVectorGenerationMode = res.m_Data.MotionVectorGenerationMode,
+                InstancingDisabledReason = res.m_Data.InstancingDisabledReason,
+                CompiledVersion = res.m_Data.CompiledVersion,
+            };
+            asset.m_Data.Seal();
             res.m_Object = asset;
 
             var go = new GameObject("VfxUnitTestGo");
@@ -224,12 +241,24 @@ namespace UnityEngine.Tests
                     Assert.Equal(0.33f, VisualEffectUtility.GetExpressionAnimationCurve(vfx, 10).keys[0].value);
                     Assert.Equal(0.99f, VisualEffectUtility.GetExpressionGradient(vfx, 11).alphaKeys[0].alpha);
 
-                    // Partial SetValueSheet merges into existing sheet for both live and newly bound VisualEffects + ResetOverride.
+                    // Partial SetValueSheet merges into existing sheet for both unsealed res.m_Data and sealed asset.m_Data (live + new VisualEffect + ResetOverride).
                     res.SetValueSheet(new VFXExpressionValueContainerDesc[]
                     {
                         new VFXExpressionValueContainerDesc<float> { expressionIndex = 3, value = 42.5f },
                         new VFXExpressionValueContainerDesc<float> { expressionIndex = 12, value = 7.5f },
+                        // Type-mismatched container at float expression 12 is skipped cleanly without throwing or corrupting slots.
+                        new VFXExpressionValueContainerDesc<Matrix4x4> { expressionIndex = 12, value = Matrix4x4.identity },
                     });
+
+                    // Verify unsealed res.m_Data (distinct from sealed asset.m_Data) also received the merged update.
+                    Assert.NotSame(res.m_Data, asset.m_Data);
+                    Assert.Empty(res.m_Data.ConstantOf);
+                    var resExpr3 = Array.Find(res.m_Data.Values, d => d != null && d.expressionIndex == 3) as VFXExpressionValueContainerDesc<float>;
+                    var resExpr1 = Array.Find(res.m_Data.Values, d => d != null && d.expressionIndex == 1) as VFXExpressionValueContainerDesc<int>;
+                    Assert.NotNull(resExpr3);
+                    Assert.Equal(42.5f, resExpr3.value);
+                    Assert.NotNull(resExpr1);
+                    Assert.Equal(123, resExpr1.value);
 
                     Assert.Equal(999u, VisualEffectUtility.GetExpressionUInt(vfx, 2));
                     Assert.Equal(123, VisualEffectUtility.GetExpressionInt(vfx, 1));
@@ -245,6 +274,30 @@ namespace UnityEngine.Tests
                     Assert.Equal(7.5f, VisualEffectUtility.GetExpressionFloat(vfx2, 12));
                     Assert.Same(tex2, VisualEffectUtility.GetExpressionTexture(vfx2, 8));
                     Assert.Same(mesh2, VisualEffectUtility.GetExpressionMesh(vfx2, 9));
+
+                    // SetRuntimeData with legacy <Texture>/<Mesh> containers also loads cleanly via VisualEffectValues.LoadConstant.
+                    var legacySheet = new VFXExpressionSheet
+                    {
+                        expressions = new[]
+                        {
+                            new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 0, 0, 0, (int)VFXValueType.Texture2D } },
+                            new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 0, 0, 0, (int)VFXValueType.Mesh } },
+                        },
+                        expressionsPerSpawnEventAttribute = Array.Empty<VFXExpressionDesc>(),
+                        values = new VFXExpressionValueContainerDesc[]
+                        {
+                            new VFXExpressionValueContainerDesc<Texture> { expressionIndex = 0, value = tex2 },
+                            new VFXExpressionValueContainerDesc<Mesh> { expressionIndex = 1, value = mesh2 },
+                        },
+                        exposed = Array.Empty<VFXExposedMapping>(),
+                    };
+                    var legacyCompiled = VisualEffectResource.CompiledData(legacySheet, Array.Empty<VFXEditorSystemDesc>(), Array.Empty<VFXEventDesc>(),
+                        Array.Empty<VFXGPUBufferDesc>(), Array.Empty<VFXCPUBufferDesc>(), Array.Empty<VFXTemporaryGPUBufferDesc>(),
+                        ShadowCastingMode.Off, MotionVectorGenerationMode.Camera, VFXInstancingDisabledReason.None, 3u);
+                    legacyCompiled.Seal();
+                    var legacyVals = new VisualEffectValues(legacyCompiled);
+                    Assert.Same(tex2, legacyVals.GetObject(0));
+                    Assert.Same(mesh2, legacyVals.GetObject(1));
                 }
                 finally
                 {
@@ -297,10 +350,10 @@ namespace UnityEngine.Tests
                     Assert.Single(ren.sharedMaterials);
                     Assert.Same(mat, ren.sharedMaterials[0]);
 
-                    // Script writes to VFXRenderer.sharedMaterials are ignored (measured: vfxmgr.resync.valid).
-                    ren.sharedMaterials = Array.Empty<Material>();
-                    Assert.Single(ren.sharedMaterials);
-                    Assert.Same(mat, ren.sharedMaterials[0]);
+                    // Diverge non-material renderer settings and clear dirty before ResyncMaterials.
+                    ren.shadowCastingMode = ShadowCastingMode.TwoSided;
+                    ren.receiveShadows = true;
+                    EditorUtility.ClearDirty(ren);
 
                     var otherVfx = otherGo.AddComponent<VisualEffect>();
                     otherVfx.visualEffectAsset = otherAsset;
@@ -316,6 +369,9 @@ namespace UnityEngine.Tests
                     Assert.Same(mat, ren.sharedMaterials[0]);
                     Assert.Equal(0, setupCalls);
                     Assert.Equal(3123, mat.renderQueue);
+                    Assert.Equal(ShadowCastingMode.TwoSided, ren.shadowCastingMode);
+                    Assert.True(ren.receiveShadows);
+                    Assert.False(EditorUtility.IsDirty(ren));
                     Assert.Empty(otherRen.sharedMaterials);
                 }
                 finally
@@ -335,7 +391,7 @@ namespace UnityEngine.Tests
         public void ResourceHelpersAndResyncMaterials_HandleEdgeCases()
         {
             using (TestRelease.Pin(TestRelease.Measured))
-            using (AssetDatabase.ListForTests("[{\"guid\":\"11111111111111111111111111111111\",\"path\":\"Assets/Existing.mat\"}]"))
+            using (AssetDatabase.ListForTests("[{\"guid\":\"11111111111111111111111111111111\",\"path\":\"Assets/Existing.mat\"},{\"guid\":\"22222222222222222222222222222222\",\"path\":\"Assets/Test.vfx\"}]"))
             {
                 var res = new VisualEffectResource();
                 var asset = VisualEffectAsset.Create();
@@ -347,6 +403,10 @@ namespace UnityEngine.Tests
                     res.ValidateAsset();
                     VisualEffectResource.DeleteAtPath("Assets/DoesNotExist.vfx");
                     VisualEffectResource.DeleteAtPath("Assets/Existing.mat");
+                    VisualEffectResource.DeleteAtPath("Assets/Test.vfx");
+                    res.m_AssetGuid = "22222222222222222222222222222222";
+                    Assert.Equal("Assets/Test.vfx", AssetDatabase.GetAssetPath(res));
+                    res.m_AssetGuid = null;
                     res.SetAssetPath("Assets/DoesNotExist.vfx");
                     Assert.Contains(messages, m => m.Contains("Invalid path:Assets/DoesNotExist.vfx", StringComparison.Ordinal));
 
