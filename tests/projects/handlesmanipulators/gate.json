@@ -9,6 +9,7 @@
     "managed/UnityEngine/Editor/Handles.Manipulators.cs",
     "managed/UnityEngine/Editor/Handles.Math.cs",
     "managed/UnityEngine/Editor/Handles.State.cs",
+    "managed/UnityEngine/Editor/SceneViews.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "tests/projects/uitkbindings/Assets/Scenes/",
     "tests/projects/uitkbindings/Assets/Scenes.meta",
