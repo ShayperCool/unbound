@@ -1517,7 +1517,8 @@ namespace UnityEditor
                 Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.PowerSlider");
                 return default;
             }
-            return EditorGUI.PowerSlider(GetSliderRect(true, options), label, value, leftValue, rightValue, power);
+            Rect r = s_LastRect = GetSliderRect(true, options);
+            return EditorGUI.PowerSlider(r, label, value, leftValue, rightValue, power);
         }
 
         public static int IntSlider(int value, int leftValue, int rightValue, params GUILayoutOption[] options) =>

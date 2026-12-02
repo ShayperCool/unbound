@@ -330,7 +330,7 @@ namespace UnityEditor
             UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.ClearDomainState(oldContext);
             UnityEngine.UIElements.UIElementsUtility.ClearContainerStack();
             UnityEditorInternal.SpriteMaskUtility.ClearDomainState();
-            UnityEditor.TerrainTools.PaintDetailsToolUtility.ResetDetailsUtilityData();
+            UnityEditor.TerrainTools.PaintDetailsToolUtility.ClearDomainState();
         }
 
         internal static void StripAllDomainDelegates(AssemblyLoadContext oldContext)

@@ -275,12 +275,54 @@ namespace Unbound.Runtime
         static string BlankComments(string source) =>
             s_SourceTrivia.Replace(source, m => m.Value[0] == '"' ? m.Value : s_NonNewline.Replace(m.Value, " "));
 
+        static string BlankCommentsAndStrings(string source) =>
+            s_SourceTrivia.Replace(source, m => s_NonNewline.Replace(m.Value, " "));
+
         /// <summary>Whether shader program source declares a vertex <c>TANGENT</c> semantic or
-        /// standard tangent vertex input struct (<c>appdata_tan</c>/<c>appdata_full</c>).</summary>
-        internal static bool HasTangentChannel(string source)
+        /// standard tangent vertex input struct (<c>appdata_tan</c>/<c>appdata_full</c>).
+        /// Returns null (so <see cref="UnityEngine.Shader.HasTangentChannelPass"/> emits
+        /// <c>Stubs.Ignored</c>) when the source uses constructs Unbound cannot fully analyze
+        /// (<c>#include</c>/<c>#include_with_pragmas</c>/<c>#pragma surface</c> without an inline
+        /// match, or for full ShaderLab sources: multiple <c>SubShader</c> blocks, <c>UsePass</c>,
+        /// <c>Fallback "..."</c>, <c>RenderPipeline</c>, <c>LOD</c>, or
+        /// <c>#pragma exclude_renderers</c>/<c>only_renderers</c>).</summary>
+        internal static bool? HasTangentChannel(string source, bool isPassProgram = false)
         {
             if (string.IsNullOrEmpty(source)) return false;
-            return s_TangentSemantic.IsMatch(BlankComments(source));
+            string stripped = BlankComments(source);
+            if (!isPassProgram)
+            {
+                if (s_SubShaderDecl.Matches(stripped).Count > 1
+                    || s_UsePassDecl.IsMatch(stripped)
+                    || s_FallbackDecl.IsMatch(stripped)
+                    || s_RenderPipelineTag.IsMatch(stripped)
+                    || s_LodDecl.IsMatch(stripped))
+                    return null;
+            }
+
+            bool sawIncludeOrSurface = false;
+            using var reader = new System.IO.StringReader(stripped);
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                var trimmed = line.TrimStart();
+                if (trimmed.Length == 0 || trimmed[0] != '#') continue;
+                var parts = trimmed.Substring(1).Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 0) continue;
+                if (parts[0] == "include" || parts[0] == "include_with_pragmas")
+                    sawIncludeOrSurface = true;
+                else if (parts[0] == "pragma" && parts.Length >= 2)
+                {
+                    if (!isPassProgram && (parts[1] == "exclude_renderers" || parts[1] == "only_renderers"))
+                        return null;
+                    if (parts[1] == "surface")
+                        sawIncludeOrSurface = true;
+                }
+            }
+
+            if (s_TangentSemantic.IsMatch(BlankCommentsAndStrings(source)))
+                return true;
+            return sawIncludeOrSurface ? null : false;
         }
 
         /// <summary>Whether simple single-SubShader in-memory ShaderLab source declares GPU instancing

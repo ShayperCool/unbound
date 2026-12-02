@@ -14,6 +14,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
+    [Collection("Serial")]
     public sealed class EditorTerrainToolsStaticTests : IDisposable
     {
         readonly List<Object> m_Created = new List<Object>();
@@ -31,7 +32,7 @@ namespace UnityEngine.Tests
             GraphicsSettings.defaultRenderPipeline = m_PrevDefaultRp;
             Selection.activeObject = m_PrevSelection;
             UnityEditorInternal.SpriteMaskUtility.ClearDomainState();
-            PaintDetailsToolUtility.ResetDetailsUtilityData();
+            PaintDetailsToolUtility.ClearDomainState();
             for (int i = m_Created.Count - 1; i >= 0; i--)
                 if (m_Created[i] != null) Object.DestroyImmediate(m_Created[i]);
         }
@@ -152,7 +153,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void TerrainPaintTool_BrushesOverlay_And_DetailsTreesUtilities_MatchMeasuredBehavior()
         {
-            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var pin = TestRelease.Pin(TestRelease.Measured);
 
             // ITerrainPaintToolWithOverlays defaults
             ITerrainPaintToolWithOverlays minIface = new MinimalOverlayIface();
@@ -240,7 +241,16 @@ namespace UnityEngine.Tests
             Assert.Equal("Missing", icons[1].text);
             Assert.Null(icons[1].image);
 
+            // PaintDetailsToolUtility.DrawClampedDetailPatchGUI + ClampedDetailPatchesGUI stub
+            PaintDetailsToolUtility.DrawClampedDetailPatchGUI(-1, null, Vector2.zero, t1, null);
+            Assert.Throws<NullReferenceException>(() =>
+                PaintDetailsToolUtility.DrawClampedDetailPatchGUI(0, new List<Vector4>(), Vector2.zero, t1, null));
+            Stubs.Forget("UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI");
+            _ = PaintDetailsToolUtility.ClampedDetailPatchesGUI(t1, out _, out _);
+            Assert.Contains(Stubs.HitReport(), kv => kv.Key == "UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI" && kv.Value > 0);
+
             // TerrainEditorUtility + PaintTreesUtils + TerrainInspectorUtil
+            var mat = Track(new Material(Shader.Find("Hidden/InternalErrorShader")));
             var lodGo = Track(new GameObject("LodTree"));
             var lodGroup = lodGo.AddComponent<LODGroup>();
             var lodChild = new GameObject("LodChild");
@@ -251,13 +261,62 @@ namespace UnityEngine.Tests
             mesh.RecalculateBounds();
             lodChild.AddComponent<MeshFilter>().sharedMesh = mesh;
             var cmr = lodChild.AddComponent<MeshRenderer>();
+            cmr.sharedMaterial = mat;
             lodGroup.SetLODs(new[] { new LOD(0.1f, new Renderer[] { cmr }) });
 
             var childOnlyGo = Track(new GameObject("ChildOnly"));
             var childMeshGo = new GameObject("Sub");
             childMeshGo.transform.SetParent(childOnlyGo.transform, false);
             childMeshGo.AddComponent<MeshFilter>().sharedMesh = mesh;
-            childMeshGo.AddComponent<MeshRenderer>();
+            childMeshGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+            var scaledGo = Track(new GameObject("ScaledTree"));
+            scaledGo.transform.localScale = new Vector3(2f, 3f, 2f);
+            scaledGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            scaledGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+            var rotGo = Track(new GameObject("RotTree"));
+            rotGo.transform.localRotation = Quaternion.Euler(0f, 90f, 0f);
+            rotGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            rotGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+            var offsetLodGo = Track(new GameObject("OffsetLodTree"));
+            offsetLodGo.transform.localScale = new Vector3(2f, 1f, 1f);
+            var offsetLg = offsetLodGo.AddComponent<LODGroup>();
+            var offsetChild = new GameObject("OffsetChild");
+            offsetChild.transform.SetParent(offsetLodGo.transform, false);
+            offsetChild.transform.localPosition = new Vector3(5f, 0f, 0f);
+            offsetChild.transform.localScale = new Vector3(1f, 2f, 1f);
+            offsetChild.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var offsetMr = offsetChild.AddComponent<MeshRenderer>();
+            offsetMr.sharedMaterial = mat;
+            offsetLg.SetLODs(new[] { new LOD(0.1f, new Renderer[] { offsetMr }) });
+
+            var twoChildLodGo = Track(new GameObject("TwoChildLodTree"));
+            var twoLg = twoChildLodGo.AddComponent<LODGroup>();
+            var tcA = new GameObject("TC_A");
+            tcA.transform.SetParent(twoChildLodGo.transform, false);
+            tcA.transform.localPosition = new Vector3(-2f, 0f, 0f);
+            tcA.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var tcMrA = tcA.AddComponent<MeshRenderer>();
+            tcMrA.sharedMaterial = mat;
+            var tcB = new GameObject("TC_B");
+            tcB.transform.SetParent(twoChildLodGo.transform, false);
+            tcB.transform.localPosition = new Vector3(2f, 0f, 0f);
+            tcB.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var tcMrB = tcB.AddComponent<MeshRenderer>();
+            tcMrB.sharedMaterial = mat;
+            twoLg.SetLODs(new[] { new LOD(0.1f, new Renderer[] { tcMrA, tcMrB }) });
+
+            var disabledGo = Track(new GameObject("DisabledMrTree"));
+            disabledGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var disabledMr = disabledGo.AddComponent<MeshRenderer>();
+            disabledMr.sharedMaterial = mat;
+            disabledMr.enabled = false;
+
+            var noMatGo = Track(new GameObject("NoMatTree"));
+            noMatGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            noMatGo.AddComponent<MeshRenderer>().sharedMaterials = Array.Empty<Material>();
 
             Assert.False(TerrainEditorUtility.IsLODTreePrototype(null));
             Assert.False(TerrainEditorUtility.IsLODTreePrototype(plainGo));
@@ -269,18 +328,39 @@ namespace UnityEngine.Tests
                 new TreePrototype { prefab = plainGo },
                 new TreePrototype { prefab = lodGo },
                 new TreePrototype { prefab = childOnlyGo },
+                new TreePrototype { prefab = scaledGo },
+                new TreePrototype { prefab = rotGo },
+                new TreePrototype { prefab = offsetLodGo },
+                new TreePrototype { prefab = twoChildLodGo },
+                new TreePrototype { prefab = disabledGo },
+                new TreePrototype { prefab = noMatGo },
             };
-            Assert.Equal(4, TerrainInspectorUtil.GetPrototypeCount(t1.terrainData));
+            Assert.Equal(10, TerrainInspectorUtil.GetPrototypeCount(t1.terrainData));
             Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 0));
             Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 1));
             Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 2));
             Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 3));
+            Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 4));
+            Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 5));
+            Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 6));
+            Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 7));
+            Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 8));
+            Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 9));
+            Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, -1));
+            Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 99));
             Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 0).x));
             Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 3).x));
+            Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 9).x));
+            Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, -1).x));
             Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 2));
+            Assert.Equal(new Vector3(2f, 6f, 4f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 4));
+            Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 5));
+            Assert.Equal(new Vector3(2f, 4f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 6));
+            Assert.Equal(new Vector3(3f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 7));
+            Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 8));
 
             Assert.False(PaintTreesUtils.ValidateTreePrototype(t1, -1));
-            Assert.False(PaintTreesUtils.ValidateTreePrototype(t1, 4));
+            Assert.False(PaintTreesUtils.ValidateTreePrototype(t1, 10));
             Assert.True(PaintTreesUtils.ValidateTreePrototype(t1, 2));
             Assert.False(PaintTreesUtils.ValidateTreePrototype(t1, 3));
 
@@ -291,9 +371,26 @@ namespace UnityEngine.Tests
             Assert.Equal(1, t1.terrainData.treeInstanceCount);
 
             TerrainEditorUtility.RemoveTree(t1, 0);
-            Assert.Equal(3, t1.terrainData.treePrototypes.Length);
+            Assert.Equal(9, t1.terrainData.treePrototypes.Length);
             TerrainEditorUtility.RemoveDetail(t1, 0);
             Assert.Single(t1.terrainData.detailPrototypes);
+
+            // EditorGUILayout.PowerSlider records s_LastRect
+            var prevEvent = Event.current;
+            Event.current = new Event { type = EventType.Layout };
+            GUIUtility.BeginGUI(0, 77, 0);
+            try
+            {
+                EditorGUILayout.s_LastRect = default;
+                float ps = EditorGUILayout.PowerSlider("P", 0.5f, 0f, 1f, 2f);
+                Assert.Equal(0.5f, ps);
+                Assert.True(EditorGUILayout.s_LastRect.height > 0f);
+            }
+            finally
+            {
+                GUIUtility.EndGUI(0);
+                Event.current = prevEvent;
+            }
         }
 
         [Fact]
@@ -309,6 +406,9 @@ namespace UnityEngine.Tests
             var mat = Track(new Material(Shader.Find("Hidden/InternalErrorShader")));
             var sh = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/NoTan\" { SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; };\nENDCG } } }", false));
             var shTan = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Tan\" { SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nENDCG } } }", false));
+            var shStringTan = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/String : TANGENT\" { Properties { _A (\"appdata_full\", Float) = 0 } SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; };\nENDCG } } }", false));
+            var shInclude = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Inc\" { SubShader { Pass { CGPROGRAM\n#include \"UnityCG.cginc\"\nstruct a { float4 v : POSITION; };\nENDCG } } }", false));
+            var shMultiSub = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/MultiSub\" { SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nENDCG } } SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; };\nENDCG } } }", false));
             rp.DefaultMat = mat;
             rp.TerrainMat = mat;
             rp.DefaultSh = sh;
@@ -325,10 +425,41 @@ namespace UnityEngine.Tests
             Assert.Throws<ArgumentNullException>(() => ShaderUtil.HasTangentChannel(null));
             Assert.False(ShaderUtil.HasTangentChannel(sh));
             Assert.True(ShaderUtil.HasTangentChannel(shTan));
+            Assert.False(ShaderUtil.HasTangentChannel(shStringTan));
+
+            Assert.Null(ShaderLab.HasTangentChannel("#include \"UnityCG.cginc\"\nstruct a { float4 v : POSITION; };", isPassProgram: true));
+            Assert.True(ShaderLab.HasTangentChannel("#include \"UnityCG.cginc\"\nstruct a { float4 v : POSITION; float4 t : TANGENT; };", isPassProgram: true));
+
+            var capturedLogs = new List<string>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new LogCapture(capturedLogs);
+            try
+            {
+                Stubs.Forget("ShaderUtil.HasTangentChannel of a shader Unbound cannot read");
+                Assert.False(ShaderUtil.HasTangentChannel(shInclude));
+                Assert.Contains(capturedLogs, l => l.Contains("ShaderUtil.HasTangentChannel of a shader Unbound cannot read"));
+
+                capturedLogs.Clear();
+                Stubs.Forget("ShaderUtil.HasTangentChannel of a shader Unbound cannot read");
+                Assert.False(ShaderUtil.HasTangentChannel(shMultiSub));
+                Assert.Contains(capturedLogs, l => l.Contains("ShaderUtil.HasTangentChannel of a shader Unbound cannot read"));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+        }
+
+        sealed class LogCapture : ILogHandler
+        {
+            readonly List<string> m_Lines;
+            public LogCapture(List<string> lines) => m_Lines = lines;
+            public void LogException(Exception exception, Object context) => m_Lines.Add(exception.Message);
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) => m_Lines.Add(string.Format(format, args));
         }
 
         [Fact]
-        public void UnmeasuredRelease_ReportsNotImplemented()
+        public void UnmeasuredRelease_ReportsNotImplemented_And_DomainReloadClearIsQuiet()
         {
             using var pin = TestRelease.Pin(TestRelease.Unmeasured);
             Assert.False(Compat.EditorTerrainToolsStaticMeasured);
@@ -352,6 +483,11 @@ namespace UnityEngine.Tests
                 "UnityEditor.TerrainEditorUtility.IsLODTreePrototype",
             };
             foreach (var k in keys) Stubs.Forget(k);
+
+            GameDomain.Load(Array.Empty<GameAssembly>(), facadeDir: null, collectible: true);
+            Assert.True(EditStartupDomainReload.Reload());
+            Assert.Equal(0, HitsOf("UnityEditor.TerrainTools.PaintDetailsToolUtility.ResetDetailsUtilityData"));
+            Assert.Equal(0, HitsOf("UnityEditorInternal.SpriteMaskUtility.EnableDebugMode"));
 
             UnityEditorInternal.SpriteMaskUtility.EnableDebugMode(true);
             _ = TerrainUtility.ValidTerrainsExist();
