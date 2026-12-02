@@ -860,7 +860,22 @@ namespace Unbound.Runtime
             return s_SceneAssets.TryGetValue(scene.Handle.Value, out var data) ? data : null;
         }
 
-        internal static void SetSceneData(SceneData scene, Object data, bool registerInWorld = true)
+        /// <summary>Updates the scene's serialized <c>m_NavMeshData</c> reference without modifying
+        /// the live <see cref="NavWorld"/> (measured: tests/projects/navmesheditor
+        /// <c>navb.sceneData.sample</c>, <c>navb.multi.two</c>).</summary>
+        internal static void SetSceneData(SceneData scene, Object data)
+        {
+            if (scene == null) return;
+            int handle = scene.Handle.Value;
+            if (data == null)
+                s_SceneAssets.Remove(handle);
+            else
+                s_SceneAssets[handle] = data;
+        }
+
+        /// <summary>Replaces both the scene's <c>m_NavMeshData</c> reference and its live
+        /// <see cref="NavWorld"/> instance after a legacy <c>BuildNavMesh</c> bake.</summary>
+        internal static void SetBakedData(SceneData scene, Object data)
         {
             if (scene == null) return;
             int handle = scene.Handle.Value;
@@ -871,7 +886,7 @@ namespace Unbound.Runtime
                 return;
             }
             s_SceneAssets[handle] = data;
-            if (registerInWorld && data is NavMeshData navMeshData)
+            if (data is NavMeshData navMeshData)
                 s_ByScene[handle] = NavWorld.AddData(navMeshData, navMeshData.position, navMeshData.rotation);
         }
 

@@ -229,11 +229,33 @@ public static class NavMeshEditorRunner
         try { UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes(new[] { "Assets/Scenes/Baked.unity", "Assets/Scenes/Baked.unity" }); }
         catch (Exception e) { dupErr = "ERR:" + e.GetType().Name + ":" + e.Message; }
         Emit("navb.multi.dup", dupErr);
+        string nullDupErr = "ok";
+        try { UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes(new string[] { null, null }); }
+        catch (Exception e) { nullDupErr = "ERR:" + e.GetType().Name + ":" + e.Message; }
+        Emit("navb.multi.nullDup", nullDupErr);
+        string missingErr = "ok";
+        try { UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes(new[] { "Assets/Scenes/DoesNotExist.unity" }); }
+        catch (Exception e) { missingErr = "ERR:" + e.GetType().Name; }
+        Emit("navb.multi.missing", missingErr);
+
+        // Dirty-scene control: SaveCurrentModifiedScenesIfUserWantsTo cancels in batch mode and returns early
+        var dirtyScene = EditorSceneManager.GetActiveScene();
+        EditorSceneManager.MarkSceneDirty(dirtyScene);
+        string multiDirty = TryEval(() => { UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes(new[] { "Assets/Scenes/Second.unity" }); return "ok"; });
+        Emit("navb.multi.dirty", $"res={multiDirty}|active={EditorSceneManager.GetActiveScene().path}|dirty={EditorSceneManager.GetActiveScene().isDirty}");
+        EditorSceneManager.OpenScene("Assets/Scenes/Baked.unity", OpenSceneMode.Single);
+
         string multiSingle = TryEval(() => { UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes(new[] { "Assets/Scenes/Second.unity" }); return "ok"; });
         bool multiHasData = (sceneDataProp?.GetValue(null) as UnityEngine.Object) != null;
-        bool multiSampleHit = NavMesh.SamplePosition(new Vector3(17f, 0f, 2f), out _, 5f, NavMesh.AllAreas);
-        bool multiSampleMiss = NavMesh.SamplePosition(new Vector3(100f, 0f, 100f), out _, 2f, NavMesh.AllAreas);
-        Emit("navb.multi.single", $"res={multiSingle}|active={EditorSceneManager.GetActiveScene().path}|scenes={EditorSceneManager.sceneCount}|hasData={multiHasData}|hit={multiSampleHit}|miss={multiSampleMiss}");
+        Emit("navb.multi.single", $"res={multiSingle}|active={EditorSceneManager.GetActiveScene().path}|scenes={EditorSceneManager.sceneCount}|hasData={multiHasData}");
+
+        // Two-scene multi-scene bake control: reopens each scene single, leaving paths[^1] active with sceneCount == 1
+        EditorSceneManager.OpenScene("Assets/Scenes/Baked.unity", OpenSceneMode.Single);
+        string multiTwo = TryEval(() => { UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes(new[] { "Assets/Scenes/Baked.unity", "Assets/Scenes/Second.unity" }); return "ok"; });
+        bool multiTwoHasData = (sceneDataProp?.GetValue(null) as UnityEngine.Object) != null;
+        bool multiTwoHitBaked = NavMesh.SamplePosition(Vector3.zero, out _, 5f, NavMesh.AllAreas);
+        bool multiTwoHitSecond = NavMesh.SamplePosition(new Vector3(17f, 0f, 2f), out _, 5f, NavMesh.AllAreas);
+        Emit("navb.multi.two", $"res={multiTwo}|active={EditorSceneManager.GetActiveScene().path}|scenes={EditorSceneManager.sceneCount}|hasData={multiTwoHasData}|hitBaked={multiTwoHitBaked}|hitSecond={multiTwoHitSecond}");
 
         // BuildNavMesh on Baked.unity after ClearAllNavMeshes
         EditorSceneManager.OpenScene("Assets/Scenes/Baked.unity", OpenSceneMode.Single);
@@ -244,6 +266,41 @@ public static class NavMeshEditorRunner
         bool bakedSample = NavMesh.SamplePosition(Vector3.zero, out _, 5f, NavMesh.AllAreas);
         bool bakedMiss = NavMesh.SamplePosition(new Vector3(100f, 0f, 100f), out _, 2f, NavMesh.AllAreas);
         Emit("navb.buildBaked", $"cleared={clearedSample}|res={buildBaked}|hasData={hasDataBaked}|sample={bakedSample}|miss={bakedMiss}|running={UnityEditor.AI.NavMeshBuilder.isRunning}");
+
+        // sceneNavMeshData setter control: assigning a live NavMeshData updates sceneNavMeshData
+        // without registering it in live NavMesh.SamplePosition.
+        var manualSources = new List<NavMeshBuildSource>();
+        var groundObj = GameObject.Find("Ground");
+        var groundFilter = groundObj != null ? groundObj.GetComponent<MeshFilter>() : null;
+        if (groundFilter != null && groundFilter.sharedMesh != null)
+        {
+            manualSources.Add(new NavMeshBuildSource
+            {
+                shape = NavMeshBuildSourceShape.Mesh,
+                sourceObject = groundFilter.sharedMesh,
+                transform = groundObj.transform.localToWorldMatrix,
+                component = groundFilter,
+                area = 0,
+            });
+        }
+        var manualData = UnityEngine.AI.NavMeshBuilder.BuildNavMeshData(
+            NavMesh.GetSettingsByID(0), manualSources, new Bounds(Vector3.zero, new Vector3(40f, 10f, 40f)),
+            Vector3.zero, Quaternion.identity);
+        try
+        {
+            UnityEditor.AI.NavMeshBuilder.ClearAllNavMeshes();
+            bool afterClearBeforeSet = NavMesh.SamplePosition(Vector3.zero, out _, 5f, NavMesh.AllAreas);
+            sceneDataProp?.SetValue(null, manualData);
+            bool afterSetHasData = ReferenceEquals(sceneDataProp?.GetValue(null) as UnityEngine.Object, manualData);
+            bool afterSetSample = NavMesh.SamplePosition(Vector3.zero, out _, 5f, NavMesh.AllAreas);
+            Emit("navb.sceneData.sample", $"cleared={afterClearBeforeSet}|hasData={afterSetHasData}|sample={afterSetSample}");
+        }
+        finally
+        {
+            sceneDataProp?.SetValue(null, null);
+            UnityEditor.AI.NavMeshBuilder.ClearAllNavMeshes();
+            if (manualData != null) UnityEngine.Object.DestroyImmediate(manualData);
+        }
 
         // BuildNavMeshAsync + Cancel
         string buildAsync = TryEval(() => { UnityEditor.AI.NavMeshBuilder.BuildNavMeshAsync(); return "ok"; });

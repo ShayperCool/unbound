@@ -2,7 +2,7 @@
 
 Measures Unity 6000.0.71f1 Linux GPU Editor behaviour for the remaining `UnityEditor.AI` static helpers:
 - `UnityEditor.AI.NavMeshEditorHelpers`: `OpenAgentSettings`, `OpenAreaSettings`, `DrawAgentDiagram`, `DrawBuildDebug`, `isPackageInstalled`, `DisplayInstallPackageButtonIfNeeded`, and `SetupLegacyNavigationWindow`.
-- `UnityEditor.AI.NavMeshBuilder`: `BuildNavMesh`, `BuildNavMeshAsync`, and `BuildNavMeshForMultipleScenes` (including null/empty paths and active-scene baking).
+- `UnityEditor.AI.NavMeshBuilder`: `BuildNavMesh`, `BuildNavMeshAsync`, `BuildNavMeshForMultipleScenes` (null/empty/duplicate/null-duplicate/missing paths, dirty-scene cancellation, single- and two-scene bakes), and `sceneNavMeshData` setter vs live `NavMesh.SamplePosition`.
 
 ## Reference
 
