@@ -3100,6 +3100,12 @@
       "category": "scriptable",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
+      "type": "UnityEditor.SpriteInspector"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
       "type": "UnityEditor.SpriteUtilityWindow"
     },
     {
@@ -3917,6 +3923,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditorInternal.InternalEditorUtility"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditorInternal.InternalSpriteUtility"
     },
     {
       "category": "class",
