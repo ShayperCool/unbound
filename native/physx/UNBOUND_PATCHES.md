@@ -3,7 +3,7 @@
 This is the complete source-patch inventory for the vendored PhysX 4.1.2 tree.
 [UNBOUND.md](UNBOUND.md) records its upstream revision,
 `a2c0428acab643e60618c681b501e86f7fd558cc`, and the directories retained at import.
-The local import is `9a4c8ad7`. Relative to that import, thirty-five SDK source/header
+The local import is `9a4c8ad7`. Relative to that import, thirty-seven SDK source/header
 files have changes and one header is added, listed below. The import's directory exclusions and the
 Unbound build/shim code outside this directory are separate from these patches.
 
@@ -20,6 +20,7 @@ identified separately where relevant.
 | Articulation link damping | [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `FeatherstoneArticulation::computeD` | Q849 |
 | Combine articulation force and impulse accelerations | [ScBodySim.cpp](source/simulationcontroller/src/ScBodySim.cpp), `Sc::BodySim::updateForces` | ArticulationBody dynamics |
 | Read accumulated velocity modifications | [PxRigidBody.h](include/PxRigidBody.h), `PxRigidBody::getAccumulatedVelocityMods`; [NpRigidBodyTemplate.h](source/physx/src/NpRigidBodyTemplate.h), `NpRigidBodyTemplate::getAccumulatedVelocityMods`; [ScbBody.h](source/physx/src/buffering/ScbBody.h), `Scb::Body::getAccumulatedVelocityMods`; [ScBodyCore.h](source/simulationcontroller/include/ScBodyCore.h) & [ScBodyCore.cpp](source/simulationcontroller/src/ScBodyCore.cpp), `Sc::BodyCore::getAccumulatedVelocityMods` | ArticulationBody dynamics |
+| Read articulation joint drive forces in cache | [PxArticulationReducedCoordinate.h](include/PxArticulationReducedCoordinate.h), `PxArticulationCache::eDRIVEFORCE` & `jointDriveForce`; [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::createCache` & `getCacheDataSize`; [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `FeatherstoneArticulation::copyInternalStateToCache` | ArticulationBody batch |
 | Free-spinning twist motor | [PxD6Joint.h](include/extensions/PxD6Joint.h), drive flags; [ExtConstraintHelper.h](source/physxextensions/src/ExtConstraintHelper.h), angular drive helper; [ExtD6Joint.cpp](source/physxextensions/src/ExtD6Joint.cpp), twist drive preparation | Q06 |
 | Refresh Discrete bodies moved by CCD | [ScScene.cpp](source/simulationcontroller/src/ScScene.cpp), `Sc::Scene::postCCDPass` | Q145 |
 | Retain breaking force and torque | [ScConstraintCore.h](source/simulationcontroller/include/ScConstraintCore.h), `Sc::ConstraintCore::setBreakingForce`; [ScConstraintCore.cpp](source/simulationcontroller/src/ScConstraintCore.cpp), `Sc::ConstraintCore::getForce`; [ScConstraintSim.cpp](source/simulationcontroller/src/ScConstraintSim.cpp), `Sc::ConstraintSim::checkMaxForceExceeded` | `1b53e844` |
@@ -91,6 +92,28 @@ velocity (`tests/projects/jointprojection`, `articulation-dynamics` profile, can
 keys `ctrl/masschange-accum-f`, `ctrl/masschange-cancel-vel`, `torque/impulse-accum-dt002`,
 `torque/impulse-accum-dt01`). Reading `VelocityMod` directly matches both the mass-change
 cancellation contract and the inertia round-trip precision observed in the reference.
+
+## Read articulation joint drive forces in cache
+
+`PxArticulationCache::eDRIVEFORCE` (`1 << 7`) and `PxArticulationCache::jointDriveForce`
+(allocated in `Sc::ArticulationSim::createCache` / `getCacheDataSize` alongside the four
+existing per-DOF channels) expose the per-DOF solver drive force in
+`FeatherstoneArticulation::copyInternalStateToCache`. When `eDRIVEFORCE` is requested,
+`jointDriveForce` is zeroed and then populated by walking each link's active
+`mInternalConstraints` in `dofInternalConstraintMask` order and dividing each constraint's
+accumulated `driveForce` impulse by `mArticulationData.getDt()` (leaving entries at zero
+before the first step or when `dt <= 0`). `eALL` and solver execution are unchanged.
+
+Measured requirement: Unity 6000.0.71f1 Linux Editor reports `ArticulationBody.driveForce`
+and `ArticulationBody.GetDriveForces` across Revolute, Prismatic, and 1/2/3-unlocked-axis
+Spherical joints under Force, Acceleration, Target, and Velocity drives (including
+`forceLimit` clamping to `5`, zero before the first step, and zero on undriven/locked DOFs)
+in `tests/projects/jointprojection`, `articulation-batch` profile, canonical reference
+`tests/projects/jointprojection/Reference/unity-6000.0.71f1/articulation-batch/values.jsonl`
+(`immov/init-df`, `sim/step1-df`, `sim/step1-*-df`, `sim/step5-df`, `sim/clamp-rev-df`,
+`mov/step1-df`). Dividing `ArticulationInternalConstraint::driveForce` by `dt` into a
+cache channel is an implementation that reproduces these measured drive-force values, not
+a claim about Unity's internal solver implementation.
 
 ## Refresh Discrete bodies moved by CCD
 

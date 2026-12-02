@@ -552,6 +552,9 @@ PxArticulationCache* Sc::ArticulationSim::createCache() const
 	cache->jointForce = reinterpret_cast<PxReal*>(tCache + offset);
 
 	offset += sizeof(PxReal) * totalDofs;
+	cache->jointDriveForce = reinterpret_cast<PxReal*>(tCache + offset);
+
+	offset += sizeof(PxReal) * totalDofs;
 	cache->linkVelocity = reinterpret_cast<PxSpatialVelocity*>(tCache + offset);
 
 	offset += sizeof(PxSpatialVelocity) * linkCount;
@@ -583,7 +586,7 @@ PxU32 Sc::ArticulationSim::getCacheDataSize() const
 		sizeof(PxSpatialForce) * linkCount							//external force
 		+ sizeof(PxReal) * (6 + totalDofs) * ((1 + jointCount) * 6)		//offset to end of dense jacobian (assuming free floating base)
 		+ sizeof(PxReal) * totalDofs * totalDofs						//mass matrix
-		+ sizeof(PxReal) * totalDofs * 4								//jointVelocity, jointAcceleration, jointPosition, joint force
+		+ sizeof(PxReal) * totalDofs * 5								//jointVelocity, jointAcceleration, jointPosition, jointForce, jointDriveForce
 		+ sizeof(PxSpatialVelocity) * linkCount * 2						//link velocity, link acceleration
 		+ sizeof(PxArticulationRootLinkData);							//root link data
 	

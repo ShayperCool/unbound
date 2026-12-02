@@ -386,6 +386,34 @@ namespace Dy
 			copyJointData(mArticulationData, cache.jointForce, mArticulationData.getJointForces());
 		}
 
+		if (flag & PxArticulationCache::eDRIVEFORCE)
+		{
+			const PxU32 totalDofs = mArticulationData.getDofs();
+			PxMemZero(cache.jointDriveForce, sizeof(PxReal) * totalDofs);
+			const PxU32 constraintCount = mArticulationData.mInternalConstraints.size();
+			const PxReal dt = mArticulationData.getDt();
+			if (constraintCount > 0 && dt > 0.f)
+			{
+				const PxU32 numLinks = mArticulationData.getLinkCount();
+				PxU32 constraintIdx = 0;
+				for (PxU32 linkID = 1; linkID < numLinks && constraintIdx < constraintCount; ++linkID)
+				{
+					const ArticulationJointCoreData& jointDatum = mArticulationData.getJointData(linkID);
+					if (jointDatum.dofInternalConstraintMask || jointDatum.lockedAxes)
+					{
+						for (PxU32 dof = 0; dof < jointDatum.dof && constraintIdx < constraintCount; ++dof)
+						{
+							if (jointDatum.dofInternalConstraintMask & (1 << dof))
+							{
+								const ArticulationInternalConstraint& constraint = mArticulationData.mInternalConstraints[constraintIdx++];
+								cache.jointDriveForce[jointDatum.jointOffset + dof] = constraint.driveForce / dt;
+							}
+						}
+					}
+				}
+			}
+		}
+
 		if (flag & PxArticulationCache::eLINKVELOCITY)
 		{
 			const Cm::SpatialVectorF* vels = mArticulationData.getMotionVelocities();
