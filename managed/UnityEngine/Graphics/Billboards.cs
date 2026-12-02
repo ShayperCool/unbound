@@ -159,7 +159,8 @@ namespace UnityEngine
                 m_MeshKey = key;
             }
             int from = into.Count;
-            FrameBuilder.AddMeshDraws(this, m_Mesh, Matrix4x4.Translate(transform.position), Color.white, camera, into);
+            FrameBuilder.AddMeshDraws(this, m_Mesh, Matrix4x4.Translate(transform.position), Color.white, camera, into,
+                fallbackSingleMaterial: asset.material != null);
             // The view the billboard turns to: from the camera's forward in the XZ plane.
             var eye = -camera.Forward;
             var tangent = new Vector3(-eye.z, 0f, eye.x).normalized;

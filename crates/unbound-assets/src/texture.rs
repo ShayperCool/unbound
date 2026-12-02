@@ -2746,9 +2746,30 @@ pub fn guid_only_image_size(source: &Path, bytes: &[u8]) -> Option<(u32, u32)> {
     {
         return Some((width, height));
     }
-    image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
-        .into_dimensions()
-        .ok()
+    match image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_dimensions() {
+        Ok(dims) => Some(dims),
+        Err(_) if format == image::ImageFormat::Tga => {
+            let patched = patch_24bit_tga_alpha_bits(bytes)?;
+            image::ImageReader::with_format(std::io::Cursor::new(&patched), format)
+                .into_dimensions()
+                .ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Returns a copy of a 24-bit truecolor TGA with nonzero attribute bits in byte 17 cleared
+/// (SpeedTree Modeler writes `0x08` on opaque 24-bit TGAs; Unity ignores those bits when pixel
+/// depth is 24, whereas `image` rejects the header).
+fn patch_24bit_tga_alpha_bits(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() >= 18 && matches!(bytes[2], 2 | 10) && bytes[16] == 24 && (bytes[17] & 0x0f) != 0
+    {
+        let mut patched = bytes.to_vec();
+        patched[17] &= !0x0f;
+        Some(patched)
+    } else {
+        None
+    }
 }
 
 /// Whether an image whose `.meta` holds its GUID alone takes the texture importer's oldest
@@ -2911,17 +2932,9 @@ fn decode(source: &Path, bytes: &[u8], remove_matte: bool, png_gamma: bool) -> R
         // The image crate reads only RGB(A) EXR layers; Unity also imports single-channel and
         // luminance ones.
         Err(_) if format == image::ImageFormat::OpenExr => return decode_exr_channels(bytes),
-        // Nor colour-mapped TGA, nor 24-bit truecolor TGA with nonzero attribute bits (e.g.
-        // SpeedTree Modeler writes 0x08 in byte 17 of a 24-bit RGB TGA; Unity ignores the
-        // attribute bits when pixel depth is 24).
+        // Nor colour-mapped TGA, nor 24-bit truecolor TGA with nonzero attribute bits.
         Err(e) if format == image::ImageFormat::Tga => {
-            if bytes.len() >= 18
-                && matches!(bytes[2], 2 | 10)
-                && bytes[16] == 24
-                && (bytes[17] & 0x0f) != 0
-            {
-                let mut patched = bytes.to_vec();
-                patched[17] &= !0x0f;
+            if let Some(patched) = patch_24bit_tga_alpha_bits(bytes) {
                 image::load_from_memory_with_format(&patched, format)?
             } else {
                 return decode_color_mapped_tga(bytes).ok_or(e).map_err(Into::into);

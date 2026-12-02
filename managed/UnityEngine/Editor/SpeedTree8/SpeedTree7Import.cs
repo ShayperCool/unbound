@@ -256,6 +256,7 @@ namespace Unbound.SpeedTree
                     bool isFacing = rs.Kind == SpeedTree7File.GeometryKind.FacingLeaf;
                     bool isLeaf = rs.Kind == SpeedTree7File.GeometryKind.Leaf;
                     bool isFrond = rs.Kind == SpeedTree7File.GeometryKind.Frond;
+                    bool isMesh = rs.Kind == SpeedTree7File.GeometryKind.Mesh;
                     bool hasSeam = rs.HasBranchSeamBlending;
                     bool hasDetailTex = !string.IsNullOrEmpty(rs.Textures[2]);
 
@@ -351,6 +352,14 @@ namespace Unbound.SpeedTree
                             float we1 = pWindExtra.Count >= 3 ? ReadFloat(vb, voff + pWindExtra.Offset1) : 0f;
                             float we2 = pWindExtra.Count >= 3 ? ReadFloat(vb, voff + pWindExtra.Offset2) : 0f;
                             uv2.Add(new Vector4(we0, we1, we2, 0f));
+                            uv3.Add(Vector2.zero);
+                        }
+                        else if (isMesh)
+                        {
+                            // Measured in Unity 6000.0.71f1 (tests/projects/speedtree7 Broadleaf_GeomMesh):
+                            // GeometryKind.Mesh leaves UV1, UV2 and UV3 zero.
+                            uv1.Add(Vector4.zero);
+                            uv2.Add(Vector4.zero);
                             uv3.Add(Vector2.zero);
                         }
                         else

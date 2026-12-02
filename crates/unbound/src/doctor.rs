@@ -99,8 +99,8 @@ struct UnsupportedMessage {
 struct MessageCoverage {
     messages: Vec<UnsupportedMessage>,
     failed_assemblies: Vec<String>,
-    /// SpeedTree 7 assets, which Unbound does not import (the managed engine decides which
-    /// messages such assets make reachable, as its editor domain load reports them).
+    /// Legacy JSON field retained for report schema compatibility (SpeedTree 7 `.spm` assets are
+    /// now imported, so this list is empty).
     #[serde(default)]
     unimported_speed_trees: Vec<String>,
 }

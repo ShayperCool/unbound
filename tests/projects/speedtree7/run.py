@@ -96,14 +96,75 @@ def strip_billboard(data):
     return with_checksum(prefix, new_srt)
 
 
+def locate_render_states_and_geometry(srt):
+    pos = 1440
+    n_str = struct.unpack_from('<I', srt, pos)[0]
+    pos += 4
+    lens = [struct.unpack_from('<II', srt, pos + 8 * i)[1] for i in range(n_str)]
+    pos += 8 * n_str + sum(lens)
+    n_col = struct.unpack_from('<I', srt, pos)[0]
+    pos += 4 + n_col * 36
+    vb_nimg = struct.unpack_from('<I', srt, pos + 12)[0]
+    pos += 16 + 16 * vb_nimg + ((vb_nimg + 3) & ~3)
+    vb_nv, vb_ni = struct.unpack_from('<II', srt, pos)
+    pos += 8 + 8 * vb_nv + ((vb_ni * 2 + 3) & ~3)
+    pos += 4 + 32 + 48 + 20
+    rs_pos = pos
+    n_rs = struct.unpack_from('<I', srt, pos)[0]
+    pos += 4 + (n_rs + 1) * 720
+    return rs_pos, n_rs, pos
+
+
+def flip_rs0_to_mesh(data):
+    """Mutates render state 0 from Branch (byte 236) to GeometryKind.Mesh (byte 240)."""
+    prefix, srt = split_spm(data)
+    rs_pos, _, _ = locate_render_states_and_geometry(srt)
+    rs0 = rs_pos + 4
+    srt[rs0 + 236:rs0 + 241] = bytes([0, 0, 0, 0, 1])
+    return with_checksum(prefix, srt)
+
+
+def keep_lod0_only(data):
+    """Keeps only mesh LOD 0 (plus vertical billboard) to produce a 2-LOD tree."""
+    prefix, srt = split_spm(data)
+    rs_pos, _, geom_pos = locate_render_states_and_geometry(srt)
+    n_lods = struct.unpack_from('<I', srt, geom_pos + 12)[0]
+    lod_headers_pos = geom_pos + 16
+    lod0_ndc = struct.unpack_from('<I', srt, lod_headers_pos)[0]
+    total_ndc = sum(struct.unpack_from('<I', srt, lod_headers_pos + i * 24)[0] for i in range(n_lods))
+    dc_headers_pos = lod_headers_pos + n_lods * 24
+    bufs_pos = dc_headers_pos + total_ndc * 40
+    p = bufs_pos
+    for di in range(lod0_ndc):
+        dc_off = dc_headers_pos + di * 40
+        rs_idx, nv = struct.unpack_from('<II', srt, dc_off + 8)
+        ni = struct.unpack_from('<I', srt, dc_off + 24)[0]
+        is32 = srt[dc_off + 28] != 0
+        stride = srt[rs_pos + 4 + rs_idx * 720 + 712]
+        p += nv * stride + ni * (4 if is32 else 2)
+        if p & 3:
+            p += 4 - (p & 3)
+    new_srt = bytearray(srt[:geom_pos + 12])
+    new_srt += struct.pack('<I', 1)
+    new_srt += srt[lod_headers_pos:lod_headers_pos + 24]
+    new_srt += srt[dc_headers_pos:dc_headers_pos + lod0_ndc * 40]
+    new_srt += srt[bufs_pos:p]
+    new_srt += b'\x00\x00'
+    return with_checksum(prefix, new_srt)
+
+
 def meta_v7(guid, *, file_id_type=2, material_location=1, scale_factor=0.3048, unit_conversion=1,
             motion_vector=-1, smooth=1, animate=1, bb_fade=0.25, fade_out=0.25, has_billboard=1,
-            enable_hue=0, enable_bump=1, alpha_test=0.33, selected_wind=4, colliders=1, rigidbody=1):
-    levels = [
-        (0, 0.5, 1, 1, selected_wind),
-        (0, 0.25, 1, 1, selected_wind),
-        (0, 0.125 if has_billboard else 0.01, 1, 1, selected_wind),
-    ]
+            enable_hue=0, enable_bump=1, alpha_test=0.33, selected_wind=4, colliders=1, rigidbody=1,
+            mesh_lods=3):
+    if mesh_lods == 1:
+        levels = [(0, 0.5, 1, 1, selected_wind)]
+    else:
+        levels = [
+            (0, 0.5, 1, 1, selected_wind),
+            (0, 0.25, 1, 1, selected_wind),
+            (0, 0.125 if has_billboard else 0.01, 1, 1, selected_wind),
+        ]
     if has_billboard:
         levels.append((1, 0.01, 0, 0, min(selected_wind, 1)))
     lod_yaml = ''
@@ -213,6 +274,24 @@ def stage(project):
     (target / 'Broadleaf_NoBillboard.spm').write_bytes(strip_billboard(broadleaf))
     (target / 'Broadleaf_NoBillboard.spm.meta').write_text(meta_v7(
         '71a1b2c3d4e5f60718293a4b5c6d7e05', has_billboard=0,
+    ))
+
+    # GeometryKind.Mesh render state -> Meshes_0 material, GEOM_TYPE_MESH, zero UV1/UV2/UV3.
+    (target / 'Broadleaf_GeomMesh.spm').write_bytes(flip_rs0_to_mesh(broadleaf))
+    (target / 'Broadleaf_GeomMesh.spm.meta').write_text(meta_v7(
+        '71a1b2c3d4e5f60718293a4b5c6d7e09',
+    ))
+
+    # 1 mesh LOD + 1 billboard (lodCount == 2) with animateCrossFading=0 -> lod[0].fadeWidth stays 0.
+    (target / 'Broadleaf_Lod2.spm').write_bytes(keep_lod0_only(broadleaf))
+    (target / 'Broadleaf_Lod2.spm.meta').write_text(meta_v7(
+        '71a1b2c3d4e5f60718293a4b5c6d7e0a', animate=0, bb_fade=0.3, fade_out=0.4, mesh_lods=1,
+    ))
+
+    # fileIDType 0 with embedded materials -> verifies legacy material class-counter file IDs (2100000 + 2n).
+    (target / 'Broadleaf_Fid0Embedded.spm').write_bytes(broadleaf)
+    (target / 'Broadleaf_Fid0Embedded.spm.meta').write_text(meta_v7(
+        '71a1b2c3d4e5f60718293a4b5c6d7e0b', file_id_type=0,
     ))
 
     # Beech beside bark + detail textures -> verifies Branches_0._DetailTex=Detail_Lichen vs Branches_1._DetailTex=Bark.
@@ -366,8 +445,14 @@ def stage_fresh(project):
         shutil.copyfile(f, target / rel)
 
     broadleaf = (source / 'Broadleaf_Desktop_OptionsOn.spm').read_bytes()
-    # Fresh wind quality variants (no .meta -> generated from SRT 07.0.0).
+    # Fresh wind quality variants (no .meta -> generated from SRT 07.0.0; covers all 6 qualities
+    # 0..5, level-2/directional/computed flags staying at Fastest, and non-global flags staying at None).
     (target / 'Broadleaf_WindNone.spm').write_bytes(set_wind_options(broadleaf, []))
+    (target / 'Broadleaf_WindNoGlobal.spm').write_bytes(set_wind_options(broadleaf, [4, 16]))
+    (target / 'Broadleaf_WindFastest.spm').write_bytes(set_wind_options(broadleaf, [0]))
+    (target / 'Broadleaf_WindFast.spm').write_bytes(set_wind_options(broadleaf, [0, 14]))
+    (target / 'Broadleaf_WindBetter.spm').write_bytes(set_wind_options(broadleaf, [0, 2]))
+    (target / 'Broadleaf_WindLevel2Only.spm').write_bytes(set_wind_options(broadleaf, [0, 3, 8, 10, 15, 19, 21]))
     (target / 'Broadleaf_WindPalm.spm').write_bytes(set_wind_options(broadleaf, [0, 4]))
     (target / 'Broadleaf_NoBillboard.spm').write_bytes(strip_billboard(broadleaf))
 

@@ -2942,4 +2942,21 @@ fn decodes_24bit_tga_with_nonzero_attribute_bits() {
     assert_eq!((decoded.width, decoded.height), (2, 2));
     assert_eq!(&decoded.data[0..4], &[0x10, 0x20, 0x30, 255]);
     assert!(!decoded.has_alpha());
+    assert_eq!(
+        guid_only_image_size(Path::new("Bark.tga"), &tga),
+        Some((2, 2))
+    );
+
+    // 6:1 strip 24-bit TGA with nonzero attribute bits is recognized as a measured cubemap layout.
+    let mut strip = vec![0u8; 18 + 12 * 2 * 3];
+    strip[2] = 2;
+    strip[12..14].copy_from_slice(&12u16.to_le_bytes());
+    strip[14..16].copy_from_slice(&2u16.to_le_bytes());
+    strip[16] = 24;
+    strip[17] = 0x08;
+    assert_eq!(
+        guid_only_image_size(Path::new("Sky.tga"), &strip),
+        Some((12, 2))
+    );
+    assert!(guid_only_cube_measured(Path::new("Sky.tga"), &strip));
 }

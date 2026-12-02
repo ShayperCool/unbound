@@ -248,10 +248,13 @@ namespace Unbound.SpeedTree
                 throw new FormatException("SRT 07.0.0 trailer is truncated or has an invalid signature");
             byte bigEndian = srt[16];
             byte coordSys = srt[17];
+            byte texCoordFlip = srt[18];
             if (bigEndian != 0)
                 throw new NotSupportedException("Big-endian SpeedTree 7 files are not supported");
             if (coordSys != 3)
                 throw new NotSupportedException($"SpeedTree 7 coordinate system {coordSys} is not supported (only Unity Y-up left-handed system 3 is measured)");
+            if (texCoordFlip != 0)
+                throw new NotSupportedException($"SpeedTree 7 texcoord flip flag {texCoordFlip} is not supported (only 0 is measured)");
 
             var file = new SpeedTree7File();
             int pos = 20;

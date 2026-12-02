@@ -983,6 +983,1265 @@
 {"k":"v7/Broadleaf_NoBillboard.spm/material/Leaves_3/prop/_Cutoff","v":"3ea8f5c3"}
 {"k":"v7/Broadleaf_NoBillboard.spm/material/Leaves_3/prop/_Cull","v":"00000000"}
 {"k":"v7/Broadleaf_NoBillboard.spm/material/Leaves_3/prop/_WindQuality","v":"40800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/LODHeights","v":"[3f000000,3e800000,3e000000,3c23d70a]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/animateCrossFading","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/bestWindQuality","v":"3"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/castShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/enableBump","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/enableHue","v":"[False,False,False,False]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/enableHueByDefault","v":"False"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/enableSettingOverride","v":"[False,False,False,True]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/enableSubsurface","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/generateColliders","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/generateRigidbody","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/hasBillboard","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/hasImported","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/isV8","v":"False"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/materialFolderPath","v":"Assets/Trees/v7/Broadleaf_WindBetter Materials"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/receiveShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,BlendProbes,Off]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/selectedWindQuality","v":"3"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/useLightProbes","v":"[True,True,True,False]"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindBetter.spm/importer/windQualities","v":"[3,3,3,1]"}
+{"k":"v7/Broadleaf_WindBetter.spm/main","v":"GameObject Broadleaf_WindBetter"}
+{"k":"v7/Broadleaf_WindBetter.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 3\n  selectedWindQuality: 3\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 3\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 3\n  - enableSettingOverride: 0\n    height: 0.125\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 3\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"v7/Broadleaf_WindBetter.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"v7/Broadleaf_WindBetter.spm/prefabType","v":"Model"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/BillboardAsset/Broadleaf_WindBetter_Billboard","v":"8822237539066434012 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/BillboardRenderer/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard:BillboardRenderer","v":"6167971484689242825 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/CapsuleCollider/Broadleaf_WindBetter/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/CapsuleCollider/Broadleaf_WindBetter/CollisionObject1:CapsuleCollider","v":"-8221809898812911413 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/GameObject/Broadleaf_WindBetter","v":"919132149155446097 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/GameObject/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard","v":"3812265359371331713 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/GameObject/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0","v":"7554638940390274334 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/GameObject/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1","v":"-896932941681886984 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/GameObject/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2","v":"4232124978214765176 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/GameObject/Broadleaf_WindBetter/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/GameObject/Broadleaf_WindBetter/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/GameObject/Broadleaf_WindBetter/CollisionObject2","v":"3361634513375469152 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/LODGroup/Broadleaf_WindBetter:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Material/Branches_1","v":"-6364998587219640124 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Material/FacingLeaves_4","v":"2440220836122945876 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Material/Fronds_2","v":"6393788874381356067 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Material/Leaves_3","v":"5061769400185489130 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Mesh/Broadleaf_WindBetter_LOD0","v":"-7409759171475254844 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Mesh/Broadleaf_WindBetter_LOD1","v":"-5110854431052526461 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Mesh/Broadleaf_WindBetter_LOD2","v":"3840252757535057248 hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/MeshFilter/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0:MeshFilter","v":"6166967378086775000 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/MeshFilter/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1:MeshFilter","v":"2061350255778692565 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/MeshFilter/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2:MeshFilter","v":"-9061374956894487003 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/MeshRenderer/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0:MeshRenderer","v":"4855739599054902967 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/MeshRenderer/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1:MeshRenderer","v":"4261268229031760139 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/MeshRenderer/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2:MeshRenderer","v":"5894804101000393859 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Rigidbody/Broadleaf_WindBetter:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/SphereCollider/Broadleaf_WindBetter/CollisionObject2:SphereCollider","v":"7383308198300330018 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Transform/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard:Transform","v":"-7219216100133434210 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Transform/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0:Transform","v":"4443501745664711594 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Transform/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1:Transform","v":"-971532962072148419 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Transform/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2:Transform","v":"-6564620694832295222 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Transform/Broadleaf_WindBetter/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Transform/Broadleaf_WindBetter/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Transform/Broadleaf_WindBetter/CollisionObject2:Transform","v":"-1966665291469495587 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Transform/Broadleaf_WindBetter:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Tree/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard:Tree","v":"-9151265848775064845 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Tree/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0:Tree","v":"-5196831101809940859 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Tree/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1:Tree","v":"-7174012110184204140 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/object/Tree/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2:Tree","v":"3202786302261425525 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/objects","v":"43"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/components","v":"Transform LODGroup Rigidbody"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/children","v":"Broadleaf_WindBetter_Billboard Broadleaf_WindBetter_LOD0 Broadleaf_WindBetter_LOD1 Broadleaf_WindBetter_LOD2 CollisionObject0 CollisionObject1 CollisionObject2"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/LODGroup","v":"SpeedTree animate True billboard True size 41c88e13 ref 00000000 410c54fb 00000000 count 4 enabled True"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/LODGroup/lod0","v":"3f000000 fade 00000000 renderers Broadleaf_WindBetter_LOD0"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/LODGroup/lod1","v":"3e800000 fade 00000000 renderers Broadleaf_WindBetter_LOD1"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/LODGroup/lod2","v":"3e000000 fade 00000000 renderers Broadleaf_WindBetter_LOD2"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/LODGroup/lod3","v":"3c23d70a fade 00000000 renderers Broadleaf_WindBetter_Billboard"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 4114b9fb 00000000 41488e13 41241476 41488e13 billboard Broadleaf_WindBetter_Billboard"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0/MeshFilter","v":"Broadleaf_WindBetter_LOD0"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1/MeshFilter","v":"Broadleaf_WindBetter_LOD1"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2/MeshFilter","v":"Broadleaf_WindBetter_LOD2"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2/MeshRenderer","v":"Fronds_2,Branches_1,Leaves_3,Branches_0,FacingLeaves_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/Broadleaf_WindBetter_LOD2/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject0/transform","v":"bd5d937e 400e08af 3df58d8b 80000000 bd64c647 3f369080 3f32e3f2 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject0/CapsuleCollider","v":"3f0cff80 height 40a44a20 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject1/transform","v":"bebe445a 41016b97 3f06fe65 80000000 bd8161e8 3f38b6fb 3f3081eb 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject1/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject1/CapsuleCollider","v":"405887aa height 4104a621 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject2/transform","v":"be53d3b5 bf01d4a0 bd6402ea 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject2/components","v":"Transform SphereCollider"}
+{"k":"v7/Broadleaf_WindBetter.spm/go/Broadleaf_WindBetter/CollisionObject2/SphereCollider","v":"3fc63159 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindBetter.spm/billboard/Broadleaf_WindBetter_Billboard","v":"width 41c88e13 height 41a41476 bottom bf75a7ac images 8 vertices 6 indices 12 material Billboard"}
+{"k":"v7/Broadleaf_WindBetter.spm/billboard/Broadleaf_WindBetter_Billboard/imageTexCoords","v":"3738082926fd9591"}
+{"k":"v7/Broadleaf_WindBetter.spm/billboard/Broadleaf_WindBetter_Billboard/vertices","v":"b1814984e029e64a"}
+{"k":"v7/Broadleaf_WindBetter.spm/billboard/Broadleaf_WindBetter_Billboard/indices","v":"723736d7649d4c51"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0","v":"vertices 8324 submeshes 5 index UInt16 readable True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh0","v":"Triangles start 0 count 1020 base 0 first 0 vcount 268 bounds bf8572ae 41088709 3f5fda5c 40a8afa0 40d9bd8c 40a277b4"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh0/indices","v":"0396e05c8daae505"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh1","v":"Triangles start 1020 count 2565 base 0 first 268 vcount 769 bounds 3f18e8cd 409cddb6 3f098bb4 400a2003 40bc109a 40770459"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh1/indices","v":"94c8f79647e0b7a1"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh2","v":"Triangles start 3585 count 2856 base 0 first 1037 vcount 1904 bounds bf8830b6 41336220 3f87f0e4 410f8f7b 40fd7f40 41130e78"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh2/indices","v":"3957a942c18cf64c"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh3","v":"Triangles start 6441 count 7023 base 0 first 2941 vcount 2008 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh3/indices","v":"7ac3679560587d3d"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh4","v":"Triangles start 13464 count 8100 base 0 first 4949 vcount 3375 bounds bf72f308 41328712 3f4733a8 411ff37e 40f7a3a4 4120a216"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/submesh4/indices","v":"12d6965327dcdf51"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/positions","v":"7cd05c6703461104"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/normals","v":"810be961591085c5"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/tangents","v":"0737bf3a61d42c7b"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/colors32","v":"837b2ce475e2fb70"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/uv0","v":"7c277bbe974d77af"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/uv1","v":"8ca08fb1019e243d"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/uv2","v":"bf706b31422974d9"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD0/uv3","v":"3653fc2a9665f44c"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1","v":"vertices 5394 submeshes 5 index UInt16 readable True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh0","v":"Triangles start 0 count 294 base 0 first 0 vcount 122 bounds bf8572ae 40f474b4 3f5fda5c 40a8afa0 40bd330a 40a277b4"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh0/indices","v":"3d1d815f52105def"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh1","v":"Triangles start 294 count 1572 base 0 first 122 vcount 515 bounds 3f1880a3 40863469 3f0635de 400a05f8 40a9c191 4073c670"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh1/indices","v":"3cedc29f53be169f"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh2","v":"Triangles start 1866 count 2124 base 0 first 637 vcount 1416 bounds bfa6d01e 412e0914 3f87f0e4 41136368 410418ac 41130e78"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh2/indices","v":"493eb29a62647e7b"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh3","v":"Triangles start 3990 count 4770 base 0 first 2053 vcount 1466 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh3/indices","v":"75b61afa3110937c"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh4","v":"Triangles start 8760 count 4500 base 0 first 3519 vcount 1875 bounds bf762690 4133da72 3f4733a8 411fc045 40f4fce4 4120a216"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/submesh4/indices","v":"e5d0413f13212bb5"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/positions","v":"aa43f59f86fe15e1"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/normals","v":"6d1c7ae2f4bf0c0b"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/tangents","v":"d70a1b05d6b3007e"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/colors32","v":"bcd2736080380ce0"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/uv0","v":"112c6e986be8e5a0"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/uv1","v":"82de85e2a680659b"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/uv2","v":"d9eed10909456d19"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD1/uv3","v":"71486f4f864e1b58"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2","v":"vertices 992 submeshes 5 index UInt16 readable True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4 streams 1"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh0","v":"Triangles start 0 count 12 base 0 first 0 vcount 5 bounds bf30e1dc 41567d42 3fa070c1 3d9c4694 3e15a760 3df302d0"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh0/indices","v":"f27340ee7bdfb905"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh1","v":"Triangles start 12 count 126 base 0 first 5 vcount 50 bounds be8a0567 40a7e068 3eaa55be 3f6532a4 3fd417aa 3f41cdb5"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh1/indices","v":"3a6ce7d4f16a2bd8"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh2","v":"Triangles start 138 count 612 base 0 first 55 vcount 255 bounds beb04fa0 412a1368 3f9170dc 411579e9 40e82ad1 410bacec"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh2/indices","v":"9134e11a1bc1412d"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh3","v":"Triangles start 750 count 1275 base 0 first 310 vcount 274 bounds bf835a78 40d06536 3f51ba90 40a4f36b 40df79bc 409ff628"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh3/indices","v":"3653227de1d9f32b"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh4","v":"Triangles start 2025 count 612 base 0 first 584 vcount 408 bounds bff08608 41281e44 3fd89ab0 4113f3b2 4108dff6 4113f3a2"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/submesh4/indices","v":"c2cd2206a43b84ed"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/positions","v":"06cb47606f13cccf"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/normals","v":"b16468c3c4f7138c"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/tangents","v":"407687682795a597"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/colors32","v":"df2084a88e4649fd"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/uv0","v":"d3f88c1e47a9b990"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/uv1","v":"f989bb8c41e65902"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/uv2","v":"9e62d5821f9499b3"}
+{"k":"v7/Broadleaf_WindBetter.spm/mesh/Broadleaf_WindBetter_LOD2/uv3","v":"dd804935962ca885"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindBetter.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Billboard/prop/_MainTex","v":"Broadleaf_Desktop_Atlas_Billboards Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Billboard/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Billboards_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindBetter.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_0/prop/_WindQuality","v":"40400000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindBetter.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH_DETAIL"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/prop/_DetailTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Branches_1/prop/_WindQuality","v":"40400000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindBetter.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/FacingLeaves_4/prop/_WindQuality","v":"40400000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindBetter.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Fronds_2/prop/_WindQuality","v":"40400000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindBetter.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindBetter.spm/material/Leaves_3/prop/_WindQuality","v":"40400000"}
+{"k":"v7/Broadleaf_WindFast.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/LODHeights","v":"[3f000000,3e800000,3e000000,3c23d70a]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/animateCrossFading","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/bestWindQuality","v":"2"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/castShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/enableBump","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/enableHue","v":"[False,False,False,False]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/enableHueByDefault","v":"False"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/enableSettingOverride","v":"[False,False,False,True]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/enableSubsurface","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/generateColliders","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/generateRigidbody","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/hasBillboard","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/hasImported","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/isV8","v":"False"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/materialFolderPath","v":"Assets/Trees/v7/Broadleaf_WindFast Materials"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/receiveShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,BlendProbes,Off]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/selectedWindQuality","v":"2"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/useLightProbes","v":"[True,True,True,False]"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFast.spm/importer/windQualities","v":"[2,2,2,1]"}
+{"k":"v7/Broadleaf_WindFast.spm/main","v":"GameObject Broadleaf_WindFast"}
+{"k":"v7/Broadleaf_WindFast.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 2\n  selectedWindQuality: 2\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 2\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 2\n  - enableSettingOverride: 0\n    height: 0.125\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 2\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"v7/Broadleaf_WindFast.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"v7/Broadleaf_WindFast.spm/prefabType","v":"Model"}
+{"k":"v7/Broadleaf_WindFast.spm/object/BillboardAsset/Broadleaf_WindFast_Billboard","v":"9097843572892422881 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/BillboardRenderer/Broadleaf_WindFast/Broadleaf_WindFast_Billboard:BillboardRenderer","v":"-6563270158245353585 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/CapsuleCollider/Broadleaf_WindFast/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/CapsuleCollider/Broadleaf_WindFast/CollisionObject1:CapsuleCollider","v":"-8221809898812911413 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/GameObject/Broadleaf_WindFast","v":"919132149155446097 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/GameObject/Broadleaf_WindFast/Broadleaf_WindFast_Billboard","v":"-8481811230475031993 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/GameObject/Broadleaf_WindFast/Broadleaf_WindFast_LOD0","v":"1184334993805105663 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/GameObject/Broadleaf_WindFast/Broadleaf_WindFast_LOD1","v":"-1212466524448764853 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/GameObject/Broadleaf_WindFast/Broadleaf_WindFast_LOD2","v":"-3824029352613745334 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/GameObject/Broadleaf_WindFast/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/GameObject/Broadleaf_WindFast/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/GameObject/Broadleaf_WindFast/CollisionObject2","v":"3361634513375469152 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/LODGroup/Broadleaf_WindFast:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Material/Branches_1","v":"-6364998587219640124 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Material/FacingLeaves_4","v":"2440220836122945876 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Material/Fronds_2","v":"6393788874381356067 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Material/Leaves_3","v":"5061769400185489130 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Mesh/Broadleaf_WindFast_LOD0","v":"-4402594042664391648 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Mesh/Broadleaf_WindFast_LOD1","v":"4917291604939402200 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Mesh/Broadleaf_WindFast_LOD2","v":"8611216072117649177 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/MeshFilter/Broadleaf_WindFast/Broadleaf_WindFast_LOD0:MeshFilter","v":"2800425951024657851 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/MeshFilter/Broadleaf_WindFast/Broadleaf_WindFast_LOD1:MeshFilter","v":"-1562050557840125089 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/MeshFilter/Broadleaf_WindFast/Broadleaf_WindFast_LOD2:MeshFilter","v":"4950846636793299436 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/MeshRenderer/Broadleaf_WindFast/Broadleaf_WindFast_LOD0:MeshRenderer","v":"8117128432993537174 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/MeshRenderer/Broadleaf_WindFast/Broadleaf_WindFast_LOD1:MeshRenderer","v":"-5200071604011271541 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/MeshRenderer/Broadleaf_WindFast/Broadleaf_WindFast_LOD2:MeshRenderer","v":"83104416847814634 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Rigidbody/Broadleaf_WindFast:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"v7/Broadleaf_WindFast.spm/object/SphereCollider/Broadleaf_WindFast/CollisionObject2:SphereCollider","v":"7383308198300330018 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Transform/Broadleaf_WindFast/Broadleaf_WindFast_Billboard:Transform","v":"4352211324492660110 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Transform/Broadleaf_WindFast/Broadleaf_WindFast_LOD0:Transform","v":"3341206248967552536 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Transform/Broadleaf_WindFast/Broadleaf_WindFast_LOD1:Transform","v":"2226103992724486470 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Transform/Broadleaf_WindFast/Broadleaf_WindFast_LOD2:Transform","v":"-3361279028718808808 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Transform/Broadleaf_WindFast/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Transform/Broadleaf_WindFast/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Transform/Broadleaf_WindFast/CollisionObject2:Transform","v":"-1966665291469495587 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Transform/Broadleaf_WindFast:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Tree/Broadleaf_WindFast/Broadleaf_WindFast_Billboard:Tree","v":"6990907187524858147 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Tree/Broadleaf_WindFast/Broadleaf_WindFast_LOD0:Tree","v":"3592398775600916142 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Tree/Broadleaf_WindFast/Broadleaf_WindFast_LOD1:Tree","v":"-3367499853176348144 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/object/Tree/Broadleaf_WindFast/Broadleaf_WindFast_LOD2:Tree","v":"4932871028277471074 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/objects","v":"43"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/components","v":"Transform LODGroup Rigidbody"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/children","v":"Broadleaf_WindFast_Billboard Broadleaf_WindFast_LOD0 Broadleaf_WindFast_LOD1 Broadleaf_WindFast_LOD2 CollisionObject0 CollisionObject1 CollisionObject2"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/LODGroup","v":"SpeedTree animate True billboard True size 41c88e13 ref 00000000 410c54fb 00000000 count 4 enabled True"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/LODGroup/lod0","v":"3f000000 fade 00000000 renderers Broadleaf_WindFast_LOD0"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/LODGroup/lod1","v":"3e800000 fade 00000000 renderers Broadleaf_WindFast_LOD1"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/LODGroup/lod2","v":"3e000000 fade 00000000 renderers Broadleaf_WindFast_LOD2"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/LODGroup/lod3","v":"3c23d70a fade 00000000 renderers Broadleaf_WindFast_Billboard"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 4114b9fb 00000000 41488e13 41241476 41488e13 billboard Broadleaf_WindFast_Billboard"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD0/MeshFilter","v":"Broadleaf_WindFast_LOD0"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD0/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD1/MeshFilter","v":"Broadleaf_WindFast_LOD1"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD1/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD2/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD2/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD2/MeshFilter","v":"Broadleaf_WindFast_LOD2"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD2/MeshRenderer","v":"Fronds_2,Branches_1,Leaves_3,Branches_0,FacingLeaves_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/Broadleaf_WindFast_LOD2/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject0/transform","v":"bd5d937e 400e08af 3df58d8b 80000000 bd64c647 3f369080 3f32e3f2 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject0/CapsuleCollider","v":"3f0cff80 height 40a44a20 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject1/transform","v":"bebe445a 41016b97 3f06fe65 80000000 bd8161e8 3f38b6fb 3f3081eb 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject1/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject1/CapsuleCollider","v":"405887aa height 4104a621 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject2/transform","v":"be53d3b5 bf01d4a0 bd6402ea 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject2/components","v":"Transform SphereCollider"}
+{"k":"v7/Broadleaf_WindFast.spm/go/Broadleaf_WindFast/CollisionObject2/SphereCollider","v":"3fc63159 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindFast.spm/billboard/Broadleaf_WindFast_Billboard","v":"width 41c88e13 height 41a41476 bottom bf75a7ac images 8 vertices 6 indices 12 material Billboard"}
+{"k":"v7/Broadleaf_WindFast.spm/billboard/Broadleaf_WindFast_Billboard/imageTexCoords","v":"3738082926fd9591"}
+{"k":"v7/Broadleaf_WindFast.spm/billboard/Broadleaf_WindFast_Billboard/vertices","v":"b1814984e029e64a"}
+{"k":"v7/Broadleaf_WindFast.spm/billboard/Broadleaf_WindFast_Billboard/indices","v":"723736d7649d4c51"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0","v":"vertices 8324 submeshes 5 index UInt16 readable True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh0","v":"Triangles start 0 count 1020 base 0 first 0 vcount 268 bounds bf8572ae 41088709 3f5fda5c 40a8afa0 40d9bd8c 40a277b4"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh0/indices","v":"0396e05c8daae505"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh1","v":"Triangles start 1020 count 2565 base 0 first 268 vcount 769 bounds 3f18e8cd 409cddb6 3f098bb4 400a2003 40bc109a 40770459"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh1/indices","v":"94c8f79647e0b7a1"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh2","v":"Triangles start 3585 count 2856 base 0 first 1037 vcount 1904 bounds bf8830b6 41336220 3f87f0e4 410f8f7b 40fd7f40 41130e78"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh2/indices","v":"3957a942c18cf64c"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh3","v":"Triangles start 6441 count 7023 base 0 first 2941 vcount 2008 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh3/indices","v":"7ac3679560587d3d"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh4","v":"Triangles start 13464 count 8100 base 0 first 4949 vcount 3375 bounds bf72f308 41328712 3f4733a8 411ff37e 40f7a3a4 4120a216"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/submesh4/indices","v":"12d6965327dcdf51"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/positions","v":"7cd05c6703461104"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/normals","v":"810be961591085c5"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/tangents","v":"0737bf3a61d42c7b"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/colors32","v":"837b2ce475e2fb70"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/uv0","v":"7c277bbe974d77af"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/uv1","v":"8ca08fb1019e243d"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/uv2","v":"bf706b31422974d9"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD0/uv3","v":"3653fc2a9665f44c"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1","v":"vertices 5394 submeshes 5 index UInt16 readable True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh0","v":"Triangles start 0 count 294 base 0 first 0 vcount 122 bounds bf8572ae 40f474b4 3f5fda5c 40a8afa0 40bd330a 40a277b4"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh0/indices","v":"3d1d815f52105def"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh1","v":"Triangles start 294 count 1572 base 0 first 122 vcount 515 bounds 3f1880a3 40863469 3f0635de 400a05f8 40a9c191 4073c670"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh1/indices","v":"3cedc29f53be169f"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh2","v":"Triangles start 1866 count 2124 base 0 first 637 vcount 1416 bounds bfa6d01e 412e0914 3f87f0e4 41136368 410418ac 41130e78"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh2/indices","v":"493eb29a62647e7b"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh3","v":"Triangles start 3990 count 4770 base 0 first 2053 vcount 1466 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh3/indices","v":"75b61afa3110937c"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh4","v":"Triangles start 8760 count 4500 base 0 first 3519 vcount 1875 bounds bf762690 4133da72 3f4733a8 411fc045 40f4fce4 4120a216"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/submesh4/indices","v":"e5d0413f13212bb5"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/positions","v":"aa43f59f86fe15e1"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/normals","v":"6d1c7ae2f4bf0c0b"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/tangents","v":"d70a1b05d6b3007e"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/colors32","v":"bcd2736080380ce0"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/uv0","v":"112c6e986be8e5a0"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/uv1","v":"82de85e2a680659b"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/uv2","v":"d9eed10909456d19"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD1/uv3","v":"71486f4f864e1b58"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2","v":"vertices 992 submeshes 5 index UInt16 readable True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4 streams 1"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh0","v":"Triangles start 0 count 12 base 0 first 0 vcount 5 bounds bf30e1dc 41567d42 3fa070c1 3d9c4694 3e15a760 3df302d0"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh0/indices","v":"f27340ee7bdfb905"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh1","v":"Triangles start 12 count 126 base 0 first 5 vcount 50 bounds be8a0567 40a7e068 3eaa55be 3f6532a4 3fd417aa 3f41cdb5"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh1/indices","v":"3a6ce7d4f16a2bd8"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh2","v":"Triangles start 138 count 612 base 0 first 55 vcount 255 bounds beb04fa0 412a1368 3f9170dc 411579e9 40e82ad1 410bacec"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh2/indices","v":"9134e11a1bc1412d"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh3","v":"Triangles start 750 count 1275 base 0 first 310 vcount 274 bounds bf835a78 40d06536 3f51ba90 40a4f36b 40df79bc 409ff628"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh3/indices","v":"3653227de1d9f32b"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh4","v":"Triangles start 2025 count 612 base 0 first 584 vcount 408 bounds bff08608 41281e44 3fd89ab0 4113f3b2 4108dff6 4113f3a2"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/submesh4/indices","v":"c2cd2206a43b84ed"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/positions","v":"06cb47606f13cccf"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/normals","v":"b16468c3c4f7138c"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/tangents","v":"407687682795a597"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/colors32","v":"df2084a88e4649fd"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/uv0","v":"d3f88c1e47a9b990"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/uv1","v":"f989bb8c41e65902"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/uv2","v":"9e62d5821f9499b3"}
+{"k":"v7/Broadleaf_WindFast.spm/mesh/Broadleaf_WindFast_LOD2/uv3","v":"dd804935962ca885"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFast.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Billboard/prop/_MainTex","v":"Broadleaf_Desktop_Atlas_Billboards Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Billboard/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Billboards_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFast.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_0/prop/_WindQuality","v":"40000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFast.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH_DETAIL"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/prop/_DetailTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Branches_1/prop/_WindQuality","v":"40000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFast.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/FacingLeaves_4/prop/_WindQuality","v":"40000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFast.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Fronds_2/prop/_WindQuality","v":"40000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFast.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindFast.spm/material/Leaves_3/prop/_WindQuality","v":"40000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/LODHeights","v":"[3f000000,3e800000,3e000000,3c23d70a]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/animateCrossFading","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/bestWindQuality","v":"1"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/castShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/enableBump","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/enableHue","v":"[False,False,False,False]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/enableHueByDefault","v":"False"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/enableSettingOverride","v":"[False,False,False,True]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/enableSubsurface","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/generateColliders","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/generateRigidbody","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/hasBillboard","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/hasImported","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/isV8","v":"False"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/materialFolderPath","v":"Assets/Trees/v7/Broadleaf_WindFastest Materials"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/receiveShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,BlendProbes,Off]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/selectedWindQuality","v":"1"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/useLightProbes","v":"[True,True,True,False]"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindFastest.spm/importer/windQualities","v":"[1,1,1,1]"}
+{"k":"v7/Broadleaf_WindFastest.spm/main","v":"GameObject Broadleaf_WindFastest"}
+{"k":"v7/Broadleaf_WindFastest.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 1\n  selectedWindQuality: 1\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  - enableSettingOverride: 0\n    height: 0.125\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"v7/Broadleaf_WindFastest.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"v7/Broadleaf_WindFastest.spm/prefabType","v":"Model"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/BillboardAsset/Broadleaf_WindFastest_Billboard","v":"-5713275598331778762 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/BillboardRenderer/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard:BillboardRenderer","v":"-1271155978969645738 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/CapsuleCollider/Broadleaf_WindFastest/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/CapsuleCollider/Broadleaf_WindFastest/CollisionObject1:CapsuleCollider","v":"-8221809898812911413 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/GameObject/Broadleaf_WindFastest","v":"919132149155446097 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/GameObject/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard","v":"2709383590186078862 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/GameObject/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0","v":"-3881405015276810646 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/GameObject/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1","v":"-7351134447799482504 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/GameObject/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2","v":"7619689276889062666 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/GameObject/Broadleaf_WindFastest/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/GameObject/Broadleaf_WindFastest/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/GameObject/Broadleaf_WindFastest/CollisionObject2","v":"3361634513375469152 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/LODGroup/Broadleaf_WindFastest:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Material/Branches_1","v":"-6364998587219640124 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Material/FacingLeaves_4","v":"2440220836122945876 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Material/Fronds_2","v":"6393788874381356067 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Material/Leaves_3","v":"5061769400185489130 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Mesh/Broadleaf_WindFastest_LOD0","v":"7543512918865906788 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Mesh/Broadleaf_WindFastest_LOD1","v":"-3775326069720585780 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Mesh/Broadleaf_WindFastest_LOD2","v":"-3239552029690617238 hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/MeshFilter/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0:MeshFilter","v":"-2530415452315970990 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/MeshFilter/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1:MeshFilter","v":"8646265621363272542 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/MeshFilter/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2:MeshFilter","v":"8633535343938881449 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/MeshRenderer/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0:MeshRenderer","v":"4263904221748281230 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/MeshRenderer/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1:MeshRenderer","v":"7604198569037796117 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/MeshRenderer/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2:MeshRenderer","v":"-2435504717518640679 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Rigidbody/Broadleaf_WindFastest:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/SphereCollider/Broadleaf_WindFastest/CollisionObject2:SphereCollider","v":"7383308198300330018 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Transform/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard:Transform","v":"-2907797488746725260 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Transform/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0:Transform","v":"-4426324967383816283 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Transform/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1:Transform","v":"-437389270018005536 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Transform/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2:Transform","v":"-891776539993927383 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Transform/Broadleaf_WindFastest/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Transform/Broadleaf_WindFastest/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Transform/Broadleaf_WindFastest/CollisionObject2:Transform","v":"-1966665291469495587 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Transform/Broadleaf_WindFastest:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Tree/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard:Tree","v":"428566769300166643 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Tree/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0:Tree","v":"4096159725609411231 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Tree/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1:Tree","v":"-5803668363374195467 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/object/Tree/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2:Tree","v":"8184885403042336827 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/objects","v":"43"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/components","v":"Transform LODGroup Rigidbody"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/children","v":"Broadleaf_WindFastest_Billboard Broadleaf_WindFastest_LOD0 Broadleaf_WindFastest_LOD1 Broadleaf_WindFastest_LOD2 CollisionObject0 CollisionObject1 CollisionObject2"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/LODGroup","v":"SpeedTree animate True billboard True size 41c88e13 ref 00000000 410c54fb 00000000 count 4 enabled True"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/LODGroup/lod0","v":"3f000000 fade 00000000 renderers Broadleaf_WindFastest_LOD0"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/LODGroup/lod1","v":"3e800000 fade 00000000 renderers Broadleaf_WindFastest_LOD1"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/LODGroup/lod2","v":"3e000000 fade 00000000 renderers Broadleaf_WindFastest_LOD2"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/LODGroup/lod3","v":"3c23d70a fade 00000000 renderers Broadleaf_WindFastest_Billboard"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 4114b9fb 00000000 41488e13 41241476 41488e13 billboard Broadleaf_WindFastest_Billboard"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0/MeshFilter","v":"Broadleaf_WindFastest_LOD0"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1/MeshFilter","v":"Broadleaf_WindFastest_LOD1"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2/MeshFilter","v":"Broadleaf_WindFastest_LOD2"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2/MeshRenderer","v":"Fronds_2,Branches_1,Leaves_3,Branches_0,FacingLeaves_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/Broadleaf_WindFastest_LOD2/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject0/transform","v":"bd5d937e 400e08af 3df58d8b 80000000 bd64c647 3f369080 3f32e3f2 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject0/CapsuleCollider","v":"3f0cff80 height 40a44a20 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject1/transform","v":"bebe445a 41016b97 3f06fe65 80000000 bd8161e8 3f38b6fb 3f3081eb 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject1/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject1/CapsuleCollider","v":"405887aa height 4104a621 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject2/transform","v":"be53d3b5 bf01d4a0 bd6402ea 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject2/components","v":"Transform SphereCollider"}
+{"k":"v7/Broadleaf_WindFastest.spm/go/Broadleaf_WindFastest/CollisionObject2/SphereCollider","v":"3fc63159 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindFastest.spm/billboard/Broadleaf_WindFastest_Billboard","v":"width 41c88e13 height 41a41476 bottom bf75a7ac images 8 vertices 6 indices 12 material Billboard"}
+{"k":"v7/Broadleaf_WindFastest.spm/billboard/Broadleaf_WindFastest_Billboard/imageTexCoords","v":"3738082926fd9591"}
+{"k":"v7/Broadleaf_WindFastest.spm/billboard/Broadleaf_WindFastest_Billboard/vertices","v":"b1814984e029e64a"}
+{"k":"v7/Broadleaf_WindFastest.spm/billboard/Broadleaf_WindFastest_Billboard/indices","v":"723736d7649d4c51"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0","v":"vertices 8324 submeshes 5 index UInt16 readable True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh0","v":"Triangles start 0 count 1020 base 0 first 0 vcount 268 bounds bf8572ae 41088709 3f5fda5c 40a8afa0 40d9bd8c 40a277b4"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh0/indices","v":"0396e05c8daae505"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh1","v":"Triangles start 1020 count 2565 base 0 first 268 vcount 769 bounds 3f18e8cd 409cddb6 3f098bb4 400a2003 40bc109a 40770459"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh1/indices","v":"94c8f79647e0b7a1"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh2","v":"Triangles start 3585 count 2856 base 0 first 1037 vcount 1904 bounds bf8830b6 41336220 3f87f0e4 410f8f7b 40fd7f40 41130e78"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh2/indices","v":"3957a942c18cf64c"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh3","v":"Triangles start 6441 count 7023 base 0 first 2941 vcount 2008 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh3/indices","v":"7ac3679560587d3d"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh4","v":"Triangles start 13464 count 8100 base 0 first 4949 vcount 3375 bounds bf72f308 41328712 3f4733a8 411ff37e 40f7a3a4 4120a216"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/submesh4/indices","v":"12d6965327dcdf51"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/positions","v":"7cd05c6703461104"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/normals","v":"810be961591085c5"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/tangents","v":"0737bf3a61d42c7b"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/colors32","v":"837b2ce475e2fb70"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/uv0","v":"7c277bbe974d77af"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/uv1","v":"8ca08fb1019e243d"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/uv2","v":"bf706b31422974d9"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD0/uv3","v":"3653fc2a9665f44c"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1","v":"vertices 5394 submeshes 5 index UInt16 readable True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh0","v":"Triangles start 0 count 294 base 0 first 0 vcount 122 bounds bf8572ae 40f474b4 3f5fda5c 40a8afa0 40bd330a 40a277b4"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh0/indices","v":"3d1d815f52105def"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh1","v":"Triangles start 294 count 1572 base 0 first 122 vcount 515 bounds 3f1880a3 40863469 3f0635de 400a05f8 40a9c191 4073c670"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh1/indices","v":"3cedc29f53be169f"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh2","v":"Triangles start 1866 count 2124 base 0 first 637 vcount 1416 bounds bfa6d01e 412e0914 3f87f0e4 41136368 410418ac 41130e78"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh2/indices","v":"493eb29a62647e7b"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh3","v":"Triangles start 3990 count 4770 base 0 first 2053 vcount 1466 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh3/indices","v":"75b61afa3110937c"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh4","v":"Triangles start 8760 count 4500 base 0 first 3519 vcount 1875 bounds bf762690 4133da72 3f4733a8 411fc045 40f4fce4 4120a216"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/submesh4/indices","v":"e5d0413f13212bb5"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/positions","v":"aa43f59f86fe15e1"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/normals","v":"6d1c7ae2f4bf0c0b"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/tangents","v":"d70a1b05d6b3007e"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/colors32","v":"bcd2736080380ce0"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/uv0","v":"112c6e986be8e5a0"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/uv1","v":"82de85e2a680659b"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/uv2","v":"d9eed10909456d19"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD1/uv3","v":"71486f4f864e1b58"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2","v":"vertices 992 submeshes 5 index UInt16 readable True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4 streams 1"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh0","v":"Triangles start 0 count 12 base 0 first 0 vcount 5 bounds bf30e1dc 41567d42 3fa070c1 3d9c4694 3e15a760 3df302d0"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh0/indices","v":"f27340ee7bdfb905"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh1","v":"Triangles start 12 count 126 base 0 first 5 vcount 50 bounds be8a0567 40a7e068 3eaa55be 3f6532a4 3fd417aa 3f41cdb5"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh1/indices","v":"3a6ce7d4f16a2bd8"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh2","v":"Triangles start 138 count 612 base 0 first 55 vcount 255 bounds beb04fa0 412a1368 3f9170dc 411579e9 40e82ad1 410bacec"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh2/indices","v":"9134e11a1bc1412d"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh3","v":"Triangles start 750 count 1275 base 0 first 310 vcount 274 bounds bf835a78 40d06536 3f51ba90 40a4f36b 40df79bc 409ff628"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh3/indices","v":"3653227de1d9f32b"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh4","v":"Triangles start 2025 count 612 base 0 first 584 vcount 408 bounds bff08608 41281e44 3fd89ab0 4113f3b2 4108dff6 4113f3a2"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/submesh4/indices","v":"c2cd2206a43b84ed"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/positions","v":"06cb47606f13cccf"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/normals","v":"b16468c3c4f7138c"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/tangents","v":"407687682795a597"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/colors32","v":"df2084a88e4649fd"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/uv0","v":"d3f88c1e47a9b990"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/uv1","v":"f989bb8c41e65902"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/uv2","v":"9e62d5821f9499b3"}
+{"k":"v7/Broadleaf_WindFastest.spm/mesh/Broadleaf_WindFastest_LOD2/uv3","v":"dd804935962ca885"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFastest.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Billboard/prop/_MainTex","v":"Broadleaf_Desktop_Atlas_Billboards Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Billboard/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Billboards_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFastest.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_0/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFastest.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH_DETAIL"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/prop/_DetailTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Branches_1/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFastest.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/FacingLeaves_4/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFastest.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Fronds_2/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindFastest.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindFastest.spm/material/Leaves_3/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/LODHeights","v":"[3f000000,3e800000,3e000000,3c23d70a]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/animateCrossFading","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/bestWindQuality","v":"1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/castShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/enableBump","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/enableHue","v":"[False,False,False,False]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/enableHueByDefault","v":"False"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/enableSettingOverride","v":"[False,False,False,True]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/enableSubsurface","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/generateColliders","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/generateRigidbody","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/hasBillboard","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/hasImported","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/isV8","v":"False"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/materialFolderPath","v":"Assets/Trees/v7/Broadleaf_WindLevel2Only Materials"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/receiveShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,BlendProbes,Off]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/selectedWindQuality","v":"1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/useLightProbes","v":"[True,True,True,False]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/importer/windQualities","v":"[1,1,1,1]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/main","v":"GameObject Broadleaf_WindLevel2Only"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 1\n  selectedWindQuality: 1\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  - enableSettingOverride: 0\n    height: 0.125\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 1\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/prefabType","v":"Model"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/BillboardAsset/Broadleaf_WindLevel2Only_Billboard","v":"-7915752801929778814 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/BillboardRenderer/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard:BillboardRenderer","v":"2033418770487566776 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/CapsuleCollider/Broadleaf_WindLevel2Only/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/CapsuleCollider/Broadleaf_WindLevel2Only/CollisionObject1:CapsuleCollider","v":"-8221809898812911413 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/GameObject/Broadleaf_WindLevel2Only","v":"919132149155446097 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/GameObject/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard","v":"-4905828093517731737 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/GameObject/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0","v":"1842958428589188390 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/GameObject/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1","v":"-6830635489607320157 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/GameObject/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2","v":"-8970695347511391349 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/GameObject/Broadleaf_WindLevel2Only/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/GameObject/Broadleaf_WindLevel2Only/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/GameObject/Broadleaf_WindLevel2Only/CollisionObject2","v":"3361634513375469152 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/LODGroup/Broadleaf_WindLevel2Only:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Material/Branches_1","v":"-6364998587219640124 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Material/FacingLeaves_4","v":"2440220836122945876 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Material/Fronds_2","v":"6393788874381356067 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Material/Leaves_3","v":"5061769400185489130 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Mesh/Broadleaf_WindLevel2Only_LOD0","v":"8785090751278730587 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Mesh/Broadleaf_WindLevel2Only_LOD1","v":"703736692278838139 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Mesh/Broadleaf_WindLevel2Only_LOD2","v":"3720365995447170612 hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/MeshFilter/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0:MeshFilter","v":"7936551655806397600 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/MeshFilter/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1:MeshFilter","v":"-7080213984244686281 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/MeshFilter/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2:MeshFilter","v":"3222903538424718169 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/MeshRenderer/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0:MeshRenderer","v":"-7450154771624939482 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/MeshRenderer/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1:MeshRenderer","v":"-453941981383932567 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/MeshRenderer/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2:MeshRenderer","v":"-1015771819242888840 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Rigidbody/Broadleaf_WindLevel2Only:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/SpeedTreeWindAsset/","v":"22800000 hide HideInHierarchy, HideInInspector"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/SphereCollider/Broadleaf_WindLevel2Only/CollisionObject2:SphereCollider","v":"7383308198300330018 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Transform/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard:Transform","v":"6612643810174584656 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Transform/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0:Transform","v":"5551961880223156115 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Transform/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1:Transform","v":"-6356019976932151361 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Transform/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2:Transform","v":"8182945607378069484 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Transform/Broadleaf_WindLevel2Only/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Transform/Broadleaf_WindLevel2Only/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Transform/Broadleaf_WindLevel2Only/CollisionObject2:Transform","v":"-1966665291469495587 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Transform/Broadleaf_WindLevel2Only:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Tree/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard:Tree","v":"-5751809620462741096 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Tree/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0:Tree","v":"-5166642594119701403 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Tree/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1:Tree","v":"1219803382126836477 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/object/Tree/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2:Tree","v":"-2550823424645238384 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/objects","v":"43"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/components","v":"Transform LODGroup Rigidbody"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/children","v":"Broadleaf_WindLevel2Only_Billboard Broadleaf_WindLevel2Only_LOD0 Broadleaf_WindLevel2Only_LOD1 Broadleaf_WindLevel2Only_LOD2 CollisionObject0 CollisionObject1 CollisionObject2"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/LODGroup","v":"SpeedTree animate True billboard True size 41c88e13 ref 00000000 410c54fb 00000000 count 4 enabled True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/LODGroup/lod0","v":"3f000000 fade 00000000 renderers Broadleaf_WindLevel2Only_LOD0"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/LODGroup/lod1","v":"3e800000 fade 00000000 renderers Broadleaf_WindLevel2Only_LOD1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/LODGroup/lod2","v":"3e000000 fade 00000000 renderers Broadleaf_WindLevel2Only_LOD2"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/LODGroup/lod3","v":"3c23d70a fade 00000000 renderers Broadleaf_WindLevel2Only_Billboard"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 4114b9fb 00000000 41488e13 41241476 41488e13 billboard Broadleaf_WindLevel2Only_Billboard"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_Billboard/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0/MeshFilter","v":"Broadleaf_WindLevel2Only_LOD0"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD0/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1/MeshFilter","v":"Broadleaf_WindLevel2Only_LOD1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD1/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2/MeshFilter","v":"Broadleaf_WindLevel2Only_LOD2"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2/MeshRenderer","v":"Fronds_2,Branches_1,Leaves_3,Branches_0,FacingLeaves_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/Broadleaf_WindLevel2Only_LOD2/Tree","v":"wind SpeedTreeWindAsset  hasSpeedTreeWind True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject0/transform","v":"bd5d937e 400e08af 3df58d8b 80000000 bd64c647 3f369080 3f32e3f2 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject0/CapsuleCollider","v":"3f0cff80 height 40a44a20 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject1/transform","v":"bebe445a 41016b97 3f06fe65 80000000 bd8161e8 3f38b6fb 3f3081eb 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject1/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject1/CapsuleCollider","v":"405887aa height 4104a621 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject2/transform","v":"be53d3b5 bf01d4a0 bd6402ea 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject2/components","v":"Transform SphereCollider"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/go/Broadleaf_WindLevel2Only/CollisionObject2/SphereCollider","v":"3fc63159 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/billboard/Broadleaf_WindLevel2Only_Billboard","v":"width 41c88e13 height 41a41476 bottom bf75a7ac images 8 vertices 6 indices 12 material Billboard"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/billboard/Broadleaf_WindLevel2Only_Billboard/imageTexCoords","v":"3738082926fd9591"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/billboard/Broadleaf_WindLevel2Only_Billboard/vertices","v":"b1814984e029e64a"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/billboard/Broadleaf_WindLevel2Only_Billboard/indices","v":"723736d7649d4c51"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0","v":"vertices 8324 submeshes 5 index UInt16 readable True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh0","v":"Triangles start 0 count 1020 base 0 first 0 vcount 268 bounds bf8572ae 41088709 3f5fda5c 40a8afa0 40d9bd8c 40a277b4"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh0/indices","v":"0396e05c8daae505"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh1","v":"Triangles start 1020 count 2565 base 0 first 268 vcount 769 bounds 3f18e8cd 409cddb6 3f098bb4 400a2003 40bc109a 40770459"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh1/indices","v":"94c8f79647e0b7a1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh2","v":"Triangles start 3585 count 2856 base 0 first 1037 vcount 1904 bounds bf8830b6 41336220 3f87f0e4 410f8f7b 40fd7f40 41130e78"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh2/indices","v":"3957a942c18cf64c"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh3","v":"Triangles start 6441 count 7023 base 0 first 2941 vcount 2008 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh3/indices","v":"7ac3679560587d3d"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh4","v":"Triangles start 13464 count 8100 base 0 first 4949 vcount 3375 bounds bf72f308 41328712 3f4733a8 411ff37e 40f7a3a4 4120a216"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/submesh4/indices","v":"12d6965327dcdf51"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/positions","v":"7cd05c6703461104"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/normals","v":"810be961591085c5"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/tangents","v":"0737bf3a61d42c7b"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/colors32","v":"837b2ce475e2fb70"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/uv0","v":"7c277bbe974d77af"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/uv1","v":"8ca08fb1019e243d"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/uv2","v":"bf706b31422974d9"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD0/uv3","v":"3653fc2a9665f44c"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1","v":"vertices 5394 submeshes 5 index UInt16 readable True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh0","v":"Triangles start 0 count 294 base 0 first 0 vcount 122 bounds bf8572ae 40f474b4 3f5fda5c 40a8afa0 40bd330a 40a277b4"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh0/indices","v":"3d1d815f52105def"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh1","v":"Triangles start 294 count 1572 base 0 first 122 vcount 515 bounds 3f1880a3 40863469 3f0635de 400a05f8 40a9c191 4073c670"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh1/indices","v":"3cedc29f53be169f"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh2","v":"Triangles start 1866 count 2124 base 0 first 637 vcount 1416 bounds bfa6d01e 412e0914 3f87f0e4 41136368 410418ac 41130e78"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh2/indices","v":"493eb29a62647e7b"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh3","v":"Triangles start 3990 count 4770 base 0 first 2053 vcount 1466 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh3/indices","v":"75b61afa3110937c"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh4","v":"Triangles start 8760 count 4500 base 0 first 3519 vcount 1875 bounds bf762690 4133da72 3f4733a8 411fc045 40f4fce4 4120a216"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/submesh4/indices","v":"e5d0413f13212bb5"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/positions","v":"aa43f59f86fe15e1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/normals","v":"6d1c7ae2f4bf0c0b"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/tangents","v":"d70a1b05d6b3007e"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/colors32","v":"bcd2736080380ce0"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/uv0","v":"112c6e986be8e5a0"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/uv1","v":"82de85e2a680659b"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/uv2","v":"d9eed10909456d19"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD1/uv3","v":"71486f4f864e1b58"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2","v":"vertices 992 submeshes 5 index UInt16 readable True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4 streams 1"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh0","v":"Triangles start 0 count 12 base 0 first 0 vcount 5 bounds bf30e1dc 41567d42 3fa070c1 3d9c4694 3e15a760 3df302d0"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh0/indices","v":"f27340ee7bdfb905"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh1","v":"Triangles start 12 count 126 base 0 first 5 vcount 50 bounds be8a0567 40a7e068 3eaa55be 3f6532a4 3fd417aa 3f41cdb5"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh1/indices","v":"3a6ce7d4f16a2bd8"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh2","v":"Triangles start 138 count 612 base 0 first 55 vcount 255 bounds beb04fa0 412a1368 3f9170dc 411579e9 40e82ad1 410bacec"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh2/indices","v":"9134e11a1bc1412d"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh3","v":"Triangles start 750 count 1275 base 0 first 310 vcount 274 bounds bf835a78 40d06536 3f51ba90 40a4f36b 40df79bc 409ff628"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh3/indices","v":"3653227de1d9f32b"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh4","v":"Triangles start 2025 count 612 base 0 first 584 vcount 408 bounds bff08608 41281e44 3fd89ab0 4113f3b2 4108dff6 4113f3a2"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/submesh4/indices","v":"c2cd2206a43b84ed"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/positions","v":"06cb47606f13cccf"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/normals","v":"b16468c3c4f7138c"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/tangents","v":"407687682795a597"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/colors32","v":"df2084a88e4649fd"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/uv0","v":"d3f88c1e47a9b990"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/uv1","v":"f989bb8c41e65902"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/uv2","v":"9e62d5821f9499b3"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/mesh/Broadleaf_WindLevel2Only_LOD2/uv3","v":"dd804935962ca885"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindLevel2Only.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Billboard/prop/_MainTex","v":"Broadleaf_Desktop_Atlas_Billboards Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Billboard/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Billboards_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Billboard/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindLevel2Only.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_0/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindLevel2Only.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH_DETAIL"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/prop/_DetailTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Branches_1/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindLevel2Only.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/FacingLeaves_4/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindLevel2Only.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Fronds_2/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindLevel2Only.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/material/Leaves_3/prop/_WindQuality","v":"3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/LODHeights","v":"[3f000000,3e800000,3e000000,3c23d70a]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/alphaTestRef","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/animateCrossFading","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/bestWindQuality","v":"0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/billboardTransitionCrossFadeWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/castShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/castShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/defaultBillboardShader","v":"Shader Nature/SpeedTree Billboard"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/defaultShader","v":"Shader Nature/SpeedTree"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/enableBump","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/enableBumpByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/enableHue","v":"[False,False,False,False]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/enableHueByDefault","v":"False"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/enableSettingOverride","v":"[False,False,False,True]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/enableSmoothLODTransition","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/enableSubsurface","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/enableSubsurfaceByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/fadeOutWidth","v":"3e800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/generateColliders","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/generateRigidbody","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/hasBillboard","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/hasImported","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/hueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/isV8","v":"False"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/mainColor","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/materialFolderPath","v":"Assets/Trees/v7/Broadleaf_WindNoGlobal Materials"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/materialLocation","v":"InPrefab"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/receiveShadows","v":"[True,True,True,True]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/receiveShadowsByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/reflectionProbeUsages","v":"[BlendProbes,BlendProbes,BlendProbes,Off]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/reflectionProbeUsagesByDefault","v":"1"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/scaleFactor","v":"3e9c0ebf"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/selectedWindQuality","v":"0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/useLightProbes","v":"[True,True,True,False]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/useLightProbesByDefault","v":"True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/importer/windQualities","v":"[0,0,0,0]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/main","v":"GameObject Broadleaf_WindNoGlobal"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/meta","v":"fileFormatVersion: 2\nguid: (new)\nSpeedTreeImporter:\n  externalObjects: {}\n  serializedVersion: 7\n  mainColor: {r: 1, g: 1, b: 1, a: 1}\n  hueVariation: {r: 1, g: 0.5, b: 0, a: 0.1}\n  alphaTestRef: 0.33\n  enableHueVariation: 0\n  enableBumpMapping: 1\n  enableSubsurfaceScattering: 1\n  bestWindQuality: 0\n  selectedWindQuality: 0\n  enableShadowCasting: 1\n  enableShadowReceiving: 1\n  enableLightProbes: 1\n  reflectionProbeEnumValue: 1\n  hasBillboard: 1\n  lODSettings:\n  - enableSettingOverride: 0\n    height: 0.5\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 0\n  - enableSettingOverride: 0\n    height: 0.25\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 0\n  - enableSettingOverride: 0\n    height: 0.125\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 1\n    reflectionProbeUsage: 1\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 0\n  - enableSettingOverride: 1\n    height: 0.01\n    castShadows: 1\n    receiveShadows: 1\n    useLightProbes: 0\n    reflectionProbeUsage: 0\n    enableBump: 1\n    enableHue: 0\n    enableSubsurface: 1\n    windQuality: 0\n  enableSmoothLODTransition: 1\n  animateCrossFading: 1\n  billboardTransitionCrossFadeWidth: 0.25\n  fadeOutWidth: 0.25\n  scaleFactor: 0.3048\n  unitConversionEnumValue: 1\n  motionVectorModeEnumValue: -1\n  generateColliders: 1\n  generateRigidbody: 1\n  materialVersion: 3\n  materialLocation: 1\n  fileIDType: 2\n  userData: \n  assetBundleName: \n  assetBundleVariant: "}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mainType","v":"UnityEngine.GameObject"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/prefabType","v":"Model"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/BillboardAsset/Broadleaf_WindNoGlobal_Billboard","v":"-3666668973305594632 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/BillboardRenderer/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard:BillboardRenderer","v":"47772577269813185 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/CapsuleCollider/Broadleaf_WindNoGlobal/CollisionObject0:CapsuleCollider","v":"136297279999738247 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/CapsuleCollider/Broadleaf_WindNoGlobal/CollisionObject1:CapsuleCollider","v":"-8221809898812911413 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/GameObject/Broadleaf_WindNoGlobal","v":"919132149155446097 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/GameObject/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard","v":"3907421656155964511 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/GameObject/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0","v":"1496725286941170267 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/GameObject/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1","v":"-504339692547058895 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/GameObject/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2","v":"-5452913575266084352 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/GameObject/Broadleaf_WindNoGlobal/CollisionObject0","v":"1218912716677395249 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/GameObject/Broadleaf_WindNoGlobal/CollisionObject1","v":"1400086564404443856 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/GameObject/Broadleaf_WindNoGlobal/CollisionObject2","v":"3361634513375469152 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/LODGroup/Broadleaf_WindNoGlobal:LODGroup","v":"4742473837712756890 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Material/Billboard","v":"-1198624654948496732 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Material/Branches_0","v":"-7895962921920117241 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Material/Branches_1","v":"-6364998587219640124 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Material/FacingLeaves_4","v":"2440220836122945876 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Material/Fronds_2","v":"6393788874381356067 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Material/Leaves_3","v":"5061769400185489130 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Mesh/Broadleaf_WindNoGlobal_LOD0","v":"-8133891653053873527 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Mesh/Broadleaf_WindNoGlobal_LOD1","v":"8810510051069472828 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Mesh/Broadleaf_WindNoGlobal_LOD2","v":"-983110911192482373 hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/MeshFilter/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0:MeshFilter","v":"6692121928402201386 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/MeshFilter/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1:MeshFilter","v":"-5040326243080465899 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/MeshFilter/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2:MeshFilter","v":"-1302117428463104099 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/MeshRenderer/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0:MeshRenderer","v":"3364726389624891977 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/MeshRenderer/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1:MeshRenderer","v":"-1650819650434663771 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/MeshRenderer/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2:MeshRenderer","v":"1151182431588060798 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Rigidbody/Broadleaf_WindNoGlobal:Rigidbody","v":"6367646867474405593 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/SphereCollider/Broadleaf_WindNoGlobal/CollisionObject2:SphereCollider","v":"7383308198300330018 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Transform/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard:Transform","v":"1050090263055113243 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Transform/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0:Transform","v":"-1896034808126808987 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Transform/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1:Transform","v":"1145900510821947732 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Transform/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2:Transform","v":"7431408017308939975 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Transform/Broadleaf_WindNoGlobal/CollisionObject0:Transform","v":"7013799120591977417 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Transform/Broadleaf_WindNoGlobal/CollisionObject1:Transform","v":"-6300383311887934288 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Transform/Broadleaf_WindNoGlobal/CollisionObject2:Transform","v":"-1966665291469495587 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Transform/Broadleaf_WindNoGlobal:Transform","v":"-8679921383154817045 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Tree/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard:Tree","v":"-7638731565900724983 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Tree/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0:Tree","v":"610586135909939073 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Tree/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1:Tree","v":"-86172222201212279 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/object/Tree/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2:Tree","v":"1601217782290827247 hide HideInHierarchy, NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/objects","v":"42"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/transform","v":"00000000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/components","v":"Transform LODGroup Rigidbody"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/children","v":"Broadleaf_WindNoGlobal_Billboard Broadleaf_WindNoGlobal_LOD0 Broadleaf_WindNoGlobal_LOD1 Broadleaf_WindNoGlobal_LOD2 CollisionObject0 CollisionObject1 CollisionObject2"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/LODGroup","v":"SpeedTree animate True billboard True size 41c88e13 ref 00000000 410c54fb 00000000 count 4 enabled True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/LODGroup/lod0","v":"3f000000 fade 00000000 renderers Broadleaf_WindNoGlobal_LOD0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/LODGroup/lod1","v":"3e800000 fade 00000000 renderers Broadleaf_WindNoGlobal_LOD1"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/LODGroup/lod2","v":"3e000000 fade 00000000 renderers Broadleaf_WindNoGlobal_LOD2"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/LODGroup/lod3","v":"3c23d70a fade 00000000 renderers Broadleaf_WindNoGlobal_Billboard"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Rigidbody","v":"gravity False kinematic True mass 3f800000 interpolation None detection Discrete constraints None"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard/components","v":"Transform BillboardRenderer Tree"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard/BillboardRenderer","v":"null sharedMat Billboard cast On receive True probes Off reflection Off motion 3 layerMask 1 enabled True bounds 00000000 4114b9fb 00000000 41488e13 41241476 41488e13 billboard Broadleaf_WindNoGlobal_Billboard"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_Billboard/Tree","v":"wind null hasSpeedTreeWind False"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0/MeshFilter","v":"Broadleaf_WindNoGlobal_LOD0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD0/Tree","v":"wind null hasSpeedTreeWind False"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1/MeshFilter","v":"Broadleaf_WindNoGlobal_LOD1"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1/MeshRenderer","v":"Fronds_2,Branches_1,FacingLeaves_4,Branches_0,Leaves_3 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD1/Tree","v":"wind null hasSpeedTreeWind False"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2/transform","v":"00000000 00000000 00000000 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2/components","v":"Transform MeshFilter MeshRenderer Tree"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2/MeshFilter","v":"Broadleaf_WindNoGlobal_LOD2"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2/MeshRenderer","v":"Fronds_2,Branches_1,Leaves_3,Branches_0,FacingLeaves_4 cast On receive True probes BlendProbes reflection BlendProbes motion 3 layerMask 1 enabled True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/Broadleaf_WindNoGlobal_LOD2/Tree","v":"wind null hasSpeedTreeWind False"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject0","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject0/transform","v":"bd5d937e 400e08af 3df58d8b 80000000 bd64c647 3f369080 3f32e3f2 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject0/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject0/CapsuleCollider","v":"3f0cff80 height 40a44a20 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject1","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject1/transform","v":"bebe445a 41016b97 3f06fe65 80000000 bd8161e8 3f38b6fb 3f3081eb 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject1/components","v":"Transform CapsuleCollider"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject1/CapsuleCollider","v":"405887aa height 4104a621 direction 0 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject2","v":"active layer 0 tag Untagged static False hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject2/transform","v":"be53d3b5 bf01d4a0 bd6402ea 80000000 80000000 80000000 3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject2/components","v":"Transform SphereCollider"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/go/Broadleaf_WindNoGlobal/CollisionObject2/SphereCollider","v":"3fc63159 center 00000000 00000000 00000000 trigger False enabled True"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/billboard/Broadleaf_WindNoGlobal_Billboard","v":"width 41c88e13 height 41a41476 bottom bf75a7ac images 8 vertices 6 indices 12 material Billboard"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/billboard/Broadleaf_WindNoGlobal_Billboard/imageTexCoords","v":"3738082926fd9591"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/billboard/Broadleaf_WindNoGlobal_Billboard/vertices","v":"b1814984e029e64a"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/billboard/Broadleaf_WindNoGlobal_Billboard/indices","v":"723736d7649d4c51"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0","v":"vertices 8324 submeshes 5 index UInt16 readable True bounds bf72f308 4108fea3 3f4733a8 411ff37e 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh0","v":"Triangles start 0 count 1020 base 0 first 0 vcount 268 bounds bf8572ae 41088709 3f5fda5c 40a8afa0 40d9bd8c 40a277b4"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh0/indices","v":"0396e05c8daae505"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh1","v":"Triangles start 1020 count 2565 base 0 first 268 vcount 769 bounds 3f18e8cd 409cddb6 3f098bb4 400a2003 40bc109a 40770459"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh1/indices","v":"94c8f79647e0b7a1"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh2","v":"Triangles start 3585 count 2856 base 0 first 1037 vcount 1904 bounds bf8830b6 41336220 3f87f0e4 410f8f7b 40fd7f40 41130e78"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh2/indices","v":"3957a942c18cf64c"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh3","v":"Triangles start 6441 count 7023 base 0 first 2941 vcount 2008 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh3/indices","v":"7ac3679560587d3d"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh4","v":"Triangles start 13464 count 8100 base 0 first 4949 vcount 3375 bounds bf72f308 41328712 3f4733a8 411ff37e 40f7a3a4 4120a216"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/submesh4/indices","v":"12d6965327dcdf51"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/positions","v":"7cd05c6703461104"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/normals","v":"810be961591085c5"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/tangents","v":"0737bf3a61d42c7b"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/colors32","v":"837b2ce475e2fb70"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/uv0","v":"7c277bbe974d77af"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/uv1","v":"8ca08fb1019e243d"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/uv2","v":"bf706b31422974d9"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD0/uv3","v":"3653fc2a9665f44c"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1","v":"vertices 5394 submeshes 5 index UInt16 readable True bounds bf762690 4108fea3 3f4733a8 411fc045 4129231d 4120a216 streams 1"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh0","v":"Triangles start 0 count 294 base 0 first 0 vcount 122 bounds bf8572ae 40f474b4 3f5fda5c 40a8afa0 40bd330a 40a277b4"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh0/indices","v":"3d1d815f52105def"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh1","v":"Triangles start 294 count 1572 base 0 first 122 vcount 515 bounds 3f1880a3 40863469 3f0635de 400a05f8 40a9c191 4073c670"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh1/indices","v":"3cedc29f53be169f"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh2","v":"Triangles start 1866 count 2124 base 0 first 637 vcount 1416 bounds bfa6d01e 412e0914 3f87f0e4 41136368 410418ac 41130e78"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh2/indices","v":"493eb29a62647e7b"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh3","v":"Triangles start 3990 count 4770 base 0 first 2053 vcount 1466 bounds bf75f460 40fb2187 3f6080f8 40f5d9c6 411db53d 40eda629"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh3/indices","v":"75b61afa3110937c"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh4","v":"Triangles start 8760 count 4500 base 0 first 3519 vcount 1875 bounds bf762690 4133da72 3f4733a8 411fc045 40f4fce4 4120a216"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/submesh4/indices","v":"e5d0413f13212bb5"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/positions","v":"aa43f59f86fe15e1"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/normals","v":"6d1c7ae2f4bf0c0b"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/tangents","v":"d70a1b05d6b3007e"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/colors32","v":"bcd2736080380ce0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/uv0","v":"112c6e986be8e5a0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/uv1","v":"82de85e2a680659b"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/uv2","v":"d9eed10909456d19"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD1/uv3","v":"71486f4f864e1b58"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2","v":"vertices 992 submeshes 5 index UInt16 readable True bounds bf88341c 4114b9fb 3fd620a0 4120fdf0 411c443f 411442e4 streams 1"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/layout","v":"Position:Float32x3@0 Normal:Float32x3@0 Tangent:Float32x4@0 Color:UNorm8x4@0 TexCoord0:Float32x4@0 TexCoord1:Float32x4@0 TexCoord2:Float32x4@0 TexCoord3:Float32x2@0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh0","v":"Triangles start 0 count 12 base 0 first 0 vcount 5 bounds bf30e1dc 41567d42 3fa070c1 3d9c4694 3e15a760 3df302d0"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh0/indices","v":"f27340ee7bdfb905"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh1","v":"Triangles start 12 count 126 base 0 first 5 vcount 50 bounds be8a0567 40a7e068 3eaa55be 3f6532a4 3fd417aa 3f41cdb5"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh1/indices","v":"3a6ce7d4f16a2bd8"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh2","v":"Triangles start 138 count 612 base 0 first 55 vcount 255 bounds beb04fa0 412a1368 3f9170dc 411579e9 40e82ad1 410bacec"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh2/indices","v":"9134e11a1bc1412d"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh3","v":"Triangles start 750 count 1275 base 0 first 310 vcount 274 bounds bf835a78 40d06536 3f51ba90 40a4f36b 40df79bc 409ff628"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh3/indices","v":"3653227de1d9f32b"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh4","v":"Triangles start 2025 count 612 base 0 first 584 vcount 408 bounds bff08608 41281e44 3fd89ab0 4113f3b2 4108dff6 4113f3a2"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/submesh4/indices","v":"c2cd2206a43b84ed"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/positions","v":"06cb47606f13cccf"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/normals","v":"b16468c3c4f7138c"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/tangents","v":"407687682795a597"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/colors32","v":"df2084a88e4649fd"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/uv0","v":"d3f88c1e47a9b990"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/uv1","v":"f989bb8c41e65902"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/uv2","v":"9e62d5821f9499b3"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/mesh/Broadleaf_WindNoGlobal_LOD2/uv3","v":"dd804935962ca885"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Billboard","v":"Nature/SpeedTree Billboard queue 2450 instancing False doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindNoGlobal.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Billboard/keywords","v":"EFFECT_BUMP"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Billboard/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Billboard/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Billboard/prop/_MainTex","v":"Broadleaf_Desktop_Atlas_Billboards Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Billboard/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Billboards_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Billboards_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Billboard/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Billboard/prop/_WindQuality","v":"00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindNoGlobal.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_0/prop/_WindQuality","v":"00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI False flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindNoGlobal.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/keywords","v":"EFFECT_BUMP GEOM_TYPE_BRANCH_DETAIL"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/prop/_MainTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/prop/_DetailTex","v":"BroadleafBark Assets/Trees/v7/BroadleafBark.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/prop/_BumpMap","v":"BroadleafBark_Normal Assets/Trees/v7/BroadleafBark_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/prop/_Cull","v":"40000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Branches_1/prop/_WindQuality","v":"00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindNoGlobal.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/FacingLeaves_4/prop/_WindQuality","v":"00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindNoGlobal.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/keywords","v":"EFFECT_BUMP GEOM_TYPE_FROND"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Fronds_2/prop/_WindQuality","v":"00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3","v":"Nature/SpeedTree queue 2000 instancing True doubleSidedGI True flags EmissiveIsBlack path Assets/Trees/v7/Broadleaf_WindNoGlobal.spm hide NotEditable"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/keywords","v":"EFFECT_BUMP GEOM_TYPE_LEAF"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/prop/_Color","v":"3f800000 3f800000 3f800000 3f800000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/prop/_HueVariation","v":"3f800000 3f000000 00000000 3dcccccd"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/prop/_MainTex","v":"Broadleaf_Desktop_Atlas Assets/Trees/v7/Broadleaf_Desktop_Atlas.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/prop/_DetailTex","v":"null 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/prop/_BumpMap","v":"Broadleaf_Desktop_Atlas_Normal Assets/Trees/v7/Broadleaf_Desktop_Atlas_Normal.tga 3f800000 3f800000 00000000 00000000 00000000 00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/prop/_Cutoff","v":"3ea8f5c3"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/prop/_Cull","v":"00000000"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/material/Leaves_3/prop/_WindQuality","v":"00000000"}
 {"k":"v7/Broadleaf_WindNone.spm/importer","v":"UnityEditor.SpeedTreeImporter"}
 {"k":"v7/Broadleaf_WindNone.spm/importer/LODHeights","v":"[3f000000,3e800000,3e000000,3c23d70a]"}
 {"k":"v7/Broadleaf_WindNone.spm/importer/alphaTestRef","v":"3ea8f5c3"}
@@ -1783,6 +3042,41 @@
 {"k":"v7/Broadleaf_NoBillboard.spm/callbacks/3","v":"OnPreprocessAsset SpeedTreeImporter"}
 {"k":"v7/Broadleaf_NoBillboard.spm/callbacks/4","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
 {"k":"v7/Broadleaf_NoBillboard.spm/callbacks/5","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_NoBillboard[Transform,LODGroup,Rigidbody] Broadleaf_NoBillboard_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_NoBillboard_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_NoBillboard_LOD2[Transform,MeshFilter,MeshRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindBetter.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree,OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"v7/Broadleaf_WindBetter.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindBetter.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindBetter.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindBetter[Transform,LODGroup,Rigidbody] Broadleaf_WindBetter_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindBetter_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindBetter_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindBetter_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindBetter.spm/callbacks/3","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindBetter.spm/callbacks/4","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindBetter.spm/callbacks/5","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindBetter[Transform,LODGroup,Rigidbody] Broadleaf_WindBetter_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindBetter_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindBetter_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindBetter_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindFast.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree,OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"v7/Broadleaf_WindFast.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindFast.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindFast.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindFast[Transform,LODGroup,Rigidbody] Broadleaf_WindFast_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFast_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFast_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFast_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindFast.spm/callbacks/3","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindFast.spm/callbacks/4","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindFast.spm/callbacks/5","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindFast[Transform,LODGroup,Rigidbody] Broadleaf_WindFast_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFast_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFast_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFast_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindFastest.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree,OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"v7/Broadleaf_WindFastest.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindFastest.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindFastest.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindFastest[Transform,LODGroup,Rigidbody] Broadleaf_WindFastest_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFastest_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFastest_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFastest_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindFastest.spm/callbacks/3","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindFastest.spm/callbacks/4","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindFastest.spm/callbacks/5","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindFastest[Transform,LODGroup,Rigidbody] Broadleaf_WindFastest_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFastest_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFastest_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindFastest_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree,OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindLevel2Only[Transform,LODGroup,Rigidbody] Broadleaf_WindLevel2Only_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindLevel2Only_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindLevel2Only_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindLevel2Only_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/callbacks/3","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/callbacks/4","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindLevel2Only.spm/callbacks/5","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindLevel2Only[Transform,LODGroup,Rigidbody] Broadleaf_WindLevel2Only_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindLevel2Only_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindLevel2Only_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindLevel2Only_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree,OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindNoGlobal[Transform,LODGroup,Rigidbody] Broadleaf_WindNoGlobal_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindNoGlobal_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindNoGlobal_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindNoGlobal_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/callbacks/3","v":"OnPreprocessAsset SpeedTreeImporter"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/callbacks/4","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
+{"k":"v7/Broadleaf_WindNoGlobal.spm/callbacks/5","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False Broadleaf_WindNoGlobal[Transform,LODGroup,Rigidbody] Broadleaf_WindNoGlobal_LOD0[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindNoGlobal_LOD1[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindNoGlobal_LOD2[Transform,MeshFilter,MeshRenderer,Tree] Broadleaf_WindNoGlobal_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,CapsuleCollider] CollisionObject1[Transform,CapsuleCollider] CollisionObject2[Transform,SphereCollider]"}
 {"k":"v7/Broadleaf_WindNone.spm/callbacks","v":"OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree,OnPreprocessAsset,OnPreprocessSpeedTree,OnPostprocessSpeedTree"}
 {"k":"v7/Broadleaf_WindNone.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
 {"k":"v7/Broadleaf_WindNone.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
@@ -1801,7 +3095,7 @@
 {"k":"v7/EU_Beech/EuropeanBeech_Desktop.spm/callbacks/0","v":"OnPreprocessAsset SpeedTreeImporter"}
 {"k":"v7/EU_Beech/EuropeanBeech_Desktop.spm/callbacks/1","v":"OnPreprocessSpeedTree SpeedTreeImporter materialLocation InPrefab hasImported False isV8 False"}
 {"k":"v7/EU_Beech/EuropeanBeech_Desktop.spm/callbacks/2","v":"OnPostprocessSpeedTree SpeedTreeImporter hasImported False EuropeanBeech_Desktop[Transform,LODGroup,Rigidbody] EuropeanBeech_Desktop_LOD0[Transform,MeshFilter,MeshRenderer,Tree] EuropeanBeech_Desktop_LOD1[Transform,MeshFilter,MeshRenderer,Tree] EuropeanBeech_Desktop_LOD2[Transform,MeshFilter,MeshRenderer,Tree] EuropeanBeech_Desktop_Billboard[Transform,BillboardRenderer,Tree] CollisionObject0[Transform,SphereCollider] CollisionObject1[Transform,CapsuleCollider]"}
-{"k":"find/GameObject","v":"Assets/Trees/v7/AlphaCheck/Broadleaf_Alpha.spm,Assets/Trees/v7/Broadleaf_Desktop_OptionsOff.spm,Assets/Trees/v7/Broadleaf_Desktop_OptionsOn.spm,Assets/Trees/v7/Broadleaf_NoBillboard.spm,Assets/Trees/v7/Broadleaf_WindNone.spm,Assets/Trees/v7/Broadleaf_WindPalm.spm,Assets/Trees/v7/EU_Beech/EuropeanBeech_Desktop.spm"}
+{"k":"find/GameObject","v":"Assets/Trees/v7/AlphaCheck/Broadleaf_Alpha.spm,Assets/Trees/v7/Broadleaf_Desktop_OptionsOff.spm,Assets/Trees/v7/Broadleaf_Desktop_OptionsOn.spm,Assets/Trees/v7/Broadleaf_NoBillboard.spm,Assets/Trees/v7/Broadleaf_WindBetter.spm,Assets/Trees/v7/Broadleaf_WindFast.spm,Assets/Trees/v7/Broadleaf_WindFastest.spm,Assets/Trees/v7/Broadleaf_WindLevel2Only.spm,Assets/Trees/v7/Broadleaf_WindNoGlobal.spm,Assets/Trees/v7/Broadleaf_WindNone.spm,Assets/Trees/v7/Broadleaf_WindPalm.spm,Assets/Trees/v7/EU_Beech/EuropeanBeech_Desktop.spm"}
 {"k":"scene/roots","v":"BeechInScene (Missing Prefab with guid: 40b38631c1e059b49bfa5f30c4a90962),BroadleafInScene (Missing Prefab with guid: b6972eaa35c2e574e8ab5083a59d8459)"}
 {"k":"scene/go/BeechInScene (Missing Prefab with guid: 40b38631c1e059b49bfa5f30c4a90962)","v":"active layer 0 tag Untagged static False hide None"}
 {"k":"scene/go/BeechInScene (Missing Prefab with guid: 40b38631c1e059b49bfa5f30c4a90962)/transform","v":"40800000 00000000 00000000 00000000 00000000 00000000 3f800000 3f800000 3f800000 3f800000"}

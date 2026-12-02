@@ -268,11 +268,15 @@ namespace Unbound.Runtime
 
         /// <summary>Adds one draw per submesh/material pair of a mesh renderer.</summary>
         internal static void AddMeshDraws(Renderer renderer, Mesh mesh, Matrix4x4 model, Color color, CameraContext camera, List<DrawItem> into, Texture mainTexture = null,
-            Dictionary<int, object> properties = null, int firstMaterial = 0, int materialCount = -1, DrawTint tint = DrawTint.None)
+            Dictionary<int, object> properties = null, int firstMaterial = 0, int materialCount = -1, DrawTint tint = DrawTint.None, bool fallbackSingleMaterial = false)
         {
             var materials = renderer.m_Materials;
             int end = materialCount < 0 ? materials.Length : Math.Min(materials.Length, firstMaterial + materialCount);
-            if (end <= firstMaterial) return;
+            if (end <= firstMaterial)
+            {
+                if (!fallbackSingleMaterial || firstMaterial != 0) return;
+                end = 1;
+            }
             ulong meshHandle = mesh.Sync();
             ulong texture = mainTexture != null ? TextureHandles.Of(mainTexture) : 0;
             // A sprite sorts at its bounds' centre or, by its sort point, at its pivot (measured).
@@ -286,7 +290,7 @@ namespace Unbound.Runtime
                 // A slot without a material, or whose material was destroyed, draws with the error
                 // material, a slot beyond the sub-meshes too (measured for mesh, skinned mesh, sprite
                 // and line renderers and a TextMesh's text: tests/projects/missingmaterial).
-                var material = renderer.DrawnMaterial(i, materials[i]);
+                var material = renderer.DrawnMaterial(i, i < materials.Length ? materials[i] : null);
                 if (material == null) material = Material.Error;
                 into.Add(new DrawItem
                 {
