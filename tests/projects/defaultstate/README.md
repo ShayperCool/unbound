@@ -1014,3 +1014,17 @@ GPU 1x values from two agreeing Unity 6000.0.71f1 RTX 4060 Editor captures
 (`q846-editortools-r1a` and `q846-editortools-r1b`), retiring all five queued
 display-scale entries from `debt.json`. Every other reference row and inventory
 entry stays unchanged.
+
+The `OverlayCanvas`, `DefaultExternalCodeEditor`, and `InspectorWindow.isVisible`
+slice adds three inventory entries (`UnityEditor.HostView` `scriptable`,
+`UnityEditor.Overlays.Overlay` `abstract`, and `UnityEditor.Overlays.OverlayCanvas`
+`no-public-parameterless-constructor`) and 24 rows from two agreeing Unity
+6000.0.71f1 Linux GPU Editor captures. Twenty-three
+of the 24 new rows match directly; `HostView.editorWindowBackend` is queued in
+`debt.json` because Unbound attaches no native window backend. Eleven queued
+entries leave `debt.json` (`CodeEditor.CurrentCodeEditor`,
+`InspectorWindow.isVisible`, and nine `EditorWindow.overlayCanvas` rows),
+`SceneView.overlayCanvas` updates its raw Unbound value while keeping its Editor
+expected value, and the two queued TextCore `instanceID` entries shift by -42
+(two per `ScriptableObject` across `HostView`'s 21 property rows: `-24284` ->
+`-24326` and `-24310` -> `-24352`). Every earlier reference row stays unchanged.
