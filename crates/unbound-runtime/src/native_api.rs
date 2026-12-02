@@ -119,7 +119,8 @@ use std::ffi::c_void;
 /// 101: allocation-free SDL gamepad dual-motor rumble (`gamepads_rumble`).
 /// 102: the `SetShadowSamplingMode` render command (`CommandBuffer.SetShadowSamplingMode`,
 /// `RenderTexture.SetShadowSamplingMode`).
-pub const NATIVE_API_VERSION: u32 = 102;
+/// 103: `unwrap_per_triangle_uv` (`UnityEditor.Unwrapping.GeneratePerTriangleUV`).
+pub const NATIVE_API_VERSION: u32 = 103;
 
 /// A legacy glyph bitmap in pixels, with its logical top after bitmap synthesis.
 #[repr(C)]
@@ -429,6 +430,25 @@ pub struct NativeApi {
     /// (Unity family UTF-8 bytes, length, SDL instance id, low-frequency speed, high-frequency
     /// speed): applies left/right haptic rumble to a mapped gamepad; returns 1 on success, else 0.
     pub gamepads_rumble: extern "C" fn(*const u8, i32, i32, f32, f32) -> i32,
+    // Version 103: lightmap UV unwrapping (`UnityEditor.Unwrapping.GeneratePerTriangleUV`).
+    /// (positions (3 floats each), vertex count, triangle indices, index count, optional per-vertex
+    /// UV0 (2 floats each, or null), angle_error, area_error, hard_angle, pack_margin, out per-corner
+    /// UVs (2 floats per index), out error): unwraps triangles into per-corner UV2 coordinates;
+    /// returns 0 on success (degenerate-only meshes zero-fill `out` and return 0), non-zero with
+    /// error message otherwise.
+    pub unwrap_per_triangle_uv: extern "C" fn(
+        *const f32,
+        i32,
+        *const u32,
+        i32,
+        *const f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        *mut f32,
+        *mut NativeBuffer,
+    ) -> i32,
 }
 
 pub fn api() -> NativeApi {
@@ -505,6 +525,7 @@ pub fn api() -> NativeApi {
         audio_set_ambisonic_float,
         audio_get_ambisonic_float,
         gamepads_rumble,
+        unwrap_per_triangle_uv,
     }
 }
 
@@ -778,6 +799,91 @@ extern "C" fn gi_automatic_uvs(
         } else {
             0
         })
+    })
+}
+
+extern "C" fn unwrap_per_triangle_uv(
+    positions: *const f32,
+    vertices: i32,
+    indices: *const u32,
+    index_count: i32,
+    uvs: *const f32,
+    angle_error: f32,
+    area_error: f32,
+    hard_angle: f32,
+    pack_margin: f32,
+    out: *mut f32,
+    error: *mut NativeBuffer,
+) -> i32 {
+    reported(error, || {
+        anyhow::ensure!(
+            vertices >= 0
+                && index_count >= 0
+                && index_count % 3 == 0
+                && (vertices == 0 || !positions.is_null())
+                && (index_count == 0 || (!indices.is_null() && !out.is_null())),
+            "bad unwrap_per_triangle_uv arguments"
+        );
+        let tri_count = (index_count as usize) / 3;
+        if tri_count == 0 {
+            return Ok(0);
+        }
+        let vert_count = vertices as usize;
+        let (positions, triangles, out) = unsafe {
+            (
+                std::slice::from_raw_parts(positions as *const [f32; 3], vert_count),
+                std::slice::from_raw_parts(indices as *const [u32; 3], tri_count),
+                std::slice::from_raw_parts_mut(out as *mut [[f32; 2]; 3], tri_count),
+            )
+        };
+        for tri in triangles {
+            for &idx in tri {
+                anyhow::ensure!(
+                    (idx as usize) < vert_count,
+                    "triangle index {idx} out of range for {vert_count} vertices"
+                );
+            }
+        }
+        let per_tri_uvs: Option<Vec<[[f32; 2]; 3]>> = if uvs.is_null() {
+            None
+        } else {
+            let vert_uvs =
+                unsafe { std::slice::from_raw_parts(uvs as *const [f32; 2], vert_count) };
+            Some(
+                triangles
+                    .iter()
+                    .map(|t| t.map(|i| vert_uvs[i as usize]))
+                    .collect(),
+            )
+        };
+        let polygons: Vec<u32> = (0..tri_count as u32).collect();
+        let input = unbound_assets::model::lightmap_uv::UnwrapInput {
+            positions,
+            triangles,
+            polygons: &polygons,
+            uvs: per_tri_uvs.as_deref(),
+            sort: unbound_compat::EditorSort::LibStdCxx,
+        };
+        let params = unbound_assets::model::lightmap_uv::UnwrapParams {
+            angle_error,
+            area_error,
+            hard_angle,
+            pack_margin,
+            sort: unbound_compat::EditorSort::LibStdCxx,
+        };
+        match unbound_assets::model::lightmap_uv::generate_with_params(&input, &params) {
+            Ok(generated) => {
+                out.copy_from_slice(&generated);
+                Ok(0)
+            }
+            Err(unbound_assets::model::lightmap_uv::Failure::NothingLeft) => {
+                out.fill([[0.0, 0.0]; 3]);
+                Ok(0)
+            }
+            Err(unbound_assets::model::lightmap_uv::Failure::Unsupported(reason)) => {
+                anyhow::bail!("{reason}")
+            }
+        }
     })
 }
 

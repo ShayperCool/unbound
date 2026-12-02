@@ -12323,7 +12323,6 @@ namespace UnityEditor
     unsafe partial class MeshUtility
     {
         [global::Unbound.Stub] public static void Optimize(global::UnityEngine.Mesh mesh) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MeshUtility.Optimize"); }
-        [global::Unbound.Stub] public static bool SetPerTriangleUV2(global::UnityEngine.Mesh src, global::UnityEngine.Vector2[] triUV) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MeshUtility.SetPerTriangleUV2"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Vector2[] ComputeTextureBoundingHull(global::UnityEngine.Texture texture, int vertexCount) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MeshUtility.ComputeTextureBoundingHull"); return global::System.Array.Empty<global::UnityEngine.Vector2>(); }
     }
     [global::Unbound.Stub]
@@ -21238,24 +21237,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public override void OnClose() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UnusedOverridesViewPopup.OnClose"); }
         [global::Unbound.Stub] public override global::UnityEngine.Vector2 GetWindowSize() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UnusedOverridesViewPopup.GetWindowSize"); return default; }
         [global::Unbound.Stub] public override void OnGUI(global::UnityEngine.Rect rect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UnusedOverridesViewPopup.OnGUI"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct UnwrapParam
-    {
-        [global::Unbound.Stub] public float angleError;
-        [global::Unbound.Stub] public float areaError;
-        [global::Unbound.Stub] public float hardAngle;
-        [global::Unbound.Stub] public float packMargin;
-        [global::Unbound.Stub] internal int recollectVertices;
-        [global::Unbound.Stub] public static void SetDefaults(out global::UnityEditor.UnwrapParam param) { param = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.UnwrapParam.SetDefaults"); }
-    }
-    [global::Unbound.Stub]
-    public unsafe static partial class Unwrapping
-    {
-        [global::Unbound.Stub] public static global::UnityEngine.Vector2[] GeneratePerTriangleUV(global::UnityEngine.Mesh src) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unwrapping.GeneratePerTriangleUV"); return global::System.Array.Empty<global::UnityEngine.Vector2>(); }
-        [global::Unbound.Stub] public static global::UnityEngine.Vector2[] GeneratePerTriangleUV(global::UnityEngine.Mesh src, global::UnityEditor.UnwrapParam settings) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unwrapping.GeneratePerTriangleUV"); return global::System.Array.Empty<global::UnityEngine.Vector2>(); }
-        [global::Unbound.Stub] public static bool GenerateSecondaryUVSet(global::UnityEngine.Mesh src) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unwrapping.GenerateSecondaryUVSet"); return default; }
-        [global::Unbound.Stub] public static bool GenerateSecondaryUVSet(global::UnityEngine.Mesh src, global::UnityEditor.UnwrapParam settings) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Unwrapping.GenerateSecondaryUVSet"); return default; }
     }
     [global::Unbound.Stub]
     internal unsafe static partial class UsabilityAnalytics

@@ -10,7 +10,7 @@ namespace Unbound.Runtime
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     internal unsafe struct NativeApi
     {
-        internal const uint CurrentVersion = 102;
+        internal const uint CurrentVersion = 103;
 
         internal uint Version;
         /// <summary>(level, UTF-8 text, length): writes a console line.</summary>
@@ -251,5 +251,13 @@ namespace Unbound.Runtime
         /// speed): applies left/right haptic rumble to a mapped gamepad; returns 1 on success, else 0.
         /// </summary>
         internal delegate* unmanaged<byte*, int, int, float, float, int> GamepadsRumble;
+        /// <summary>
+        /// (positions (3 floats each), vertex count, triangle indices, index count, optional per-vertex
+        /// UV0 (2 floats each, or null), angle_error, area_error, hard_angle, pack_margin, out per-corner
+        /// UVs (2 floats per index), out error): unwraps triangles into per-corner UV2 coordinates;
+        /// returns 0 on success (degenerate-only meshes zero-fill `out` and return 0), non-zero with
+        /// error message otherwise.
+        /// </summary>
+        internal delegate* unmanaged<float*, int, uint*, int, float*, float, float, float, float, float*, NativeBuffer*, int> UnwrapPerTriangleUv;
     }
 }

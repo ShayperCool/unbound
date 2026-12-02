@@ -1634,6 +1634,179 @@ namespace UnityEngine
             throw new InvalidOperationException($"Cannot upload Mesh: {channel} has {values.Length} values for {count} vertices.");
         }
 
+        /// <summary>Applies per-triangle-corner UV2 coordinates (<see cref="UnityEditor.MeshUtility.SetPerTriangleUV2"/>),
+        /// splitting shared vertices along UV2 seams while preserving all per-vertex attributes,
+        /// bone weights, blend shapes, and submesh topology.</summary>
+        internal bool ApplyPerTriangleUV2(Vector2[] triUV)
+        {
+            using (EngineReads())
+            {
+                EnsureModelLoaded();
+                int triCount = 0;
+                for (int s = 0; s < m_SubMeshes.Count; s++)
+                {
+                    var sub = m_SubMeshes[s];
+                    if (sub.Topology == MeshTopology.Triangles)
+                        triCount += sub.Indices.Length / 3;
+                }
+                if (triUV.Length != 3 * triCount)
+                {
+                    Debug.LogError("mesh contains " + triCount + " triangles but " + triUV.Length + " uvs are provided");
+                    return false;
+                }
+
+                int oldCount = m_Vertices.Length;
+                if (oldCount == 0)
+                {
+                    m_UVs[1] = Array.Empty<Vector4>();
+                    m_UVDimensions[1] = 2;
+                    Changed(false, false);
+                    return true;
+                }
+
+                var uv2Out = new List<Vector4>(oldCount);
+                var srcVertex = new List<int>(oldCount);
+                for (int i = 0; i < oldCount; i++)
+                {
+                    uv2Out.Add(default);
+                    srcVertex.Add(i);
+                }
+
+                var assigned = new bool[oldCount];
+                var headDup = new int[oldCount];
+                Array.Fill(headDup, -1);
+                var nextDup = new List<int>();
+                var newSubIndices = new int[m_SubMeshes.Count][];
+
+                int cursor = 0;
+                for (int s = 0; s < m_SubMeshes.Count; s++)
+                {
+                    var sub = m_SubMeshes[s];
+                    if (sub.Topology != MeshTopology.Triangles) continue;
+                    int usable = (sub.Indices.Length / 3) * 3;
+                    int baseVertex = sub.BaseVertex;
+                    var remapped = new int[sub.Indices.Length];
+                    for (int i = 0; i < usable; i++)
+                    {
+                        int orig = sub.Indices[i] + baseVertex;
+                        if ((uint)orig >= (uint)oldCount)
+                        {
+                            Debug.LogError($"Triangle index {orig} is out of range for mesh '{name}' with {oldCount} vertices.");
+                            return false;
+                        }
+                        Vector2 uv = triUV[cursor++];
+                        if (!assigned[orig])
+                        {
+                            assigned[orig] = true;
+                            uv2Out[orig] = new Vector4(uv.x, uv.y, 0f, 0f);
+                            remapped[i] = orig;
+                        }
+                        else if (uv2Out[orig].x == uv.x && uv2Out[orig].y == uv.y)
+                        {
+                            remapped[i] = orig;
+                        }
+                        else
+                        {
+                            int match = -1;
+                            for (int dup = headDup[orig]; dup >= 0; dup = nextDup[dup - oldCount])
+                            {
+                                var existing = uv2Out[dup];
+                                if (existing.x == uv.x && existing.y == uv.y)
+                                {
+                                    match = dup;
+                                    break;
+                                }
+                            }
+                            if (match < 0)
+                            {
+                                match = srcVertex.Count;
+                                srcVertex.Add(orig);
+                                uv2Out.Add(new Vector4(uv.x, uv.y, 0f, 0f));
+                                nextDup.Add(headDup[orig]);
+                                headDup[orig] = match;
+                            }
+                            remapped[i] = match;
+                        }
+                    }
+                    for (int i = usable; i < sub.Indices.Length; i++)
+                        remapped[i] = sub.Indices[i] + baseVertex;
+                    newSubIndices[s] = remapped;
+                }
+
+                int newCount = srcVertex.Count;
+                bool split = newCount != oldCount;
+                if (split)
+                {
+                    if (newCount > 65535 && m_IndexFormat == IndexFormat.UInt16)
+                        m_IndexFormat = IndexFormat.UInt32;
+
+                    m_Vertices = RemapAttribute(m_Vertices, srcVertex);
+                    if (m_Normals != null && m_Normals.Length == oldCount) m_Normals = RemapAttribute(m_Normals, srcVertex);
+                    if (m_Tangents != null && m_Tangents.Length == oldCount) m_Tangents = RemapAttribute(m_Tangents, srcVertex);
+                    if (m_Colors != null && m_Colors.Length == oldCount) m_Colors = RemapAttribute(m_Colors, srcVertex);
+                    for (int ch = 0; ch < 8; ch++)
+                    {
+                        if (ch == 1) continue;
+                        if (m_UVs[ch] != null && m_UVs[ch].Length == oldCount)
+                            m_UVs[ch] = RemapAttribute(m_UVs[ch], srcVertex);
+                    }
+                    if (m_BoneWeights != null && m_BoneWeights.Length == oldCount)
+                        m_BoneWeights = RemapAttribute(m_BoneWeights, srcVertex);
+                    if (m_RawFixedBoneWeights != null && m_RawFixedBoneWeights.Length == oldCount)
+                        m_RawFixedBoneWeights = RemapAttribute(m_RawFixedBoneWeights, srcVertex);
+                    RemapRuntimeSkinWeights(srcVertex, oldCount);
+                    InvalidateBoneWeightArrays();
+                    InvalidateBoneWeightBuffers();
+
+                    if (m_BlendShapes.Count > 0)
+                    {
+                        for (int b = 0; b < m_BlendShapes.Count; b++)
+                        {
+                            var frames = m_BlendShapes[b].Frames;
+                            for (int f = 0; f < frames.Count; f++)
+                            {
+                                var frame = frames[f];
+                                if (frame.Vertices != null && frame.Vertices.Length == oldCount)
+                                    frame.Vertices = RemapAttribute(frame.Vertices, srcVertex);
+                                if (frame.Normals != null && frame.Normals.Length == oldCount)
+                                    frame.Normals = RemapAttribute(frame.Normals, srcVertex);
+                                if (frame.Tangents != null && frame.Tangents.Length == oldCount)
+                                    frame.Tangents = RemapAttribute(frame.Tangents, srcVertex);
+                            }
+                        }
+                        InvalidateBlendShapeBuffers();
+                    }
+
+                    m_IndexBuffer = null;
+                    m_Layout = null;
+                    ClearPackedChannels(keepLayout: false);
+                    for (int s = 0; s < m_SubMeshes.Count; s++)
+                    {
+                        if (newSubIndices[s] == null) continue;
+                        var sub = m_SubMeshes[s];
+                        sub.Indices = newSubIndices[s];
+                        sub.BaseVertex = 0;
+                        sub.IndexStart = -1;
+                        sub.Measure(m_Vertices);
+                    }
+                    m_PositionsVersion++;
+                }
+
+                m_UVs[1] = uv2Out.ToArray();
+                m_UVDimensions[1] = 2;
+                Changed(vertices: split, indices: split);
+                return true;
+            }
+        }
+
+        static T[] RemapAttribute<T>(T[] source, List<int> srcVertex)
+        {
+            var dst = new T[srcVertex.Count];
+            for (int i = 0; i < dst.Length; i++)
+                dst[i] = source[srcVertex[i]];
+            return dst;
+        }
+
         internal override void OnEngineDestroy()
         {
             EndBindposeViews();

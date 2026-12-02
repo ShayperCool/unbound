@@ -31,5 +31,20 @@ namespace UnityEditor
             new Mesh.MeshDataArray(meshes ?? throw new System.ArgumentNullException("meshes", "Mesh array is null"), meshes.Length, checkReadWrite: false);
         public static Mesh.MeshDataArray AcquireReadOnlyMeshData(List<Mesh> meshes) =>
             new Mesh.MeshDataArray((meshes ?? throw new System.ArgumentNullException("meshes", "Mesh list is null")).ToArray(), meshes.Count, checkReadWrite: false);
+
+        [Unbound.ImplementedIn(Unbound.Runtime.Compat.GraphicsCoreRestFamily)]
+        public static bool SetPerTriangleUV2(Mesh src, Vector2[] triUV)
+        {
+            if (!Unbound.Runtime.Compat.GraphicsCoreRestMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEditor.MeshUtility.SetPerTriangleUV2");
+                return false;
+            }
+            if (src == null)
+                throw new System.ArgumentNullException("src");
+            if (triUV == null)
+                throw new System.ArgumentNullException("triUV");
+            return src.ApplyPerTriangleUV2(triUV);
+        }
     }
 }
