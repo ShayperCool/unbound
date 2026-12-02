@@ -3,7 +3,7 @@
 This is the complete source-patch inventory for the vendored PhysX 4.1.2 tree.
 [UNBOUND.md](UNBOUND.md) records its upstream revision,
 `a2c0428acab643e60618c681b501e86f7fd558cc`, and the directories retained at import.
-The local import is `9a4c8ad7`. Relative to that import, twenty-nine SDK source/header
+The local import is `9a4c8ad7`. Relative to that import, thirty SDK source/header
 files have changes and one header is added, listed below. The import's directory exclusions and the
 Unbound build/shim code outside this directory are separate from these patches.
 
@@ -18,6 +18,7 @@ identified separately where relevant.
 | Patch | File and function | Introduced in |
 | --- | --- | --- |
 | Articulation link damping | [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `FeatherstoneArticulation::computeD` | Q849 |
+| Combine articulation force and impulse accelerations | [ScBodySim.cpp](source/simulationcontroller/src/ScBodySim.cpp), `Sc::BodySim::updateForces` | ArticulationBody dynamics |
 | Free-spinning twist motor | [PxD6Joint.h](include/extensions/PxD6Joint.h), drive flags; [ExtConstraintHelper.h](source/physxextensions/src/ExtConstraintHelper.h), angular drive helper; [ExtD6Joint.cpp](source/physxextensions/src/ExtD6Joint.cpp), twist drive preparation | Q06 |
 | Refresh Discrete bodies moved by CCD | [ScScene.cpp](source/simulationcontroller/src/ScScene.cpp), `Sc::Scene::postCCDPass` | Q145 |
 | Retain breaking force and torque | [ScConstraintCore.h](source/simulationcontroller/include/ScConstraintCore.h), `Sc::ConstraintCore::setBreakingForce`; [ScConstraintCore.cpp](source/simulationcontroller/src/ScConstraintCore.cpp), `Sc::ConstraintCore::getForce`; [ScConstraintSim.cpp](source/simulationcontroller/src/ScConstraintSim.cpp), `Sc::ConstraintSim::checkMaxForceExceeded` | `1b53e844` |
@@ -47,6 +48,28 @@ uses the SDK's force accumulator and applies to both linear and angular drag.
 The `articulation-settings` profile also measures angular decay after an
 off-center rigidbody impact, with zero damping and with damping applied
 while the link is rotating.
+
+## Combine articulation force and impulse accelerations
+
+In `Sc::BodySim::updateForces`, when a reduced-coordinate articulation link receives both a
+per-step velocity modification (`VMF_VEL_DIRTY`, e.g. `ForceMode.Impulse` / `VelocityChange`)
+and a per-second acceleration (`VMF_ACC_DIRTY`, e.g. `ForceMode.Force` / `Acceleration`) before
+the same solver step, the `accDirty` branch previously overwrote `acceleration->linear` and
+`acceleration->angular` with `=`, discarding the `linAcc / dt` and `angAcc / dt` written by the
+`velDirty` branch just above. When both `velDirty` and `useAccelerations` are true, the `accDirty`
+branch now accumulates (`+=`) into `acceleration->linear` and `acceleration->angular`. Regular
+rigid bodies (`acceleration == NULL`) and single-mode calls are unchanged, and no storage or
+allocations are added.
+
+Measured requirement: Unity 6000.0.71f1 Linux Editor applies both a `ForceMode.Force` and a
+`ForceMode.Impulse` queued on the same `ArticulationBody` link before one `Physics.Simulate`
+step (`tests/projects/jointprojection`, `articulation-dynamics` profile, canonical reference
+`tests/projects/jointprojection/Reference/unity-6000.0.71f1/articulation-dynamics/values.jsonl`,
+key `force/combo-vel`: mass `2`, `dt = 0.02`, force `(2, 0, 0)` + impulse `(0, 1, 0)` produces
+linear velocity `(0.02, 0.5, 0)`). Before the patch, Unbound produced `(0.02, 0, 0)` because the
+force write overwrote the impulse acceleration; with the patch, `force/combo-vel` matches
+`(0.02, 0.5, 0)`. That Unity avoids the overwrite in `BodySim::updateForces` is an inference from
+the observed velocity sum, not a direct claim about Unity's internal PhysX version or patch.
 
 ## Refresh Discrete bodies moved by CCD
 

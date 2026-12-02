@@ -876,8 +876,16 @@ void BodySim::updateForces(PxReal dt, PxsRigidBody** updatedBodySims, PxU32* upd
 
 			if (acceleration)
 			{
-				acceleration->linear = linAcc;
-				acceleration->angular = angAcc;
+				if (velDirty && useAccelerations)
+				{
+					acceleration->linear += linAcc;
+					acceleration->angular += angAcc;
+				}
+				else
+				{
+					acceleration->linear = linAcc;
+					acceleration->angular = angAcc;
+				}
 			}
 			else
 			{

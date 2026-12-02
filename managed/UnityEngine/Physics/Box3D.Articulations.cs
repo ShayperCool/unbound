@@ -26,6 +26,7 @@ namespace Unbound.Box3D
             internal uint Motions;
             internal ArticulationDriveDef DriveX, DriveY, DriveZ;
             internal float MaxJointVelocity;
+            internal float MaxLinearVelocity, MaxAngularVelocity, MaxDepenetrationVelocity;
         }
 
         internal const uint ArticulationCacheVelocity = 1u << 0;
@@ -63,5 +64,44 @@ namespace Unbound.Box3D
 
         [LibraryImport(Library)]
         internal static partial void ua3_articulation_set_joint_dofs(ulong handle, uint cacheFlag, float* values, int count);
+
+        [LibraryImport(Library)]
+        internal static partial Vector3 ua3_articulation_get_linear_velocity(ulong handle);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_set_linear_velocity(ulong handle, Vector3 velocity);
+
+        [LibraryImport(Library)]
+        internal static partial Vector3 ua3_articulation_get_angular_velocity(ulong handle);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_set_angular_velocity(ulong handle, Vector3 velocity);
+
+        [LibraryImport(Library)]
+        internal static partial Vector3 ua3_articulation_get_point_velocity(ulong handle, Vector3 point, int local);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_add_force(ulong handle, Vector3 force, int mode, int relative,
+            int hasPosition, Vector3 position, out Vector3 appliedForce, out Vector3 appliedTorque);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_add_torque(ulong handle, Vector3 torque, int mode, int relative,
+            out Vector3 appliedTorque);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_teleport_root(ulong handle, Vector3 position, Quaternion rotation);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_set_awake(ulong handle, int awake);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_is_sleeping(ulong handle);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_get_limits(ulong handle, out float maxLinear, out float maxAngular,
+            out float maxDepenetration, out float sleepThreshold);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_set_limit(ulong handle, int kind, float value);
     }
 }
