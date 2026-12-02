@@ -84,6 +84,13 @@ namespace UnityEditor
 
         public static void StopAnimationMode(AnimationModeDriver driver)
         {
+            InternalStopAnimationMode(driver);
+            if (Compat.TextCoreAndAnimationEventsMeasured)
+                RaiseAnimationModeStop();
+        }
+
+        static void InternalStopAnimationMode(AnimationModeDriver driver)
+        {
             if (driver == null || !s_Drivers.Remove(driver) || s_Drivers.Count > 0) return;
             var transforms = new List<Transform>();
             using (EditorUtility.SuppressSetterDirtyScope.Begin())
@@ -110,7 +117,11 @@ namespace UnityEditor
         public static void BeginSampling() { }
 
         [Unbound.EditorFaithful("ends the Editor's sample batch: the values are already written")]
-        public static void EndSampling() { }
+        public static void EndSampling()
+        {
+            if (Compat.TextCoreAndAnimationEventsMeasured)
+                RaiseAnimationSampleEnd();
+        }
 
         /// <summary>Whether a property is an animation recording candidate: none is, as Unbound
         /// records no candidates (AddCandidate is reported when called).</summary>

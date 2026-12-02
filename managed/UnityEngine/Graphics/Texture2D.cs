@@ -220,6 +220,40 @@ namespace UnityEngine
         internal override GraphicsFormat GraphicsFormatOf() =>
             GraphicsFormatUtility.Texture2DGraphicsFormat(format, !m_Linear && QualitySettings.activeColorSpace == ColorSpace.Linear);
         public override bool isReadable => m_IsReadable;
+
+        /// <summary>Toggles CPU readability for <c>FontEngineEditorUtilities.SetAtlasTextureIsReadable</c>
+        /// while preserving pixel data across unreadable/readable transitions (measured on Unity
+        /// 6000.0.71f1, <c>tests/projects/textcoreevents</c> <c>fontatlas.*</c>).</summary>
+        internal void SetAtlasReadableInternal(bool isReadable)
+        {
+            if (m_IsReadable == isReadable) return;
+            if (isReadable)
+            {
+                m_IsReadable = true;
+                if (!SourceBlocks && m_Pixels == null && m_Hdr == null && m_Raw == null && m_UnreadableRaw != null)
+                {
+                    m_Raw = m_UnreadableRaw;
+                    m_UnreadableRaw = null;
+                }
+                return;
+            }
+
+            byte[] rawCopy = null;
+            if (!SourceBlocks && m_Width > 0 && m_Height > 0)
+            {
+                if (m_Store != null) rawCopy = m_Store;
+                else if (m_Raw != null) rawCopy = (byte[])m_Raw.Clone();
+                else if (m_Pixels != null || m_Hdr != null) rawCopy = EncodeMipChain();
+            }
+            RetireStore();
+            m_Pixels = null;
+            m_Hdr = null;
+            m_Raw = null;
+            m_MipPixels = null;
+            m_MipHdr = null;
+            m_UnreadableRaw = rawCopy;
+            m_IsReadable = false;
+        }
         internal override int MipmapCount() => m_SourceMips > 0 ? m_SourceMips : m_MipCount;
         public bool alphaIsTransparency { get; set; }
         internal bool isPreProcessed => false;

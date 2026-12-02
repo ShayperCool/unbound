@@ -1,0 +1,17 @@
+{
+  "commands": [
+    "python3 tests/projects/textcoreevents/run.py gate"
+  ],
+  "summary": "textcoreevents: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Text/TextCoreText/FastAction.cs",
+    "managed/UnityEngine/Text/TextCoreText/TextEventManager.cs",
+    "managed/UnityEngine/Text/TextCoreText/TextUtilities.cs",
+    "managed/UnityEngine/Text/TextCoreText/FontAsset.cs",
+    "managed/UnityEngine/Editor/FontEngineEditorUtilities.cs",
+    "managed/UnityEngine/Editor/AnimationMode.cs",
+    "managed/UnityEngine/Editor/AnimationUtilityInternal.cs",
+    "managed/UnityEngine/Graphics/Texture2D.cs",
+    "tests/projects/textcoreevents/"
+  ]
+}

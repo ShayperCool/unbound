@@ -132,35 +132,140 @@ namespace UnityEngine.TextCore.Text
         }
     }
 
-    /// <summary>The font assets in use, by name and by family and style.</summary>
+    /// <summary>The font assets in use, by name and by family and style
+    /// (measured on Unity 6000.0.71f1 in <c>tests/projects/textcoreevents</c> <c>trm.*</c>).</summary>
     internal partial class TextResourceManager
     {
+        struct FontAssetRef
+        {
+            public int nameHashCode;
+            public int familyNameHashCode;
+            public int styleNameHashCode;
+            public long familyNameAndStyleHashCode;
+            public readonly FontAsset fontAsset;
+
+            public FontAssetRef(int nameHashCode, int familyNameHashCode, int styleNameHashCode, FontAsset fontAsset)
+            {
+                this.nameHashCode = nameHashCode != 0 ? nameHashCode : familyNameHashCode;
+                this.familyNameHashCode = familyNameHashCode;
+                this.styleNameHashCode = styleNameHashCode;
+                this.familyNameAndStyleHashCode = FamilyKey(familyNameHashCode, styleNameHashCode);
+                this.fontAsset = fontAsset;
+            }
+        }
+
+        static readonly Dictionary<int, FontAssetRef> s_FontAssetReferences = new Dictionary<int, FontAssetRef>();
         static readonly Dictionary<int, FontAsset> s_ByName = new Dictionary<int, FontAsset>();
         static readonly Dictionary<long, FontAsset> s_ByFamily = new Dictionary<long, FontAsset>();
-        static readonly List<FontAsset> s_FontAssets = new List<FontAsset>();
+        static readonly List<int> s_RemovalList = new List<int>(16);
+        static readonly int k_RegularStyleHashCode = TextUtilities.GetHashCodeCaseInSensitive("Regular");
 
         internal static void AddFontAsset(FontAsset fontAsset)
         {
-            if (fontAsset == null || s_FontAssets.Contains(fontAsset)) return;
-            s_FontAssets.Add(fontAsset);
-            s_ByName.TryAdd(fontAsset.hashCode, fontAsset);
-            s_ByFamily.TryAdd(FamilyKey(fontAsset.familyNameHashCode, fontAsset.styleNameHashCode), fontAsset);
+            if (fontAsset == null) return;
+            int instanceID = fontAsset.instanceID;
+            if (!s_FontAssetReferences.TryGetValue(instanceID, out var fontAssetRef))
+            {
+                fontAssetRef = new FontAssetRef(fontAsset.hashCode, fontAsset.familyNameHashCode, fontAsset.styleNameHashCode, fontAsset);
+                s_FontAssetReferences.Add(instanceID, fontAssetRef);
+                s_ByName.TryAdd(fontAssetRef.nameHashCode, fontAsset);
+                s_ByFamily.TryAdd(fontAssetRef.familyNameAndStyleHashCode, fontAsset);
+                return;
+            }
+
+            if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured) return;
+
+            int newNameHash = fontAsset.hashCode != 0 ? fontAsset.hashCode : fontAsset.familyNameHashCode;
+            if (fontAssetRef.nameHashCode == newNameHash
+                && fontAssetRef.familyNameHashCode == fontAsset.familyNameHashCode
+                && fontAssetRef.styleNameHashCode == fontAsset.styleNameHashCode)
+                return;
+
+            if (fontAssetRef.nameHashCode != newNameHash)
+            {
+                if (s_ByName.TryGetValue(fontAssetRef.nameHashCode, out var named) && named == fontAsset)
+                    s_ByName.Remove(fontAssetRef.nameHashCode);
+                fontAssetRef.nameHashCode = newNameHash;
+                s_ByName.TryAdd(fontAssetRef.nameHashCode, fontAsset);
+            }
+
+            if (fontAssetRef.familyNameHashCode != fontAsset.familyNameHashCode
+                || fontAssetRef.styleNameHashCode != fontAsset.styleNameHashCode)
+            {
+                if (s_ByFamily.TryGetValue(fontAssetRef.familyNameAndStyleHashCode, out var family) && family == fontAsset)
+                    s_ByFamily.Remove(fontAssetRef.familyNameAndStyleHashCode);
+                fontAssetRef.familyNameHashCode = fontAsset.familyNameHashCode;
+                fontAssetRef.styleNameHashCode = fontAsset.styleNameHashCode;
+                fontAssetRef.familyNameAndStyleHashCode = FamilyKey(fontAsset.familyNameHashCode, fontAsset.styleNameHashCode);
+                s_ByFamily.TryAdd(fontAssetRef.familyNameAndStyleHashCode, fontAsset);
+            }
+
+            s_FontAssetReferences[instanceID] = fontAssetRef;
         }
 
         public static void RemoveFontAsset(FontAsset fontAsset)
         {
-            if (fontAsset == null || !s_FontAssets.Remove(fontAsset)) return;
-            if (s_ByName.TryGetValue(fontAsset.hashCode, out var named) && named == fontAsset) s_ByName.Remove(fontAsset.hashCode);
-            long key = FamilyKey(fontAsset.familyNameHashCode, fontAsset.styleNameHashCode);
-            if (s_ByFamily.TryGetValue(key, out var family) && family == fontAsset) s_ByFamily.Remove(key);
+            if (fontAsset == null) return;
+            int instanceID = fontAsset.instanceID;
+            if (!s_FontAssetReferences.TryGetValue(instanceID, out var reference)) return;
+            if (s_ByName.TryGetValue(reference.nameHashCode, out var named) && named == fontAsset)
+                s_ByName.Remove(reference.nameHashCode);
+            if (s_ByFamily.TryGetValue(reference.familyNameAndStyleHashCode, out var family) && family == fontAsset)
+                s_ByFamily.Remove(reference.familyNameAndStyleHashCode);
+            s_FontAssetReferences.Remove(instanceID);
         }
 
         internal static bool TryGetFontAssetByName(int nameHashcode, out FontAsset fontAsset) => s_ByName.TryGetValue(nameHashcode, out fontAsset);
 
-        internal static bool TryGetFontAssetByFamilyName(int familyNameHashCode, int styleNameHashCode, out FontAsset fontAsset) =>
-            s_ByFamily.TryGetValue(FamilyKey(familyNameHashCode, styleNameHashCode), out fontAsset);
+        internal static bool TryGetFontAssetByFamilyName(int familyNameHashCode, int styleNameHashCode, out FontAsset fontAsset)
+        {
+            if (styleNameHashCode == 0 && Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+                styleNameHashCode = k_RegularStyleHashCode;
+            return s_ByFamily.TryGetValue(FamilyKey(familyNameHashCode, styleNameHashCode), out fontAsset);
+        }
 
-        static long FamilyKey(int family, int style) => ((long)family << 32) | (uint)style;
+        public static void ClearFontAssetGlyphCache()
+        {
+            if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextResourceManager.ClearFontAssetGlyphCache");
+                return;
+            }
+            RebuildFontAssetCache();
+        }
+
+        internal static void RebuildFontAssetCache()
+        {
+            if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+            {
+                Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.TextResourceManager.RebuildFontAssetCache");
+                return;
+            }
+
+            foreach (var pair in s_FontAssetReferences)
+            {
+                var fontAssetRef = pair.Value;
+                var fontAsset = fontAssetRef.fontAsset;
+                if (fontAsset == null)
+                {
+                    s_ByName.Remove(fontAssetRef.nameHashCode);
+                    s_ByFamily.Remove(fontAssetRef.familyNameAndStyleHashCode);
+                    s_RemovalList.Add(pair.Key);
+                    continue;
+                }
+
+                fontAsset.InitializeCharacterLookupDictionary();
+                fontAsset.AddSynthesizedCharactersAndFaceMetrics();
+            }
+
+            for (int i = 0; i < s_RemovalList.Count; i++)
+                s_FontAssetReferences.Remove(s_RemovalList[i]);
+            s_RemovalList.Clear();
+
+            TextEventManager.ON_FONT_PROPERTY_CHANGED(true, null);
+        }
+
+        static long FamilyKey(int family, int style) => ((long)style << 32) | (uint)family;
     }
 
     /// <summary>The materials of a font asset's other atlas textures (and of fallback fonts in a

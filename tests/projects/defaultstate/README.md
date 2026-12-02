@@ -1044,3 +1044,11 @@ and 12 rows from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All
 12 new rows match directly, and the three queued `ArticulationBody` drive rows
 (`xDrive`, `yDrive`, `zDrive`) leave `debt.json`. Neither struct allocates a
 `UnityEngine.Object`, so no existing reference row or queued `instanceID` changes.
+
+The `FastAction` and `TextEventManager` slice adds five inventory entries
+(`UnityEngine.TextCore.Text.FastAction` `class`, `FastAction`1`, `FastAction`2`,
+`FastAction`3` `open-generic`, and `UnityEngine.TextCore.Text.TextEventManager`
+`static`) and their five byte-identical `@factory` rows from two agreeing Unity
+6000.0.71f1 Linux GPU Editor captures. All five new rows match Unbound directly;
+none allocates a `ScriptableObject` or `UnityEngine.Object`, so no existing
+reference row or queued `instanceID` changes.

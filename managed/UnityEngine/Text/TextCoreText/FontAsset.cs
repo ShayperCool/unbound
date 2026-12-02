@@ -81,7 +81,8 @@ namespace UnityEngine.TextCore.Text
         internal static Action<Texture, FontAsset> OnFontAssetTextureChanged;
         internal static Action<FontAsset> RegisterResourceForUpdate;
         internal static Action<FontAsset> RegisterResourceForReimport;
-        internal static Action<Texture2D, bool> SetAtlasTextureIsReadable;
+        internal static Action<Texture2D, bool> SetAtlasTextureIsReadable =
+            UnityEditor.TextCore.LowLevel.FontEngineEditorUtilities.SetAtlasTextureIsReadable;
         internal static Func<string, Font> GetSourceFontRef;
         internal static Func<Font, string> SetSourceFontGUID;
         internal static Func<bool> EditorApplicationIsUpdating;
@@ -557,6 +558,7 @@ namespace UnityEngine.TextCore.Text
 
         internal void InitializeCharacterLookupDictionary()
         {
+            if (m_GlyphLookupDictionary == null) InitializeGlyphLookupDictionary();
             m_SourceGlyphIndexes.Clear();
             m_CharacterTable ??= new List<Character>();
             m_CharacterLookupDictionary = new Dictionary<uint, Character>(m_CharacterTable.Count);
@@ -564,7 +566,8 @@ namespace UnityEngine.TextCore.Text
             {
                 if (!m_CharacterLookupDictionary.TryAdd(character.unicode, character)) continue;
                 character.textAsset = this;
-                character.glyph = m_GlyphLookupDictionary[character.glyphIndex];
+                if (m_GlyphLookupDictionary.TryGetValue(character.glyphIndex, out var glyph))
+                    character.glyph = glyph;
             }
             m_MissingUnicodesFromFontFile?.Clear();
         }
@@ -898,7 +901,8 @@ namespace UnityEngine.TextCore.Text
             Array.Resize(ref m_AtlasTextures, 1);
             var texture = m_AtlasTexture = m_AtlasTextures[0];
             if (texture == null) return;
-            if (!texture.isReadable) SetAtlasTextureIsReadable?.Invoke(texture, true);
+            if (!texture.isReadable && Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+                SetAtlasTextureIsReadable?.Invoke(texture, true);
             var format = AtlasFormat(m_AtlasRenderMode);
             if (setAtlasSizeToZero) texture.ReplaceImage(1, 1, format, false);
             else if (texture.width != m_AtlasWidth || texture.height != m_AtlasHeight) texture.ReplaceImage(m_AtlasWidth, m_AtlasHeight, format, false);
