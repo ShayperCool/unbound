@@ -1985,6 +1985,7 @@ namespace Unbound.Runtime
         internal static void ClearDomainState()
         {
             EndFrame();
+            RenderPasses.End();
             s_VisibleLights.Clear();
             s_LocalLights.Clear();
             s_Probes.Clear();
@@ -2359,6 +2360,8 @@ namespace Unbound.Runtime
         internal static void End()
         {
             ReleaseTransient();
+            s_Context.Camera = null;
+            s_Context.CameraTarget = null;
             s_AttachmentCount = 0;
             s_Depth = -1;
         }

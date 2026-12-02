@@ -1113,7 +1113,7 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
                 FrameBuilder.EndFrameMotion();
                 FrameBuilder.s_MotionRendered = true;
 
-                RenderAndDestroyDomainMeshRenderer(asmName);
+                RenderAndDestroyDomainMeshRenderer(asmName, mvShader);
 
                 bool collected = EditStartupDomainReload.Reload();
                 Assert.True(collected);
@@ -1134,11 +1134,13 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static void RenderAndDestroyDomainMeshRenderer(string asmName)
+        static void RenderAndDestroyDomainMeshRenderer(string asmName, Shader shader)
         {
             var asm = GameDomain.Find(asmName);
             Assert.NotNull(asm);
             var markerType = asm.GetType("DomainRenderedMarker");
+            var projMat = new Material(shader);
+            var flareAsset = new Flare();
             var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cube.AddComponent(markerType);
             var dirLightGo = new GameObject("ReloadRenderDirLight");
@@ -1155,22 +1157,56 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
             pointLightGo.AddComponent(markerType);
             var probeGo = new GameObject("ReloadRenderProbe");
             var probe = probeGo.AddComponent<ReflectionProbe>();
+            probe.mode = UnityEngine.Rendering.ReflectionProbeMode.Realtime;
             probe.size = new Vector3(10f, 10f, 10f);
             probeGo.AddComponent(markerType);
             var projGo = new GameObject("ReloadRenderProjector");
             projGo.transform.position = new Vector3(0f, 0f, -3f);
             var proj = projGo.AddComponent<Projector>();
-            proj.material = cube.GetComponent<MeshRenderer>().sharedMaterial;
+            proj.material = projMat;
+            Assert.NotNull(proj.material);
             projGo.AddComponent(markerType);
+            var flareGo = new GameObject("ReloadRenderFlare");
+            var lensFlare = flareGo.AddComponent<LensFlare>();
+            lensFlare.flare = flareAsset;
+            flareGo.AddComponent(markerType);
             var camGo = new GameObject("ReloadRenderCam");
             camGo.transform.position = new Vector3(0f, 0f, -5f);
             camGo.AddComponent(markerType);
             var cam = camGo.AddComponent<Camera>();
+            camGo.AddComponent<FlareLayer>();
             cam.depthTextureMode = DepthTextureMode.MotionVectors;
             try
             {
                 cam.Render();
                 Assert.True(ForwardLights.Any);
+
+                Graphics.DrawMesh(cube.GetComponent<MeshFilter>().sharedMesh, Matrix4x4.identity, projMat, 0, cam);
+                Assert.NotEmpty(Immediate.Queued);
+
+                using (UnityEngine.Rendering.ScriptableRenderContext.EnterRender(new List<Camera> { cam }, out var srpCtx))
+                {
+                    srpCtx.SetupCameraProperties(cam);
+                    Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                    srpCtx.Cull(ref cullParams);
+                    var attachments = new Unity.Collections.NativeArray<UnityEngine.Rendering.AttachmentDescriptor>(1, Unity.Collections.Allocator.Temp);
+                    var colors = new Unity.Collections.NativeArray<int>(1, Unity.Collections.Allocator.Temp);
+                    try
+                    {
+                        attachments[0] = new UnityEngine.Rendering.AttachmentDescriptor(UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_UNorm);
+                        colors[0] = 0;
+                        srpCtx.BeginRenderPass(4, 4, 1, attachments, -1);
+                        srpCtx.BeginSubPass(colors);
+                        srpCtx.EndSubPass();
+                        srpCtx.EndRenderPass();
+                    }
+                    finally
+                    {
+                        attachments.Dispose();
+                        colors.Dispose();
+                    }
+                    srpCtx.Submit();
+                }
             }
             finally
             {
@@ -1179,7 +1215,10 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
                 Object.DestroyImmediate(pointLightGo);
                 Object.DestroyImmediate(probeGo);
                 Object.DestroyImmediate(projGo);
+                Object.DestroyImmediate(flareGo);
                 Object.DestroyImmediate(camGo);
+                Object.DestroyImmediate(projMat);
+                Object.DestroyImmediate(flareAsset);
             }
         }
 

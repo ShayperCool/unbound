@@ -1404,52 +1404,58 @@ namespace Unbound.Runtime
         {
             s_RendererLights.Clear();
             s_QueuedLights.Clear();
-            bool measuredIndices = Compat.CullingIndexListsMeasured;
-            foreach (int i in order)
+            try
             {
-                ref var item = ref CollectionsMarshal.AsSpan(items)[i];
-                if (item.Renderer != null)
+                bool measuredIndices = Compat.CullingIndexListsMeasured;
+                foreach (int i in order)
                 {
-                    var r = item.Renderer;
-                    // The renderer's block is in the material it draws with (Renderer.DrawnMaterial).
-                    var block = r.BlockOfDrawn(item.Material);
-                    var key = (r, item.Properties, block);
-                    if (!s_RendererLights.TryGetValue(key, out var merged))
+                    ref var item = ref CollectionsMarshal.AsSpan(items)[i];
+                    if (item.Renderer != null)
                     {
-                        bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
-                        Dictionary<int, object> perObject;
-                        if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count) && (!lightmapped || !data.HasSubtractiveLight))
-                            perObject = PerObjectLightsFromSlice(data, r.m_GameObject.m_Layer, lightmapped, mainLight, offset, count);
-                        else
-                            perObject = PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight,
-                                measuredIndices ? Culling.RendererLightOffset(data, r) : 0);
-                        merged = OverOwnValues(perObject, item.Properties);
-                        if (block != null)
-                            foreach (int id in s_PerObjectLightIds)
-                                if (block.m_Values.TryGetValue(id, out var value)) merged[id] = value;
-                        s_RendererLights[key] = merged;
+                        var r = item.Renderer;
+                        // The renderer's block is in the material it draws with (Renderer.DrawnMaterial).
+                        var block = r.BlockOfDrawn(item.Material);
+                        var key = (r, item.Properties, block);
+                        if (!s_RendererLights.TryGetValue(key, out var merged))
+                        {
+                            bool lightmapped = lightmaps && r.lightmapIndex >= 0 && r.lightmapIndex < 0xFFFE;
+                            Dictionary<int, object> perObject;
+                            if (measuredIndices && Culling.TryGetRendererLights(data, r, out int offset, out int count) && (!lightmapped || !data.HasSubtractiveLight))
+                                perObject = PerObjectLightsFromSlice(data, r.m_GameObject.m_Layer, lightmapped, mainLight, offset, count);
+                            else
+                                perObject = PerObjectLights(data, r.bounds, r.m_GameObject.m_Layer, lightmapped, mainLight,
+                                    measuredIndices ? Culling.RendererLightOffset(data, r) : 0);
+                            merged = OverOwnValues(perObject, item.Properties);
+                            if (block != null)
+                                foreach (int id in s_PerObjectLightIds)
+                                    if (block.m_Values.TryGetValue(id, out var value)) merged[id] = value;
+                            s_RendererLights[key] = merged;
+                        }
+                        item.Properties = merged;
                     }
-                    item.Properties = merged;
-                }
-                else if (item.Lighting != null && item.Dots == null)
-                {
-                    // (A BatchRendererGroup draw's lights are in its header.)
-                    int qOffset = 0, qCount = 0;
-                    bool hasSlice = measuredIndices && item.QueuedVisibleSlot > 0 && Culling.TryGetQueuedLights(data, item.QueuedVisibleSlot - 1, out qOffset, out qCount);
-                    var key = (item.Properties, item.CullBounds, item.Layer, hasSlice ? qOffset : -1, hasSlice ? qCount : -1);
-                    if (!s_QueuedLights.TryGetValue(key, out var merged))
+                    else if (item.Lighting != null && item.Dots == null)
                     {
-                        var perObject = hasSlice
-                            ? PerObjectLightsFromSlice(data, item.Layer, lightmapped: false, mainLight, qOffset, qCount)
-                            : PerObjectLights(data, item.CullBounds, item.Layer, false, mainLight, 0);
-                        merged = OverOwnValues(perObject, item.Properties);
-                        s_QueuedLights[key] = merged;
+                        // (A BatchRendererGroup draw's lights are in its header.)
+                        int qOffset = 0, qCount = 0;
+                        bool hasSlice = measuredIndices && item.QueuedVisibleSlot > 0 && Culling.TryGetQueuedLights(data, item.QueuedVisibleSlot - 1, out qOffset, out qCount);
+                        var key = (item.Properties, item.CullBounds, item.Layer, hasSlice ? qOffset : -1, hasSlice ? qCount : -1);
+                        if (!s_QueuedLights.TryGetValue(key, out var merged))
+                        {
+                            var perObject = hasSlice
+                                ? PerObjectLightsFromSlice(data, item.Layer, lightmapped: false, mainLight, qOffset, qCount)
+                                : PerObjectLights(data, item.CullBounds, item.Layer, false, mainLight, 0);
+                            merged = OverOwnValues(perObject, item.Properties);
+                            s_QueuedLights[key] = merged;
+                        }
+                        item.Properties = merged;
                     }
-                    item.Properties = merged;
                 }
             }
-            s_RendererLights.Clear();
-            s_QueuedLights.Clear();
+            finally
+            {
+                s_RendererLights.Clear();
+                s_QueuedLights.Clear();
+            }
         }
 
         /// <summary>A draw's own (block) values written over its per-object lights.</summary>

@@ -414,6 +414,8 @@ namespace Unbound.Runtime
             s_SingleSampleStacks.Clear();
             s_LightBuffers.Clear();
             s_ObjectLights.Clear();
+            s_RendererLights.Clear();
+            s_QueuedLights.Clear();
             s_ProjectorScratch.Clear();
             ForwardLights.ClearDomainState();
             SpriteMasking.ClearDomainState();
@@ -421,6 +423,7 @@ namespace Unbound.Runtime
             Halos.ClearDomainState();
             Immediate.Queued.Clear();
             Culling.ClearDomainState();
+            Camera.Internal_SetCurrent(null);
         }
 
         static void ForgetMotionChanges()
