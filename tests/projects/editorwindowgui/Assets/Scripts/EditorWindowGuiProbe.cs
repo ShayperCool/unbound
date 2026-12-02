@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using UnityEditor;
 using UnityEditor.UIElements;
@@ -18,6 +19,7 @@ public sealed class EditorWindowGuiProbe : MonoBehaviour
     bool m_Done;
     bool m_RecordedLayout;
     EditorWindowGuiProbeWindow m_Opened;
+    ActiveEditorTracker m_PrePlayTracker;
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void StartProbe()
@@ -74,6 +76,7 @@ public sealed class EditorWindowGuiProbe : MonoBehaviour
 
     void RecordOutsideGui(GameObject go)
     {
+        Section("tracker", RecordTrackerAfterSceneLoad);
         Section("icons", () => RecordObjectIcons(go));
         Section("window", RecordRootVisualElement);
         Section("cursor", RecordCursorRectOutsideGui);
@@ -250,6 +253,118 @@ public sealed class EditorWindowGuiProbe : MonoBehaviour
         onEnableTitle.Close();
         tipOnly.Close();
         plain.Close();
+        Section("tracker", RecordTrackerControls);
+    }
+
+    static ActiveEditorTracker GetFallbackTracker()
+    {
+        var prop = typeof(ActiveEditorTracker).GetProperty("fallbackTracker", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+        return prop != null ? (ActiveEditorTracker)prop.GetValue(null) : null;
+    }
+
+    static object GetTrackerDataMode(ActiveEditorTracker tracker)
+    {
+        var prop = typeof(ActiveEditorTracker).GetProperty("dataMode", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        return prop != null ? prop.GetValue(tracker) : null;
+    }
+
+    static void SetTrackerDataMode(ActiveEditorTracker tracker, int value)
+    {
+        var prop = typeof(ActiveEditorTracker).GetProperty("dataMode", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        if (prop != null) prop.SetValue(tracker, Enum.ToObject(prop.PropertyType, value));
+    }
+
+    void RecordTrackerAfterSceneLoad()
+    {
+        var shared = ActiveEditorTracker.sharedTracker;
+        shared.ClearDirty();
+        var fb = GetFallbackTracker();
+        m_PrePlayTracker = new ActiveEditorTracker();
+        Put("tracker/afterSceneLoad",
+            shared.isDirty,
+            fb != null && fb.isDirty,
+            fb != null && fb.Equals(shared),
+            m_PrePlayTracker.isDirty);
+    }
+
+    void RecordTrackerControls()
+    {
+        var shared = ActiveEditorTracker.sharedTracker;
+        var fb = GetFallbackTracker();
+        Put("tracker/inPlay",
+            shared.isDirty,
+            m_PrePlayTracker != null && m_PrePlayTracker.isDirty,
+            fb != null && fb.isDirty);
+
+        var t = new ActiveEditorTracker();
+        bool initialDirty = t.isDirty;
+        int initialMode = (int)t.inspectorMode;
+        int initialDataMode = Convert.ToInt32(GetTrackerDataMode(t));
+        bool initialUnsaved = t.hasUnsavedChanges;
+        bool initialNoMulti = t.hasComponentsWhichCannotBeMultiEdited;
+        bool eqShared = t.Equals(shared);
+        t.inspectorMode = InspectorMode.Normal;
+        bool afterSameMode = t.isDirty;
+        t.inspectorMode = InspectorMode.Debug;
+        bool afterDebugMode = t.isDirty;
+        int debugMode = (int)t.inspectorMode;
+        t.ClearDirty();
+        bool afterClear = t.isDirty;
+        t.RebuildIfNecessary();
+        bool afterRebuildClean = t.isDirty;
+        t.ForceRebuild();
+        bool afterForce = t.isDirty;
+        t.RebuildIfNecessary();
+        bool afterRebuildDirty = t.isDirty;
+        t.ClearDirty();
+        SetTrackerDataMode(t, 3); // DataMode.Runtime
+        int runtimeDataMode = Convert.ToInt32(GetTrackerDataMode(t));
+        bool afterDataMode = t.isDirty;
+        t.Destroy();
+        Put("tracker/transitions",
+            initialDirty, initialMode, initialDataMode, initialUnsaved, initialNoMulti, eqShared,
+            afterSameMode, afterDebugMode, debugMode,
+            afterClear, afterRebuildClean, afterForce, afterRebuildDirty,
+            runtimeDataMode, afterDataMode,
+            t.isDirty, (int)t.inspectorMode, t.Equals(t), t.activeEditors.Length);
+
+        var peType = typeof(EditorWindow).Assembly.GetType("UnityEditor.PropertyEditor");
+        var iwType = typeof(EditorWindow).Assembly.GetType("UnityEditor.InspectorWindow");
+        var trackerProp = peType.GetProperty("tracker", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+        var getInspectors = iwType.GetMethod("GetInspectors", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        var pe = ScriptableObject.CreateInstance(peType);
+        var peT1 = (ActiveEditorTracker)trackerProp.GetValue(pe);
+        var peT2 = (ActiveEditorTracker)trackerProp.GetValue(pe);
+        Put("tracker/propertyEditor",
+            peT1 != null,
+            ReferenceEquals(peT1, peT2),
+            peT1 != null && peT1.Equals(shared),
+            peT1 != null && peT1.isDirty,
+            peT1 != null ? (int)peT1.inspectorMode : -1);
+        DestroyImmediate(pe);
+
+        var listBefore = (System.Collections.IList)getInspectors.Invoke(null, null);
+        int countBefore = listBefore.Count;
+        var iw1 = ScriptableObject.CreateInstance(iwType);
+        var iw2 = ScriptableObject.CreateInstance(iwType);
+        var iw1T = (ActiveEditorTracker)trackerProp.GetValue(iw1);
+        var iw2T = (ActiveEditorTracker)trackerProp.GetValue(iw2);
+        var listDuring = (System.Collections.IList)getInspectors.Invoke(null, null);
+        bool iw1In = listDuring.Contains(iw1);
+        bool iw2In = listDuring.Contains(iw2);
+        int deltaDuring = listDuring.Count - countBefore;
+        DestroyImmediate(iw1);
+        DestroyImmediate(iw2);
+        int deltaAfter = ((System.Collections.IList)getInspectors.Invoke(null, null)).Count - countBefore;
+        Put("tracker/inspectorWindows",
+            iw1T != null, iw2T != null,
+            iw1T != null && iw2T != null && iw1T.Equals(iw2T),
+            iw2T != null && iw2T.Equals(shared),
+            iw2T != null && iw2T.isDirty,
+            iw1In, iw2In, deltaDuring, deltaAfter);
+
+        m_PrePlayTracker?.Destroy();
+        m_PrePlayTracker = null;
     }
 
     void RecordCursorRectOutsideGui()

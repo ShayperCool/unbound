@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using UnityEditor;
 using UnityEngine;
 using Xunit;
@@ -18,22 +19,62 @@ namespace UnityEngine.Tests
                 Logs.Add((LogType.Exception, exception.ToString()));
         }
 
+        sealed class CustomPropertyEditorProbe : PropertyEditor
+        {
+            public void SetInspectorModeField(InspectorMode mode) => m_InspectorMode = mode;
+            public void InvokeCreateTracker() => CreateTracker();
+        }
+
+        sealed class CustomInspectorWindowProbe : InspectorWindow
+        {
+            public void SetInspectorModeField(InspectorMode mode) => m_InspectorMode = mode;
+            public void InvokeCreateTracker() => CreateTracker();
+        }
+
         [Fact]
         public void ActiveEditorTrackerAndInspectorTrackerDefaultsMatchUnity()
         {
             using var pin = TestRelease.Pin(TestRelease.Measured);
-            var shared = ActiveEditorTracker.sharedTracker;
-            shared.ClearDirty();
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new CapturingLogHandler();
+            Debug.unityLogger.logHandler = capture;
+            var prevSelection = Selection.objects;
+            ActiveEditorTracker.ClearDomainState();
+            InspectorWindow.ClearDomainState();
 
-            var fresh = new ActiveEditorTracker();
-            var prePlay = new ActiveEditorTracker();
+            ActiveEditorTracker fresh = null;
+            ActiveEditorTracker prePlay = null;
             PropertyEditor propEditor = null;
             InspectorWindow iw1 = null;
             InspectorWindow iw2 = null;
             InspectorWindow iw3 = null;
+            CustomInspectorWindowProbe divergedIw = null;
+            PreviewWindow preview = null;
+            GameObject selTarget = null;
+            PropertyEditor focused = null;
             try
             {
-                // Fresh tracker defaults and dirty transitions (measured in Unity 6000.0.71f1).
+                // Lazy s_SharedPendingPlayModeDirty path: MarkAllDirtyForPlayMode before sharedTracker is accessed,
+                // then OnExitPlayMode clears pending dirty before sharedTracker is read.
+                ActiveEditorTracker.MarkAllDirtyForPlayMode();
+                ActiveEditorTracker.OnExitPlayMode();
+                Assert.False(ActiveEditorTracker.sharedTracker.isDirty);
+
+                // Reset and verify lazy s_SharedPendingPlayModeDirty makes first sharedTracker read dirty.
+                ActiveEditorTracker.ClearDomainState();
+                ActiveEditorTracker.MarkAllDirtyForPlayMode();
+                var shared = ActiveEditorTracker.sharedTracker;
+                Assert.True(shared.isDirty);
+                shared.ClearDirty();
+                Assert.False(shared.isDirty);
+
+                fresh = new ActiveEditorTracker();
+                prePlay = new ActiveEditorTracker();
+                var fallback = ActiveEditorTracker.fallbackTracker;
+                Assert.NotNull(fallback);
+                Assert.False(fallback.Equals(shared));
+
+                // Fresh tracker defaults and dirty transitions (tests/projects/editorwindowgui tracker/*).
                 Assert.False(fresh.isDirty);
                 Assert.Equal(InspectorMode.Normal, fresh.inspectorMode);
                 Assert.Equal(DataMode.Disabled, fresh.dataMode);
@@ -51,7 +92,7 @@ namespace UnityEngine.Tests
                 Assert.True(fresh.isDirty);
                 Assert.Equal(InspectorMode.Debug, fresh.inspectorMode);
 
-                // ClearDirty clears isDirty; RebuildIfNecessary does not re-dirty; ForceRebuild marks dirty.
+                // ClearDirty clears isDirty; RebuildIfNecessary preserves isDirty; ForceRebuild marks dirty.
                 fresh.ClearDirty();
                 Assert.False(fresh.isDirty);
                 fresh.RebuildIfNecessary();
@@ -67,14 +108,34 @@ namespace UnityEngine.Tests
                 Assert.Equal(DataMode.Runtime, fresh.dataMode);
                 Assert.False(fresh.isDirty);
 
-                // Play-mode entry marks all existing trackers (shared + prePlay) dirty, while new trackers created after start clean.
+                // Play-mode entry marks existing regular trackers (shared + prePlay) dirty,
+                // while fallbackTracker stays clean (measured in Unity 6000.0.71f1).
                 Assert.False(shared.isDirty);
                 Assert.False(prePlay.isDirty);
+                Assert.False(fallback.isDirty);
                 ActiveEditorTracker.MarkAllDirtyForPlayMode();
                 Assert.True(shared.isDirty);
                 Assert.True(prePlay.isDirty);
+                Assert.False(fallback.isDirty);
 
-                // PropertyEditor creates its own clean tracker (distinct from sharedTracker) and caches it.
+                // Destroy on non-shared tracker resets readable state and ignores later MarkAllDirtyForPlayMode/ForceRebuild;
+                // Destroy on sharedTracker leaves sharedTracker intact.
+                fresh.inspectorMode = InspectorMode.Debug;
+                fresh.Destroy();
+                Assert.False(fresh.isDirty);
+                Assert.Equal(InspectorMode.Normal, fresh.inspectorMode);
+                Assert.Equal(DataMode.Disabled, fresh.dataMode);
+                Assert.True(fresh.Equals(fresh));
+                fresh.ForceRebuild();
+                ActiveEditorTracker.MarkAllDirtyForPlayMode();
+                Assert.False(fresh.isDirty);
+
+                shared.Destroy();
+                Assert.True(shared.isDirty);
+                Assert.True(shared.Equals(ActiveEditorTracker.sharedTracker));
+
+                // PropertyEditor creates its own clean tracker (distinct from sharedTracker) and caches it;
+                // GetInspectedObject still emits Stubs.NotImplemented when not opened as a focused inspector.
                 propEditor = ScriptableObject.CreateInstance<PropertyEditor>();
                 var peTracker = propEditor.tracker;
                 Assert.NotNull(peTracker);
@@ -82,6 +143,9 @@ namespace UnityEngine.Tests
                 Assert.False(peTracker.Equals(shared));
                 Assert.False(peTracker.isDirty);
                 Assert.Equal(InspectorMode.Normal, peTracker.inspectorMode);
+                Unbound.Runtime.Stubs.Forget("UnityEditor.PropertyEditor.GetInspectedObject");
+                Assert.Null(propEditor.GetInspectedObject());
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.PropertyEditor.GetInspectedObject", StringComparison.Ordinal));
 
                 // First InspectorWindow claims sharedTracker in OnEnable (retaining Play-mode isDirty == true).
                 iw1 = ScriptableObject.CreateInstance<InspectorWindow>();
@@ -107,18 +171,63 @@ namespace UnityEngine.Tests
                 Assert.True(iw3.tracker.Equals(shared));
                 Assert.True(iw3.tracker.isDirty);
 
-                shared.ClearDirty();
-                Assert.False(iw3.tracker.isDirty);
+                // Diverged m_InspectorMode & DataMode controls on InspectorWindow.CreateTracker / OnEnable.
+                divergedIw = ScriptableObject.CreateInstance<CustomInspectorWindowProbe>();
+                divergedIw.SetInspectorModeField(InspectorMode.Debug);
+                divergedIw.InvokeCreateTracker();
+                Assert.Equal(InspectorMode.Debug, divergedIw.tracker.inspectorMode);
+                var dmc = divergedIw.GetDataModeController_Internal();
+                dmc.UpdateSupportedDataModes(new[] { DataMode.Authoring, DataMode.Runtime }, DataMode.Authoring);
+                Assert.True(dmc.TryChangeDataMode(DataMode.Runtime));
+                typeof(InspectorWindow).GetMethod("OnEnable", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(divergedIw, null);
+                Assert.Equal(DataMode.Runtime, divergedIw.tracker.dataMode);
+
+                // Destroying PreviewWindow (subclass with stub OnDisable) does not leave destroyed refs in GetInspectors().
+                preview = ScriptableObject.CreateInstance<PreviewWindow>();
+                Object.DestroyImmediate(preview);
+                preview = null;
+                Assert.DoesNotContain(InspectorWindow.GetInspectors(), w => w == null);
+
+                // RebuildIfNecessary emits loud Ignored notice on focused tracker and on dirty tracker with active Selection.
+                selTarget = new GameObject("TrackerRebuildSelectionTarget");
+                Selection.activeObject = selTarget;
+                Unbound.Runtime.Stubs.Forget("UnityEditor.ActiveEditorTracker.RebuildIfNecessary");
+                shared.ForceRebuild();
+                shared.RebuildIfNecessary();
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.ActiveEditorTracker.RebuildIfNecessary", StringComparison.Ordinal)
+                    && e.Message.Contains("selected objects", StringComparison.Ordinal));
+
+                Selection.objects = Array.Empty<Object>();
+                Unbound.Runtime.Stubs.Forget("UnityEditor.ActiveEditorTracker.RebuildIfNecessary");
+                focused = PropertyEditor.OpenPropertyEditor(selTarget, showWindow: false);
+                Assert.NotNull(focused);
+                focused.tracker.RebuildIfNecessary();
+                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.ActiveEditorTracker.RebuildIfNecessary", StringComparison.Ordinal)
+                    && e.Message.Contains("focused inspector", StringComparison.Ordinal));
+
+                // ClearDomainState resets both InspectorWindow.m_AllInspectors and ActiveEditorTracker statics.
+                InspectorWindow.ClearDomainState();
+                ActiveEditorTracker.ClearDomainState();
+                Assert.Empty(InspectorWindow.GetInspectors());
+                Assert.NotSame(shared, ActiveEditorTracker.sharedTracker);
+                Assert.False(ActiveEditorTracker.sharedTracker.isDirty);
             }
             finally
             {
-                shared.ClearDirty();
-                fresh.Destroy();
-                prePlay.Destroy();
+                Selection.objects = prevSelection;
+                if (focused != null) Object.DestroyImmediate(focused);
+                if (selTarget != null) Object.DestroyImmediate(selTarget);
+                if (preview != null) Object.DestroyImmediate(preview);
+                if (divergedIw != null) Object.DestroyImmediate(divergedIw);
                 if (propEditor != null) Object.DestroyImmediate(propEditor);
                 if (iw1 != null) Object.DestroyImmediate(iw1);
                 if (iw2 != null) Object.DestroyImmediate(iw2);
                 if (iw3 != null) Object.DestroyImmediate(iw3);
+                prePlay?.Destroy();
+                fresh?.Destroy();
+                ActiveEditorTracker.ClearDomainState();
+                InspectorWindow.ClearDomainState();
+                Debug.unityLogger.logHandler = prevHandler;
             }
         }
 
@@ -142,10 +251,12 @@ namespace UnityEngine.Tests
                 "UnityEditor.ActiveEditorTracker.Equals",
                 "UnityEditor.ActiveEditorTracker.GetHashCode",
                 "UnityEditor.PropertyEditor.tracker",
+                "UnityEditor.PropertyEditor.CreateTracker",
                 "UnityEditor.InspectorWindow.Awake",
                 "UnityEditor.InspectorWindow.OnEnable",
                 "UnityEditor.InspectorWindow.OnDisable",
                 "UnityEditor.InspectorWindow.OnDestroy",
+                "UnityEditor.InspectorWindow.CreateTracker",
                 "UnityEditor.InspectorWindow.GetInspectors",
                 "UnityEditor.InspectorWindow.GetAllInspectorWindows",
                 "UnityEditor.InspectorWindow.AddInspectorWindow",
@@ -154,8 +265,8 @@ namespace UnityEngine.Tests
             foreach (var key in expectedNotices)
                 Unbound.Runtime.Stubs.Forget(key);
 
-            PropertyEditor propEditor = null;
-            InspectorWindow inspector = null;
+            CustomPropertyEditorProbe propEditor = null;
+            CustomInspectorWindowProbe inspector = null;
             try
             {
                 var tracker = new ActiveEditorTracker();
@@ -168,15 +279,19 @@ namespace UnityEngine.Tests
                 tracker.dataMode = DataMode.Runtime;
                 tracker.ClearDirty();
                 tracker.RebuildIfNecessary();
+                tracker.ForceRebuild();
+                Assert.False(tracker.isDirty);
                 Assert.False(tracker.Equals(tracker));
                 Assert.Equal(0, tracker.GetHashCode());
                 tracker.Destroy();
 
-                propEditor = ScriptableObject.CreateInstance<PropertyEditor>();
+                propEditor = ScriptableObject.CreateInstance<CustomPropertyEditorProbe>();
                 Assert.Null(propEditor.tracker);
+                propEditor.InvokeCreateTracker();
 
-                inspector = ScriptableObject.CreateInstance<InspectorWindow>();
+                inspector = ScriptableObject.CreateInstance<CustomInspectorWindowProbe>();
                 Assert.Null(inspector.tracker);
+                inspector.InvokeCreateTracker();
                 Assert.Empty(InspectorWindow.GetInspectors());
                 Assert.Empty(InspectorWindow.GetAllInspectorWindows());
                 Assert.False(InspectorWindow.AddInspectorWindow(inspector));

@@ -665,6 +665,7 @@ namespace UnityEditor
         static ActiveEditorTracker s_Shared;
         static ActiveEditorTracker s_Fallback;
         static readonly List<WeakReference<ActiveEditorTracker>> s_LiveTrackers = new List<WeakReference<ActiveEditorTracker>>();
+        static int s_NextCompactionCount = 16;
         static bool s_SharedPendingPlayModeDirty;
 
         Object[] m_FocusedTargets;
@@ -697,6 +698,11 @@ namespace UnityEditor
             RegisterLive(this);
         }
 
+        ActiveEditorTracker(bool registerLive)
+        {
+            if (registerLive) RegisterLive(this);
+        }
+
         internal ActiveEditorTracker(Object focusedTarget)
         {
             m_FocusedTargets = new[] { focusedTarget };
@@ -706,30 +712,58 @@ namespace UnityEditor
 
         static void RegisterLive(ActiveEditorTracker tracker)
         {
-            for (int i = s_LiveTrackers.Count - 1; i >= 0; i--)
-            {
-                if (!s_LiveTrackers[i].TryGetTarget(out var existing) || existing.m_Destroyed)
-                    s_LiveTrackers.RemoveAt(i);
-            }
+            if (!Compat.DefaultConstructorStateMeasured) return;
+            if (s_LiveTrackers.Count >= s_NextCompactionCount)
+                CompactLiveTrackers();
             s_LiveTrackers.Add(new WeakReference<ActiveEditorTracker>(tracker));
         }
 
-        /// <summary>Unity marks every existing ActiveEditorTracker dirty when Play mode finishes
-        /// starting (between AfterSceneLoad and the first Start/Update), whereas trackers created
-        /// later start clean (measured in Unity 6000.0.71f1).</summary>
+        static void CompactLiveTrackers()
+        {
+            int write = 0;
+            for (int i = 0; i < s_LiveTrackers.Count; i++)
+            {
+                if (s_LiveTrackers[i].TryGetTarget(out var existing) && !existing.m_Destroyed)
+                    s_LiveTrackers[write++] = s_LiveTrackers[i];
+            }
+            if (write < s_LiveTrackers.Count)
+                s_LiveTrackers.RemoveRange(write, s_LiveTrackers.Count - write);
+            s_NextCompactionCount = Math.Max(16, s_LiveTrackers.Count * 2);
+        }
+
+        /// <summary>Unity marks every existing regular ActiveEditorTracker (and sharedTracker, but
+        /// not fallbackTracker) dirty when Play mode finishes starting (between AfterSceneLoad and
+        /// the first frame), whereas trackers created later start clean (tests/projects/editorwindowgui
+        /// tracker/* and tests/projects/defaultstate).</summary>
         internal static void MarkAllDirtyForPlayMode()
         {
             if (!Compat.DefaultConstructorStateMeasured) return;
             if (s_Shared != null) s_Shared.m_IsDirty = true;
             else s_SharedPendingPlayModeDirty = true;
 
-            for (int i = s_LiveTrackers.Count - 1; i >= 0; i--)
+            int write = 0;
+            for (int i = 0; i < s_LiveTrackers.Count; i++)
             {
                 if (s_LiveTrackers[i].TryGetTarget(out var tracker) && !tracker.m_Destroyed)
+                {
                     tracker.m_IsDirty = true;
-                else
-                    s_LiveTrackers.RemoveAt(i);
+                    s_LiveTrackers[write++] = s_LiveTrackers[i];
+                }
             }
+            if (write < s_LiveTrackers.Count)
+                s_LiveTrackers.RemoveRange(write, s_LiveTrackers.Count - write);
+            s_NextCompactionCount = Math.Max(16, s_LiveTrackers.Count * 2);
+        }
+
+        internal static void OnExitPlayMode() => s_SharedPendingPlayModeDirty = false;
+
+        internal static void ClearDomainState()
+        {
+            s_Shared = null;
+            s_Fallback = null;
+            s_LiveTrackers.Clear();
+            s_NextCompactionCount = 16;
+            s_SharedPendingPlayModeDirty = false;
         }
 
         public bool isLocked
@@ -763,7 +797,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.isDirty");
                     return default;
                 }
-                return m_IsDirty;
+                return !m_Destroyed && m_IsDirty;
             }
         }
 
@@ -805,7 +839,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.inspectorMode");
                     return default;
                 }
-                return m_InspectorMode;
+                return m_Destroyed ? InspectorMode.Normal : m_InspectorMode;
             }
             [Unbound.ImplementedIn("6000.0")]
             set
@@ -815,6 +849,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.inspectorMode");
                     return;
                 }
+                if (m_Destroyed) return;
                 if (m_InspectorMode != value)
                 {
                     m_InspectorMode = value;
@@ -833,7 +868,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.dataMode");
                     return default;
                 }
-                return m_DataMode;
+                return m_Destroyed ? DataMode.Disabled : m_DataMode;
             }
             [Unbound.ImplementedIn("6000.0")]
             set
@@ -843,6 +878,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.dataMode");
                     return;
                 }
+                if (m_Destroyed) return;
                 m_DataMode = value;
             }
         }
@@ -855,6 +891,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.ClearDirty");
                 return;
             }
+            if (m_Destroyed) return;
             m_IsDirty = false;
         }
 
@@ -866,7 +903,14 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.RebuildIfNecessary");
                 return;
             }
-            // Batch mode instantiates no inspector editors and leaves isDirty intact until ClearDirty.
+            if (m_Destroyed) return;
+            if (m_FocusedTargets != null)
+            {
+                Stubs.Ignored("UnityEditor.ActiveEditorTracker.RebuildIfNecessary", "cannot rebuild editors for a focused inspector");
+                return;
+            }
+            if (m_IsDirty && Selection.objects.Length > 0)
+                Stubs.Ignored("UnityEditor.ActiveEditorTracker.RebuildIfNecessary", "cannot rebuild editors for selected objects in batch mode");
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -878,7 +922,12 @@ namespace UnityEditor
                 return;
             }
             if (!ReferenceEquals(this, s_Shared))
+            {
                 m_Destroyed = true;
+                m_IsDirty = false;
+                m_InspectorMode = InspectorMode.Normal;
+                m_DataMode = DataMode.Disabled;
+            }
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -943,7 +992,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.fallbackTracker");
                     return null;
                 }
-                return s_Fallback ??= new ActiveEditorTracker();
+                return s_Fallback ??= new ActiveEditorTracker(registerLive: false);
             }
         }
 
@@ -951,7 +1000,7 @@ namespace UnityEditor
         {
             if (m_FocusedTargets != null)
                 Stubs.Ignored("UnityEditor.ActiveEditorTracker.ForceRebuild", "cannot rebuild editors for a focused inspector");
-            if (Compat.DefaultConstructorStateMeasured)
+            if (Compat.DefaultConstructorStateMeasured && !m_Destroyed)
                 m_IsDirty = true;
         }
     }

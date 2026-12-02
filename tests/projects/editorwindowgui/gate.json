@@ -6,6 +6,7 @@
   "engine_paths": [
     "managed/UnityEngine/Editor/",
     "managed/UnityEngine/IMGUI/",
+    "managed/UnityEngine/Runtime/PlayerLoopDriver.cs",
     "tests/projects/editorwindowgui/",
     "tests/projects/imguiskin/Assets/Scenes/",
     "tests/projects/imguiskin/Assets/Editor/",
