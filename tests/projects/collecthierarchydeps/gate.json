@@ -7,6 +7,7 @@
     "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/AssetDatabaseQueries.cs",
     "managed/UnityEngine/Editor/EditorUtilityCollect.cs",
+    "managed/UnityEngine/Editor/EditorUtilityHelpers.cs",
     "managed/UnityEngine/Editor/ShaderUtil.cs",
     "managed/UnityEngine/Graphics/AssetImporters.cs",
     "managed/UnityEngine/Graphics/Shader.Clone.cs",

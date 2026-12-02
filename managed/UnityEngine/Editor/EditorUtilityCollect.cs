@@ -13,29 +13,6 @@ namespace UnityEditor
         const int MaxCollectNesting = 10;
 
         /// <summary>
-        /// Collects every object referenced in the hierarchy of <paramref name="roots"/>: for each
-        /// <see cref="GameObject"/> or <see cref="Component"/> root, collects its <see cref="GameObject"/>,
-        /// all attached components, and all descendant <see cref="GameObject"/>s (including inactive
-        /// children) and their components; non-hierarchy objects are returned directly. Null and
-        /// destroyed entries are skipped and results are deduplicated (matches Unity 6000.0.71f1,
-        /// <c>tests/projects/collecthierarchydeps</c> <c>hierarchy.*</c>).
-        /// </summary>
-        [Unbound.ImplementedIn(Compat.CollectHierarchyDepsFamily)]
-        public static Object[] CollectDeepHierarchy(Object[] roots)
-        {
-            if (!Compat.CollectHierarchyDepsMeasured)
-            {
-                Stubs.NotImplemented("UnityEditor.EditorUtility.CollectDeepHierarchy");
-                return Array.Empty<Object>();
-            }
-            if (roots == null || roots.Length == 0) return Array.Empty<Object>();
-            var seen = new HashSet<Object>(ReferenceEqualityComparer.Instance);
-            var result = new List<Object>();
-            CollectDeepHierarchyCore(roots, seen, result);
-            return result.ToArray();
-        }
-
-        /// <summary>
         /// Collects the hierarchy of <paramref name="roots"/> plus all transitive persistent asset
         /// dependencies referenced by those objects (serialized fields on scripts, materials, shaders'
         /// non-modifiable textures and <c>Fallback</c> chains, sprites' textures and secondary textures,
@@ -54,13 +31,19 @@ namespace UnityEditor
             if (roots == null) throw new NullReferenceException("Array is null");
             if (roots.Length == 0) return Array.Empty<Object>();
 
+            var hierarchy = CollectDeepHierarchy(roots);
             var seen = new HashSet<Object>(ReferenceEqualityComparer.Instance);
-            var result = new List<Object>();
-            CollectDeepHierarchyCore(roots, seen, result);
-
-            var queue = new Queue<Object>(result.Count);
-            for (int i = 0; i < result.Count; i++)
-                queue.Enqueue(result[i]);
+            var result = new List<Object>(hierarchy.Length);
+            var queue = new Queue<Object>(hierarchy.Length);
+            for (int i = 0; i < hierarchy.Length; i++)
+            {
+                var obj = hierarchy[i];
+                if (obj != null && seen.Add(obj))
+                {
+                    result.Add(obj);
+                    queue.Enqueue(obj);
+                }
+            }
 
             var visitedManagedRefs = new HashSet<object>(ReferenceEqualityComparer.Instance);
 
@@ -83,49 +66,6 @@ namespace UnityEditor
 
         static bool IsPersistentDependency(Object obj) =>
             obj.IsPersistentAsset || AssetDatabaseRuntime.IsBuiltin(obj);
-
-        static void CollectDeepHierarchyCore(Object[] roots, HashSet<Object> seen, List<Object> result)
-        {
-            for (int i = 0; i < roots.Length; i++)
-            {
-                var root = roots[i];
-                if (root == null) continue;
-                if (root is Component component)
-                {
-                    var owner = component.m_GameObject;
-                    if (owner != null) CollectGameObjectHierarchy(owner, seen, result);
-                    else if (seen.Add(component)) result.Add(component);
-                }
-                else if (root is GameObject go)
-                {
-                    CollectGameObjectHierarchy(go, seen, result);
-                }
-                else if (seen.Add(root))
-                {
-                    result.Add(root);
-                }
-            }
-        }
-
-        static void CollectGameObjectHierarchy(GameObject go, HashSet<Object> seen, List<Object> result)
-        {
-            if (go == null || !seen.Add(go)) return;
-            result.Add(go);
-            for (int i = 0; i < go.m_Components.Count; i++)
-            {
-                var component = go.m_Components[i];
-                if (component != null && seen.Add(component))
-                    result.Add(component);
-            }
-            var transform = go.m_Transform;
-            if (transform == null) return;
-            for (int i = 0; i < transform.m_Children.Count; i++)
-            {
-                var child = transform.m_Children[i];
-                if (child != null && child.m_GameObject != null)
-                    CollectGameObjectHierarchy(child.m_GameObject, seen, result);
-            }
-        }
 
         static void CollectDirectDependencies(Object obj, Action<Object> enqueue, HashSet<object> visitedManagedRefs)
         {
