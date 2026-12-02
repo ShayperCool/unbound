@@ -1,0 +1,23 @@
+{
+  "commands": [
+    "python3 tests/projects/terrainpaintcontext/run.py gate"
+  ],
+  "summary": "terrainpaintcontext: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "managed/UnityEngine/Editor/EditorSpriteMetaData.cs",
+    "managed/UnityEngine/Editor/EditorTerrainTools.cs",
+    "managed/UnityEngine/Editor/TerrainPaintUtilityEditor.cs",
+    "managed/UnityEngine/Editor/Undo.cs",
+    "managed/UnityEngine/Graphics/Shader.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Terrain/BrushTransform.cs",
+    "managed/UnityEngine/Terrain/PaintContext.cs",
+    "managed/UnityEngine/Terrain/TerrainData.cs",
+    "managed/UnityEngine/Terrain/TerrainPaintUtility.cs",
+    "tests/projects/terrainpaintcontext/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
