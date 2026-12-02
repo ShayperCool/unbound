@@ -1085,3 +1085,11 @@ tool analytics slice adds six inventory entries
 from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All 16 new rows
 match Unbound directly. None of the six types allocates a `UnityEngine.Object`,
 so no existing reference row or queued `instanceID` changes.
+
+The sprite and preview utilities slice (`mac/q814-sprite-editor-utils`) adds
+two inventory entries (`UnityEditor.SpriteInspector` `scriptable` and
+`UnityEditorInternal.InternalSpriteUtility` `class`) and 9 byte-identical rows
+from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All 9 new rows
+match Unbound directly with zero new queued differences; the two queued
+`TextCore.Text` `instanceID` entries record the expected `-14` shift (`7`
+property rows on `UnityEditor.SpriteInspector`).
