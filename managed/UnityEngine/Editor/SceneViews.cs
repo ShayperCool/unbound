@@ -29,6 +29,7 @@ namespace UnityEditor
         static SceneView s_LastActiveSceneView;
         static readonly PrefColor s_SelectedOutlineColor = new PrefColor("Scene/Selected Outline", 255f / 255f, 102f / 255f, 0f, 0f);
         internal const float k_MaxSceneViewSize = 3.2E+34f;
+        SceneViewMotion m_SceneViewMotion;
         [NonSerialized] static readonly Quaternion kDefaultRotation = Quaternion.LookRotation(new Vector3(-1f, -0.7f, -1f));
         const float kDefaultViewSize = 10f;
         const float kDefaultPerspectiveFov = 60f;
@@ -1205,6 +1206,22 @@ namespace UnityEditor
                 CreateCamera();
                 if (!s_SceneViews.Contains(this))
                     s_SceneViews.Add(this);
+            }
+            if (Compat.EditorHandlesManipulatorsMeasured)
+                m_SceneViewMotion ??= new SceneViewMotion();
+        }
+
+        internal SceneViewMotion sceneViewMotion
+        {
+            [Unbound.ImplementedIn(Compat.EditorHandlesManipulatorsFamily)]
+            get
+            {
+                if (!Compat.EditorHandlesManipulatorsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.sceneViewMotion");
+                    return default;
+                }
+                return m_SceneViewMotion;
             }
         }
 
