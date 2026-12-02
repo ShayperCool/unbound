@@ -180,6 +180,7 @@ namespace UnityEngine.Tests
             GUIUtility.hotControl = 0;
 
             // IsHovering checks SceneView.lastActiveSceneView.sceneViewMotion.viewportsUnderMouse regardless of Event.type
+            // SetupHandleColor brightens/thickens on hover and sets selectedColor when hot.
             var sv = ScriptableObject.CreateInstance<SceneView>();
             try
             {
@@ -190,6 +191,14 @@ namespace UnityEngine.Tests
                 Assert.False(Handles.IsHovering(777, layoutEvt));
                 sv.sceneViewMotion.viewportsUnderMouse = true;
                 Assert.True(Handles.IsHovering(777, layoutEvt));
+
+                Handles.color = new Color(0.5f, 0.5f, 0.5f, 0.8f);
+                Handles.SetupHandleColor(777, layoutEvt, out Color prevHover, out float hoverThickness);
+                Assert.Equal(new Color(0.5f, 0.5f, 0.5f, 0.8f), prevHover);
+                Assert.Equal(0.5f, Handles.color.r, 5);
+                Assert.Equal(1f, Handles.color.a, 5); // 0.8 * 1.33 clamped to 1.0
+                Assert.Equal(Handles.lineThickness + Handles.s_HoverExtraThickness, hoverThickness, 5);
+
                 sv.sceneViewMotion.viewportsUnderMouse = false;
             }
             finally
@@ -577,23 +586,30 @@ namespace UnityEngine.Tests
             using var release = TestRelease.Pin(TestRelease.Measured);
             using var engine = Unbound.Runtime.MainThreadCheck.Engine();
 
+            const string monoNreMsg = "Object reference not set to an instance of an object";
+            static void AssertOutsideGuiNre(Action call)
+            {
+                var ex = Assert.Throws<NullReferenceException>(call);
+                Assert.Equal(monoNreMsg, ex.Message);
+            }
+
             Event.current = null;
-            Assert.Throws<NullReferenceException>(() => Handles.Slider(Vector3.zero, Vector3.right));
-            Assert.Throws<NullReferenceException>(() => Handles.Slider2D(Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, null, Vector2.zero));
-            Assert.Throws<NullReferenceException>(() => Handles.FreeMoveHandle(Vector3.zero, 1f, Vector3.zero, null));
-            Assert.Throws<NullReferenceException>(() => Handles.Disc(Quaternion.identity, Vector3.zero, Vector3.forward, 1f, false, 0f));
-            Assert.Throws<NullReferenceException>(() => Handles.FreeRotateHandle(Quaternion.identity, Vector3.zero, 1f));
-            Assert.Throws<NullReferenceException>(() => Handles.ScaleSlider(1f, Vector3.zero, Vector3.right, Quaternion.identity, 1f, 0f));
-            Assert.Throws<NullReferenceException>(() => Handles.ScaleValueHandle(1f, Vector3.zero, Quaternion.identity, 1f, null, 0f));
-            Assert.Throws<NullReferenceException>(() => Handles.RadiusHandle(Quaternion.identity, Vector3.zero, 1f));
-            Assert.Throws<NullReferenceException>(() => Handles.PositionHandle(Vector3.zero, Quaternion.identity));
-            Assert.Throws<NullReferenceException>(() => Handles.DoPositionHandle(Vector3.zero, Quaternion.identity));
-            Assert.Throws<NullReferenceException>(() => Handles.RotationHandle(Quaternion.identity, Vector3.zero));
-            Assert.Throws<NullReferenceException>(() => Handles.DoRotationHandle(Quaternion.identity, Vector3.zero));
-            Assert.Throws<NullReferenceException>(() => Handles.ScaleHandle(Vector3.one, Vector3.zero, Quaternion.identity));
-            Assert.Throws<NullReferenceException>(() => Handles.DoScaleHandle(Vector3.one, Vector3.zero, Quaternion.identity, 1f));
-            Assert.Throws<NullReferenceException>(() => Handles.Button(Vector3.zero, Quaternion.identity, 1f, 1f, null));
-            Assert.Throws<NullReferenceException>(() =>
+            AssertOutsideGuiNre(() => Handles.Slider(Vector3.zero, Vector3.right));
+            AssertOutsideGuiNre(() => Handles.Slider2D(Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, null, Vector2.zero));
+            AssertOutsideGuiNre(() => Handles.FreeMoveHandle(Vector3.zero, 1f, Vector3.zero, null));
+            AssertOutsideGuiNre(() => Handles.Disc(Quaternion.identity, Vector3.zero, Vector3.forward, 1f, false, 0f));
+            AssertOutsideGuiNre(() => Handles.FreeRotateHandle(Quaternion.identity, Vector3.zero, 1f));
+            AssertOutsideGuiNre(() => Handles.ScaleSlider(1f, Vector3.zero, Vector3.right, Quaternion.identity, 1f, 0f));
+            AssertOutsideGuiNre(() => Handles.ScaleValueHandle(1f, Vector3.zero, Quaternion.identity, 1f, null, 0f));
+            AssertOutsideGuiNre(() => Handles.RadiusHandle(Quaternion.identity, Vector3.zero, 1f));
+            AssertOutsideGuiNre(() => Handles.PositionHandle(Vector3.zero, Quaternion.identity));
+            AssertOutsideGuiNre(() => Handles.DoPositionHandle(Vector3.zero, Quaternion.identity));
+            AssertOutsideGuiNre(() => Handles.RotationHandle(Quaternion.identity, Vector3.zero));
+            AssertOutsideGuiNre(() => Handles.DoRotationHandle(Quaternion.identity, Vector3.zero));
+            AssertOutsideGuiNre(() => Handles.ScaleHandle(Vector3.one, Vector3.zero, Quaternion.identity));
+            AssertOutsideGuiNre(() => Handles.DoScaleHandle(Vector3.one, Vector3.zero, Quaternion.identity, 1f));
+            AssertOutsideGuiNre(() => Handles.Button(Vector3.zero, Quaternion.identity, 1f, 1f, null));
+            AssertOutsideGuiNre(() =>
             {
                 var p = Vector3.zero; var r = Quaternion.identity; var s = Vector3.one;
                 Handles.TransformHandle(ref p, ref r, ref s);
@@ -827,6 +843,28 @@ namespace UnityEngine.Tests
                 Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeMove.Do"));
                 Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.Disc.Do"));
                 Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeRotate.Do"));
+
+                // 8. FreeMove.Do with Tools.vertexDragging and null ignoreRaySnapObjects logs Stubs.Ignored loudly
+                capture.Lines.Clear();
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do");
+                bool prevVertexDrag = Tools.vertexDragging;
+                var prevIgnore = HandleUtility.ignoreRaySnapObjects;
+                try
+                {
+                    Tools.vertexDragging = true;
+                    HandleUtility.ignoreRaySnapObjects = null;
+                    GUIUtility.hotControl = 32013;
+                    BeginStep(MakeMouse(EventType.MouseDrag, cMouse, new Vector2(5f, 5f)), persp);
+                    FreeMove.Do(32013, Vector3.zero, 1f, Vector3.zero, Handles.CircleHandleCap);
+                    EndStep();
+                    GUIUtility.hotControl = 0;
+                    Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeMove.Do") && l.Contains("SetupIgnoreRaySnapObjects"));
+                }
+                finally
+                {
+                    Tools.vertexDragging = prevVertexDrag;
+                    HandleUtility.ignoreRaySnapObjects = prevIgnore;
+                }
             }
             finally
             {
@@ -851,6 +889,7 @@ namespace UnityEngine.Tests
             Debug.unityLogger.logHandler = capture;
             string[] keys =
             {
+                "UnityEditor.Handles.Button",
                 "UnityEditor.Handles.Slider",
                 "UnityEditor.Handles.Slider2D",
                 "UnityEditor.Handles.FreeMoveHandle",
@@ -859,9 +898,12 @@ namespace UnityEngine.Tests
                 "UnityEditor.Handles.ScaleSlider",
                 "UnityEditor.Handles.ScaleValueHandle",
                 "UnityEditor.Handles.RadiusHandle",
+                "UnityEditor.Handles.DoRadiusHandle",
                 "UnityEditor.Handles.DoPositionHandle",
                 "UnityEditor.Handles.RotationHandle",
+                "UnityEditor.Handles.DoRotationHandle",
                 "UnityEditor.Handles.ScaleHandle",
+                "UnityEditor.Handles.DoScaleHandle",
                 "UnityEditor.Handles.TransformHandle",
                 "UnityEditor.Handles.GetColorByAxis",
                 "UnityEditor.Handles.ToActiveColorSpace",
@@ -879,6 +921,7 @@ namespace UnityEngine.Tests
                 "UnityEditor.Handles.cylinderMesh",
                 "UnityEditor.Handles.sphereMesh",
                 "UnityEditor.Handles.quadMesh",
+                "UnityEditor.SceneView.sceneViewMotion",
                 "UnityEditor.SceneViewMotion.ctor",
                 "UnityEditor.SceneViewMotion.viewportsUnderMouse",
                 "UnityEditor.HandleUtility.CalcParamOnConstraint",
@@ -904,6 +947,7 @@ namespace UnityEngine.Tests
             try
             {
                 using var release = TestRelease.Pin(TestRelease.Unmeasured);
+                _ = Handles.Button(1, Vector3.zero, Quaternion.identity, 1f, 1f, null);
                 _ = Handles.Slider(Vector3.zero, Vector3.right);
                 _ = Handles.Slider2D(Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, null, Vector2.zero);
                 _ = Handles.FreeMoveHandle(Vector3.zero, 1f, Vector3.zero, null);
@@ -912,9 +956,12 @@ namespace UnityEngine.Tests
                 _ = Handles.ScaleSlider(1f, Vector3.zero, Vector3.right, Quaternion.identity, 1f, 0f);
                 _ = Handles.ScaleValueHandle(1f, Vector3.zero, Quaternion.identity, 1f, null, 0f);
                 _ = Handles.RadiusHandle(Quaternion.identity, Vector3.zero, 1f);
+                _ = Handles.DoRadiusHandle(Quaternion.identity, Vector3.zero, 1f, false);
                 _ = Handles.DoPositionHandle(Vector3.zero, Quaternion.identity);
                 _ = Handles.RotationHandle(Quaternion.identity, Vector3.zero);
+                _ = Handles.DoRotationHandle(Quaternion.identity, Vector3.zero);
                 _ = Handles.ScaleHandle(Vector3.one, Vector3.zero, Quaternion.identity);
+                _ = Handles.DoScaleHandle(Vector3.one, Vector3.zero, Quaternion.identity, 1f);
                 var p = Vector3.zero; var r = Quaternion.identity; var s = Vector3.one;
                 Handles.TransformHandle(ref p, ref r, ref s);
                 _ = Handles.GetColorByAxis(0);
@@ -933,6 +980,9 @@ namespace UnityEngine.Tests
                 _ = Handles.cylinderMesh;
                 _ = Handles.sphereMesh;
                 _ = Handles.quadMesh;
+                var sv = ScriptableObject.CreateInstance<SceneView>();
+                try { _ = sv.sceneViewMotion; }
+                finally { Object.DestroyImmediate(sv); }
                 var svm = new SceneViewMotion();
                 _ = svm.viewportsUnderMouse;
                 _ = HandleUtility.CalcParamOnConstraint(null, Vector2.zero, Vector3.zero, Vector3.right, out _);
