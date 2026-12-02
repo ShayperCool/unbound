@@ -1,0 +1,51 @@
+{"k":"hierarchy.nullRoots","v":"result=n=0|[]|logs=<none>"}
+{"k":"hierarchy.emptyRoots","v":"result=n=0|[]|logs=<none>"}
+{"k":"hierarchy.nullElement","v":"result=n=0|[]|logs=<none>"}
+{"k":"hierarchy.destroyedRoot","v":"result=n=0|[]|logs=<none>"}
+{"k":"hierarchy.soloGo","v":"result=n=2|[UnityEngine.GameObject:SoloGo,UnityEngine.Transform:SoloGo]|logs=<none>"}
+{"k":"hierarchy.parentTree","v":"result=n=12|[CollectTestBehaviour:ChildB,UnityEngine.BoxCollider:ChildA,UnityEngine.GameObject:ChildA,UnityEngine.GameObject:ChildB,UnityEngine.GameObject:GrandChild,UnityEngine.GameObject:Parent,UnityEngine.MeshFilter:ChildB,UnityEngine.MeshRenderer:ChildB,UnityEngine.Transform:ChildA,UnityEngine.Transform:ChildB,UnityEngine.Transform:GrandChild,UnityEngine.Transform:Parent]|logs=<none>"}
+{"k":"hierarchy.overlapAndDup","v":"result=n=12|[CollectTestBehaviour:ChildB,UnityEngine.BoxCollider:ChildA,UnityEngine.GameObject:ChildA,UnityEngine.GameObject:ChildB,UnityEngine.GameObject:GrandChild,UnityEngine.GameObject:Parent,UnityEngine.MeshFilter:ChildB,UnityEngine.MeshRenderer:ChildB,UnityEngine.Transform:ChildA,UnityEngine.Transform:ChildB,UnityEngine.Transform:GrandChild,UnityEngine.Transform:Parent]|logs=<none>"}
+{"k":"hierarchy.transformRoot","v":"result=n=5|[UnityEngine.BoxCollider:ChildA,UnityEngine.GameObject:ChildA,UnityEngine.GameObject:GrandChild,UnityEngine.Transform:ChildA,UnityEngine.Transform:GrandChild]|logs=<none>"}
+{"k":"hierarchy.componentRoot","v":"result=n=5|[UnityEngine.BoxCollider:ChildA,UnityEngine.GameObject:ChildA,UnityEngine.GameObject:GrandChild,UnityEngine.Transform:ChildA,UnityEngine.Transform:GrandChild]|logs=<none>"}
+{"k":"hierarchy.behaviourRoot","v":"result=n=5|[CollectTestBehaviour:ChildB,UnityEngine.GameObject:ChildB,UnityEngine.MeshFilter:ChildB,UnityEngine.MeshRenderer:ChildB,UnityEngine.Transform:ChildB]|logs=<none>"}
+{"k":"hierarchy.materialAsset","v":"result=n=1|[UnityEngine.Material:Mat]|logs=<none>"}
+{"k":"hierarchy.scriptableAsset","v":"result=n=1|[DepData:Data]|logs=<none>"}
+{"k":"hierarchy.prefabRoot","v":"result=n=5|[DepBehaviour:Prefab,UnityEngine.GameObject:Prefab,UnityEngine.MeshFilter:Prefab,UnityEngine.MeshRenderer:Prefab,UnityEngine.Transform:Prefab]|logs=<none>"}
+{"k":"deps.nullRoots","v":"throws=NullReferenceException:Array is null|logs=<none>"}
+{"k":"deps.emptyRoots","v":"result=n=0|[]|logs=<none>"}
+{"k":"deps.nullElement","v":"result=n=0|[]|logs=<none>"}
+{"k":"deps.destroyedRoot","v":"result=n=0|[]|logs=<none>"}
+{"k":"deps.soloGo","v":"result=n=2|[UnityEngine.GameObject:SoloGo,UnityEngine.Transform:SoloGo]|logs=<none>"}
+{"k":"deps.leafTex","v":"result=n=1|[UnityEngine.Texture2D:Tex]|logs=<none>"}
+{"k":"deps.leafText","v":"result=n=1|[UnityEngine.TextAsset:Text]|logs=<none>"}
+{"k":"deps.material","v":"result=n=6|[UnityEngine.Material:Mat,UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Tex2]|logs=<none>"}
+{"k":"deps.materialVariant","v":"result=n=7|[UnityEngine.Material:Mat,UnityEngine.Material:Variant,UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Tex2]|logs=<none>"}
+{"k":"deps.scriptableAsset","v":"result=n=12|[DepData:Data,DepData:Other,UnityEditor.MonoScript:DepData,UnityEngine.Material:BuiltinMat,UnityEngine.Material:Mat,UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Shader:Standard,UnityEngine.TextAsset:Text,UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Tex2]|logs=<none>"}
+{"k":"deps.prefabRoot","v":"result=n=19|[DepBehaviour:Prefab,DepData:Data,DepData:Other,UnityEditor.MonoScript:DepBehaviour,UnityEditor.MonoScript:DepData,UnityEngine.GameObject:Prefab,UnityEngine.Material:BuiltinMat,UnityEngine.Material:Mat,UnityEngine.Mesh:Cube,UnityEngine.MeshFilter:Prefab,UnityEngine.MeshRenderer:Prefab,UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Shader:Standard,UnityEngine.TextAsset:Text,UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Tex2,UnityEngine.Transform:Prefab]|logs=<none>"}
+{"k":"deps.childBGo","v":"result=n=20|[CollectTestBehaviour:ChildB,DepData:Data,DepData:Other,UnityEditor.MonoScript:CollectTestBehaviour,UnityEditor.MonoScript:DepData,UnityEngine.GameObject:ChildB,UnityEngine.Material:BuiltinMat,UnityEngine.Material:Mat,UnityEngine.MeshFilter:ChildB,UnityEngine.MeshRenderer:ChildB,UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Shader:Standard,UnityEngine.Sprite:Sec,UnityEngine.TextAsset:Text,UnityEngine.Texture2D:Sec,UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Tex2,UnityEngine.Transform:ChildB]|logs=<none>"}
+{"k":"deps.parentGo","v":"result=n=27|[CollectTestBehaviour:ChildB,DepData:Data,DepData:Other,UnityEditor.MonoScript:CollectTestBehaviour,UnityEditor.MonoScript:DepData,UnityEngine.BoxCollider:ChildA,UnityEngine.GameObject:ChildA,UnityEngine.GameObject:ChildB,UnityEngine.GameObject:GrandChild,UnityEngine.GameObject:Parent,UnityEngine.Material:BuiltinMat,UnityEngine.Material:Mat,UnityEngine.MeshFilter:ChildB,UnityEngine.MeshRenderer:ChildB,UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Shader:Standard,UnityEngine.Sprite:Sec,UnityEngine.TextAsset:Text,UnityEngine.Texture2D:Sec,UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Tex2,UnityEngine.Transform:ChildA,UnityEngine.Transform:ChildB,UnityEngine.Transform:GrandChild,UnityEngine.Transform:Parent]|logs=<none>"}
+{"k":"deps.componentMeshRenderer","v":"result=n=20|[CollectTestBehaviour:ChildB,DepData:Data,DepData:Other,UnityEditor.MonoScript:CollectTestBehaviour,UnityEditor.MonoScript:DepData,UnityEngine.GameObject:ChildB,UnityEngine.Material:BuiltinMat,UnityEngine.Material:Mat,UnityEngine.MeshFilter:ChildB,UnityEngine.MeshRenderer:ChildB,UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Shader:Standard,UnityEngine.Sprite:Sec,UnityEngine.TextAsset:Text,UnityEngine.Texture2D:Sec,UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Tex2,UnityEngine.Transform:ChildB]|logs=<none>"}
+{"k":"deps.componentBoxCollider","v":"result=n=5|[UnityEngine.BoxCollider:ChildA,UnityEngine.GameObject:ChildA,UnityEngine.GameObject:GrandChild,UnityEngine.Transform:ChildA,UnityEngine.Transform:GrandChild]|logs=<none>"}
+{"k":"deps.componentTransformChild","v":"result=n=5|[UnityEngine.BoxCollider:ChildA,UnityEngine.GameObject:ChildA,UnityEngine.GameObject:GrandChild,UnityEngine.Transform:ChildA,UnityEngine.Transform:GrandChild]|logs=<none>"}
+{"k":"deps.cycleRuntime","v":"result=n=2|[CollectTestData:CycA,UnityEditor.MonoScript:CollectTestData]|logs=<none>"}
+{"k":"deps.cyclePersistent","v":"result=n=4|[CollectTestData:CycA,CollectTestData:CycB,UnityEditor.MonoScript:CollectTestData,UnityEngine.TextAsset:Text]|logs=<none>"}
+{"k":"deps.shaderCustom","v":"result=n=4|[UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Texture2D:Tex2]|logs=<none>"}
+{"k":"deps.shaderUsePass","v":"result=n=1|[UnityEngine.Shader:Probe/UsePass]|logs=<none>"}
+{"k":"deps.shaderFall","v":"result=n=5|[UnityEngine.Shader:Legacy Shaders/Diffuse,UnityEngine.Shader:Legacy Shaders/VertexLit,UnityEngine.Shader:Probe/Custom,UnityEngine.Shader:Probe/Fall,UnityEngine.Texture2D:Tex2]|logs=<none>"}
+{"k":"deps.sprite","v":"result=n=3|[UnityEngine.Sprite:Sec,UnityEngine.Texture2D:Sec,UnityEngine.Texture2D:Tex]|logs=<none>"}
+{"k":"findGuids.mat","v":"result=n=3|eqFindAssets=True|[d1e00000000000000000000000000004,d1e00000000000000000000000000005,d1e0000000000000000000000000000d]|logs=<none>"}
+{"k":"findGuids.tex","v":"result=n=3|eqFindAssets=True|[d1e00000000000000000000000000001,d1e0000000000000000000000000000e,d1e0000000000000000000000000000f]|logs=<none>"}
+{"k":"findGuids.nameTex","v":"result=n=3|eqFindAssets=True|[d1e00000000000000000000000000001,d1e0000000000000000000000000000a,d1e0000000000000000000000000000e]|logs=<none>"}
+{"k":"findGuids.folderDeps","v":"result=n=3|eqFindAssets=True|[d1e00000000000000000000000000004,d1e00000000000000000000000000005,d1e0000000000000000000000000000d]|logs=<none>"}
+{"k":"findGuids.folderMissing","v":"result=n=0|eqFindAssets=True|[]|logs=Warning:AssetDatabase.FindAssets: Folder not found: 'Assets/NoSuchFolder';Warning:AssetDatabase.FindAssets: Folder not found: 'Assets/NoSuchFolder'"}
+{"k":"findGuids.folderNull","v":"result=n=3|eqFindAssets=True|[d1e00000000000000000000000000004,d1e00000000000000000000000000005,d1e0000000000000000000000000000d]|logs=<none>"}
+{"k":"findGuids.folderEmpty","v":"result=n=3|eqFindAssets=True|[d1e00000000000000000000000000004,d1e00000000000000000000000000005,d1e0000000000000000000000000000d]|logs=<none>"}
+{"k":"findGuids.filterEmpty","v":"result=n=16|eq=True|logs=<none>"}
+{"k":"findGuids.filterNull","v":"result=n=16|eq=True|logs=<none>"}
+{"k":"metaAlias.asset","v":"result=v=<null>|eq=False|logs=<none>"}
+{"k":"metaAlias.folderSlash","v":"result=v=<null>|eq=False|logs=<none>"}
+{"k":"metaAlias.backslash","v":"result=v=<null>|eq=False|logs=<none>"}
+{"k":"metaAlias.missing","v":"result=v=<null>|eq=False|logs=<none>"}
+{"k":"metaAlias.empty","v":"result=v=<null>|eq=False|logs=<none>"}
+{"k":"metaAlias.null","v":"result=v=<null>|eq=False|logs=<none>"}
+{"k":"complete","v":true}

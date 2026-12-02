@@ -1,0 +1,20 @@
+{
+  "commands": [
+    "python3 tests/projects/collecthierarchydeps/run.py gate"
+  ],
+  "summary": "collecthierarchydeps: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseQueries.cs",
+    "managed/UnityEngine/Editor/SerializedPropertyTree.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "tests/projects/assetdependencies/Assets/Deps/",
+    "tests/projects/assetdependencies/Assets/Deps.meta",
+    "tests/projects/assetdependencies/Assets/Scripts/",
+    "tests/projects/assetdependencies/Assets/Scripts.meta",
+    "tests/projects/assetdependencies/Assets/Scenes/",
+    "tests/projects/assetdependencies/Assets/Scenes.meta",
+    "tests/projects/assetdependencies/Packages/",
+    "tests/projects/assetdependencies/ProjectSettings/"
+  ]
+}
