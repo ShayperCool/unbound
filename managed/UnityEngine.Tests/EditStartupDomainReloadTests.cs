@@ -1141,9 +1141,27 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
             var markerType = asm.GetType("DomainRenderedMarker");
             var cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cube.AddComponent(markerType);
-            var lightGo = new GameObject("ReloadRenderLight");
-            lightGo.AddComponent<Light>().type = LightType.Directional;
-            lightGo.AddComponent(markerType);
+            var dirLightGo = new GameObject("ReloadRenderDirLight");
+            var dirLight = dirLightGo.AddComponent<Light>();
+            dirLight.type = LightType.Directional;
+            dirLight.shadows = LightShadows.Hard;
+            dirLightGo.AddComponent(markerType);
+            var pointLightGo = new GameObject("ReloadRenderPointLight");
+            pointLightGo.transform.position = new Vector3(0f, 1.5f, 0f);
+            var pointLight = pointLightGo.AddComponent<Light>();
+            pointLight.type = LightType.Point;
+            pointLight.range = 10f;
+            pointLight.intensity = 1f;
+            pointLightGo.AddComponent(markerType);
+            var probeGo = new GameObject("ReloadRenderProbe");
+            var probe = probeGo.AddComponent<ReflectionProbe>();
+            probe.size = new Vector3(10f, 10f, 10f);
+            probeGo.AddComponent(markerType);
+            var projGo = new GameObject("ReloadRenderProjector");
+            projGo.transform.position = new Vector3(0f, 0f, -3f);
+            var proj = projGo.AddComponent<Projector>();
+            proj.material = cube.GetComponent<MeshRenderer>().sharedMaterial;
+            projGo.AddComponent(markerType);
             var camGo = new GameObject("ReloadRenderCam");
             camGo.transform.position = new Vector3(0f, 0f, -5f);
             camGo.AddComponent(markerType);
@@ -1152,11 +1170,15 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
             try
             {
                 cam.Render();
+                Assert.True(ForwardLights.Any);
             }
             finally
             {
                 Object.DestroyImmediate(cube);
-                Object.DestroyImmediate(lightGo);
+                Object.DestroyImmediate(dirLightGo);
+                Object.DestroyImmediate(pointLightGo);
+                Object.DestroyImmediate(probeGo);
+                Object.DestroyImmediate(projGo);
                 Object.DestroyImmediate(camGo);
             }
         }

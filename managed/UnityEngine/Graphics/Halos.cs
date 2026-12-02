@@ -103,6 +103,17 @@ namespace Unbound.Runtime
             Forget(flare);
         }
 
+        /// <summary>Clears transient flare source/fade caches during Edit-startup domain reload so
+        /// destroyed cameras, lights, or flares cannot pin an unloading collectible domain.</summary>
+        internal static void ClearDomainState()
+        {
+            s_Sources.Clear();
+            s_Fades.Clear();
+            s_Stale.Clear();
+            s_DrawnBy.Clear();
+            s_DrawnFrame = -1;
+        }
+
         static void Forget(UnityEngine.Object source)
         {
             s_Stale.Clear();

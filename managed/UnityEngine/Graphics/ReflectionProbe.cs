@@ -308,6 +308,19 @@ namespace UnityEngine
         static bool s_HasSnapshot;
         static bool s_SnapshotPinned;
 
+        /// <summary>Clears cached probe snapshots and scratch lists during Edit-startup domain
+        /// reload so destroyed probes or textures cannot pin an unloading collectible domain.</summary>
+        internal static void ClearDomainState()
+        {
+            s_Candidates.Clear();
+            s_Blend.Clear();
+            s_Snapshot.Clear();
+            s_SnapshotScratch.Clear();
+            s_SnapshotDefault = null;
+            s_HasSnapshot = false;
+            s_SnapshotVersion++;
+        }
+
         internal struct SnapshotScope : IDisposable
         {
             readonly bool m_Previous;
