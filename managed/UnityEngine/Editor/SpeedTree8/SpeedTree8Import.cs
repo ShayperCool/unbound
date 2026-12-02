@@ -47,6 +47,8 @@ namespace Unbound.SpeedTree
 
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info)
         {
+            if (string.Equals(Path.GetExtension(info.Path), ".spm", StringComparison.OrdinalIgnoreCase))
+                return SpeedTree7Imports.Import(info);
             if (!(AssetImporter.GetAtPath(info.Path) is SpeedTreeImporter importer))
                 throw new InvalidOperationException($"{info.Path}: its .meta names no SpeedTreeImporter");
             var tree = Read(info.Path);
@@ -111,7 +113,7 @@ namespace Unbound.SpeedTree
 
         /// <summary>Writes a map's settings and imports it again, noting the loaded texture it
         /// replaces.</summary>
-        static void SaveAndReimport(TextureImporter importer, string path, Dictionary<Texture, Texture> replaced)
+        internal static void SaveAndReimport(TextureImporter importer, string path, Dictionary<Texture, Texture> replaced)
         {
             string guid = AssetDatabase.AssetPathToGUID(path);
             var before = !string.IsNullOrEmpty(guid) && AssetDatabaseRuntime.IsMainLoaded(guid) ? AssetDatabase.LoadAssetAtPath<Texture>(path) : null;

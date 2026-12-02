@@ -93,13 +93,9 @@ public static unsafe class Entry
             case "message-coverage":
                 var scripts = JsonSerializer.Deserialize<MessageCoverageRequest>(body, Json)
                     ?? throw new ArgumentException("empty message-coverage request");
-                // The project's SpeedTree 7 assets decide which callbacks it could get, as the
-                // editor domain load reports them.
-                var speedTrees = UnityEditor.AssetPostprocessing.SpeedTreeAssets(scripts.AssetFiles);
-                var unreachable = UnityEditor.AssetPostprocessing.Unreachable(speedTrees) ?? Array.Empty<string>();
                 var messages = Compiler.FindUnsupportedMessages(scripts.Compilation,
-                    Unbound.Runtime.ScriptMessages.NotSent.Where(m => Array.IndexOf(unreachable, m.Name) < 0).Select(m => (m.Host.FullName!, m.Name)));
-                return JsonSerializer.Serialize(new { messages.Messages, messages.FailedAssemblies, UnimportedSpeedTrees = speedTrees }, Json);
+                    Unbound.Runtime.ScriptMessages.NotSent.Select(m => (m.Host.FullName!, m.Name)));
+                return JsonSerializer.Serialize(new { messages.Messages, messages.FailedAssemblies, UnimportedSpeedTrees = Array.Empty<string>() }, Json);
             case "prepare-field-coverage":
                 var setup = JsonSerializer.Deserialize<FieldCoverageSetup>(body, Json)
                     ?? throw new ArgumentException("empty prepare-field-coverage request");

@@ -8,10 +8,10 @@ namespace UnityEditor
     /// <summary>
     /// The SpeedTree 7 and 8 importer's settings, read from its .meta section
     /// (<c>SpeedTreeImporter:</c>), with the values the Unity 6000.0.71f1 Editor gives them
-    /// (SpeedTree8ImportTests): the per-level arrays are the levels' <c>lODSettings</c>, the
-    /// "by default" settings the tree-wide ones. Changing a setting is not supported yet (the setters
-    /// report it). Unbound imports SpeedTree 8 (<c>.st</c>) files; SpeedTree 7 (<c>.spm</c>) files are
-    /// not imported.
+    /// (SpeedTree8ImportTests, SpeedTree7ImportTests): the per-level arrays are the levels'
+    /// <c>lODSettings</c>, the "by default" settings the tree-wide ones. Changing a setting is not
+    /// supported yet (the setters report it). Unbound imports both SpeedTree 7 (<c>.spm</c>) and
+    /// SpeedTree 8 (<c>.st</c>) files.
     /// </summary>
     public partial class SpeedTreeImporter : AssetImporter
     {
@@ -362,6 +362,6 @@ namespace UnityEditor
 
         /// <summary>The settings' file id kind: 0 class number counters, 1 names, 2 hierarchy paths.</summary>
         internal int FileIdType => I("fileIDType");
-        internal int MotionVectorMode => I("motionVectorModeEnumValue", (int)MotionVectorGenerationMode.Object);
+        internal int MotionVectorMode => I("motionVectorModeEnumValue", isV8 ? (int)MotionVectorGenerationMode.Object : -1);
     }
 }

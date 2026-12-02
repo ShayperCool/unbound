@@ -344,7 +344,7 @@ namespace UnityEngine
 
         public Material sharedMaterial
         {
-            get { MainThreadCheck.Check("GetSharedMaterial"); return m_Materials.Length > 0 ? m_Materials[0] : null; }
+            get { MainThreadCheck.Check("GetSharedMaterial"); return GetSharedMaterial(); }
             set
             { MainThreadCheck.Check("SetMaterial");
                 if (m_Materials.Length == 0) m_Materials = new Material[1];
@@ -352,6 +352,8 @@ namespace UnityEngine
                 Dirty();
             }
         }
+
+        internal virtual Material GetSharedMaterial() => m_Materials.Length > 0 ? m_Materials[0] : null;
 
         public Material[] sharedMaterials
         {
@@ -462,7 +464,7 @@ namespace UnityEngine
         /// The copy is kept while the material and the block hold the same values, and made again
         /// in place when either changes, also when a block is edited where it is kept (a terrain's
         /// splat block, a tree's).</summary>
-        internal Material DrawnMaterial(int index, Material source)
+        internal virtual Material DrawnMaterial(int index, Material source)
         {
             if (source != null) source.ValidateDeferredEditorForDraw();
             var block = BlockFor(index);
