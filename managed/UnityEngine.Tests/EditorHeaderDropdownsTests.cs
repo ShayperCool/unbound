@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEditorInternal;
@@ -10,6 +12,7 @@ using Object = UnityEngine.Object;
 
 namespace UnityEngine.Tests
 {
+    [Collection("EditorState")]
     public sealed class EditorHeaderDropdownsTests
     {
         sealed class TestTarget : ScriptableObject
@@ -31,6 +34,8 @@ namespace UnityEngine.Tests
             public bool AllowMultiOpen = true;
 
             public void SetDirtyFlag(bool dirty) => hasUnsavedChanges = dirty;
+
+            public void CallBaseOnHeaderGui() => base.OnHeaderGUI();
 
             public override void OnInspectorGUI() => InspectorCalls++;
 
@@ -68,6 +73,19 @@ namespace UnityEngine.Tests
             }
 
             internal override bool CanOpenMultipleObjects() => AllowMultiOpen;
+        }
+
+        sealed class RefuseMakeEditableProcessor : AssetModificationProcessor
+        {
+            public static readonly List<string> Prompts = new List<string>();
+            public static readonly List<string> Paths = new List<string>();
+
+            static bool MakeEditable(string[] paths, string prompt, List<string> outNotEditablePaths)
+            {
+                Prompts.Add(prompt ?? "");
+                if (paths != null) Paths.AddRange(paths);
+                return false;
+            }
         }
 
         sealed class TestDropWindow : EditorWindow { }
@@ -329,17 +347,46 @@ namespace UnityEngine.Tests
                 aboveWin.ShowAsDropDown(new Rect(100, 100, 80, 20), new Vector2(120, 60), new[] { PopupLocation.Above });
                 Assert.Contains(logs.Messages, m => m.Contains("ShowAsDropDownFitToScreen"));
 
-                // PopupWindow.Init with giveFocus = false and OnGUI
+                // Non-PopupMenu ShowModes (Tooltip, NoShadow) with giveFocus=false route via ShowWithMode (matching ContainerWindow.IsPopup)
+                var tipWin = ScriptableObject.CreateInstance<TestDropWindow>();
+                var nsWin = ScriptableObject.CreateInstance<TestDropWindow>();
+                try
+                {
+                    baseWin.Focus();
+                    Stubs.Forget("UnityEditor.EditorWindow.ShowWithMode (unmeasured ShowMode)");
+                    logs.Messages.Clear();
+                    tipWin.ShowAsDropDown(new Rect(100, 100, 80, 20), new Vector2(130, 70), new[] { PopupLocation.Below }, ShowMode.Tooltip, false);
+                    Assert.Same(tipWin, EditorWindow.focusedWindow);
+                    Assert.Contains(logs.Messages, m => m.Contains("ShowWithMode (unmeasured ShowMode)"));
+
+                    baseWin.Focus();
+                    Stubs.Forget("UnityEditor.EditorWindow.ShowWithMode (unmeasured ShowMode)");
+                    logs.Messages.Clear();
+                    nsWin.ShowAsDropDown(new Rect(100, 100, 80, 20), new Vector2(130, 70), new[] { PopupLocation.Below }, ShowMode.NoShadow, false);
+                    Assert.Same(nsWin, EditorWindow.focusedWindow);
+                    Assert.Contains(logs.Messages, m => m.Contains("ShowWithMode (unmeasured ShowMode)"));
+                }
+                finally
+                {
+                    if (tipWin != null) tipWin.Close();
+                    if (nsWin != null) nsWin.Close();
+                }
+
+                // PopupWindow.Init with giveFocus = false and OnGUI (also checks FitWindowToContent passes m_LocationPriorityOrder)
                 var content = new TestPopupContent { Size = new Vector2(144, 72) };
-                popWin.Init(new Rect(50, 50, 40, 20), content, new[] { PopupLocation.Below }, ShowMode.PopupMenu, false);
+                popWin.Init(new Rect(50, 50, 40, 20), content, new[] { PopupLocation.Above }, ShowMode.PopupMenu, false);
                 Assert.Equal(HideFlags.DontSave, popWin.hideFlags);
                 Assert.True(popWin.wantsMouseMove);
                 Assert.Equal(new Vector2(144, 72), popWin.position.size);
                 Assert.Equal(new[] { "open", "create", "size" }, content.Calls);
 
+                Stubs.Forget("UnityEditor.EditorWindow.ShowAsDropDownFitToScreen");
+                logs.Messages.Clear();
+                content.Size = new Vector2(160, 88);
                 RunGuiPass(EventType.Repaint, Vector2.zero, () => popWin.OnGUI());
                 Assert.Contains("gui", content.Calls);
-                Assert.Equal(new Rect(0, 0, 144, 72), content.LastGuiRect);
+                Assert.Equal(new Rect(0, 0, 160, 88), content.LastGuiRect);
+                Assert.Contains(logs.Messages, m => m.Contains("ShowAsDropDownFitToScreen"));
 
                 // Toggle-close when Show is called with same content type while popWin is open
                 var dup = new TestPopupContent();
@@ -347,6 +394,15 @@ namespace UnityEngine.Tests
                 Assert.Null(dup.editorWindow);
                 Assert.True(popWin == null);
                 Assert.Contains("close", content.Calls);
+
+                // Public 2-arg PopupWindow.Show delegates to Init
+                var c2 = new TestPopupContent { Size = new Vector2(120, 60) };
+                UnityEditor.PopupWindow.Show(new Rect(210, 120, 30, 18), c2);
+                Assert.NotNull(c2.editorWindow);
+                Assert.Equal(HideFlags.DontSave, c2.editorWindow.hideFlags);
+                Assert.True(c2.editorWindow.wantsMouseMove);
+                Assert.Equal(new Vector2(120, 60), c2.editorWindow.position.size);
+                c2.editorWindow.Close();
 
                 // PopupWindow.Show 3-arg and 4-arg overloads (distinct activator rects to avoid same-activator debounce)
                 var c3 = new TestPopupContent { Size = new Vector2(132, 66) };
@@ -414,11 +470,20 @@ namespace UnityEngine.Tests
                 badMenu.AddItem(null, false, () => { });
                 Assert.Throws<NullReferenceException>(() => badMenu.DropDownScreenSpace(new Rect(0, 0, 10, 10), false));
 
-                // EditorGUI.GUIContents
+                // EditorGUI.GUIContents & EditorHeaderItemAttribute
                 var gcInst = new EditorGUI.GUIContents();
                 Assert.NotNull(gcInst);
                 Assert.NotNull(EditorGUI.GUIContents.titleSettingsIcon);
                 Assert.NotNull(EditorGUI.GUIContents.helpIcon);
+
+                var headerAttr = new EditorHeaderItemAttribute(typeof(Object), -1000);
+                Assert.Equal(typeof(Object), headerAttr.TargetType);
+                Assert.Equal(-1000, headerAttr.callbackOrder);
+                var helpMethod = typeof(EditorGUI).GetMethod("HelpIconButton", BindingFlags.Static | BindingFlags.NonPublic);
+                var helpAttr = helpMethod?.GetCustomAttribute<EditorHeaderItemAttribute>();
+                Assert.NotNull(helpAttr);
+                Assert.Equal(typeof(Object), helpAttr.TargetType);
+                Assert.Equal(-1000, helpAttr.callbackOrder);
 
                 // Outside OnGUI exceptions
                 Assert.Throws<NullReferenceException>(() => EditorGUI.LargeSplitButtonWithDropdownList(new GUIContent("Out"), new[] { "A" }, _ => { }));
@@ -433,7 +498,8 @@ namespace UnityEngine.Tests
                     Assert.True(EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), new Object[] { cam }));
                     Assert.False(GUI.enabled);
                     Assert.False(EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), new Object[] { null }));
-                    Assert.False(EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), Array.Empty<Object>()));
+                    Assert.Throws<IndexOutOfRangeException>(() => EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), Array.Empty<Object>()));
+                    Assert.Throws<NullReferenceException>(() => EditorGUI.HelpIconButton(new Rect(0, 0, 16, 16), null));
                     GUI.enabled = prevEn;
 
                     var prevCol = GUI.color;
@@ -491,6 +557,27 @@ namespace UnityEngine.Tests
                 Assert.Equal(EventType.Used, evAfterRightDown);
                 Assert.Equal(0, hotAfterRightDown);
 
+                // LargeSplitButtonWithDropdownList right 18px dropdown click resolves non-dummy rect via GUILayoutUtility.topLevel.GetLast()
+                Rect splitRowRect = default;
+                RunGuiPass(EventType.Repaint, Vector2.zero, () =>
+                {
+                    EditorGUI.LargeSplitButtonWithDropdownList(new GUIContent("Main"), new[] { "A" }, _ => { });
+                    if (Event.current.type == EventType.Repaint) splitRowRect = GUILayoutUtility.GetLastRect();
+                });
+                var splitDropPt = new Vector2(splitRowRect.xMax - 6f, splitRowRect.center.y);
+                RunGuiPass(EventType.MouseDown, splitDropPt, () =>
+                    EditorGUI.LargeSplitButtonWithDropdownList(new GUIContent("Main"), new[] { "A" }, _ => { }));
+                bool splitDropClickedMain = true;
+                Rect topLevelLastAfterDrop = default;
+                RunGuiPass(EventType.MouseUp, splitDropPt, () =>
+                {
+                    splitDropClickedMain = EditorGUI.LargeSplitButtonWithDropdownList(new GUIContent("Main"), new[] { "A" }, _ => { });
+                    if (Event.current.type == EventType.Used)
+                        topLevelLastAfterDrop = GUILayoutUtility.topLevel.GetLast();
+                });
+                Assert.False(splitDropClickedMain);
+                Assert.True(topLevelLastAfterDrop.width > 1f && topLevelLastAfterDrop.height == EditorGUI.kLargeButtonHeight);
+
                 // scrollViewStates setter
                 var origStack = GUI.scrollViewStates;
                 var customStack = new UnityEngineInternal.GenericStack();
@@ -533,6 +620,7 @@ namespace UnityEngine.Tests
                 ExpectStub(() => Editor.DoDrawDefaultInspector(so), "UnityEditor.Editor.DoDrawDefaultInspector");
                 ExpectStub(() => editor.DoDrawDefaultInspector(), "UnityEditor.Editor.DoDrawDefaultInspector");
                 ExpectStub(() => editor.DrawHeader(), "UnityEditor.Editor.DrawHeader");
+                ExpectStub(() => editor.CallBaseOnHeaderGui(), "UnityEditor.Editor.OnHeaderGUI");
                 ExpectStub(() => editor.OnHeaderControlsGUI(), "UnityEditor.Editor.OnHeaderControlsGUI");
                 ExpectStub(() => editor.ShowOpenButton(new Object[] { target }), "UnityEditor.Editor.ShowOpenButton");
                 ExpectStub(() => editor.OnHeaderIconGUI(Rect.zero), "UnityEditor.Editor.OnHeaderIconGUI");
@@ -588,6 +676,254 @@ namespace UnityEngine.Tests
                 if (editor != null) Object.DestroyImmediate(editor);
                 Object.DestroyImmediate(target);
                 Debug.unityLogger.logHandler = prevLog;
+            }
+        }
+
+        [Fact]
+        public void EditorHeaderPersistentAssetLineHeightOpenButtonAndScriptRowMatch6000_0()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            var logs = new LogCapture();
+            var prevLog = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = logs;
+
+            string tempRoot = Path.Combine(Path.GetTempPath(), "unbound-hdr-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempRoot, "Assets"));
+            Directory.CreateDirectory(Path.Combine(tempRoot, "ProjectSettings"));
+            File.WriteAllText(Path.Combine(tempRoot, "ProjectSettings", "ProjectSettings.asset"),
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_ObjectHideFlags: 0\n  productName: Test\n");
+            string prevProject = ProjectInfo.ProjectPath;
+            bool prevWideMode = EditorGUIUtility.wideMode;
+            bool prevHierMode = EditorGUIUtility.hierarchyMode;
+            float prevLabelW = EditorGUIUtility.labelWidth;
+            float prevFieldW = EditorGUIUtility.fieldWidth;
+            float prevLineHeight = EditorGUI.lineHeight;
+            var darkPopupField = typeof(EditorStyles).GetField("s_DarkPopup", BindingFlags.Static | BindingFlags.NonPublic);
+            var lightPopupField = typeof(EditorStyles).GetField("s_LightPopup", BindingFlags.Static | BindingFlags.NonPublic);
+            var prevDarkPopup = darkPopupField?.GetValue(null);
+            var prevLightPopup = lightPopupField?.GetValue(null);
+            var darkHelpIcons = typeof(EditorGUIUtility).GetField("s_DarkHelpIcons", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null) as Texture2D[];
+            var lightHelpIcons = typeof(EditorGUIUtility).GetField("s_LightHelpIcons", BindingFlags.Static | BindingFlags.NonPublic)?.GetValue(null) as Texture2D[];
+            var prevDarkWarn = darkHelpIcons?[1];
+            var prevLightWarn = lightHelpIcons?[1];
+            var stubStyle = new GUIStyle();
+            darkPopupField?.SetValue(null, stubStyle);
+            lightPopupField?.SetValue(null, stubStyle);
+            if (darkHelpIcons != null) darkHelpIcons[1] = Texture2D.whiteTexture;
+            if (lightHelpIcons != null) lightHelpIcons[1] = Texture2D.whiteTexture;
+            EditorStyles.SetHelpBoxForTests(stubStyle);
+
+            TestTarget assetA = null;
+            TestTarget assetB = null;
+            TrackingEditor editorA = null;
+            Editor psEditor = null;
+
+            try
+            {
+                ProjectInfo.ProjectPath = tempRoot;
+                SettingsAssets.Reset();
+                using var listing = AssetDatabase.ListForTests("""
+                    [
+                      {"guid":"00000000000000001000000000000000","path":"Assets","kind":"folder","importer":"DefaultImporter","labels":[]},
+                      {"guid":"11111111111111111111111111111111","path":"Assets/MismatchAsset.asset","kind":"yaml","importer":"NativeFormatImporter","labels":[]},
+                      {"guid":"22222222222222222222222222222222","path":"Assets/SecondAsset.asset","kind":"yaml","importer":"NativeFormatImporter","labels":[]}
+                    ]
+                    """);
+
+                const string guidA = "11111111111111111111111111111111";
+                const string guidB = "22222222222222222222222222222222";
+                const string pathA = "Assets/MismatchAsset.asset";
+                const string pathB = "Assets/SecondAsset.asset";
+                File.WriteAllText(Path.Combine(tempRoot, pathA), "");
+                File.WriteAllText(Path.Combine(tempRoot, pathB), "");
+                assetA = ScriptableObject.CreateInstance<TestTarget>();
+                AssetDatabase.TrackCreated(guidA, pathA, assetA);
+                assetA.name = "WrongName";
+                assetB = ScriptableObject.CreateInstance<TestTarget>();
+                AssetDatabase.TrackCreated(guidB, pathB, assetB);
+                editorA = (TrackingEditor)Editor.CreateEditor(assetA, typeof(TrackingEditor));
+
+                // 1. CheckForMainObjectNameMismatch skips ProjectSettings singleton (PlayerSettings) and flags real mismatched native asset
+                var playerSettings = Unsupported.GetSerializedAssetInterfaceSingleton("PlayerSettings");
+                Assert.NotNull(playerSettings);
+                Assert.True(AssetDatabase.IsNativeAsset(playerSettings));
+                Assert.True(AssetDatabase.IsMainAsset(playerSettings));
+                psEditor = Editor.CreateEditor(playerSettings);
+
+                Rect psBox = default;
+                Rect wrongBox = default;
+                Rect matchedBox = default;
+                RunGuiPass(EventType.Repaint, Vector2.zero, () =>
+                {
+                    GUILayout.BeginVertical();
+                    Editor.CheckForMainObjectNameMismatch(psEditor);
+                    GUILayout.EndVertical();
+                    if (Event.current.type == EventType.Repaint) psBox = GUILayoutUtility.GetLastRect();
+
+                    assetA.name = "WrongName";
+                    GUILayout.BeginVertical();
+                    Editor.CheckForMainObjectNameMismatch(editorA);
+                    GUILayout.EndVertical();
+                    if (Event.current.type == EventType.Repaint) wrongBox = GUILayoutUtility.GetLastRect();
+
+                    assetA.name = "MismatchAsset";
+                    GUILayout.BeginVertical();
+                    Editor.CheckForMainObjectNameMismatch(editorA);
+                    GUILayout.EndVertical();
+                    if (Event.current.type == EventType.Repaint) matchedBox = GUILayoutUtility.GetLastRect();
+                    assetA.name = "WrongName";
+                });
+                Assert.Equal(0f, psBox.height);
+                Assert.True(wrongBox.height > 0f);
+                Assert.Equal(0f, matchedBox.height);
+
+                // 2. Editor.DrawHeaderGUI respects EditorGUI.lineHeight (not hardcoded kSingleLineHeight)
+                EditorGUI.lineHeight = 24f;
+                RunGuiPass(EventType.Repaint, Vector2.zero, () =>
+                {
+                    Editor.DrawHeaderGUI(editorA, "TallHeader");
+                });
+                Assert.Equal(24f, editorA.LastTitleRect.height);
+                EditorGUI.lineHeight = prevLineHeight;
+
+                // 3. OnHeaderControlsGUI draws Open button for persistent main asset (extra control ID vs in-memory target),
+                //    and ShowOpenButton calls MakeEditable + multi-asset DisplayDialog on click
+                var memTarget = ScriptableObject.CreateInstance<TestTarget>();
+                var memEditor = (TrackingEditor)Editor.CreateEditor(memTarget, typeof(TrackingEditor));
+                float prevMiniW = EditorStyles.miniButton.fixedWidth;
+                float prevMiniH = EditorStyles.miniButton.fixedHeight;
+                try
+                {
+                    EditorStyles.miniButton.fixedWidth = 60f;
+                    EditorStyles.miniButton.fixedHeight = 20f;
+
+                    int idsAsset = 0, idsMem = 0;
+                    Rect openBtnRect = default;
+                    RunGuiPass(EventType.Repaint, Vector2.zero, () =>
+                    {
+                        GUILayout.BeginHorizontal();
+                        int b1 = GUIUtility.GetControlID(FocusType.Passive);
+                        editorA.OnHeaderControlsGUI();
+                        int a1 = GUIUtility.GetControlID(FocusType.Passive);
+                        if (Event.current.type == EventType.Repaint)
+                        {
+                            idsAsset = a1 - b1 - 1;
+                            openBtnRect = GUILayoutUtility.GetLastRect();
+                        }
+                        GUILayout.EndHorizontal();
+
+                        GUILayout.BeginHorizontal();
+                        int b2 = GUIUtility.GetControlID(FocusType.Passive);
+                        memEditor.OnHeaderControlsGUI();
+                        int a2 = GUIUtility.GetControlID(FocusType.Passive);
+                        if (Event.current.type == EventType.Repaint)
+                            idsMem = a2 - b2 - 1;
+                        GUILayout.EndHorizontal();
+                    });
+                    Assert.True(idsAsset > idsMem, $"Expected persistent asset OnHeaderControlsGUI to draw Open button (idsAsset={idsAsset}, idsMem={idsMem})");
+                    Assert.True(openBtnRect.width > 0f && openBtnRect.height > 0f);
+
+                    // Click ShowOpenButton with 2 assets -> MakeEditable passes, DisplayDialog("Open Selected Assets?", ...) cancels headless -> no ExitGUI
+                    Rect multiOpenRect = default;
+                    var twoAssets = new Object[] { assetA, assetB };
+                    editorA.AllowMultiOpen = true;
+                    RunGuiPass(EventType.Repaint, Vector2.zero, () =>
+                    {
+                        editorA.ShowOpenButton(twoAssets, true);
+                        if (Event.current.type == EventType.Repaint) multiOpenRect = GUILayoutUtility.GetLastRect();
+                    });
+                    logs.Messages.Clear();
+                    RunGuiPass(EventType.MouseDown, multiOpenRect.center, () => editorA.ShowOpenButton(twoAssets, true));
+                    RunGuiPass(EventType.MouseUp, multiOpenRect.center, () => editorA.ShowOpenButton(twoAssets, true));
+                    Assert.Contains(logs.Messages, m => m.Contains("Open Selected Assets?"));
+
+                    // Click ShowOpenButton with 1 asset while MakeEditable refuses -> prompt received, no OpenAsset / no ExitGUI
+                    RefuseMakeEditableProcessor.Prompts.Clear();
+                    RefuseMakeEditableProcessor.Paths.Clear();
+                    AssetModificationProcessorInternal.ProcessorsForTests = new[] { typeof(RefuseMakeEditableProcessor) };
+                    try
+                    {
+                        Rect singleOpenRect = default;
+                        var oneAsset = new Object[] { assetA };
+                        RunGuiPass(EventType.Repaint, Vector2.zero, () =>
+                        {
+                            editorA.ShowOpenButton(oneAsset, true);
+                            if (Event.current.type == EventType.Repaint) singleOpenRect = GUILayoutUtility.GetLastRect();
+                        });
+                        RunGuiPass(EventType.MouseDown, singleOpenRect.center, () => editorA.ShowOpenButton(oneAsset, true));
+                        RunGuiPass(EventType.MouseUp, singleOpenRect.center, () => editorA.ShowOpenButton(oneAsset, true));
+                        Assert.Contains("Do you want to check out this file?", RefuseMakeEditableProcessor.Prompts);
+                        Assert.Contains("Assets/MismatchAsset.asset", RefuseMakeEditableProcessor.Paths);
+                    }
+                    finally
+                    {
+                        AssetModificationProcessorInternal.ProcessorsForTests = null;
+                    }
+                }
+                finally
+                {
+                    EditorStyles.miniButton.fixedWidth = prevMiniW;
+                    EditorStyles.miniButton.fixedHeight = prevMiniH;
+                    Object.DestroyImmediate(memEditor);
+                    Object.DestroyImmediate(memTarget);
+                }
+
+                // 4. DrawDefaultInspector draws m_Script disabled on 6000.0 (extra row vs unmeasured 6000.3 which skips m_Script)
+                float measuredHeight = 0f;
+                bool enabledAfterMeasured = false;
+                RunGuiPass(EventType.Repaint, Vector2.zero, () =>
+                {
+                    GUI.enabled = true;
+                    GUILayout.BeginVertical();
+                    editorA.DrawDefaultInspector();
+                    GUILayout.EndVertical();
+                    if (Event.current.type == EventType.Repaint)
+                    {
+                        measuredHeight = GUILayoutUtility.GetLastRect().height;
+                        enabledAfterMeasured = GUI.enabled;
+                    }
+                });
+                Assert.True(enabledAfterMeasured);
+
+                float unmeasuredHeight = 0f;
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    RunGuiPass(EventType.Repaint, Vector2.zero, () =>
+                    {
+                        GUILayout.BeginVertical();
+                        editorA.DrawDefaultInspector();
+                        GUILayout.EndVertical();
+                        if (Event.current.type == EventType.Repaint)
+                            unmeasuredHeight = GUILayoutUtility.GetLastRect().height;
+                    });
+                }
+                Assert.True(measuredHeight > unmeasuredHeight,
+                    $"Expected 6000.0 DrawDefaultInspector height ({measuredHeight}) > unmeasured height ({unmeasuredHeight}) due to m_Script row");
+            }
+            finally
+            {
+                EditorGUI.lineHeight = prevLineHeight;
+                EditorGUIUtility.wideMode = prevWideMode;
+                EditorGUIUtility.hierarchyMode = prevHierMode;
+                EditorGUIUtility.labelWidth = prevLabelW;
+                EditorGUIUtility.fieldWidth = prevFieldW;
+                EditorStyles.SetHelpBoxForTests(null);
+                if (darkHelpIcons != null) darkHelpIcons[1] = prevDarkWarn;
+                if (lightHelpIcons != null) lightHelpIcons[1] = prevLightWarn;
+                darkPopupField?.SetValue(null, prevDarkPopup);
+                lightPopupField?.SetValue(null, prevLightPopup);
+                if (psEditor != null) Object.DestroyImmediate(psEditor);
+                if (editorA != null) Object.DestroyImmediate(editorA);
+                if (assetA != null) Object.DestroyImmediate(assetA, true);
+                if (assetB != null) Object.DestroyImmediate(assetB, true);
+                AssetDatabase.SaveCreated();
+                AssetDatabaseRuntime.Invalidate("11111111111111111111111111111111");
+                AssetDatabaseRuntime.Invalidate("22222222222222222222222222222222");
+                AssetDatabase.Invalidate();
+                SettingsAssets.Reset();
+                ProjectInfo.ProjectPath = prevProject;
+                Debug.unityLogger.logHandler = prevLog;
+                try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
             }
         }
     }

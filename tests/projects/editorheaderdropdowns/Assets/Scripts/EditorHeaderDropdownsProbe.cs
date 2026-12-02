@@ -109,6 +109,9 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
     HeaderProbeTarget m_TargetB;
     HeaderProbeEditor m_EditorA;
     SerializedObject m_SerializedA;
+    HeaderProbeTarget m_MismatchAsset;
+    Editor m_MismatchEditor;
+    Editor m_PlayerSettingsEditor;
     int m_PostIconLayoutCalls;
     bool m_PostIconLayoutRecorded;
     int m_GuiStage;
@@ -210,6 +213,16 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         m_TargetB.name = "ProbeTargetB";
         m_EditorA = (HeaderProbeEditor)Editor.CreateEditor(m_TargetA, typeof(HeaderProbeEditor));
         m_SerializedA = new SerializedObject(m_TargetA);
+
+        const string mismatchPath = "Assets/MismatchProbe.asset";
+        AssetDatabase.DeleteAsset(mismatchPath);
+        m_MismatchAsset = ScriptableObject.CreateInstance<HeaderProbeTarget>();
+        AssetDatabase.CreateAsset(m_MismatchAsset, mismatchPath);
+        m_MismatchAsset.name = "WrongName";
+        m_MismatchEditor = Editor.CreateEditor(m_MismatchAsset, typeof(HeaderProbeEditor));
+        var playerSettingsObj = Unsupported.GetSerializedAssetInterfaceSingleton("PlayerSettings");
+        if (playerSettingsObj != null)
+            m_PlayerSettingsEditor = Editor.CreateEditor(playerSettingsObj);
 
         RecordGenericMenu();
         RecordDropDownWindows();
@@ -360,9 +373,12 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         RecordOutsideGui();
 
         if (m_EditorA != null) DestroyImmediate(m_EditorA);
+        if (m_MismatchEditor != null) DestroyImmediate(m_MismatchEditor);
+        if (m_PlayerSettingsEditor != null) DestroyImmediate(m_PlayerSettingsEditor);
         m_SerializedA?.Dispose();
         DestroyImmediate(m_TargetA);
         DestroyImmediate(m_TargetB);
+        AssetDatabase.DeleteAsset("Assets/MismatchProbe.asset");
         Finish();
     }
 
@@ -545,6 +561,25 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         // 6. CheckForMainObjectNameMismatch & DrawNotification
         string mismatchNull = Catch(() => s_CheckForMainObjectNameMismatch.Invoke(null, new object[] { null }));
         string mismatchMem = Catch(() => s_CheckForMainObjectNameMismatch.Invoke(null, new object[] { m_EditorA }));
+        GUILayout.BeginVertical();
+        if (m_PlayerSettingsEditor != null)
+            s_CheckForMainObjectNameMismatch.Invoke(null, new object[] { m_PlayerSettingsEditor });
+        GUILayout.EndVertical();
+        Rect psMismatchRect = GUILayoutUtility.GetLastRect();
+
+        m_MismatchAsset.name = "WrongName";
+        GUILayout.BeginVertical();
+        s_CheckForMainObjectNameMismatch.Invoke(null, new object[] { m_MismatchEditor });
+        GUILayout.EndVertical();
+        Rect wrongNameRect = GUILayoutUtility.GetLastRect();
+
+        m_MismatchAsset.name = "MismatchProbe";
+        GUILayout.BeginVertical();
+        s_CheckForMainObjectNameMismatch.Invoke(null, new object[] { m_MismatchEditor });
+        GUILayout.EndVertical();
+        Rect matchedNameRect = GUILayoutUtility.GetLastRect();
+        m_MismatchAsset.name = "WrongName";
+
         s_DrawNotification.Invoke(null, new object[] { null, "Info only", "Ignored", null });
         Rect notifyNoBtnRect = GUILayoutUtility.GetLastRect();
         s_DrawNotification.Invoke(null, new object[] { null, "Notice text", "ActionBtn", (Action)(() => { }) });
@@ -585,6 +620,8 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         bool enabledAfterHelpCam = GUI.enabled;
         bool helpOnSo = (bool)s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), new Object[] { m_TargetA } });
         bool helpOnNull = (bool)s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), new Object[] { null } });
+        string helpOnEmptyArr = Catch(() => s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), Array.Empty<Object>() }));
+        string helpOnNullArr = Catch(() => s_HelpIconButton.Invoke(null, new object[] { new Rect(0, 0, 16, 16), null }));
         GUI.enabled = prevEnHelp;
         DestroyImmediate(camGo);
 
@@ -660,6 +697,9 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         Put("editor.drawHeader.finFieldWInCb", finFieldWInCb);
         Put("editor.mismatch.null", mismatchNull);
         Put("editor.mismatch.memory", mismatchMem);
+        Put("editor.mismatch.playerSettingsDrawsBox", psMismatchRect.height > 0f);
+        Put("editor.mismatch.mismatchedAssetDrawsBox", wrongNameRect.height > 0f);
+        Put("editor.mismatch.matchedAssetDrawsBox", matchedNameRect.height > 0f);
         Put("editor.notification.noBtnValid", notifyNoBtnRect.width > 0f && notifyNoBtnRect.height > 0f);
         Put("editor.notification.withBtnValid", notifyWithBtnRect.width > 0f && notifyWithBtnRect.height > 0f);
         Put("editor.foldout.nullStaysNull", foldNullStaysNull);
@@ -679,6 +719,8 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         Put("editorGui.helpIconButton.restoresEnabled", !enabledAfterHelpCam);
         Put("editorGui.helpIconButton.so", helpOnSo);
         Put("editorGui.helpIconButton.nullObj", helpOnNull);
+        Put("editorGui.helpIconButton.emptyArr", helpOnEmptyArr);
+        Put("editorGui.helpIconButton.nullArr", helpOnNullArr);
         Put("editorGui.drawDelimiterLine.preservesColor", colAfterDelim == new Color(0.25f, 0.5f, 0.75f, 1f));
         Put("editorGui.largeSplit.height", splitRowRect.height);
         Put("editorGui.btnDrop.width", btnDropRect.width);
@@ -806,6 +848,9 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         w4.Close();
 
         // 5-arg ShowAsDropDown with giveFocus=false
+        var focusBase = ScriptableObject.CreateInstance<DropDownProbeWindow>();
+        focusBase.Show();
+        focusBase.Focus();
         var w5NoFocus = ScriptableObject.CreateInstance<DropDownProbeWindow>();
         string err5 = Catch(() => s_ShowAsDropDown5.Invoke(w5NoFocus, new object[] { new Rect(100, 100, 80, 20), new Vector2(130, 70), locBelow, showModePopup, false }));
         Put("editorWindow.dropDown5NoFocus.err", err5);
@@ -813,7 +858,28 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         Put("editorWindow.dropDown5NoFocus.createGui", w5NoFocus.CreateGuiCalls);
         Put("editorWindow.dropDown5NoFocus.size", new object[] { w5NoFocus.position.width, w5NoFocus.position.height });
         Put("editorWindow.dropDown5NoFocus.minMaxMatch", w5NoFocus.minSize == w5NoFocus.position.size && w5NoFocus.maxSize == w5NoFocus.position.size);
+        Put("editorWindow.dropDown5NoFocus.stoleFocus", ReferenceEquals(EditorWindow.focusedWindow, w5NoFocus));
         w5NoFocus.Close();
+
+        // 5-arg ShowAsDropDown with Tooltip & NoShadow + giveFocus=false
+        object showModeTooltip = Enum.Parse(s_ShowModeType, "Tooltip");
+        object showModeNoShadow = Enum.Parse(s_ShowModeType, "NoShadow");
+        var w5Tooltip = ScriptableObject.CreateInstance<DropDownProbeWindow>();
+        string err5Tip = Catch(() => s_ShowAsDropDown5.Invoke(w5Tooltip, new object[] { new Rect(100, 100, 80, 20), new Vector2(130, 70), locBelow, showModeTooltip, false }));
+        Put("editorWindow.dropDown5Tooltip.err", err5Tip);
+        Put("editorWindow.dropDown5Tooltip.hasPanel", w5Tooltip.rootVisualElement.panel != null);
+        Put("editorWindow.dropDown5Tooltip.size", new object[] { w5Tooltip.position.width, w5Tooltip.position.height });
+        Put("editorWindow.dropDown5Tooltip.minMaxMatch", w5Tooltip.minSize == w5Tooltip.position.size && w5Tooltip.maxSize == w5Tooltip.position.size);
+        w5Tooltip.Close();
+
+        var w5NoShadow = ScriptableObject.CreateInstance<DropDownProbeWindow>();
+        string err5Ns = Catch(() => s_ShowAsDropDown5.Invoke(w5NoShadow, new object[] { new Rect(100, 100, 80, 20), new Vector2(130, 70), locBelow, showModeNoShadow, false }));
+        Put("editorWindow.dropDown5NoShadow.err", err5Ns);
+        Put("editorWindow.dropDown5NoShadow.hasPanel", w5NoShadow.rootVisualElement.panel != null);
+        Put("editorWindow.dropDown5NoShadow.size", new object[] { w5NoShadow.position.width, w5NoShadow.position.height });
+        Put("editorWindow.dropDown5NoShadow.minMaxMatch", w5NoShadow.minSize == w5NoShadow.position.size && w5NoShadow.maxSize == w5NoShadow.position.size);
+        w5NoShadow.Close();
+        focusBase.Close();
     }
 
     void RecordPopupWindowOverloads()

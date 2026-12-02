@@ -28,6 +28,15 @@
 {"k":"editorWindow.dropDown5NoFocus.createGui","v":1}
 {"k":"editorWindow.dropDown5NoFocus.size","v":[130,70]}
 {"k":"editorWindow.dropDown5NoFocus.minMaxMatch","v":true}
+{"k":"editorWindow.dropDown5NoFocus.stoleFocus","v":false}
+{"k":"editorWindow.dropDown5Tooltip.err","v":"ok"}
+{"k":"editorWindow.dropDown5Tooltip.hasPanel","v":true}
+{"k":"editorWindow.dropDown5Tooltip.size","v":[130,70]}
+{"k":"editorWindow.dropDown5Tooltip.minMaxMatch","v":true}
+{"k":"editorWindow.dropDown5NoShadow.err","v":"ok"}
+{"k":"editorWindow.dropDown5NoShadow.hasPanel","v":true}
+{"k":"editorWindow.dropDown5NoShadow.size","v":[130,70]}
+{"k":"editorWindow.dropDown5NoShadow.minMaxMatch","v":true}
 {"k":"popup.show3.err","v":"ok"}
 {"k":"popup.show3.hasWindow","v":true}
 {"k":"popup.show3.size","v":[132,76]}
@@ -68,6 +77,9 @@
 {"k":"editor.drawHeader.finFieldWInCb","v":50}
 {"k":"editor.mismatch.null","v":"ok"}
 {"k":"editor.mismatch.memory","v":"ok"}
+{"k":"editor.mismatch.playerSettingsDrawsBox","v":false}
+{"k":"editor.mismatch.mismatchedAssetDrawsBox","v":true}
+{"k":"editor.mismatch.matchedAssetDrawsBox","v":false}
 {"k":"editor.notification.noBtnValid","v":true}
 {"k":"editor.notification.withBtnValid","v":true}
 {"k":"editor.foldout.nullStaysNull","v":true}
@@ -86,6 +98,8 @@
 {"k":"editorGui.helpIconButton.restoresEnabled","v":true}
 {"k":"editorGui.helpIconButton.so","v":true}
 {"k":"editorGui.helpIconButton.nullObj","v":false}
+{"k":"editorGui.helpIconButton.emptyArr","v":"IndexOutOfRangeException"}
+{"k":"editorGui.helpIconButton.nullArr","v":"NullReferenceException"}
 {"k":"editorGui.drawDelimiterLine.preservesColor","v":true}
 {"k":"editorGui.largeSplit.height","v":24}
 {"k":"editorGui.btnDrop.width","v":120}
