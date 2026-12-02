@@ -418,11 +418,10 @@ fn runs_no_subshader(lab: &ShaderLab) -> bool {
     !lab.subshaders.is_empty() && lab.subshaders.iter().all(|sub| sub.unsupported)
 }
 
-/// Built-in legacy and render-path `LightMode` values where excluding a pass in Unity 6000.0.71f1
-/// can reject the whole SubShader (`Vertex`, `VertexLM`, `VertexLMRGBM`, or missing `LightMode`)
-/// or drop sibling passes of the same path (`ForwardBase`, `ForwardAdd`, `PrepassBase`,
-/// `PrepassFinal`, `Deferred`, `ShadowCaster`, `MotionVectors`, `Meta`, `Always`).
-const BUILTIN_LIGHT_MODES: [&str; 12] = [
+/// Non-isolated `LightMode` values (built-in render-path tags plus `SRPDefaultUnlit` and
+/// `GrabPass`) where excluding a pass in Unity 6000.0.71f1 can reject the whole SubShader,
+/// drop sibling passes of the same path, or is not measured as an isolated SRP pass drop.
+const NON_ISOLATED_LIGHT_MODES: [&str; 14] = [
     "Always",
     "Vertex",
     "VertexLM",
@@ -435,9 +434,11 @@ const BUILTIN_LIGHT_MODES: [&str; 12] = [
     "MotionVectors",
     "Deferred",
     "Meta",
+    "SRPDefaultUnlit",
+    "GrabPass",
 ];
 
-/// Whether a renderer-excluded pass in a mixed SubShader carries an explicit custom/SRP
+/// Whether a renderer-excluded pass in a mixed SubShader declares its own explicit custom/SRP
 /// `LightMode` tag (for example `UniversalGBuffer`, `ProbeExtra`, `LM0`), so Unity 6000.0.71f1
 /// drops only that pass from the runtime SubShader while keeping all declared passes in
 /// serialized pass-index order (tests/projects/graphicsrest `mixed.*`/`mixedSub.*`,
@@ -450,8 +451,7 @@ fn dropped_pass_is_isolated_srp(pass: &PassInfo) -> bool {
         return false;
     }
     let Some(mode) = pass
-        .states
-        .tags
+        .own_tags
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
         .map(|(_, v)| v.as_str())
@@ -459,7 +459,7 @@ fn dropped_pass_is_isolated_srp(pass: &PassInfo) -> bool {
         return false;
     };
     !mode.is_empty()
-        && !BUILTIN_LIGHT_MODES
+        && !NON_ISOLATED_LIGHT_MODES
             .iter()
             .any(|builtin| mode.eq_ignore_ascii_case(builtin))
 }

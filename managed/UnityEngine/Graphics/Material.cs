@@ -1372,7 +1372,7 @@ namespace UnityEngine
             var info = Unbound.Runtime.ShaderPassInfo.Of(m_Shader);
             if (info != null)
                 return pass >= 0 && pass < info.Passes.Count ? info.Passes[pass].Name : "";
-            if (m_Shader?.ActivePassNames("Material.GetPassName") is { } declared)
+            if (m_Shader?.ActivePassNames("Material.GetPassName", allowRenderPipeline: true) is { } declared)
                 return pass >= 0 && pass < declared.Count ? declared[pass] : "";
             return "";
         }
@@ -1395,7 +1395,7 @@ namespace UnityEngine
                     if (string.Equals(info.Passes[i].Name, passName, StringComparison.OrdinalIgnoreCase)) return i;
                 return -1;
             }
-            if (m_Shader?.ActivePassNames("Material.FindPass") is { } declared)
+            if (m_Shader?.ActivePassNames("Material.FindPass", allowRenderPipeline: true) is { } declared)
             {
                 for (int i = 0; i < declared.Count; i++)
                     if (string.Equals(declared[i], passName, StringComparison.OrdinalIgnoreCase)) return i;
