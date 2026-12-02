@@ -726,8 +726,9 @@ namespace UnityEditor.Presets
         }
 
         /// <summary>The Preset Manager's default presets by type, as ProjectSettings/PresetManager.asset
-        /// lists them (serializedVersion 2 <c>m_DefaultPresets</c>; legacy v1 <c>m_DefaultList</c>
-        /// is unmeasured and reported loudly).</summary>
+        /// lists them: serializedVersion 2 <c>m_DefaultPresets</c> (<c>first</c>/<c>second</c>) or
+        /// legacy v1 <c>m_DefaultList</c> (<c>type</c>/<c>defaultPresets</c>, measured in
+        /// tests/projects/defaultpresets --profile legacy-v1).</summary>
         static List<(PresetType Type, List<DefaultPreset> Presets)> ManagerDefaults()
         {
             if (s_TestDefaults != null) return s_TestDefaults;
@@ -740,47 +741,53 @@ namespace UnityEditor.Presets
             var body = ytext.ToNode();
             if (body == null) return result;
             var resolver = new AssetReferences();
-            var entries = new List<YNode>();
-            foreach (var n in body.Get("m_DefaultPresets")?.Seq() ?? Array.Empty<YNode>()) entries.Add(n);
-            if (entries.Count == 0)
-            {
-                foreach (var _ in body.Get("m_DefaultList")?.Seq() ?? Array.Empty<YNode>())
-                {
-                    Stubs.NotImplemented("UnityEditor.Presets.PresetManager (v1 m_DefaultList)");
-                    return result;
-                }
-                s_CachedSettingsFile = file;
-                s_CachedSettingsBody = ytext;
-                s_CachedDefaults = result;
-                return result;
-            }
-            foreach (var entry in entries)
-            {
-                var presets = new List<DefaultPreset>();
-                foreach (var d in entry.Get("second")?.Seq() ?? Array.Empty<YNode>())
-                {
-                    var reference = d.Ref("m_Preset");
-                    var preset = reference.IsNull ? null : resolver.Resolve(reference, typeof(Preset)) as Preset;
-                    presets.Add(new DefaultPreset(d.Str("m_Filter"), preset, d.Int("m_Disabled") == 0));
-                }
-                result.Add((PresetType.Read(entry.Get("first"), resolver), presets));
-            }
+            ReadDefaultPresetEntries(body.Get("m_DefaultPresets"), "first", "second", resolver, result);
+            if (result.Count == 0)
+                ReadDefaultPresetEntries(body.Get("m_DefaultList"), "type", "defaultPresets", resolver, result);
             s_CachedSettingsFile = file;
             s_CachedSettingsBody = ytext;
             s_CachedDefaults = result;
             return result;
         }
 
+        internal const string UnrecognizedV1EntryNotice = "UnityEditor.Presets.PresetManager (unrecognized v1 m_DefaultList entry)";
+
+        static void ReadDefaultPresetEntries(
+            YNode listNode, string typeKey, string presetsKey, AssetReferences resolver,
+            List<(PresetType Type, List<DefaultPreset> Presets)> result)
+        {
+            if (listNode == null) return;
+            foreach (var entry in listNode.Seq())
+            {
+                var presetsNode = entry.Get(presetsKey);
+                if (presetsNode == null)
+                {
+                    if (presetsKey == "defaultPresets")
+                        Stubs.NotImplemented(UnrecognizedV1EntryNotice);
+                    continue;
+                }
+                var presets = new List<DefaultPreset>();
+                foreach (var d in presetsNode.Seq())
+                {
+                    var reference = d.Ref("m_Preset");
+                    var preset = reference.IsNull ? null : resolver.Resolve(reference, typeof(Preset)) as Preset;
+                    presets.Add(new DefaultPreset(d.Str("m_Filter"), preset, d.Int("m_Disabled") == 0));
+                }
+                result.Add((PresetType.Read(entry.Get(typeKey), resolver), presets));
+            }
+        }
+
         /// <summary>Whether ProjectSettings/PresetManager.asset holds any v2 <c>m_DefaultPresets</c>
-        /// entries on the measured release family (fast check for ObjectFactory and new imports).</summary>
+        /// or legacy v1 <c>m_DefaultList</c> entries on the measured release family (fast check for
+        /// ObjectFactory and new imports).</summary>
         internal static bool HasConfiguredDefaults()
         {
             if (!Compat.EditorTitlebarMeasured) return false;
             if (s_TestDefaults != null) return s_TestDefaults.Count > 0;
             var body = SettingsAssets.AtPath("ProjectSettings/PresetManager.asset")?.Body;
             if (body == null) return false;
-            var entries = body.Get("m_DefaultPresets");
-            return entries != null && (entries.Keys.Count > 0 || entries.Items.Count > 0);
+            return PresetManager.HasEntries(body.Get("m_DefaultPresets"))
+                || PresetManager.HasEntries(body.Get("m_DefaultList"));
         }
 
         /// <summary>Applies all matching enabled default presets from ProjectSettings/PresetManager.asset

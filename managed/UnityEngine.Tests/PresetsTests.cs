@@ -1313,6 +1313,109 @@ Preset:
         }
 
         [Fact]
+        public void LegacyV1PresetManagerDefaultListParsesFiltersDisabledAndCacheInvalidation()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            string tmpRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-preset-v1-" + Guid.NewGuid().ToString("N"));
+            string settingsDir = System.IO.Path.Combine(tmpRoot, "ProjectSettings");
+            System.IO.Directory.CreateDirectory(settingsDir);
+            string pmFile = System.IO.Path.Combine(settingsDir, "PresetManager.asset");
+            string prevProject = ProjectInfo.ProjectPath;
+            var go = new GameObject("V1Host");
+            try
+            {
+                ProjectInfo.ProjectPath = tmpRoot;
+                var transformType = new PresetType(go.transform);
+
+                // Empty m_DefaultList: [] -> HasConfiguredDefaults is false and no entries are returned.
+                System.IO.File.WriteAllText(pmFile,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n  m_DefaultList: []\n");
+                SettingsAssets.Reset();
+                Assert.False(Preset.HasConfiguredDefaults());
+                Assert.Empty(Preset.GetAllDefaultTypes());
+                Assert.Empty(Preset.GetDefaultPresetsForType(transformType));
+
+                // Legacy v1 m_DefaultList with omitted m_Filter/m_Disabled, explicit filter, and disabled entry.
+                System.IO.File.WriteAllText(pmFile,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n" +
+                    "  m_DefaultList:\n" +
+                    "  - type:\n" +
+                    "      m_NativeTypeID: 4\n" +
+                    "      m_ManagedTypePPtr: {fileID: 0}\n" +
+                    "      m_ManagedTypeFallback: \n" +
+                    "    defaultPresets:\n" +
+                    "    - m_Preset: {fileID: 0}\n" +
+                    "    - m_Preset: {fileID: 0}\n" +
+                    "      m_Filter: glob:\"Hero*\"\n" +
+                    "      m_Disabled: 0\n" +
+                    "    - m_Preset: {fileID: 0}\n" +
+                    "      m_Filter: \n" +
+                    "      m_Disabled: 1\n");
+                SettingsAssets.Reset();
+                Assert.True(Preset.HasConfiguredDefaults());
+                var types = Preset.GetAllDefaultTypes();
+                Assert.Single(types);
+                Assert.Equal(transformType, types[0]);
+                var defaults = Preset.GetDefaultPresetsForType(transformType);
+                Assert.Equal(3, defaults.Length);
+                Assert.Equal("", defaults[0].filter);
+                Assert.True(defaults[0].enabled);
+                Assert.Equal("glob:\"Hero*\"", defaults[1].filter);
+                Assert.True(defaults[1].enabled);
+                Assert.Equal("", defaults[2].filter);
+                Assert.False(defaults[2].enabled);
+
+                // Unmeasured release family must not claim configured defaults.
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                    Assert.False(Preset.HasConfiguredDefaults());
+
+                // Editing v1 m_DefaultList through SettingsAssets.Edit must invalidate the cache.
+                SettingsAssets.Edit("PresetManager", body =>
+                {
+                    body.Get("m_DefaultList").Items[0].Get("defaultPresets").Items[0].Set("m_Filter", YText.Scalar("EditedV1"));
+                });
+                var afterEdit = Preset.GetDefaultPresetsForType(transformType);
+                Assert.Equal("EditedV1", afterEdit[0].filter);
+
+                // When v2 m_DefaultPresets is non-empty alongside m_DefaultList, v2 takes precedence.
+                System.IO.File.WriteAllText(pmFile,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n  serializedVersion: 2\n" +
+                    "  m_DefaultPresets:\n" +
+                    "  - first:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    second:\n    - m_Preset: {fileID: 0}\n      m_Filter: FromV2\n      m_Disabled: 0\n" +
+                    "  m_DefaultList:\n" +
+                    "  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    defaultPresets:\n    - m_Preset: {fileID: 0}\n      m_Filter: FromV1\n");
+                SettingsAssets.Reset();
+                var precedence = Preset.GetDefaultPresetsForType(transformType);
+                Assert.Single(precedence);
+                Assert.Equal("FromV2", precedence[0].filter);
+
+                // Unrecognized v1 m_DefaultList entry without defaultPresets reports loudly via Stubs.NotImplemented.
+                System.IO.File.WriteAllText(pmFile,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1386491679 &1\nPresetManager:\n  m_ObjectHideFlags: 0\n" +
+                    "  m_DefaultList:\n" +
+                    "  - type:\n      m_NativeTypeID: 4\n      m_ManagedTypePPtr: {fileID: 0}\n      m_ManagedTypeFallback: \n" +
+                    "    preset: {fileID: 0}\n");
+                SettingsAssets.Reset();
+                Stubs.Forget(Preset.UnrecognizedV1EntryNotice);
+                using (var logs = new LogCapture())
+                {
+                    Assert.Empty(Preset.GetDefaultPresetsForType(transformType));
+                    Assert.Contains(logs.Lines, line => line.Contains("Unbound:") && line.Contains(Preset.UnrecognizedV1EntryNotice));
+                }
+            }
+            finally
+            {
+                Stubs.Forget(Preset.UnrecognizedV1EntryNotice);
+                Object.DestroyImmediate(go);
+                ProjectInfo.ProjectPath = prevProject;
+                SettingsAssets.Reset();
+                try { System.IO.Directory.Delete(tmpRoot, true); } catch { }
+            }
+        }
+
+        [Fact]
         public void UnmeasuredReleaseReportsLoudlyAcrossPresetApisWithoutThrowing()
         {
             var go = new GameObject("Unmeasured");
