@@ -9,6 +9,7 @@
     "managed/UnityEngine/Editor/LightmapEditorSettings.cs",
     "managed/UnityEngine/Editor/SceneFiles.cs",
     "managed/UnityEngine/Graphics/LightingSettings.cs",
+    "managed/UnityEngine/Graphics/Material.cs",
     "managed/UnityEngine/Graphics/ShaderDeclarations.cs",
     "managed/UnityEngine/Graphics/ShaderPasses.cs",
     "managed/UnityEngine/Graphics/Srp/SrpData.cs",
