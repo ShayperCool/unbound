@@ -128,8 +128,8 @@ namespace UnityEngine
                 // API, OverrideMaximumHeightError / OverrideMinMaxPatchHeights).
                 ClearLodOverrides();
                 m_Solid = Filled((resolution - 1) * (resolution - 1));
-                InvalidateHeightmapTexture();
-                InvalidateHolesTexture();
+                InvalidateHeightmapTexture(releaseStaging: true);
+                InvalidateHolesTexture(releaseStaging: true);
                 m_DirtyHeightmap.Clear();
                 m_DirtyHoles.Clear();
                 this.size = size;
@@ -256,7 +256,7 @@ namespace UnityEngine
                 throw new ArgumentException("X or Y base out of bounds. Setting up to " + (xBase + width) + "x" + (yBase + height) + " while map size is " + m_Resolution + "x" + m_Resolution);
             for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++)
-                    m_Heights[(yBase + y) * m_Resolution + xBase + x] = (ushort)Mathf.RoundToInt(Mathf.Clamp01(heights[y, x]) * MaxHeight);
+                    m_Heights[(yBase + y) * m_Resolution + xBase + x] = QuantizeHeight(heights[y, x]);
             InvalidateHeightmapTexture();
             bool synched = !delayLod;
             var region = new RectInt(xBase, yBase, width, height);
@@ -266,6 +266,18 @@ namespace UnityEngine
             if (delayLod && pendingPatches != null && heights.Length > 0)
                 pendingPatches.Touch(this, xBase, yBase, xBase + width - 1, yBase + height - 1);
             TerrainCallbacks.InvokeHeightmapChangedCallback(this, region, synched);
+        }
+
+        static ushort QuantizeHeight(float height)
+        {
+            if (Compat.TerrainTexturesMeasured)
+            {
+                // Unity 6000.0.71f1 rounds halfway samples up (0.75 * 32766 = 24574.5 -> 24575,
+                // measured in tests/projects/terraintextures delayLod.beforeSync / afterSync).
+                if (float.IsNaN(height)) return 0;
+                return (ushort)(int)(Mathf.Clamp01(height) * MaxHeight + 0.5f);
+            }
+            return (ushort)Mathf.RoundToInt(Mathf.Clamp01(height) * MaxHeight);
         }
 
         static void ValidateRegion(RectInt region, int resolution)
@@ -293,10 +305,14 @@ namespace UnityEngine
         {
             if (!Compat.TerrainCallbacksMeasured)
             {
+                if (m_HeightmapTexture != null)
+                    ReportUnsupported("DirtyHeightmapRegion (GPU-to-CPU sync from heightmapTexture)");
                 HeightsChanged();
                 return;
             }
             ValidateRegion(region, m_Resolution);
+            if (m_HeightmapTexture != null)
+                ReportUnsupported("DirtyHeightmapRegion (GPU-to-CPU sync from heightmapTexture)");
             bool synched = syncControl == TerrainHeightmapSyncControl.HeightAndLod;
             if (!synched) m_DirtyHeightmap.Add(region, m_Resolution);
             HeightsChanged(synched);
@@ -457,14 +473,22 @@ namespace UnityEngine
             return rt;
         }
 
-        void InvalidateHeightmapTexture()
+        void InvalidateHeightmapTexture(bool releaseStaging = false)
         {
             if (m_HeightmapTexture != null)
             {
                 DestroyImmediate(m_HeightmapTexture);
                 m_HeightmapTexture = null;
             }
+            if (releaseStaging && m_HeightmapUpload != null)
+            {
+                DestroyImmediate(m_HeightmapUpload);
+                m_HeightmapUpload = null;
+            }
         }
+
+        internal bool HasHeightmapStaging => m_HeightmapUpload != null;
+        internal bool HasHolesStaging => m_HolesUpload != null || m_HolesBytes != null;
 
         public void CopyActiveRenderTextureToHeightmap(RectInt sourceRect, Vector2Int dest, TerrainHeightmapSyncControl syncControl) => ReportUnsupported("CopyActiveRenderTextureToHeightmap");
 
@@ -537,7 +561,10 @@ namespace UnityEngine
             set => m_EnableHolesTextureCompression = value;
         }
 
-        internal bool IsHolesTextureCompressed() => m_EnableHolesTextureCompression;
+        /// <summary>Terrain holes textures are never compressed in the Editor (Unity 6000.0
+        /// Scripting API <c>TerrainData.enableHolesTextureCompression</c> and
+        /// <c>tests/projects/terraintextures</c>).</summary>
+        internal bool IsHolesTextureCompressed() => !Compat.TerrainTexturesMeasured && m_EnableHolesTextureCompression;
 
         /// <summary>Whether the cell at (x, y) of the holes map is solid.</summary>
         internal bool Solid(int x, int y)
@@ -608,9 +635,27 @@ namespace UnityEngine
                     ReportUnsupported("holesTexture");
                     return null;
                 }
-                if (m_HolesTexture == null) m_HolesTexture = MakeHolesTexture();
-                return m_HolesTexture;
+                return GetHolesTexture();
             }
+        }
+
+        [Unbound.ImplementedIn(Compat.TerrainTexturesFamily)]
+        internal RenderTexture GetHolesTexture()
+        {
+            ThrowIfDestroyed();
+            if (!Compat.TerrainTexturesMeasured)
+            {
+                ReportUnsupported("GetHolesTexture");
+                return null;
+            }
+            if (m_HolesTexture == null) m_HolesTexture = MakeHolesTexture();
+            return m_HolesTexture;
+        }
+
+        internal RenderTexture holesRenderTexture
+        {
+            [Unbound.ImplementedIn(Compat.TerrainTexturesFamily)]
+            get => GetHolesTexture();
         }
 
         RenderTexture MakeHolesTexture()
@@ -646,31 +691,29 @@ namespace UnityEngine
             return rt;
         }
 
-        void InvalidateHolesTexture()
+        void InvalidateHolesTexture(bool releaseStaging = false)
         {
             if (m_HolesTexture != null)
             {
                 DestroyImmediate(m_HolesTexture);
                 m_HolesTexture = null;
             }
+            if (releaseStaging)
+            {
+                if (m_HolesUpload != null)
+                {
+                    DestroyImmediate(m_HolesUpload);
+                    m_HolesUpload = null;
+                }
+                m_HolesBytes = null;
+            }
         }
 
         internal override void OnEngineDestroy()
         {
             base.OnEngineDestroy();
-            InvalidateHeightmapTexture();
-            InvalidateHolesTexture();
-            if (m_HeightmapUpload != null)
-            {
-                DestroyImmediate(m_HeightmapUpload);
-                m_HeightmapUpload = null;
-            }
-            if (m_HolesUpload != null)
-            {
-                DestroyImmediate(m_HolesUpload);
-                m_HolesUpload = null;
-            }
-            m_HolesBytes = null;
+            InvalidateHeightmapTexture(releaseStaging: true);
+            InvalidateHolesTexture(releaseStaging: true);
         }
 
         // ------------------------------------------------------------ splat maps
@@ -883,6 +926,8 @@ namespace UnityEngine
         {
             if (!Compat.TerrainCallbacksMeasured)
             {
+                if (textureName == HolesTextureName && m_HolesTexture != null)
+                    ReportUnsupported("DirtyTextureRegion (GPU-to-CPU sync from holesTexture)");
                 m_SplatVersion++;
                 return;
             }
@@ -898,6 +943,8 @@ namespace UnityEngine
             ValidateRegion(region, resolution);
             if (textureName == HolesTextureName)
             {
+                if (m_HolesTexture != null)
+                    ReportUnsupported("DirtyTextureRegion (GPU-to-CPU sync from holesTexture)");
                 m_DirtyHoles.Add(region, holesResolution);
                 if (!allowDelayedCPUSync)
                     SyncTexture(textureName);
@@ -1144,6 +1191,8 @@ namespace UnityEngine
                 Debug.LogWarning($"Unbound: TerrainData.{what} is not supported yet.");
         }
 
+        internal static void ResetReportedUnsupported() => s_Reported.Clear();
+
         // ------------------------------------------------------------ the asset
 
         internal void ReadSerialized(YNode body, IReferenceResolver resolver)
@@ -1170,8 +1219,8 @@ namespace UnityEngine
                     for (int k = 0; k < bytes.Length && k < m_Solid.Length; k++) m_Solid[k] = bytes[k] != 0;
                 }
                 m_EnableHolesTextureCompression = heightmap.Bool("m_EnableHolesTextureCompression", true);
-                InvalidateHeightmapTexture();
-                InvalidateHolesTexture();
+                InvalidateHeightmapTexture(releaseStaging: true);
+                InvalidateHolesTexture(releaseStaging: true);
             }
             var splat = body.Get("m_SplatDatabase");
             if (splat != null)
