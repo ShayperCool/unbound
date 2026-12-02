@@ -62,7 +62,7 @@ namespace UnityEditor
             for (int i = 0; i < result.Count; i++)
                 queue.Enqueue(result[i]);
 
-            var managedRefPath = new List<object>();
+            var visitedManagedRefs = new HashSet<object>(ReferenceEqualityComparer.Instance);
 
             void Enqueue(Object dep)
             {
@@ -76,7 +76,7 @@ namespace UnityEditor
             }
 
             while (queue.Count > 0)
-                CollectDirectDependencies(queue.Dequeue(), Enqueue, managedRefPath);
+                CollectDirectDependencies(queue.Dequeue(), Enqueue, visitedManagedRefs);
 
             return result.ToArray();
         }
@@ -127,7 +127,7 @@ namespace UnityEditor
             }
         }
 
-        static void CollectDirectDependencies(Object obj, Action<Object> enqueue, List<object> managedRefPath)
+        static void CollectDirectDependencies(Object obj, Action<Object> enqueue, HashSet<object> visitedManagedRefs)
         {
             if (obj is GameObject go)
             {
@@ -162,7 +162,7 @@ namespace UnityEditor
             if (obj is MonoBehaviour || obj is ScriptableObject)
             {
                 enqueue(MonoScript.FromType(obj.GetType()));
-                WalkObjectFields(obj, obj.GetType(), false, enqueue, managedRefPath, 0);
+                WalkObjectFields(obj, obj.GetType(), false, enqueue, visitedManagedRefs, 0);
                 return;
             }
 
@@ -183,7 +183,7 @@ namespace UnityEditor
                 string fallback = shader.m_Fallback;
                 if (!shader.m_FallbackParsed
                     && string.IsNullOrEmpty(fallback)
-                    && ShaderPassInfo.Of(shader) is { Found: true } passInfo
+                    && ShaderPassInfo.OfName(shader.SourceName) is { Found: true } passInfo
                     && string.Equals(passInfo.DrawnShader, shader.SourceName, StringComparison.Ordinal))
                 {
                     fallback = passInfo.Fallback;
@@ -281,9 +281,11 @@ namespace UnityEditor
 
             if (obj is Animation legacyAnimation)
             {
-                enqueue(legacyAnimation.clip);
-                foreach (AnimationState state in legacyAnimation)
-                    if (state != null) enqueue(state.clip);
+                enqueue(legacyAnimation.m_Animation);
+                var clips = legacyAnimation.m_Animations;
+                if (clips != null)
+                    for (int i = 0; i < clips.Count; i++)
+                        enqueue(clips[i]);
                 return;
             }
 
@@ -360,7 +362,7 @@ namespace UnityEditor
         }
 
         static void WalkObjectFields(object container, Type declaredType, bool guiStatePayload,
-            Action<Object> enqueue, List<object> managedRefPath, int nesting)
+            Action<Object> enqueue, HashSet<object> visitedManagedRefs, int nesting)
         {
             if (container == null || nesting >= MaxCollectNesting) return;
             foreach (var member in SerializationRules.Members(declaredType, guiStatePayload))
@@ -369,12 +371,12 @@ namespace UnityEditor
                 try { value = member.Field.GetValue(container); }
                 catch (Exception) { continue; }
                 WalkSerializedValue(value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape,
-                    enqueue, managedRefPath, nesting);
+                    enqueue, visitedManagedRefs, nesting);
             }
         }
 
         static void WalkSerializedValue(object value, Type declaredType, Shape shape, Type elementType, Shape elementShape,
-            Action<Object> enqueue, List<object> managedRefPath, int nesting)
+            Action<Object> enqueue, HashSet<object> visitedManagedRefs, int nesting)
         {
             if (value == null) return;
             switch (shape)
@@ -384,7 +386,7 @@ namespace UnityEditor
                     break;
                 case Shape.Composite:
                 case Shape.GuiStyleState:
-                    WalkObjectFields(value, declaredType, shape == Shape.GuiStyleState, enqueue, managedRefPath, nesting + 1);
+                    WalkObjectFields(value, declaredType, shape == Shape.GuiStyleState, enqueue, visitedManagedRefs, nesting + 1);
                     break;
                 case Shape.Array:
                 case Shape.List:
@@ -397,26 +399,15 @@ namespace UnityEditor
                             var elem = items[i];
                             if (elem == null) continue;
                             WalkSerializedValue(elem, elementType, elementShape, null, Shape.Unsupported,
-                                enqueue, managedRefPath, nesting);
+                                enqueue, visitedManagedRefs, nesting);
                         }
                     }
                     break;
                 case Shape.ManagedReference:
-                    if (nesting < MaxCollectNesting && !ContainsRef(managedRefPath, value))
-                    {
-                        managedRefPath.Add(value);
-                        try { WalkObjectFields(value, value.GetType(), false, enqueue, managedRefPath, nesting + 1); }
-                        finally { managedRefPath.RemoveAt(managedRefPath.Count - 1); }
-                    }
+                    if (visitedManagedRefs.Add(value))
+                        WalkObjectFields(value, value.GetType(), false, enqueue, visitedManagedRefs, 0);
                     break;
             }
-        }
-
-        static bool ContainsRef(List<object> path, object value)
-        {
-            for (int i = 0; i < path.Count; i++)
-                if (ReferenceEquals(path[i], value)) return true;
-            return false;
         }
     }
 }

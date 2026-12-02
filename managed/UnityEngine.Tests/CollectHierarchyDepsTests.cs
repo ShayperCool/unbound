@@ -109,6 +109,19 @@ namespace UnityEngine.Tests
             public List<DeepNode> roots;
         }
 
+        [Serializable]
+        sealed class ManagedDagNode
+        {
+            [SerializeReference] public ManagedDagNode left;
+            [SerializeReference] public ManagedDagNode right;
+            public Texture2D leaf;
+        }
+
+        sealed class ManagedDagData : ScriptableObject
+        {
+            [SerializeReference] public ManagedDagNode root;
+        }
+
         static string InvokeObsoleteMetaDataPath(string path)
         {
             var m = typeof(AssetDatabase).GetMethod("GetTextMetaDataPathFromAssetPath",
@@ -384,6 +397,56 @@ namespace UnityEngine.Tests
             chain.roots = new List<DeepNode> { n1 };
             var chainDeps = EditorUtility.CollectDependencies(new Object[] { chain });
             Assert.Contains(deepTex, chainDeps);
+
+            // Built-in / unparsed shader fallback lookup bypasses Shader.maximumLOD (queries SourceName, not DrawnName).
+            var unparsedFb = Track(Shader.Create("TestCollect/LodFb", 2000), persistent: true);
+            Shader.Register(unparsedFb);
+            m_RegisteredShaders.Add(unparsedFb);
+            var unparsedShader = Track(Shader.Create("TestCollect/LodSrc", 2000), persistent: true);
+            unparsedShader.maximumLOD = 100;
+            ShaderPassInfo.ResetForTests();
+            try
+            {
+                var queried = new List<string>();
+                ShaderPassInfo.s_CallForTests = name =>
+                {
+                    queried.Add(name);
+                    if (name == "TestCollect/LodSrc")
+                        return "{\"shader\":\"TestCollect/LodSrc\",\"found\":true,\"known\":true,\"tags\":{},\"passes\":[],\"fallback\":\"TestCollect/LodFb\"}";
+                    return "{\"shader\":\"TestCollect/LodFb\",\"found\":true,\"known\":true,\"tags\":{},\"passes\":[]}";
+                };
+                var lodDeps = EditorUtility.CollectDependencies(new Object[] { unparsedShader });
+                Assert.Contains("TestCollect/LodSrc", queried);
+                Assert.DoesNotContain(queried, q => q.Contains("|lod=", StringComparison.Ordinal));
+                Assert.Contains(unparsedFb, lodDeps);
+            }
+            finally
+            {
+                ShaderPassInfo.ResetForTests();
+            }
+
+            // Animation reads m_Animation/m_Animations directly without BuildStates() side effects or name-collision drops.
+            var animGo = Track(new GameObject("AnimHost"));
+            var anim = animGo.AddComponent<Animation>();
+            var clipA = Track(new AnimationClip { name = "Idle" }, persistent: true);
+            var clipB = Track(new AnimationClip { name = "Idle" }, persistent: true);
+            anim.m_Animation = clipA;
+            anim.m_Animations.Add(clipA);
+            anim.m_Animations.Add(clipB);
+            var animDeps = EditorUtility.CollectDependencies(new Object[] { animGo });
+            Assert.Contains(clipA, animDeps);
+            Assert.Contains(clipB, animDeps);
+
+            // Deep (12-node) SerializeReference chain and 20-level diamond DAG both walk linearly without 10-level truncation.
+            var dagTex = Track(new Texture2D(2, 2) { name = "DagLeaf" }, persistent: true);
+            var tail = new ManagedDagNode { leaf = dagTex };
+            var cur = tail;
+            for (int i = 0; i < 20; i++)
+                cur = new ManagedDagNode { left = cur, right = cur };
+            var dagData = Track(ScriptableObject.CreateInstance<ManagedDagData>(), persistent: true);
+            dagData.root = cur;
+            var dagDeps = EditorUtility.CollectDependencies(new Object[] { dagData });
+            Assert.Contains(dagTex, dagDeps);
         }
 
         [Fact]
@@ -435,7 +498,7 @@ namespace UnityEngine.Tests
             Assert.Empty(AssetDatabase.FindAssetGUIDs("t:Material", new[] { "Assets/Deps/Mat.mat" }));
             Assert.Empty(m_Logs.Lines);
 
-            // Only exact "Packages" is expanded; "Packages/" and "packages" warn as missing folders.
+            // Only exact "Packages" is expanded (and only once); "Packages/", "packages", and a second "Packages" warn.
             m_Logs.Lines.Clear();
             Assert.Empty(AssetDatabase.FindAssetGUIDs("t:Material", new[] { "Packages/", "packages" }));
             Assert.Equal(new[]
@@ -443,6 +506,14 @@ namespace UnityEngine.Tests
                 "Warning: AssetDatabase.FindAssets: Folder not found: 'Packages'",
                 "Warning: AssetDatabase.FindAssets: Folder not found: 'packages'",
             }, m_Logs.Lines);
+
+            m_Logs.Lines.Clear();
+            var dupPkg = AssetDatabase.FindAssetGUIDs("t:Material", new[] { "Packages", "Packages" });
+            Assert.Equal(new[] { new GUID("10000000000000000000000000000005") }, dupPkg);
+            Assert.Equal(new[] { "Warning: AssetDatabase.FindAssets: Folder not found: 'Packages'" }, m_Logs.Lines);
+
+            // Null element inside searchInFolders throws NullReferenceException (matching Unity 6000.0).
+            Assert.Throws<NullReferenceException>(() => AssetDatabase.FindAssetGUIDs("t:Material", new string[] { null }));
 
             // Mixed missing + valid folder still returns matches from the valid folder.
             m_Logs.Lines.Clear();
