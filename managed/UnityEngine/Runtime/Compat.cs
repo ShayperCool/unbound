@@ -1650,6 +1650,15 @@ namespace Unbound.Runtime
         /// <c>Stubs.NotImplemented</c> on the new members and retain prior unmeasured defaults.</summary>
         internal static bool EditorUtilsProgramMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>UnityEditor.AssetsMenuUtility</c>, <c>TransformUtils</c>, remaining
+        /// <c>Tools</c>/<c>Selection.DoAllGOsHaveConstrainProportionsEnabled</c>, pure
+        /// <c>Editor</c>/<c>EditorGUIUtility</c>/<c>InternalEditorUtility</c>/<c>EditorUtility</c>
+        /// helpers measured on Unity 6000.0.71f1 (<c>tests/projects/editortoolsutils</c>).
+        /// Other release families report <c>Stubs.NotImplemented</c> on the new members and retain
+        /// prior unmeasured defaults.</summary>
+        internal const string EditorToolsUtilsFamily = "6000.0";
+        internal static bool EditorToolsUtilsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

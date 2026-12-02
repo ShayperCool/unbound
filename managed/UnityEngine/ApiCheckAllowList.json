@@ -94,8 +94,8 @@
     "Release": "6000.0.71f1",
     "Category": "interfaces",
     "Type": "UnityEditor.Editor",
-    "Message": "type interfaces is , Unity's is UnityEditor.IPreviewable,UnityEditor.IToolModeOwner",
-    "Reason": "Q410-Editor-interfaces: UnityEditor.Editor needs preview lifecycle and tool-mode owner state. Selected interface members must use that state and receive divergent-state controls rather than empty implementations."
+    "Message": "type interfaces is UnityEditor.IToolModeOwner, Unity's is UnityEditor.IPreviewable,UnityEditor.IToolModeOwner",
+    "Reason": "Q410-Editor-interfaces: UnityEditor.Editor implements IToolModeOwner (tests/projects/editortoolsutils ed.tmo.*); IPreviewable remains queued until preview lifecycle state is wired with divergent-state controls."
   },
   {
     "Release": "6000.0.71f1",
@@ -600,6 +600,13 @@
     "Type": "UnityEditor.CustomEditor",
     "Message": "UnityEngine/Editor/CustomEditorAttributes.cs Initialize: type.GetCustomAttribute<CustomEditor>(false): inherit is False, reference AttributeUsage is True",
     "Reason": "Q410-measured-lookup-policies: CustomEditor registration uses the editor class declaration; editorForChildClasses separately controls target inheritance. Native base, no-children and children controls and the unmarked editor subclass are recorded in tests/projects/attributeinheritance."
+  },
+  {
+    "Release": "6000.0.71f1",
+    "Category": "lookup",
+    "Type": "UnityEditor.CanEditMultipleObjects",
+    "Message": "UnityEngine/Editor/Editors.cs canEditMultipleObjects: Attribute.IsDefined(GetType(), typeof(CanEditMultipleObjects), false): inherit is False, reference AttributeUsage is True",
+    "Reason": "Q818-measured-lookup-policies: Unity 6000.0 Editor.canEditMultipleObjects passes inherit: false to Attribute.IsDefined so subclasses must declare [CanEditMultipleObjects] explicitly rather than inheriting it from a base Editor (measured in tests/projects/editortoolsutils ed.canMulti.*)."
   },
   {
     "Release": "6000.0.71f1",

@@ -284,6 +284,8 @@ namespace UnityEditor
             UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
             UnityEditor.EditorTools.EditorToolManager.ClearDomainState(oldContext);
             UnityEditor.EditorTools.EditorToolUtility.ClearDomainCaches();
+            Tools.ClearDomainState();
+            UnityEditorInternal.InternalEditorUtility.ClearDomainState();
             L10n.ClearDomainCaches();
             ObjectRegistry.UnregisterDomainObjects(oldContext);
 

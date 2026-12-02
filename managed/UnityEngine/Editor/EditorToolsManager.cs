@@ -1664,6 +1664,7 @@ namespace UnityEditor.EditorTools
 
                     ToolManager.ActiveToolDidChange();
                     s_ActiveToolChanged?.Invoke(previous, instance.m_ActiveTool);
+                    Tools.NotifyToolChanged(previous, instance.m_ActiveTool);
 
                     Tools.SyncToolEnum();
                     Tools.InvalidateHandlePosition();

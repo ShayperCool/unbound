@@ -15,20 +15,39 @@ namespace UnityEditor
         DebugInternal = 2,
     }
 
+    internal partial interface IToolModeOwner
+    {
+        int GetInstanceID();
+        Bounds GetWorldBoundsOfTargets();
+        bool ModeSurvivesSelectionChange(int toolMode);
+        bool areToolModesAvailable { get; }
+    }
+
     /// <summary>
     /// An inspector of objects: the [CustomEditor] class for their type (else the Editor's own for
     /// built-in types, a generic one for others), its targets and its SerializedObject, OnEnable when
     /// made and OnDisable when destroyed. Unbound shows no inspectors: OnInspectorGUI draws only in an
     /// OnGUI (outside one it throws, as the Editor's does).
     /// </summary>
-    [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class Editor : ScriptableObject
+    [global::UnityEngine.@ExcludeFromObjectFactoryAttribute] public partial class Editor : ScriptableObject, IToolModeOwner
     {
+        internal static float kLineHeight = 18f;
+        internal delegate void OnEditorGUIDelegate(Editor editor, Rect drawRect);
+        internal static OnEditorGUIDelegate OnPostIconGUI;
+
+        internal partial class SerializedObjectNotCreatableException : Exception
+        {
+            public SerializedObjectNotCreatableException(string msg) : base(msg) { }
+        }
+
         internal Object[] m_Targets;
         internal Object m_Context;
         internal SerializedObject m_SerializedObject;
         internal bool hideInspector;
         InspectorMode m_InspectorMode;
         bool m_FirstInspectedEditor;
+        int m_IsDirty = 1;
+        IPropertyView m_PropertyViewer;
 
         internal InspectorMode inspectorMode
         {
@@ -241,6 +260,349 @@ namespace UnityEditor
 
         [Unbound.EditorFaithful("Unity's base implementation")]
         public virtual bool RequiresConstantRepaint() => false;
+
+        internal IPropertyView propertyViewer
+        {
+            [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+            get
+            {
+                if (!Compat.EditorToolsUtilsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.propertyViewer");
+                    return default;
+                }
+                return m_PropertyViewer;
+            }
+            [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+            set
+            {
+                if (!Compat.EditorToolsUtilsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.propertyViewer");
+                    return;
+                }
+                m_PropertyViewer = value;
+            }
+        }
+
+        internal bool canEditMultipleObjects
+        {
+            [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+            get
+            {
+                if (!Compat.EditorToolsUtilsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.canEditMultipleObjects");
+                    return default;
+                }
+                return Attribute.IsDefined(GetType(), typeof(CanEditMultipleObjects), false);
+            }
+        }
+
+        internal bool isInspectorDirty
+        {
+            [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+            get
+            {
+                if (!Compat.EditorToolsUtilsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.isInspectorDirty");
+                    return default;
+                }
+                return m_IsDirty != 0;
+            }
+            [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+            set
+            {
+                if (!Compat.EditorToolsUtilsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.isInspectorDirty");
+                    return;
+                }
+                m_IsDirty = value ? 1 : 0;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal virtual bool HasLargeHeader()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.HasLargeHeader");
+                return default;
+            }
+            return AssetDatabase.IsMainAsset(target) || AssetDatabase.IsSubAsset(target);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        protected virtual bool ShouldHideOpenButton()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.ShouldHideOpenButton");
+                return default;
+            }
+            return false;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal virtual bool CanOpenMultipleObjects()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.CanOpenMultipleObjects");
+                return default;
+            }
+            return true;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal virtual bool ShouldTryToMakeEditableOnOpen()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.ShouldTryToMakeEditableOnOpen");
+                return default;
+            }
+            return true;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal void InternalSetHidden(bool hidden)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.InternalSetHidden");
+                return;
+            }
+            hideInspector = hidden;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal void InternalSetContextObject(Object context)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.InternalSetContextObject");
+                return;
+            }
+            m_Context = context;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal void CleanupPropertyEditor()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.CleanupPropertyEditor");
+                return;
+            }
+            if (m_SerializedObject != null)
+            {
+                m_SerializedObject.Dispose();
+                m_SerializedObject = null;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal virtual void OnForceReloadInspector()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.OnForceReloadInspector");
+                return;
+            }
+            if (m_SerializedObject != null)
+            {
+                m_SerializedObject.SetIsDifferentCacheDirty();
+                InternalSetTargets(m_SerializedObject.targetObjects);
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal virtual bool GetOptimizedGUIBlock(bool isDirty, bool isVisible, out float height)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                height = default;
+                Stubs.NotImplemented("UnityEditor.Editor.GetOptimizedGUIBlock");
+                return default;
+            }
+            height = -1f;
+            return false;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal virtual bool OnOptimizedInspectorGUI(Rect contentRect)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.OnOptimizedInspectorGUI");
+                return default;
+            }
+            Debug.LogError("Not supported");
+            return false;
+        }
+
+        static Bounds CalculateGameObjectBounds(GameObject go)
+        {
+            if (go == null) return new Bounds();
+            var renderers = go.GetComponentsInChildren<Renderer>();
+            if (renderers.Length > 0)
+            {
+                Bounds b = renderers[0].bounds;
+                for (int i = 1; i < renderers.Length; i++) b.Encapsulate(renderers[i].bounds);
+                return b;
+            }
+            return new Bounds();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal virtual Bounds GetWorldBoundsOfTarget(Object targetObject)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.GetWorldBoundsOfTarget");
+                return default;
+            }
+            return targetObject is Component c ? CalculateGameObjectBounds(c.gameObject) : new Bounds();
+        }
+
+        bool IToolModeOwner.areToolModesAvailable
+        {
+            [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+            get
+            {
+                if (!Compat.EditorToolsUtilsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Editor.areToolModesAvailable");
+                    return default;
+                }
+                return !EditorUtility.IsPersistent(target);
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        Bounds IToolModeOwner.GetWorldBoundsOfTargets()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.GetWorldBoundsOfTargets");
+                return default;
+            }
+            var result = new Bounds();
+            bool initialized = false;
+            var list = targets;
+            if (list != null)
+            {
+                for (int i = 0; i < list.Length; i++)
+                {
+                    var t = list[i];
+                    if (t == null) continue;
+                    Bounds targetBounds = GetWorldBoundsOfTarget(t);
+                    if (!initialized)
+                    {
+                        result = targetBounds;
+                        initialized = true;
+                    }
+                    else
+                    {
+                        result.Encapsulate(targetBounds);
+                    }
+                }
+            }
+            return result;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        bool IToolModeOwner.ModeSurvivesSelectionChange(int toolMode)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.ModeSurvivesSelectionChange");
+                return default;
+            }
+            return false;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        int IToolModeOwner.GetInstanceID()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.GetInstanceID");
+                return default;
+            }
+            return GetInstanceID();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal static bool IsAppropriateFileOpenForEdit(Object assetObject)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.IsAppropriateFileOpenForEdit");
+                return default;
+            }
+            if ((object)assetObject == null)
+                return false;
+            int instanceID = assetObject.GetInstanceID();
+            if (instanceID == 0)
+                return false;
+            StatusQueryOptions opts = EditorUserSettings.allowAsyncStatusUpdate
+                ? StatusQueryOptions.UseCachedAsync
+                : StatusQueryOptions.UseCachedIfPossible;
+            if (AssetDatabase.IsNativeAsset(assetObject))
+            {
+                string assetPath = AssetDatabase.GetAssetPath(instanceID);
+                if (!AssetDatabase.IsOpenForEdit(assetPath, opts))
+                    return false;
+            }
+            else if (AssetDatabase.IsForeignAsset(assetObject))
+            {
+                if (!AssetDatabase.IsMetaFileOpenForEdit(assetObject, opts))
+                    return false;
+            }
+            return true;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal virtual bool IsEnabled()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.IsEnabled");
+                return default;
+            }
+            var list = targets;
+            if (list == null) return true;
+            for (int i = 0; i < list.Length; i++)
+            {
+                var t = list[i];
+                if (t == null) return false;
+                if ((t.hideFlags & HideFlags.NotEditable) != 0) return false;
+                if (EditorUtility.IsPersistent(t) && !IsAppropriateFileOpenForEdit(t)) return false;
+            }
+            return true;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal bool IsOpenForEdit()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Editor.IsOpenForEdit");
+                return default;
+            }
+            var list = targets;
+            if (list == null) return true;
+            for (int i = 0; i < list.Length; i++)
+            {
+                var t = list[i];
+                if (EditorUtility.IsPersistent(t) && !IsAppropriateFileOpenForEdit(t)) return false;
+            }
+            return true;
+        }
     }
 
     /// <summary>Which editor inspects a type: a [CustomEditor] class for it (or for a base class with
