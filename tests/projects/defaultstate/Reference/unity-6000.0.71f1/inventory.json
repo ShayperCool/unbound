@@ -4363,6 +4363,18 @@
       "type": "UnityEngine.ArticulationBody"
     },
     {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.ArticulationDrive"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.PhysicsModule",
+      "status": "candidate",
+      "type": "UnityEngine.ArticulationReducedSpace"
+    },
+    {
       "category": "class",
       "module": "UnityEngine.CoreModule",
       "status": "candidate",

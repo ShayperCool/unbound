@@ -18229,4 +18229,16 @@
 {"key":"UnityEditor.EditorGUIUtility+IconSizeScope/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.EditorGUIUtility+PropertyCallbackScope/@factory","status":"excluded","value":"no-public-parameterless-constructor"}
 {"key":"UnityEditor.PostProcessAttribute/@factory","status":"excluded","value":"abstract"}
+{"key":"UnityEngine.ArticulationDrive/@factory","status":"value","value":"struct"}
+{"key":"UnityEngine.ArticulationDrive/Field/UnityEngine.ArticulationDrive/damping","status":"value","value":"0"}
+{"key":"UnityEngine.ArticulationDrive/Field/UnityEngine.ArticulationDrive/driveType","status":"value","value":"enum:0"}
+{"key":"UnityEngine.ArticulationDrive/Field/UnityEngine.ArticulationDrive/forceLimit","status":"value","value":"0"}
+{"key":"UnityEngine.ArticulationDrive/Field/UnityEngine.ArticulationDrive/lowerLimit","status":"value","value":"0"}
+{"key":"UnityEngine.ArticulationDrive/Field/UnityEngine.ArticulationDrive/stiffness","status":"value","value":"0"}
+{"key":"UnityEngine.ArticulationDrive/Field/UnityEngine.ArticulationDrive/target","status":"value","value":"0"}
+{"key":"UnityEngine.ArticulationDrive/Field/UnityEngine.ArticulationDrive/targetVelocity","status":"value","value":"0"}
+{"key":"UnityEngine.ArticulationDrive/Field/UnityEngine.ArticulationDrive/upperLimit","status":"value","value":"0"}
+{"key":"UnityEngine.ArticulationReducedSpace/@factory","status":"value","value":"struct"}
+{"key":"UnityEngine.ArticulationReducedSpace/Field/UnityEngine.ArticulationReducedSpace/dofCount","status":"value","value":"0"}
+{"key":"UnityEngine.ArticulationReducedSpace/Property/UnityEngine.ArticulationReducedSpace/Item(System.Int32)","status":"not-readable","value":"indexer-requires-arguments"}
 {"key":"complete","status":"value","value":"1"}
