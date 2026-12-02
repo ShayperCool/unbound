@@ -113,12 +113,18 @@ impl AudioSettings {
             },
             preload_audio_data: boolean(v, "preloadAudioData").unwrap_or(preload_default),
         };
-        // Keyed by `BuildTargetGroup` number.
+        // Keyed by platform name in Unity 6000.0 (e.g. `Android`, `Standalone`, `iPhone`), or by
+        // `BuildTargetGroup` number in older `.meta` files.
         let group = build_target_group(build_target);
+        let canonical = if build_target == "iOS" { "iPhone" } else { build_target };
         let platform = imp
             .get("platformSettingOverrides")
             .and_then(Value::as_map)
-            .and_then(|m| group.and_then(|g| m.get(g)).or_else(|| m.get(build_target)));
+            .and_then(|m| {
+                m.get(canonical)
+                    .or_else(|| group.and_then(|g| m.get(g)))
+                    .or_else(|| m.get(build_target))
+            });
         let default = imp.get("defaultSettings").unwrap_or(&Value::Null);
         Self {
             force_to_mono: boolean(imp, "forceToMono").unwrap_or(false),
@@ -623,6 +629,25 @@ AudioImporter:
         assert_eq!(android.sample.load_type, LoadType::Streaming);
         assert_eq!(android.sample.sample_rate_override, 22050);
         assert_eq!(android.sample.quality, 0.5);
+    }
+
+    #[test]
+    fn reads_string_keyed_platform_overrides_including_ios_alias() {
+        let meta = unbound_yaml::parse_value(
+            "AudioImporter:\n  serializedVersion: 8\n  defaultSettings:\n    loadType: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n  platformSettingOverrides:\n    Android:\n      serializedVersion: 2\n      loadType: 2\n      sampleRateSetting: 2\n      sampleRateOverride: 22050\n      compressionFormat: 2\n      quality: 0.5\n      conversionMode: 1\n      preloadAudioData: 1\n    iPhone:\n      serializedVersion: 2\n      loadType: 1\n      sampleRateSetting: 1\n      sampleRateOverride: 48000\n      compressionFormat: 1\n      quality: 0.75\n      conversionMode: 0\n      preloadAudioData: 0\n",
+        )
+        .unwrap();
+        let android = AudioSettings::read(&meta, "Android");
+        assert_eq!(android.sample.load_type, LoadType::Streaming);
+        assert_eq!(android.sample.sample_rate_override, 22050);
+        assert_eq!(android.sample.compression_format, 2);
+        assert!(android.sample.preload_audio_data);
+        let ios = AudioSettings::read(&meta, "iOS");
+        assert_eq!(ios.sample.load_type, LoadType::CompressedInMemory);
+        assert_eq!(ios.sample.sample_rate_override, 48000);
+        let iphone = AudioSettings::read(&meta, "iPhone");
+        assert_eq!(iphone.sample.load_type, LoadType::CompressedInMemory);
+        assert_eq!(iphone.sample.sample_rate_override, 48000);
     }
 
     fn wav(channels: u16, rate: u32, samples: &[i16]) -> Vec<u8> {

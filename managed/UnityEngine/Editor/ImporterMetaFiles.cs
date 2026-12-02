@@ -174,6 +174,8 @@ namespace Unbound.Runtime
             var fileSection = section.Clone();
             bool oldest = type == "TextureImporter" && layout != null && layout.ConvertsOldest(section);
             if (type == "TextureImporter") MatchPlatforms(section, settings);
+            else if (type == "AudioImporter") MatchAudioPlatformOverrides(section, settings);
+            else if (type == "ModelImporter") MatchModelDynamicFields(section, settings);
             Patch(section, settings, "", unwritten);
             SetCommonScalars(section, common);
             // A common setting the file lacks is not patched in: said, unless the section is laid
@@ -311,6 +313,120 @@ namespace Unbound.Runtime
             list.Flow = items.Count == 0;
         }
 
+        /// <summary>Syncs <c>AudioImporter.platformSettingOverrides</c> from <paramref name="settings"/>
+        /// into <paramref name="section"/> in sorted platform-name order (empty map writes <c>{}</c>;
+        /// matches Unity 6000.0.71f1, tests/projects/modelaudioimporters).</summary>
+        static void MatchAudioPlatformOverrides(YText section, YNode settings)
+        {
+            if (settings?.Get("platformSettingOverrides") is not { Kind: YKind.Map } wanted
+                || section.Get("platformSettingOverrides") is not { Kind: YKind.Map } existing)
+                return;
+            if (SameAudioOverrides(existing, wanted)) return;
+            if (wanted.Keys.Length == 0)
+            {
+                section.Set("platformSettingOverrides", YText.Map(flow: true));
+                return;
+            }
+            var order = new int[wanted.Keys.Length];
+            for (int i = 0; i < order.Length; i++) order[i] = i;
+            Array.Sort(order, (a, b) => StringComparer.Ordinal.Compare(wanted.Keys[a], wanted.Keys[b]));
+            var map = YText.Map(flow: false);
+            for (int i = 0; i < order.Length; i++)
+            {
+                int idx = order[i];
+                map.Add(wanted.Keys[idx], FromNode(wanted.Values[idx]));
+            }
+            section.Set("platformSettingOverrides", map);
+        }
+
+        static bool SameAudioOverrides(YText existing, YNode wanted)
+        {
+            if (existing.Keys.Count != wanted.Keys.Length) return false;
+            if (existing.Keys.Count == 0) return true;
+            for (int i = 0; i < existing.Keys.Count; i++)
+            {
+                var key = existing.Keys[i];
+                var wantedVal = wanted.Get(key);
+                if (wantedVal == null || existing.Values[i].Kind != wantedVal.Kind) return false;
+                if (wantedVal.Kind == YKind.Map)
+                {
+                    var exMap = existing.Values[i];
+                    if (exMap.Keys.Count != wantedVal.Keys.Length) return false;
+                    for (int j = 0; j < wantedVal.Keys.Length; j++)
+                    {
+                        var child = exMap.Get(wantedVal.Keys[j]);
+                        if (child == null || child.Kind != YKind.Scalar || child.Text != wantedVal.Values[j].Scalar)
+                            return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Syncs <c>ModelImporter</c> dynamic string sequences
+        /// (<c>animations.extraExposedTransformPaths</c>, <c>animations.extraUserProperties</c>) and
+        /// <c>lastHumanDescriptionAvatarSource</c> flow object reference from <paramref name="settings"/>
+        /// into <paramref name="section"/> (matches Unity 6000.0.71f1, tests/projects/modelaudioimporters).</summary>
+        static void MatchModelDynamicFields(YText section, YNode settings)
+        {
+            if (settings == null) return;
+            if (section.Get("animations") is { Kind: YKind.Map } secAnim
+                && settings.Get("animations") is { Kind: YKind.Map } setAnim)
+            {
+                MatchScalarSequence(secAnim, setAnim, "extraExposedTransformPaths");
+                MatchScalarSequence(secAnim, setAnim, "extraUserProperties");
+            }
+            if (settings.Get("lastHumanDescriptionAvatarSource") is { Kind: YKind.Map } wantedRef
+                && section.Get("lastHumanDescriptionAvatarSource") is { Kind: YKind.Map } existingRef
+                && !SameRefMap(existingRef, wantedRef))
+            {
+                var refMap = YText.Map(flow: true);
+                var parts = new string[wantedRef.Keys.Length];
+                for (int i = 0; i < wantedRef.Keys.Length; i++)
+                {
+                    var val = Plain(wantedRef.Values[i].Scalar ?? "");
+                    refMap.Add(wantedRef.Keys[i], YText.Scalar(val));
+                    parts[i] = wantedRef.Keys[i] + ": " + val;
+                }
+                refMap.Raw = "{" + string.Join(", ", parts) + "}";
+                section.Set("lastHumanDescriptionAvatarSource", refMap);
+            }
+        }
+
+        static void MatchScalarSequence(YText secMap, YNode setMap, string key)
+        {
+            if (setMap.Get(key) is not { Kind: YKind.Seq } wantedSeq
+                || secMap.Get(key) is not { Kind: YKind.Seq } existingSeq)
+                return;
+            if (existingSeq.Items.Count == wantedSeq.Items.Length)
+            {
+                bool same = true;
+                for (int i = 0; i < wantedSeq.Items.Length; i++)
+                {
+                    if (existingSeq.Items[i].Kind != YKind.Scalar || existingSeq.Items[i].Text != (wantedSeq.Items[i].Scalar ?? ""))
+                    {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) return;
+            }
+            secMap.Set(key, FromNode(wantedSeq));
+        }
+
+        static bool SameRefMap(YText existing, YNode wanted)
+        {
+            if (existing.Keys.Count != wanted.Keys.Length) return false;
+            for (int i = 0; i < wanted.Keys.Length; i++)
+            {
+                if (existing.Keys[i] != wanted.Keys[i]
+                    || existing.Values[i].Kind != YKind.Scalar
+                    || existing.Values[i].Text != (wanted.Values[i].Scalar ?? ""))
+                    return false;
+            }
+            return true;
+        }
+
         /// <summary>The text of a block map or sequence of scalars as the managed reader holds it.</summary>
         internal static YText FromNode(YNode node)
         {
@@ -372,7 +488,13 @@ namespace Unbound.Runtime
         /// out (their place in the Editor's layout is not known).</summary>
         internal static void Patch(YText text, YNode settings, string at, List<string> unwritten)
         {
-            if (text == null || settings == null) return;
+            PatchChanged(text, settings, at, unwritten);
+        }
+
+        static bool PatchChanged(YText text, YNode settings, string at, List<string> unwritten)
+        {
+            if (text == null || settings == null) return false;
+            bool changed = false;
             switch (settings.Kind)
             {
                 case YKind.Map when text.Kind == YKind.Map:
@@ -387,11 +509,18 @@ namespace Unbound.Runtime
                         }
                         if (child.Kind == YKind.Scalar && settings.Values[i].Kind == YKind.Scalar)
                         {
-                            if (child.Text != settings.Values[i].Scalar) Replace(text, rawKey, settings.Values[i].Scalar);
+                            if (child.Text != settings.Values[i].Scalar)
+                            {
+                                Replace(text, rawKey, settings.Values[i].Scalar);
+                                changed = true;
+                            }
                         }
-                        else Patch(child, settings.Values[i], at + key + ".", unwritten);
+                        else if (PatchChanged(child, settings.Values[i], at + key + ".", unwritten))
+                        {
+                            changed = true;
+                        }
                     }
-                    if (text.Flow) text.Raw = null;
+                    if (changed && text.Flow) text.Raw = null;
                     break;
                 case YKind.Seq when text.Kind == YKind.Seq:
                     for (int i = 0; i < settings.Items.Length; i++)
@@ -403,12 +532,20 @@ namespace Unbound.Runtime
                         }
                         if (text.Items[i].Kind == YKind.Scalar && settings.Items[i].Kind == YKind.Scalar)
                         {
-                            if (text.Items[i].Text != settings.Items[i].Scalar) text.Items[i] = YText.Scalar(Plain(settings.Items[i].Scalar));
+                            if (text.Items[i].Text != settings.Items[i].Scalar)
+                            {
+                                text.Items[i] = YText.Scalar(Plain(settings.Items[i].Scalar));
+                                changed = true;
+                            }
                         }
-                        else Patch(text.Items[i], settings.Items[i], at + "[" + i + "].", unwritten);
+                        else if (PatchChanged(text.Items[i], settings.Items[i], at + "[" + i + "].", unwritten))
+                        {
+                            changed = true;
+                        }
                     }
                     break;
             }
+            return changed;
         }
 
         static void Replace(YText map, string key, string value)

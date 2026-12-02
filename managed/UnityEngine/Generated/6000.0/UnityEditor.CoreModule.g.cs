@@ -3151,18 +3151,6 @@ namespace UnityEditor
     }
     unsafe partial class AudioImporter
     {
-        [global::Unbound.Stub] public bool ContainsSampleSettingsOverride(string platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.ContainsSampleSettingsOverride"); return default; }
-        [global::Unbound.Stub] public bool ContainsSampleSettingsOverride(global::UnityEditor.BuildTargetGroup platformGroup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.ContainsSampleSettingsOverride"); return default; }
-        [global::Unbound.Stub] internal bool Internal_ContainsSampleSettingsOverride(string platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.Internal_ContainsSampleSettingsOverride"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.AudioImporterSampleSettings GetOverrideSampleSettings(string platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.GetOverrideSampleSettings"); return default; }
-        [global::Unbound.Stub] public global::UnityEditor.AudioImporterSampleSettings GetOverrideSampleSettings(global::UnityEditor.BuildTargetGroup platformGroup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.GetOverrideSampleSettings"); return default; }
-        [global::Unbound.Stub] internal global::UnityEditor.AudioImporterSampleSettings Internal_GetOverrideSampleSettings(string platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.Internal_GetOverrideSampleSettings"); return default; }
-        [global::Unbound.Stub] public bool SetOverrideSampleSettings(string platform, global::UnityEditor.AudioImporterSampleSettings settings) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.SetOverrideSampleSettings"); return default; }
-        [global::Unbound.Stub] public bool SetOverrideSampleSettings(global::UnityEditor.BuildTargetGroup platformGroup, global::UnityEditor.AudioImporterSampleSettings settings) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.SetOverrideSampleSettings"); return default; }
-        [global::Unbound.Stub] internal bool Internal_SetOverrideSampleSettings(string platform, global::UnityEditor.AudioImporterSampleSettings settings) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.Internal_SetOverrideSampleSettings"); return default; }
-        [global::Unbound.Stub] public bool ClearSampleSettingOverride(string platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.ClearSampleSettingOverride"); return default; }
-        [global::Unbound.Stub] public bool ClearSampleSettingOverride(global::UnityEditor.BuildTargetGroup platformGroup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.ClearSampleSettingOverride"); return default; }
-        [global::Unbound.Stub] internal bool Internal_ClearSampleSettingOverride(string platformGroup) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.Internal_ClearSampleSettingOverride"); return default; }
         [global::System.Obsolete("AudioImporter.updateOrigData is deprecated.")] [global::Unbound.Stub] internal void updateOrigData() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.updateOrigData"); }
         [global::System.Obsolete("AudioImporter.minBitrate is deprecated.")] [global::Unbound.Stub] internal int minBitrate(global::UnityEngine.AudioType type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.minBitrate"); return default; }
         [global::System.Obsolete("AudioImporter.maxBitrate is deprecated.")] [global::Unbound.Stub] internal int maxBitrate(global::UnityEngine.AudioType type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AudioImporter.maxBitrate"); return default; }
@@ -12244,13 +12232,6 @@ namespace UnityEditor
         GPU = 1,
         GPUBatched = 2,
     }
-    [global::System.Flags]
-    public enum MeshOptimizationFlags
-    {
-        PolygonOrder = 1,
-        VertexOrder = 2,
-        Everything = -1,
-    }
     [global::Unbound.Stub]
     public unsafe partial class MeshPreview : global::System.IDisposable
     {
@@ -12498,98 +12479,18 @@ namespace UnityEditor
         [global::Unbound.Stub] internal global::UnityEngine.AnimationClip GetPreviewAnimationClipForTake(string takeName) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.GetPreviewAnimationClipForTake"); return default; }
         [global::Unbound.Stub] internal string CalculateBestFittingPreviewGameObject() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.CalculateBestFittingPreviewGameObject"); return default; }
         [global::Unbound.Stub] public void CreateDefaultMaskForClip(global::UnityEditor.ModelImporterClipAnimation clip) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.CreateDefaultMaskForClip"); }
-        [global::Unbound.Stub] public bool ExtractTextures(string folderPath) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.ExtractTextures"); return default; }
         [global::Unbound.Stub] public bool SearchAndRemapMaterials(global::UnityEditor.ModelImporterMaterialName nameOption, global::UnityEditor.ModelImporterMaterialSearch searchOption) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.SearchAndRemapMaterials"); return default; }
         [global::System.Obsolete("generateMaterials has been  removed. Use materialImportMode, materialName and materialSearch instead.")] public global::UnityEditor.ModelImporterGenerateMaterials generateMaterials { [global::Unbound.Stub] get { throw new global::System.NotSupportedException("generateMaterials has been  removed. Use materialImportMode, materialName and materialSearch instead."); } }
         [global::System.Obsolete("importMaterials has been  removed. Use materialImportMode instead.")] public bool importMaterials { [global::Unbound.Stub] get { throw new global::System.NotSupportedException("importMaterials has been  removed. Use materialImportMode instead."); } }
-        public global::UnityEditor.ModelImporterMaterialName materialName { [global::Unbound.Stub] get { this.CheckImporterState("get_materialName"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.materialName"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_materialName"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.materialName"); } }
-        public global::UnityEditor.ModelImporterMaterialSearch materialSearch { [global::Unbound.Stub] get { this.CheckImporterState("get_materialSearch"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.materialSearch"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_materialSearch"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.materialSearch"); } }
-        public global::UnityEditor.ModelImporterMaterialLocation materialLocation { [global::Unbound.Stub] get { this.CheckImporterState("get_materialLocation"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.materialLocation"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_materialLocation"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.materialLocation"); } }
         internal global::UnityEditor.AssetImporter.SourceAssetIdentifier[] sourceMaterials { [global::Unbound.Stub] get { this.CheckImporterState("get_sourceMaterials"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.sourceMaterials"); return global::System.Array.Empty<global::UnityEditor.AssetImporter.SourceAssetIdentifier>(); } }
-        public bool isUseFileUnitsSupported { [global::Unbound.Stub] get { this.CheckImporterState("get_isUseFileUnitsSupported"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.isUseFileUnitsSupported"); return default; } }
-        public bool importVisibility { [global::Unbound.Stub] get { this.CheckImporterState("get_importVisibility"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importVisibility"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_importVisibility"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importVisibility"); } }
-        public bool useFileUnits { [global::Unbound.Stub] get { this.CheckImporterState("get_useFileUnits"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.useFileUnits"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_useFileUnits"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.useFileUnits"); } }
-        public float fileScale { [global::Unbound.Stub] get { this.CheckImporterState("get_fileScale"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.fileScale"); return default; } }
-        [global::System.Obsolete("Use useFileScale instead")] public bool isFileScaleUsed { [global::Unbound.Stub] get { this.CheckImporterState("get_isFileScaleUsed"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.isFileScaleUsed"); return default; } }
-        public bool importBlendShapeDeformPercent { [global::Unbound.Stub] get { this.CheckImporterState("get_importBlendShapeDeformPercent"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importBlendShapeDeformPercent"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_importBlendShapeDeformPercent"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importBlendShapeDeformPercent"); } }
-        public float normalSmoothingAngle { [global::Unbound.Stub] get { this.CheckImporterState("get_normalSmoothingAngle"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.normalSmoothingAngle"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_normalSmoothingAngle"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.normalSmoothingAngle"); } }
-        [global::System.Obsolete("Please use tangentImportMode instead")] public bool splitTangentsAcrossSeams { [global::Unbound.Stub] get { this.CheckImporterState("get_splitTangentsAcrossSeams"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.splitTangentsAcrossSeams"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_splitTangentsAcrossSeams"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.splitTangentsAcrossSeams"); } }
-        public bool swapUVChannels { [global::Unbound.Stub] get { this.CheckImporterState("get_swapUVChannels"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.swapUVChannels"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_swapUVChannels"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.swapUVChannels"); } }
-        public bool weldVertices { [global::Unbound.Stub] get { this.CheckImporterState("get_weldVertices"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.weldVertices"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_weldVertices"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.weldVertices"); } }
-        public bool bakeAxisConversion { [global::Unbound.Stub] get { this.CheckImporterState("get_bakeAxisConversion"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.bakeAxisConversion"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_bakeAxisConversion"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.bakeAxisConversion"); } }
-        public bool optimizeBones { [global::Unbound.Stub] get { this.CheckImporterState("get_optimizeBones"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeBones"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_optimizeBones"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeBones"); } }
-        public bool keepQuads { [global::Unbound.Stub] get { this.CheckImporterState("get_keepQuads"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.keepQuads"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_keepQuads"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.keepQuads"); } }
-        public global::UnityEditor.ModelImporterIndexFormat indexFormat { [global::Unbound.Stub] get { this.CheckImporterState("get_indexFormat"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.indexFormat"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_indexFormat"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.indexFormat"); } }
-        public bool preserveHierarchy { [global::Unbound.Stub] get { this.CheckImporterState("get_preserveHierarchy"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.preserveHierarchy"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_preserveHierarchy"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.preserveHierarchy"); } }
-        public float secondaryUVAngleDistortion { [global::Unbound.Stub] get { this.CheckImporterState("get_secondaryUVAngleDistortion"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVAngleDistortion"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_secondaryUVAngleDistortion"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVAngleDistortion"); } }
-        public float secondaryUVAreaDistortion { [global::Unbound.Stub] get { this.CheckImporterState("get_secondaryUVAreaDistortion"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVAreaDistortion"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_secondaryUVAreaDistortion"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVAreaDistortion"); } }
-        public float secondaryUVHardAngle { [global::Unbound.Stub] get { this.CheckImporterState("get_secondaryUVHardAngle"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVHardAngle"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_secondaryUVHardAngle"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVHardAngle"); } }
-        public global::UnityEditor.ModelImporterSecondaryUVMarginMethod secondaryUVMarginMethod { [global::Unbound.Stub] get { this.CheckImporterState("get_secondaryUVMarginMethod"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVMarginMethod"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_secondaryUVMarginMethod"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVMarginMethod"); } }
-        public float secondaryUVPackMargin { [global::Unbound.Stub] get { this.CheckImporterState("get_secondaryUVPackMargin"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVPackMargin"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_secondaryUVPackMargin"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVPackMargin"); } }
-        public float secondaryUVMinLightmapResolution { [global::Unbound.Stub] get { this.CheckImporterState("get_secondaryUVMinLightmapResolution"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVMinLightmapResolution"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_secondaryUVMinLightmapResolution"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVMinLightmapResolution"); } }
-        public float secondaryUVMinObjectScale { [global::Unbound.Stub] get { this.CheckImporterState("get_secondaryUVMinObjectScale"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVMinObjectScale"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_secondaryUVMinObjectScale"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.secondaryUVMinObjectScale"); } }
-        public global::UnityEditor.ModelImporterGenerateAnimations generateAnimations { [global::Unbound.Stub] get { this.CheckImporterState("get_generateAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.generateAnimations"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_generateAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.generateAnimations"); } }
         public global::UnityEditor.TakeInfo[] importedTakeInfos { [global::Unbound.Stub] get { this.CheckImporterState("get_importedTakeInfos"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importedTakeInfos"); return global::System.Array.Empty<global::UnityEditor.TakeInfo>(); } }
         public string[] transformPaths { [global::Unbound.Stub] get { this.CheckImporterState("get_transformPaths"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.transformPaths"); return global::System.Array.Empty<string>(); } }
-        public string[] referencedClips { [global::Unbound.Stub] get { this.CheckImporterState("get_referencedClips"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.referencedClips"); return global::System.Array.Empty<string>(); } }
-        public global::UnityEditor.MeshOptimizationFlags meshOptimizationFlags { [global::Unbound.Stub] get { this.CheckImporterState("get_meshOptimizationFlags"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.meshOptimizationFlags"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_meshOptimizationFlags"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.meshOptimizationFlags"); } }
-        public bool optimizeMeshPolygons { [global::Unbound.Stub] get { this.CheckImporterState("get_optimizeMeshPolygons"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeMeshPolygons"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_optimizeMeshPolygons"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeMeshPolygons"); } }
-        public bool optimizeMeshVertices { [global::Unbound.Stub] get { this.CheckImporterState("get_optimizeMeshVertices"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeMeshVertices"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_optimizeMeshVertices"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeMeshVertices"); } }
-        [global::System.Obsolete("optimizeMesh is deprecated. Use optimizeMeshPolygons and/or optimizeMeshVertices instead.  Note that optimizeMesh false equates to optimizeMeshPolygons true and optimizeMeshVertices false while optimizeMesh true equates to both true")] public bool optimizeMesh { [global::Unbound.Stub] get { this.CheckImporterState("get_optimizeMesh"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeMesh"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_optimizeMesh"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeMesh"); } }
-        public global::UnityEditor.ModelImporterSkinWeights skinWeights { [global::Unbound.Stub] get { this.CheckImporterState("get_skinWeights"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.skinWeights"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_skinWeights"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.skinWeights"); } }
-        public int maxBonesPerVertex { [global::Unbound.Stub] get { this.CheckImporterState("get_maxBonesPerVertex"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.maxBonesPerVertex"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_maxBonesPerVertex"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.maxBonesPerVertex"); } }
-        public float minBoneWeight { [global::Unbound.Stub] get { this.CheckImporterState("get_minBoneWeight"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.minBoneWeight"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_minBoneWeight"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.minBoneWeight"); } }
-        [global::System.Obsolete("normalImportMode is deprecated. Use importNormals instead")] public global::UnityEditor.ModelImporterTangentSpaceMode normalImportMode { [global::Unbound.Stub] get { this.CheckImporterState("get_normalImportMode"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.normalImportMode"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_normalImportMode"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.normalImportMode"); } }
-        [global::System.Obsolete("tangentImportMode is deprecated. Use importTangents instead")] public global::UnityEditor.ModelImporterTangentSpaceMode tangentImportMode { [global::Unbound.Stub] get { this.CheckImporterState("get_tangentImportMode"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.tangentImportMode"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_tangentImportMode"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.tangentImportMode"); } }
-        internal bool legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes { [global::Unbound.Stub] get { this.CheckImporterState("get_legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes"); } }
-        public global::UnityEditor.ModelImporterNormalSmoothingSource normalSmoothingSource { [global::Unbound.Stub] get { this.CheckImporterState("get_normalSmoothingSource"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.normalSmoothingSource"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_normalSmoothingSource"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.normalSmoothingSource"); } }
-        public global::UnityEditor.ModelImporterNormals importBlendShapeNormals { [global::Unbound.Stub] get { this.CheckImporterState("get_importBlendShapeNormals"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importBlendShapeNormals"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_importBlendShapeNormals"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importBlendShapeNormals"); } }
-        public global::UnityEditor.ModelImporterNormalCalculationMode normalCalculationMode { [global::Unbound.Stub] get { this.CheckImporterState("get_normalCalculationMode"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.normalCalculationMode"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_normalCalculationMode"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.normalCalculationMode"); } }
-        public global::UnityEditor.ModelImporterTangents importTangents { [global::Unbound.Stub] get { this.CheckImporterState("get_importTangents"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importTangents"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_importTangents"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importTangents"); } }
-        public bool bakeIK { [global::Unbound.Stub] get { this.CheckImporterState("get_bakeIK"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.bakeIK"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_bakeIK"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.bakeIK"); } }
-        public bool isBakeIKSupported { [global::Unbound.Stub] get { this.CheckImporterState("get_isBakeIKSupported"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.isBakeIKSupported"); return default; } }
-        [global::System.Obsolete("use resampleCurves instead.")] public bool resampleRotations { [global::Unbound.Stub] get { this.CheckImporterState("get_resampleRotations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.resampleRotations"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_resampleRotations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.resampleRotations"); } }
-        public bool resampleCurves { [global::Unbound.Stub] get { this.CheckImporterState("get_resampleCurves"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.resampleCurves"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_resampleCurves"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.resampleCurves"); } }
-        public bool isTangentImportSupported { [global::Unbound.Stub] get { this.CheckImporterState("get_isTangentImportSupported"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.isTangentImportSupported"); return default; } }
-        public bool removeConstantScaleCurves { [global::Unbound.Stub] get { this.CheckImporterState("get_removeConstantScaleCurves"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.removeConstantScaleCurves"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_removeConstantScaleCurves"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.removeConstantScaleCurves"); } }
-        public bool strictVertexDataChecks { [global::Unbound.Stub] get { this.CheckImporterState("get_strictVertexDataChecks"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.strictVertexDataChecks"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_strictVertexDataChecks"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.strictVertexDataChecks"); } }
-        public bool optimizeGameObjects { [global::Unbound.Stub] get { this.CheckImporterState("get_optimizeGameObjects"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeGameObjects"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_optimizeGameObjects"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.optimizeGameObjects"); } }
-        public string[] extraExposedTransformPaths { [global::Unbound.Stub] get { this.CheckImporterState("get_extraExposedTransformPaths"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.extraExposedTransformPaths"); return global::System.Array.Empty<string>(); } [global::Unbound.Stub] set { this.CheckImporterState("set_extraExposedTransformPaths"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.extraExposedTransformPaths"); } }
-        public string[] extraUserProperties { [global::Unbound.Stub] get { this.CheckImporterState("get_extraUserProperties"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.extraUserProperties"); return global::System.Array.Empty<string>(); } [global::Unbound.Stub] set { this.CheckImporterState("set_extraUserProperties"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.extraUserProperties"); } }
-        public global::UnityEditor.ModelImporterAnimationCompression animationCompression { [global::Unbound.Stub] get { this.CheckImporterState("get_animationCompression"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationCompression"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_animationCompression"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationCompression"); } }
-        public bool importAnimatedCustomProperties { [global::Unbound.Stub] get { this.CheckImporterState("get_importAnimatedCustomProperties"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importAnimatedCustomProperties"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_importAnimatedCustomProperties"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importAnimatedCustomProperties"); } }
-        public bool importConstraints { [global::Unbound.Stub] get { this.CheckImporterState("get_importConstraints"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importConstraints"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_importConstraints"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.importConstraints"); } }
-        public float animationRotationError { [global::Unbound.Stub] get { this.CheckImporterState("get_animationRotationError"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationRotationError"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_animationRotationError"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationRotationError"); } }
-        public float animationPositionError { [global::Unbound.Stub] get { this.CheckImporterState("get_animationPositionError"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationPositionError"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_animationPositionError"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationPositionError"); } }
-        public float animationScaleError { [global::Unbound.Stub] get { this.CheckImporterState("get_animationScaleError"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationScaleError"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_animationScaleError"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationScaleError"); } }
-        public global::UnityEngine.WrapMode animationWrapMode { [global::Unbound.Stub] get { this.CheckImporterState("get_animationWrapMode"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationWrapMode"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_animationWrapMode"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.animationWrapMode"); } }
-        public global::UnityEditor.ModelImporterHumanoidOversampling humanoidOversampling { [global::Unbound.Stub] get { this.CheckImporterState("get_humanoidOversampling"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.humanoidOversampling"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_humanoidOversampling"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.humanoidOversampling"); } }
-        public string motionNodeName { [global::Unbound.Stub] get { this.CheckImporterState("get_motionNodeName"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.motionNodeName"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_motionNodeName"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.motionNodeName"); } }
-        public global::UnityEditor.ModelImporterAvatarSetup avatarSetup { [global::Unbound.Stub] get { this.CheckImporterState("get_avatarSetup"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.avatarSetup"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_avatarSetup"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.avatarSetup"); } }
-        public global::UnityEngine.Avatar sourceAvatar { [global::Unbound.Stub] get { this.CheckImporterState("get_sourceAvatar"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.sourceAvatar"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_sourceAvatar"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.sourceAvatar"); } }
         public global::UnityEngine.HumanDescription humanDescription { [global::Unbound.Stub] get { this.CheckImporterState("get_humanDescription"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.humanDescription"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_humanDescription"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.humanDescription"); } }
         [global::System.Obsolete("splitAnimations has been deprecated please use clipAnimations instead.")] public bool splitAnimations { [global::Unbound.Stub] get { this.CheckImporterState("get_splitAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.splitAnimations"); return default; } [global::Unbound.Stub] set { if (global::Unbound.Runtime.Compat.RemovedEditorSettingsMeasured) return; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.splitAnimations"); } }
         public global::UnityEditor.ModelImporterClipAnimation[] clipAnimations { [global::Unbound.Stub] get { this.CheckImporterState("get_clipAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.clipAnimations"); return global::System.Array.Empty<global::UnityEditor.ModelImporterClipAnimation>(); } [global::Unbound.Stub] set { this.CheckImporterState("set_clipAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.clipAnimations"); } }
         public global::UnityEditor.ModelImporterClipAnimation[] defaultClipAnimations { [global::Unbound.Stub] get { this.CheckImporterState("get_defaultClipAnimations"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.defaultClipAnimations"); return global::System.Array.Empty<global::UnityEditor.ModelImporterClipAnimation>(); } }
-        internal bool isAssetOlderOr42 { [global::Unbound.Stub] get { this.CheckImporterState("get_isAssetOlderOr42"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.isAssetOlderOr42"); return default; } }
-        public bool useSRGBMaterialColor { [global::Unbound.Stub] get { this.CheckImporterState("get_useSRGBMaterialColor"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.useSRGBMaterialColor"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_useSRGBMaterialColor"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.useSRGBMaterialColor"); } }
-        public bool sortHierarchyByName { [global::Unbound.Stub] get { this.CheckImporterState("get_sortHierarchyByName"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.sortHierarchyByName"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_sortHierarchyByName"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.sortHierarchyByName"); } }
-        public bool autoGenerateAvatarMappingIfUnspecified { [global::Unbound.Stub] get { this.CheckImporterState("get_autoGenerateAvatarMappingIfUnspecified"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.autoGenerateAvatarMappingIfUnspecified"); return default; } [global::Unbound.Stub] set { this.CheckImporterState("set_autoGenerateAvatarMappingIfUnspecified"); global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.autoGenerateAvatarMappingIfUnspecified"); } }
         internal static int vertexCacheOptimizerPrimsPerJobCount { [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.vertexCacheOptimizerPrimsPerJobCount"); } }
         internal static bool enableMikktspaceCallbacks { [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporter.enableMikktspaceCallbacks"); } }
-    }
-    public enum ModelImporterAnimationCompression
-    {
-        Off = 0,
-        KeyframeReduction = 1,
-        KeyframeReductionAndCompression = 2,
-        Optimal = 3,
-    }
-    public enum ModelImporterAvatarSetup
-    {
-        NoAvatar = 0,
-        CreateFromThisModel = 1,
-        CopyFromOther = 2,
     }
     [global::System.Serializable]
     [global::Unbound.Stub]
@@ -12660,33 +12561,12 @@ namespace UnityEditor
         public override bool showImportedObject { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterEditor.showImportedObject"); return default; } }
         internal override string targetTitle { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterEditor.targetTitle"); return default; } }
     }
-    public enum ModelImporterGenerateAnimations
-    {
-        None = 0,
-        GenerateAnimations = 4,
-        InRoot = 3,
-        InOriginalRoots = 1,
-        InNodes = 2,
-    }
     [global::System.Obsolete("Use ModelImporterMaterialName, ModelImporter.materialName and ModelImporter.materialImportMode instead")]
     public enum ModelImporterGenerateMaterials
     {
         [global::System.Obsolete("Use ModelImporter.materialImportMode=None instead")] None = 0,
         [global::System.Obsolete("Use ModelImporter.materialImportMode=Import and ModelImporter.materialName=ModelImporterMaterialName.BasedOnTextureName instead")] PerTexture = 1,
         [global::System.Obsolete("Use ModelImporter.materialImportMode=Import and ModelImporter.materialName=ModelImporterMaterialName.BasedOnModelNameAndMaterialName instead")] PerSourceMaterial = 2,
-    }
-    public enum ModelImporterHumanoidOversampling
-    {
-        X1 = 1,
-        X2 = 2,
-        X4 = 4,
-        X8 = 8,
-    }
-    public enum ModelImporterIndexFormat
-    {
-        Auto = 0,
-        UInt16 = 1,
-        UInt32 = 2,
     }
     [global::Unbound.Stub]
     internal unsafe partial class ModelImporterMaterialEditor : global::UnityEditor.BaseAssetImporterTabUI
@@ -12699,24 +12579,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public bool AllEmbeddedMaterialsAreImported() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterMaterialEditor.AllEmbeddedMaterialsAreImported"); return default; }
         [global::Unbound.Stub] public void ReimportEmbeddedMaterials() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterMaterialEditor.ReimportEmbeddedMaterials"); }
         [global::Unbound.Stub] internal override void ResetValues() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterMaterialEditor.ResetValues"); }
-    }
-    public enum ModelImporterMaterialLocation
-    {
-        External = 0,
-        InPrefab = 1,
-    }
-    public enum ModelImporterMaterialName
-    {
-        BasedOnTextureName = 0,
-        BasedOnMaterialName = 1,
-        BasedOnModelNameAndMaterialName = 2,
-        [global::System.Obsolete("You should use ModelImporterMaterialName.BasedOnTextureName instead, because it it less complicated and behaves in more consistent way.")] BasedOnTextureName_Or_ModelNameAndMaterialName = 3,
-    }
-    public enum ModelImporterMaterialSearch
-    {
-        Local = 0,
-        RecursiveUp = 1,
-        Everywhere = 2,
     }
     [global::Unbound.Stub]
     internal unsafe partial class ModelImporterModelEditor : global::UnityEditor.BaseAssetImporterTabUI
@@ -12779,21 +12641,6 @@ namespace UnityEditor
             [global::Unbound.Stub] public static global::UnityEngine.GUIContent BakeAxisConversion;
         }
     }
-    public enum ModelImporterNormalCalculationMode
-    {
-        Unweighted_Legacy = 0,
-        Unweighted = 1,
-        AreaWeighted = 2,
-        AngleWeighted = 3,
-        AreaAndAngleWeighted = 4,
-    }
-    public enum ModelImporterNormalSmoothingSource
-    {
-        PreferSmoothingGroups = 0,
-        FromSmoothingGroups = 1,
-        FromAngle = 2,
-        None = 3,
-    }
     [global::Unbound.Stub]
     internal unsafe partial class ModelImporterRigEditor : global::UnityEditor.BaseAssetImporterTabUI
     {
@@ -12807,30 +12654,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal override void PostApply() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterRigEditor.PostApply"); }
         [global::Unbound.Stub] public override void OnInspectorGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterRigEditor.OnInspectorGUI"); }
         public bool isLocked { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ModelImporterRigEditor.isLocked"); return default; } }
-    }
-    public enum ModelImporterSecondaryUVMarginMethod
-    {
-        Manual = 0,
-        Calculate = 1,
-    }
-    public enum ModelImporterSkinWeights
-    {
-        Standard = 0,
-        Custom = 1,
-    }
-    public enum ModelImporterTangentSpaceMode
-    {
-        [global::System.Obsolete("Use ModelImporterNormals.Import instead")] Import = 0,
-        [global::System.Obsolete("Use ModelImporterNormals.Calculate instead")] Calculate = 1,
-        [global::System.Obsolete("Use ModelImporterNormals.None instead")] None = 2,
-    }
-    public enum ModelImporterTangents
-    {
-        Import = 0,
-        CalculateLegacy = 1,
-        CalculateLegacyWithSplitTangents = 4,
-        CalculateMikk = 3,
-        None = 2,
     }
     [global::Unbound.Stub]
     internal unsafe partial class ModelInspector : global::UnityEditor.Editor

@@ -335,9 +335,14 @@ impl ModelSettings {
             animation_type: int(imp, "animationType").unwrap_or(2) as i32,
             avatar_setup: int(imp, "avatarSetup").unwrap_or(if current { 0 } else { 1 }),
             source_avatar: imp
-                .get("sourceAvatar")
+                .get("lastHumanDescriptionAvatarSource")
                 .and_then(Value::as_ref)
-                .filter(|r| !r.is_null()),
+                .filter(|r| !r.is_null())
+                .or_else(|| {
+                    imp.get("sourceAvatar")
+                        .and_then(Value::as_ref)
+                        .filter(|r| !r.is_null())
+                }),
             import_animation: boolean(imp, "importAnimation").unwrap_or(true),
             sort_hierarchy_by_name: boolean(imp, "meshes.sortHierarchyByName").unwrap_or(true),
             preserve_hierarchy: boolean(imp, "meshes.preserveHierarchy").unwrap_or(false),

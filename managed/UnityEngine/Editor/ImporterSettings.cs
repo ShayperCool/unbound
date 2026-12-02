@@ -133,10 +133,73 @@ namespace Unbound.Runtime
         internal static int Int(YNode root, string path, int fallback = 0) => Find(root, path)?.AsInt(fallback) ?? fallback;
         internal static float Float(YNode root, string path, float fallback = 0) => Find(root, path) is { } n ? (float)n.AsDouble(fallback) : fallback;
         internal static bool Bool(YNode root, string path, bool fallback = false) => Find(root, path) is { } n ? n.AsLong(fallback ? 1 : 0) != 0 : fallback;
+        internal static string String(YNode root, string path, string fallback = "") => Find(root, path)?.AsString() ?? fallback;
 
         internal static void SetInt(YNode root, string path, long value) => Set(root, path, value.ToString(CultureInfo.InvariantCulture));
         internal static void SetBool(YNode root, string path, bool value) => Set(root, path, value ? "1" : "0");
         internal static void SetFloat(YNode root, string path, float value) => Set(root, path, value.ToString("R", CultureInfo.InvariantCulture));
+
+        /// <summary>Sets the node at <paramref name="path"/>, creating intermediate maps as needed.</summary>
+        internal static void SetNode(YNode root, string path, YNode value)
+        {
+            if (root == null) return;
+            var segments = path.Split('.');
+            var node = root;
+            for (int i = 0; i < segments.Length - 1; i++)
+            {
+                node = Step(node, segments[i], create: true);
+                if (node == null) return;
+            }
+            string last = segments[segments.Length - 1];
+            if (node.Kind != YKind.Map) return;
+            for (int i = 0; i < node.Keys.Length; i++)
+                if (node.Keys[i] == last)
+                {
+                    node.Values[i] = value;
+                    return;
+                }
+            Append(node, last, value);
+        }
+
+        /// <summary>Removes <paramref name="key"/> directly from <paramref name="map"/> without pruning ancestors.</summary>
+        internal static bool RemoveKey(YNode map, string key)
+        {
+            if (map == null || map.Kind != YKind.Map) return false;
+            int at = Array.IndexOf(map.Keys, key);
+            if (at < 0) return false;
+            var keys = new string[map.Keys.Length - 1];
+            var values = new YNode[keys.Length];
+            Array.Copy(map.Keys, keys, at);
+            Array.Copy(map.Keys, at + 1, keys, at, keys.Length - at);
+            Array.Copy(map.Values, values, at);
+            Array.Copy(map.Values, at + 1, values, at, values.Length - at);
+            map.Keys = keys;
+            map.Values = values;
+            return true;
+        }
+
+        internal static string[] StringArray(YNode root, string path)
+        {
+            if (Find(root, path) is not { Kind: YKind.Seq } node || node.Items == null || node.Items.Length == 0)
+                return Array.Empty<string>();
+            var result = new string[node.Items.Length];
+            for (int i = 0; i < node.Items.Length; i++)
+                result[i] = node.Items[i]?.AsString() ?? "";
+            return result;
+        }
+
+        internal static void SetStringArray(YNode root, string path, string[] values)
+        {
+            if (values == null || values.Length == 0)
+            {
+                SetNode(root, path, new YNode { Kind = YKind.Seq, Items = Array.Empty<YNode>() });
+                return;
+            }
+            var items = new YNode[values.Length];
+            for (int i = 0; i < values.Length; i++)
+                items[i] = YNode.MakeScalar(values[i] ?? "");
+            SetNode(root, path, new YNode { Kind = YKind.Seq, Items = items });
+        }
 
         /// <summary>The tree as JSON (maps as objects, sequences as arrays, scalars as strings), as
         /// the native side reads a .meta's tree.</summary>
@@ -649,10 +712,42 @@ namespace UnityEditor
     /// <summary>The model importer's settings, read from and written to its .meta section.</summary>
     public partial class ModelImporter : AssetImporter
     {
+        Avatar m_LiveSourceAvatar;
+        bool m_HasLiveSourceAvatar;
+
         int I(string path, int fallback = 0) => MetaSettings.Int(m_Settings, path, fallback);
-        bool B(string path) => MetaSettings.Bool(m_Settings, path);
+        float Flt(string path, float fallback = 0f) => MetaSettings.Float(m_Settings, path, fallback);
+        bool B(string path, bool fallback = false) => MetaSettings.Bool(m_Settings, path, fallback);
         void SetI(string path, long value) { MetaSettings.SetInt(m_Settings, path, value); Changed(); }
+        void SetF(string path, float value) { MetaSettings.SetFloat(m_Settings, path, value); Changed(); }
         void SetB(string path, bool value) { MetaSettings.SetBool(m_Settings, path, value); Changed(); }
+
+        static bool Measured(string member)
+        {
+            if (Compat.ModelAudioImportersMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.ModelImporter." + member);
+            return false;
+        }
+
+        internal override void ReadSettings(YNode body)
+        {
+            m_LiveSourceAvatar = null;
+            m_HasLiveSourceAvatar = false;
+        }
+
+        internal override void Reimported()
+        {
+            m_LiveSourceAvatar = null;
+            m_HasLiveSourceAvatar = false;
+            if (Compat.ModelAudioImportersMeasured && m_Settings != null)
+            {
+                // Unity 6000.0 resets autoGenerateAvatarMappingIfUnspecified to true after import
+                // (tests/projects/modelaudioimporters model/save/reloaded).
+                MetaSettings.SetBool(m_Settings, "autoGenerateAvatarMappingIfUnspecified", true);
+            }
+        }
+
+        string AssetExtension => string.IsNullOrEmpty(assetPath) ? "" : System.IO.Path.GetExtension(assetPath);
 
         public float globalScale
         {
@@ -673,6 +768,64 @@ namespace UnityEditor
             set { CheckImporterState("set_useFileScale"); SetB("meshes.useFileScale", value); }
         }
 
+        [global::System.Obsolete("Use useFileScale instead")]
+        public bool isFileScaleUsed
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_isFileScaleUsed");
+                if (!Measured(nameof(isFileScaleUsed))) return default;
+                return B("meshes.useFileScale", true);
+            }
+        }
+
+        public float fileScale
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_fileScale");
+                if (!Measured(nameof(fileScale))) return default;
+                return 1f;
+            }
+        }
+
+        public bool useFileUnits
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_useFileUnits");
+                if (!Measured(nameof(useFileUnits))) return default;
+                return B("meshes.useFileUnits", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_useFileUnits");
+                if (!Measured(nameof(useFileUnits))) return;
+                SetB("meshes.useFileUnits", value);
+            }
+        }
+
+        public bool isUseFileUnitsSupported
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_isUseFileUnitsSupported");
+                if (!Measured(nameof(isUseFileUnitsSupported))) return default;
+                var ext = AssetExtension;
+                return ext.Equals(".3ds", StringComparison.OrdinalIgnoreCase)
+                    || ext.Equals(".max", StringComparison.OrdinalIgnoreCase)
+                    || ext.Equals(".mb", StringComparison.OrdinalIgnoreCase)
+                    || ext.Equals(".ma", StringComparison.OrdinalIgnoreCase)
+                    || ext.Equals(".c4d", StringComparison.OrdinalIgnoreCase)
+                    || ext.Equals(".lxo", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
         public bool importAnimation
         {
             get { CheckImporterState("get_importAnimation"); return MetaSettings.Bool(m_Settings, "importAnimation", true); }
@@ -683,6 +836,60 @@ namespace UnityEditor
         {
             get { CheckImporterState("get_materialImportMode"); return (ModelImporterMaterialImportMode)I("materials.materialImportMode", 2); }
             set { CheckImporterState("set_materialImportMode"); SetI("materials.materialImportMode", (int)value); }
+        }
+
+        public ModelImporterMaterialName materialName
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_materialName");
+                if (!Measured(nameof(materialName))) return default;
+                return (ModelImporterMaterialName)I("materials.materialName", 0);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_materialName");
+                if (!Measured(nameof(materialName))) return;
+                SetI("materials.materialName", (int)value);
+            }
+        }
+
+        public ModelImporterMaterialSearch materialSearch
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_materialSearch");
+                if (!Measured(nameof(materialSearch))) return default;
+                return (ModelImporterMaterialSearch)I("materials.materialSearch", 1);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_materialSearch");
+                if (!Measured(nameof(materialSearch))) return;
+                SetI("materials.materialSearch", (int)value);
+            }
+        }
+
+        public ModelImporterMaterialLocation materialLocation
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_materialLocation");
+                if (!Measured(nameof(materialLocation))) return default;
+                return (ModelImporterMaterialLocation)I("materials.materialLocation", 1);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_materialLocation");
+                if (!Measured(nameof(materialLocation))) return;
+                SetI("materials.materialLocation", (int)value);
+            }
         }
 
         /// <summary>Read/Write: the meshes section's in older .meta layouts, else the animations
@@ -701,10 +908,913 @@ namespace UnityEditor
             set { CheckImporterState("set_addCollider"); SetB("meshes.addColliders", value); }
         }
 
+        public bool importVisibility
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_importVisibility");
+                if (!Measured(nameof(importVisibility))) return default;
+                return B("meshes.importVisibility", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_importVisibility");
+                if (!Measured(nameof(importVisibility))) return;
+                SetB("meshes.importVisibility", value);
+            }
+        }
+
+        public bool useSRGBMaterialColor
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_useSRGBMaterialColor");
+                if (!Measured(nameof(useSRGBMaterialColor))) return default;
+                return B("meshes.useSRGBMaterialColor", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_useSRGBMaterialColor");
+                if (!Measured(nameof(useSRGBMaterialColor))) return;
+                SetB("meshes.useSRGBMaterialColor", value);
+            }
+        }
+
+        public bool sortHierarchyByName
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_sortHierarchyByName");
+                if (!Measured(nameof(sortHierarchyByName))) return default;
+                return B("meshes.sortHierarchyByName", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_sortHierarchyByName");
+                if (!Measured(nameof(sortHierarchyByName))) return;
+                SetB("meshes.sortHierarchyByName", value);
+            }
+        }
+
+        public bool swapUVChannels
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_swapUVChannels");
+                if (!Measured(nameof(swapUVChannels))) return default;
+                return B("meshes.swapUVChannels");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_swapUVChannels");
+                if (!Measured(nameof(swapUVChannels))) return;
+                SetB("meshes.swapUVChannels", value);
+            }
+        }
+
+        public bool keepQuads
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_keepQuads");
+                if (!Measured(nameof(keepQuads))) return default;
+                return B("meshes.keepQuads");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_keepQuads");
+                if (!Measured(nameof(keepQuads))) return;
+                SetB("meshes.keepQuads", value);
+            }
+        }
+
+        public bool weldVertices
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_weldVertices");
+                if (!Measured(nameof(weldVertices))) return default;
+                return B("meshes.weldVertices", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_weldVertices");
+                if (!Measured(nameof(weldVertices))) return;
+                SetB("meshes.weldVertices", value);
+            }
+        }
+
+        public bool bakeAxisConversion
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_bakeAxisConversion");
+                if (!Measured(nameof(bakeAxisConversion))) return default;
+                return B("meshes.bakeAxisConversion");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_bakeAxisConversion");
+                if (!Measured(nameof(bakeAxisConversion))) return;
+                SetB("meshes.bakeAxisConversion", value);
+            }
+        }
+
+        public bool preserveHierarchy
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_preserveHierarchy");
+                if (!Measured(nameof(preserveHierarchy))) return default;
+                return B("meshes.preserveHierarchy");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_preserveHierarchy");
+                if (!Measured(nameof(preserveHierarchy))) return;
+                SetB("meshes.preserveHierarchy", value);
+            }
+        }
+
+        public bool strictVertexDataChecks
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_strictVertexDataChecks");
+                if (!Measured(nameof(strictVertexDataChecks))) return default;
+                return B("meshes.strictVertexDataChecks");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_strictVertexDataChecks");
+                if (!Measured(nameof(strictVertexDataChecks))) return;
+                SetB("meshes.strictVertexDataChecks", value);
+            }
+        }
+
+        public ModelImporterIndexFormat indexFormat
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_indexFormat");
+                if (!Measured(nameof(indexFormat))) return default;
+                return (ModelImporterIndexFormat)I("meshes.indexFormat", 0);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_indexFormat");
+                if (!Measured(nameof(indexFormat))) return;
+                SetI("meshes.indexFormat", (int)value);
+            }
+        }
+
+        public MeshOptimizationFlags meshOptimizationFlags
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_meshOptimizationFlags");
+                if (!Measured(nameof(meshOptimizationFlags))) return default;
+                return (MeshOptimizationFlags)I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_meshOptimizationFlags");
+                if (!Measured(nameof(meshOptimizationFlags))) return;
+                SetI("meshes.meshOptimizationFlags", (int)value);
+            }
+        }
+
+        public bool optimizeMeshPolygons
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_optimizeMeshPolygons");
+                if (!Measured(nameof(optimizeMeshPolygons))) return default;
+                return (I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything) & (int)MeshOptimizationFlags.PolygonOrder) != 0;
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_optimizeMeshPolygons");
+                if (!Measured(nameof(optimizeMeshPolygons))) return;
+                int flags = I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything);
+                flags = value ? (flags | (int)MeshOptimizationFlags.PolygonOrder) : (flags & ~(int)MeshOptimizationFlags.PolygonOrder);
+                SetI("meshes.meshOptimizationFlags", flags);
+            }
+        }
+
+        public bool optimizeMeshVertices
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_optimizeMeshVertices");
+                if (!Measured(nameof(optimizeMeshVertices))) return default;
+                return (I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything) & (int)MeshOptimizationFlags.VertexOrder) != 0;
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_optimizeMeshVertices");
+                if (!Measured(nameof(optimizeMeshVertices))) return;
+                int flags = I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything);
+                flags = value ? (flags | (int)MeshOptimizationFlags.VertexOrder) : (flags & ~(int)MeshOptimizationFlags.VertexOrder);
+                SetI("meshes.meshOptimizationFlags", flags);
+            }
+        }
+
+        [global::System.Obsolete("optimizeMesh is deprecated. Use optimizeMeshPolygons and/or optimizeMeshVertices instead.  Note that optimizeMesh false equates to optimizeMeshPolygons true and optimizeMeshVertices false while optimizeMesh true equates to both true")]
+        public bool optimizeMesh
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_optimizeMesh");
+                if (!Measured(nameof(optimizeMesh))) return default;
+                return I("meshes.meshOptimizationFlags", (int)MeshOptimizationFlags.Everything) != 0;
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_optimizeMesh");
+                if (!Measured(nameof(optimizeMesh))) return;
+                int flags = value
+                    ? (int)MeshOptimizationFlags.Everything
+                    : ((int)MeshOptimizationFlags.Everything & ~(int)MeshOptimizationFlags.VertexOrder);
+                SetI("meshes.meshOptimizationFlags", flags);
+            }
+        }
+
+        public ModelImporterSkinWeights skinWeights
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_skinWeights");
+                if (!Measured(nameof(skinWeights))) return default;
+                return (ModelImporterSkinWeights)I("meshes.skinWeightsMode", 0);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_skinWeights");
+                if (!Measured(nameof(skinWeights))) return;
+                SetI("meshes.skinWeightsMode", (int)value);
+            }
+        }
+
+        public int maxBonesPerVertex
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_maxBonesPerVertex");
+                if (!Measured(nameof(maxBonesPerVertex))) return default;
+                return I("meshes.maxBonesPerVertex", 4);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_maxBonesPerVertex");
+                if (!Measured(nameof(maxBonesPerVertex))) return;
+                if (value < 1 || value > 255)
+                    throw new ArgumentOutOfRangeException("maxBonesPerVertex", value, "Value must be in the range 1 - 255.");
+                SetI("meshes.maxBonesPerVertex", value);
+            }
+        }
+
+        public float minBoneWeight
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_minBoneWeight");
+                if (!Measured(nameof(minBoneWeight))) return default;
+                return Flt("meshes.minBoneWeight", 0.001f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_minBoneWeight");
+                if (!Measured(nameof(minBoneWeight))) return;
+                if (!(value >= 0f && value <= 1f))
+                    throw new ArgumentOutOfRangeException("minBoneWeight", value, "Value must be in the range 0 - 1.");
+                SetF("meshes.minBoneWeight", value);
+            }
+        }
+
+        public bool optimizeBones
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_optimizeBones");
+                if (!Measured(nameof(optimizeBones))) return default;
+                return B("meshes.optimizeBones", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_optimizeBones");
+                if (!Measured(nameof(optimizeBones))) return;
+                SetB("meshes.optimizeBones", value);
+            }
+        }
+
+        public bool importBlendShapeDeformPercent
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_importBlendShapeDeformPercent");
+                if (!Measured(nameof(importBlendShapeDeformPercent))) return default;
+                return B("importBlendShapeDeformPercent", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_importBlendShapeDeformPercent");
+                if (!Measured(nameof(importBlendShapeDeformPercent))) return;
+                SetB("importBlendShapeDeformPercent", value);
+            }
+        }
+
+        public float secondaryUVAngleDistortion
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_secondaryUVAngleDistortion");
+                if (!Measured(nameof(secondaryUVAngleDistortion))) return default;
+                return Flt("meshes.secondaryUVAngleDistortion", 8f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_secondaryUVAngleDistortion");
+                if (!Measured(nameof(secondaryUVAngleDistortion))) return;
+                SetF("meshes.secondaryUVAngleDistortion", value);
+            }
+        }
+
+        public float secondaryUVAreaDistortion
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_secondaryUVAreaDistortion");
+                if (!Measured(nameof(secondaryUVAreaDistortion))) return default;
+                return Flt("meshes.secondaryUVAreaDistortion", 15.000001f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_secondaryUVAreaDistortion");
+                if (!Measured(nameof(secondaryUVAreaDistortion))) return;
+                SetF("meshes.secondaryUVAreaDistortion", value);
+            }
+        }
+
+        public float secondaryUVHardAngle
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_secondaryUVHardAngle");
+                if (!Measured(nameof(secondaryUVHardAngle))) return default;
+                return Flt("meshes.secondaryUVHardAngle", 88f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_secondaryUVHardAngle");
+                if (!Measured(nameof(secondaryUVHardAngle))) return;
+                SetF("meshes.secondaryUVHardAngle", value);
+            }
+        }
+
+        public ModelImporterSecondaryUVMarginMethod secondaryUVMarginMethod
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_secondaryUVMarginMethod");
+                if (!Measured(nameof(secondaryUVMarginMethod))) return default;
+                return (ModelImporterSecondaryUVMarginMethod)I("meshes.secondaryUVMarginMethod", 1);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_secondaryUVMarginMethod");
+                if (!Measured(nameof(secondaryUVMarginMethod))) return;
+                SetI("meshes.secondaryUVMarginMethod", (int)value);
+            }
+        }
+
+        public float secondaryUVPackMargin
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_secondaryUVPackMargin");
+                if (!Measured(nameof(secondaryUVPackMargin))) return default;
+                return Flt("meshes.secondaryUVPackMargin", 4f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_secondaryUVPackMargin");
+                if (!Measured(nameof(secondaryUVPackMargin))) return;
+                SetF("meshes.secondaryUVPackMargin", value);
+            }
+        }
+
+        public float secondaryUVMinLightmapResolution
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_secondaryUVMinLightmapResolution");
+                if (!Measured(nameof(secondaryUVMinLightmapResolution))) return default;
+                return Flt("meshes.secondaryUVMinLightmapResolution", 40f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_secondaryUVMinLightmapResolution");
+                if (!Measured(nameof(secondaryUVMinLightmapResolution))) return;
+                SetF("meshes.secondaryUVMinLightmapResolution", value);
+            }
+        }
+
+        public float secondaryUVMinObjectScale
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_secondaryUVMinObjectScale");
+                if (!Measured(nameof(secondaryUVMinObjectScale))) return default;
+                return Flt("meshes.secondaryUVMinObjectScale", 1f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_secondaryUVMinObjectScale");
+                if (!Measured(nameof(secondaryUVMinObjectScale))) return;
+                SetF("meshes.secondaryUVMinObjectScale", value);
+            }
+        }
+
         public ModelImporterAnimationType animationType
         {
             get { CheckImporterState("get_animationType"); return (ModelImporterAnimationType)I("animationType", 2); }
-            set { CheckImporterState("set_animationType"); SetI("animationType", (int)value); }
+            set
+            {
+                CheckImporterState("set_animationType");
+                MetaSettings.SetInt(m_Settings, "animationType", (int)value);
+                if (Compat.ModelAudioImportersMeasured
+                    && (value == ModelImporterAnimationType.None || value == ModelImporterAnimationType.Legacy))
+                {
+                    MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.NoAvatar);
+                }
+                Changed();
+            }
+        }
+
+        public ModelImporterGenerateAnimations generateAnimations
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_generateAnimations");
+                if (!Measured(nameof(generateAnimations))) return default;
+                return (ModelImporterGenerateAnimations)I("animations.legacyGenerateAnimations", 4);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_generateAnimations");
+                if (!Measured(nameof(generateAnimations))) return;
+                SetI("animations.legacyGenerateAnimations", (int)value);
+            }
+        }
+
+        public bool bakeIK
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_bakeIK");
+                if (!Measured(nameof(bakeIK))) return default;
+                return B("animations.bakeSimulation");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_bakeIK");
+                if (!Measured(nameof(bakeIK))) return;
+                SetB("animations.bakeSimulation", value);
+            }
+        }
+
+        public bool isBakeIKSupported
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_isBakeIKSupported");
+                if (!Measured(nameof(isBakeIKSupported))) return default;
+                var ext = AssetExtension;
+                return ext.Equals(".mb", StringComparison.OrdinalIgnoreCase)
+                    || ext.Equals(".ma", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public bool resampleCurves
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_resampleCurves");
+                if (!Measured(nameof(resampleCurves))) return default;
+                return B("animations.resampleCurves", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_resampleCurves");
+                if (!Measured(nameof(resampleCurves))) return;
+                SetB("animations.resampleCurves", value);
+            }
+        }
+
+        [global::System.Obsolete("use resampleCurves instead.")]
+        public bool resampleRotations
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_resampleRotations");
+                if (!Measured(nameof(resampleRotations))) return default;
+                return B("animations.resampleCurves", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_resampleRotations");
+                if (!Measured(nameof(resampleRotations))) return;
+                SetB("animations.resampleCurves", value);
+            }
+        }
+
+        public bool removeConstantScaleCurves
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_removeConstantScaleCurves");
+                if (!Measured(nameof(removeConstantScaleCurves))) return default;
+                return B("animations.removeConstantScaleCurves");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_removeConstantScaleCurves");
+                if (!Measured(nameof(removeConstantScaleCurves))) return;
+                SetB("animations.removeConstantScaleCurves", value);
+            }
+        }
+
+        public bool optimizeGameObjects
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_optimizeGameObjects");
+                if (!Measured(nameof(optimizeGameObjects))) return default;
+                return B("animations.optimizeGameObjects");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_optimizeGameObjects");
+                if (!Measured(nameof(optimizeGameObjects))) return;
+                SetB("animations.optimizeGameObjects", value);
+            }
+        }
+
+        public string[] extraExposedTransformPaths
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_extraExposedTransformPaths");
+                if (!Measured(nameof(extraExposedTransformPaths))) return Array.Empty<string>();
+                return MetaSettings.StringArray(m_Settings, "animations.extraExposedTransformPaths");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_extraExposedTransformPaths");
+                if (!Measured(nameof(extraExposedTransformPaths))) return;
+                MetaSettings.SetStringArray(m_Settings, "animations.extraExposedTransformPaths", value);
+                Changed();
+            }
+        }
+
+        public string[] extraUserProperties
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_extraUserProperties");
+                if (!Measured(nameof(extraUserProperties))) return Array.Empty<string>();
+                return MetaSettings.StringArray(m_Settings, "animations.extraUserProperties");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_extraUserProperties");
+                if (!Measured(nameof(extraUserProperties))) return;
+                MetaSettings.SetStringArray(m_Settings, "animations.extraUserProperties", value);
+                Changed();
+            }
+        }
+
+        public ModelImporterAnimationCompression animationCompression
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_animationCompression");
+                if (!Measured(nameof(animationCompression))) return default;
+                return (ModelImporterAnimationCompression)I("animations.animationCompression", 1);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_animationCompression");
+                if (!Measured(nameof(animationCompression))) return;
+                SetI("animations.animationCompression", (int)value);
+            }
+        }
+
+        public bool importAnimatedCustomProperties
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_importAnimatedCustomProperties");
+                if (!Measured(nameof(importAnimatedCustomProperties))) return default;
+                return B("animations.importAnimatedCustomProperties");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_importAnimatedCustomProperties");
+                if (!Measured(nameof(importAnimatedCustomProperties))) return;
+                SetB("animations.importAnimatedCustomProperties", value);
+            }
+        }
+
+        public bool importConstraints
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_importConstraints");
+                if (!Measured(nameof(importConstraints))) return default;
+                return B("animations.importConstraints");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_importConstraints");
+                if (!Measured(nameof(importConstraints))) return;
+                SetB("animations.importConstraints", value);
+            }
+        }
+
+        public float animationRotationError
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_animationRotationError");
+                if (!Measured(nameof(animationRotationError))) return default;
+                return Flt("animations.animationRotationError", 0.5f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_animationRotationError");
+                if (!Measured(nameof(animationRotationError))) return;
+                SetF("animations.animationRotationError", value);
+            }
+        }
+
+        public float animationPositionError
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_animationPositionError");
+                if (!Measured(nameof(animationPositionError))) return default;
+                return Flt("animations.animationPositionError", 0.5f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_animationPositionError");
+                if (!Measured(nameof(animationPositionError))) return;
+                SetF("animations.animationPositionError", value);
+            }
+        }
+
+        public float animationScaleError
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_animationScaleError");
+                if (!Measured(nameof(animationScaleError))) return default;
+                return Flt("animations.animationScaleError", 0.5f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_animationScaleError");
+                if (!Measured(nameof(animationScaleError))) return;
+                SetF("animations.animationScaleError", value);
+            }
+        }
+
+        public WrapMode animationWrapMode
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_animationWrapMode");
+                if (!Measured(nameof(animationWrapMode))) return default;
+                return (WrapMode)I("animations.animationWrapMode", 0);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_animationWrapMode");
+                if (!Measured(nameof(animationWrapMode))) return;
+                SetI("animations.animationWrapMode", (int)value);
+            }
+        }
+
+        public ModelImporterHumanoidOversampling humanoidOversampling
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_humanoidOversampling");
+                if (!Measured(nameof(humanoidOversampling))) return default;
+                return (ModelImporterHumanoidOversampling)I("humanoidOversampling", 1);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_humanoidOversampling");
+                if (!Measured(nameof(humanoidOversampling))) return;
+                SetI("humanoidOversampling", (int)value);
+            }
+        }
+
+        public string motionNodeName
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_motionNodeName");
+                if (!Measured(nameof(motionNodeName))) return default;
+                return MetaSettings.String(m_Settings, "animations.motionNodeName", "");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_motionNodeName");
+                if (!Measured(nameof(motionNodeName))) return;
+                MetaSettings.Set(m_Settings, "animations.motionNodeName", value ?? "");
+                Changed();
+            }
+        }
+
+        public ModelImporterAvatarSetup avatarSetup
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_avatarSetup");
+                if (!Measured(nameof(avatarSetup))) return default;
+                return (ModelImporterAvatarSetup)I("avatarSetup", 0);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_avatarSetup");
+                if (!Measured(nameof(avatarSetup))) return;
+                SetI("avatarSetup", (int)value);
+            }
+        }
+
+        public Avatar sourceAvatar
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_sourceAvatar");
+                if (!Measured(nameof(sourceAvatar))) return default;
+                if (m_HasLiveSourceAvatar)
+                    return m_LiveSourceAvatar != null ? m_LiveSourceAvatar : null;
+                var node = MetaSettings.Find(m_Settings, "lastHumanDescriptionAvatarSource")
+                    ?? MetaSettings.Find(m_Settings, "sourceAvatar");
+                if (node == null) return null;
+                return ImporterMetaRefs.ResolveStored(node.AsRef(), typeof(Avatar)) as Avatar;
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_sourceAvatar");
+                if (!Measured(nameof(sourceAvatar))) return;
+                m_LiveSourceAvatar = value;
+                m_HasLiveSourceAvatar = true;
+                var formatted = ImporterMetaRefs.FormatObjectRef(value, default, hasLive: true);
+                MetaSettings.SetNode(m_Settings, "lastHumanDescriptionAvatarSource", formatted.ToNode());
+                if (value != null)
+                    MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.CopyFromOther);
+                else if ((ModelImporterAvatarSetup)I("avatarSetup", 0) == ModelImporterAvatarSetup.CopyFromOther)
+                    MetaSettings.SetInt(m_Settings, "avatarSetup", (int)ModelImporterAvatarSetup.CreateFromThisModel);
+                Changed();
+            }
+        }
+
+        public bool autoGenerateAvatarMappingIfUnspecified
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_autoGenerateAvatarMappingIfUnspecified");
+                if (!Measured(nameof(autoGenerateAvatarMappingIfUnspecified))) return default;
+                return B("autoGenerateAvatarMappingIfUnspecified", true);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_autoGenerateAvatarMappingIfUnspecified");
+                if (!Measured(nameof(autoGenerateAvatarMappingIfUnspecified))) return;
+                SetB("autoGenerateAvatarMappingIfUnspecified", value);
+            }
+        }
+
+        public string[] referencedClips
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_referencedClips");
+                if (!Measured(nameof(referencedClips))) return Array.Empty<string>();
+                return MetaSettings.StringArray(m_Settings, "referencedClips");
+            }
+        }
+
+        internal bool isAssetOlderOr42
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_isAssetOlderOr42");
+                if (!Measured(nameof(isAssetOlderOr42))) return default;
+                int version = I("serializedVersion", 22200);
+                return version > 0 && version <= 10100;
+            }
         }
 
         public bool importBlendShapes
@@ -725,6 +1835,187 @@ namespace UnityEditor
             set { CheckImporterState("set_importNormals"); SetI("tangentSpace.normalImportMode", (int)value); }
         }
 
+        [global::System.Obsolete("normalImportMode is deprecated. Use importNormals instead")]
+        public ModelImporterTangentSpaceMode normalImportMode
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_normalImportMode");
+                if (!Measured(nameof(normalImportMode))) return default;
+                return (ModelImporterTangentSpaceMode)I("tangentSpace.normalImportMode");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_normalImportMode");
+                if (!Measured(nameof(normalImportMode))) return;
+                SetI("tangentSpace.normalImportMode", (int)value);
+            }
+        }
+
+        public ModelImporterTangents importTangents
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_importTangents");
+                if (!Measured(nameof(importTangents))) return default;
+                return (ModelImporterTangents)I("tangentSpace.tangentImportMode", 3);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_importTangents");
+                if (!Measured(nameof(importTangents))) return;
+                SetI("tangentSpace.tangentImportMode", (int)value);
+            }
+        }
+
+        [global::System.Obsolete("tangentImportMode is deprecated. Use importTangents instead")]
+        public ModelImporterTangentSpaceMode tangentImportMode
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_tangentImportMode");
+                if (!Measured(nameof(tangentImportMode))) return default;
+                return (ModelImporterTangentSpaceMode)I("tangentSpace.tangentImportMode", 3);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_tangentImportMode");
+                if (!Measured(nameof(tangentImportMode))) return;
+                SetI("tangentSpace.tangentImportMode", (int)value);
+            }
+        }
+
+        [global::System.Obsolete("Please use tangentImportMode instead")]
+        public bool splitTangentsAcrossSeams
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_splitTangentsAcrossSeams");
+                if (!Measured(nameof(splitTangentsAcrossSeams))) return default;
+                return (ModelImporterTangents)I("tangentSpace.tangentImportMode", 3) == ModelImporterTangents.CalculateLegacyWithSplitTangents;
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_splitTangentsAcrossSeams");
+                if (!Measured(nameof(splitTangentsAcrossSeams))) return;
+                var cur = (ModelImporterTangents)I("tangentSpace.tangentImportMode", 3);
+                if (cur == ModelImporterTangents.CalculateLegacy && value)
+                    SetI("tangentSpace.tangentImportMode", (int)ModelImporterTangents.CalculateLegacyWithSplitTangents);
+                else if (cur == ModelImporterTangents.CalculateLegacyWithSplitTangents && !value)
+                    SetI("tangentSpace.tangentImportMode", (int)ModelImporterTangents.CalculateLegacy);
+            }
+        }
+
+        public bool isTangentImportSupported
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_isTangentImportSupported");
+                if (!Measured(nameof(isTangentImportSupported))) return default;
+                var ext = AssetExtension;
+                return !string.IsNullOrEmpty(ext) && !ext.Equals(".obj", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public float normalSmoothingAngle
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_normalSmoothingAngle");
+                if (!Measured(nameof(normalSmoothingAngle))) return default;
+                return Flt("tangentSpace.normalSmoothAngle", 60f);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_normalSmoothingAngle");
+                if (!Measured(nameof(normalSmoothingAngle))) return;
+                SetF("tangentSpace.normalSmoothAngle", value);
+            }
+        }
+
+        public ModelImporterNormalCalculationMode normalCalculationMode
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_normalCalculationMode");
+                if (!Measured(nameof(normalCalculationMode))) return default;
+                return (ModelImporterNormalCalculationMode)I("tangentSpace.normalCalculationMode", 4);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_normalCalculationMode");
+                if (!Measured(nameof(normalCalculationMode))) return;
+                SetI("tangentSpace.normalCalculationMode", (int)value);
+            }
+        }
+
+        public ModelImporterNormalSmoothingSource normalSmoothingSource
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_normalSmoothingSource");
+                if (!Measured(nameof(normalSmoothingSource))) return default;
+                return (ModelImporterNormalSmoothingSource)I("tangentSpace.normalSmoothingSource", 0);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_normalSmoothingSource");
+                if (!Measured(nameof(normalSmoothingSource))) return;
+                SetI("tangentSpace.normalSmoothingSource", (int)value);
+            }
+        }
+
+        public ModelImporterNormals importBlendShapeNormals
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_importBlendShapeNormals");
+                if (!Measured(nameof(importBlendShapeNormals))) return default;
+                return (ModelImporterNormals)I("tangentSpace.blendShapeNormalImportMode", 1);
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_importBlendShapeNormals");
+                if (!Measured(nameof(importBlendShapeNormals))) return;
+                SetI("tangentSpace.blendShapeNormalImportMode", (int)value);
+            }
+        }
+
+        internal bool legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes
+        {
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            get
+            {
+                CheckImporterState("get_legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes");
+                if (!Measured(nameof(legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes))) return default;
+                return B("tangentSpace.legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes");
+            }
+            [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+            set
+            {
+                CheckImporterState("set_legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes");
+                if (!Measured(nameof(legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes))) return;
+                SetB("tangentSpace.legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes", value);
+            }
+        }
+
         public bool importCameras
         {
             get { CheckImporterState("get_importCameras"); return MetaSettings.Bool(m_Settings, "meshes.importCameras", true); }
@@ -742,6 +2033,53 @@ namespace UnityEditor
             get { CheckImporterState("get_generateSecondaryUV"); return B("meshes.generateSecondaryUV"); }
             set { CheckImporterState("set_generateSecondaryUV"); SetB("meshes.generateSecondaryUV", value); }
         }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public bool ExtractTextures(string folderPath)
+        {
+            CheckImporterState(nameof(ExtractTextures));
+            if (!Measured(nameof(ExtractTextures))) return default;
+            if (string.IsNullOrEmpty(folderPath))
+                throw new ArgumentException("The path cannot be empty");
+            if (HasEmbeddedFbxTextures())
+            {
+                Stubs.Ignored("UnityEditor.ModelImporter.ExtractTextures.Embedded",
+                    $"ModelImporter.ExtractTextures: embedded texture extraction for '{assetPath}' into '{folderPath}' is not implemented.");
+                return false;
+            }
+            return true;
+        }
+
+        bool HasEmbeddedFbxTextures()
+        {
+            if (!AssetExtension.Equals(".fbx", StringComparison.OrdinalIgnoreCase)) return false;
+            var file = string.IsNullOrEmpty(assetPath) ? null : AssetDatabase.FileOf(assetPath);
+            if (string.IsNullOrEmpty(file) || !System.IO.File.Exists(file)) return false;
+            try
+            {
+                var bytes = System.IO.File.ReadAllBytes(file);
+                // Binary FBX starts with "Kaydara FBX Binary  \0"; embedded media carries a
+                // "Video" node with a "Content" child property.
+                return ContainsAsciiToken(bytes, "Video") && ContainsAsciiToken(bytes, "Content");
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        static bool ContainsAsciiToken(byte[] data, string token)
+        {
+            int n = token.Length;
+            if (data == null || data.Length < n) return false;
+            for (int i = 0; i <= data.Length - n; i++)
+            {
+                int j = 0;
+                while (j < n && data[i + j] == (byte)token[j]) j++;
+                if (j == n) return true;
+            }
+            return false;
+        }
     }
 
     /// <summary>The audio importer's settings, read from and written to its .meta section (the
@@ -750,6 +2088,13 @@ namespace UnityEditor
     {
         bool B(string path) => MetaSettings.Bool(m_Settings, path);
         void SetB(string path, bool value) { MetaSettings.SetBool(m_Settings, path, value); Changed(); }
+
+        static bool Measured(string member)
+        {
+            if (Compat.ModelAudioImportersMeasured) return true;
+            Stubs.NotImplemented("UnityEditor.AudioImporter." + member);
+            return false;
+        }
 
         public bool forceToMono
         {
@@ -774,29 +2119,321 @@ namespace UnityEditor
             get
             {
                 CheckImporterState("get_defaultSampleSettings");
-                return new AudioImporterSampleSettings
-                {
-                    loadType = (AudioClipLoadType)MetaSettings.Int(m_Settings, "defaultSettings.loadType"),
-                    sampleRateSetting = (AudioSampleRateSetting)MetaSettings.Int(m_Settings, "defaultSettings.sampleRateSetting"),
-                    sampleRateOverride = (uint)MetaSettings.Int(m_Settings, "defaultSettings.sampleRateOverride", 44100),
-                    compressionFormat = (AudioCompressionFormat)MetaSettings.Int(m_Settings, "defaultSettings.compressionFormat", 1),
-                    quality = MetaSettings.Float(m_Settings, "defaultSettings.quality", 1),
-                    conversionMode = MetaSettings.Int(m_Settings, "defaultSettings.conversionMode"),
-                    preloadAudioData = B("defaultSettings.preloadAudioData"),
-                };
+                return ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings"));
             }
             set
             {
                 CheckImporterState("set_defaultSampleSettings");
-                MetaSettings.SetInt(m_Settings, "defaultSettings.loadType", (int)value.loadType);
-                MetaSettings.SetInt(m_Settings, "defaultSettings.sampleRateSetting", (int)value.sampleRateSetting);
-                MetaSettings.SetInt(m_Settings, "defaultSettings.sampleRateOverride", value.sampleRateOverride);
-                MetaSettings.SetInt(m_Settings, "defaultSettings.compressionFormat", (int)value.compressionFormat);
-                MetaSettings.SetFloat(m_Settings, "defaultSettings.quality", value.quality);
-                MetaSettings.SetInt(m_Settings, "defaultSettings.conversionMode", value.conversionMode);
-                MetaSettings.SetBool(m_Settings, "defaultSettings.preloadAudioData", value.preloadAudioData);
+                WriteSampleSettingsToPath("defaultSettings", value);
                 Changed();
             }
+        }
+
+        static AudioImporterSampleSettings ReadSampleSettings(YNode node) => new AudioImporterSampleSettings
+        {
+            loadType = (AudioClipLoadType)(node?.Get("loadType")?.AsInt(0) ?? 0),
+            sampleRateSetting = (AudioSampleRateSetting)(node?.Get("sampleRateSetting")?.AsInt(0) ?? 0),
+            sampleRateOverride = (uint)(node?.Get("sampleRateOverride")?.AsInt(44100) ?? 44100),
+            compressionFormat = (AudioCompressionFormat)(node?.Get("compressionFormat")?.AsInt(1) ?? 1),
+            quality = node?.Get("quality") is { } q ? (float)q.AsDouble(1.0) : 1f,
+            conversionMode = node?.Get("conversionMode")?.AsInt(0) ?? 0,
+            preloadAudioData = node?.Get("preloadAudioData") is { } p && p.AsLong(0) != 0,
+        };
+
+        void WriteSampleSettingsToPath(string prefix, AudioImporterSampleSettings value)
+        {
+            MetaSettings.SetInt(m_Settings, prefix + ".loadType", (int)value.loadType);
+            MetaSettings.SetInt(m_Settings, prefix + ".sampleRateSetting", (int)value.sampleRateSetting);
+            MetaSettings.SetInt(m_Settings, prefix + ".sampleRateOverride", value.sampleRateOverride);
+            MetaSettings.SetInt(m_Settings, prefix + ".compressionFormat", (int)value.compressionFormat);
+            MetaSettings.SetFloat(m_Settings, prefix + ".quality", value.quality);
+            MetaSettings.SetInt(m_Settings, prefix + ".conversionMode", value.conversionMode);
+            MetaSettings.SetBool(m_Settings, prefix + ".preloadAudioData", value.preloadAudioData);
+        }
+
+        static YNode MakeOverrideNode(AudioImporterSampleSettings value) => new YNode
+        {
+            Kind = YKind.Map,
+            Keys = new[]
+            {
+                "serializedVersion",
+                "loadType",
+                "sampleRateSetting",
+                "sampleRateOverride",
+                "compressionFormat",
+                "quality",
+                "conversionMode",
+                "preloadAudioData",
+            },
+            Values = new[]
+            {
+                YNode.MakeScalar("2"),
+                YNode.MakeScalar(((int)value.loadType).ToString(CultureInfo.InvariantCulture)),
+                YNode.MakeScalar(((int)value.sampleRateSetting).ToString(CultureInfo.InvariantCulture)),
+                YNode.MakeScalar(value.sampleRateOverride.ToString(CultureInfo.InvariantCulture)),
+                YNode.MakeScalar(((int)value.compressionFormat).ToString(CultureInfo.InvariantCulture)),
+                YNode.MakeScalar(value.quality.ToString("R", CultureInfo.InvariantCulture)),
+                YNode.MakeScalar(value.conversionMode.ToString(CultureInfo.InvariantCulture)),
+                YNode.MakeScalar(value.preloadAudioData ? "1" : "0"),
+            },
+        };
+
+        static string CanonicalPlatformName(BuildTargetGroup group) => group switch
+        {
+            BuildTargetGroup.Standalone => "Standalone",
+            BuildTargetGroup.iOS => "iPhone",
+            BuildTargetGroup.Android => "Android",
+            BuildTargetGroup.WebGL => "WebGL",
+            BuildTargetGroup.WSA => "Windows Store Apps",
+            BuildTargetGroup.PS4 => "PS4",
+            BuildTargetGroup.XboxOne => "XboxOne",
+            BuildTargetGroup.tvOS => "tvOS",
+            BuildTargetGroup.Switch => "Switch",
+            BuildTargetGroup.LinuxHeadlessSimulation => "LinuxHeadlessSimulation",
+            BuildTargetGroup.GameCoreXboxSeries => "GameCoreXboxSeries",
+            BuildTargetGroup.GameCoreXboxOne => "GameCoreXboxOne",
+            BuildTargetGroup.PS5 => "PS5",
+            BuildTargetGroup.EmbeddedLinux => "EmbeddedLinux",
+            BuildTargetGroup.QNX => "QNX",
+            BuildTargetGroup.VisionOS => "VisionOS",
+            BuildTargetGroup.Switch2 => "Switch2",
+            BuildTargetGroup.Kepler => "Kepler",
+            _ => null,
+        };
+
+        static bool TryResolvePlatform(string platform, out string canonical, out BuildTargetGroup group)
+        {
+            canonical = null;
+            group = BuildTargetGroup.Unknown;
+            if (string.IsNullOrEmpty(platform)) return false;
+            switch (platform)
+            {
+                case "Standalone": canonical = "Standalone"; group = BuildTargetGroup.Standalone; return true;
+                case "iPhone":
+                case "iOS": canonical = "iPhone"; group = BuildTargetGroup.iOS; return true;
+                case "Android": canonical = "Android"; group = BuildTargetGroup.Android; return true;
+                case "WebGL": canonical = "WebGL"; group = BuildTargetGroup.WebGL; return true;
+                case "Windows Store Apps":
+                case "WSA": canonical = "Windows Store Apps"; group = BuildTargetGroup.WSA; return true;
+                case "PS4": canonical = "PS4"; group = BuildTargetGroup.PS4; return true;
+                case "XboxOne": canonical = "XboxOne"; group = BuildTargetGroup.XboxOne; return true;
+                case "tvOS": canonical = "tvOS"; group = BuildTargetGroup.tvOS; return true;
+                case "Switch": canonical = "Switch"; group = BuildTargetGroup.Switch; return true;
+                case "LinuxHeadlessSimulation": canonical = "LinuxHeadlessSimulation"; group = BuildTargetGroup.LinuxHeadlessSimulation; return true;
+                case "GameCoreXboxSeries": canonical = "GameCoreXboxSeries"; group = BuildTargetGroup.GameCoreXboxSeries; return true;
+                case "GameCoreXboxOne": canonical = "GameCoreXboxOne"; group = BuildTargetGroup.GameCoreXboxOne; return true;
+                case "PS5": canonical = "PS5"; group = BuildTargetGroup.PS5; return true;
+                case "EmbeddedLinux": canonical = "EmbeddedLinux"; group = BuildTargetGroup.EmbeddedLinux; return true;
+                case "QNX": canonical = "QNX"; group = BuildTargetGroup.QNX; return true;
+                case "VisionOS": canonical = "VisionOS"; group = BuildTargetGroup.VisionOS; return true;
+                case "Switch2": canonical = "Switch2"; group = BuildTargetGroup.Switch2; return true;
+                case "Kepler": canonical = "Kepler"; group = BuildTargetGroup.Kepler; return true;
+                default: return false;
+            }
+        }
+
+        static bool IsSupportedSampleSettings(BuildTargetGroup group, AudioImporterSampleSettings settings)
+        {
+            switch (group)
+            {
+                case BuildTargetGroup.WebGL:
+                    return settings.loadType == AudioClipLoadType.DecompressOnLoad
+                        && (settings.compressionFormat == AudioCompressionFormat.AAC
+                            || settings.compressionFormat == AudioCompressionFormat.Vorbis);
+                case BuildTargetGroup.iOS:
+                case BuildTargetGroup.tvOS:
+                case BuildTargetGroup.VisionOS:
+                    return settings.compressionFormat == AudioCompressionFormat.PCM
+                        || settings.compressionFormat == AudioCompressionFormat.Vorbis
+                        || settings.compressionFormat == AudioCompressionFormat.ADPCM
+                        || settings.compressionFormat == AudioCompressionFormat.MP3;
+                case BuildTargetGroup.PS4:
+                case BuildTargetGroup.PS5:
+                    return settings.compressionFormat == AudioCompressionFormat.PCM
+                        || settings.compressionFormat == AudioCompressionFormat.Vorbis
+                        || settings.compressionFormat == AudioCompressionFormat.ADPCM
+                        || settings.compressionFormat == AudioCompressionFormat.ATRAC9;
+                case BuildTargetGroup.XboxOne:
+                case BuildTargetGroup.GameCoreXboxOne:
+                case BuildTargetGroup.GameCoreXboxSeries:
+                    return settings.compressionFormat == AudioCompressionFormat.PCM
+                        || settings.compressionFormat == AudioCompressionFormat.Vorbis
+                        || settings.compressionFormat == AudioCompressionFormat.ADPCM
+                        || settings.compressionFormat == AudioCompressionFormat.XMA;
+                default:
+                    return settings.compressionFormat == AudioCompressionFormat.PCM
+                        || settings.compressionFormat == AudioCompressionFormat.Vorbis
+                        || settings.compressionFormat == AudioCompressionFormat.ADPCM;
+            }
+        }
+
+        static AudioImporterSampleSettings AdjustDefaultForPlatform(BuildTargetGroup group, AudioImporterSampleSettings defaults)
+        {
+            if (group == BuildTargetGroup.WebGL)
+            {
+                defaults.loadType = AudioClipLoadType.DecompressOnLoad;
+                defaults.sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate;
+                defaults.compressionFormat = AudioCompressionFormat.AAC;
+            }
+            return defaults;
+        }
+
+        YNode FindPlatformOverride(string canonical, BuildTargetGroup group)
+        {
+            var map = m_Settings?.Get("platformSettingOverrides");
+            if (map == null || map.Kind != YKind.Map) return null;
+            if (map.Get(canonical) is { Kind: YKind.Map } byName) return byName;
+            if (group != BuildTargetGroup.Unknown)
+            {
+                string numeric = ((int)group).ToString(CultureInfo.InvariantCulture);
+                if (map.Get(numeric) is { Kind: YKind.Map } byId) return byId;
+            }
+            return null;
+        }
+
+        bool ContainsOverrideCore(string platform)
+        {
+            if (!TryResolvePlatform(platform, out var canonical, out var group)) return false;
+            return FindPlatformOverride(canonical, group) != null;
+        }
+
+        AudioImporterSampleSettings GetOverrideCore(string platform)
+        {
+            if (TryResolvePlatform(platform, out var canonical, out var group))
+            {
+                if (FindPlatformOverride(canonical, group) is { } found)
+                    return ReadSampleSettings(found);
+                return AdjustDefaultForPlatform(group, ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings")));
+            }
+            return ReadSampleSettings(MetaSettings.Find(m_Settings, "defaultSettings"));
+        }
+
+        bool SetOverrideCore(string platform, AudioImporterSampleSettings settings)
+        {
+            if (!TryResolvePlatform(platform, out var canonical, out var group)) return false;
+            if (!IsSupportedSampleSettings(group, settings)) return false;
+            var map = m_Settings?.Get("platformSettingOverrides");
+            if (map == null || map.Kind != YKind.Map)
+            {
+                map = new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() };
+                MetaSettings.SetNode(m_Settings, "platformSettingOverrides", map);
+            }
+            if (group != BuildTargetGroup.Unknown)
+                MetaSettings.RemoveKey(map, ((int)group).ToString(CultureInfo.InvariantCulture));
+            MetaSettings.SetNode(map, canonical, MakeOverrideNode(settings));
+            Changed();
+            return true;
+        }
+
+        bool ClearOverrideCore(string platform)
+        {
+            if (!TryResolvePlatform(platform, out var canonical, out var group)) return false;
+            var map = m_Settings?.Get("platformSettingOverrides");
+            if (map == null || map.Kind != YKind.Map) return false;
+            bool removed = MetaSettings.RemoveKey(map, canonical);
+            if (group != BuildTargetGroup.Unknown)
+                removed |= MetaSettings.RemoveKey(map, ((int)group).ToString(CultureInfo.InvariantCulture));
+            if (removed) Changed();
+            return removed;
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public bool ContainsSampleSettingsOverride(string platform)
+        {
+            CheckImporterState(nameof(ContainsSampleSettingsOverride));
+            if (!Measured(nameof(ContainsSampleSettingsOverride))) return default;
+            return ContainsOverrideCore(platform);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public bool ContainsSampleSettingsOverride(BuildTargetGroup platformGroup)
+        {
+            CheckImporterState(nameof(ContainsSampleSettingsOverride));
+            if (!Measured(nameof(ContainsSampleSettingsOverride))) return default;
+            var name = CanonicalPlatformName(platformGroup);
+            return name != null && ContainsOverrideCore(name);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        internal bool Internal_ContainsSampleSettingsOverride(string platform)
+        {
+            CheckImporterState(nameof(Internal_ContainsSampleSettingsOverride));
+            if (!Measured(nameof(Internal_ContainsSampleSettingsOverride))) return default;
+            return ContainsOverrideCore(platform);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public AudioImporterSampleSettings GetOverrideSampleSettings(string platform)
+        {
+            CheckImporterState(nameof(GetOverrideSampleSettings));
+            if (!Measured(nameof(GetOverrideSampleSettings))) return default;
+            return GetOverrideCore(platform);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public AudioImporterSampleSettings GetOverrideSampleSettings(BuildTargetGroup platformGroup)
+        {
+            CheckImporterState(nameof(GetOverrideSampleSettings));
+            if (!Measured(nameof(GetOverrideSampleSettings))) return default;
+            return GetOverrideCore(CanonicalPlatformName(platformGroup));
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        internal AudioImporterSampleSettings Internal_GetOverrideSampleSettings(string platform)
+        {
+            CheckImporterState(nameof(Internal_GetOverrideSampleSettings));
+            if (!Measured(nameof(Internal_GetOverrideSampleSettings))) return default;
+            return GetOverrideCore(platform);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public bool SetOverrideSampleSettings(string platform, AudioImporterSampleSettings settings)
+        {
+            CheckImporterState(nameof(SetOverrideSampleSettings));
+            if (!Measured(nameof(SetOverrideSampleSettings))) return default;
+            return SetOverrideCore(platform, settings);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public bool SetOverrideSampleSettings(BuildTargetGroup platformGroup, AudioImporterSampleSettings settings)
+        {
+            CheckImporterState(nameof(SetOverrideSampleSettings));
+            if (!Measured(nameof(SetOverrideSampleSettings))) return default;
+            var name = CanonicalPlatformName(platformGroup);
+            return name != null && SetOverrideCore(name, settings);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        internal bool Internal_SetOverrideSampleSettings(string platform, AudioImporterSampleSettings settings)
+        {
+            CheckImporterState(nameof(Internal_SetOverrideSampleSettings));
+            if (!Measured(nameof(Internal_SetOverrideSampleSettings))) return default;
+            return SetOverrideCore(platform, settings);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public bool ClearSampleSettingOverride(string platform)
+        {
+            CheckImporterState(nameof(ClearSampleSettingOverride));
+            if (!Measured(nameof(ClearSampleSettingOverride))) return default;
+            return ClearOverrideCore(platform);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        public bool ClearSampleSettingOverride(BuildTargetGroup platformGroup)
+        {
+            CheckImporterState(nameof(ClearSampleSettingOverride));
+            if (!Measured(nameof(ClearSampleSettingOverride))) return default;
+            var name = CanonicalPlatformName(platformGroup);
+            return name != null && ClearOverrideCore(name);
+        }
+
+        [Unbound.ImplementedIn(Compat.ModelAudioImportersFamily)]
+        internal bool Internal_ClearSampleSettingOverride(string platformGroup)
+        {
+            CheckImporterState(nameof(Internal_ClearSampleSettingOverride));
+            if (!Measured(nameof(Internal_ClearSampleSettingOverride))) return default;
+            return ClearOverrideCore(platformGroup);
         }
     }
 
@@ -829,6 +2466,119 @@ namespace UnityEditor
     {
         Import = 0,
         Calculate = 1,
+        None = 2,
+    }
+
+    [global::System.Flags]
+    public enum MeshOptimizationFlags
+    {
+        PolygonOrder = 1,
+        VertexOrder = 2,
+        Everything = -1,
+    }
+
+    public enum ModelImporterAnimationCompression
+    {
+        Off = 0,
+        KeyframeReduction = 1,
+        KeyframeReductionAndCompression = 2,
+        Optimal = 3,
+    }
+
+    public enum ModelImporterAvatarSetup
+    {
+        NoAvatar = 0,
+        [Tooltip("Create an Avatar based on the model from this file.")] CreateFromThisModel = 1,
+        [InspectorName("Copy From Other Avatar")] [Tooltip("Copy an Avatar from another file to import muscle clip. No avatar will be created.")] CopyFromOther = 2,
+    }
+
+    public enum ModelImporterGenerateAnimations
+    {
+        None = 0,
+        GenerateAnimations = 4,
+        InRoot = 3,
+        InOriginalRoots = 1,
+        InNodes = 2,
+    }
+
+    public enum ModelImporterHumanoidOversampling
+    {
+        X1 = 1,
+        X2 = 2,
+        X4 = 4,
+        X8 = 8,
+    }
+
+    public enum ModelImporterIndexFormat
+    {
+        Auto = 0,
+        [InspectorName("16 bits")] UInt16 = 1,
+        [InspectorName("32 bits")] UInt32 = 2,
+    }
+
+    public enum ModelImporterMaterialLocation
+    {
+        [InspectorName("Use External Materials (Legacy)")] [Tooltip("Use external materials if found in the project.")] External = 0,
+        [InspectorName("Use Embedded Materials")] [Tooltip("Embed the material inside the imported asset.")] InPrefab = 1,
+    }
+
+    public enum ModelImporterMaterialName
+    {
+        BasedOnTextureName = 0,
+        BasedOnMaterialName = 1,
+        BasedOnModelNameAndMaterialName = 2,
+        [global::System.Obsolete("You should use ModelImporterMaterialName.BasedOnTextureName instead, because it it less complicated and behaves in more consistent way.")] BasedOnTextureName_Or_ModelNameAndMaterialName = 3,
+    }
+
+    public enum ModelImporterMaterialSearch
+    {
+        Local = 0,
+        RecursiveUp = 1,
+        Everywhere = 2,
+    }
+
+    public enum ModelImporterNormalCalculationMode
+    {
+        [InspectorName("Unweighted (Legacy)")] Unweighted_Legacy = 0,
+        Unweighted = 1,
+        AreaWeighted = 2,
+        AngleWeighted = 3,
+        AreaAndAngleWeighted = 4,
+    }
+
+    public enum ModelImporterNormalSmoothingSource
+    {
+        PreferSmoothingGroups = 0,
+        FromSmoothingGroups = 1,
+        FromAngle = 2,
+        None = 3,
+    }
+
+    public enum ModelImporterSecondaryUVMarginMethod
+    {
+        Manual = 0,
+        Calculate = 1,
+    }
+
+    public enum ModelImporterSkinWeights
+    {
+        Standard = 0,
+        Custom = 1,
+    }
+
+    public enum ModelImporterTangentSpaceMode
+    {
+        [global::System.Obsolete("Use ModelImporterNormals.Import instead")] Import = 0,
+        [global::System.Obsolete("Use ModelImporterNormals.Calculate instead")] Calculate = 1,
+        [global::System.Obsolete("Use ModelImporterNormals.None instead")] None = 2,
+    }
+
+    public enum ModelImporterTangents
+    {
+        Import = 0,
+        CalculateLegacy = 1,
+        CalculateLegacyWithSplitTangents = 4,
+        [InspectorName("Calculate Mikktspace")] CalculateMikk = 3,
         None = 2,
     }
 
