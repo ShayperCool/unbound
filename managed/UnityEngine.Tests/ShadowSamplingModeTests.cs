@@ -134,7 +134,7 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void TemporaryShadowMapPoolReuseMidBufferReleaseAndFilterClamp()
+        public void TemporaryShadowMapPoolBucketsMidBufferReleaseAndStreamFilterClamp()
         {
             var compareDesc = new RenderTextureDescriptor(17, 19, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt)
             {
@@ -148,17 +148,16 @@ namespace UnityEngine.Tests
             int id1 = Shader.PropertyToID("_ShadowPoolTest1");
             int id2 = Shader.PropertyToID("_ShadowPoolTest2");
 
-            RenderTexture first = null;
             try
             {
-                // (a) SRP KeepShadowSamplingMode = true leaves released temp shadow map in RawDepth;
-                // subsequent CompareDepths GetTemporary must reuse the same pooled instance and restore CompareDepths.
+                // (a) Pool keys keep shadowSamplingMode buckets separate so a RawDepth/Point temporary
+                // left behind by SRP does not leak FilterMode.Point into a CompareDepths GetTemporary request.
                 var srpGet = new CommandBuffer();
                 srpGet.GetTemporaryRT(id1, compareDesc, FilterMode.Bilinear);
                 srpGet.SetShadowSamplingMode(id1, ShadowSamplingMode.RawDepth);
                 srpGet.ExecuteIn(new CommandBuffer.Context { KeepShadowSamplingMode = true });
                 srpGet.Release();
-                Assert.True(CommandBuffer.NamedTemporaries.TryGetValue(id1, out first));
+                Assert.True(CommandBuffer.NamedTemporaries.TryGetValue(id1, out var first));
                 first.Create();
                 Assert.Equal(RenderTexture.ShadowSamplingMeasured ? ShadowSamplingMode.RawDepth : ShadowSamplingMode.CompareDepths, first.descriptor.shadowSamplingMode);
 
@@ -167,64 +166,102 @@ namespace UnityEngine.Tests
                 srpRel.ExecuteIn(new CommandBuffer.Context { KeepShadowSamplingMode = true });
                 srpRel.Release();
 
-                var reused = RenderTexture.GetTemporary(compareDesc);
+                var freshCompare = RenderTexture.GetTemporary(compareDesc);
                 try
                 {
                     if (RenderTexture.ShadowSamplingMeasured)
-                        Assert.Same(first, reused);
-                    Assert.Equal(ShadowSamplingMode.CompareDepths, reused.descriptor.shadowSamplingMode);
+                        Assert.NotSame(first, freshCompare);
+                    Assert.Equal(ShadowSamplingMode.CompareDepths, freshCompare.descriptor.shadowSamplingMode);
+                    Assert.Equal(FilterMode.Bilinear, freshCompare.filterMode);
                 }
-                finally { RenderTexture.ReleaseTemporary(reused); }
+                finally { RenderTexture.ReleaseTemporary(freshCompare); }
 
-                // ShadowSamplingMode.None must NOT reuse a shadow-sampling pooled texture.
+                if (RenderTexture.ShadowSamplingMeasured)
+                {
+                    var reusedRaw = RenderTexture.GetTemporary(rawDesc);
+                    try
+                    {
+                        Assert.Same(first, reusedRaw);
+                        Assert.Equal(ShadowSamplingMode.RawDepth, reusedRaw.descriptor.shadowSamplingMode);
+                    }
+                    finally { RenderTexture.ReleaseTemporary(reusedRaw); }
+                }
+
+                // ShadowSamplingMode.None never reuses a CompareDepths or RawDepth temporary.
                 var noneRt = RenderTexture.GetTemporary(noneDesc);
                 try
                 {
                     Assert.NotSame(first, noneRt);
+                    Assert.NotSame(freshCompare, noneRt);
                     Assert.Equal(ShadowSamplingMode.None, noneRt.descriptor.shadowSamplingMode);
                 }
                 finally { RenderTexture.ReleaseTemporary(noneRt); }
 
-                // (b) Releasing a shadow-modified temporary RT mid-buffer and acquiring a RawDepth temporary
-                // must restore/clear ModifiedShadowMap on release so ExecuteIn's finally does not clobber id2.
+                // (b) Releasing a shadow-modified temporary RT mid-buffer restores it to CompareDepths
+                // and clears ModifiedShadowMap on release so a reused temporary keeps its own filterMode.
                 var midRel = new CommandBuffer();
                 midRel.GetTemporaryRT(id1, compareDesc, FilterMode.Bilinear);
                 midRel.SetShadowSamplingMode(id1, ShadowSamplingMode.RawDepth);
                 midRel.ReleaseTemporaryRT(id1);
-                midRel.GetTemporaryRT(id2, rawDesc, FilterMode.Point);
+                midRel.GetTemporaryRT(id2, compareDesc, FilterMode.Point);
                 midRel.ExecuteIn(new CommandBuffer.Context());
                 midRel.Release();
                 Assert.True(CommandBuffer.NamedTemporaries.TryGetValue(id2, out var second));
-                if (RenderTexture.ShadowSamplingMeasured)
-                    Assert.Same(first, second);
-                Assert.Equal(ShadowSamplingMode.RawDepth, second.descriptor.shadowSamplingMode);
+                Assert.Same(freshCompare, second);
+                Assert.Equal(ShadowSamplingMode.CompareDepths, second.descriptor.shadowSamplingMode);
                 Assert.Equal(FilterMode.Point, second.filterMode);
                 CommandBuffer.ReleaseNamedTemporaries();
 
-                // Overwriting the same nameID mid-buffer must also restore/clear ModifiedShadowMap before reuse.
+                // Overwriting the same nameID mid-buffer also restores and clears ModifiedShadowMap before reuse.
                 var overwrite = new CommandBuffer();
                 overwrite.GetTemporaryRT(id1, compareDesc, FilterMode.Bilinear);
                 overwrite.SetShadowSamplingMode(id1, ShadowSamplingMode.RawDepth);
-                overwrite.GetTemporaryRT(id1, rawDesc, FilterMode.Point);
+                overwrite.GetTemporaryRT(id1, compareDesc, FilterMode.Point);
                 overwrite.ExecuteIn(new CommandBuffer.Context());
                 overwrite.Release();
                 Assert.True(CommandBuffer.NamedTemporaries.TryGetValue(id1, out var third));
-                Assert.Equal(ShadowSamplingMode.RawDepth, third.descriptor.shadowSamplingMode);
+                Assert.Equal(ShadowSamplingMode.CompareDepths, third.descriptor.shadowSamplingMode);
+                Assert.Equal(FilterMode.Point, third.filterMode);
                 CommandBuffer.ReleaseNamedTemporaries();
 
-                // (c) Out-of-range FilterMode values are clamped when encoded into the command stream.
-                var oddFilter = MakeDepthRt(ShadowSamplingMode.CompareDepths, create: true, filter: (FilterMode)5);
-                var oddCmd = new CommandBuffer();
-                oddCmd.SetShadowSamplingMode(oddFilter, ShadowSamplingMode.RawDepth);
-                Graphics.ExecuteCommandBuffer(oddCmd);
-                oddCmd.Release();
-                Assert.Equal(ShadowSamplingMode.CompareDepths, oddFilter.descriptor.shadowSamplingMode);
-                Assert.Equal((FilterMode)5, oddFilter.filterMode);
+                // (c) Out-of-range FilterMode values are clamped to [0, 2] when encoded into GfxStream.
+                AssertStreamFilterClamp((FilterMode)5, expectedClampedByte: 2);
+                AssertStreamFilterClamp((FilterMode)(-3), expectedClampedByte: 0);
             }
             finally
             {
                 CommandBuffer.ReleaseNamedTemporaries();
             }
+        }
+
+        void AssertStreamFilterClamp(FilterMode initialFilter, byte expectedClampedByte)
+        {
+            var rt = MakeDepthRt(ShadowSamplingMode.CompareDepths, create: true, filter: initialFilter);
+            var cmd = new CommandBuffer();
+            cmd.SetShadowSamplingMode(rt, ShadowSamplingMode.RawDepth);
+            GfxStream.Flush();
+            cmd.ExecuteIn(new CommandBuffer.Context());
+            cmd.Release();
+
+            Assert.Equal(ShadowSamplingMode.CompareDepths, rt.descriptor.shadowSamplingMode);
+            Assert.Equal(initialFilter, rt.filterMode);
+            if (RenderTexture.ShadowSamplingMeasured)
+            {
+                var recorded = GfxStream.Recorded;
+                // Two 11-byte ShadowSamplingModeOp (40) records: RawDepth+Point, then CompareDepths+clamped initialFilter.
+                Assert.Equal(22, recorded.Length);
+                Assert.Equal((byte)40, recorded[0]);
+                Assert.Equal((byte)0, recorded[9]);
+                Assert.Equal((byte)0, recorded[10]);
+                Assert.Equal((byte)40, recorded[11]);
+                Assert.Equal((byte)1, recorded[20]);
+                Assert.Equal(expectedClampedByte, recorded[21]);
+            }
+            else
+            {
+                Assert.Equal(0, GfxStream.Recorded.Length);
+            }
+            GfxStream.Flush();
         }
 
         [Fact]

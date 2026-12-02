@@ -126,7 +126,9 @@ namespace UnityEngine.Rendering
             internal bool MeasureImmediateMaterialDraws;
             /// <summary>ScriptableRenderContext.ExecuteCommandBuffer leaves SetShadowSamplingMode
             /// changes active after the buffer finishes; Graphics.ExecuteCommandBuffer and built-in
-            /// camera/light events restore CompareDepths and the saved filterMode (tests/projects/shadowsampling).</summary>
+            /// camera/light events restore CompareDepths and the saved filterMode (tests/projects/shadowsampling).
+            /// Only a single modified shadow map is tracked per buffer (changing multiple distinct
+            /// shadow maps in one command buffer is unmeasured).</summary>
             internal bool KeepShadowSamplingMode;
             internal RenderTexture ModifiedShadowMap;
             internal FilterMode SavedShadowFilterMode;
