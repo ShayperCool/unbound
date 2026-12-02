@@ -1117,3 +1117,11 @@ two agreeing Unity 6000.0.71f1 Linux GPU Editor captures (`q846-tpc-a` and
 `q846-tpc-b`). All 23 new rows match Unbound directly with zero new queued
 differences; none of the nine types allocates a `UnityEngine.Object`, so no
 existing reference row or queued `instanceID` changes.
+
+The tile editor slice (`mac/q814-tile-editor`) adds two inventory entries
+(`UnityEditor.TileBaseEditor` and `UnityEditor.TileEditor`, both `scriptable`
+candidates) and 16 byte-identical rows from two agreeing Unity 6000.0.71f1 Linux
+GPU Editor captures (`q846-tile-a` and `q846-tile-b`). All 16 new rows match
+Unbound directly with zero new queued differences; the two queued
+`TextCore.Text` `instanceID` entries record the expected `-28` shift (`2`
+`ScriptableObject` types × `7` property rows each).
