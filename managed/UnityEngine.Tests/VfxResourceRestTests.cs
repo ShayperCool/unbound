@@ -408,7 +408,7 @@ namespace UnityEngine.Tests
         public void ResourceHelpersAndResyncMaterials_HandleEdgeCases()
         {
             using (TestRelease.Pin(TestRelease.Measured))
-            using (AssetDatabase.ListForTests("[{\"guid\":\"11111111111111111111111111111111\",\"path\":\"Assets/Existing.mat\"},{\"guid\":\"22222222222222222222222222222222\",\"path\":\"Assets/Test.vfx\"}]"))
+            using (AssetDatabase.ListForTests("[{\"guid\":\"11111111111111111111111111111111\",\"path\":\"Assets/Existing.mat\"},{\"guid\":\"22222222222222222222222222222222\",\"path\":\"Assets/Test.vfx\"},{\"guid\":\"33333333333333333333333333333333\",\"path\":\"Assets/Evict.vfx\"}]"))
             {
                 var res = new VisualEffectResource();
                 var asset = VisualEffectAsset.Create();
@@ -423,12 +423,26 @@ namespace UnityEngine.Tests
                     VisualEffectResource.DeleteAtPath("Assets/Test.vfx");
                     res.m_AssetGuid = "22222222222222222222222222222222";
                     Assert.Equal("Assets/Test.vfx", AssetDatabase.GetAssetPath(res));
-                    // Deleting the asset from AssetDatabase makes GetAssetPath return "" (not a stale deleted path).
+                    // Deleting the asset from AssetDatabase populates s_DeletedPathByGuid so GUIDToAssetPath
+                    // still returns the historical path, while GetAssetPath(res) must return "".
+                    var deletedPaths = (Dictionary<string, string>)typeof(AssetDatabase)
+                        .GetField("s_DeletedPathByGuid", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
+                        .GetValue(null);
                     using (AssetDatabase.ListForTests("[]"))
                     {
-                        Assert.Equal("", AssetDatabase.GetAssetPath(res));
+                        deletedPaths["22222222222222222222222222222222"] = "Assets/Test.vfx";
+                        try
+                        {
+                            Assert.Equal("Assets/Test.vfx", AssetDatabase.GUIDToAssetPath(res.m_AssetGuid));
+                            Assert.Equal("", AssetDatabase.GetAssetPath(res));
+                        }
+                        finally
+                        {
+                            deletedPaths.Remove("22222222222222222222222222222222");
+                        }
                     }
                     // EvictResource immediately detaches SourceObjects from LoadedFile/s_Objects while preserving MainObject.
+                    // Also verify SetAssetPath(ownPath) is silent before eviction and logs Stubs.Ignored after eviction.
                     const string evictGuid = "33333333333333333333333333333333";
                     var evictAsset = VisualEffectAsset.Create();
                     var evictRes = new VisualEffectResource { m_Object = evictAsset, m_AssetGuid = evictGuid };
@@ -439,10 +453,21 @@ namespace UnityEngine.Tests
                         evictFile.SourceObjects = new HashSet<Object>(ReferenceEqualityComparer.Instance) { evictRes };
                         Assert.True(AssetDatabaseRuntime.TryGetLocation(evictRes, out _, out _));
                         Assert.True(AssetDatabaseRuntime.TryGetLocation(evictAsset, out _, out _));
+
+                        messages.Clear();
+                        Stubs.Forget("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
+                        evictRes.SetAssetPath("Assets/Evict.vfx");
+                        Assert.Empty(messages);
+
                         VisualEffectImports.EvictResource(evictGuid);
                         Assert.False(AssetDatabaseRuntime.TryGetLocation(evictRes, out _, out _));
                         Assert.True(AssetDatabaseRuntime.TryGetLocation(evictAsset, out _, out _));
                         Assert.Null(evictFile.SourceObjects);
+
+                        messages.Clear();
+                        Stubs.Forget("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
+                        evictRes.SetAssetPath("Assets/Evict.vfx");
+                        Assert.Contains(messages, m => m.Contains("UnityEditor.VFX.VisualEffectResource.SetAssetPath", StringComparison.Ordinal));
                     }
                     finally
                     {
@@ -453,6 +478,15 @@ namespace UnityEngine.Tests
                     res.m_AssetGuid = null;
                     res.SetAssetPath("Assets/DoesNotExist.vfx");
                     Assert.Contains(messages, m => m.Contains("Invalid path:Assets/DoesNotExist.vfx", StringComparison.Ordinal));
+
+                    // Calling SetAssetPath with another existing unloaded .vfx path emits Stubs.Ignored
+                    // without loading/importing the target asset.
+                    messages.Clear();
+                    Stubs.Forget("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
+                    res.SetAssetPath("Assets/Test.vfx");
+                    Assert.Contains(messages, m => m.Contains("UnityEditor.VFX.VisualEffectResource.SetAssetPath", StringComparison.Ordinal));
+                    Assert.DoesNotContain(messages, m => m.Contains("22222222222222222222222222222222", StringComparison.Ordinal));
+                    Assert.False(AssetDatabaseRuntime.IsMainLoaded("22222222222222222222222222222222"));
 
                     Stubs.Forget("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
                     res.SetAssetPath("Assets/Existing.mat");

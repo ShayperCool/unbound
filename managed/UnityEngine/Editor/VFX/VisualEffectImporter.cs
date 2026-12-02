@@ -195,26 +195,15 @@ namespace Unbound.Runtime
             resource.m_Object = main;
             resource.m_AssetGuid = guid;
 
-            var removed = new List<long>();
-            if (file.SourceObjects != null)
-            {
-                var toRemove = new List<long>();
-                foreach (var pair in file.Objects)
-                    if (pair.Key != AssetFileId && file.SourceObjects.Contains(pair.Value))
-                        toRemove.Add(pair.Key);
-                foreach (long id in toRemove)
-                {
-                    file.Objects.Remove(id);
-                    if (!fresh.Objects.ContainsKey(id)) removed.Add(id);
-                }
-            }
             foreach (var pair in fresh.Objects)
                 if (pair.Key != AssetFileId)
                     file.Objects[pair.Key] = pair.Value;
             file.SourceObjects = new HashSet<Object>(contents, ReferenceEqualityComparer.Instance) { resource };
-            AssetDatabaseRuntime.RefreshObjects(file, removed);
+            AssetDatabaseRuntime.RefreshObjects(file, s_NoRemoved);
             return resource;
         }
+
+        static readonly List<long> s_NoRemoved = new List<long>();
 
         /// <summary>The resource of the graph file at a path; null for another asset.</summary>
         internal static VisualEffectResource ResourceAtPath(string path)
