@@ -15,6 +15,7 @@
     "managed/UnityEngine/Graphics/SpriteMask.cs",
     "managed/UnityEngine/Graphics/Srp/SrpCore.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Terrain/TerrainData.cs",
     "managed/UnityEngine/Terrain/TerrainUtility.cs",
     "tests/projects/terraintoolsstatic/",
     "tests/projects/analyticssession/ProjectSettings/",

@@ -863,12 +863,35 @@ namespace UnityEngine
         /// missing prefab are Unbound's choices (unmeasured).</summary>
         internal static bool IsPersistentPrefab(GameObject prefab) => prefab != null && (prefab.IsPersistentAsset || prefab.m_IsPrefabAsset);
 
+        internal struct TreePrototypeBoundsSnapshot
+        {
+            internal bool Renderable;
+            internal Vector3 Extent;
+        }
+
+        internal TreePrototypeBoundsSnapshot[] m_TreePrototypeBoundsCache;
+
         void RefreshTreePrototypes()
         {
             foreach (var prototype in m_TreePrototypes)
                 if (prototype?.m_Prefab is GameObject prefab && !IsPersistentPrefab(prefab))
                     Debug.LogError($"Tree '{prefab.name}' couldn't be selected because it is not persistent.", this);
+            m_TreePrototypeBoundsCache = UnityEditor.TerrainInspectorUtil.SnapshotPrototypeBounds(m_TreePrototypes);
             TreesChanged();
+        }
+
+        internal bool TryGetTreePrototypeBounds(int prototypeIndex, out Vector3 extent)
+        {
+            if (prototypeIndex < 0 || prototypeIndex >= m_TreePrototypes.Length)
+            {
+                extent = new Vector3(float.NaN, float.NaN, float.NaN);
+                return false;
+            }
+            if (m_TreePrototypeBoundsCache == null || m_TreePrototypeBoundsCache.Length != m_TreePrototypes.Length)
+                m_TreePrototypeBoundsCache = UnityEditor.TerrainInspectorUtil.SnapshotPrototypeBounds(m_TreePrototypes);
+            var entry = m_TreePrototypeBoundsCache[prototypeIndex];
+            extent = entry.Extent;
+            return entry.Renderable;
         }
 
         internal void RemoveTreePrototype(int index)
@@ -876,6 +899,16 @@ namespace UnityEngine
             var list = new List<TreePrototype>(m_TreePrototypes);
             list.RemoveAt(index);
             m_TreePrototypes = list.ToArray();
+            if (m_TreePrototypeBoundsCache != null && index >= 0 && index < m_TreePrototypeBoundsCache.Length)
+            {
+                var cache = new List<TreePrototypeBoundsSnapshot>(m_TreePrototypeBoundsCache);
+                cache.RemoveAt(index);
+                m_TreePrototypeBoundsCache = cache.ToArray();
+            }
+            else
+            {
+                m_TreePrototypeBoundsCache = null;
+            }
             TreesChanged();
         }
 

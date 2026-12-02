@@ -84,7 +84,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.TerrainInspectorUtil.PrototypeIsRenderable");
                 return default;
             }
-            return TryGetPrototypeBounds(terrainData, prototypeIndex, out _);
+            return terrainData != null && terrainData.TryGetTreePrototypeBounds(prototypeIndex, out _);
         }
 
         [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
@@ -95,18 +95,41 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.TerrainInspectorUtil.GetPrototypeExtent");
                 return default;
             }
-            return TryGetPrototypeBounds(terrainData, prototypeIndex, out var bounds)
-                ? bounds.extents
+            return terrainData != null && terrainData.TryGetTreePrototypeBounds(prototypeIndex, out var extent)
+                ? extent
                 : new Vector3(float.NaN, float.NaN, float.NaN);
         }
 
-        static bool TryGetPrototypeBounds(TerrainData terrainData, int prototypeIndex, out Bounds combined)
+        internal static TerrainData.TreePrototypeBoundsSnapshot[] SnapshotPrototypeBounds(TreePrototype[] prototypes)
+        {
+            if (prototypes == null || prototypes.Length == 0)
+                return Array.Empty<TerrainData.TreePrototypeBoundsSnapshot>();
+            var snapshots = new TerrainData.TreePrototypeBoundsSnapshot[prototypes.Length];
+            for (int i = 0; i < prototypes.Length; i++)
+            {
+                if (TryComputePrototypeBounds(prototypes[i]?.prefab, out var bounds))
+                {
+                    snapshots[i] = new TerrainData.TreePrototypeBoundsSnapshot
+                    {
+                        Renderable = true,
+                        Extent = bounds.extents,
+                    };
+                }
+                else
+                {
+                    snapshots[i] = new TerrainData.TreePrototypeBoundsSnapshot
+                    {
+                        Renderable = false,
+                        Extent = new Vector3(float.NaN, float.NaN, float.NaN),
+                    };
+                }
+            }
+            return snapshots;
+        }
+
+        static bool TryComputePrototypeBounds(GameObject prefab, out Bounds combined)
         {
             combined = default;
-            if (terrainData == null) return false;
-            var prototypes = terrainData.treePrototypes;
-            if (prototypeIndex < 0 || prototypeIndex >= prototypes.Length) return false;
-            var prefab = prototypes[prototypeIndex]?.prefab;
             if (prefab == null) return false;
 
             var root = prefab.transform;
@@ -141,9 +164,9 @@ namespace UnityEditor
             if (mats == null || mats.Length == 0) return false;
             for (int i = 0; i < mats.Length; i++)
             {
-                if (mats[i] != null) return true;
+                if (mats[i] == null) return false;
             }
-            return false;
+            return true;
         }
 
         static Matrix4x4 RelativeToRootScaled(Transform target, Transform root)
@@ -796,11 +819,7 @@ namespace UnityEditor.TerrainTools
     public static partial class PaintDetailsToolUtility
     {
         const int k_InvalidDetail = -1;
-        static int s_LastTerrainDataDirtyCount = -1;
-        static float s_LastTerrainDetailDensity;
-        static Vector2Int[] s_CachedClampedPatches;
-        static bool s_ShowTooManyDetailText;
-        static readonly Dictionary<Vector2Int, Vector2> s_CachedPatchHeightMinMax = new Dictionary<Vector2Int, Vector2>();
+        internal static bool s_ShowTooManyDetailText;
 
         [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
         public static int FindDetailPrototype(Terrain terrain, Terrain sourceTerrain, int sourceDetail)
@@ -911,11 +930,7 @@ namespace UnityEditor.TerrainTools
 
         internal static void ClearDomainState()
         {
-            s_CachedClampedPatches = null;
             s_ShowTooManyDetailText = false;
-            s_LastTerrainDataDirtyCount = -1;
-            s_LastTerrainDetailDensity = 0f;
-            s_CachedPatchHeightMinMax.Clear();
         }
 
         [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
