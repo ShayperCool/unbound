@@ -418,6 +418,52 @@ fn runs_no_subshader(lab: &ShaderLab) -> bool {
     !lab.subshaders.is_empty() && lab.subshaders.iter().all(|sub| sub.unsupported)
 }
 
+/// Built-in legacy and render-path `LightMode` values where excluding a pass in Unity 6000.0.71f1
+/// can reject the whole SubShader (`Vertex`, `VertexLM`, `VertexLMRGBM`, or missing `LightMode`)
+/// or drop sibling passes of the same path (`ForwardBase`, `ForwardAdd`, `PrepassBase`,
+/// `PrepassFinal`, `Deferred`, `ShadowCaster`, `MotionVectors`, `Meta`, `Always`).
+const BUILTIN_LIGHT_MODES: [&str; 12] = [
+    "Always",
+    "Vertex",
+    "VertexLM",
+    "VertexLMRGBM",
+    "ForwardBase",
+    "ForwardAdd",
+    "PrepassBase",
+    "PrepassFinal",
+    "ShadowCaster",
+    "MotionVectors",
+    "Deferred",
+    "Meta",
+];
+
+/// Whether a renderer-excluded pass in a mixed SubShader carries an explicit custom/SRP
+/// `LightMode` tag (for example `UniversalGBuffer`, `ProbeExtra`, `LM0`), so Unity 6000.0.71f1
+/// drops only that pass from the runtime SubShader while keeping all declared passes in
+/// serialized pass-index order (tests/projects/graphicsrest `mixed.*`/`mixedSub.*`,
+/// tests/projects/graphicsgaps `select.restricted.SelY`).
+fn dropped_pass_is_isolated_srp(pass: &PassInfo) -> bool {
+    if pass.grab.is_some()
+        || pass.use_pass.is_some()
+        || pass.program.as_ref().is_some_and(|p| p.surface)
+    {
+        return false;
+    }
+    let Some(mode) = pass
+        .states
+        .tags
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("LightMode"))
+        .map(|(_, v)| v.as_str())
+    else {
+        return false;
+    };
+    !mode.is_empty()
+        && !BUILTIN_LIGHT_MODES
+            .iter()
+            .any(|builtin| mode.eq_ignore_ascii_case(builtin))
+}
+
 /// An answer for a shader, its parts known or not.
 struct Description {
     found: bool,
@@ -677,7 +723,9 @@ impl State {
                 keywords: Err(why),
             };
         };
-        let has_mixed_dropped = lab.subshaders.iter().any(|sub| {
+        let mut has_mixed_measured = false;
+        let mut has_mixed_unmeasured = false;
+        for sub in &lab.subshaders {
             let dropped_use_pass = sub
                 .passes
                 .iter()
@@ -688,15 +736,21 @@ impl State {
                 })
                 .count();
             let kept_passes = sub.passes.len() - dropped_use_pass;
-            (!sub.dropped.is_empty() || dropped_use_pass > 0) && kept_passes > 0
-        });
+            if (!sub.dropped.is_empty() || dropped_use_pass > 0) && kept_passes > 0 {
+                if dropped_use_pass == 0 && sub.dropped.iter().all(dropped_pass_is_isolated_srp) {
+                    has_mixed_measured = true;
+                } else {
+                    has_mixed_unmeasured = true;
+                }
+            }
+        }
         let has_unsupported = lab.subshaders.iter().any(|sub| sub.unsupported);
         let serialized_count = Some(lab.subshaders.len());
-        let serialized_subshaders = if has_mixed_dropped {
+        let serialized_subshaders = if has_mixed_unmeasured {
             Some(Err(Unknown::fixed(
                 "serialized SubShader passes with mixed supported and renderer-excluded passes are not measured",
             )))
-        } else if has_unsupported {
+        } else if has_unsupported || has_mixed_measured {
             Some(self.subshader_list(inputs, lab, true))
         } else {
             None
@@ -1050,7 +1104,7 @@ impl State {
             } else {
                 sub.device_runs(unbound_runtime::graphics_device::get())
             };
-            let listed: Vec<&PassInfo> = if kept.is_empty() {
+            let listed: Vec<&PassInfo> = if include_unsupported || kept.is_empty() {
                 sub.declared.iter().collect()
             } else {
                 kept

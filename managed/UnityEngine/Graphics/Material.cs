@@ -1370,7 +1370,11 @@ namespace UnityEngine
             if (HiddenPassNames("Material.GetPassName") is { } names)
                 return pass >= 0 && pass < names.Count ? names[pass] : "";
             var info = Unbound.Runtime.ShaderPassInfo.Of(m_Shader);
-            return info != null && pass >= 0 && pass < info.Passes.Count ? info.Passes[pass].Name : "";
+            if (info != null)
+                return pass >= 0 && pass < info.Passes.Count ? info.Passes[pass].Name : "";
+            if (m_Shader?.ActivePassNames("Material.GetPassName") is { } declared)
+                return pass >= 0 && pass < declared.Count ? declared[pass] : "";
+            return "";
         }
 
         /// <summary>The first pass of that name, compared case-insensitively as Unity does; -1
@@ -1385,9 +1389,17 @@ namespace UnityEngine
                 return -1;
             }
             var info = Unbound.Runtime.ShaderPassInfo.Of(m_Shader);
-            if (info == null) return -1;
-            for (int i = 0; i < info.Passes.Count; i++)
-                if (string.Equals(info.Passes[i].Name, passName, StringComparison.OrdinalIgnoreCase)) return i;
+            if (info != null)
+            {
+                for (int i = 0; i < info.Passes.Count; i++)
+                    if (string.Equals(info.Passes[i].Name, passName, StringComparison.OrdinalIgnoreCase)) return i;
+                return -1;
+            }
+            if (m_Shader?.ActivePassNames("Material.FindPass") is { } declared)
+            {
+                for (int i = 0; i < declared.Count; i++)
+                    if (string.Equals(declared[i], passName, StringComparison.OrdinalIgnoreCase)) return i;
+            }
             return -1;
         }
 

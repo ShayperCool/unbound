@@ -477,6 +477,159 @@ namespace UnityEngine.Tests
             }
         }
 
+        [Fact]
+        public void MixedSubShaderSeparatesRuntimeAndSerializedPassesWithoutStubNotice()
+        {
+            var prevCall = Unbound.Runtime.ShaderDeclarations.s_CallForTests;
+            var prevPassCall = Unbound.Runtime.ShaderPassInfo.s_CallForTests;
+            var prevLog = Debug.unityLogger.logHandler;
+            var capturedLogs = new System.Collections.Generic.List<string>();
+            Unbound.Runtime.ShaderDeclarations.ResetForTests();
+            Unbound.Runtime.ShaderPassInfo.ResetForTests();
+            const string shaderName = "Tests/GraphicsRestMixedManaged";
+            const string json = """
+            {
+              "found": true,
+              "builtin": false,
+              "serialized_subshader_count": 1,
+              "serialized_subshaders_known": true,
+              "serialized_subshaders": [
+                {
+                  "tags": [["QUEUE", "Geometry+5"], ["Custom", "MixedSub"]],
+                  "lod": 100,
+                  "runs": true,
+                  "passes": [
+                    {"name": "P0_D3D", "tags": [["LIGHTMODE", "LM0"], ["PassTag", "T0"]], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_MIX_D3D", 127]]},
+                    {"name": "P1_GL", "tags": [["LIGHTMODE", "LM1"], ["PassTag", "T1"]], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_MIX_GL1", 127]]},
+                    {"name": "P2_EXCL", "tags": [["LIGHTMODE", "LM2"], ["PassTag", "T2"]], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_MIX_EXCL", 127]]},
+                    {"name": "P3_GL", "tags": [["LIGHTMODE", "LM3"], ["PassTag", "T3"]], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_MIX_GL2", 127]]}
+                  ]
+                }
+              ],
+              "subshaders_known": true,
+              "keywords_known": true,
+              "transient": false,
+              "reason": "",
+              "subshaders": [
+                {
+                  "tags": [["QUEUE", "Geometry+5"], ["Custom", "MixedSub"]],
+                  "lod": 100,
+                  "runs": true,
+                  "passes": [
+                    {"name": "P1_GL", "tags": [["LIGHTMODE", "LM1"], ["PassTag", "T1"]], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_MIX_GL1", 127]]},
+                    {"name": "P3_GL", "tags": [["LIGHTMODE", "LM3"], ["PassTag", "T3"]], "is_grab_pass": false, "stages": 3, "stage_keywords": [["KW_MIX_GL2", 127]]}
+                  ]
+                }
+              ],
+              "keywords": [
+                {"name": "STEREO_INSTANCING_ON", "local": false, "dynamic": false},
+                {"name": "UNITY_SINGLE_PASS_STEREO", "local": false, "dynamic": false},
+                {"name": "STEREO_MULTIVIEW_ON", "local": false, "dynamic": false},
+                {"name": "STEREO_CUBEMAP_RENDER_ON", "local": false, "dynamic": false},
+                {"name": "KW_MIX_D3D", "local": false, "dynamic": false},
+                {"name": "KW_MIX_GL1", "local": false, "dynamic": false},
+                {"name": "KW_MIX_EXCL", "local": false, "dynamic": false},
+                {"name": "KW_MIX_GL2", "local": false, "dynamic": false}
+              ]
+            }
+            """;
+            const string passInfoJson = """
+            {
+              "shader": "Tests/GraphicsRestMixedManaged",
+              "found": true,
+              "known": true,
+              "tags": {"Queue": "Geometry+5", "Custom": "MixedSub"},
+              "passes": [
+                {"name": "P1_GL", "tags": {"LightMode": "LM1", "PassTag": "T1"}},
+                {"name": "P3_GL", "tags": {"LightMode": "LM3", "PassTag": "T3"}}
+              ]
+            }
+            """;
+            Shader shader = null;
+            Material mat = null;
+            try
+            {
+                Debug.unityLogger.logHandler = new CapturingLogHandler(capturedLogs);
+                Unbound.Runtime.ShaderDeclarations.s_CallForTests = (op, arg) =>
+                {
+                    if (op == "shader-declarations" && arg.Contains(shaderName, StringComparison.Ordinal)) return json;
+                    return "{\"found\":false}";
+                };
+                Unbound.Runtime.ShaderPassInfo.s_CallForTests = name =>
+                    name == shaderName ? passInfoJson : "{\"shader\":\"\",\"found\":false,\"tags\":{},\"passes\":[]}";
+                shader = ShaderUtil.CreateShaderAsset($"Shader \"{shaderName}\" {{ SubShader {{ Pass {{}} }} }}");
+                mat = new Material(shader);
+
+                Xunit.Assert.Equal(1, shader.subshaderCount);
+                Xunit.Assert.Equal(2, shader.passCount);
+                Xunit.Assert.Equal(2, shader.GetPassCountInSubshader(0));
+                Xunit.Assert.Equal(2005, shader.renderQueue);
+                Xunit.Assert.Equal(2, mat.passCount);
+                Xunit.Assert.Equal(2005, mat.renderQueue);
+                Xunit.Assert.Equal(-1, mat.FindPass("P0_D3D"));
+                Xunit.Assert.Equal(0, mat.FindPass("P1_GL"));
+                Xunit.Assert.Equal(-1, mat.FindPass("P2_EXCL"));
+                Xunit.Assert.Equal(1, mat.FindPass("P3_GL"));
+                Xunit.Assert.Equal("P1_GL", mat.GetPassName(0));
+                Xunit.Assert.Equal("P3_GL", mat.GetPassName(1));
+                Xunit.Assert.Equal("LM1", shader.FindPassTagValue(0, new ShaderTagId("LightMode")).name);
+                Xunit.Assert.Equal("LM3", shader.FindPassTagValue(1, new ShaderTagId("LightMode")).name);
+
+                // Also verify headless fallback (ShaderPassInfo unavailable) reads runtime kept passes from ShaderDeclarations.
+                Unbound.Runtime.ShaderPassInfo.s_CallForTests = null;
+                Unbound.Runtime.ShaderPassInfo.ResetForTests();
+                Xunit.Assert.Equal(-1, mat.FindPass("P0_D3D"));
+                Xunit.Assert.Equal(0, mat.FindPass("P1_GL"));
+                Xunit.Assert.Equal(-1, mat.FindPass("P2_EXCL"));
+                Xunit.Assert.Equal(1, mat.FindPass("P3_GL"));
+                Xunit.Assert.Equal("P1_GL", mat.GetPassName(0));
+                Xunit.Assert.Equal("P3_GL", mat.GetPassName(1));
+                Xunit.Assert.Equal("LM1", shader.FindPassTagValue(0, new ShaderTagId("LightMode")).name);
+                Xunit.Assert.Equal("LM3", shader.FindPassTagValue(1, new ShaderTagId("LightMode")).name);
+
+                // Also verify LOD-hidden FindPass/GetPassName path reads runtime kept passes from ShaderDeclarations.
+                shader.maximumLOD = 50;
+                Xunit.Assert.Equal(-1, mat.FindPass("P0_D3D"));
+                Xunit.Assert.Equal(0, mat.FindPass("P1_GL"));
+                Xunit.Assert.Equal(1, mat.FindPass("P3_GL"));
+                Xunit.Assert.Equal("P1_GL", mat.GetPassName(0));
+                Xunit.Assert.Equal("P3_GL", mat.GetPassName(1));
+                shader.maximumLOD = int.MaxValue;
+
+                var sd = ShaderUtil.GetShaderData(shader);
+                Xunit.Assert.Equal(1, sd.SubshaderCount);
+                Xunit.Assert.Equal(1, sd.SerializedSubshaderCount);
+                Xunit.Assert.Equal(2, sd.GetSubshader(0).PassCount);
+                Xunit.Assert.Equal(2, sd.GetSerializedSubshader(0).PassCount);
+                Xunit.Assert.Equal("MixedSub", sd.GetSerializedSubshader(0).FindTagValue(new ShaderTagId("Custom")).name);
+                Xunit.Assert.Equal("P1_GL", sd.GetSubshader(0).GetPass(0).Name);
+                Xunit.Assert.Equal("P3_GL", sd.GetSubshader(0).GetPass(1).Name);
+
+                var kwD3d = new LocalKeyword(shader, "KW_MIX_D3D");
+                var kwGl1 = new LocalKeyword(shader, "KW_MIX_GL1");
+                var kwExcl = new LocalKeyword(shader, "KW_MIX_EXCL");
+                var kwGl2 = new LocalKeyword(shader, "KW_MIX_GL2");
+                Xunit.Assert.True(ShaderUtil.PassHasKeyword(shader, new PassIdentifier(0, 0), kwD3d));
+                Xunit.Assert.False(ShaderUtil.PassHasKeyword(shader, new PassIdentifier(0, 0), kwGl1));
+                Xunit.Assert.True(ShaderUtil.PassHasKeyword(shader, new PassIdentifier(0, 1), kwGl1));
+                Xunit.Assert.True(ShaderUtil.PassHasKeyword(shader, new PassIdentifier(0, 2), kwExcl));
+                Xunit.Assert.True(ShaderUtil.PassHasKeyword(shader, new PassIdentifier(0, 3), kwGl2));
+                Xunit.Assert.Empty(ShaderUtil.GetPassKeywords(shader, new PassIdentifier(0, 4)));
+
+                Xunit.Assert.DoesNotContain(capturedLogs, m => m.Contains("ShaderDeclarations", StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevLog;
+                if (mat != null) UnityEngine.Object.DestroyImmediate(mat);
+                if (shader != null) UnityEngine.Object.DestroyImmediate(shader);
+                Unbound.Runtime.ShaderDeclarations.s_CallForTests = prevCall;
+                Unbound.Runtime.ShaderPassInfo.s_CallForTests = prevPassCall;
+                Unbound.Runtime.ShaderDeclarations.ResetForTests();
+                Unbound.Runtime.ShaderPassInfo.ResetForTests();
+            }
+        }
+
         sealed class CapturingLogHandler : ILogHandler
         {
             readonly System.Collections.Generic.List<string> m_Messages;
