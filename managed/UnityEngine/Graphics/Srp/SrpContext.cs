@@ -1344,6 +1344,7 @@ namespace Unbound.Runtime
         internal readonly Dictionary<int, (int Offset, int Count)> QueuedLightRanges = new Dictionary<int, (int, int)>();
         internal bool LightIndicesBuilt;
         internal bool ProbeIndicesBuilt;
+        internal bool HasSubtractiveLight;
 
         internal int GetLightIndexMapEntry(int i) => HasLightIndexMap && i < LightIndexMapCount ? LightIndexMap[i] : i;
         internal int MapLightIndex(int i) => HasLightIndexMap ? (i < LightIndexMapCount ? LightIndexMap[i] : -1) : i;
@@ -1442,14 +1443,15 @@ namespace Unbound.Runtime
         static int s_Next;
 
         static readonly List<LightImportance.Candidate> s_IndexCandidates = new List<LightImportance.Candidate>();
+        static readonly Dictionary<uint, (int Offset, int Count)> s_InstancedLightRanges = new Dictionary<uint, (int, int)>();
         static int[] s_CombinedIndices = Array.Empty<int>();
 
         /// <summary>Resolves <see cref="DrawingSettings.mainLightIndex"/>: an explicit non-negative
-        /// index stays as given; the default (-1) selects the visible directional light with the
-        /// highest <see cref="LightImportance.SunRank"/> (luminance 0.3r+0.59g+0.11b times
-        /// intensity, 16x when casting shadows) on Unity 6000.0 (tests/projects/cullindexlists
-        /// single.drawDefaultMain, dirMasked.defaultMain, twoDirShadow, twoDirLuma, twoDirSun;
-        /// other release families keep -1).</summary>
+        /// index stays as given; the default (-1) selects the visible non-ForceVertex directional
+        /// light with the highest <see cref="LightImportance.SunRank"/> (luminance 0.3r+0.59g+0.11b
+        /// times intensity, 16x when casting shadows) on Unity 6000.0 (tests/projects/cullindexlists
+        /// single.drawDefaultMain, dirMasked.defaultMain, twoDirShadow, twoDirLuma, twoDirSun,
+        /// twoDirForceVertex; other release families keep -1).</summary>
         internal static int ResolveMainLightIndex(CullingData data, int mainLight)
         {
             if (data == null || !data.Lights.IsCreated) return -1;
@@ -1462,7 +1464,7 @@ namespace Unbound.Runtime
                 var vl = data.Lights[i];
                 if (vl.lightType != LightType.Directional) break;
                 var l = vl.light;
-                if (l == null) continue;
+                if (l == null || l.renderMode == LightRenderMode.ForceVertex) continue;
                 float rank = LightImportance.SunRank(l);
                 if (rank > bestRank) { bestRank = rank; best = i; }
             }
@@ -1488,6 +1490,7 @@ namespace Unbound.Runtime
                 for (int i = 0; i < data.Lights.Length; i++)
                     if (FrameBuilder.InLightmap(data.Lights[i].light)) { hasSubtractiveLight = true; break; }
             }
+            data.HasSubtractiveLight = hasSubtractiveLight;
             for (int rIdx = 0; rIdx < visibleCount; rIdx++)
             {
                 var r = data.Visible[rIdx];
@@ -1507,10 +1510,17 @@ namespace Unbound.Runtime
                 data.RendererLightRanges[r] = (offset, data.LightIndices.Count - offset);
             }
             int queuedCount = data.QueuedVisible.Count;
+            s_InstancedLightRanges.Clear();
             for (int qIdx = 0; qIdx < queuedCount; qIdx++)
             {
                 var q = data.QueuedVisible[qIdx];
                 if (q.Lighting.Cast == ShadowCastingMode.ShadowsOnly) continue;
+                uint instCall = q.Setup?.MeshInstanceCall ?? 0;
+                if (instCall != 0 && s_InstancedLightRanges.TryGetValue(instCall, out var shared))
+                {
+                    data.QueuedLightRanges[qIdx] = shared;
+                    continue;
+                }
                 int offset = data.LightIndices.Count;
                 if (hasLights)
                 {
@@ -1522,8 +1532,11 @@ namespace Unbound.Runtime
                         if (mapped >= 0) data.LightIndices.Add(mapped);
                     }
                 }
-                data.QueuedLightRanges[qIdx] = (offset, data.LightIndices.Count - offset);
+                var range = (offset, data.LightIndices.Count - offset);
+                data.QueuedLightRanges[qIdx] = range;
+                if (instCall != 0) s_InstancedLightRanges[instCall] = range;
             }
+            s_InstancedLightRanges.Clear();
             candidates.Clear();
             data.LightIndicesBuilt = true;
         }

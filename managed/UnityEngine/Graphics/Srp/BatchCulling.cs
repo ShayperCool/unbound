@@ -511,9 +511,8 @@ namespace Unbound.Runtime
         {
             s_ListLightModes = lightModes;
             s_ListQueues = filtering.renderQueueRange;
+            var main = mainLight >= 0 && mainLight < data.Lights.Length ? data.Lights[mainLight].light : null;
             bool shadows = shadowLight >= 0;
-            int resolvedMain = shadows ? -1 : Culling.ResolveMainLightIndex(data, mainLight);
-            var main = resolvedMain >= 0 ? data.Lights[resolvedMain].light : null;
             foreach (var output in data.Batches)
             {
                 if (output.Group == null) continue;

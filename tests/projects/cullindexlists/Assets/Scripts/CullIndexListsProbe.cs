@@ -419,6 +419,26 @@ public sealed class CullIndexListsProbe : MonoBehaviour
                 yield return null;
             }
 
+            // 7d. ForceVertex directional light (higher intensity, masked) vs Auto directional light (lower intensity, unmasked)
+            {
+                AddRenderer("R_Dir3", Vector3.zero, ReflectionProbeUsage.Off).gameObject.layer = 0;
+                var lFv = AddLight("DirFV", LightType.Directional, Vector3.zero, 0f, 5f);
+                lFv.shadows = LightShadows.None;
+                lFv.renderMode = LightRenderMode.ForceVertex;
+                lFv.cullingMask = 1 << 8;
+                var lAuto = AddLight("DirAuto", LightType.Directional, Vector3.zero, 0f, 1f);
+                lAuto.shadows = LightShadows.None;
+                lAuto.renderMode = LightRenderMode.Auto;
+                lAuto.cullingMask = ~0;
+                yield return null;
+                RunCull((ctx, cam, cull) =>
+                {
+                    DrawAndReadNamed("twoDirForceVertex", ctx, cam, cull, PerObjectData.LightData | PerObjectData.LightIndices, -1, new[] { (32, 32) });
+                });
+                ClearScene();
+                yield return null;
+            }
+
             // 8. Rotated reflection probe: OBB vs AABB (probe size (1,4,6) rotated 45 deg around Y)
             {
                 var probe = AddProbe("ProbeRot", Vector3.zero, new Vector3(1f, 4f, 6f), 1);
@@ -443,6 +463,19 @@ public sealed class CullIndexListsProbe : MonoBehaviour
                     RecCounts("probeRot.outObbInAabb", cull);
                     RecBuffersNamed("probeRot.outObbInAabb", cull);
                 });
+                var outObbGo = rOutObbInAabb.gameObject;
+                m_Objects.Remove(outObbGo);
+                DestroyImmediate(outObbGo);
+
+                // Positive control inside unrotated AABB [-0.5,0.5]x[-2,2]x[-3,3] and outside 45-deg OBB
+                var rInUnrotAabb = AddRenderer("R_InUnrotAabb", new Vector3(0f, 0f, 2.5f), ReflectionProbeUsage.BlendProbes);
+                rInUnrotAabb.transform.localScale = Vector3.one * 0.1f;
+                yield return null;
+                RunCull((ctx, cam, cull) =>
+                {
+                    RecCounts("probeRot.inUnrotAabb", cull);
+                    RecBuffersNamed("probeRot.inUnrotAabb", cull);
+                });
                 ClearScene();
                 yield return null;
             }
@@ -458,6 +491,47 @@ public sealed class CullIndexListsProbe : MonoBehaviour
                     RecCounts("queuedDraw", cull);
                     RecBuffersNamed("queuedDraw", cull);
                 });
+                ClearScene();
+                yield return null;
+            }
+
+            // 9b. Queued Graphics.DrawMesh alongside a scene MeshRenderer: ordering and unity_LightData.x
+            {
+                AddRenderer("R_SceneQ", new Vector3(-2.5f, 0f, 0f), ReflectionProbeUsage.Off);
+                AddLight("PtScene", LightType.Point, new Vector3(-2.5f, 0f, 0f), 2f, 1f);
+                AddLight("PtQ1", LightType.Point, new Vector3(2.5f, 0f, 0f), 2f, 2f);
+                AddLight("PtQ2", LightType.Point, new Vector3(2.5f, 0f, 0f), 2f, 1f);
+                yield return null;
+                Graphics.DrawMesh(m_Quad, Matrix4x4.Translate(new Vector3(2.5f, 0f, 0f)), m_Mat, 0, m_Cam);
+                RunCull((ctx, cam, cull) =>
+                {
+                    RecCounts("queuedAndScene", cull);
+                    RecBuffersNamed("queuedAndScene", cull);
+                    DrawAndReadNamed("queuedAndScene", ctx, cam, cull, PerObjectData.LightData | PerObjectData.LightIndices, -1, new[] { (16, 32), (48, 32) });
+                });
+                ClearScene();
+                yield return null;
+            }
+
+            // 9c. Queued Graphics.DrawMeshInstanced with 3 instances under 2 point lights
+            {
+                AddLight("PtI1", LightType.Point, Vector3.zero, 10f, 2f);
+                AddLight("PtI2", LightType.Point, Vector3.zero, 10f, 1f);
+                var instMat = new Material(m_Mat) { enableInstancing = true };
+                var mats = new[]
+                {
+                    Matrix4x4.Translate(new Vector3(-1f, 0f, 0f)),
+                    Matrix4x4.identity,
+                    Matrix4x4.Translate(new Vector3(1f, 0f, 0f)),
+                };
+                yield return null;
+                Graphics.DrawMeshInstanced(m_Quad, 0, instMat, mats, mats.Length, null, ShadowCastingMode.Off, false, 0, m_Cam);
+                RunCull((ctx, cam, cull) =>
+                {
+                    RecCounts("queuedInstanced", cull);
+                    RecBuffersNamed("queuedInstanced", cull);
+                });
+                DestroyImmediate(instMat);
                 ClearScene();
                 yield return null;
             }
