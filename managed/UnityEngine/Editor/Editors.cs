@@ -673,7 +673,6 @@ namespace UnityEditor
         bool m_IsDirty;
         InspectorMode m_InspectorMode;
         DataMode m_DataMode;
-        bool m_Destroyed;
 
         static Action s_EditorTrackerRebuilt;
 
@@ -723,7 +722,7 @@ namespace UnityEditor
             int write = 0;
             for (int i = 0; i < s_LiveTrackers.Count; i++)
             {
-                if (s_LiveTrackers[i].TryGetTarget(out var existing) && !existing.m_Destroyed)
+                if (s_LiveTrackers[i].TryGetTarget(out _))
                     s_LiveTrackers[write++] = s_LiveTrackers[i];
             }
             if (write < s_LiveTrackers.Count)
@@ -744,7 +743,7 @@ namespace UnityEditor
             int write = 0;
             for (int i = 0; i < s_LiveTrackers.Count; i++)
             {
-                if (s_LiveTrackers[i].TryGetTarget(out var tracker) && !tracker.m_Destroyed)
+                if (s_LiveTrackers[i].TryGetTarget(out var tracker))
                 {
                     tracker.m_IsDirty = true;
                     s_LiveTrackers[write++] = s_LiveTrackers[i];
@@ -754,8 +753,6 @@ namespace UnityEditor
                 s_LiveTrackers.RemoveRange(write, s_LiveTrackers.Count - write);
             s_NextCompactionCount = Math.Max(16, s_LiveTrackers.Count * 2);
         }
-
-        internal static void OnExitPlayMode() => s_SharedPendingPlayModeDirty = false;
 
         internal static void ClearDomainState()
         {
@@ -797,7 +794,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.isDirty");
                     return default;
                 }
-                return !m_Destroyed && m_IsDirty;
+                return m_IsDirty;
             }
         }
 
@@ -839,7 +836,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.inspectorMode");
                     return default;
                 }
-                return m_Destroyed ? InspectorMode.Normal : m_InspectorMode;
+                return m_InspectorMode;
             }
             [Unbound.ImplementedIn("6000.0")]
             set
@@ -849,7 +846,6 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.inspectorMode");
                     return;
                 }
-                if (m_Destroyed) return;
                 if (m_InspectorMode != value)
                 {
                     m_InspectorMode = value;
@@ -868,7 +864,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.dataMode");
                     return default;
                 }
-                return m_Destroyed ? DataMode.Disabled : m_DataMode;
+                return m_DataMode;
             }
             [Unbound.ImplementedIn("6000.0")]
             set
@@ -878,7 +874,6 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.dataMode");
                     return;
                 }
-                if (m_Destroyed) return;
                 m_DataMode = value;
             }
         }
@@ -891,7 +886,6 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.ClearDirty");
                 return;
             }
-            if (m_Destroyed) return;
             m_IsDirty = false;
         }
 
@@ -903,7 +897,6 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.RebuildIfNecessary");
                 return;
             }
-            if (m_Destroyed) return;
             if (m_FocusedTargets != null)
             {
                 Stubs.Ignored("UnityEditor.ActiveEditorTracker.RebuildIfNecessary", "cannot rebuild editors for a focused inspector");
@@ -921,13 +914,16 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.Destroy");
                 return;
             }
-            if (!ReferenceEquals(this, s_Shared))
+            if (ReferenceEquals(this, s_Shared) || ReferenceEquals(this, s_Fallback))
             {
-                m_Destroyed = true;
-                m_IsDirty = false;
-                m_InspectorMode = InspectorMode.Normal;
-                m_DataMode = DataMode.Disabled;
+                Stubs.Ignored("UnityEditor.ActiveEditorTracker.Destroy", "destroying sharedTracker or fallbackTracker is ignored");
+                return;
             }
+            m_IsDirty = false;
+            m_IsLocked = false;
+            m_FocusedTargets = null;
+            m_InspectorMode = InspectorMode.Normal;
+            m_DataMode = DataMode.Disabled;
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -1000,7 +996,7 @@ namespace UnityEditor
         {
             if (m_FocusedTargets != null)
                 Stubs.Ignored("UnityEditor.ActiveEditorTracker.ForceRebuild", "cannot rebuild editors for a focused inspector");
-            if (Compat.DefaultConstructorStateMeasured && !m_Destroyed)
+            if (Compat.DefaultConstructorStateMeasured)
                 m_IsDirty = true;
         }
     }
