@@ -18262,4 +18262,11 @@
 {"key":"UnityEditor.Rendering.ShaderSnippetData/Property/UnityEditor.Rendering.ShaderSnippetData/passType","status":"value","value":"enum:0"}
 {"key":"UnityEditor.Rendering.ShaderSnippetData/Property/UnityEditor.Rendering.ShaderSnippetData/shaderType","status":"value","value":"enum:0"}
 {"key":"UnityEngine.Rendering.PlatformKeywordSet/@factory","status":"value","value":"struct"}
+{"key":"UnityEditor.TerrainTools.BrushesOverlay/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.TerrainTools.PaintDetailsToolUtility/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.TerrainTools.TerrainInspectorUtility/@factory","status":"excluded","value":"static"}
+{"key":"UnityEditor.TerrainTools.TerrainPaintToolWithOverlaysBase/@factory","status":"excluded","value":"abstract"}
+{"key":"UnityEditor.TerrainTools.TerrainPaintToolWithOverlays`1/@factory","status":"excluded","value":"open-generic"}
+{"key":"UnityEditor.TerrainTools.TerrainPaintTool`1/@factory","status":"excluded","value":"open-generic"}
+{"key":"UnityEditorInternal.SpriteMaskUtility/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}

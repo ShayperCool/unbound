@@ -3116,6 +3116,42 @@
     },
     {
       "category": "class",
+      "module": "UnityEditor.TerrainModule",
+      "status": "static",
+      "type": "UnityEditor.TerrainTools.BrushesOverlay"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.TerrainModule",
+      "status": "static",
+      "type": "UnityEditor.TerrainTools.PaintDetailsToolUtility"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.TerrainModule",
+      "status": "static",
+      "type": "UnityEditor.TerrainTools.TerrainInspectorUtility"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.TerrainModule",
+      "status": "abstract",
+      "type": "UnityEditor.TerrainTools.TerrainPaintToolWithOverlaysBase"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.TerrainModule",
+      "status": "open-generic",
+      "type": "UnityEditor.TerrainTools.TerrainPaintToolWithOverlays`1"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.TerrainModule",
+      "status": "open-generic",
+      "type": "UnityEditor.TerrainTools.TerrainPaintTool`1"
+    },
+    {
+      "category": "class",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.TextureImporter"
@@ -3899,6 +3935,12 @@
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditorInternal.ReorderableList+Defaults"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.CoreModule",
+      "status": "static",
+      "type": "UnityEditorInternal.SpriteMaskUtility"
     },
     {
       "category": "class",
