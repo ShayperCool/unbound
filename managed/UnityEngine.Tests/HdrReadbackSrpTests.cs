@@ -156,8 +156,13 @@ namespace UnityEngine.Tests
                 Assert.Equal(1000, uAttr.maxNumberOfElements);
                 Assert.Equal(AnalyticsResult.Ok, EditorAnalytics.SendAnalytic(ua));
 
-                // Duplicate WindowOpened<T> preserves original metadata; ClearDomainState strips collectible-domain entries.
-                const string dynWinSrc = "public sealed class DynAnalyticWindow : UnityEditor.EditorWindow {}";
+                // Duplicate WindowOpened<T> preserves original metadata, GatherCurrentlyOpenWindowNames filters
+                // internal vs user-assembly windows (even in namespace UnityEditor), and ClearDomainState strips
+                // collectible-domain entries while keeping host entries.
+                const string dynWinSrc = @"
+public sealed class DynAnalyticWindow : UnityEditor.EditorWindow {}
+namespace UnityEditor { public sealed class UserSpoofedNsWindow : EditorWindow {} }
+";
                 var refs = new List<MetadataReference>
                 {
                     MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
@@ -180,12 +185,45 @@ namespace UnityEngine.Tests
                 var otherAlc = new AssemblyLoadContext("HdrReadbackSrpOther", isCollectible: true);
                 var openDictField = typeof(GraphicsToolLifetimeAnalytic).GetField("s_WindowOpenedMetadata", BindingFlags.Static | BindingFlags.NonPublic);
                 var openDict = (System.Collections.IDictionary)openDictField.GetValue(null);
+                EditorWindow internalWin = null;
+                EditorWindow selfWin = null;
+                EditorWindow userWin = null;
+                EditorWindow userNsWin = null;
                 try
                 {
-                    var dynType = domainAlc.LoadFromStream(pe).GetType("DynAnalyticWindow");
+                    var dynAsm = domainAlc.LoadFromStream(pe);
+                    var dynType = dynAsm.GetType("DynAnalyticWindow");
+                    var userNsType = dynAsm.GetType("UnityEditor.UserSpoofedNsWindow");
+
+                    // Exercise GatherCurrentlyOpenWindowNames + IsInternalAssembly directly:
+                    // internal built-in window included, T itself excluded, user-assembly windows excluded
+                    // even when declared inside namespace UnityEditor.
+                    internalWin = ScriptableObject.CreateInstance<InspectorWindow>();
+                    internalWin.titleContent = new GUIContent("BuiltinInspectorTitle");
+                    selfWin = ScriptableObject.CreateInstance<EditorWindow>();
+                    selfWin.titleContent = new GUIContent("SelfEditorWindowTitle");
+                    userWin = (EditorWindow)ScriptableObject.CreateInstance(dynType);
+                    userWin.titleContent = new GUIContent("UserGlobalTitle");
+                    userNsWin = (EditorWindow)ScriptableObject.CreateInstance(userNsType);
+                    userNsWin.titleContent = new GUIContent("UserSpoofedNsTitle");
+
                     var openMethod = typeof(GraphicsToolLifetimeAnalytic).GetMethod("WindowOpened").MakeGenericMethod(dynType);
                     GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
                     var firstEntry = (GraphicsToolLifetimeAnalytic.WindowOpenedMetadata)openDict[typeof(EditorWindow)];
+                    Assert.Contains("BuiltinInspectorTitle", firstEntry.openEditorWindows);
+                    Assert.DoesNotContain("SelfEditorWindowTitle", firstEntry.openEditorWindows);
+                    Assert.DoesNotContain("UserGlobalTitle", firstEntry.openEditorWindows);
+                    Assert.DoesNotContain("UserSpoofedNsTitle", firstEntry.openEditorWindows);
+
+                    // Analytic ctor also unions GatherCurrentlyOpenWindowNames without duplicates.
+                    var filteredAnalytic = new GraphicsToolLifetimeAnalytic.Analytic(firstEntry);
+                    Assert.True(filteredAnalytic.TryGatherData(out var filteredData, out _));
+                    string filteredJson = JsonUtility.ToJson(filteredData);
+                    Assert.Contains("\"BuiltinInspectorTitle\"", filteredJson);
+                    Assert.DoesNotContain("\"SelfEditorWindowTitle\"", filteredJson);
+                    Assert.DoesNotContain("\"UserGlobalTitle\"", filteredJson);
+                    Assert.DoesNotContain("\"UserSpoofedNsTitle\"", filteredJson);
+
                     GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
                     var secondEntry = (GraphicsToolLifetimeAnalytic.WindowOpenedMetadata)openDict[typeof(EditorWindow)];
                     Assert.Equal(firstEntry.openedTime, secondEntry.openedTime);
@@ -207,6 +245,10 @@ namespace UnityEngine.Tests
                 }
                 finally
                 {
+                    if (internalWin != null) Object.DestroyImmediate(internalWin);
+                    if (selfWin != null) Object.DestroyImmediate(selfWin);
+                    if (userWin != null) Object.DestroyImmediate(userWin);
+                    if (userNsWin != null) Object.DestroyImmediate(userNsWin);
                     GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
                     GraphicsToolLifetimeAnalytic.ClearDomainState(domainAlc);
                     domainAlc.Unload();
@@ -233,6 +275,12 @@ namespace UnityEngine.Tests
                     aw.SetResult(default);
                     Assert.True(aw.GetAwaiter().IsCompleted);
                     Assert.Throws<OperationCanceledException>(() => aw.GetAwaiter().GetResult());
+
+                    // A second SetResult after completion preserves the first result (fails without atomic guard).
+                    var awFirstWins = new Awaitable<int>();
+                    awFirstWins.SetResult(42);
+                    awFirstWins.SetResult(99);
+                    Assert.Equal(42, awFirstWins.GetAwaiter().GetResult());
                 }
                 finally { arr.Dispose(); }
             }
