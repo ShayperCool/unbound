@@ -15,6 +15,7 @@ namespace Unbound.Runtime
     {
         internal static UnityEngine.Matrix4x4 Projection = UnityEngine.Matrix4x4.identity;
         internal static UnityEngine.Matrix4x4 ModelView = UnityEngine.Matrix4x4.identity;
+        internal static UnityEngine.Rect RawViewport;
         internal static readonly Stack<(UnityEngine.Matrix4x4, UnityEngine.Matrix4x4)> MatrixStack = new Stack<(UnityEngine.Matrix4x4, UnityEngine.Matrix4x4)>();
         /// <summary>The material and pass of the last <c>Material.SetPass</c>.</summary>
         internal static UnityEngine.Material PassMaterial;
@@ -934,6 +935,7 @@ namespace UnityEngine
 
         public static void Viewport(Rect pixelRect)
         {
+            Immediate.RawViewport = pixelRect;
             Immediate.EnsureActiveTarget();
             GfxStream.Viewport(pixelRect);
         }
