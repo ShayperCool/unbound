@@ -146,27 +146,7 @@ namespace Unbound.Runtime
                 entries.Add((src, rootClone, parent, scene));
             }
 
-            Object Remap(Object o) => o != null && map.TryGetValue(o, out var clone) ? clone : o;
-            var copier = new SerializedCopier(Remap);
-            foreach (var (src, dst) in pairs)
-            {
-                try
-                {
-                    if (src is MonoBehaviour)
-                    {
-                        ((Behaviour)dst).m_Enabled = ((Behaviour)src).m_Enabled;
-                        copier.CopyScriptObject(src, dst);
-                    }
-                    else
-                    {
-                        dst.CopyFrom(src, Remap);
-                    }
-                }
-                catch (Exception e)
-                {
-                    Debug.LogException(e, src);
-                }
-            }
+            CopyComponentPairs(map, pairs);
 
             foreach (var (from, to) in map)
                 if (to is GameObject || to is Component)
@@ -217,13 +197,7 @@ namespace Unbound.Runtime
                 }
             }
 
-            foreach (var (_, dst) in pairs)
-                if (dst is Transform t)
-                    t.OnHierarchyChanged();
-
-            foreach (var (_, dst) in pairs)
-                if (dst is Rigidbody rb)
-                    rb.CaptureInactivePose();
+            FinalizeClonedTransformsAndBodies(pairs);
 
             var activeComponents = new List<Component>();
             for (int i = 0; i < pairs.Count; i++)
@@ -281,6 +255,23 @@ namespace Unbound.Runtime
             rootGo.m_Name = sourceGo.m_Name + suffix;
 
             // Remap references into the cloned set, then copy component state.
+            CopyComponentPairs(map, pairs);
+            // A copy of a hierarchy made at run time keeps each object's hide flags; a copy of an
+            // asset's (a prefab, an imported model) gets none (Unity 6000.0.71f1,
+            // tests/projects/toolapis imported.madeInstance, imported.instance).
+            if (!sourceGo.m_IsPrefabAsset && !sourceGo.IsPersistentAsset)
+                foreach (var (from, to) in map)
+                    if (to is GameObject || to is Component) to.CopyHideFlags(from);
+            return new Prepared
+            {
+                Original = original, RootGo = rootGo, Root = rootClone, Map = map, Pairs = pairs,
+                SourcePosition = source.position, SourceRotation = source.rotation, SourceLossyScale = source.lossyScale,
+                SourceLocalScale = source.m_LocalScale,
+            };
+        }
+
+        static void CopyComponentPairs(Dictionary<Object, Object> map, List<(Component Source, Component Clone)> pairs)
+        {
             Object Remap(Object o) => o != null && map.TryGetValue(o, out var clone) ? clone : o;
             var copier = new SerializedCopier(Remap);
             foreach (var (src, dst) in pairs)
@@ -302,18 +293,17 @@ namespace Unbound.Runtime
                     Debug.LogException(e, src);
                 }
             }
-            // A copy of a hierarchy made at run time keeps each object's hide flags; a copy of an
-            // asset's (a prefab, an imported model) gets none (Unity 6000.0.71f1,
-            // tests/projects/toolapis imported.madeInstance, imported.instance).
-            if (!sourceGo.m_IsPrefabAsset && !sourceGo.IsPersistentAsset)
-                foreach (var (from, to) in map)
-                    if (to is GameObject || to is Component) to.CopyHideFlags(from);
-            return new Prepared
-            {
-                Original = original, RootGo = rootGo, Root = rootClone, Map = map, Pairs = pairs,
-                SourcePosition = source.position, SourceRotation = source.rotation, SourceLossyScale = source.lossyScale,
-                SourceLocalScale = source.m_LocalScale,
-            };
+        }
+
+        static void FinalizeClonedTransformsAndBodies(List<(Component Source, Component Clone)> pairs)
+        {
+            foreach (var (_, dst) in pairs)
+                if (dst is Transform t) t.OnHierarchyChanged();
+
+            // Bodies are attached before placement. Their initial inactive physics pose must
+            // reflect the completed hierarchy, before callers can edit its Transform again.
+            foreach (var (_, dst) in pairs)
+                if (dst is Rigidbody rb) rb.CaptureInactivePose();
         }
 
         /// <summary>Puts a prepared copy into its scene or under its parent. With a parent, explicit
@@ -377,13 +367,7 @@ namespace Unbound.Runtime
                 rootClone.InitializePoseSnapshot();
                 rootClone.MarkChanged(deferDirty: false);
             }
-            foreach (var (_, dst) in clone.Pairs)
-                if (dst is Transform t) t.OnHierarchyChanged();
-
-            // Bodies are attached before placement. Their initial inactive physics pose must
-            // reflect the completed hierarchy, before callers can edit its Transform again.
-            foreach (var (_, dst) in clone.Pairs)
-                if (dst is Rigidbody rb) rb.CaptureInactivePose();
+            FinalizeClonedTransformsAndBodies(clone.Pairs);
         }
 
         static void AttachCloneRoot(Transform root, Transform parent)

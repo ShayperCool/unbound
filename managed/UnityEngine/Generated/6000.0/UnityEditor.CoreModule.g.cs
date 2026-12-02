@@ -4551,8 +4551,7 @@ namespace UnityEditor
         [global::Unbound.Stub] public void OnEnable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildReportRestService.OnEnable"); }
         [global::Unbound.Stub] public void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildReportRestService.OnDisable"); }
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class BuildTargetDiscovery
+    unsafe static partial class BuildTargetDiscovery
     {
         [global::Unbound.Stub] public static bool PlatformHasFlag(global::UnityEditor.BuildTarget platform, global::UnityEditor.BuildTargetDiscovery.TargetAttributes flag) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.PlatformHasFlag"); return default; }
         [global::Unbound.Stub] public static bool PlatformGroupHasFlag(global::UnityEditor.BuildTargetGroup group, global::UnityEditor.BuildTargetDiscovery.TargetAttributes flag) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.PlatformGroupHasFlag"); return default; }
@@ -4561,7 +4560,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public static int[] GetRenderList(global::UnityEditor.BuildTarget platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.GetRenderList"); return global::System.Array.Empty<int>(); }
         [global::Unbound.Stub] public static string GetModuleNameForBuildTarget(global::UnityEditor.BuildTarget platform) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.GetModuleNameForBuildTarget"); return default; }
         [global::Unbound.Stub] public static string GetModuleNameForBuildTargetGroup(global::UnityEditor.BuildTargetGroup group) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.GetModuleNameForBuildTargetGroup"); return default; }
-        [global::Unbound.Stub] public static string GetPlatformProfileSuffix(global::UnityEditor.BuildTarget buildTarget) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.GetPlatformProfileSuffix"); return default; }
         [global::Unbound.Stub] public static bool BuildTargetSupportsRenderer(global::UnityEditor.Build.BuildPlatform platform, global::UnityEngine.Rendering.GraphicsDeviceType type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.BuildTargetSupportsRenderer"); return default; }
         [global::Unbound.Stub] public static string GetScriptAssemblyName(global::UnityEditor.BuildTargetDiscovery.DiscoveredTargetInfo btInfo) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.GetScriptAssemblyName"); return default; }
         [global::Unbound.Stub] public static bool TryGetBuildTarget(global::UnityEditor.BuildTarget platform, out global::UnityEditor.IBuildTarget buildTarget) { buildTarget = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.BuildTargetDiscovery.TryGetBuildTarget"); return default; }

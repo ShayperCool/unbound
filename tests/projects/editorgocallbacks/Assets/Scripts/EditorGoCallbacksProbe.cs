@@ -253,6 +253,19 @@ public class EditorGoCallbacksProbe : MonoBehaviour
         var sameDups = GameObjectUtility.DuplicateGameObjects(new[] { sameGo, sameGo });
         Row("go.dups.sameElem", $"{sameDups.Length}|{string.Join(",", sameDups.Select(x => x != null ? x.name : "<null>"))}");
 
+        // DuplicateGameObjects with two siblings under a parent (checks sibling insertion order)
+        var sibParent = new GameObject("SibParent");
+        var sib0 = new GameObject("Sib0");
+        var sib1 = new GameObject("Sib1");
+        var sib2 = new GameObject("Sib2");
+        var sib3 = new GameObject("Sib3");
+        foreach (var s in new[] { sib0, sib1, sib2, sib3 })
+            s.transform.SetParent(sibParent.transform, false);
+        var sibDups = GameObjectUtility.DuplicateGameObjects(new[] { sib1, sib2 });
+        var sibNames = Enumerable.Range(0, sibParent.transform.childCount).Select(i => sibParent.transform.GetChild(i).name);
+        Row("go.dups.twoSiblings", $"{sibDups.Length}|{string.Join(",", sibNames)}");
+        UnityEngine.Object.DestroyImmediate(sibParent);
+
         // Missing script helpers
         Row("go.missing.countNull", TryType(() => GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(null).ToString(CultureInfo.InvariantCulture)));
         Row("go.missing.removeNull", TryType(() => GameObjectUtility.RemoveMonoBehavioursWithMissingScript(null).ToString(CultureInfo.InvariantCulture)));
@@ -282,12 +295,16 @@ public class EditorGoCallbacksProbe : MonoBehaviour
         var raType = new RunAfterClassAttribute(typeof(string));
         var raAqn = new RunAfterClassAttribute(typeof(int).AssemblyQualifiedName);
         var raBad = new RunAfterClassAttribute("No.Such.Type, NoSuchAsm");
-        Row("cb.runAfterClass", $"{raType.classType == typeof(string)}|{raAqn.classType == typeof(int)}|{raBad.classType == null}");
+        var raEmpty = new RunAfterClassAttribute("");
+        Row("cb.runAfterClass", $"{raType.classType == typeof(string)}|{raAqn.classType == typeof(int)}|{raBad.classType == null}|{raEmpty.classType == null}");
+        Row("cb.runAfterClass.null", TryType(() => { _ = new RunAfterClassAttribute((string)null); return "ok"; }));
 
         var rbType = new RunBeforeClassAttribute(typeof(string));
         var rbAqn = new RunBeforeClassAttribute(typeof(int).AssemblyQualifiedName);
         var rbBad = new RunBeforeClassAttribute("No.Such.Type, NoSuchAsm");
-        Row("cb.runBeforeClass", $"{rbType.classType == typeof(string)}|{rbAqn.classType == typeof(int)}|{rbBad.classType == null}");
+        var rbEmpty = new RunBeforeClassAttribute("");
+        Row("cb.runBeforeClass", $"{rbType.classType == typeof(string)}|{rbAqn.classType == typeof(int)}|{rbBad.classType == null}|{rbEmpty.classType == null}");
+        Row("cb.runBeforeClass.null", TryType(() => { _ = new RunBeforeClassAttribute((string)null); return "ok"; }));
 
         var raAsm = new RunAfterAssemblyAttribute("MyAsm");
         var rbAsm = new RunBeforeAssemblyAttribute("OtherAsm");
@@ -507,19 +524,87 @@ public class EditorGoCallbacksProbe : MonoBehaviour
         var hostTarget = Application.platform == RuntimePlatform.OSXEditor
             ? BuildTarget.StandaloneOSX
             : BuildTarget.StandaloneLinux64;
+        bool iosInstalled = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.iOS, BuildTarget.iOS);
         foreach (var (label, t) in new[] {
             ("host", hostTarget),
             ("Android", BuildTarget.Android),
             ("iOS", BuildTarget.iOS),
             ("WebGL", BuildTarget.WebGL),
+            ("StandaloneWindows64", BuildTarget.StandaloneWindows64),
             ("NoTarget", BuildTarget.NoTarget),
         })
         {
             var mNone = BuildPipeline.GetPlayerConnectionInitiateMode(t, BuildOptions.None);
             var mHost = BuildPipeline.GetPlayerConnectionInitiateMode(t, BuildOptions.ConnectToHost);
             var mProf = BuildPipeline.GetPlayerConnectionInitiateMode(t, BuildOptions.ConnectWithProfiler);
-            Row("bp.connMode." + label, $"{mNone}|{mHost}|{mProf}");
+            if (label == "host")
+            {
+                var expectedProf = hostTarget == BuildTarget.StandaloneOSX
+                    ? PlayerConnectionInitiateMode.PlayerConnectsToHost
+                    : PlayerConnectionInitiateMode.PlayerListens;
+                Row("bp.connMode.host", mNone == PlayerConnectionInitiateMode.PlayerListens
+                    && mHost == PlayerConnectionInitiateMode.PlayerConnectsToHost
+                    && mProf == expectedProf ? "match" : $"{mNone}|{mHost}|{mProf}");
+            }
+            else if (label == "iOS")
+            {
+                var expectedProf = iosInstalled
+                    ? PlayerConnectionInitiateMode.PlayerConnectsToHost
+                    : PlayerConnectionInitiateMode.PlayerListens;
+                Row("bp.connMode.iOS", mNone == PlayerConnectionInitiateMode.PlayerListens
+                    && mHost == PlayerConnectionInitiateMode.PlayerConnectsToHost
+                    && mProf == expectedProf ? "match" : $"{mNone}|{mHost}|{mProf}");
+            }
+            else
+            {
+                Row("bp.connMode." + label, $"{mNone}|{mHost}|{mProf}");
+            }
         }
+
+        // BuildTargetDiscovery.GetPlatformProfileSuffix across targets
+        var btdType = typeof(BuildPipeline).Assembly.GetType("UnityEditor.BuildTargetDiscovery");
+        var getSuffix = btdType?.GetMethod("GetPlatformProfileSuffix", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        if (getSuffix != null)
+        {
+            foreach (var (label, t) in new[] {
+                ("host", hostTarget),
+                ("Android", BuildTarget.Android),
+                ("iOS", BuildTarget.iOS),
+                ("WebGL", BuildTarget.WebGL),
+                ("StandaloneWindows64", BuildTarget.StandaloneWindows64),
+                ("WSAPlayer", BuildTarget.WSAPlayer),
+                ("tvOS", BuildTarget.tvOS),
+                ("VisionOS", BuildTarget.VisionOS),
+                ("NoTarget", BuildTarget.NoTarget),
+            })
+            {
+                string s = (string)getSuffix.Invoke(null, new object[] { t });
+                if (label == "host")
+                {
+                    string expectedHostSuffix = hostTarget == BuildTarget.StandaloneOSX ? "macos" : "linux";
+                    Row("bp.profileSuffix.host", s == expectedHostSuffix ? "match" : s);
+                }
+                else if (label == "iOS")
+                {
+                    string expectedIosSuffix = iosInstalled ? "macos" : "";
+                    Row("bp.profileSuffix.iOS", s == expectedIosSuffix ? "match" : s);
+                }
+                else
+                {
+                    Row("bp.profileSuffix." + label, s ?? "<null>");
+                }
+            }
+        }
+
+        // GetPlaybackEngineDirectory (BuildTargetGroup overloads) & GetBuildToolsDirectory
+        string pbHost2 = BuildPipeline.GetPlaybackEngineDirectory(hostTarget, BuildOptions.None, false);
+        string pbHost4Match = BuildPipeline.GetPlaybackEngineDirectory(BuildTargetGroup.Standalone, hostTarget, BuildOptions.None, false);
+        string pbHost4Mismatch = BuildPipeline.GetPlaybackEngineDirectory(BuildTargetGroup.iOS, hostTarget, BuildOptions.None, false);
+        var getToolsDir = typeof(BuildPipeline).GetMethod("GetBuildToolsDirectory", BindingFlags.Static | BindingFlags.NonPublic);
+        string toolsHost = getToolsDir != null ? (string)getToolsDir.Invoke(null, new object[] { hostTarget }) : "<missing>";
+        Row("bp.playbackDir.matchGroup", $"{!string.IsNullOrEmpty(pbHost4Match)}|{pbHost4Match == pbHost2}");
+        Row("bp.playbackDir.mismatchGroup", $"{!string.IsNullOrEmpty(pbHost4Mismatch)}|{pbHost4Mismatch == pbHost2}");
+        Row("bp.buildToolsDir.host", $"{toolsHost == Path.Combine(pbHost2, "Tools")}");
 
         // CompatibilityProfileToClassLibFolder
         var compatMethod = typeof(BuildPipeline).GetMethod("CompatibilityProfileToClassLibFolder", BindingFlags.Static | BindingFlags.NonPublic);
@@ -529,15 +614,11 @@ public class EditorGoCallbacksProbe : MonoBehaviour
             string aot = (string)compatMethod.Invoke(null, new object[] { ApiCompatibilityLevel.NET_Standard });
             string bad = "";
             string badLogs = CaptureLogs(() => bad = (string)compatMethod.Invoke(null, new object[] { (ApiCompatibilityLevel)999 }));
-            string expectedSuffix = EditorUserBuildSettings.activeBuildTarget switch
-            {
-                BuildTarget.StandaloneOSX => "macos",
-                BuildTarget.StandaloneLinux64 => "linux",
-                BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => "win32",
-                _ => "",
-            };
-            Row("bp.compatProfile.jit", expectedSuffix.Length > 0 && jit == "unityjit-" + expectedSuffix ? "match" : jit);
-            Row("bp.compatProfile.aot", expectedSuffix.Length > 0 && aot == "unityaot-" + expectedSuffix ? "match" : aot);
+            string expectedSuffix = getSuffix != null
+                ? (string)getSuffix.Invoke(null, new object[] { EditorUserBuildSettings.activeBuildTarget })
+                : "";
+            Row("bp.compatProfile.jit", jit == "unityjit-" + expectedSuffix ? "match" : jit);
+            Row("bp.compatProfile.aot", aot == "unityaot-" + expectedSuffix ? "match" : aot);
             Row("bp.compatProfile.bad", $"{bad}|{badLogs}");
         }
 
@@ -547,21 +628,55 @@ public class EditorGoCallbacksProbe : MonoBehaviour
         {
             Row("bp.isPlatSupported.noTarget", isPlatSup.Invoke(null, new object[] { BuildTarget.NoTarget }).ToString());
             Row("bp.isPlatSupported.host", isPlatSup.Invoke(null, new object[] { hostTarget }).ToString());
+            Row("bp.isPlatSupported.win64", isPlatSup.Invoke(null, new object[] { BuildTarget.StandaloneWindows64 }).ToString());
         }
 
-        // PostprocessBuildPlayer queries on installed/common targets
+        // PostprocessBuildPlayer queries on installed/host/uninstalled targets and Android toggles
         var pbpType = typeof(BuildPipeline).Assembly.GetType("UnityEditor.PostprocessBuildPlayer");
         if (pbpType != null)
         {
             var getExt3 = pbpType.GetMethod("GetExtensionForBuildTarget", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(BuildTarget), typeof(int), typeof(BuildOptions) }, null);
             var supInstall = pbpType.GetMethod("SupportsInstallInBuildFolder", BindingFlags.Static | BindingFlags.Public);
             var supLz4 = pbpType.GetMethod("SupportsLz4Compression", BindingFlags.Static | BindingFlags.Public, null, new[] { typeof(BuildTarget) }, null);
-            foreach (var t in new[] { BuildTarget.Android, BuildTarget.iOS, BuildTarget.NoTarget })
+            foreach (var t in new[] { BuildTarget.Android, BuildTarget.iOS, BuildTarget.StandaloneWindows64, BuildTarget.NoTarget })
             {
                 string ext = Try(() => getExt3?.Invoke(null, new object[] { t, 0, BuildOptions.None })?.ToString() ?? "<null>");
                 string inst = Try(() => supInstall?.Invoke(null, new object[] { t })?.ToString() ?? "<null>");
                 string lz4 = Try(() => supLz4?.Invoke(null, new object[] { t })?.ToString() ?? "<null>");
-                Row("pbp." + t, $"{ext}|{inst}|{lz4}");
+                if (t == BuildTarget.iOS)
+                {
+                    string expectedIos = iosInstalled ? "|True|True" : "|False|False";
+                    string actualIos = $"{ext}|{inst}|{lz4}";
+                    Row("pbp.iOS", actualIos == expectedIos ? "match" : actualIos);
+                }
+                else
+                {
+                    Row("pbp." + t, $"{ext}|{inst}|{lz4}");
+                }
+            }
+            string hostExt = Try(() => getExt3?.Invoke(null, new object[] { hostTarget, 0, BuildOptions.None })?.ToString() ?? "<null>");
+            string expectedHostExt = hostTarget == BuildTarget.StandaloneOSX ? "app" : "x86_64";
+            string hostInst = Try(() => supInstall?.Invoke(null, new object[] { hostTarget })?.ToString() ?? "<null>");
+            string hostLz4 = Try(() => supLz4?.Invoke(null, new object[] { hostTarget })?.ToString() ?? "<null>");
+            Row("pbp.host", $"{(hostExt == expectedHostExt ? "match" : hostExt)}|{hostInst}|{hostLz4}");
+            string hostServerExt = Try(() => getExt3?.Invoke(null, new object[] { hostTarget, 1, BuildOptions.None })?.ToString() ?? "<null>");
+            string expectedHostServerExt = hostTarget == BuildTarget.StandaloneOSX ? "" : "x86_64";
+            Row("pbp.host.server", hostServerExt == expectedHostServerExt ? "match" : hostServerExt);
+
+            bool prevAab = EditorUserBuildSettings.buildAppBundle;
+            bool prevExport = EditorUserBuildSettings.exportAsGoogleAndroidProject;
+            try
+            {
+                EditorUserBuildSettings.exportAsGoogleAndroidProject = false;
+                EditorUserBuildSettings.buildAppBundle = true;
+                Row("pbp.Android.aab", Try(() => getExt3?.Invoke(null, new object[] { BuildTarget.Android, 0, BuildOptions.None })?.ToString() ?? "<null>"));
+                EditorUserBuildSettings.exportAsGoogleAndroidProject = true;
+                Row("pbp.Android.export", Try(() => getExt3?.Invoke(null, new object[] { BuildTarget.Android, 0, BuildOptions.None })?.ToString() ?? "<null>"));
+            }
+            finally
+            {
+                EditorUserBuildSettings.buildAppBundle = prevAab;
+                EditorUserBuildSettings.exportAsGoogleAndroidProject = prevExport;
             }
         }
 
@@ -621,6 +736,8 @@ public class EditorGoCallbacksProbe : MonoBehaviour
                 ("bareMod", "Tools/Run %"),
                 ("bareUnderscore", "Tools/Run _"),
                 ("ampersandInWord", "A&B/Item"),
+                ("singleAmp", "Tools/Run &a"),
+                ("modBeforeSlash", "Tools/Foo #1/Bar"),
                 ("slashSpace", "A / B %#x"),
                 ("doubleSpaceMod", "Tools/Run  %g"),
             })

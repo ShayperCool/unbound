@@ -512,12 +512,15 @@ namespace UnityEditor
             }
             if (target == BuildTarget.NoTarget)
                 throw new ArgumentException("target must be valid");
+            if (!BuildPipeline.IsBuildPlatformSupported(target))
+                return string.Empty;
             return target switch
             {
                 BuildTarget.Android => EditorUserBuildSettings.exportAsGoogleAndroidProject
                     ? ""
                     : (EditorUserBuildSettings.buildAppBundle ? "aab" : "apk"),
-                BuildTarget.StandaloneOSX => "app",
+                BuildTarget.StandaloneOSX => (StandaloneBuildSubtarget)subtarget == StandaloneBuildSubtarget.Server ? "" : "app",
+                BuildTarget.StandaloneLinux64 => "x86_64",
                 BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => "exe",
                 _ => "",
             };
@@ -533,9 +536,12 @@ namespace UnityEditor
             }
             if (target == BuildTarget.NoTarget)
                 throw new ArgumentException("target must be valid");
+            if (!BuildPipeline.IsBuildPlatformSupported(target))
+                return false;
             return target switch
             {
                 BuildTarget.Android
+                    or BuildTarget.iOS
                     or BuildTarget.StandaloneOSX
                     or BuildTarget.StandaloneLinux64
                     or BuildTarget.StandaloneWindows
@@ -565,9 +571,12 @@ namespace UnityEditor
             }
             if (target == BuildTarget.NoTarget)
                 throw new ArgumentException("target must be valid");
+            if (!BuildPipeline.IsBuildPlatformSupported(target))
+                return false;
             return target switch
             {
                 BuildTarget.Android
+                    or BuildTarget.iOS
                     or BuildTarget.StandaloneOSX
                     or BuildTarget.StandaloneLinux64
                     or BuildTarget.StandaloneWindows

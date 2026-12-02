@@ -1087,7 +1087,7 @@ namespace UnityEditor
 
         public partial class PropertyCallbackScope : IDisposable
         {
-            Action<Rect, SerializedProperty> m_Callback;
+            readonly Action<Rect, SerializedProperty> m_Callback;
 
             public PropertyCallbackScope(Action<Rect, SerializedProperty> callback)
             {
@@ -1109,10 +1109,7 @@ namespace UnityEditor
                     return;
                 }
                 if (m_Callback != null)
-                {
                     beginProperty -= m_Callback;
-                    m_Callback = null;
-                }
             }
         }
 
