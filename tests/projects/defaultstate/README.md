@@ -1125,3 +1125,11 @@ GPU Editor captures (`q846-tile-a` and `q846-tile-b`). All 16 new rows match
 Unbound directly with zero new queued differences; the two queued
 `TextCore.Text` `instanceID` entries record the expected `-28` shift (`2`
 `ScriptableObject` types × `7` property rows each).
+
+The graphics-core unwrapping slice (`slot/q820-graphics-core-drain`) adds two
+inventory entries (`UnityEditor.UnwrapParam` `struct` candidate and
+`UnityEditor.Unwrapping` `static` excluded) and 6 byte-identical rows from two
+agreeing Unity 6000.0.71f1 Linux GPU Editor captures (`q820-s15-ds-a` and
+`q820-s15-ds-b`). All 6 new rows match Unbound directly with zero new queued
+differences; neither type allocates a `UnityEngine.Object`, so all existing
+reference rows and queued `instanceID` values remain unchanged.
