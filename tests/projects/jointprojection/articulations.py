@@ -16,7 +16,8 @@ PROFILES = {"articulation-tree": "ARTICULATION_TREE_OUT", "articulation-axes": "
             "articulation-drives": "ARTICULATION_DRIVES_OUT",
             "articulation-dynamics": "ARTICULATION_DYNAMICS_OUT",
             "articulation-mass": "ARTICULATION_MASS_OUT",
-            "articulation-batch": "ARTICULATION_BATCH_OUT"}
+            "articulation-batch": "ARTICULATION_BATCH_OUT",
+            "articulation-invdyn": "ARTICULATION_INVDYN_OUT"}
 
 
 def main():

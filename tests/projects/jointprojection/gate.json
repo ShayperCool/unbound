@@ -10,15 +10,17 @@
     "python3 tests/projects/jointprojection/articulations.py gate drives-$$ --profile articulation-drives",
     "python3 tests/projects/jointprojection/articulations.py gate dynamics-$$ --profile articulation-dynamics",
     "python3 tests/projects/jointprojection/articulations.py gate mass-$$ --profile articulation-mass",
-    "python3 tests/projects/jointprojection/articulations.py gate batch-$$ --profile articulation-batch"
+    "python3 tests/projects/jointprojection/articulations.py gate batch-$$ --profile articulation-batch",
+    "python3 tests/projects/jointprojection/articulations.py gate invdyn-$$ --profile articulation-invdyn"
   ],
-  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime|controls|drives|dynamics|mass|batch))?: .*",
+  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime|controls|drives|dynamics|mass|batch|invdyn))?: .*",
   "engine_paths": [
     "managed/UnityEngine/Physics/Joints.cs",
     "managed/UnityEngine/Physics/ArticulationBody.cs",
     "managed/UnityEngine/Physics/ArticulationBody.Batch.cs",
     "managed/UnityEngine/Physics/ArticulationBody.Drives.cs",
     "managed/UnityEngine/Physics/ArticulationBody.Dynamics.cs",
+    "managed/UnityEngine/Physics/ArticulationBody.InverseDynamics.cs",
     "managed/UnityEngine/Physics/ArticulationBody.Mass.cs",
     "managed/UnityEngine/Physics/Box3D.Articulations.cs",
     "managed/UnityEngine/Physics/PhysicsWorld.Articulations.cs",

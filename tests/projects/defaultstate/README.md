@@ -1093,3 +1093,11 @@ from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All 9 new rows
 match Unbound directly with zero new queued differences; the two queued
 `TextCore.Text` `instanceID` entries record the expected `-14` shift (`7`
 property rows on `UnityEditor.SpriteInspector`).
+
+The `ArticulationBody` inverse dynamics slice adds one inventory entry
+(`UnityEngine.ArticulationJacobian` `struct`) and 5 byte-identical rows from
+two agreeing Unity 6000.0.71f1 Linux GPU Editor captures (`@factory` `struct`,
+indexer `not-readable`, `rows` `0`, `columns` `0`, `elements` `null`). All 5
+new rows match Unbound directly with zero new queued differences and no
+`UnityEngine.Object` allocations, so all earlier reference rows and queued
+`instanceID` values remain unchanged.
