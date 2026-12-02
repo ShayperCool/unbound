@@ -294,11 +294,7 @@ namespace UnityEditor
                     if (value != null && m_InspectorMode != value.inspectorMode)
                     {
                         m_InspectorMode = value.inspectorMode;
-                        if (m_SerializedObject != null)
-                        {
-                            m_SerializedObject.Dispose();
-                            m_SerializedObject = null;
-                        }
+                        m_SerializedObject = null;
                     }
                 }
             }

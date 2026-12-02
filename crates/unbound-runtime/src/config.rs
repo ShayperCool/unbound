@@ -1076,4 +1076,47 @@ mod mobile_hint_tests {
         assert_eq!(mobile_target_hint(&failed(&plain), "Standalone"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn sorting_layers_carries_locked_flag_from_tag_manager() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-sorting-layers-locked-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Assets")).unwrap();
+        std::fs::create_dir_all(dir.join("Packages")).unwrap();
+        std::fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            dir.join("Packages/manifest.json"),
+            "{\"dependencies\":{}}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("ProjectSettings/TagManager.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!78 &1\nTagManager:\n  m_SortingLayers:\n  - name: Default\n    uniqueID: 0\n    locked: 0\n  - name: LockedLayer\n    uniqueID: 1001\n    locked: 1\n  - name: OmittedLocked\n    uniqueID: 1002\n",
+        )
+        .unwrap();
+        let project = Project::open(&dir).unwrap();
+        let layers = sorting_layers(&project);
+        assert_eq!(layers.len(), 3);
+        assert_eq!(
+            layers[0],
+            json!({ "name": "Default", "id": 0, "locked": false })
+        );
+        assert_eq!(
+            layers[1],
+            json!({ "name": "LockedLayer", "id": 1001, "locked": true })
+        );
+        assert_eq!(
+            layers[2],
+            json!({ "name": "OmittedLocked", "id": 1002, "locked": false })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

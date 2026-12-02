@@ -302,7 +302,7 @@ namespace UnityEditor
         }
 
         /// <summary>Validates whether <paramref name="yaml"/> passes Unity's YAML flow-delimiter check
-        /// (measured on Unity 6000.0.71f1 across 25 cases: tests/projects/editortoolsutils eu.yaml.*).</summary>
+        /// (measured on Unity 6000.0.71f1 across 30 cases: tests/projects/editortoolsutils eu.yaml.*).</summary>
         [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
         public static bool IsValidUnityYAML(string yaml)
         {
@@ -328,6 +328,7 @@ namespace UnityEditor
                 if (c == '\n')
                 {
                     lineStart = i + 1;
+                    if (quote == '"') escape = false;
                     continue;
                 }
                 if (quote != '\0')

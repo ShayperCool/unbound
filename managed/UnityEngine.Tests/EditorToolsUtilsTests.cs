@@ -299,12 +299,13 @@ namespace UnityEngine.Tests
                 edSingle.CleanupPropertyEditor();
                 Assert.Same(so, edSingle.serializedObject.context);
 
-                // propertyViewer syncs inspectorMode and invalidates cached m_SerializedObject
+                // propertyViewer syncs inspectorMode and clears cached m_SerializedObject without disposing prior reference
                 var beforeViewerSo = edSingle.serializedObject;
                 var viewer = new TestPropertyView { inspectorMode = InspectorMode.Debug };
                 edSingle.propertyViewer = viewer;
                 Assert.Same(viewer, edSingle.propertyViewer);
                 Assert.Equal(InspectorMode.Debug, edSingle.inspectorMode);
+                Assert.True(beforeViewerSo.isValid);
                 Assert.NotSame(beforeViewerSo, edSingle.serializedObject);
                 edSingle.propertyViewer = null;
 
@@ -430,6 +431,8 @@ namespace UnityEngine.Tests
                 Assert.True(EditorUtility.IsValidUnityYAML("a: {name: Player's, x: 1}\n"));
                 Assert.True(EditorUtility.IsValidUnityYAML("a: \"hello\nb: {x: 1\n"));
                 Assert.True(EditorUtility.IsValidUnityYAML("a: \"\\\"{\"\n"));
+                Assert.False(EditorUtility.IsValidUnityYAML("a: \"hello\\\n\"\nb: {unclosed\n"));
+                Assert.False(EditorUtility.IsValidUnityYAML("a: \"hello\\\r\n\"\nb: {unclosed\n"));
                 Assert.False(EditorUtility.IsValidUnityYAML("m_Name: Player's\nm_Bad: {unclosed\n"));
                 Assert.False(EditorUtility.IsValidUnityYAML("%YAML 1.1\n--- !u!1 &1\n  : : : [unclosed\n"));
                 Assert.False(EditorUtility.IsValidUnityYAML("a: {x: 1\n"));
@@ -454,6 +457,7 @@ namespace UnityEngine.Tests
             using var release = TestRelease.Pin(TestRelease.Measured);
             string tmpDir = Path.Combine(Path.GetTempPath(), "unbound_webscreen_test_" + Guid.NewGuid().ToString("N"));
             string prevProject = ProjectInfo.ProjectPath;
+            bool prevPlaying = EditorApplication.isPlaying;
             var savedLayers = SortingLayer.s_Layers.ToArray();
             try
             {
@@ -461,22 +465,46 @@ namespace UnityEngine.Tests
                 File.WriteAllText(
                     Path.Combine(tmpDir, "ProjectSettings", "ProjectSettings.asset"),
                     "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  defaultScreenWidthWeb: 1280\n  defaultScreenHeightWeb: 720\n");
+                File.WriteAllText(
+                    Path.Combine(tmpDir, "ProjectSettings", "TagManager.asset"),
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!78 &1\nTagManager:\n  tags: []\n  layers: []\n  m_SortingLayers:\n  - name: Default\n    uniqueID: 0\n    locked: 0\n  - name: LockedLayer\n    uniqueID: 1001\n    locked: 1\n");
                 ProjectInfo.ProjectPath = tmpDir;
+                SettingsAssets.Reset();
 
                 Assert.Equal(1280f, InternalEditorUtility.defaultWebScreenWidth);
                 Assert.Equal(720f, InternalEditorUtility.defaultWebScreenHeight);
 
-                SortingLayer.s_Layers.Clear();
-                SortingLayer.AddProjectLayer("Default", 0, locked: false);
-                SortingLayer.AddProjectLayer("LockedLayer", 1001, locked: true);
+                var tagFile = SettingsAssets.AtPath("ProjectSettings/TagManager.asset");
+                Assert.NotNull(tagFile);
+                SettingsAssets.Applied(tagFile);
                 Assert.False(InternalEditorUtility.GetSortingLayerLocked(0));
                 Assert.True(InternalEditorUtility.GetSortingLayerLocked(1));
                 Assert.False(InternalEditorUtility.GetSortingLayerLocked(99));
                 Assert.False(InternalEditorUtility.GetSortingLayerLocked(-1));
+
+                // Verify Host GameConfig JSON contract preserves locked flag.
+                var hostCfg = System.Text.Json.JsonSerializer.Deserialize<Unbound.Host.GameConfig>(
+                    "{\"sortingLayers\":[{\"name\":\"Default\",\"id\":0,\"locked\":false},{\"name\":\"LockedLayer\",\"id\":1001,\"locked\":true}]}",
+                    new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+                Assert.NotNull(hostCfg);
+                Assert.Equal(2, hostCfg!.SortingLayers.Count);
+                Assert.False(hostCfg.SortingLayers[0].Locked);
+                Assert.True(hostCfg.SortingLayers[1].Locked);
+
+                // Verify PlayTagManagerState snapshots and restores locked state on Play exit.
+                EditorApplication.isPlaying = true;
+                Assert.True(SettingsAssets.RecordPlayTagManagerEdit(tagFile));
+                SortingLayer.s_Layers.Clear();
+                SortingLayer.AddProjectLayer("Default", 0, locked: false);
+                Assert.False(InternalEditorUtility.GetSortingLayerLocked(1));
+                SettingsAssets.RestorePlayTagManager();
+                Assert.True(InternalEditorUtility.GetSortingLayerLocked(1));
             }
             finally
             {
+                EditorApplication.isPlaying = prevPlaying;
                 ProjectInfo.ProjectPath = prevProject;
+                SettingsAssets.Reset();
                 SortingLayer.s_Layers.Clear();
                 SortingLayer.s_Layers.AddRange(savedLayers);
                 try { Directory.Delete(tmpDir, true); } catch { }
