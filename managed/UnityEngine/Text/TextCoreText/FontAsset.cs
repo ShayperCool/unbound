@@ -498,7 +498,8 @@ namespace UnityEngine.TextCore.Text
         void OnDestroy()
         {
             s_FontAssetByInstanceId.Remove(instanceID);
-            TextResourceManager.RemoveFontAsset(this);
+            if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured)
+                TextResourceManager.RemoveFontAsset(this);
             if (m_IsClone) return;
             DestroyAtlasTextures();
             if (m_Material != null) Object.DestroyImmediate(m_Material);
@@ -558,7 +559,6 @@ namespace UnityEngine.TextCore.Text
 
         internal void InitializeCharacterLookupDictionary()
         {
-            if (m_GlyphLookupDictionary == null) InitializeGlyphLookupDictionary();
             m_SourceGlyphIndexes.Clear();
             m_CharacterTable ??= new List<Character>();
             m_CharacterLookupDictionary = new Dictionary<uint, Character>(m_CharacterTable.Count);
@@ -566,8 +566,7 @@ namespace UnityEngine.TextCore.Text
             {
                 if (!m_CharacterLookupDictionary.TryAdd(character.unicode, character)) continue;
                 character.textAsset = this;
-                if (m_GlyphLookupDictionary.TryGetValue(character.glyphIndex, out var glyph))
-                    character.glyph = glyph;
+                character.glyph = m_GlyphLookupDictionary[character.glyphIndex];
             }
             m_MissingUnicodesFromFontFile?.Clear();
         }

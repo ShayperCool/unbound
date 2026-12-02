@@ -221,6 +221,14 @@ namespace UnityEngine.Tests
                 live.characterLookupTable.Clear();
                 Object.DestroyImmediate(dead);
 
+                // Matching Unity 6000.0: OnDestroy does not eagerly remove from TextResourceManager;
+                // the destroyed entry stays until RebuildFontAssetCache prunes it.
+                Assert.True(TextResourceManager.TryGetFontAssetByName(TextUtilities.GetHashCodeCaseInSensitive("UnitDeadFont"), out var deadBefore));
+                Assert.True(deadBefore == null);
+                Assert.True(TextResourceManager.TryGetFontAssetByFamilyName(
+                    TextUtilities.GetHashCodeCaseInSensitive("UnitFamilyDead"),
+                    TextUtilities.GetHashCodeCaseInSensitive("Bold"), out _));
+
                 TextResourceManager.RebuildFontAssetCache();
                 Assert.True(live.characterLookupTable.ContainsKey(9));
                 Assert.False(TextResourceManager.TryGetFontAssetByName(TextUtilities.GetHashCodeCaseInSensitive("UnitDeadFont"), out _));
@@ -251,6 +259,30 @@ namespace UnityEngine.Tests
                     TextUtilities.GetHashCodeCaseInSensitive("UnitFamilyRenamed"),
                     TextUtilities.GetHashCodeCaseInSensitive("Italic"), out var renamedFam));
                 Assert.Same(live, renamedFam);
+
+                // Unnamed FontAsset (hashCode == 0): initial registration keys by familyNameHashCode; re-add re-keys to 0.
+                var unnamed = ScriptableObject.CreateInstance<FontAsset>();
+                unnamed.name = "";
+                unnamed.atlasPopulationMode = AtlasPopulationMode.Static;
+                unnamed.m_AtlasPadding = 4;
+                unnamed.faceInfo = new FaceInfo { familyName = "UnitUnnamedFam", styleName = "Regular", pointSize = 16, lineHeight = 20 };
+                try
+                {
+                    unnamed.ReadFontAssetDefinition();
+                    Assert.True(TextResourceManager.TryGetFontAssetByName(TextUtilities.GetHashCodeCaseInSensitive("UnitUnnamedFam"), out var u1));
+                    Assert.Same(unnamed, u1);
+                    Assert.False(TextResourceManager.TryGetFontAssetByName(0, out var u0) && ReferenceEquals(u0, unnamed));
+
+                    TextResourceManager.AddFontAsset(unnamed);
+                    Assert.False(TextResourceManager.TryGetFontAssetByName(TextUtilities.GetHashCodeCaseInSensitive("UnitUnnamedFam"), out _));
+                    Assert.True(TextResourceManager.TryGetFontAssetByName(0, out var u2));
+                    Assert.Same(unnamed, u2);
+                }
+                finally
+                {
+                    TextResourceManager.RemoveFontAsset(unnamed);
+                    Object.DestroyImmediate(unnamed);
+                }
             }
             finally
             {
@@ -312,6 +344,43 @@ namespace UnityEngine.Tests
             finally
             {
                 Object.DestroyImmediate(alpha);
+            }
+
+            // Same-size unreadable atlas control: ClearAtlasTextures(false) skips ReplaceImage and
+            // requires FontAsset.SetAtlasTextureIsReadable wiring before ApplyQuietly().
+            var atlas = new Texture2D(16, 16, TextureFormat.Alpha8, false) { name = "SameSizeAtlas" };
+            var fa = ScriptableObject.CreateInstance<FontAsset>();
+            fa.atlasPopulationMode = AtlasPopulationMode.Static;
+            fa.m_AtlasWidth = 16;
+            fa.m_AtlasHeight = 16;
+            fa.m_AtlasRenderMode = GlyphRenderMode.SDFAA;
+            fa.m_AtlasPadding = 4;
+            fa.m_AtlasTextures = new[] { atlas };
+            fa.m_AtlasTexture = atlas;
+            try
+            {
+                atlas.Apply(false, true);
+                Assert.False(atlas.isReadable);
+
+                var savedHook = FontAsset.SetAtlasTextureIsReadable;
+                try
+                {
+                    FontAsset.SetAtlasTextureIsReadable = null;
+                    Assert.Throws<UnityException>(() => fa.ClearAtlasTextures(false));
+                }
+                finally
+                {
+                    FontAsset.SetAtlasTextureIsReadable = savedHook;
+                }
+
+                Assert.False(atlas.isReadable);
+                fa.ClearAtlasTextures(false);
+                Assert.True(atlas.isReadable);
+            }
+            finally
+            {
+                Object.DestroyImmediate(fa);
+                Object.DestroyImmediate(atlas);
             }
         }
 
@@ -446,6 +515,25 @@ namespace UnityEngine.Tests
                     TextEventManager.ON_FONT_PROPERTY_CHANGED(true, null);
                     TextResourceManager.ClearFontAssetGlyphCache();
                     TextResourceManager.RebuildFontAssetCache();
+
+                    // Unmeasured release keeps hashCode == 0 directly (no familyNameHashCode fallback).
+                    var unnamed = ScriptableObject.CreateInstance<FontAsset>();
+                    unnamed.name = "";
+                    unnamed.atlasPopulationMode = AtlasPopulationMode.Static;
+                    unnamed.m_AtlasPadding = 4;
+                    unnamed.faceInfo = new FaceInfo { familyName = "UnmeasuredUnnamedFam", styleName = "Regular", pointSize = 16, lineHeight = 20 };
+                    try
+                    {
+                        unnamed.ReadFontAssetDefinition();
+                        Assert.False(TextResourceManager.TryGetFontAssetByName(
+                            TextUtilities.GetHashCodeCaseInSensitive("UnmeasuredUnnamedFam"), out _));
+                        Assert.True(TextResourceManager.TryGetFontAssetByName(0, out var gotZero) && ReferenceEquals(gotZero, unnamed));
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(unnamed);
+                        Assert.False(TextResourceManager.TryGetFontAssetByName(0, out var afterDestroy) && ReferenceEquals(afterDestroy, unnamed));
+                    }
 
                     var tex = new Texture2D(4, 4, TextureFormat.RGBA32, false);
                     tex.Apply(false, true);

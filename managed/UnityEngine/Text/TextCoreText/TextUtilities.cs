@@ -144,9 +144,9 @@ namespace UnityEngine.TextCore.Text
             public long familyNameAndStyleHashCode;
             public readonly FontAsset fontAsset;
 
-            public FontAssetRef(int nameHashCode, int familyNameHashCode, int styleNameHashCode, FontAsset fontAsset)
+            public FontAssetRef(int nameHashCode, int familyNameHashCode, int styleNameHashCode, FontAsset fontAsset, bool useFamilyNameFallback)
             {
-                this.nameHashCode = nameHashCode != 0 ? nameHashCode : familyNameHashCode;
+                this.nameHashCode = useFamilyNameFallback && nameHashCode == 0 ? familyNameHashCode : nameHashCode;
                 this.familyNameHashCode = familyNameHashCode;
                 this.styleNameHashCode = styleNameHashCode;
                 this.familyNameAndStyleHashCode = FamilyKey(familyNameHashCode, styleNameHashCode);
@@ -163,29 +163,29 @@ namespace UnityEngine.TextCore.Text
         internal static void AddFontAsset(FontAsset fontAsset)
         {
             if (fontAsset == null) return;
+            bool measured = Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured;
             int instanceID = fontAsset.instanceID;
             if (!s_FontAssetReferences.TryGetValue(instanceID, out var fontAssetRef))
             {
-                fontAssetRef = new FontAssetRef(fontAsset.hashCode, fontAsset.familyNameHashCode, fontAsset.styleNameHashCode, fontAsset);
+                fontAssetRef = new FontAssetRef(fontAsset.hashCode, fontAsset.familyNameHashCode, fontAsset.styleNameHashCode, fontAsset, measured);
                 s_FontAssetReferences.Add(instanceID, fontAssetRef);
                 s_ByName.TryAdd(fontAssetRef.nameHashCode, fontAsset);
                 s_ByFamily.TryAdd(fontAssetRef.familyNameAndStyleHashCode, fontAsset);
                 return;
             }
 
-            if (!Unbound.Runtime.Compat.TextCoreAndAnimationEventsMeasured) return;
+            if (!measured) return;
 
-            int newNameHash = fontAsset.hashCode != 0 ? fontAsset.hashCode : fontAsset.familyNameHashCode;
-            if (fontAssetRef.nameHashCode == newNameHash
+            if (fontAssetRef.nameHashCode == fontAsset.hashCode
                 && fontAssetRef.familyNameHashCode == fontAsset.familyNameHashCode
                 && fontAssetRef.styleNameHashCode == fontAsset.styleNameHashCode)
                 return;
 
-            if (fontAssetRef.nameHashCode != newNameHash)
+            if (fontAssetRef.nameHashCode != fontAsset.hashCode)
             {
                 if (s_ByName.TryGetValue(fontAssetRef.nameHashCode, out var named) && named == fontAsset)
                     s_ByName.Remove(fontAssetRef.nameHashCode);
-                fontAssetRef.nameHashCode = newNameHash;
+                fontAssetRef.nameHashCode = fontAsset.hashCode;
                 s_ByName.TryAdd(fontAssetRef.nameHashCode, fontAsset);
             }
 
