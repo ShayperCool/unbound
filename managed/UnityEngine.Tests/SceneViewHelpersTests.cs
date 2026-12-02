@@ -100,23 +100,36 @@ namespace UnityEngine.Tests
             Assert.Null(SceneView.GetLastActiveSceneViewCamera());
             Assert.Empty(SceneView.GetAllSceneCameras());
 
-            var sv1 = Track(ScriptableObject.CreateInstance<SceneView>());
-            var cam1 = sv1.camera;
-            Assert.NotNull(cam1);
-            Assert.Equal("SceneCamera", cam1.name);
-            Assert.Equal(HideFlags.HideAndDontSave, cam1.hideFlags);
-            Assert.Equal(HideFlags.HideAndDontSave, cam1.gameObject.hideFlags);
-            Assert.Equal(CameraType.SceneView, cam1.cameraType);
-            Assert.False(cam1.enabled);
-            Assert.Equal(60f, cam1.fieldOfView);
-            Assert.Equal(0.3f, cam1.nearClipPlane, 3);
-            Assert.Equal(1000f, cam1.farClipPlane, 3);
-            Assert.Equal(-1, cam1.cullingMask);
+            int createChanges = 0;
+            Action<SceneView, SceneView> onCreateChanged = (_, _) => createChanges++;
+            SceneView.lastActiveSceneViewChanged += onCreateChanged;
+            SceneView sv1;
+            try
+            {
+                sv1 = Track(ScriptableObject.CreateInstance<SceneView>());
+                Assert.Equal(0, createChanges);
+                var cam1 = sv1.camera;
+                Assert.NotNull(cam1);
+                Assert.Equal("SceneCamera", cam1.name);
+                Assert.Equal(HideFlags.HideAndDontSave, cam1.hideFlags);
+                Assert.Equal(HideFlags.HideAndDontSave, cam1.gameObject.hideFlags);
+                Assert.Equal(CameraType.SceneView, cam1.cameraType);
+                Assert.False(cam1.enabled);
+                Assert.Equal(60f, cam1.fieldOfView);
+                Assert.Equal(0.3f, cam1.nearClipPlane, 3);
+                Assert.Equal(1000f, cam1.farClipPlane, 3);
+                Assert.Equal(-1, cam1.cullingMask);
 
-            Assert.True(SceneView.sceneViews.Contains(sv1));
-            Assert.Same(sv1, SceneView.lastActiveSceneView);
-            Assert.Same(cam1, SceneView.GetLastActiveSceneViewCamera());
-            Assert.Contains(cam1, SceneView.GetAllSceneCameras());
+                Assert.True(SceneView.sceneViews.Contains(sv1));
+                Assert.Same(sv1, SceneView.lastActiveSceneView);
+                Assert.Equal(1, createChanges);
+                Assert.Same(cam1, SceneView.GetLastActiveSceneViewCamera());
+                Assert.Contains(cam1, SceneView.GetAllSceneCameras());
+            }
+            finally
+            {
+                SceneView.lastActiveSceneViewChanged -= onCreateChanged;
+            }
 
             var sv2 = Track(ScriptableObject.CreateInstance<SceneView>());
             Assert.Same(sv1, SceneView.lastActiveSceneView);
@@ -126,14 +139,19 @@ namespace UnityEngine.Tests
             SceneView.lastActiveSceneViewChanged += onChanged;
             try
             {
+                var cam1 = sv1.camera;
                 Object.DestroyImmediate(sv1, true);
                 Assert.True(cam1 == null);
                 Assert.Same(sv2, SceneView.lastActiveSceneView);
                 Assert.Equal(1, lastActiveChanges);
 
-                // Direct OnDisable() destroys m_Camera.gameObject and updates lastActiveSceneView
+                // Direct OnDestroy() does not destroy camera or remove from sceneViews; OnDisable() does
                 var cam2 = sv2.camera;
                 Assert.NotNull(cam2);
+                sv2.OnDestroy();
+                Assert.True(cam2 != null);
+                Assert.True(SceneView.sceneViews.Contains(sv2));
+
                 sv2.OnDisable();
                 Assert.True(cam2 == null);
                 Assert.Null(SceneView.lastActiveSceneView);
@@ -165,8 +183,12 @@ namespace UnityEngine.Tests
 
             var shaded = SceneView.GetBuiltinCameraMode(DrawCameraMode.Textured);
             var wire = SceneView.GetBuiltinCameraMode(DrawCameraMode.Wireframe);
+            var texturedWire = SceneView.GetBuiltinCameraMode(DrawCameraMode.TexturedWire);
+            var deferredDiffuse = SceneView.GetBuiltinCameraMode(DrawCameraMode.DeferredDiffuse);
             Assert.True(sv.IsCameraDrawModeEnabled(shaded));
             Assert.True(sv.IsCameraDrawModeEnabled(wire));
+            Assert.True(sv.IsCameraDrawModeEnabled(texturedWire));
+            Assert.False(sv.IsCameraDrawModeEnabled(deferredDiffuse));
 
             int callsFirst = 0, callsSecond = 0;
             Func<SceneView.CameraMode, bool> blockWire = m => { callsFirst++; return m.drawMode != DrawCameraMode.Wireframe; };
@@ -182,6 +204,14 @@ namespace UnityEngine.Tests
             sv.onValidateCameraMode -= blockWire;
             Assert.True(sv.IsCameraDrawModeEnabled(wire));
             sv.onValidateCameraMode -= allowAll;
+
+            Stubs.Forget("UnityEditor.SceneView.IsCameraDrawModeEnabled (unmeasured DrawCameraMode)");
+            var unmeasuredMode = SceneView.GetBuiltinCameraMode(DrawCameraMode.Overdraw);
+            Assert.True(sv.IsCameraDrawModeEnabled(unmeasuredMode));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.SceneView.IsCameraDrawModeEnabled (unmeasured DrawCameraMode)", StringComparison.Ordinal));
+
+            sv.OnDisable();
+            Assert.Throws<MissingReferenceException>(() => sv.IsCameraDrawModeEnabled(shaded));
             AssertNoNotImplementedLogs();
         }
 
@@ -309,6 +339,7 @@ namespace UnityEngine.Tests
             goA.transform.position = new Vector3(2f, 0f, 0f);
             goB.transform.position = new Vector3(10f, 0f, 0f);
             Selection.objects = new Object[] { goB, goA };
+            Assert.Equal(new Vector3(6f, 0f, 0f), Tools.handlePosition);
             sv.MoveToView();
             Assert.Equal(new Vector3(-1f, 4f, 5f), goA.transform.position);
             Assert.Equal(new Vector3(7f, 4f, 5f), goB.transform.position);
@@ -317,11 +348,12 @@ namespace UnityEngine.Tests
             goA.transform.position = new Vector3(2f, 0f, 0f);
             goB.transform.position = new Vector3(10f, 0f, 0f);
             Selection.objects = new Object[] { goB, goA };
+            Assert.Equal(new Vector3(10f, 0f, 0f), Tools.handlePosition);
             sv.MoveToView();
             Assert.Equal(new Vector3(-5f, 4f, 5f), goA.transform.position);
             Assert.Equal(new Vector3(3f, 4f, 5f), goB.transform.position);
 
-            // MoveToView() fixes negative size and logs Stubs.Ignored on Renderer bounds in PivotMode.Center
+            // MoveToView() fixes negative size and logs Stubs.Ignored on Renderer/RectTransform/Tool.Rect bounds in PivotMode.Center
             sv.LookAt(new Vector3(1f, 2f, 3f), Quaternion.identity, 10f, false, true);
             sv.size = -12f;
             go1.transform.position = Vector3.zero;
@@ -330,13 +362,21 @@ namespace UnityEngine.Tests
             Assert.Equal(12f, sv.size);
             Assert.Equal(new Vector3(1f, 2f, 51f), go1.transform.position);
 
-            Stubs.Forget("UnityEditor.SceneView.MoveToView (Renderer bounds)");
+            Stubs.Forget("UnityEditor.Tools.handlePosition(PivotMode.Center)");
             var goMesh = Track(new GameObject("WithRenderer"));
             goMesh.AddComponent<MeshRenderer>();
             Tools.pivotMode = PivotMode.Center;
             Selection.objects = new Object[] { goMesh };
             sv.MoveToView();
-            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.SceneView.MoveToView (Renderer bounds)", StringComparison.Ordinal));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.Tools.handlePosition(PivotMode.Center)", StringComparison.Ordinal));
+
+            m_Logs.Messages.Clear();
+            Stubs.Forget("UnityEditor.Tools.handlePosition(PivotMode.Center)");
+            var goRect = Track(new GameObject("WithRectTransform", typeof(RectTransform)));
+            Selection.objects = new Object[] { goRect };
+            var rectPos = Tools.handlePosition;
+            Assert.Equal(Vector3.zero, rectPos);
+            Assert.Contains(m_Logs.Messages, m => m.Contains("RectTransform bounds", StringComparison.Ordinal));
 
             // AlignViewToObject resets size to 10 and uses CalcCameraDist() (0 in 3D ortho)
             var target = Track(new GameObject("Align"));
@@ -356,9 +396,18 @@ namespace UnityEngine.Tests
             sv.AlignViewToObject(target.transform);
             Assert.Equal(new Vector3(2f, 3f, 4f), sv.m_Position.target);
 
-            // AddCursorRect
+            // AddCursorRect: throws outside OnGUI; logs Stubs.Ignored on Repaint and MouseMove; silent on MouseDown
             Assert.Throws<NullReferenceException>(() => SceneView.AddCursorRect(new Rect(0, 0, 10, 10), MouseCursor.Link));
+            m_Logs.Messages.Clear();
+            Stubs.Forget("UnityEditor.SceneView.AddCursorRect");
             RunInGui(new Event { type = EventType.MouseDown }, () => SceneView.AddCursorRect(new Rect(0, 0, 10, 10), MouseCursor.Link));
+            Assert.DoesNotContain(m_Logs.Messages, m => m.Contains("UnityEditor.SceneView.AddCursorRect", StringComparison.Ordinal));
+            RunInGui(new Event { type = EventType.Repaint }, () => SceneView.AddCursorRect(new Rect(0, 0, 10, 10), MouseCursor.Link));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.SceneView.AddCursorRect", StringComparison.Ordinal));
+            m_Logs.Messages.Clear();
+            Stubs.Forget("UnityEditor.SceneView.AddCursorRect");
+            RunInGui(new Event { type = EventType.MouseMove }, () => SceneView.AddCursorRect(new Rect(0, 0, 10, 10), MouseCursor.Link));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.SceneView.AddCursorRect", StringComparison.Ordinal));
             AssertNoNotImplementedLogs();
         }
 
@@ -392,14 +441,34 @@ namespace UnityEngine.Tests
             var wm = Track(ScriptableObject.CreateInstance<TestModeWindow>());
             wm.ShowWithMode(ShowMode.PopupMenu);
             Assert.True(EditorWindow.HasOpenInstances<TestModeWindow>());
-            Assert.NotSame(wm, EditorWindow.focusedWindow);
+            Assert.Same(wm, EditorWindow.focusedWindow);
             wm.Close();
+
+            var wmUtil = Track(ScriptableObject.CreateInstance<TestModeWindow>());
+            wmUtil.ShowUtility();
+            Assert.Same(wmUtil, EditorWindow.focusedWindow);
+            wmUtil.Close();
+
+            var wmPop = Track(ScriptableObject.CreateInstance<TestModeWindow>());
+            wmPop.ShowPopup();
+            Assert.Same(wmPop, EditorWindow.focusedWindow);
+            wmPop.Close();
 
             var wm2 = Track(ScriptableObject.CreateInstance<TestModeWindow>());
             wm2.ShowPopupWithMode(ShowMode.PopupMenu, false);
             Assert.True(EditorWindow.HasOpenInstances<TestModeWindow>());
             Assert.NotSame(wm2, EditorWindow.focusedWindow);
             wm2.Close();
+
+            var wm3 = Track(ScriptableObject.CreateInstance<TestModeWindow>());
+            wm3.ShowPopupWithMode(ShowMode.PopupMenu, true);
+            Assert.Same(wm3, EditorWindow.focusedWindow);
+            wm3.Close();
+
+            var wmTip = Track(ScriptableObject.CreateInstance<TestModeWindow>());
+            wmTip.ShowTooltip();
+            Assert.NotSame(wmTip, EditorWindow.focusedWindow);
+            wmTip.Close();
 
             Stubs.Forget("UnityEditor.EditorWindow.ShowWithMode (unmeasured ShowMode)");
             var wmUnmeasured = Track(ScriptableObject.CreateInstance<TestModeWindow>());
@@ -432,6 +501,29 @@ namespace UnityEngine.Tests
             Assert.False(ActiveEditorTracker.sharedTracker.isDirty);
             InspectorWindow.RefreshInspectors();
             Assert.True(ActiveEditorTracker.sharedTracker.isDirty);
+
+            // Standalone ActiveEditorTracker lock/unlock with empty vs non-empty selection
+            var standalone = new ActiveEditorTracker();
+            try
+            {
+                Selection.activeGameObject = null;
+                standalone.isLocked = true;
+                Assert.False(standalone.isLocked);
+                Selection.activeGameObject = selGo;
+                standalone.isLocked = true;
+                Assert.True(standalone.isLocked);
+                Selection.activeGameObject = otherGo;
+                var stLocked = new List<Object>();
+                standalone.GetObjectsLockedByThisTracker(stLocked);
+                Assert.Single(stLocked);
+                Assert.Same(selGo, stLocked[0]);
+                standalone.isLocked = false;
+                Assert.False(standalone.isLocked);
+            }
+            finally
+            {
+                standalone.Destroy();
+            }
             AssertNoNotImplementedLogs();
         }
 
@@ -463,10 +555,12 @@ namespace UnityEngine.Tests
             GUIUtility.ResetEditorScreenPointOffset();
             Assert.Equal(Vector2.zero, GUIUtility.s_EditorScreenPointOffset);
 
-            // EditorGUI.IconButton
+            // EditorGUI.IconButton: outside OnGUI throws ArgumentException; left/right MouseDown, MouseDrag, MouseUp
             var rect = new Rect(10f, 10f, 80f, 20f);
             var style = new GUIStyle { fixedWidth = 80f, fixedHeight = 20f };
             int id = 4242;
+            Assert.Throws<ArgumentException>(() => EditorGUI.IconButton(id, rect, new GUIContent("G"), style));
+
             var downHitEv = new Event { type = EventType.MouseDown, button = 0, mousePosition = rect.center };
             RunInGui(downHitEv, () =>
             {
@@ -484,6 +578,33 @@ namespace UnityEngine.Tests
             RunInGui(upNoDownEv, () =>
             {
                 Assert.False(EditorGUI.IconButton(id, rect, new GUIContent("G"), style));
+            });
+
+            // Non-left mouse button MouseDown also activates IconButton (matches Unity InternalEditorGUI.cs)
+            var rightDownEv = new Event { type = EventType.MouseDown, button = 1, mousePosition = rect.center };
+            RunInGui(rightDownEv, () =>
+            {
+                Assert.True(EditorGUI.IconButton(id, rect, new GUIContent("G"), style));
+                Assert.Equal(id, GUIUtility.hotControl);
+                Assert.Equal(EventType.Used, rightDownEv.type);
+            });
+            GUIUtility.hotControl = 0;
+
+            // MouseDrag inside rect claims hotControl, consumes event, and returns true; outside returns false
+            var dragHitEv = new Event { type = EventType.MouseDrag, button = 0, mousePosition = rect.center };
+            RunInGui(dragHitEv, () =>
+            {
+                Assert.True(EditorGUI.IconButton(id, rect, new GUIContent("G"), style));
+                Assert.Equal(id, GUIUtility.hotControl);
+                Assert.Equal(EventType.Used, dragHitEv.type);
+            });
+            GUIUtility.hotControl = 0;
+            var dragMissEv = new Event { type = EventType.MouseDrag, button = 0, mousePosition = new Vector2(1f, 1f) };
+            RunInGui(dragMissEv, () =>
+            {
+                Assert.False(EditorGUI.IconButton(id, rect, new GUIContent("G"), style));
+                Assert.Equal(0, GUIUtility.hotControl);
+                Assert.Equal(EventType.MouseDrag, dragMissEv.type);
             });
 
             // EditorGUILayout.PowerSlider, DelayedFloatField(SerializedProperty), and IconButton inside OnGUI

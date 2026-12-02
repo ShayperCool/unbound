@@ -240,42 +240,6 @@ namespace UnityEditor
             }
         }
 
-        internal static Vector3 GetHandlePositionForMoveToView(Transform[] transforms)
-        {
-            if (s_LockHandlePositionActive)
-                return s_LockHandlePosition;
-            if (pivotMode == PivotMode.Center)
-            {
-                bool hasBounds = false;
-                bool hasRenderer = false;
-                Bounds combined = default;
-                for (int i = 0; i < transforms.Length; i++)
-                {
-                    var t = transforms[i];
-                    if (t == null) continue;
-                    if (!hasRenderer && t.GetComponentInChildren<Renderer>() != null)
-                        hasRenderer = true;
-                    if (!hasBounds)
-                    {
-                        combined = new Bounds(t.position, Vector3.zero);
-                        hasBounds = true;
-                    }
-                    else
-                    {
-                        combined.Encapsulate(t.position);
-                    }
-                }
-                if (hasRenderer)
-                {
-                    Stubs.Ignored("UnityEditor.SceneView.MoveToView (Renderer bounds)",
-                        "Renderer bounds are not computed for PivotMode.Center; using Transform positions");
-                }
-                Vector3 totalOffset = handleOffset + handleRotation * localHandleOffset;
-                return hasBounds ? combined.center + totalOffset : new Vector3(Mathf.Infinity, Mathf.Infinity, Mathf.Infinity);
-            }
-            return GetHandlePosition();
-        }
-
         internal static Vector3 GetHandlePosition()
         {
             Transform t = Selection.activeTransform;
@@ -286,9 +250,12 @@ namespace UnityEditor
             switch (pivotMode)
             {
                 case PivotMode.Center:
-                    Stubs.Ignored("UnityEditor.Tools.handlePosition(PivotMode.Center)",
-                        "selection bounds are not computed; returns activeTransform.position plus handle offsets");
-                    return t.position + totalOffset;
+                    if (current == Tool.Rect)
+                    {
+                        Stubs.Ignored("UnityEditor.Tools.handlePosition(PivotMode.Center)",
+                            "Tool.Rect selection bounds in handle space are not computed; using Transform positions");
+                    }
+                    return CalculateSelectionBoundsCenter(t) + totalOffset;
                 case PivotMode.Pivot:
                     if (current == Tool.Rect && rectBlueprintMode && SupportsRectLayout(t))
                         return t.parent.TransformPoint(new Vector3(t.localPosition.x, t.localPosition.y, 0f)) + totalOffset;
@@ -296,6 +263,47 @@ namespace UnityEditor
                 default:
                     return new Vector3(Mathf.Infinity, Mathf.Infinity, Mathf.Infinity);
             }
+        }
+
+        static Vector3 CalculateSelectionBoundsCenter(Transform fallback)
+        {
+            var transforms = Selection.transforms;
+            bool hasBounds = false;
+            bool hasRenderer = false;
+            bool hasRectTransform = false;
+            Bounds combined = default;
+            if (transforms != null)
+            {
+                for (int i = 0; i < transforms.Length; i++)
+                {
+                    var tr = transforms[i];
+                    if (tr == null) continue;
+                    if (!hasRectTransform && tr is RectTransform)
+                        hasRectTransform = true;
+                    if (!hasRenderer && tr.GetComponentInChildren<Renderer>() != null)
+                        hasRenderer = true;
+                    if (!hasBounds)
+                    {
+                        combined = new Bounds(tr.position, Vector3.zero);
+                        hasBounds = true;
+                    }
+                    else
+                    {
+                        combined.Encapsulate(tr.position);
+                    }
+                }
+            }
+            if (hasRectTransform)
+            {
+                Stubs.Ignored("UnityEditor.Tools.handlePosition(PivotMode.Center)",
+                    "RectTransform bounds are not computed for PivotMode.Center; using Transform positions");
+            }
+            if (hasRenderer)
+            {
+                Stubs.Ignored("UnityEditor.Tools.handlePosition(PivotMode.Center)",
+                    "Renderer bounds are not computed for PivotMode.Center; using Transform positions");
+            }
+            return hasBounds ? combined.center : fallback.position;
         }
 
         internal static void OnSelectionChange()

@@ -240,6 +240,13 @@ namespace UnityEngine.Tests
                     Assert.Equal(new Vector3(1f, 2f, 3f), Tools.handlePosition);
                     Tools.pivotMode = PivotMode.Center;
                     Assert.Equal(new Vector3(7f, 8f, 9f), Tools.handlePosition);
+
+                    // Tool.Rect under PivotMode.Center still logs Stubs.Ignored because handle-space bounds are unimplemented.
+                    var prevTool = Tools.current;
+                    Tools.current = Tool.Rect;
+                    Tools.InvalidateHandlePosition();
+                    Assert.Equal(new Vector3(7f, 8f, 9f), Tools.handlePosition);
+                    Tools.current = prevTool;
                     Assert.Contains(capture.Entries, e => e.msg.Contains("UnityEditor.Tools.handlePosition(PivotMode.Center)"));
                 }
                 finally

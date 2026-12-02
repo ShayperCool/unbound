@@ -175,6 +175,7 @@ namespace UnityEditor
             s_Context = context;
             s_DataModeHint = effectiveDm;
             s_Changed = true;
+            Tools.InvalidateHandlePosition();
             if (helpersMeasured && schedulePostMeta) s_PostProcessMetadataPending = true;
         }
 
@@ -189,7 +190,11 @@ namespace UnityEditor
                 if (wasSelected) s_SelectedIds.Remove(instanceID);
                 if (wasActive) s_Active = 0;
                 if (lostContext) s_Context = 0;
-                if (wasActive || wasSelected) s_Changed = true;
+                if (wasActive || wasSelected)
+                {
+                    s_Changed = true;
+                    Tools.InvalidateHandlePosition();
+                }
             }
             if (helpersMeasured)
             {
