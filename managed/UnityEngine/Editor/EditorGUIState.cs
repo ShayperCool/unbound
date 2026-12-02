@@ -899,6 +899,18 @@ namespace UnityEditor
         public virtual void OnGUI(Rect position, SerializedProperty property, GUIContent label) => EditorGUI.PropertyField(position, property, label);
 
         public virtual float GetPropertyHeight(SerializedProperty property, GUIContent label) => EditorGUI.GetPropertyHeight(property.propertyType, label);
+
+        [Obsolete("CanCacheInspectorGUI has been deprecated and is no longer used.", false)]
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public virtual bool CanCacheInspectorGUI(SerializedProperty property)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PropertyDrawer.CanCacheInspectorGUI");
+                return default;
+            }
+            return true;
+        }
     }
 
     public abstract partial class DecoratorDrawer : GUIDrawer
@@ -913,6 +925,18 @@ namespace UnityEditor
         public virtual void OnGUI(Rect position) { }
 
         public virtual float GetHeight() => EditorGUIUtility.singleLineHeight;
+
+        [Obsolete("CanCacheInspectorGUI has been deprecated and is no longer used.", false)]
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public virtual bool CanCacheInspectorGUI()
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.DecoratorDrawer.CanCacheInspectorGUI");
+                return default;
+            }
+            return true;
+        }
     }
 
     [global::System.@AttributeUsageAttribute(global::System.AttributeTargets.Class, Inherited = false, AllowMultiple = true)]
@@ -1202,6 +1226,180 @@ namespace UnityEditor
         /// <summary>The Editor's UI font (its fonts load without a window).</summary>
         public static Font standardFont => EditorFonts.Standard;
 
+        public static Font boldFont
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.boldFont");
+                    return default;
+                }
+                return EditorFonts.Bold;
+            }
+        }
+
+        public static Font miniFont
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.miniFont");
+                    return default;
+                }
+                return EditorFonts.Mini;
+            }
+        }
+
+        public static Font miniBoldFont
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.miniBoldFont");
+                    return default;
+                }
+                return EditorFonts.Bold;
+            }
+        }
+
+        [Obsolete("structHeadingLabel is deprecated, use EditorStyles.label instead.")]
+        public static GUIStyle structHeadingLabel
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.structHeadingLabel");
+                    return default;
+                }
+                return label;
+            }
+        }
+
+        public static GUIStyle miniTextField
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.miniTextField");
+                    return default;
+                }
+                return SkinStyle("MiniTextField");
+            }
+        }
+
+        public static GUIStyle toggleGroup
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.toggleGroup");
+                    return default;
+                }
+                return SkinStyle("BoldToggle");
+            }
+        }
+
+        internal static GUIStyle frameBox
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.frameBox");
+                    return default;
+                }
+                return SkinStyle("FrameBox");
+            }
+        }
+
+        internal static GUIStyle foldoutSelected
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.foldoutSelected");
+                    return default;
+                }
+                return HasInspectorStyles ? GUIStyle.none : Style();
+            }
+        }
+
+        static GUIStyle s_HelpBoxLabel;
+        static GUIStyle s_HelpBoxLabelSource;
+
+        internal static GUIStyle helpBoxLabel
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.helpBoxLabel");
+                    return default;
+                }
+                var source = helpBox;
+                if (s_HelpBoxLabel == null || s_HelpBoxLabelSource != source)
+                {
+                    s_HelpBoxLabelSource = source;
+                    s_HelpBoxLabel = new GUIStyle(source) { name = "HelpBoxLabel" };
+                }
+                s_HelpBoxLabel.normal.background = null;
+                s_HelpBoxLabel.hover.background = null;
+                s_HelpBoxLabel.active.background = null;
+                s_HelpBoxLabel.focused.background = null;
+                s_HelpBoxLabel.onNormal.background = null;
+                s_HelpBoxLabel.onHover.background = null;
+                s_HelpBoxLabel.onActive.background = null;
+                s_HelpBoxLabel.onFocused.background = null;
+                return s_HelpBoxLabel;
+            }
+        }
+
+        internal static Vector2 knobSize
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.knobSize");
+                    return default;
+                }
+                if (!HasInspectorStyles) Require();
+                return new Vector2(40f, 40f);
+            }
+        }
+
+        internal static Vector2 miniKnobSize
+        {
+            [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+            get
+            {
+                if (!Compat.EditorGuiRestMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorStyles.miniKnobSize");
+                    return default;
+                }
+                if (!HasInspectorStyles) Require();
+                return new Vector2(29f, 29f);
+            }
+        }
+
         static GUIStyle CreateInspectorLabel(bool dark, bool bold)
         {
             // Resolved Inspector theme values from tests/projects/editorstyles. The style uses
@@ -1349,8 +1547,12 @@ namespace UnityEditor
     internal static class EditorFonts
     {
         static Font s_Standard;
+        static Font s_Bold;
+        static Font s_Mini;
 
         internal static Font Standard => s_Standard ??= MakeFont("Inter-Regular");
+        internal static Font Bold => s_Bold ??= MakeFont("Inter-SemiBold");
+        internal static Font Mini => s_Mini ??= MakeFont("Inter-Small");
 
         static Font MakeFont(string name)
         {

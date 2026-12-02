@@ -118,6 +118,36 @@ namespace UnityEditor
 
         public new static float pixelsPerPoint => GUIUtility.pixelsPerPoint;
 
+        /// <summary>Whether gizmos may be drawn for <paramref name="obj"/> against the current
+        /// camera (measured: tests/projects/editorguirest <c>gizmosAllowed.*</c>).</summary>
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        internal static bool IsGizmosAllowedForObject(Object obj)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.IsGizmosAllowedForObject");
+                return default;
+            }
+            if (obj == null) return true;
+            if (obj is ScriptableObject) return false;
+            if (obj is Component component)
+            {
+                var go = component.gameObject;
+                if (go == null || !go.activeInHierarchy) return false;
+                if (SceneVisibilityManager.instance.IsHidden(go)) return false;
+                var cam = Camera.current;
+                if (cam != null)
+                {
+                    ulong camMask = cam.overrideSceneCullingMask != 0UL
+                        ? cam.overrideSceneCullingMask
+                        : (cam.gameObject != null ? cam.gameObject.sceneCullingMask : SceneManagement.SceneCullingMasks.DefaultSceneCullingMask);
+                    if ((go.sceneCullingMask & camMask) == 0UL) return false;
+                }
+                return true;
+            }
+            return true;
+        }
+
         public static Rect PointsToPixels(Rect rect)
         {
             float ppp = pixelsPerPoint;

@@ -55,6 +55,56 @@ namespace UnityEditor
         public static Color elementSelectionColor { [Unbound.ImplementedIn(Compat.EditorHandlesFamily)] get => PrefColorOf(nameof(elementSelectionColor), s_ElementSelectionColor); }
         public static Color UIColliderHandleColor { [Unbound.ImplementedIn(Compat.EditorHandlesFamily)] get => PrefColorOf(nameof(UIColliderHandleColor), s_UIColliderHandleColor); }
 
+        /// <summary>The main game view's size, delegating to
+        /// <see cref="PlayModeView.GetMainPlayModeViewTargetSize"/> (measured:
+        /// tests/projects/editorguirest <c>gameViewSize.*</c>).</summary>
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public static Vector2 GetMainGameViewSize()
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Handles.GetMainGameViewSize");
+                return default;
+            }
+            return PlayModeView.GetMainPlayModeViewTargetSize();
+        }
+
+        /// <summary>Snaps <paramref name="value"/> to multiples of <paramref name="snap"/> when
+        /// <see cref="EditorSnapSettings.incrementalSnapActive"/> is true (measured:
+        /// tests/projects/editorguirest <c>snapValue.*</c>).</summary>
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public static float SnapValue(float value, float snap)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Handles.SnapValue");
+                return default;
+            }
+            return EditorSnapSettings.incrementalSnapActive ? Snapping.Snap(value, snap) : value;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public static Vector2 SnapValue(Vector2 value, Vector2 snap)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Handles.SnapValue");
+                return default;
+            }
+            return EditorSnapSettings.incrementalSnapActive ? Snapping.Snap(value, snap) : value;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public static Vector3 SnapValue(Vector3 value, Vector3 snap)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.Handles.SnapValue");
+                return default;
+            }
+            return EditorSnapSettings.incrementalSnapActive ? Snapping.Snap(value, snap) : value;
+        }
+
         static bool s_LineThicknessLoaded;
         static float s_LineThicknessValue;
 
@@ -692,6 +742,41 @@ namespace UnityEditor
             s_Points[3] = GuiPoint(cam, position - sideways + up);
             s_Points[4] = s_Points[0];
             return DistanceToQuad(Event.current.mousePosition);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        internal static float DistanceToDiamond(Vector3 position, Quaternion rotation, float size)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.HandleUtility.DistanceToDiamond");
+                return default;
+            }
+            return DistanceToDiamondCore(position, rotation, size, Event.current.mousePosition);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        internal static float DistanceToDiamondInternal(Vector3 position, Quaternion rotation, float size, Vector2 mousePosition)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.HandleUtility.DistanceToDiamondInternal");
+                return default;
+            }
+            return DistanceToDiamondCore(position, rotation, size, mousePosition);
+        }
+
+        static float DistanceToDiamondCore(Vector3 position, Quaternion rotation, float size, Vector2 mousePosition)
+        {
+            Vector3 sideways = rotation * new Vector3(size, 0, 0);
+            Vector3 up = rotation * new Vector3(0, size, 0);
+            var cam = Camera.current;
+            s_Points[0] = GuiPoint(cam, position + sideways);
+            s_Points[1] = GuiPoint(cam, position - up);
+            s_Points[2] = GuiPoint(cam, position - sideways);
+            s_Points[3] = GuiPoint(cam, position + up);
+            s_Points[4] = s_Points[0];
+            return DistanceToQuad(mousePosition);
         }
 
         static float DistanceToQuad(Vector2 pos)
