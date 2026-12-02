@@ -1,0 +1,45 @@
+{"k":"mono.preset.order","v":42}
+{"k":"mono.preset.icon","v":"result=UnityEngine.Texture2D:Tex2|same=True|logs=<none>"}
+{"k":"mono.preset.refTex","v":"result=UnityEngine.Texture2D:Tex|same=True|outSame=True|idMatch=True|logs=<none>"}
+{"k":"mono.preset.refMat","v":"result=UnityEngine.Material:Mat|same=True|idMatch=True|logs=<none>"}
+{"k":"mono.preset.refMissing","v":"result=<null>|id=0|logs=<none>"}
+{"k":"mono.preset.refNullName","v":"result=<null>|id=0|logs=<none>"}
+{"k":"mono.preset.refEmptyName","v":"result=<null>|id=0|logs=<none>"}
+{"k":"mono.preset.refsInternal","v":"result=presetTex=UnityEngine.Texture2D:Tex,presetMat=UnityEngine.Material:Mat|logs=<none>"}
+{"k":"mono.refsInternal.nullScript","v":"throws=ArgumentNullException:Value cannot be null. Parameter name: script|logs=<none>"}
+{"k":"mono.refsInternal.nullNames","v":"throws=NullReferenceException:List must be non-null.|logs=<none>"}
+{"k":"mono.refsInternal.nullTargets","v":"throws=NullReferenceException:List must be non-null.|logs=<none>"}
+{"k":"mono.order.initial","v":0}
+{"k":"mono.order.setNull","v":"throws=ArgumentNullException:Value cannot be null. Parameter name: script|logs=<none>"}
+{"k":"mono.order.set123","v":"result=now=123|meta=  executionOrder: 123|logs=<none>"}
+{"k":"mono.order.setNeg32000","v":"result=now=-32000|meta=  executionOrder: -32000|logs=<none>"}
+{"k":"mono.order.setOutOfRangeHigh","v":"result=now=-15536|meta=  executionOrder: -15536|logs=<none>"}
+{"k":"mono.order.setOutOfRangeLow","v":"result=now=15536|meta=  executionOrder: 15536|logs=<none>"}
+{"k":"mono.order.setZero","v":"result=now=0|meta=  executionOrder: 0|logs=<none>"}
+{"k":"mono.order.setPlainNonBehaviour","v":"result=now=77|meta=  executionOrder: 77|logs=<none>"}
+{"k":"mono.icon.initial","v":"result=<null>|logs=<none>"}
+{"k":"mono.icon.setTex1","v":"result=UnityEngine.Texture2D:Tex|metaBefore=  icon: {instanceID: 0}|after=UnityEngine.Texture2D:Tex|same=True|metaAfter=  icon: {fileID: 2800000, guid: d1e00000000000000000000000000001, type: 3}|logs=<none>"}
+{"k":"mono.icon.setRuntime","v":"result=before=UnityEngine.Texture2D:RuntimeTex|after=<null>|metaAfter=  icon: {instanceID: 0}|logs=<none>"}
+{"k":"mono.icon.clearNull","v":"result=before=<null>|after=<null>|metaAfter=  icon: {instanceID: 0}|logs=<none>"}
+{"k":"mono.refs.setBasic","v":"result=UnityEngine.Texture2D:Tex,UnityEngine.Material:Mat|metaBefore=  defaultReferences: []|after=UnityEngine.Texture2D:Tex,UnityEngine.Material:Mat|internal=tex=UnityEngine.Texture2D:Tex,mat=UnityEngine.Material:Mat|metaAfter=  defaultReferences:|  - tex: {fileID: 2800000, guid: d1e00000000000000000000000000001, type: 3}|  - mat: {fileID: 2100000, guid: d1e00000000000000000000000000004, type: 2}|logs=<none>"}
+{"k":"mono.refs.setNullTargetAndRuntime","v":"result=null=<null>:0|rt=<null>:False|good=UnityEngine.Texture2D:Tex2:True|meta=  defaultReferences:|  - nullRef: {instanceID: 0}|  - rtRef: {instanceID: 0}|  - goodRef: {fileID: 2800000, guid: d1e0000000000000000000000000000e, type: 3}|logs=<none>"}
+{"k":"mono.refs.setDuplicates","v":"result=get=UnityEngine.Texture2D:Tex|meta=  defaultReferences:|  - dup: {fileID: 2800000, guid: d1e00000000000000000000000000001, type: 3}|  - dup: {fileID: 2800000, guid: d1e0000000000000000000000000000e, type: 3}|logs=<none>"}
+{"k":"mono.refs.setNullArrays","v":"result=afterNull=<null>|logs=<none>"}
+{"k":"mono.refs.clearEmpty","v":"result=internal=|meta=  defaultReferences: []|logs=<none>"}
+{"k":"shader.custom.getShader","v":"result=UnityEngine.Shader:Probe/Custom|same=True|logs=<none>"}
+{"k":"shader.custom.defaultOther","v":"result=UnityEngine.Texture2D:Tex|same=True|logs=<none>"}
+{"k":"shader.custom.defaultMissing","v":"result=<null>|logs=<none>"}
+{"k":"shader.custom.defaultNullName","v":"result=<null>|logs=<none>"}
+{"k":"shader.custom.defaultEmptyName","v":"result=<null>|logs=<none>"}
+{"k":"shader.custom.nonModLocked","v":"result=UnityEngine.Texture2D:Tex2|same=True|logs=<none>"}
+{"k":"shader.custom.nonModMissing","v":"result=<null>|logs=<none>"}
+{"k":"shader.custom.nonModNullName","v":"result=<null>|logs=<none>"}
+{"k":"shader.blank.getShader","v":"result=UnityEngine.Shader:Probe/Blank|same=True|logs=<none>"}
+{"k":"shader.blank.initial","v":"result=<null>|<null>|logs=<none>"}
+{"k":"shader.blank.setBasic","v":"result=UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Sec,UnityEngine.Texture2D:Tex2|metaBefore=  defaultTextures: []|  nonModifiableTextures: []|after=UnityEngine.Texture2D:Tex,UnityEngine.Texture2D:Sec,UnityEngine.Texture2D:Tex2|matMain=UnityEngine.Texture2D:Tex|matSecond=UnityEngine.Texture2D:Sec|matLocked=UnityEngine.Texture2D:Tex2|metaAfter=  defaultTextures:|  - _MainTex: {fileID: 2800000, guid: d1e00000000000000000000000000001, type: 3}|  - _SecondTex: {fileID: 2800000, guid: d1e0000000000000000000000000000f, type: 3}|  nonModifiableTextures:|  - _LockedTex: {fileID: 2800000, guid: d1e0000000000000000000000000000e, type: 3}|logs=<none>"}
+{"k":"shader.blank.setNullAndRuntime","v":"result=def=<null>,<null>,UnityEngine.Texture2D:Tex|nm=<null>,<null>,UnityEngine.Texture2D:Tex2|meta=  defaultTextures:|  - _NullTex: {instanceID: 0}|  - _RtTex: {instanceID: 0}|  - _MainTex: {fileID: 2800000, guid: d1e00000000000000000000000000001, type: 3}|  nonModifiableTextures:|  - _NullLock: {instanceID: 0}|  - _RtLock: {instanceID: 0}|  - _LockedTex: {fileID: 2800000, guid: d1e0000000000000000000000000000e, type: 3}|logs=<none>"}
+{"k":"shader.blank.setDuplicates","v":"result=get=UnityEngine.Texture2D:Tex|meta=  defaultTextures:|  - _MainTex: {fileID: 2800000, guid: d1e00000000000000000000000000001, type: 3}|  - _MainTex: {fileID: 2800000, guid: d1e0000000000000000000000000000e, type: 3}|logs=<none>"}
+{"k":"shader.blank.setDefNullArrays","v":"result=afterNull=<null>|logs=<none>"}
+{"k":"shader.blank.setNonModNullArrays","v":"result=afterNull=<null>|logs=<none>"}
+{"k":"shader.blank.clearEmpty","v":"result=def=<null>|nm=<null>|meta=  defaultTextures: []|  nonModifiableTextures: []|logs=<none>"}
+{"k":"complete","v":true}
