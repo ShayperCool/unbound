@@ -436,7 +436,15 @@ namespace UnityEditor
         public static int visibleLayers
         {
             get => s_VisibleLayers;
-            set => s_VisibleLayers = value;
+            set
+            {
+                if (s_VisibleLayers != value)
+                {
+                    s_VisibleLayers = value;
+                    if (Unbound.Runtime.Compat.EditorToolsUtilsMeasured)
+                        EditorGUIUtility.SetVisibleLayers(value);
+                }
+            }
         }
     }
 

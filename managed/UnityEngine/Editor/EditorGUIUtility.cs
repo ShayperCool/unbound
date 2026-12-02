@@ -947,5 +947,95 @@ namespace UnityEditor
                 return (EventType)1002;
             }
         }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal static void SetVisibleLayers(int layers)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.SetVisibleLayers");
+                return;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal static void SetLockedLayers(int layers)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.SetLockedLayers");
+                return;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal static void SetCurrentViewCursor(Texture2D texture, Vector2 hotspot, MouseCursor type)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.SetCurrentViewCursor");
+                return;
+            }
+            if (GUIUtility.guiDepth <= 0 || GUIUtility.s_SkinMode != 1)
+                Debug.LogError("EditorGUIUtility.SetCurrentViewCursor called outside an editor OnGUI");
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal static void ClearCurrentViewCursor()
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.ClearCurrentViewCursor");
+                return;
+            }
+            if (GUIUtility.guiDepth <= 0 || GUIUtility.s_SkinMode != 1)
+                Debug.LogError("EditorGUIUtility.ClearCurrentViewCursor called outside an editor OnGUI");
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        internal static Texture2D LoadIconForSkin(string name, int in_SkinIndex)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.LoadIconForSkin");
+                return default;
+            }
+            if (string.IsNullOrEmpty(name))
+                return null;
+            if (in_SkinIndex == 0)
+                return InnerLoadIcon(name);
+            int slash = name.LastIndexOf('/');
+            string darkName = slash < 0 ? "d_" + name : name.Substring(0, slash + 1) + "d_" + name.Substring(slash + 1);
+            var tex = InnerLoadIcon(darkName);
+            if (!tex) tex = InnerLoadIcon(name);
+            return tex;
+        }
+
+        [Obsolete("RenderGameViewCameras is no longer supported.Consider rendering cameras manually.", true)]
+        [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static void RenderGameViewCameras(RenderTexture target, int targetDisplay, Rect screenRect, Vector2 mousePosition, bool gizmos)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.RenderGameViewCameras");
+        }
+
+        [Obsolete("RenderGameViewCameras is no longer supported.Consider rendering cameras manually.", true)]
+        [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static void RenderGameViewCameras(Rect cameraRect, bool gizmos, bool gui)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.RenderGameViewCameras");
+        }
+
+        [Obsolete("RenderGameViewCameras is no longer supported.Consider rendering cameras manually.", true)]
+        [System.ComponentModel.EditorBrowsable(System.ComponentModel.EditorBrowsableState.Never)]
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static void RenderGameViewCameras(Rect cameraRect, Rect statsRect, bool gizmos, bool gui)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+                Stubs.NotImplemented("UnityEditor.EditorGUIUtility.RenderGameViewCameras");
+        }
     }
 }

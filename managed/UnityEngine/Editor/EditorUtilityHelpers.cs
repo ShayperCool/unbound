@@ -1,11 +1,20 @@
 #pragma warning disable CS0618 // Obsolete EditorUtility wrappers intentionally delegate to obsolete PrefabUtility/EditorUtility APIs.
 using System;
+using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
 namespace UnityEditor
 {
+    [Flags]
+    public enum EditorSelectedRenderState
+    {
+        Hidden = 0,
+        Wireframe = 1,
+        Highlight = 2,
+    }
+
     /// <summary>
     /// Resolves the active Play-mode UI tint from <see cref="PrefColor"/> <c>"Playmode tint"</c>
     /// (default <c>(0.8, 0.8, 0.8, 1)</c> in Play mode, <see cref="Color.white"/> in Edit mode),
@@ -290,6 +299,212 @@ namespace UnityEditor
                 return true;
 
             return (target.hideFlags & HideFlags.HideInInspector) == HideFlags.HideInInspector;
+        }
+
+        /// <summary>Validates whether <paramref name="yaml"/> passes Unity's YAML flow-delimiter check
+        /// (measured on Unity 6000.0.71f1 across 25 cases: tests/projects/editortoolsutils eu.yaml.*).</summary>
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static bool IsValidUnityYAML(string yaml)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.IsValidUnityYAML");
+                return default;
+            }
+            if (string.IsNullOrEmpty(yaml))
+                return false;
+            return ValidateYamlFlowDelimiters(yaml);
+        }
+
+        static bool ValidateYamlFlowDelimiters(string text)
+        {
+            var expectedClosing = new Stack<char>();
+            char quote = '\0';
+            bool escape = false;
+            int lineStart = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\n')
+                {
+                    lineStart = i + 1;
+                    continue;
+                }
+                if (quote != '\0')
+                {
+                    if (quote == '"')
+                    {
+                        if (escape) escape = false;
+                        else if (c == '\\') escape = true;
+                        else if (c == '"') quote = '\0';
+                    }
+                    else if (c == '\'')
+                    {
+                        if (i + 1 < text.Length && text[i + 1] == '\'') i++;
+                        else quote = '\0';
+                    }
+                    continue;
+                }
+                if (c == '#' && (i == lineStart || text[i - 1] == ' ' || text[i - 1] == '\t'))
+                {
+                    while (i < text.Length && text[i] != '\n') i++;
+                    lineStart = i + 1;
+                    continue;
+                }
+                if (c == '\'' || c == '"')
+                {
+                    quote = c;
+                    escape = false;
+                }
+                else if (c == '{')
+                {
+                    expectedClosing.Push('}');
+                }
+                else if (c == '[')
+                {
+                    expectedClosing.Push(']');
+                }
+                else if (c == '}' || c == ']')
+                {
+                    if (expectedClosing.Count > 0)
+                    {
+                        if (expectedClosing.Pop() != c)
+                            return false;
+                    }
+                }
+            }
+            return expectedClosing.Count == 0;
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static Object[] CollectDeepHierarchy(Object[] roots)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.CollectDeepHierarchy");
+                return Array.Empty<Object>();
+            }
+            if (roots == null || roots.Length == 0)
+                return Array.Empty<Object>();
+
+            var result = new List<Object>();
+            var seen = new HashSet<Object>();
+            var queue = new Queue<GameObject>();
+
+            void EnqueueGameObject(GameObject go)
+            {
+                if (go == null || !seen.Add(go)) return;
+                result.Add(go);
+                queue.Enqueue(go);
+            }
+
+            for (int i = 0; i < roots.Length; i++)
+            {
+                var obj = roots[i];
+                if (obj == null) continue;
+                if (obj is GameObject go)
+                {
+                    EnqueueGameObject(go);
+                }
+                else if (obj is Component comp)
+                {
+                    EnqueueGameObject(comp.gameObject);
+                }
+                else if (seen.Add(obj))
+                {
+                    result.Add(obj);
+                }
+            }
+
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                var comps = current.GetComponents<Component>();
+                for (int i = 0; i < comps.Length; i++)
+                {
+                    var c = comps[i];
+                    if (c != null && seen.Add(c))
+                        result.Add(c);
+                }
+                var t = current.transform;
+                if (t != null)
+                {
+                    int childCount = t.childCount;
+                    for (int i = 0; i < childCount; i++)
+                    {
+                        var child = t.GetChild(i);
+                        if (child != null)
+                            EnqueueGameObject(child.gameObject);
+                    }
+                }
+            }
+
+            return result.ToArray();
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound has no scene view animated-material preview")]
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static void SetCameraAnimateMaterials(Camera camera, bool animate)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.SetCameraAnimateMaterials");
+                return;
+            }
+            if (camera == null) throw new ArgumentNullException(nameof(camera));
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound has no scene view animated-material preview")]
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static void SetCameraAnimateMaterialsTime(Camera camera, float time)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.SetCameraAnimateMaterialsTime");
+                return;
+            }
+            if (camera == null) throw new ArgumentNullException(nameof(camera));
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound has no scene view selection wireframe/highlight")]
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static void SetSelectedRenderState(Renderer renderer, EditorSelectedRenderState renderState)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.SetSelectedRenderState");
+                return;
+            }
+        }
+
+        [Obsolete("Use EditorUtility.SetSelectedRenderState", false)]
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static void SetSelectedWireframeHidden(Renderer renderer, bool enabled)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.SetSelectedWireframeHidden");
+                return;
+            }
+            SetSelectedRenderState(renderer,
+                enabled
+                    ? EditorSelectedRenderState.Hidden
+                    : EditorSelectedRenderState.Wireframe | EditorSelectedRenderState.Highlight);
+        }
+
+        [Unbound.EditorFaithful("headless/batch Unbound shows no prefab warning dialog; returns true for non-prefab instances as Unity 6000.0.71f1")]
+        [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
+        public static bool WarnPrefab(Object target, string title, string warning, string okButton)
+        {
+            if (!Compat.EditorToolsUtilsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorUtility.WarnPrefab");
+                return default;
+            }
+            if (target == null) return true;
+            if (!PrefabUtility.IsPartOfPrefabInstance(target))
+                return true;
+            return DisplayDialog(title ?? string.Empty, warning ?? string.Empty, okButton ?? string.Empty, "Cancel");
         }
     }
 }

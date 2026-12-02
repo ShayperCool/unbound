@@ -219,6 +219,21 @@ namespace UnityEngine
             static float Thousandths(double degrees) => (float)(Math.Round(degrees * 1000) / 1000);
         }
 
+        /// <summary>Sets the local rotation from Euler angles in the given rotation order and
+        /// records them as the Inspector Euler hint (measured: tests/projects/editortoolsutils tu.rot.*).</summary>
+        internal void SetLocalEulerAngles(Vector3 euler, RotationOrder order)
+        {
+            var (i, j, k) = RotationAxes(order);
+            static Quaternion AxisRot(int axis, float degrees) => axis switch
+            {
+                0 => Quaternion.AngleAxis(degrees, Vector3.right),
+                1 => Quaternion.AngleAxis(degrees, Vector3.up),
+                _ => Quaternion.AngleAxis(degrees, Vector3.forward),
+            };
+            localRotation = AxisRot(k, euler[k]) * AxisRot(j, euler[j]) * AxisRot(i, euler[i]);
+            SetLocalEulerHint(euler);
+        }
+
         /// <summary>Keeps the Euler angles the Inspector shows: GetLocalEulerAngles answers the
         /// angles nearest them; the rotation and localEulerAngles stay (measured:
         /// tests/projects/runtimeapis transform.after_hint.*).</summary>

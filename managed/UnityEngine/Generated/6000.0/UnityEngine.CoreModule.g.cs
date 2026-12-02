@@ -1945,7 +1945,6 @@ namespace UnityEngine
     }
     unsafe partial class Transform
     {
-        [global::Unbound.Stub] internal void SetLocalEulerAngles(global::UnityEngine.Vector3 euler, global::UnityEngine.RotationOrder order) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Transform.SetLocalEulerAngles"); }
         [global::Unbound.Stub] internal void TransformDirectionsInternal(global::System.ReadOnlySpan<global::UnityEngine.Vector3> directions, global::System.Span<global::UnityEngine.Vector3> transformedDirections) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Transform.TransformDirectionsInternal"); }
         [global::Unbound.Stub] internal void InverseTransformDirectionsInternal(global::System.ReadOnlySpan<global::UnityEngine.Vector3> directions, global::System.Span<global::UnityEngine.Vector3> transformedDirections) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Transform.InverseTransformDirectionsInternal"); }
         [global::Unbound.Stub] internal void TransformVectorsInternal(global::System.ReadOnlySpan<global::UnityEngine.Vector3> vectors, global::System.Span<global::UnityEngine.Vector3> transformedVectors) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Transform.TransformVectorsInternal"); }
