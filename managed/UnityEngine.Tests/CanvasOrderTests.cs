@@ -120,5 +120,150 @@ namespace UnityEngine.Tests
             Assert.Equal(20, leaf.sortingOrder);
             Object.DestroyImmediate(root.gameObject);
         }
+
+        [Fact]
+        public void MeasuredRenderOrderFollowsModeSortingOrderAndReverseCreationOrder()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            var cam = new GameObject("cro cam").AddComponent<Camera>();
+            var oa = Overlay("oa", 0f, 0);
+            var ob = Overlay("ob", 0f, 0);
+            var oc = Overlay("oc", 0f, -3);
+            var nPlain = new GameObject("nPlain", typeof(RectTransform)).AddComponent<Canvas>();
+            nPlain.transform.SetParent(oa.transform, false);
+            var sc = new GameObject("sc", typeof(RectTransform)).AddComponent<Canvas>();
+            sc.renderMode = RenderMode.ScreenSpaceCamera;
+            sc.worldCamera = cam;
+            var w = new GameObject("w", typeof(RectTransform)).AddComponent<Canvas>();
+            w.renderMode = RenderMode.WorldSpace;
+            var dis = Overlay("dis", 0f, 0);
+            dis.enabled = false;
+            try
+            {
+                // Active sorting canvases (5): oc(0) < ob(1) < oa(2) < sc(3) < w(4); non-sorting/disabled get 5.
+                Assert.Equal(0, oc.renderOrder);
+                Assert.Equal(1, ob.renderOrder);
+                Assert.Equal(2, oa.renderOrder);
+                Assert.Equal(3, sc.renderOrder);
+                Assert.Equal(4, w.renderOrder);
+                Assert.Equal(5, nPlain.renderOrder);
+                Assert.Equal(5, dis.renderOrder);
+
+                // OverlayCanvases draws in renderOrder ascending (highest renderOrder drawn last, on top).
+                var overlay = CanvasSystem.OverlayCanvases();
+                Assert.Equal(new[] { oc, ob, oa }, overlay);
+
+                // Disable and re-enable oa keeps its creation order above ob.
+                oa.enabled = false;
+                Assert.Equal(4, oa.renderOrder);
+                Assert.Equal(1, ob.renderOrder);
+                oa.enabled = true;
+                Assert.Equal(2, oa.renderOrder);
+                Assert.Equal(1, ob.renderOrder);
+
+                // ScreenSpaceCamera sorts by planeDistance descending, not sortingOrder; WorldSpace sorts by InstanceID ascending.
+                var scFar = new GameObject("scFar", typeof(RectTransform)).AddComponent<Canvas>();
+                scFar.renderMode = RenderMode.ScreenSpaceCamera;
+                scFar.worldCamera = cam;
+                scFar.planeDistance = 200f;
+                scFar.sortingOrder = 50;
+                sc.planeDistance = 50f;
+                sc.sortingOrder = -50;
+                var w2 = new GameObject("w2", typeof(RectTransform)).AddComponent<Canvas>();
+                w2.renderMode = RenderMode.WorldSpace;
+                w2.sortingOrder = 50;
+                w.sortingOrder = -50;
+                try
+                {
+                    Assert.True(scFar.renderOrder < sc.renderOrder);
+                    Assert.True(w2.renderOrder < w.renderOrder);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(scFar.gameObject);
+                    Object.DestroyImmediate(w2.gameObject);
+                }
+
+                // sortingLayerID setter is ignored on ScreenSpaceOverlay and non-overriding nested canvases,
+                // validates known layers on ScreenSpaceCamera, and preserves stored ID across mode switches.
+                SortingLayer.s_Layers.Add(("TestLayer1001", 1001));
+                try
+                {
+                    oa.sortingLayerID = 1001;
+                    Assert.Equal(0, oa.sortingLayerID);
+                    sc.sortingLayerID = 1001;
+                    Assert.Equal(1001, sc.sortingLayerID);
+                    sc.sortingLayerID = 999999;
+                    Assert.Equal(0, sc.sortingLayerID);
+                    sc.sortingLayerID = 1001;
+                    sc.renderMode = RenderMode.ScreenSpaceOverlay;
+                    Assert.Equal(1001, sc.sortingLayerID);
+                    sc.sortingLayerID = 0;
+                    Assert.Equal(1001, sc.sortingLayerID);
+                    sc.renderMode = RenderMode.ScreenSpaceCamera;
+                }
+                finally
+                {
+                    SortingLayer.s_Layers.RemoveAll(l => l.Id == 1001);
+                }
+
+                // Disabled nested canvas disconnects from its parent so overriding children inherit from it.
+                var mid = new GameObject("mid", typeof(RectTransform)).AddComponent<Canvas>();
+                mid.transform.SetParent(oa.transform, false);
+                var child = new GameObject("child", typeof(RectTransform)).AddComponent<Canvas>();
+                child.transform.SetParent(mid.transform, false);
+                child.overrideSorting = true;
+                mid.enabled = false;
+                Assert.True(mid.isRootCanvas);
+                Assert.Same(mid, mid.rootCanvas);
+                Assert.Same(mid, child.rootCanvas);
+                Assert.Equal(RenderMode.WorldSpace, child.renderMode);
+
+                // Destroying a ScreenSpaceCamera canvas's camera moves it immediately into the Overlay group.
+                Object.DestroyImmediate(cam.gameObject);
+                Assert.Equal(RenderMode.ScreenSpaceOverlay, sc.renderMode);
+                Assert.Equal(0, sc.renderOrder); // sc(so=-50) < oc(so=-3) < ob(so=0) < oa(so=0)
+                Assert.Contains(sc, CanvasSystem.OverlayCanvases());
+            }
+            finally
+            {
+                Object.DestroyImmediate(oa.transform.parent.gameObject);
+                Object.DestroyImmediate(ob.transform.parent.gameObject);
+                Object.DestroyImmediate(oc.transform.parent.gameObject);
+                Object.DestroyImmediate(dis.transform.parent.gameObject);
+                Object.DestroyImmediate(sc.gameObject);
+                Object.DestroyImmediate(w.gameObject);
+                if (cam != null) Object.DestroyImmediate(cam.gameObject);
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseKeepsLegacyOverlayOrderAndParentInheritance()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            var oa = Overlay("oa_u", 0f, 0);
+            var ob = Overlay("ob_u", 0f, 0);
+            var mid = new GameObject("mid_u", typeof(RectTransform)).AddComponent<Canvas>();
+            mid.transform.SetParent(oa.transform, false);
+            var child = new GameObject("child_u", typeof(RectTransform)).AddComponent<Canvas>();
+            child.transform.SetParent(mid.transform, false);
+            child.overrideSorting = true;
+            mid.enabled = false;
+            try
+            {
+                var overlay = CanvasSystem.OverlayCanvases();
+                Assert.True(overlay.IndexOf(oa) < overlay.IndexOf(ob));
+                Assert.True(oa.renderOrder < ob.renderOrder);
+                Assert.False(mid.isRootCanvas);
+                Assert.Same(oa, child.rootCanvas);
+                oa.sortingLayerID = 1001;
+                Assert.Equal(1001, oa.sortingLayerID);
+            }
+            finally
+            {
+                Object.DestroyImmediate(oa.transform.parent.gameObject);
+                Object.DestroyImmediate(ob.transform.parent.gameObject);
+            }
+        }
     }
 }

@@ -94,6 +94,7 @@ namespace UnityEngine
                 if (ParentCanvas() is Canvas parent) { parent.renderMode = value; return; }
                 if (m_RenderMode == value) return;
                 m_RenderMode = value;
+                CanvasSystem.MarkRenderOrderDirty();
                 CanvasSystem.MarkLayoutDirty(this);
             }
         }
@@ -113,6 +114,10 @@ namespace UnityEngine
 
         internal Canvas ParentCanvas()
         {
+            // A disabled Canvas disconnects from its ancestor canvases in Unity 6000.0.71f1
+            // (tests/projects/canvasrenderorder underDis.meta.*): isRootCanvas becomes true and
+            // children inherit from this disabled canvas rather than climbing past it.
+            if (Compat.CanvasRenderOrderMeasured && !m_Enabled) return null;
             for (var t = transform.m_Parent; t != null; t = t.m_Parent)
             {
                 var go = t.m_GameObject;
@@ -168,7 +173,12 @@ namespace UnityEngine
         public float planeDistance
         {
             get => ParentCanvas() is Canvas parent ? parent.planeDistance : m_PlaneDistance;
-            set => m_PlaneDistance = value;
+            set
+            {
+                if (m_PlaneDistance == value) return;
+                m_PlaneDistance = value;
+                CanvasSystem.MarkRenderOrderDirty();
+            }
         }
         public int renderOrder => CanvasSystem.RenderOrderOf(this);
 
@@ -179,6 +189,7 @@ namespace UnityEngine
             {
                 if (m_OverrideSorting == value) return;
                 m_OverrideSorting = value;
+                CanvasSystem.MarkRenderOrderDirty();
                 CanvasSystem.ReleaseDepths(transform);
                 Messaging.SendCanvasHierarchyChanged(transform);
             }
@@ -191,7 +202,14 @@ namespace UnityEngine
         public int sortingOrder
         {
             get { MainThreadCheck.Check("get_sortingOrder"); return SortingSource.m_SortingOrder; }
-            set { MainThreadCheck.Check("set_sortingOrder"); m_SortingOrder = (short)Mathf.Clamp(value, short.MinValue, short.MaxValue); }
+            set
+            {
+                MainThreadCheck.Check("set_sortingOrder");
+                short clamped = (short)Mathf.Clamp(value, short.MinValue, short.MaxValue);
+                if (m_SortingOrder == clamped) return;
+                m_SortingOrder = clamped;
+                CanvasSystem.MarkRenderOrderDirty();
+            }
         }
 
         public int targetDisplay { get => m_TargetDisplay; set => m_TargetDisplay = value; }
@@ -199,13 +217,23 @@ namespace UnityEngine
         public int sortingLayerID
         {
             get => SortingSource.m_SortingLayerID;
-            set => m_SortingLayerID = value;
+            set
+            {
+                if (Compat.CanvasRenderOrderMeasured)
+                {
+                    if (renderMode == RenderMode.ScreenSpaceOverlay) return;
+                    if (!isRootCanvas && !m_OverrideSorting) return;
+                    m_SortingLayerID = SortingLayer.IsValid(value) ? value : 0;
+                    return;
+                }
+                m_SortingLayerID = value;
+            }
         }
 
         public string sortingLayerName
         {
             get => SortingLayer.IDToName(sortingLayerID);
-            set => m_SortingLayerID = SortingLayer.NameToID(value);
+            set => sortingLayerID = SortingLayer.NameToID(value);
         }
 
         public int cachedSortingLayerValue => SortingLayer.GetLayerValueFromID(sortingLayerID);
@@ -224,6 +252,7 @@ namespace UnityEngine
                 if (ParentCanvas() is Canvas parent) { parent.worldCamera = value; return; }
                 if (m_Camera == value) return;
                 m_Camera = value;
+                CanvasSystem.MarkRenderOrderDirty();
                 if (m_RenderMode == RenderMode.ScreenSpaceCamera)
                 {
                     CanvasSystem.MarkLayoutDirty(this);
