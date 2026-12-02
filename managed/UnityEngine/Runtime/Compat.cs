@@ -1852,6 +1852,15 @@ namespace Unbound.Runtime
         internal const string GraphicsCoreRestFamily = "6000.0";
         internal static bool GraphicsCoreRestMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>ModelImporter</c> settings/properties/aliases/<c>sourceAvatar</c>/<c>ExtractTextures</c>
+        /// and <c>AudioImporter</c> per-platform sample setting overrides
+        /// (<c>ContainsSampleSettingsOverride</c>, <c>GetOverrideSampleSettings</c>,
+        /// <c>SetOverrideSampleSettings</c>, <c>ClearSampleSettingOverride</c>, and internal
+        /// helpers) measured on Unity 6000.0.71f1 (<c>tests/projects/modelaudioimporters</c>).
+        /// Other release families report <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string ModelAudioImportersFamily = "6000.0";
+        internal static bool ModelAudioImportersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",
