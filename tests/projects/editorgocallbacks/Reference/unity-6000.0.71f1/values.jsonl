@@ -1,0 +1,113 @@
+{"k":"go.firstItemAfterCreate","v":"GameObject/Center On Children"}
+{"k":"go.dup.null","v":"EX:ArgumentNullException"}
+{"k":"go.dups.null","v":"EX:ArgumentNullException"}
+{"k":"go.dups.empty","v":"0"}
+{"k":"go.dups.hasNull","v":"EX:ArgumentNullException"}
+{"k":"go.missingPrefab.loaded","v":"True"}
+{"k":"go.dup.persistent","v":"EX:ArgumentException"}
+{"k":"go.dups.persistent","v":"EX:ArgumentException"}
+{"k":"go.dup.single.basic","v":"DupTarget (1)|True|False|5|5|1,2,3|1"}
+{"k":"go.dup.single.child","v":"DupChild|4,5,6|True"}
+{"k":"go.dup.single.refs","v":"42|True|True"}
+{"k":"go.dup.single.selectionChanged","v":"False|True"}
+{"k":"go.dup.single.undo","v":"Paste DupTarget"}
+{"k":"go.dup.single.siblingDelta","v":"1"}
+{"k":"go.dup.second.name","v":"DupTarget (2)"}
+{"k":"go.dup.child","v":"SubItem (1)|True|7,8,9|1|3"}
+{"k":"go.dups.peers.undo","v":"Paste 2 Objects"}
+{"k":"go.dups.peers.len","v":"2"}
+{"k":"go.dups.peers.names","v":"PeerA (1)|PeerB (1)"}
+{"k":"go.dups.peers.crossRemap","v":"True|True|False"}
+{"k":"go.dups.parentChild","v":"1|PCParent (1)"}
+{"k":"go.dups.sameElem","v":"1|SameElem (1)"}
+{"k":"go.missing.countNull","v":"EX:ArgumentNullException"}
+{"k":"go.missing.removeNull","v":"EX:ArgumentNullException"}
+{"k":"go.missing.countClean","v":"0"}
+{"k":"go.missing.removeClean","v":"0"}
+{"k":"go.missing.prefabAsset","v":"2"}
+{"k":"go.missing.inst","v":"2|2|0|0"}
+{"k":"cb.runAfterClass","v":"True|True|True"}
+{"k":"cb.runBeforeClass","v":"True|True|True"}
+{"k":"cb.names","v":"MyAsm|OtherAsm|com.unity.test|com.unity.other"}
+{"k":"cb.registerPlugins","v":"1|7"}
+{"k":"cb.postProcess","v":"5|15"}
+{"k":"gui.iconScope","v":"32,32|64,48|32,32|12,14|12,14"}
+{"k":"gui.propScope","v":"1|0|0|0"}
+{"k":"gui.loadGenIcon","v":"MoveTool|d_MoveTool|<null>"}
+{"k":"gui.regCleanup","v":"ok"}
+{"k":"app.desc5","v":"|MyProj|Unity|6000.0.71f1|MyScene|Android|False"}
+{"k":"app.desc6","v":"|ProjA|UnityPro|6000.0.71f1|SceneB||True"}
+{"k":"app.defaultTitle.5","v":"True| - Android - Unity (6000.0.71f1)"}
+{"k":"app.defaultTitle.6","v":"True| - UnityPro (6000.0.71f1) [CODE COVERAGE]"}
+{"k":"app.curDesc","v":"Unity 6.0|6000.0.71f1|False|True|True|True"}
+{"k":"app.buildTitle.hook","v":"CUSTOM:Unity 6.0:6000.0.71f1"}
+{"k":"ap.miniObj.null","v":"<null>"}
+{"k":"ap.miniObj.go","v":"d_GameObject Icon"}
+{"k":"ap.miniObj.tex","v":"d_Texture2D Icon"}
+{"k":"ap.miniObj.mat","v":"d_Material Icon"}
+{"k":"ap.miniCid.1","v":"d_GameObject Icon"}
+{"k":"ap.miniCid.4","v":"d_Transform Icon"}
+{"k":"ap.miniCid.21","v":"d_Material Icon"}
+{"k":"ap.miniCid.28","v":"d_Texture2D Icon"}
+{"k":"ap.miniCid.114","v":"d_DefaultAsset Icon"}
+{"k":"ap.miniCid.-1","v":"<null>"}
+{"k":"ap.miniCid.999999","v":"<null>"}
+{"k":"ap.loading.single0","v":"False"}
+{"k":"ap.loading.singleGo","v":"False"}
+{"k":"ap.loading.any","v":"False"}
+{"k":"ap.hasNew","v":"False"}
+{"k":"ap.hasPreview.go","v":"False"}
+{"k":"ap.getPreview.null","v":"True"}
+{"k":"ap.getPreview.sceneGo","v":"True"}
+{"k":"ap.getPreviewGuid.empty","v":"True"}
+{"k":"ap.getPreviewGuid.bad","v":"True"}
+{"k":"ap.setCacheSize","v":"ok"}
+{"k":"ap.clearTemp","v":"ok"}
+{"k":"ap.delMgr","v":"ok"}
+{"k":"ap.updater.custom","v":"CustomPreview:Assets/Fake.asset:32x24:0|32x24"}
+{"k":"ap.updater.plain","v":"True"}
+{"k":"bp.valScenes.null","v":"True|"}
+{"k":"bp.valScenes.empty","v":"True|"}
+{"k":"bp.valScenes.ok","v":"True|"}
+{"k":"bp.valScenes.tripleSlash","v":"False|Scene path \"Assets///Bad.unity\" contains invalid directory separators."}
+{"k":"bp.valScenes.tripleBackslash","v":"False|Scene path \"Assets\\\\\\Bad.unity\" contains invalid directory separators."}
+{"k":"bp.valLoc.empty","v":"False|The 'locationPathName' parameter for BuildPipeline.BuildPlayer should not be null or empty."}
+{"k":"bp.valLoc.dirSlashAndroid","v":"False|For the 'Android' target the 'locationPathName' parameter for BuildPipeline.BuildPlayer should not end with a directory separator.\nProvided path: 'Builds/And/', expected a path with the extension '.apk'."}
+{"k":"bp.valLoc.dirSlashWebGL","v":"True|"}
+{"k":"bp.valLoc.fileAndroid","v":"True|"}
+{"k":"bp.connMode.host","v":"PlayerListens|PlayerConnectsToHost|PlayerConnectsToHost"}
+{"k":"bp.connMode.Android","v":"PlayerListens|PlayerConnectsToHost|PlayerConnectsToHost"}
+{"k":"bp.connMode.iOS","v":"PlayerListens|PlayerConnectsToHost|PlayerListens"}
+{"k":"bp.connMode.WebGL","v":"PlayerListens|PlayerConnectsToHost|PlayerListens"}
+{"k":"bp.connMode.NoTarget","v":"PlayerListens|PlayerConnectsToHost|PlayerListens"}
+{"k":"bp.compatProfile.jit","v":"match"}
+{"k":"bp.compatProfile.aot","v":"match"}
+{"k":"bp.compatProfile.bad","v":"unityjit|Error:Unknown API compatibility level: 999."}
+{"k":"bp.isPlatSupported.noTarget","v":"False"}
+{"k":"bp.isPlatSupported.host","v":"True"}
+{"k":"pbp.Android","v":"apk|True|True"}
+{"k":"pbp.iOS","v":"|False|False"}
+{"k":"pbp.NoTarget","v":"EX:ArgumentException:target must be valid|EX:ArgumentException:target must be valid|EX:ArgumentException:target must be valid"}
+{"k":"bp.manifest.missing","v":"False|0|False|00000000000000000000000000000000"}
+{"k":"bp.manifest.valid","v":"False|0|False|00000000000000000000000000000000"}
+{"k":"bp.manifest.fromBundlePath","v":"True|3456789012|True|0123456789abcdef0123456789abcdef"}
+{"k":"eu.parseMenu.null","v":""}
+{"k":"eu.parseMenu.empty","v":""}
+{"k":"eu.parseMenu.plain","v":"File/Save"}
+{"k":"eu.parseMenu.ctrl","v":"File/Save"}
+{"k":"eu.parseMenu.shiftAlt","v":"Edit/Play"}
+{"k":"eu.parseMenu.underscore","v":"Tools/Run"}
+{"k":"eu.parseMenu.underscoreF1","v":"Tools/Run"}
+{"k":"eu.parseMenu.caret","v":"Tools/Run"}
+{"k":"eu.parseMenu.trailingSpace","v":"Tools/Run %k"}
+{"k":"eu.parseMenu.trailingOnly","v":"Tools/Run"}
+{"k":"eu.parseMenu.leadingAndTrailing","v":"  Tools/Run"}
+{"k":"eu.parseMenu.noMod","v":"Tools/Run fast"}
+{"k":"eu.parseMenu.noSpaceMod","v":"NoSpace%s"}
+{"k":"eu.parseMenu.modWithExtra","v":"Tools/Run %s extra"}
+{"k":"eu.parseMenu.bareMod","v":"Tools/Run"}
+{"k":"eu.parseMenu.bareUnderscore","v":"Tools/Run"}
+{"k":"eu.parseMenu.ampersandInWord","v":"A&B/Item"}
+{"k":"eu.parseMenu.slashSpace","v":"A / B"}
+{"k":"eu.parseMenu.doubleSpaceMod","v":"Tools/Run"}
+{"k":"complete","v":true}
