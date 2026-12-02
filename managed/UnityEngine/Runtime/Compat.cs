@@ -1785,6 +1785,25 @@ namespace Unbound.Runtime
         /// other release families keep <c>RGBA32</c> storage.</summary>
         internal static bool IhvArgb32StorageMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>Editor</c> header/default-inspector/foldout/notification/post-icon helpers
+        /// (<c>DoDrawDefaultInspector</c>, <c>DrawHeader</c>, <c>OnHeaderGUI</c>,
+        /// <c>OnHeaderControlsGUI</c>, <c>ShowOpenButton</c>, <c>OnHeaderIconGUI</c>,
+        /// <c>OnHeaderTitleGUI</c>, <c>DrawHeaderHelpAndSettingsGUI</c>, <c>DrawHeaderGUI</c>,
+        /// <c>CheckForMainObjectNameMismatch</c>, <c>DrawNotification</c>,
+        /// <c>DrawPostIconContent</c>, <c>DrawFoldoutInspector</c>), <c>EditorWindow</c> and
+        /// <c>PopupWindow</c> dropdown overloads (<c>ShowAsDropDown</c>,
+        /// <c>ShowAsDropDownFitToScreen</c>, <c>PopupWindow.Show</c>, <c>PopupWindow.Init</c>,
+        /// <c>PopupWindow.OnGUI</c>), <c>GenericMenu</c> internal members (<c>MenuItem</c>,
+        /// <c>menuItems</c>, <c>DropDown</c>, <c>DropDownScreenSpace</c>, <c>Popup</c>,
+        /// <c>ObjectContextDropDown</c>), <c>EditorGUI</c> dropdown/delimiter/help helpers
+        /// (<c>GUIContents</c>, <c>HelpIconButton</c>, <c>LargeSplitButtonWithDropdownList</c>,
+        /// <c>ButtonWithDropdownList</c>, <c>DrawDelimiterLine</c>), and
+        /// <c>GUI.scrollViewStates</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/editorheaderdropdowns</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string EditorHeaderDropdownsFamily = "6000.0";
+        internal static bool EditorHeaderDropdownsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

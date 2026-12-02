@@ -8,12 +8,6 @@ using UnityEngine;
 // tests/projects/editorload subscribe.*, register.*, later.events).
 namespace UnityEditor
 {
-    public partial class Editor
-    {
-        [Unbound.EditorFaithful("raised when an Inspector draws an editor's header; Unbound shows no Inspector (measured: tests/projects/editorload later.events)")]
-        public static event Action<Editor> finishedDefaultHeaderGUI;
-    }
-
     public sealed partial class AssetDatabase
     {
         [Unbound.EditorFaithful("raised when the import window of AssetDatabase.ImportPackage is cancelled; Unbound shows no such window (measured: tests/projects/editorload later.events)")]

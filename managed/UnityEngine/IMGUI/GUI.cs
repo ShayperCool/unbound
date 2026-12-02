@@ -86,7 +86,31 @@ namespace UnityEngine
         static string s_NextControlName;
         static readonly Dictionary<string, int> s_ControlNames = new Dictionary<string, int>();
         static readonly Dictionary<int, string> s_NamesByControlId = new Dictionary<int, string>();
-        static readonly Stack<ScrollViewState> s_ScrollViews = new Stack<ScrollViewState>();
+        static UnityEngineInternal.GenericStack s_ScrollViewStates = new UnityEngineInternal.GenericStack();
+
+        internal static UnityEngineInternal.GenericStack scrollViewStates
+        {
+            [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+            get
+            {
+                if (!Compat.EditorHeaderDropdownsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.GUI.scrollViewStates");
+                    return default;
+                }
+                return s_ScrollViewStates;
+            }
+            [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+            set
+            {
+                if (!Compat.EditorHeaderDropdownsMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.GUI.scrollViewStates");
+                    return;
+                }
+                s_ScrollViewStates = value;
+            }
+        }
 
         static readonly int s_BoxHint = "Box".GetHashCode();
         static readonly int s_ButtonHint = "Button".GetHashCode();
@@ -170,13 +194,13 @@ namespace UnityEngine
             s_ContentColor = Color.white;
             s_Changed = false;
             s_Enabled = true;
-            s_ScrollViews.Clear();
+            s_ScrollViewStates?.Clear();
             s_NextControlName = null;
             if (Event.current != null && Event.current.type == EventType.Repaint) s_MouseTooltip = "";
             s_Tooltip = s_MouseTooltip;
         }
 
-        internal static void ResetScrollViews() => s_ScrollViews.Clear();
+        internal static void ResetScrollViews() => s_ScrollViewStates?.Clear();
 
         static Event Current => Event.current ?? throw new ArgumentException("You can only call GUI functions from inside OnGUI.");
 
@@ -1027,7 +1051,7 @@ namespace UnityEngine
             state.scrollPosition = scrollPosition;
             state.visibleRect = new Rect(0, 0, position.width, position.height);
             state.viewRect = viewRect;
-            s_ScrollViews.Push(state);
+            s_ScrollViewStates.Push(state);
 
             var clip = new Rect(position.x, position.y, position.width, position.height);
             // As Unity's GUI.BeginScrollView: Layout reserves the ids of both scrollbars without
@@ -1104,12 +1128,12 @@ namespace UnityEngine
         public static void EndScrollView(bool handleScrollWheel)
         {
             GUIUtility.CheckOnGUI();
-            if (s_ScrollViews.Count == 0)
+            if (s_ScrollViewStates == null || s_ScrollViewStates.Count == 0)
             {
                 Debug.LogError("Unmatched EndScrollView");
                 return;
             }
-            var state = s_ScrollViews.Pop();
+            var state = (ScrollViewState)s_ScrollViewStates.Pop();
             GUIClip.Pop();
             var e = Current;
             if (handleScrollWheel && e.type == EventType.ScrollWheel && state.position.Contains(e.mousePosition))
@@ -1127,7 +1151,8 @@ namespace UnityEngine
             }
         }
 
-        internal static ScrollViewState GetTopScrollView() => s_ScrollViews.Count > 0 ? s_ScrollViews.Peek() : null;
+        internal static ScrollViewState GetTopScrollView() =>
+            s_ScrollViewStates != null && s_ScrollViewStates.Count > 0 ? s_ScrollViewStates.Peek() as ScrollViewState : null;
 
         public static void ScrollTo(Rect position) => GetTopScrollView()?.ScrollTo(position);
 

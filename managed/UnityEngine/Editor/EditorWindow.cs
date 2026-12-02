@@ -510,9 +510,84 @@ namespace UnityEditor
 
         public void ShowAsDropDown(Rect buttonRect, Vector2 windowSize)
         {
+            if (Compat.EditorHeaderDropdownsMeasured)
+            {
+                ShowAsDropDown(buttonRect, windowSize, null);
+                return;
+            }
             m_Position = new Rect(buttonRect.x, buttonRect.yMax, windowSize.x, windowSize.y);
             Open();
         }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void ShowAsDropDown(Rect buttonRect, Vector2 windowSize, PopupLocation[] locationPriorityOrder)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.ShowAsDropDown");
+                return;
+            }
+            ShowAsDropDown(buttonRect, windowSize, locationPriorityOrder, ShowMode.PopupMenu);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void ShowAsDropDown(Rect buttonRect, Vector2 windowSize, PopupLocation[] locationPriorityOrder, ShowMode mode)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.ShowAsDropDown");
+                return;
+            }
+            ShowAsDropDown(buttonRect, windowSize, locationPriorityOrder, mode, true);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal void ShowAsDropDown(Rect buttonRect, Vector2 windowSize, PopupLocation[] locationPriorityOrder, ShowMode mode, bool giveFocus)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.ShowAsDropDown");
+                return;
+            }
+            position = ShowAsDropDownFitToScreen(buttonRect, windowSize, locationPriorityOrder);
+            if (IsPopupShowMode(mode))
+                ShowPopupWithMode(mode, giveFocus);
+            else
+                ShowWithMode(mode);
+            position = ShowAsDropDownFitToScreen(buttonRect, windowSize, locationPriorityOrder);
+            minSize = new Vector2(position.width, position.height);
+            maxSize = new Vector2(position.width, position.height);
+            if (giveFocus && focusedWindow != this)
+                Focus();
+            else
+                Repaint();
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
+        internal Rect ShowAsDropDownFitToScreen(Rect buttonRect, Vector2 windowSize, PopupLocation[] locationPriorityOrder)
+        {
+            if (!Compat.EditorHeaderDropdownsMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.ShowAsDropDownFitToScreen");
+                return default;
+            }
+            if (m_Shown && locationPriorityOrder != null)
+            {
+                for (int i = 0; i < locationPriorityOrder.Length; i++)
+                {
+                    if (locationPriorityOrder[i] != PopupLocation.Below)
+                    {
+                        Stubs.Ignored("UnityEditor.EditorWindow.ShowAsDropDownFitToScreen",
+                            "screen-bounds placement for non-Below PopupLocation is unsupported without a desktop display; placing below buttonRect");
+                        break;
+                    }
+                }
+            }
+            return new Rect(buttonRect.x, buttonRect.yMax, windowSize.x, windowSize.y);
+        }
+
+        static bool IsPopupShowMode(ShowMode mode) =>
+            mode == ShowMode.PopupMenu || mode == ShowMode.NoShadow || mode == ShowMode.Tooltip;
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
         internal void ShowWithMode(ShowMode mode)
