@@ -319,6 +319,13 @@ namespace UnityEditor
             if (viewDir.y > viewDir.x) SwapDrawOrder(ref viewDir, ordering, 1, 0);
         }
 
+        internal static void NotifyVertexSnappingMouseMove(int id)
+        {
+            Event evt = Event.current;
+            if (Tools.vertexDragging && evt != null && evt.GetTypeForControl(id) == EventType.MouseMove)
+                Stubs.Ignored("UnityEditor.VertexSnapping.HandleMouseMove", "vertex-snapping MouseMove handle offset update is not yet implemented");
+        }
+
         // ------------------------------------------------------------ Button
 
         [Unbound.ImplementedIn(Compat.EditorHandlesManipulatorsFamily)]
@@ -1063,6 +1070,7 @@ namespace UnityEditor
                     }
                 }
 
+                NotifyVertexSnappingMouseMove(ids.xyz);
                 if (param.ShouldShow(PosMask.XYZ) && (ids.xyz == GUIUtility.hotControl || !isHot))
                 {
                     color = ToActiveColorSpace(centerColor);
@@ -1188,6 +1196,8 @@ namespace UnityEditor
                 bool isDisabled = !GUI.enabled;
                 bool isHot = ids.Has(GUIUtility.hotControl);
 
+                NotifyVertexSnappingMouseMove(ids.xyz);
+
                 // Free rotation first so it has lowest pick priority
                 if (!isDisabled
                     && param.ShouldShow(RotMask.XYZ)
@@ -1272,107 +1282,103 @@ namespace UnityEditor
             Matrix4x4 invDrawToWorld = drawToWorld.inverse;
             Vector3 viewVectorDrawSpace = GetCameraViewFrom(handlePosition, invDrawToWorld);
 
-            Color prevColor = color;
-            try
+            bool isDisabled = !GUI.enabled;
+            bool isHot = ids.Has(GUIUtility.hotControl);
+
+            Vector3 axisOffset = param.axisOffset;
+            Vector3 axisLineScale = param.axisLineScale;
+            if (isHot)
             {
-                bool isDisabled = !GUI.enabled;
-                bool isHot = ids.Has(GUIUtility.hotControl);
-
-                Vector3 axisOffset = param.axisOffset;
-                Vector3 axisLineScale = param.axisLineScale;
-                if (isHot)
-                {
-                    axisLineScale += axisOffset;
-                    axisOffset = Vector3.zero;
-                }
-
-                bool isCenterHot = ids.xyz == GUIUtility.hotControl;
-
-                switch (Event.current.type)
-                {
-                    case EventType.MouseDown:
-                        s_ScaleInitialScale = scale == Vector3.zero ? Vector3.one : scale;
-                        s_ScaleCurrentMultiplier = 1.0f;
-                        break;
-                    case EventType.MouseDrag:
-                        if (isProportionalScale)
-                            proportionalScale = true;
-                        break;
-                    case EventType.MouseUp:
-                        proportionalScale = false;
-                        break;
-                }
-
-                CalcDrawOrder(viewVectorDrawSpace, s_DoScaleHandle_AxisDrawOrder);
-                for (int ii = 0; ii < 3; ++ii)
-                {
-                    int i = s_DoScaleHandle_AxisDrawOrder[ii];
-                    int axisIndex = i;
-                    if (!param.ShouldShow(i))
-                        continue;
-
-                    if (!CurrentlyDragging)
-                    {
-                        s_DoScaleHandle_AxisHandlesOctant[i] = param.orientation == HandleOrientation.Camera
-                            ? (viewVectorDrawSpace[i] > 0.01f ? -1f : 1f)
-                            : 1f;
-                    }
-
-                    int id = ids[i];
-                    bool isThisAxisHot = isHot && id == GUIUtility.hotControl;
-
-                    Vector3 axisDir = s_AxisVector[i];
-                    Color axisColor = isProportionalScale ? (Color)constrainProportionsScaleHandleColor : GetColorByAxis(i);
-                    float offset = axisOffset[i];
-                    float cameraLerp = id == GUIUtility.hotControl ? 0f : GetCameraViewLerpForWorldAxis(viewVectorDrawSpace, axisDir);
-                    cameraLerp = isHot ? 0f : cameraLerp;
-                    color = isDisabled ? Color.Lerp(axisColor, staticColor, staticBlend) : axisColor;
-
-                    axisDir *= s_DoScaleHandle_AxisHandlesOctant[i];
-
-                    if (cameraLerp <= kCameraViewThreshold)
-                    {
-                        color = GetFadedAxisColor(color, cameraLerp, id);
-                        if (isHot && !isThisAxisHot)
-                            color = isProportionalScale ? selectedColor : s_DisabledHandleColor;
-                        if (isCenterHot)
-                            color = selectedColor;
-                        color = ToActiveColorSpace(color);
-
-                        if (isProportionalScale)
-                            axisIndex = 0;
-
-                        scale = SliderScale.DoAxis(
-                            id,
-                            scale,
-                            axisIndex,
-                            position,
-                            rotation * axisDir,
-                            rotation,
-                            handleSize * param.axisSize[axisIndex],
-                            EditorSnapSettings.scale,
-                            offset,
-                            axisLineScale[axisIndex],
-                            s_ScaleInitialScale,
-                            isProportionalScale);
-                    }
-                }
-
-                if (param.ShouldShow(ScaleMask.XYZ) && (ids.xyz == GUIUtility.hotControl || !isHot))
-                {
-                    color = isProportionalScale ? (Color)constrainProportionsScaleHandleColor : ToActiveColorSpace(centerColor);
-                    if (isDisabled)
-                        color = Color.Lerp(color, staticColor, staticBlend);
-                    proportionalScale = false;
-                    EditorGUI.BeginChangeCheck();
-                    s_ScaleCurrentMultiplier = ScaleValueHandle(ids.xyz, s_ScaleCurrentMultiplier, position, rotation, handleSize * param.xyzSize, CubeHandleCap, EditorSnapSettings.scale);
-                    if (EditorGUI.EndChangeCheck())
-                        scale = s_ScaleInitialScale * s_ScaleCurrentMultiplier;
-                }
-
-                return scale;
+                axisLineScale += axisOffset;
+                axisOffset = Vector3.zero;
             }
-            finally { color = prevColor; }
+
+            bool isCenterHot = ids.xyz == GUIUtility.hotControl;
+            NotifyVertexSnappingMouseMove(ids.xyz);
+
+            switch (Event.current.type)
+            {
+                case EventType.MouseDown:
+                    s_ScaleInitialScale = scale == Vector3.zero ? Vector3.one : scale;
+                    s_ScaleCurrentMultiplier = 1.0f;
+                    break;
+                case EventType.MouseDrag:
+                    if (isProportionalScale)
+                        proportionalScale = true;
+                    break;
+                case EventType.MouseUp:
+                    proportionalScale = false;
+                    break;
+            }
+
+            CalcDrawOrder(viewVectorDrawSpace, s_DoScaleHandle_AxisDrawOrder);
+            for (int ii = 0; ii < 3; ++ii)
+            {
+                int i = s_DoScaleHandle_AxisDrawOrder[ii];
+                int axisIndex = i;
+                if (!param.ShouldShow(i))
+                    continue;
+
+                if (!CurrentlyDragging)
+                {
+                    s_DoScaleHandle_AxisHandlesOctant[i] = param.orientation == HandleOrientation.Camera
+                        ? (viewVectorDrawSpace[i] > 0.01f ? -1f : 1f)
+                        : 1f;
+                }
+
+                int id = ids[i];
+                bool isThisAxisHot = isHot && id == GUIUtility.hotControl;
+
+                Vector3 axisDir = s_AxisVector[i];
+                Color axisColor = isProportionalScale ? (Color)constrainProportionsScaleHandleColor : GetColorByAxis(i);
+                float offset = axisOffset[i];
+                float cameraLerp = id == GUIUtility.hotControl ? 0f : GetCameraViewLerpForWorldAxis(viewVectorDrawSpace, axisDir);
+                cameraLerp = isHot ? 0f : cameraLerp;
+                color = isDisabled ? Color.Lerp(axisColor, staticColor, staticBlend) : axisColor;
+
+                axisDir *= s_DoScaleHandle_AxisHandlesOctant[i];
+
+                if (cameraLerp <= kCameraViewThreshold)
+                {
+                    color = GetFadedAxisColor(color, cameraLerp, id);
+                    if (isHot && !isThisAxisHot)
+                        color = isProportionalScale ? selectedColor : s_DisabledHandleColor;
+                    if (isCenterHot)
+                        color = selectedColor;
+                    color = ToActiveColorSpace(color);
+
+                    if (isProportionalScale)
+                        axisIndex = 0;
+
+                    scale = SliderScale.DoAxis(
+                        id,
+                        scale,
+                        axisIndex,
+                        position,
+                        rotation * axisDir,
+                        rotation,
+                        handleSize * param.axisSize[axisIndex],
+                        EditorSnapSettings.scale,
+                        offset,
+                        axisLineScale[axisIndex],
+                        s_ScaleInitialScale,
+                        isProportionalScale);
+                }
+            }
+
+            if (param.ShouldShow(ScaleMask.XYZ) && (ids.xyz == GUIUtility.hotControl || !isHot))
+            {
+                color = isProportionalScale ? (Color)constrainProportionsScaleHandleColor : ToActiveColorSpace(centerColor);
+                if (isDisabled)
+                    color = Color.Lerp(color, staticColor, staticBlend);
+                proportionalScale = false;
+                EditorGUI.BeginChangeCheck();
+                s_ScaleCurrentMultiplier = ScaleValueHandle(ids.xyz, s_ScaleCurrentMultiplier, position, rotation, handleSize * param.xyzSize, CubeHandleCap, EditorSnapSettings.scale);
+                if (EditorGUI.EndChangeCheck())
+                    scale = s_ScaleInitialScale * s_ScaleCurrentMultiplier;
+            }
+
+            return scale;
         }
 
         static void TransformHandleCore(TransformIds ids, ref Vector3 position, ref Quaternion rotation, ref Vector3 scale, TransformParam param)
@@ -1651,7 +1657,7 @@ namespace UnityEditorInternal
             {
                 case EventType.Layout:
                     if (GUI.enabled)
-                        capFunction?.Invoke(id, position, direction, pickSize, EventType.Layout);
+                        capFunction(id, position, direction, pickSize, EventType.Layout);
                     break;
                 case EventType.MouseMove:
                     if (HandleUtility.nearestControl == id)
@@ -1677,7 +1683,7 @@ namespace UnityEditorInternal
                     Color origColor = Handles.color;
                     if (HandleUtility.nearestControl == id && GUI.enabled && GUIUtility.hotControl == 0 && !evt.alt)
                         Handles.color = Handles.preselectionColor;
-                    try { capFunction?.Invoke(id, position, direction, size, EventType.Repaint); }
+                    try { capFunction(id, position, direction, size, EventType.Repaint); }
                     finally { Handles.color = origColor; }
                     break;
             }
@@ -1795,7 +1801,7 @@ namespace UnityEditorInternal
                     break;
                 case EventType.Repaint:
                     Handles.SetupHandleColor(id, evt, out Color prevColor, out _);
-                    try { capFunction?.Invoke(id, position + offset, ToQuaternion(handleDirection), size, EventType.Repaint); }
+                    try { capFunction(id, position + offset, ToQuaternion(handleDirection), size, EventType.Repaint); }
                     finally { Handles.color = prevColor; }
                     break;
             }
@@ -2013,13 +2019,15 @@ namespace UnityEditorInternal
             Vector3 worldPos = Handles.matrix.MultiplyPoint(position);
             Matrix4x4 origMatrix = Handles.matrix;
 
+            Handles.NotifyVertexSnappingMouseMove(id);
+
             Event evt = Event.current;
             switch (evt.GetTypeForControl(id))
             {
                 case EventType.MouseMove:
                 case EventType.Layout:
                     Handles.matrix = Matrix4x4.identity;
-                    try { handleFunction?.Invoke(id, worldPos, Camera.current.transform.rotation, size, EventType.Layout); }
+                    try { handleFunction(id, worldPos, Camera.current.transform.rotation, size, EventType.Layout); }
                     finally { Handles.matrix = origMatrix; }
                     break;
                 case EventType.MouseDown:
@@ -2039,7 +2047,7 @@ namespace UnityEditorInternal
                         bool rayDrag = EditorGUI.actionKey && evt.shift;
                         if (rayDrag)
                         {
-                            Stubs.Ignored("UnityEditorInternal.FreeMove.Do", "ray-snap surface placement (HandleUtility.PlaceObject) is not yet implemented");
+                            Stubs.Ignored("UnityEditorInternal.FreeMove.Do.RayDrag", "ray-snap surface placement (HandleUtility.PlaceObject) is not yet implemented");
                             rayDrag = false;
                         }
 
@@ -2055,7 +2063,7 @@ namespace UnityEditorInternal
                             if (Tools.vertexDragging)
                             {
                                 if (HandleUtility.ignoreRaySnapObjects == null)
-                                    Stubs.Ignored("UnityEditorInternal.FreeMove.Do", "vertex-dragging ignore list (Handles.SetupIgnoreRaySnapObjects) is not yet implemented");
+                                    Stubs.Ignored("UnityEditorInternal.FreeMove.Do.VertexDragging", "vertex-dragging ignore list (Handles.SetupIgnoreRaySnapObjects) is not yet implemented");
                                 if (HandleUtility.FindNearestVertex(evt.mousePosition, null, out Vector3 near))
                                     position = Handles.inverseMatrix.MultiplyPoint(near);
                             }
@@ -2083,7 +2091,7 @@ namespace UnityEditorInternal
                 case EventType.Repaint:
                     Handles.SetupHandleColor(id, evt, out Color prevColor, out _);
                     Handles.matrix = Matrix4x4.identity;
-                    try { handleFunction?.Invoke(id, worldPos, Camera.current.transform.rotation, size, EventType.Repaint); }
+                    try { handleFunction(id, worldPos, Camera.current.transform.rotation, size, EventType.Repaint); }
                     finally
                     {
                         Handles.matrix = origMatrix;
@@ -2520,7 +2528,7 @@ namespace UnityEditorInternal
             {
                 case EventType.MouseMove:
                 case EventType.Layout:
-                    capFunction?.Invoke(id, position, rotation, size * 0.15f, EventType.Layout);
+                    capFunction(id, position, rotation, size * 0.15f, EventType.Layout);
                     break;
                 case EventType.MouseDown:
                     if (HandleUtility.nearestControl == id && evt.button == 0 && !evt.alt)
@@ -2571,7 +2579,7 @@ namespace UnityEditorInternal
                         float capSize = size * 0.15f;
                         if (Handles.IsHovering(id, evt))
                             capSize *= Handles.s_HoverExtraScale;
-                        capFunction?.Invoke(id, position, rotation, capSize, EventType.Repaint);
+                        capFunction(id, position, rotation, capSize, EventType.Repaint);
                     }
                     finally { Handles.color = prevColor; }
                     break;
