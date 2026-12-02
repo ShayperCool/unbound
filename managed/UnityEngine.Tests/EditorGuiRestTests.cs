@@ -338,10 +338,20 @@ namespace UnityEngine.Tests
                     EditorSceneManager.ClosePreviewScene(previewScene);
                 }
 
-                // Null Camera.current stays safe without throwing.
+                // Null Camera.current skips the camera culling mask check with a loud Stubs.Ignored notice.
                 Camera.SetupCurrent(null);
-                Assert.True(EditorGUIUtility.IsGizmosAllowedForObject(activeBeh));
-                Assert.False(EditorGUIUtility.IsGizmosAllowedForObject(inactiveBeh));
+                Stubs.Forget("UnityEditor.EditorGUIUtility.IsGizmosAllowedForObject (null Camera.current)");
+                m_Logs.Messages.Clear();
+                try
+                {
+                    Assert.True(EditorGUIUtility.IsGizmosAllowedForObject(activeBeh));
+                    Assert.Contains(m_Logs.Messages, m => m.Contains("IsGizmosAllowedForObject (null Camera.current)"));
+                    Assert.False(EditorGUIUtility.IsGizmosAllowedForObject(inactiveBeh));
+                }
+                finally
+                {
+                    Stubs.Forget("UnityEditor.EditorGUIUtility.IsGizmosAllowedForObject (null Camera.current)");
+                }
             });
         }
 
@@ -528,8 +538,8 @@ namespace UnityEngine.Tests
             Assert.Contains(m_Logs.Messages, m => m.Contains("PlayModeView.GetMainPlayModeViewTargetSize"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("Handles.GetMainGameViewSize"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("Handles.SnapValue"));
-            Assert.Contains(m_Logs.Messages, m => m.Contains("HandleUtility.DistanceToDiamond"));
-            Assert.Contains(m_Logs.Messages, m => m.Contains("HandleUtility.DistanceToDiamondInternal"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("HandleUtility.DistanceToDiamond "));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("HandleUtility.DistanceToDiamondInternal "));
             Assert.Contains(m_Logs.Messages, m => m.Contains("EditorGUIUtility.IsGizmosAllowedForObject"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.boldFont"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.miniFont"));

@@ -1560,8 +1560,14 @@ namespace UnityEditor
         internal static Font Bold => s_Bold != null ? s_Bold : s_Bold = LoadEditorFont(BoldFontPath, "Inter-SemiBold");
         internal static Font Mini => s_Mini != null ? s_Mini : s_Mini = LoadEditorFont(MiniFontPath, "Inter-Small");
 
-        static Font LoadEditorFont(string resourcePath, string fallbackName) =>
-            Unbound.UIElements.UiResources.EditorLoad(resourcePath) as Font ?? MakeFont(fallbackName);
+        static Font LoadEditorFont(string resourcePath, string fallbackName)
+        {
+            var font = Unbound.UIElements.UiResources.EditorLoad(resourcePath) as Font;
+            if (font != null) return font;
+            if (Unbound.Runtime.Native.IsReady)
+                Debug.LogWarning($"Unbound: Editor font '{resourcePath}' is unavailable in Editor resources; falling back to OS font '{fallbackName}'.");
+            return MakeFont(fallbackName);
+        }
 
         static Font MakeFont(string name)
         {

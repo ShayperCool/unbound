@@ -147,6 +147,11 @@ namespace UnityEditor
                         camMask = cam.gameObject != null ? cam.gameObject.sceneCullingMask : SceneManagement.SceneCullingMasks.DefaultSceneCullingMask;
                     if ((go.sceneCullingMask & camMask) == 0UL) return false;
                 }
+                else
+                {
+                    Stubs.Ignored("UnityEditor.EditorGUIUtility.IsGizmosAllowedForObject (null Camera.current)",
+                        "skipping camera scene culling mask check because Camera.current is null");
+                }
                 return true;
             }
             return true;
