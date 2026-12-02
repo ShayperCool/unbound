@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Runtime.Loader;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Unbound.Runtime;
 using UnityEditor;
 using UnityEditor.TextCore.LowLevel;
@@ -463,33 +466,82 @@ namespace UnityEngine.Tests
         public void DomainReload_StripsTextEventManagerAndAnimationModeSubscribersByContext()
         {
             using var _rel = TestRelease.Pin(TestRelease.Measured);
-            var hostContext = AssemblyLoadContext.GetLoadContext(typeof(TextCoreAndAnimationEventsTests).Assembly);
-            int fontCalls = 0, playStartCalls = 0;
-            Action<bool, Object> onFont = (_, _) => fontCalls++;
-            Action onPlayStart = () => playStartCalls++;
+            const string src = @"
+using UnityEngine;
+public static class TextCoreDomainSub
+{
+    public static int FontCalls;
+    public static int PlayStartCalls;
+    public static void OnFont(bool b, Object o) => FontCalls++;
+    public static void OnPlayStart() => PlayStartCalls++;
+}
+";
+            var refs = new List<MetadataReference>
+            {
+                MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+                MetadataReference.CreateFromFile(typeof(Object).Assembly.Location),
+            };
+            var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+            foreach (var name in new[] { "System.Runtime.dll", "netstandard.dll" })
+            {
+                var p = Path.Combine(runtimeDir, name);
+                if (File.Exists(p)) refs.Add(MetadataReference.CreateFromFile(p));
+            }
+            using var pe = new MemoryStream();
+            var emit = CSharpCompilation.Create("TextCoreDomainSubAsm",
+                new[] { CSharpSyntaxTree.ParseText(src) }, refs,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(pe);
+            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+            pe.Position = 0;
 
-            TextEventManager.FONT_PROPERTY_EVENT.Add(onFont);
-            AnimationMode.onAnimationPlaybackStart += onPlayStart;
+            int hostFontCalls = 0, hostPlayStartCalls = 0;
+            Action<bool, Object> hostFont = (_, _) => hostFontCalls++;
+            Action hostPlayStart = () => hostPlayStartCalls++;
+            var domainAlc = new AssemblyLoadContext("textcore-domain-test", isCollectible: true);
             var otherAlc = new AssemblyLoadContext("other-textcore-test", isCollectible: true);
+            Action<bool, Object> domainFont = null;
+            Action domainPlayStart = null;
             try
             {
+                var asm = domainAlc.LoadFromStream(pe);
+                var sub = asm.GetType("TextCoreDomainSub");
+                var fontField = sub.GetField("FontCalls");
+                var playField = sub.GetField("PlayStartCalls");
+                domainFont = (Action<bool, Object>)Delegate.CreateDelegate(typeof(Action<bool, Object>), sub.GetMethod("OnFont"));
+                domainPlayStart = (Action)Delegate.CreateDelegate(typeof(Action), sub.GetMethod("OnPlayStart"));
+
+                TextEventManager.FONT_PROPERTY_EVENT.Add(hostFont);
+                TextEventManager.FONT_PROPERTY_EVENT.Add(domainFont);
+                AnimationMode.onAnimationPlaybackStart += hostPlayStart;
+                AnimationMode.onAnimationPlaybackStart += domainPlayStart;
+
+                // Stripping an unrelated ALC keeps both host and domain subscribers.
                 EditStartupDomainReload.StripAllDomainDelegates(otherAlc);
                 TextEventManager.ON_FONT_PROPERTY_CHANGED(true, null);
                 AnimationMode.StartAnimationPlaybackMode();
-                Assert.Equal(1, fontCalls);
-                Assert.Equal(1, playStartCalls);
+                Assert.Equal(1, hostFontCalls);
+                Assert.Equal(1, hostPlayStartCalls);
+                Assert.Equal(1, (int)fontField.GetValue(null));
+                Assert.Equal(1, (int)playField.GetValue(null));
 
-                EditStartupDomainReload.StripAllDomainDelegates(hostContext);
+                // Stripping domainAlc removes only domain delegates and preserves host & engine delegates.
+                EditStartupDomainReload.StripAllDomainDelegates(domainAlc);
                 TextEventManager.ON_FONT_PROPERTY_CHANGED(true, null);
                 AnimationMode.StartAnimationPlaybackMode();
-                Assert.Equal(1, fontCalls);
-                Assert.Equal(1, playStartCalls);
+                Assert.Equal(2, hostFontCalls);
+                Assert.Equal(2, hostPlayStartCalls);
+                Assert.Equal(1, (int)fontField.GetValue(null));
+                Assert.Equal(1, (int)playField.GetValue(null));
+                Assert.NotNull(EditorApplication.s_DeferredReload);
             }
             finally
             {
-                TextEventManager.FONT_PROPERTY_EVENT.Remove(onFont);
-                AnimationMode.onAnimationPlaybackStart -= onPlayStart;
+                TextEventManager.FONT_PROPERTY_EVENT.Remove(hostFont);
+                if (domainFont != null) TextEventManager.FONT_PROPERTY_EVENT.Remove(domainFont);
+                AnimationMode.onAnimationPlaybackStart -= hostPlayStart;
+                if (domainPlayStart != null) AnimationMode.onAnimationPlaybackStart -= domainPlayStart;
                 if (AnimationMode.InAnimationPlaybackMode()) AnimationMode.StopAnimationPlaybackMode();
+                domainAlc.Unload();
                 otherAlc.Unload();
             }
         }
