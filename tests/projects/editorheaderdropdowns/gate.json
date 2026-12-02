@@ -7,6 +7,7 @@
     "managed/UnityEngine/Editor/EditorGUI.InspectorTitlebar.cs",
     "managed/UnityEngine/Editor/EditorGUI.MiscControls.cs",
     "managed/UnityEngine/Editor/EditorHooks.cs",
+    "managed/UnityEngine/Editor/EditorUtility.ContextMenus.cs",
     "managed/UnityEngine/Editor/EditorWindow.cs",
     "managed/UnityEngine/Editor/Editors.cs",
     "managed/UnityEngine/Editor/PopupWindow.cs",

@@ -7,10 +7,15 @@
 {"k":"genericMenu.item4.sepToString","v":"Sub/[separator]"}
 {"k":"genericMenu.ctor.nullToString","v":null}
 {"k":"genericMenu.ctor.nullSepToString","v":"[separator]"}
+{"k":"genericMenu.dropDown1.reset","v":"-1|0"}
 {"k":"genericMenu.dropDown2","v":"ok"}
+{"k":"genericMenu.dropDown2.reset","v":"-1|0"}
 {"k":"genericMenu.dropDownScreen","v":"ok"}
+{"k":"genericMenu.dropDownScreen.reset","v":"-1|0"}
 {"k":"genericMenu.popup","v":"ok"}
+{"k":"genericMenu.popup.reset","v":"-1|0"}
 {"k":"genericMenu.objectContext","v":"ok"}
+{"k":"genericMenu.objectContext.reset","v":"4|99"}
 {"k":"editorWindow.fitToScreen.unshownNull","v":[100,140,150,90]}
 {"k":"editorWindow.fitToScreen.unshownLoc","v":[100,140,150,90]}
 {"k":"editorWindow.dropDown3.err","v":"ok"}
@@ -99,6 +104,7 @@
 {"k":"editorGui.guiContents.helpHasImage","v":true}
 {"k":"editorGui.helpIconButton.cam","v":true}
 {"k":"editorGui.helpIconButton.restoresEnabled","v":true}
+{"k":"editorGui.helpIconButton.hoverTooltip","v":"Open Reference for Camera."}
 {"k":"editorGui.helpIconButton.so","v":true}
 {"k":"editorGui.helpIconButton.nullObj","v":false}
 {"k":"editorGui.helpIconButton.emptyArr","v":"IndexOutOfRangeException"}
