@@ -96,6 +96,11 @@ namespace UnityEngine.Tests
             Assert.Equal(1.05f, Handles.s_HoverExtraScale, 5);
             Assert.Equal(0.6f, Handles.kCameraViewThreshold, 5);
             Assert.Equal(new Color(0.5f, 0.5f, 0.5f, 0.5f), Handles.s_DisabledHandleColor);
+            var constrainCol = (Color)Handles.constrainProportionsScaleHandleColor;
+            Assert.Equal(190f / 255f, constrainCol.r, 5);
+            Assert.Equal(190f / 255f, constrainCol.g, 5);
+            Assert.Equal(190f / 255f, constrainCol.b, 5);
+            Assert.Equal(1f, constrainCol.a, 5);
 
             Assert.Equal(Handles.xAxisColor, Handles.GetColorByAxis(0));
             Assert.Equal(Handles.yAxisColor, Handles.GetColorByAxis(1));
@@ -129,17 +134,29 @@ namespace UnityEngine.Tests
             Assert.Equal(0f, Handles.GetCameraViewLerpForWorldAxis(Vector3.forward, new Vector3(0f, 0.5f, 0.8660254f)), 5);
             Assert.InRange(Handles.GetCameraViewLerpForWorldAxis(Vector3.forward, new Vector3(0f, 0.3f, 0.9539392f)), 0.7988f, 0.7991f);
             Assert.Equal(1f, Handles.GetCameraViewLerpForWorldAxis(Vector3.forward, new Vector3(0f, 0.1f, 0.9949874f)), 5);
+            // Asymmetric towards-camera range (170..175 deg): dot=-0.9539 (~162.5 deg) stays 0, dot=-0.995 (~174.3 deg) fades
+            Assert.Equal(0f, Handles.GetCameraViewLerpForWorldAxis(Vector3.forward, new Vector3(0f, 0.3f, -0.9539392f)), 5);
+            Assert.InRange(Handles.GetCameraViewLerpForWorldAxis(Vector3.forward, new Vector3(0f, 0.1f, -0.9949874f)), 0.86f, 0.90f);
 
             Assert.Throws<NullReferenceException>(() => Handles.GetCameraViewFrom(Vector3.zero, Matrix4x4.identity));
 
             var (persp, perspGo, perspRt) = CreateCamera(false);
             var (ortho, orthoGo, orthoRt) = CreateCamera(true);
+            var rotMat = Matrix4x4.TRS(new Vector3(5f, 0f, 0f), Quaternion.Euler(0f, 90f, 0f), Vector3.one);
             try
             {
                 Camera.Internal_SetCurrent(persp);
                 Assert.Equal(Vector3.forward, Handles.GetCameraViewFrom(Vector3.zero, Matrix4x4.identity));
+                var pRot = Handles.GetCameraViewFrom(Vector3.zero, rotMat);
+                Assert.Equal(1f, pRot.x, 4);
+                Assert.Equal(0f, pRot.y, 4);
+                Assert.Equal(0f, pRot.z, 4);
                 Camera.Internal_SetCurrent(ortho);
                 Assert.Equal(Vector3.forward, Handles.GetCameraViewFrom(new Vector3(2f, 1f, 0f), Matrix4x4.identity));
+                var oRot = Handles.GetCameraViewFrom(Vector3.zero, rotMat);
+                Assert.Equal(1f, oRot.x, 4);
+                Assert.Equal(0f, oRot.y, 4);
+                Assert.Equal(0f, oRot.z, 4);
             }
             finally
             {
@@ -149,13 +166,37 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(orthoRt);
             }
 
-            // GetFadedAxisColor fades all channels linearly by (1 - fade), and skips fade when hot.
+            // GetFadedAxisColor uses Color.Lerp(col, Color.clear, fade) and skips fade when hot or hovered (nearestControl).
             GUIUtility.hotControl = 0;
+            HandleUtility.nearestControl = 0;
             Assert.Equal(new Color(0.5f, 0f, 0f, 0.5f), Handles.GetFadedAxisColor(Color.red, 0.5f, 999));
             Assert.Equal(Color.red, Handles.GetFadedAxisColor(Color.red, 0f, 999));
+            Assert.Equal(Color.clear, Handles.GetFadedAxisColor(Color.red, 1.5f, 999));
+            HandleUtility.nearestControl = 999;
+            Assert.Equal(Color.red, Handles.GetFadedAxisColor(Color.red, 0.5f, 999));
+            HandleUtility.nearestControl = 0;
             GUIUtility.hotControl = 999;
             Assert.Equal(Color.red, Handles.GetFadedAxisColor(Color.red, 0.5f, 999));
             GUIUtility.hotControl = 0;
+
+            // IsHovering checks SceneView.lastActiveSceneView.sceneViewMotion.viewportsUnderMouse regardless of Event.type
+            var sv = ScriptableObject.CreateInstance<SceneView>();
+            try
+            {
+                HandleUtility.nearestControl = 777;
+                GUIUtility.hotControl = 0;
+                var layoutEvt = MakeMouse(EventType.Layout, new Vector2(10f, 10f));
+                sv.sceneViewMotion.viewportsUnderMouse = false;
+                Assert.False(Handles.IsHovering(777, layoutEvt));
+                sv.sceneViewMotion.viewportsUnderMouse = true;
+                Assert.True(Handles.IsHovering(777, layoutEvt));
+                sv.sceneViewMotion.viewportsUnderMouse = false;
+            }
+            finally
+            {
+                HandleUtility.nearestControl = 0;
+                Object.DestroyImmediate(sv);
+            }
 
             // SetupHandleColor sets selectedColor when hot and preserves prevColor & thickness.
             Event.current = MakeMouse(EventType.Repaint, new Vector2(10f, 10f));
@@ -189,7 +230,27 @@ namespace UnityEngine.Tests
                 Assert.InRange(p1.x, 2.565f, 2.567f);
                 Assert.False(HandleUtility.CalcParamOnConstraint(persp, new Vector2(160f, 90f), Vector3.zero, Vector3.forward, out _));
                 Assert.False(HandleUtility.CalcParamOnConstraint(persp, new Vector2(160f, 90f), Vector3.zero, Vector3.zero, out _));
+                // Grazing perspective ray (dot ~0.02 <= 0.05) must return false
+                Assert.False(HandleUtility.CalcParamOnConstraint(persp, new Vector2(160f, 90f), Vector3.zero, new Vector3(0f, 0.02f, 1f).normalized, out _));
+                // Horizon ray miss in DistanceToRectangleInternalWorldSpace returns +Infinity
+                Event.current.mousePosition = new Vector2(160f, 10f);
+                Assert.True(float.IsPositiveInfinity(HandleUtility.DistanceToRectangleInternalWorldSpace(new Vector3(0f, -2f, 0f), Quaternion.Euler(90f, 0f, 0f), Vector2.one)));
                 EndStep();
+
+                // Ortho offset origin uses camera.transform.position - constraintOrigin
+                var (ortho, orthoGo, orthoRt) = CreateCamera(true);
+                try
+                {
+                    BeginStep(MakeMouse(EventType.Layout, new Vector2(160f, 90f)), ortho);
+                    Assert.True(HandleUtility.CalcParamOnConstraint(ortho, new Vector2(160f, 90f), new Vector3(5f, 0f, 0f), new Vector3(0f, 1f, 1f).normalized, out float tOrtho));
+                    Assert.InRange(tOrtho, 3.535f, 3.536f);
+                    EndStep();
+                }
+                finally
+                {
+                    Object.DestroyImmediate(orthoGo);
+                    Object.DestroyImmediate(orthoRt);
+                }
             }
             finally
             {
@@ -540,6 +601,249 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ManipulatorEdgeCasesGridSnapAndRayDragNoticesWork()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            using var engine = Unbound.Runtime.MainThreadCheck.Engine();
+
+            var prevTool = Tools.current;
+            var prevPivotRot = Tools.pivotRotation;
+            var prevGridSize = GridSettings.size;
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new LogCapture();
+            var (persp, perspGo, perspRt) = CreateCamera(false);
+            GUIClip.Push(new Rect(0f, 0f, 320f, 180f), Vector2.zero, Vector2.zero, false);
+            try
+            {
+                EditorSnapSettings.snapEnabled = false;
+                EditorSnapSettings.gridSnapEnabled = false;
+                var centerGui = HandleUtility.WorldToGUIPointWithDepth(persp, Vector3.zero);
+                var cMouse = new Vector2(centerGui.x, centerGui.y);
+
+                // 1. Slider1D: depth-angled axis uses 3D CalcPositionOnConstraint + Alt guard + gridSnapActive
+                var angDir = new Vector3(0.5f, 0f, 0.8660254f);
+                var angDrag = cMouse + new Vector2(40f, 0f);
+                const int s1dAng = 32001;
+                GUIUtility.hotControl = 0;
+                BeginStep(MakeMouse(EventType.Layout, cMouse), persp);
+                Handles.Slider(s1dAng, Vector3.zero, angDir, 1f, Handles.CubeHandleCap, 0f);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDown, cMouse, default, 0, EventModifiers.Alt), persp);
+                Handles.Slider(s1dAng, Vector3.zero, angDir, 1f, Handles.CubeHandleCap, 0f);
+                Assert.Equal(0, GUIUtility.hotControl);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDown, cMouse), persp);
+                Handles.Slider(s1dAng, Vector3.zero, angDir, 1f, Handles.CubeHandleCap, 0f);
+                Assert.Equal(s1dAng, GUIUtility.hotControl);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDrag, angDrag, angDrag - cMouse), persp);
+                var posAng = Handles.Slider(s1dAng, Vector3.zero, angDir, 1f, Handles.CubeHandleCap, 0f);
+                Assert.InRange(posAng.x, 4.61f, 4.63f);
+                Assert.InRange(posAng.z, 7.99f, 8.01f);
+                EndStep();
+
+                // Grid snap active on Slider1D
+                Tools.pivotRotation = PivotRotation.Global;
+                Tools.current = Tool.Move;
+                GridSettings.size = Vector3.one;
+                EditorSnapSettings.gridSnapEnabled = true;
+                EditorSnapSettings.snapEnabled = true;
+                Assert.True(EditorSnapSettings.gridSnapActive);
+                BeginStep(MakeMouse(EventType.MouseDrag, angDrag, angDrag - cMouse), persp);
+                var posGrid = Handles.Slider(s1dAng, Vector3.zero, angDir, 1f, Handles.CubeHandleCap, 0f);
+                Assert.Equal(5f, posGrid.x, 4);
+                Assert.Equal(8f, posGrid.z, 4);
+                EndStep();
+                EditorSnapSettings.gridSnapEnabled = false;
+                EditorSnapSettings.snapEnabled = false;
+                BeginStep(MakeMouse(EventType.MouseUp, angDrag), persp);
+                Handles.Slider(s1dAng, posAng, angDir, 1f, Handles.CubeHandleCap, 0f);
+                Assert.Equal(0, GUIUtility.hotControl);
+                EndStep();
+
+                // 2. Slider2D: plane miss leaves pos & GUI.changed untouched; 2D (Camera.current == null) works
+                const int s2dMiss = 32002;
+                var hOrigin = new Vector3(0f, -2f, 0f);
+                var hGui = HandleUtility.WorldToGUIPointWithDepth(persp, hOrigin);
+                var hStart = new Vector2(hGui.x, hGui.y);
+                var hMiss = new Vector2(160f, 10f);
+                GUIUtility.hotControl = 0;
+                BeginStep(MakeMouse(EventType.Layout, hStart), persp);
+                Handles.Slider2D(s2dMiss, hOrigin, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, true);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDown, hStart), persp);
+                Handles.Slider2D(s2dMiss, hOrigin, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, true);
+                Assert.Equal(s2dMiss, GUIUtility.hotControl);
+                EndStep();
+                GUI.changed = false;
+                BeginStep(MakeMouse(EventType.MouseDrag, hMiss, hMiss - hStart), persp);
+                var afterMiss = Handles.Slider2D(s2dMiss, hOrigin, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, true);
+                Assert.Equal(hOrigin, afterMiss);
+                Assert.False(GUI.changed);
+                EndStep();
+                BeginStep(MakeMouse(EventType.Repaint, hMiss), persp);
+                Handles.Slider2D(s2dMiss, hOrigin, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, true);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseUp, hMiss), persp);
+                Handles.Slider2D(s2dMiss, hOrigin, Vector3.up, Vector3.right, Vector3.forward, 1f, Handles.CubeHandleCap, Vector2.zero, true);
+                EndStep();
+
+                // 2D mode (Camera.current == null)
+                const int s2dNoCam = 32003;
+                Event.current = MakeMouse(EventType.MouseDown, new Vector2(10f, 20f));
+                Camera.Internal_SetCurrent(null);
+                HandleUtility.nearestControl = s2dNoCam;
+                GUIUtility.hotControl = 0;
+                Handles.Slider2D(s2dNoCam, Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, null, Vector2.zero, false);
+                Assert.Equal(s2dNoCam, GUIUtility.hotControl);
+                Event.current = MakeMouse(EventType.MouseDrag, new Vector2(25f, 32f));
+                var pNoCam = Handles.Slider2D(s2dNoCam, Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, null, Vector2.zero, false);
+                Assert.Equal(15f, pNoCam.x, 4);
+                Assert.Equal(12f, pNoCam.y, 4);
+                Event.current = MakeMouse(EventType.MouseUp, new Vector2(25f, 32f));
+                Handles.Slider2D(s2dNoCam, pNoCam, Vector3.forward, Vector3.right, Vector3.up, 1f, null, Vector2.zero, false);
+                Assert.Equal(0, GUIUtility.hotControl);
+
+                // 3. FreeMove: repeated drag at same mousePosition does not double; Shift suppresses snap
+                const int fmId = 32004;
+                var fmDrag = cMouse + new Vector2(25f, -15f);
+                GUIUtility.hotControl = 0;
+                BeginStep(MakeMouse(EventType.Layout, cMouse), persp);
+                Handles.FreeMoveHandle(fmId, Vector3.zero, 0.5f, Vector3.zero, Handles.CircleHandleCap);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDown, cMouse), persp);
+                Handles.FreeMoveHandle(fmId, Vector3.zero, 0.5f, Vector3.zero, Handles.CircleHandleCap);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDrag, fmDrag, fmDrag - cMouse), persp);
+                var fm1 = Handles.FreeMoveHandle(fmId, Vector3.zero, 0.5f, Vector3.zero, Handles.CircleHandleCap);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDrag, fmDrag, fmDrag - cMouse), persp);
+                var fm2 = Handles.FreeMoveHandle(fmId, Vector3.zero, 0.5f, Vector3.zero, Handles.CircleHandleCap);
+                Assert.Equal(fm1.x, fm2.x, 4);
+                Assert.Equal(fm1.y, fm2.y, 4);
+                EndStep();
+                EditorSnapSettings.snapEnabled = true;
+                BeginStep(MakeMouse(EventType.MouseDrag, fmDrag, Vector2.zero, 0, EventModifiers.Shift), persp);
+                var fmShift = Handles.FreeMoveHandle(fmId, Vector3.zero, 0.5f, new Vector3(0.5f, 0.5f, 0.5f), Handles.CircleHandleCap);
+                Assert.Equal(fm1.x, fmShift.x, 4);
+                EndStep();
+                EditorSnapSettings.snapEnabled = false;
+                BeginStep(MakeMouse(EventType.MouseUp, fmDrag), persp);
+                Handles.FreeMoveHandle(fmId, fm1, 0.5f, Vector3.zero, Handles.CircleHandleCap);
+                EndStep();
+
+                // 4. Disc: 12px pick, enableRayDrag=true without Shift+ActionKey, gridSnapEnabled+snapEnabled
+                const int discId = 32005;
+                var dEdge = HandleUtility.WorldToGUIPointWithDepth(persp, new Vector3(2f, 0f, 0f));
+                var dStart = new Vector2(dEdge.x, dEdge.y);
+                var dDrag = dStart + new Vector2(0f, -35f);
+                GUIUtility.hotControl = 0;
+                BeginStep(MakeMouse(EventType.Layout, dStart + new Vector2(12f, 0f)), persp);
+                Handles.Disc(discId, Quaternion.identity, Vector3.zero, Vector3.forward, 2f, false, 0f);
+                Assert.Equal(discId, HandleUtility.nearestControl);
+                EndStep();
+                BeginStep(MakeMouse(EventType.Layout, dStart), persp);
+                Disc.Do(discId, Quaternion.identity, Vector3.zero, Vector3.forward, 2f, false, 15f, true, true, Handles.secondaryColor);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDown, dStart), persp);
+                Disc.Do(discId, Quaternion.identity, Vector3.zero, Vector3.forward, 2f, false, 15f, true, true, Handles.secondaryColor);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseDrag, dDrag, dDrag - dStart), persp);
+                var dRot = Disc.Do(discId, Quaternion.identity, Vector3.zero, Vector3.forward, 2f, false, 0f, true, true, Handles.secondaryColor);
+                Assert.InRange(dRot.z, 0.2895f, 0.2899f);
+                EndStep();
+                EditorSnapSettings.gridSnapEnabled = true;
+                EditorSnapSettings.snapEnabled = true;
+                BeginStep(MakeMouse(EventType.MouseDrag, dDrag, Vector2.zero), persp);
+                var dRotGrid = Disc.Do(discId, Quaternion.identity, Vector3.zero, Vector3.forward, 2f, false, 15f, true, true, Handles.secondaryColor);
+                Assert.InRange(dRotGrid.z, 0.2587f, 0.2589f);
+                EndStep();
+                EditorSnapSettings.gridSnapEnabled = false;
+                EditorSnapSettings.snapEnabled = false;
+                BeginStep(MakeMouse(EventType.Repaint, dDrag), persp);
+                Disc.Do(discId, dRot, Vector3.zero, Vector3.forward, 2f, false, 15f, true, true, Handles.secondaryColor);
+                EndStep();
+                BeginStep(MakeMouse(EventType.MouseUp, dDrag), persp);
+                Disc.Do(discId, dRot, Vector3.zero, Vector3.forward, 2f, false, 0f, true, true, Handles.secondaryColor);
+                EndStep();
+
+                // 5. SliderScale.DoCenter with live SceneView: size*0.15f pick + multiplicative drag
+                const int svCenterId = 32006;
+                var sv = ScriptableObject.CreateInstance<SceneView>();
+                try
+                {
+                    sv.camera.transform.SetPositionAndRotation(new Vector3(0f, 0f, -10f), Quaternion.identity);
+                    GUIUtility.hotControl = 0;
+                    BeginStep(MakeMouse(EventType.Layout, cMouse + new Vector2(12f, 0f)), persp);
+                    Handles.ScaleValueHandle(svCenterId, 2f, Vector3.zero, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+                    Assert.NotEqual(svCenterId, HandleUtility.nearestControl);
+                    EndStep();
+                    BeginStep(MakeMouse(EventType.Layout, cMouse), persp);
+                    Handles.ScaleValueHandle(svCenterId, 2f, Vector3.zero, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+                    Assert.Equal(svCenterId, HandleUtility.nearestControl);
+                    EndStep();
+                    BeginStep(MakeMouse(EventType.MouseDown, cMouse), persp);
+                    Handles.ScaleValueHandle(svCenterId, 2f, Vector3.zero, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+                    Assert.Equal(svCenterId, GUIUtility.hotControl);
+                    EndStep();
+                    var cDragSv = cMouse + new Vector2(20f, -20f);
+                    BeginStep(MakeMouse(EventType.MouseDrag, cDragSv, cDragSv - cMouse), persp);
+                    float vSv = Handles.ScaleValueHandle(svCenterId, 2f, Vector3.zero, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+                    Assert.InRange(vSv, 5.62f, 5.64f);
+                    EndStep();
+                    BeginStep(MakeMouse(EventType.MouseUp, cDragSv), persp);
+                    Handles.ScaleValueHandle(svCenterId, vSv, Vector3.zero, Quaternion.identity, 1f, Handles.CubeHandleCap, 0f);
+                    Assert.Equal(0, GUIUtility.hotControl);
+                    EndStep();
+                }
+                finally { Object.DestroyImmediate(sv); }
+
+                // 6. RadiusHandle camera-angle filter skips +Z/-Z handles at screen center
+                GUIUtility.hotControl = 0;
+                BeginStep(MakeMouse(EventType.Layout, cMouse), persp);
+                Handles.RadiusHandle(Quaternion.identity, Vector3.zero, 2f, false);
+                Assert.Equal(0, HandleUtility.nearestControl);
+                EndStep();
+
+                // 7. Ray-drag (actionKey + shift) logs Stubs.Ignored loudly for FreeMove, Disc, FreeRotate
+                var rayMods = (Application.platform == RuntimePlatform.OSXEditor ? EventModifiers.Command : EventModifiers.Control) | EventModifiers.Shift;
+                Debug.unityLogger.logHandler = capture;
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do");
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.Disc.Do");
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeRotate.Do");
+                GUIUtility.hotControl = 32010;
+                BeginStep(MakeMouse(EventType.MouseDrag, cMouse, new Vector2(5f, 5f), 0, rayMods), persp);
+                FreeMove.Do(32010, Vector3.zero, 1f, Vector3.zero, Handles.CircleHandleCap);
+                EndStep();
+                GUIUtility.hotControl = 32011;
+                BeginStep(MakeMouse(EventType.MouseDrag, cMouse, new Vector2(5f, 5f), 0, rayMods), persp);
+                Disc.Do(32011, Quaternion.identity, Vector3.zero, Vector3.forward, 1f, false, 0f);
+                EndStep();
+                GUIUtility.hotControl = 32012;
+                BeginStep(MakeMouse(EventType.MouseDrag, cMouse, new Vector2(5f, 5f), 0, rayMods), persp);
+                FreeRotate.Do(32012, Quaternion.identity, Vector3.zero, 1f);
+                EndStep();
+                GUIUtility.hotControl = 0;
+                Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeMove.Do"));
+                Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.Disc.Do"));
+                Assert.Contains(capture.Lines, l => l.Contains("UnityEditorInternal.FreeRotate.Do"));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeMove.Do");
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.Disc.Do");
+                Unbound.Runtime.Stubs.Forget("UnityEditorInternal.FreeRotate.Do");
+                GridSettings.size = prevGridSize;
+                Tools.pivotRotation = prevPivotRot;
+                Tools.current = prevTool;
+                GUIClip.Pop();
+                Object.DestroyImmediate(perspGo);
+                Object.DestroyImmediate(perspRt);
+            }
+        }
+
+        [Fact]
         public void UnmeasuredReleaseReportsStubsNotImplemented()
         {
             var prevHandler = Debug.unityLogger.logHandler;
@@ -566,16 +870,34 @@ namespace UnityEngine.Tests
                 "UnityEditor.Handles.GetFadedAxisColor",
                 "UnityEditor.Handles.GetCameraViewLerpForWorldAxis",
                 "UnityEditor.Handles.GetCameraViewFrom",
+                "UnityEditor.Handles.DrawTwoShadedWireDisc",
+                "UnityEditor.Handles.realHandleColor",
+                "UnityEditor.Handles.handleLength",
+                "UnityEditor.Handles.proportionalScale",
+                "UnityEditor.Handles.cubeMesh",
+                "UnityEditor.Handles.coneMesh",
+                "UnityEditor.Handles.cylinderMesh",
+                "UnityEditor.Handles.sphereMesh",
+                "UnityEditor.Handles.quadMesh",
+                "UnityEditor.SceneViewMotion.ctor",
+                "UnityEditor.SceneViewMotion.viewportsUnderMouse",
                 "UnityEditor.HandleUtility.CalcParamOnConstraint",
                 "UnityEditor.HandleUtility.CalcPositionOnConstraint",
                 "UnityEditor.HandleUtility.DistanceToRectangleInternalWorldSpace",
+                "UnityEditorInternal.Slider1D.ctor",
                 "UnityEditorInternal.Slider1D.Do",
+                "UnityEditorInternal.Slider2D.ctor",
                 "UnityEditorInternal.Slider2D.Do",
+                "UnityEditorInternal.FreeMove.ctor",
                 "UnityEditorInternal.FreeMove.Do",
+                "UnityEditorInternal.Disc.ctor",
                 "UnityEditorInternal.Disc.Do",
+                "UnityEditorInternal.FreeRotate.ctor",
                 "UnityEditorInternal.FreeRotate.Do",
+                "UnityEditorInternal.SliderScale.ctor",
                 "UnityEditorInternal.SliderScale.DoAxis",
                 "UnityEditorInternal.SliderScale.DoCenter",
+                "UnityEditorInternal.Button.ctor",
                 "UnityEditorInternal.Button.Do",
             };
             foreach (var k in keys) Unbound.Runtime.Stubs.Forget(k);
@@ -602,16 +924,34 @@ namespace UnityEngine.Tests
                 _ = Handles.GetFadedAxisColor(Color.white, 0f, 0);
                 _ = Handles.GetCameraViewLerpForWorldAxis(Vector3.forward, Vector3.right);
                 _ = Handles.GetCameraViewFrom(Vector3.zero, Matrix4x4.identity);
+                Handles.DrawTwoShadedWireDisc(Vector3.zero, Vector3.up, 1f);
+                _ = Handles.realHandleColor;
+                _ = Handles.handleLength;
+                _ = Handles.proportionalScale;
+                _ = Handles.cubeMesh;
+                _ = Handles.coneMesh;
+                _ = Handles.cylinderMesh;
+                _ = Handles.sphereMesh;
+                _ = Handles.quadMesh;
+                var svm = new SceneViewMotion();
+                _ = svm.viewportsUnderMouse;
                 _ = HandleUtility.CalcParamOnConstraint(null, Vector2.zero, Vector3.zero, Vector3.right, out _);
                 _ = HandleUtility.CalcPositionOnConstraint(null, Vector2.zero, Vector3.zero, Vector3.right, out _);
                 _ = HandleUtility.DistanceToRectangleInternalWorldSpace(Vector3.zero, Quaternion.identity, Vector2.one);
+                _ = new Slider1D();
                 _ = Slider1D.Do(1, Vector3.zero, Vector3.right, 1f, null, 0f);
+                _ = new Slider2D();
                 _ = Slider2D.Do(1, Vector3.zero, Vector3.forward, Vector3.right, Vector3.up, 1f, null, 0f, false);
+                _ = new FreeMove();
                 _ = FreeMove.Do(1, Vector3.zero, 1f, Vector3.zero, null);
+                _ = new Disc();
                 _ = Disc.Do(1, Quaternion.identity, Vector3.zero, Vector3.forward, 1f, false, 0f);
+                _ = new FreeRotate();
                 _ = FreeRotate.Do(1, Quaternion.identity, Vector3.zero, 1f);
+                _ = new SliderScale();
                 _ = SliderScale.DoAxis(1, 1f, Vector3.zero, Vector3.right, Quaternion.identity, 1f, 0f);
                 _ = SliderScale.DoCenter(1, 1f, Vector3.zero, Quaternion.identity, 1f, null, 0f);
+                _ = new Button();
                 _ = Button.Do(1, Vector3.zero, Quaternion.identity, 1f, 1f, null);
 
                 foreach (var k in keys)
