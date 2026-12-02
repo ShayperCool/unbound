@@ -1691,14 +1691,133 @@ UA3_API void ua3_articulation_destroy( uint32_t id, uint64_t handle )
 	}
 }
 
-UA3_API void ua3_articulation_link_mass( uint64_t handle, float mass )
+static PxArticulationLink* articulation_link_of( uint64_t handle )
 {
 	auto* actor = body_of( handle );
-	auto* link = actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
-	if ( link != nullptr )
+	return actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
+}
+
+static bool articulation_link_has_mass_shape( PxArticulationLink* link )
+{
+	const PxU32 total = link->getNbShapes();
+	PxShape* buf[8];
+	for ( PxU32 offset = 0; offset < total; )
 	{
-		PxRigidBodyExt::setMassAndUpdateInertia( *link, mass );
+		const PxU32 n = link->getShapes( buf, 8, offset );
+		if ( n == 0 ) break;
+		for ( PxU32 i = 0; i < n; ++i )
+		{
+			if ( !( buf[i]->getFlags() & PxShapeFlag::eTRIGGER_SHAPE ) &&
+				 buf[i]->getGeometryType() != PxGeometryType::eTRIANGLEMESH )
+				return true;
+		}
+		offset += n;
 	}
+	return false;
+}
+
+UA3_API void ua3_articulation_set_mass( uint64_t handle, float mass )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link != nullptr ) link->setMass( mass );
+}
+
+UA3_API void ua3_articulation_recompute_mass( uint64_t handle, float mass, int explicitCom, int explicitTensor,
+	ua3_vec3 centerOfMass, ua3_vec3 inertiaTensor, ua3_quat inertiaRotation )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return;
+	link->setMass( mass );
+	if ( explicitCom != 0 && explicitTensor != 0 )
+	{
+		link->setCMassLocalPose( PxTransform( centerOfMass, inertiaRotation ) );
+		link->setMassSpaceInertiaTensor( inertiaTensor );
+		return;
+	}
+	if ( articulation_link_has_mass_shape( link ) )
+	{
+		const PxVec3 com = centerOfMass;
+		PxRigidBodyExt::setMassAndUpdateInertia( *link, mass, explicitCom != 0 ? &com : nullptr, false );
+		if ( explicitTensor != 0 )
+		{
+			PxTransform cmass = link->getCMassLocalPose();
+			cmass.q = inertiaRotation;
+			link->setCMassLocalPose( cmass );
+			link->setMassSpaceInertiaTensor( inertiaTensor );
+		}
+		return;
+	}
+	PxTransform cmass = link->getCMassLocalPose();
+	cmass.p = explicitCom != 0 ? PxVec3( centerOfMass ) : PxVec3( 0.0f );
+	if ( explicitTensor != 0 )
+	{
+		cmass.q = inertiaRotation;
+		link->setMassSpaceInertiaTensor( inertiaTensor );
+	}
+	else
+	{
+		cmass.q = PxQuat( PxIdentity );
+		link->setMassSpaceInertiaTensor( PxVec3( 1.0f, 1.0f, 1.0f ) );
+	}
+	link->setCMassLocalPose( cmass );
+}
+
+UA3_API void ua3_articulation_set_center_of_mass( uint64_t handle, ua3_vec3 centerOfMass )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return;
+	PxTransform cmass = link->getCMassLocalPose();
+	cmass.p = centerOfMass;
+	link->setCMassLocalPose( cmass );
+}
+
+UA3_API void ua3_articulation_set_inertia_tensor( uint64_t handle, ua3_vec3 inertiaTensor )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link != nullptr ) link->setMassSpaceInertiaTensor( inertiaTensor );
+}
+
+UA3_API void ua3_articulation_set_inertia_rotation( uint64_t handle, ua3_quat inertiaRotation )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return;
+	PxTransform cmass = link->getCMassLocalPose();
+	cmass.q = inertiaRotation;
+	link->setCMassLocalPose( cmass );
+}
+
+UA3_API int ua3_articulation_get_mass_properties( uint64_t handle, ua3_vec3* centerOfMass,
+	ua3_vec3* worldCenterOfMass, ua3_vec3* inertiaTensor, ua3_quat* inertiaRotation )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return 0;
+	const PxTransform cmass = link->getCMassLocalPose();
+	if ( centerOfMass != nullptr ) *centerOfMass = ua3_vec3( cmass.p );
+	if ( worldCenterOfMass != nullptr ) *worldCenterOfMass = ua3_vec3( link->getGlobalPose().transform( cmass.p ) );
+	if ( inertiaTensor != nullptr ) *inertiaTensor = ua3_vec3( link->getMassSpaceInertiaTensor() );
+	if ( inertiaRotation != nullptr )
+	{
+		inertiaRotation->x = cmass.q.x;
+		inertiaRotation->y = cmass.q.y;
+		inertiaRotation->z = cmass.q.z;
+		inertiaRotation->w = cmass.q.w;
+	}
+	return 1;
+}
+
+UA3_API int ua3_articulation_get_world_inertia_matrix( uint64_t handle, float* outMat3x3 )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr || outMat3x3 == nullptr ) return 0;
+	const PxTransform cmass = link->getCMassLocalPose();
+	const PxMat33 rot( link->getGlobalPose().q * cmass.q );
+	const PxVec3 diag = link->getMassSpaceInertiaTensor();
+	const PxMat33 scaled( rot.column0 * diag.x, rot.column1 * diag.y, rot.column2 * diag.z );
+	const PxMat33 world = scaled * rot.getTranspose();
+	outMat3x3[0] = world.column0.x; outMat3x3[1] = world.column0.y; outMat3x3[2] = world.column0.z;
+	outMat3x3[3] = world.column1.x; outMat3x3[4] = world.column1.y; outMat3x3[5] = world.column1.z;
+	outMat3x3[6] = world.column2.x; outMat3x3[7] = world.column2.y; outMat3x3[8] = world.column2.z;
+	return 1;
 }
 
 UA3_API void ua3_articulation_link_settings( uint64_t handle, float linearDamping, float angularDamping,
@@ -1820,12 +1939,6 @@ UA3_API void ua3_articulation_set_joint_dofs( uint64_t handle, uint32_t cacheFla
 		for ( uint32_t i = 0; i < linkCount; ++i ) channel[offset + i] = values[i];
 		tree.applyCache( *cache, flags, true );
 	}
-}
-
-static PxArticulationLink* articulation_link_of( uint64_t handle )
-{
-	auto* actor = body_of( handle );
-	return actor != nullptr ? actor->is<PxArticulationLink>() : nullptr;
 }
 
 UA3_API ua3_vec3 ua3_articulation_get_linear_velocity( uint64_t handle )

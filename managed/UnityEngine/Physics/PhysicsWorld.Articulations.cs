@@ -327,18 +327,15 @@ namespace Unbound.Runtime
             if (!s_Space.ArticulationMassDirty) return;
             s_Space.ArticulationMassDirty = false;
             foreach (var body in s_Space.Articulations)
-            {
-                if (!body.m_MassDirty || body.m_Link == 0) continue;
-                body.m_MassDirty = false;
-                B3.ua3_articulation_link_mass(body.m_Link, body.mass);
-            }
+                body.FlushMassIfDirty();
         }
 
         internal static void FlushArticulation(ArticulationBody body)
         {
             CompleteQueryJobs();
             if (s_Stepping) return;
-            if (s_Locals.Count > 0 && (s_MigrationPending || body.m_Space == null ||
+            if (body.m_Space == null) return;
+            if (s_Locals.Count > 0 && (s_MigrationPending ||
                 !ReferenceEquals(SpaceOf(body.m_GameObject), body.m_Space) ||
                 body.m_Space.StructureDirty || body.m_Space.ArticulationsDirty))
                 Migrate();
@@ -353,11 +350,7 @@ namespace Unbound.Runtime
                 FlushSpace(space);
             }
             if (body.m_Link == 0) return;
-            if (body.m_MassDirty)
-            {
-                body.m_MassDirty = false;
-                B3.ua3_articulation_link_mass(body.m_Link, body.mass);
-            }
+            body.FlushMassIfDirty();
             if (body.m_Tree is { SettingsDirty: true } tree)
             {
                 tree.SettingsDirty = false;
