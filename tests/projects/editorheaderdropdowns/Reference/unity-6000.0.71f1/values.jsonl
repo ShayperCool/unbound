@@ -50,6 +50,7 @@
 {"k":"popup.initNoFocus.wantsMouseMove","v":true}
 {"k":"popup.initNoFocus.stoleFocus","v":false}
 {"k":"popup.initNoFocus.size","v":[124,64]}
+{"k":"popup.initZeroSize.size","v":[10,10]}
 {"k":"gui.scrollViewStates.defaultNotNull","v":true}
 {"k":"gui.scrollViewStates.defaultCount","v":0}
 {"k":"gui.scrollViewStates.setterWorks","v":true}
@@ -75,6 +76,8 @@
 {"k":"editor.drawHeader.finHierInCb","v":true}
 {"k":"editor.drawHeader.finLabelWInCb","v":120}
 {"k":"editor.drawHeader.finFieldWInCb","v":50}
+{"k":"editor.drawHeader.finPostStyleName","v":"IN BigTitle Post"}
+{"k":"editor.drawHeader.finPostPadding","v":[0,4,5,8]}
 {"k":"editor.mismatch.null","v":"ok"}
 {"k":"editor.mismatch.memory","v":"ok"}
 {"k":"editor.mismatch.playerSettingsDrawsBox","v":false}

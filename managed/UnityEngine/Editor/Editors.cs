@@ -303,7 +303,10 @@ namespace UnityEditor
 
         static GUIContent HeaderOpenContent => s_HeaderOpenContent ??= EditorGUIUtility.TrTextContent("Open");
         static GUIStyle HeaderCenterStyle => s_HeaderCenterStyle ??= new GUIStyle { alignment = TextAnchor.MiddleCenter };
-        static GUIStyle PostLargeHeaderBackground => GUI.skin.FindStyle("IN BigTitle Post") ?? GUIStyle.none;
+        static GUIStyle PostLargeHeaderBackground =>
+            Unbound.Runtime.EditorGuiSkins.Current.FindStyle("IN BigTitle Post")
+            ?? GUI.skin.FindStyle("IN BigTitle Post")
+            ?? GUIStyle.none;
 
         [Unbound.ImplementedIn(Compat.EditorHeaderDropdownsFamily)]
         public void DrawHeader()

@@ -155,6 +155,12 @@ namespace UnityEngine.Tests
             darkPopupField?.SetValue(null, stubStyle);
             lightPopupField?.SetValue(null, stubStyle);
             EditorStyles.SetHelpBoxForTests(stubStyle);
+            var editorSkin = EditorGuiSkins.Current;
+            var prevEditorCustomStyles = editorSkin.customStyles;
+            editorSkin.customStyles = new[]
+            {
+                new GUIStyle { name = "IN BigTitle Post", padding = new RectOffset(0, 4, 5, 8) },
+            };
 
             var targetA = ScriptableObject.CreateInstance<TestTarget>();
             targetA.name = "TargetA";
@@ -181,6 +187,7 @@ namespace UnityEngine.Tests
                 float finLabelW = -1f;
                 float finFieldW = -1f;
                 bool finWide = false;
+                GUIStyle finPostStyle = null;
                 Action<Editor> finCb = e =>
                 {
                     finCalls++;
@@ -188,6 +195,7 @@ namespace UnityEngine.Tests
                     finLabelW = EditorGUIUtility.labelWidth;
                     finFieldW = EditorGUIUtility.fieldWidth;
                     finWide = EditorGUIUtility.wideMode;
+                    finPostStyle = GUILayoutUtility.topLevel.style;
                 };
                 Editor.finishedDefaultHeaderGUI += finCb;
 
@@ -288,6 +296,10 @@ namespace UnityEngine.Tests
                 Assert.True(finHier);
                 Assert.NotEqual(99f, finLabelW);
                 Assert.NotEqual(55f, finFieldW);
+                Assert.NotNull(finPostStyle);
+                Assert.Equal("IN BigTitle Post", finPostStyle.name);
+                Assert.Equal(5, finPostStyle.padding.top);
+                Assert.Equal(8, finPostStyle.padding.bottom);
                 Assert.True(editor.HeaderCalls >= 2);
                 Assert.True(editor.ControlsCalls >= 2);
                 Assert.True(editor.IconCalls >= 2);
@@ -301,6 +313,7 @@ namespace UnityEngine.Tests
                 EditorGUIUtility.hierarchyMode = prevHierMode;
                 EditorGUIUtility.labelWidth = prevLabelW;
                 EditorGUIUtility.fieldWidth = prevFieldW;
+                editorSkin.customStyles = prevEditorCustomStyles;
                 EditorStyles.SetHelpBoxForTests(null);
                 darkPopupField?.SetValue(null, prevDarkPopup);
                 lightPopupField?.SetValue(null, prevLightPopup);
@@ -417,6 +430,19 @@ namespace UnityEngine.Tests
                 Assert.NotNull(c4.editorWindow);
                 Assert.Equal(new Vector2(128, 64), c4.editorWindow.position.size);
                 c4.editorWindow.Close();
+
+                // Zero-sized PopupWindowContent keeps Unity's k_DefaultWindowSize (10, 10)
+                var zeroContent = new TestPopupContent { Size = Vector2.zero };
+                var zeroWin = ScriptableObject.CreateInstance<UnityEditor.PopupWindow>();
+                try
+                {
+                    zeroWin.Init(new Rect(280, 120, 30, 18), zeroContent, new[] { PopupLocation.Below }, ShowMode.PopupMenu, false);
+                    Assert.Equal(new Vector2(10f, 10f), zeroWin.position.size);
+                }
+                finally
+                {
+                    if (zeroWin != null) zeroWin.Close();
+                }
 
                 Assert.DoesNotContain(logs.Messages, m => m.Contains("NotImplemented"));
             }

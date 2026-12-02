@@ -527,6 +527,9 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         float finLabelWInCb = -1f;
         float finFieldWInCb = -1f;
         Editor finEditorInCb = null;
+        string finPostStyleName = null;
+        int[] finPostPadding = null;
+        var topLevelProp = typeof(GUILayoutUtility).GetProperty("topLevel", StaticAny);
         Action<Editor> finHandler = ed =>
         {
             finCalls++;
@@ -534,6 +537,14 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
             finHierInCb = EditorGUIUtility.hierarchyMode;
             finLabelWInCb = EditorGUIUtility.labelWidth;
             finFieldWInCb = EditorGUIUtility.fieldWidth;
+            var grp = topLevelProp?.GetValue(null);
+            var st = grp?.GetType().GetProperty("style", InstanceAny)?.GetValue(grp) as GUIStyle
+                ?? grp?.GetType().GetField("m_Style", InstanceAny)?.GetValue(grp) as GUIStyle;
+            if (st != null)
+            {
+                finPostStyleName = st.name;
+                finPostPadding = new[] { st.padding.left, st.padding.right, st.padding.top, st.padding.bottom };
+            }
         };
         Editor.finishedDefaultHeaderGUI += finHandler;
 
@@ -695,6 +706,8 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         Put("editor.drawHeader.finHierInCb", finHierInCb);
         Put("editor.drawHeader.finLabelWInCb", finLabelWInCb);
         Put("editor.drawHeader.finFieldWInCb", finFieldWInCb);
+        Put("editor.drawHeader.finPostStyleName", finPostStyleName);
+        Put("editor.drawHeader.finPostPadding", finPostPadding);
         Put("editor.mismatch.null", mismatchNull);
         Put("editor.mismatch.memory", mismatchMem);
         Put("editor.mismatch.playerSettingsDrawsBox", psMismatchRect.height > 0f);
@@ -916,6 +929,12 @@ public sealed class EditorHeaderDropdownsProbe : MonoBehaviour
         Put("popup.initNoFocus.stoleFocus", ReferenceEquals(EditorWindow.focusedWindow, pWin));
         Put("popup.initNoFocus.size", new object[] { pWin.position.width, pWin.position.height });
         pWin.Close();
+
+        var cZero = new HeaderProbePopupContent { WantedSize = Vector2.zero };
+        var pZero = ScriptableObject.CreateInstance<UnityEditor.PopupWindow>();
+        s_PopupInit.Invoke(pZero, new object[] { new Rect(200, 120, 40, 20), cZero, locBelow, showModePopup, false });
+        Put("popup.initZeroSize.size", new object[] { pZero.position.width, pZero.position.height });
+        pZero.Close();
         baseWin.Close();
     }
 
