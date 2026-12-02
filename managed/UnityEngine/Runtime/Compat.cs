@@ -1746,6 +1746,22 @@ namespace Unbound.Runtime
         internal const string EditorTerrainToolsStaticFamily = "6000.0";
         internal static bool EditorTerrainToolsStaticMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Non-visual <c>SceneView</c> (camera/lifecycle, filtering, outline color,
+        /// <c>onValidateCameraMode</c>/<c>IsCameraDrawModeEnabled</c>, <c>FixNegativeSize</c>,
+        /// <c>LookAt</c>/<c>LookAtDirect</c>/<c>Frame</c>/<c>MoveToView</c>/<c>AlignViewToObject</c>/
+        /// <c>AddCursorRect</c>), <c>PlayModeView.RepaintAll</c>, <c>EditorWindow</c> helpers
+        /// (<c>GetWindowDontShow</c>, <c>baseRootVisualElement</c>, <c>RepaintImmediately</c>,
+        /// <c>OnResized</c>, <c>OnBackingScaleFactorChanged</c>, <c>DisableViewDataPersistence</c>,
+        /// <c>ShowTooltip</c>, <c>ShowWithMode</c>, <c>ShowPopupWithMode</c>),
+        /// <c>InspectorWindow</c>/<c>ActiveEditorTracker</c> lock and refresh helpers,
+        /// <c>GUIStyle.SetMouseTooltip</c>, <c>GUIUtility.s_EditorScreenPointOffset</c>, and
+        /// <c>EditorGUI</c>/<c>EditorGUILayout</c> <c>IconButton</c>/
+        /// <c>DelayedFloatField(SerializedProperty, ...)</c> helpers measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/sceneviewhelpers</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string SceneViewHelpersFamily = "6000.0";
+        internal static bool SceneViewHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

@@ -6,6 +6,18 @@ using UnityEngine.UIElements;
 
 namespace UnityEditor
 {
+    internal enum ShowMode
+    {
+        NormalWindow = 0,
+        PopupMenu = 1,
+        Utility = 2,
+        NoShadow = 3,
+        MainWindow = 4,
+        AuxWindow = 5,
+        Tooltip = 6,
+        ModalUtility = 7,
+    }
+
     /// <summary>
     /// Editor windows without an Editor: windows opened by editor code (setup wizards, EULA prompts)
     /// exist as objects with their lifecycle (OnEnable, OnFocus, OnDestroy on Close) and state, but
@@ -31,6 +43,7 @@ namespace UnityEditor
         internal GUIContent m_TitleContent = new GUIContent();
         bool m_Shown;
         bool m_ShownAsFocusedInspector;
+        bool m_DisableViewDataPersistence;
         VisualElement m_UIRootElement;
         Panel m_Panel;
         [SerializeField] [HideInInspector] internal DataModeController m_SerializedDataModeController;
@@ -231,6 +244,20 @@ namespace UnityEditor
         /// editor style sheets Unity adds are not added yet.</summary>
         public VisualElement rootVisualElement => m_UIRootElement ??= CreateRoot();
 
+        internal VisualElement baseRootVisualElement
+        {
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            get
+            {
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.EditorWindow.baseRootVisualElement");
+                    return default;
+                }
+                return rootVisualElement;
+            }
+        }
+
         static VisualElement CreateRoot()
         {
             const string rootName = VisualElement.k_RootVisualContainerName;
@@ -290,10 +317,35 @@ namespace UnityEditor
 
         public static bool HasOpenInstances<T>() where T : EditorWindow
         {
+            if (Compat.SceneViewHelpersMeasured)
+            {
+                var found = Resources.FindObjectsOfTypeAll(typeof(T));
+                if (found != null && found.Length > 0) return true;
+            }
             s_Open.RemoveAll(w => w == null);
             foreach (var w in s_Open)
                 if (w is T) return true;
             return false;
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal static T GetWindowDontShow<T>() where T : EditorWindow
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.GetWindowDontShow");
+                return default;
+            }
+            var found = Resources.FindObjectsOfTypeAll(typeof(T));
+            if (found != null)
+            {
+                for (int i = 0; i < found.Length; i++)
+                {
+                    if (found[i] is T existing && existing != null)
+                        return existing;
+                }
+            }
+            return (T)Create(typeof(T), null);
         }
 
         public static void FocusWindowIfItsOpen(Type t)
@@ -428,6 +480,70 @@ namespace UnityEditor
             Open();
         }
 
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal void ShowWithMode(ShowMode mode)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.ShowWithMode");
+                return;
+            }
+            Open(focus: false);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal void ShowPopupWithMode(ShowMode mode, bool giveFocus)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.ShowPopupWithMode");
+                return;
+            }
+            Open(focus: false);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal void ShowTooltip()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.ShowTooltip");
+                return;
+            }
+            Open(focus: false);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal void DisableViewDataPersistence()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.DisableViewDataPersistence");
+                return;
+            }
+            m_DisableViewDataPersistence = true;
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal virtual void OnResized()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.OnResized");
+                return;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        protected virtual void OnBackingScaleFactorChanged()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.OnBackingScaleFactorChanged");
+                return;
+            }
+        }
+
         /// <summary>Focuses the window; a focused window gets no OnFocus again (measured:
         /// tests/projects/editorwindowgui window.laterFrame).</summary>
         public void Focus()
@@ -471,6 +587,16 @@ namespace UnityEditor
 
         [Unbound.EditorFaithful("windows are never drawn, as in the batch-mode Editor (reported when one opens)")]
         public void Repaint() { }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal void RepaintImmediately()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorWindow.RepaintImmediately");
+                return;
+            }
+        }
 
         public bool SendEvent(Event e)
         {

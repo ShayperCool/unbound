@@ -302,6 +302,46 @@ namespace UnityEditor
         // EditorWindow.Repaint has no drawing work while this host runs a game.
         internal static void RepaintAllInspectors() { }
 
+        public bool isLocked
+        {
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            get
+            {
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.InspectorWindow.isLocked");
+                    return default;
+                }
+                CreateTracker();
+                return m_Tracker != null && m_Tracker.isLocked;
+            }
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            set
+            {
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.InspectorWindow.isLocked");
+                    return;
+                }
+                CreateTracker();
+                if (m_Tracker != null)
+                    m_Tracker.isLocked = value;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal static void RefreshInspectors()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.RefreshInspectors");
+                return;
+            }
+            PruneDestroyedInspectors();
+            for (int i = 0; i < m_AllInspectors.Count; i++)
+                m_AllInspectors[i]?.m_Tracker?.ForceRebuild();
+        }
+
         [global::Unbound.Stub] public override void AddItemsToMenu(GenericMenu menu) { Stubs.NotImplemented("UnityEditor.InspectorWindow.AddItemsToMenu"); }
     }
     [UIFramework(UIFrameworkUsage.IMGUI)]

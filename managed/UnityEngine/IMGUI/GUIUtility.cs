@@ -559,7 +559,36 @@ namespace UnityEngine
 
         internal static float RoundToPixelGrid(float v, float scale) => Mathf.Floor(v * scale + 0.48f) / scale;
 
-        public static Vector2 GUIToScreenPoint(Vector2 guiPoint) => GUIClip.GUIToScreen(guiPoint);
+        static Vector2 s_EditorScreenPointOffsetValue;
+
+        internal static Vector2 s_EditorScreenPointOffset
+        {
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            get
+            {
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.GUIUtility.s_EditorScreenPointOffset");
+                    return default;
+                }
+                return s_EditorScreenPointOffsetValue;
+            }
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            set
+            {
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEngine.GUIUtility.s_EditorScreenPointOffset");
+                    return;
+                }
+                s_EditorScreenPointOffsetValue = value;
+            }
+        }
+
+        internal static void ResetEditorScreenPointOffset() => s_EditorScreenPointOffsetValue = Vector2.zero;
+
+        public static Vector2 GUIToScreenPoint(Vector2 guiPoint) =>
+            GUIClip.GUIToScreen(guiPoint) + (Compat.SceneViewHelpersMeasured ? s_EditorScreenPointOffsetValue : Vector2.zero);
 
         public static Rect GUIToScreenRect(Rect guiRect)
         {
@@ -568,7 +597,8 @@ namespace UnityEngine
             return Rect.MinMaxRect(Math.Min(a.x, b.x), Math.Min(a.y, b.y), Math.Max(a.x, b.x), Math.Max(a.y, b.y));
         }
 
-        public static Vector2 ScreenToGUIPoint(Vector2 screenPoint) => GUIClip.ScreenToGUI(screenPoint);
+        public static Vector2 ScreenToGUIPoint(Vector2 screenPoint) =>
+            GUIClip.ScreenToGUI(screenPoint - (Compat.SceneViewHelpersMeasured ? s_EditorScreenPointOffsetValue : Vector2.zero));
 
         public static Rect ScreenToGUIRect(Rect screenRect)
         {

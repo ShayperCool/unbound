@@ -690,7 +690,8 @@ namespace UnityEditor
             remove => s_EditorTrackerRebuilt -= value;
         }
 
-        internal bool IsLockedNoStub => m_FocusedTargets != null && m_IsLocked;
+        internal bool IsLockedNoStub => m_IsLocked && (m_FocusedTargets != null || Compat.SceneViewHelpersMeasured);
+        Object[] m_LockedTargets;
 
         public ActiveEditorTracker()
         {
@@ -768,14 +769,37 @@ namespace UnityEditor
             get
             {
                 if (m_FocusedTargets != null) return m_IsLocked;
-                Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.isLocked");
-                return false;
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.isLocked");
+                    return false;
+                }
+                return m_IsLocked;
             }
             set
             {
                 if (m_FocusedTargets == null)
                 {
-                    Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.isLocked");
+                    if (!Compat.SceneViewHelpersMeasured)
+                    {
+                        Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.isLocked");
+                        return;
+                    }
+                    if (m_IsLocked == value) return;
+                    if (value)
+                    {
+                        var selected = Selection.objects;
+                        if (selected == null || selected.Length == 0)
+                            return;
+                        m_LockedTargets = (Object[])selected.Clone();
+                        m_IsLocked = true;
+                    }
+                    else
+                    {
+                        m_IsLocked = false;
+                        m_LockedTargets = null;
+                        m_IsDirty = true;
+                    }
                     return;
                 }
                 if (m_IsLocked == value) return;
@@ -922,6 +946,7 @@ namespace UnityEditor
             m_IsDirty = false;
             m_IsLocked = false;
             m_FocusedTargets = null;
+            m_LockedTargets = null;
             m_InspectorMode = InspectorMode.Normal;
             m_DataMode = DataMode.Disabled;
         }
@@ -950,13 +975,25 @@ namespace UnityEditor
 
         internal void GetObjectsLockedByThisTracker(List<Object> lockedObjects)
         {
-            if (m_FocusedTargets == null || lockedObjects == null)
+            if (lockedObjects == null)
+            {
+                Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.GetObjectsLockedByThisTracker");
+                return;
+            }
+            if (m_FocusedTargets != null)
+            {
+                lockedObjects.Clear();
+                lockedObjects.AddRange(m_FocusedTargets);
+                return;
+            }
+            if (!Compat.SceneViewHelpersMeasured)
             {
                 Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.GetObjectsLockedByThisTracker");
                 return;
             }
             lockedObjects.Clear();
-            lockedObjects.AddRange(m_FocusedTargets);
+            if (m_IsLocked && m_LockedTargets != null)
+                lockedObjects.AddRange(m_LockedTargets);
         }
 
         [Unbound.EditorFaithful("batch mode has no active inspector editors (tests/projects/editorui and propertyeditoropen)")]

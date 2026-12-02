@@ -157,6 +157,12 @@ namespace UnityEngine
 
         protected static string mouseTooltip => s_MouseTooltip;
 
+        internal static void SetMouseTooltipInternal(string tooltip)
+        {
+            s_MouseTooltip = tooltip;
+            s_Tooltip = tooltip;
+        }
+
         internal static void ResetState()
         {
             s_Color = Color.white;

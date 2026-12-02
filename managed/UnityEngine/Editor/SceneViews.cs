@@ -12,6 +12,9 @@ namespace UnityEditor
     {
         [global::Unbound.Stub]
         public virtual void OnEnable() => Stubs.NotImplemented("UnityEditor.SearchableEditorWindow.OnEnable");
+
+        [global::Unbound.Stub]
+        public virtual void OnDisable() => Stubs.NotImplemented("UnityEditor.SearchableEditorWindow.OnDisable");
     }
 
     /// <summary>
@@ -95,12 +98,15 @@ namespace UnityEditor
         [SerializeField] CameraMode m_CameraMode;
         [SerializeField] SceneViewState m_SceneViewState;
         VisualElement m_CameraViewVisualElement;
+        [NonSerialized] Camera m_Camera;
+        [NonSerialized] bool m_IsUsingSceneFiltering;
 
         Action<CameraMode> m_OnCameraModeChanged;
         Action<bool> m_GridVisibilityChanged;
         Action<bool> m_SceneLightingChanged;
         Action<bool> m_DrawGizmosChanged;
         Action<bool> m_ModeChanged2D;
+        Func<CameraMode, bool> m_OnValidateCameraMode;
 
         public SceneView()
         {
@@ -149,7 +155,141 @@ namespace UnityEditor
             }
         }
 
-        internal static void ClearDomainState() => s_UserDefinedModes.Clear();
+        internal static void ClearDomainState()
+        {
+            s_UserDefinedModes.Clear();
+            PruneSceneViews();
+        }
+
+        static void PruneSceneViews()
+        {
+            for (int i = s_SceneViews.Count - 1; i >= 0; i--)
+            {
+                if (s_SceneViews[i] is not SceneView sv || sv == null)
+                    s_SceneViews.RemoveAt(i);
+            }
+            if (lastActiveSceneView == null)
+                lastActiveSceneView = s_SceneViews.Count > 0 ? (SceneView)s_SceneViews[0] : null;
+        }
+
+        void CreateCamera()
+        {
+            if (m_Camera != null) return;
+            var go = new GameObject("SceneCamera");
+            go.hideFlags = HideFlags.HideAndDontSave;
+            var cam = go.AddComponent<Camera>();
+            cam.enabled = false;
+            cam.cameraType = CameraType.SceneView;
+            cam.hideFlags = HideFlags.HideAndDontSave;
+            cam.fieldOfView = kDefaultPerspectiveFov;
+            cam.nearClipPlane = 0.3f;
+            cam.farClipPlane = 1000f;
+            cam.cullingMask = -1;
+            m_Camera = cam;
+        }
+
+        void DestroyCamera()
+        {
+            if (m_Camera == null) return;
+            var camGo = m_Camera.gameObject;
+            m_Camera = null;
+            if (camGo != null)
+                DestroyImmediate(camGo, true);
+        }
+
+        void UnregisterSceneView()
+        {
+            s_SceneViews.Remove(this);
+            PruneSceneViews();
+            if (ReferenceEquals(lastActiveSceneView, this))
+                lastActiveSceneView = s_SceneViews.Count > 0 ? (SceneView)s_SceneViews[0] : null;
+        }
+
+        public Camera camera
+        {
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            get
+            {
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.camera");
+                    return default;
+                }
+                return m_Camera;
+            }
+        }
+
+        public static Color selectedOutlineColor
+        {
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            get
+            {
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.selectedOutlineColor");
+                    return default;
+                }
+                return new Color(1f, 0.4f, 0f, 0f);
+            }
+        }
+
+        public bool isUsingSceneFiltering
+        {
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            get
+            {
+                if (!Compat.SceneViewHelpersMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.SceneView.isUsingSceneFiltering");
+                    return default;
+                }
+                return m_IsUsingSceneFiltering;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal void SetSceneViewFiltering(bool enable)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.SetSceneViewFiltering");
+                return;
+            }
+            m_IsUsingSceneFiltering = enable;
+        }
+
+        public event Func<CameraMode, bool> onValidateCameraMode
+        {
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            add
+            {
+                if (!Compat.SceneViewHelpersMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.onValidateCameraMode"); return; }
+                m_OnValidateCameraMode += value;
+            }
+            [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+            remove
+            {
+                if (!Compat.SceneViewHelpersMeasured) { Stubs.NotImplemented("UnityEditor.SceneView.onValidateCameraMode"); return; }
+                m_OnValidateCameraMode -= value;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public bool IsCameraDrawModeEnabled(CameraMode mode)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.IsCameraDrawModeEnabled");
+                return default;
+            }
+            if (m_OnValidateCameraMode == null) return true;
+            foreach (Delegate del in m_OnValidateCameraMode.GetInvocationList())
+            {
+                if (del is Func<CameraMode, bool> validator && !validator(mode))
+                    return false;
+            }
+            return true;
+        }
 
         internal static List<CameraMode> userDefinedModes
         {
@@ -470,10 +610,30 @@ namespace UnityEditor
             }
         }
 
+        float ComputeCameraDistance(bool logOrtho)
+        {
+            EnsureAnimFields();
+            float perspectiveFov = Compat.SceneViewHelpersMeasured && cameraSettings != null
+                ? cameraSettings.fieldOfView
+                : kDefaultPerspectiveFov;
+            float fov = m_Ortho.Fade(perspectiveFov, 0f);
+            float res;
+            if (fov > kOrthoThresholdAngle)
+            {
+                res = size / Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad);
+            }
+            else
+            {
+                if (logOrtho && !Compat.SceneViewHelpersMeasured)
+                    Stubs.Ignored("UnityEditor.SceneView.cameraDistance.orthographic", "SceneView has no active camera; using orthographic size * 2f");
+                res = size * 2f;
+            }
+            return Mathf.Clamp(res, -k_MaxSceneViewSize, k_MaxSceneViewSize);
+        }
+
         /// <summary>
-        /// Distance from the scene camera to the pivot. Unbound creates no SceneView camera, so
-        /// perspective distance uses the default 60-degree FOV and orthographic distance reports a
-        /// loud notice while returning the active orthographic formula (<c>size * 2f</c>).
+        /// Distance from the scene camera to the pivot (measured: tests/projects/sceneviewhelpers
+        /// <c>sceneView.fixNeg.*</c> and <c>sceneView.align.*</c>).
         /// </summary>
         public float cameraDistance
         {
@@ -484,20 +644,228 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.cameraDistance");
                     return default;
                 }
-                EnsureAnimFields();
-                float fov = m_Ortho.Fade(kDefaultPerspectiveFov, 0f);
-                float res;
-                if (fov > kOrthoThresholdAngle)
-                {
-                    res = size / Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad);
-                }
-                else
-                {
-                    Stubs.Ignored("UnityEditor.SceneView.cameraDistance.orthographic", "SceneView has no active camera; using orthographic size * 2f");
-                    res = size * 2f;
-                }
-                return Mathf.Clamp(res, -k_MaxSceneViewSize, k_MaxSceneViewSize);
+                return ComputeCameraDistance(logOrtho: true);
             }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void FixNegativeSize()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.FixNegativeSize");
+                return;
+            }
+            EnsureAnimFields();
+            if (m_Size.value < 0f)
+            {
+                float dist = ComputeCameraDistance(logOrtho: false);
+                m_Position.value -= rotation * Vector3.forward * (2f * dist);
+                m_Size.value = -m_Size.value;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void LookAt(Vector3 point)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.LookAt");
+                return;
+            }
+            EnsureAnimFields();
+            LookAt(point, m_Rotation.target, m_Size.target, m_Ortho.target, false);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void LookAt(Vector3 point, Quaternion direction)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.LookAt");
+                return;
+            }
+            EnsureAnimFields();
+            LookAt(point, direction, m_Size.target, m_Ortho.target, false);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void LookAt(Vector3 point, Quaternion direction, float newSize)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.LookAt");
+                return;
+            }
+            EnsureAnimFields();
+            LookAt(point, direction, newSize, m_Ortho.target, false);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void LookAt(Vector3 point, Quaternion direction, float newSize, bool ortho)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.LookAt");
+                return;
+            }
+            LookAt(point, direction, newSize, ortho, false);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void LookAt(Vector3 point, Quaternion direction, float newSize, bool ortho, bool instant)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.LookAt");
+                return;
+            }
+            EnsureAnimFields();
+            newSize = ValidateSceneSize(newSize);
+            if (instant)
+            {
+                m_Position.value = point;
+                m_Rotation.value = direction;
+                m_Size.value = newSize;
+                m_Ortho.value = ortho;
+            }
+            else
+            {
+                m_Position.target = point;
+                m_Rotation.target = direction;
+                m_Size.target = newSize;
+                m_Ortho.target = ortho;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void LookAtDirect(Vector3 point, Quaternion direction)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.LookAtDirect");
+                return;
+            }
+            EnsureAnimFields();
+            LookAtDirect(point, direction, m_Size.value);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void LookAtDirect(Vector3 point, Quaternion direction, float newSize)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.LookAtDirect");
+                return;
+            }
+            EnsureAnimFields();
+            m_Position.value = point;
+            m_Rotation.value = direction;
+            m_Size.value = ValidateSceneSize(newSize);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public bool Frame(Bounds bounds, bool instant = true)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.Frame");
+                return default;
+            }
+            float newSize = bounds.extents.magnitude;
+            if (float.IsInfinity(newSize) || float.IsNaN(newSize))
+                return false;
+            if (newSize == 0f)
+                newSize = kDefaultViewSize;
+            EnsureAnimFields();
+            LookAt(bounds.center, m_Rotation.target, newSize, m_Ortho.target, instant);
+            return true;
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void MoveToView()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.MoveToView");
+                return;
+            }
+            var transforms = Selection.transforms;
+            if (transforms == null || transforms.Length == 0) return;
+
+            Vector3 anchor;
+            if (Tools.pivotMode == PivotMode.Center)
+            {
+                bool hasBounds = false;
+                Bounds combined = default;
+                for (int i = 0; i < transforms.Length; i++)
+                {
+                    var t = transforms[i];
+                    if (t == null) continue;
+                    if (!hasBounds)
+                    {
+                        combined = new Bounds(t.position, Vector3.zero);
+                        hasBounds = true;
+                    }
+                    else
+                    {
+                        combined.Encapsulate(t.position);
+                    }
+                }
+                if (!hasBounds) return;
+                anchor = combined.center;
+            }
+            else
+            {
+                var active = Selection.activeTransform ?? transforms[0];
+                if (active == null) return;
+                anchor = active.position;
+            }
+
+            Vector3 delta = pivot - anchor;
+            for (int i = 0; i < transforms.Length; i++)
+            {
+                if (transforms[i] != null)
+                    transforms[i].position += delta;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void MoveToView(Transform target)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.MoveToView");
+                return;
+            }
+            target.position = pivot;
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void AlignViewToObject(Transform t)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.AlignViewToObject");
+                return;
+            }
+            if (t == null) throw new NullReferenceException();
+            EnsureAnimFields();
+            Vector3 targetPivot = m_2DMode
+                ? t.position
+                : t.position + t.rotation * Vector3.forward * ComputeCameraDistance(logOrtho: false);
+            LookAt(targetPivot, t.rotation, m_Size.value, m_Ortho.value, instant: false);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal static void AddCursorRect(Rect rect, MouseCursor cursor)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.AddCursorRect");
+                return;
+            }
+            EditorGUIUtility.AddCursorRect(rect, cursor);
         }
 
         internal float targetSize
@@ -748,6 +1116,37 @@ namespace UnityEditor
             wantsMouseMove = true;
             wantsLessLayoutEvents = true;
             wantsMouseEnterLeaveWindow = true;
+            if (Compat.SceneViewHelpersMeasured)
+            {
+                CreateCamera();
+                if (!s_SceneViews.Contains(this))
+                    s_SceneViews.Add(this);
+                if (lastActiveSceneView == null)
+                    lastActiveSceneView = this;
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public override void OnDisable()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.OnDisable");
+                return;
+            }
+            UnregisterSceneView();
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public void OnDestroy()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.OnDestroy");
+                return;
+            }
+            UnregisterSceneView();
+            DestroyCamera();
         }
 
         public static Action<SceneView, SceneView> lastActiveSceneViewChanged;
@@ -761,7 +1160,33 @@ namespace UnityEditor
 
         public static SceneView currentDrawingSceneView => null;
 
-        public static Camera[] GetAllSceneCameras() => Array.Empty<Camera>();
+        public static Camera[] GetAllSceneCameras()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+                return Array.Empty<Camera>();
+            PruneSceneViews();
+            if (s_SceneViews.Count == 0)
+                return Array.Empty<Camera>();
+            var cams = new List<Camera>(s_SceneViews.Count);
+            for (int i = 0; i < s_SceneViews.Count; i++)
+            {
+                if (s_SceneViews[i] is SceneView sv && sv != null && sv.m_Camera != null)
+                    cams.Add(sv.m_Camera);
+            }
+            return cams.Count == 0 ? Array.Empty<Camera>() : cams.ToArray();
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal static Camera GetLastActiveSceneViewCamera()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.GetLastActiveSceneViewCamera");
+                return default;
+            }
+            PruneSceneViews();
+            return lastActiveSceneView != null ? lastActiveSceneView.camera : null;
+        }
 
         public static void RepaintAll() { }
 
@@ -817,6 +1242,16 @@ namespace UnityEditor
                 Stubs.Ignored("UnityEditor.PlayModeView.GetMainPlayModeViewTargetSize (open window)",
                     "open PlayModeView target size is unmeasured; returning default (640, 480)");
             return new Vector2(640f, 480f);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal static void RepaintAll()
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PlayModeView.RepaintAll");
+                return;
+            }
         }
     }
 
