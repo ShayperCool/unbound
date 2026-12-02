@@ -43,7 +43,27 @@ namespace Unbound.Box3D
         internal static partial void ua3_articulation_destroy(uint world, ulong handle);
 
         [LibraryImport(Library)]
-        internal static partial void ua3_articulation_link_mass(ulong handle, float mass);
+        internal static partial void ua3_articulation_set_mass(ulong handle, float mass);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_recompute_mass(ulong handle, float mass,
+            int explicitCom, int explicitTensor, Vector3 centerOfMass, Vector3 inertiaTensor, Quaternion inertiaRotation);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_set_center_of_mass(ulong handle, Vector3 centerOfMass);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_set_inertia_tensor(ulong handle, Vector3 inertiaTensor);
+
+        [LibraryImport(Library)]
+        internal static partial void ua3_articulation_set_inertia_rotation(ulong handle, Quaternion inertiaRotation);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_get_mass_properties(ulong handle, out Vector3 centerOfMass,
+            out Vector3 worldCenterOfMass, out Vector3 inertiaTensor, out Quaternion inertiaRotation);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_get_world_inertia_matrix(ulong handle, float* outMat3x3);
 
         [LibraryImport(Library)]
         internal static partial void ua3_articulation_link_settings(ulong handle, float linearDamping,

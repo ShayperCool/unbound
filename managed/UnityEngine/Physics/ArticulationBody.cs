@@ -84,7 +84,8 @@ namespace UnityEngine
                 float next = Mathf.Max(1e-7f, value);
                 if (next.Equals(m_Settings.Mass)) return;
                 m_Settings.Mass = next;
-                m_MassDirty = true;
+                m_MassScalarDirty = true;
+                if (m_ImplicitTensor) m_MassDirty = true;
                 if (m_Space is { } space) space.ArticulationMassDirty = true;
             }
         }
@@ -278,7 +279,9 @@ namespace UnityEngine
         {
             // A new link starts with the current definition. Pending updates were for its predecessor.
             m_Link = link;
-            m_MassDirty = link != 0;
+            m_InitialMassPending = link != 0;
+            m_MassDirty = false;
+            m_MassScalarDirty = false;
             m_JointFramesDirty = false;
             m_DrivesDirty = false;
             m_SimulationSettingsDirty = false;
@@ -343,7 +346,7 @@ namespace UnityEngine
         }
 
         internal string UnsupportedSettings =>
-            m_UnsupportedBodySettings ? "custom mass properties, layer overrides or collision detection" : null;
+            m_UnsupportedBodySettings ? "layer overrides or collision detection" : null;
 
         internal override void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -368,7 +371,8 @@ namespace UnityEngine
             StoreMotion(4, (ArticulationDofLock)body.Int("m_LinearY", (int)ArticulationDofLock.FreeMotion));
             StoreMotion(5, (ArticulationDofLock)body.Int("m_LinearZ", (int)ArticulationDofLock.FreeMotion));
             ReadSerializedDrives(body);
-            m_UnsupportedBodySettings = !body.Bool("m_ImplicitCom", true) || !body.Bool("m_ImplicitTensor", true) ||
+            ReadSerializedMassProperties(body);
+            m_UnsupportedBodySettings =
                 Collider.ReadMask(body, "m_IncludeLayers", 0) != 0 || Collider.ReadMask(body, "m_ExcludeLayers", 0) != 0 ||
                 body.Int("m_CollisionDetectionMode") != 0;
 
@@ -383,6 +387,7 @@ namespace UnityEngine
             m_Settings = original.m_Settings;
             m_MatchAnchors = original.m_MatchAnchors;
             CopyDrivesFrom(original);
+            CopyMassPropertiesFrom(original);
             m_UnsupportedBodySettings = original.m_UnsupportedBodySettings;
             m_Immovable = original.m_Immovable;
             m_SolverIterations = original.m_SolverIterations;
