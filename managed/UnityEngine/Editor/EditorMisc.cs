@@ -479,7 +479,7 @@ namespace UnityEditor
         public static int GetExecutionOrder(MonoScript script)
         {
             if (script == null) throw new ArgumentNullException(nameof(script));
-            if (Compat.MonoShaderImportersMeasured)
+            if (Compat.MonoShaderImportersMeasured && IsSingleScriptAsset(script))
             {
                 ResolveScriptLocation(script, out var guid, out var path);
                 if (!string.IsNullOrEmpty(guid) && GameDomain.TryGetExecutionOrder(guid, out var byGuid))

@@ -19,7 +19,7 @@ namespace UnityEditor
             ImporterMeta.Write(this);
             ImporterMeta.Reimport(this);
             // Reimported (and reported so) whether or not its settings changed.
-            SessionImports.Imported(assetPath);
+            SessionImports.Imported(assetPath, includeScript: this is MonoImporter && Compat.MonoShaderImportersMeasured);
         }
 
         public void SetAssetBundleNameAndVariant(string assetBundleName, string assetBundleVariant)
