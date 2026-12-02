@@ -34,6 +34,33 @@ namespace UnityEngine
             if (m_PackedChannels != null) m_PackedChannels[(int)attribute] = null;
         }
 
+        /// <summary>Remaps every populated packed vertex channel (except <paramref name="exclude"/>)
+        /// by <paramref name="srcVertex"/> when vertices are split, preserving HDR colors and other
+        /// custom vertex formats.</summary>
+        void RemapPackedChannels(System.Collections.Generic.List<int> srcVertex, int oldCount, VertexAttribute exclude)
+        {
+            if (m_PackedChannels == null) return;
+            int newCount = srcVertex.Count;
+            for (int i = 0; i < m_PackedChannels.Length; i++)
+            {
+                if (i == (int)exclude) { m_PackedChannels[i] = null; continue; }
+                var channel = m_PackedChannels[i];
+                if (channel == null) continue;
+                if (channel.Count != oldCount) { m_PackedChannels[i] = null; continue; }
+                int width = FormatSize(channel.Descriptor.format) * channel.Descriptor.dimension;
+                if (width <= 0 || channel.Bytes == null || channel.Bytes.Length < oldCount * width)
+                {
+                    m_PackedChannels[i] = null;
+                    continue;
+                }
+                var dst = new byte[newCount * width];
+                for (int v = 0; v < newCount; v++)
+                    Buffer.BlockCopy(channel.Bytes, srcVertex[v] * width, dst, v * width, width);
+                channel.Bytes = dst;
+                channel.Count = newCount;
+            }
+        }
+
         void ResizePackedChannels(int count, VertexAttributeDescriptor[] layout = null)
         {
             if (m_PackedChannels == null) return;

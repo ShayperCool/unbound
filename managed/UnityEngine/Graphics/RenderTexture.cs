@@ -483,12 +483,14 @@ namespace UnityEngine
             if (eye != Camera.MonoOrStereoscopicEye.Mono && eye != Camera.MonoOrStereoscopicEye.Left && eye != Camera.MonoOrStereoscopicEye.Right)
                 throw new ArgumentException($"RenderTexture.ConvertToEquirect: unsupported eye {eye}.", nameof(eye));
 
-            EnsureCreated();
             ulong destHandle = equirect.EnsureCreated();
-            active = equirect;
 
             var mat = EquirectMaterial();
-            if (mat == null) return;
+            if (mat == null || !IsCreated())
+            {
+                active = equirect;
+                return;
+            }
 
             int halfH = equirect.height / 2;
             Rect viewport = eye switch
@@ -504,6 +506,7 @@ namespace UnityEngine
             try
             {
                 Immediate.BlitWith(destHandle, mat, 0, props, viewport: viewport);
+                SetActiveQuietly(equirect);
                 if (eye != Camera.MonoOrStereoscopicEye.Mono)
                     GfxStream.Viewport(new Rect(0f, 0f, equirect.width, equirect.height));
             }

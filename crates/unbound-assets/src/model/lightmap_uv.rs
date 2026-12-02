@@ -155,6 +155,13 @@ pub fn generate_with_params(
     {
         return Err("unwrap parameters are not finite".into());
     }
+    if params.angle_error <= 0.0
+        || params.area_error <= 0.0
+        || params.hard_angle < 0.0
+        || params.pack_margin < 0.0
+    {
+        return Err("unwrap parameters must be positive (angleError > 0, areaError > 0, hardAngle >= 0, packMargin >= 0)".into());
+    }
     let Some(geometry) = cleanup::prepare(input.positions, input.triangles) else {
         return Err(Failure::NothingLeft);
     };
@@ -468,5 +475,30 @@ mod margin_tests {
             generate_with_params(&input, &bad),
             Err(Failure::Unsupported(_))
         ));
+
+        let mut neg_margin = params;
+        neg_margin.pack_margin = -0.01;
+        assert!(matches!(
+            generate_with_params(&input, &neg_margin),
+            Err(Failure::Unsupported(_))
+        ));
+
+        let default_zero = UnwrapParams {
+            angle_error: 0.0,
+            area_error: 0.0,
+            hard_angle: 0.0,
+            pack_margin: 0.0,
+            sort: EditorSort::LibStdCxx,
+        };
+        assert!(matches!(
+            generate_with_params(&input, &default_zero),
+            Err(Failure::Unsupported(_))
+        ));
+
+        // Zero pack_margin with positive angle/area errors must terminate without looping.
+        let mut zero_margin = params;
+        zero_margin.pack_margin = 0.0;
+        let zero_margin_out = generate_with_params(&input, &zero_margin).unwrap();
+        assert_eq!(zero_margin_out.len(), 2);
     }
 }

@@ -287,6 +287,10 @@ fn insert(nodes: &mut Vec<Node>, mut node: usize, size: [f64; 2], margin: f64) -
                 ),
             )
         };
+        if first.1 == n.size {
+            nodes[node].used = true;
+            return Some(n.position);
+        }
         let len = nodes.len() as u32;
         nodes[node].leaf = false;
         nodes[node].children = [len, len + 1];
@@ -417,4 +421,37 @@ pub fn pack(charts: &mut [Chart], margin: f32) -> (bool, bool) {
         }
     }
     (ok, reduced)
+}
+
+#[cfg(test)]
+mod insert_tests {
+    use super::*;
+
+    #[test]
+    fn insert_terminates_for_zero_and_negative_margins() {
+        let mut nodes = vec![Node {
+            position: [0.0, 0.0],
+            size: [1.0, 1.0],
+            children: [u32::MAX; 2],
+            leaf: true,
+            used: false,
+        }];
+        // dw = 1e-7 <= EPS, dh = 0.0 with margin = 0.0 would previously loop forever.
+        assert_eq!(
+            insert(&mut nodes, 0, [1.0 - 1e-7, 1.0], 0.0),
+            Some([0.0, 0.0])
+        );
+
+        let mut nodes_neg = vec![Node {
+            position: [0.0, 0.0],
+            size: [1.0, 1.0],
+            children: [u32::MAX; 2],
+            leaf: true,
+            used: false,
+        }];
+        assert_eq!(
+            insert(&mut nodes_neg, 0, [1.0, 1.0], -0.01),
+            Some([0.0, 0.0])
+        );
+    }
 }

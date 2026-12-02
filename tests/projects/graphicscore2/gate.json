@@ -6,10 +6,13 @@
   "engine_paths": [
     "managed/UnityEngine/Graphics/RenderTexture.cs",
     "managed/UnityEngine/Graphics/Mesh.cs",
+    "managed/UnityEngine/Graphics/MeshBoneWeights.cs",
+    "managed/UnityEngine/Graphics/MeshPackedChannels.cs",
     "managed/UnityEngine/Editor/MeshUtility.cs",
     "managed/UnityEngine/Editor/Unwrapping.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "crates/unbound-assets/src/model/lightmap_uv.rs",
+    "crates/unbound-assets/src/model/lightmap_uv/",
     "crates/unbound-runtime/src/native_api.rs",
     "tests/projects/graphicscore2/",
     "tests/projects/terrainnormalmap/"
