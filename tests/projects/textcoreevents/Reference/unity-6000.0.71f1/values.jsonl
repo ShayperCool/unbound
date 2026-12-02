@@ -12,7 +12,7 @@
 {"k":"fontatlas.found","v":"true"}
 {"k":"fontatlas.toggleRGBA32","v":"r0=False|read0=ERR:ArgumentException|r1=True|read1=10,20,30,200|r2=False|read2=ERR:ArgumentException|r3=True|read3=10,20,30,200|reinit=True"}
 {"k":"fontatlas.toggleAlpha8","v":"a0=False|a1=True|val=177|a2=False"}
-{"k":"fontatlas.clearFontAssetDataSameSizeUnreadable","v":"before=False|res=ok|after=True|size=1024x1024"}
+{"k":"fontatlas.clearFontAssetDataSameSizeUnreadable","v":"beforeSize=1024x1024|before=False|res=ok|after=True|size=1024x1024"}
 {"k":"fontatlas.clearFontAssetDataUnreadable","v":"before=False|res=ok|after=True|size=1x1"}
 {"k":"animplayback.lifecycle","v":"p0=False|p1=True|m1=False|ps2=2|p2=False|pe2=2"}
 {"k":"animplayback.modeAndSample","v":"se1=1|msUnstarted=1|inModeAfterUnstarted=True|msStopped=2|pAfterModeStop=True"}
