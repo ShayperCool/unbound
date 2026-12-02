@@ -145,6 +145,91 @@ namespace UnityEngine.Tests
                 weights.Dispose();
                 UnityEngine.Object.DestroyImmediate(skinned);
             }
+
+            // Finding #2: split == false on a mesh with packed TexCoord1 bytes must invalidate
+            // the packed channel and update AcquireReadOnlyMeshData / GPU vertices.
+            var packed = new Mesh();
+            try
+            {
+                packed.SetVertexBufferParams(4,
+                    new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
+                    new VertexAttributeDescriptor(VertexAttribute.TexCoord1, VertexAttributeFormat.Float32, 2));
+                var vdata = new float[]
+                {
+                    0f, 0f, 0f, 0.1f, 0.1f,
+                    1f, 0f, 0f, 0.2f, 0.1f,
+                    1f, 1f, 0f, 0.2f, 0.2f,
+                    0f, 1f, 0f, 0.1f, 0.2f,
+                };
+                packed.SetVertexBufferData(vdata, 0, 0, vdata.Length);
+                packed.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+                var updated = new[]
+                {
+                    new Vector2(0.9f, 0.9f), new Vector2(0.8f, 0.1f), new Vector2(0.8f, 0.8f),
+                    new Vector2(0.9f, 0.9f), new Vector2(0.8f, 0.8f), new Vector2(0.1f, 0.8f),
+                };
+                Assert.True(MeshUtility.SetPerTriangleUV2(packed, updated));
+                Assert.Equal(4, packed.vertexCount);
+                Assert.Equal(new Vector2(0.9f, 0.9f), packed.uv2[0]);
+                using var md = Mesh.AcquireReadOnlyMeshData(packed);
+                var raw = md[0].GetVertexData<float>(0);
+                Assert.Equal(0.9f, raw[3], 5);
+                Assert.Equal(0.9f, raw[4], 5);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(packed); }
+
+            // Finding #5: HDR float32 vertex colors survive seam splitting.
+            var hdr = MakeQuadWithAttributes();
+            try
+            {
+                hdr.colors = new[]
+                {
+                    new Color(2f, 0.5f, 0f, 1f), new Color(3f, 0.25f, 0f, 1f),
+                    new Color(4f, 0.75f, 0f, 1f), new Color(5f, 1f, 0f, 1f),
+                };
+                var split = new[]
+                {
+                    new Vector2(0.0f, 0.0f), new Vector2(0.4f, 0.0f), new Vector2(0.4f, 0.4f),
+                    new Vector2(0.6f, 0.6f), new Vector2(1.0f, 1.0f), new Vector2(0.6f, 1.0f),
+                };
+                Assert.True(MeshUtility.SetPerTriangleUV2(hdr, split));
+                Assert.Equal(6, hdr.vertexCount);
+                Assert.Equal(2f, hdr.colors[hdr.triangles[0]].r, 5);
+                Assert.Equal(2f, hdr.colors[hdr.triangles[3]].r, 5);
+                Assert.Equal(4f, hdr.colors[hdr.triangles[2]].r, 5);
+                Assert.Equal(4f, hdr.colors[hdr.triangles[4]].r, 5);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(hdr); }
+
+            // Finding #1: UInt16 mesh exceeding 65,536 vertices returns false and leaves mesh untouched.
+            var u16 = new Mesh { indexFormat = IndexFormat.UInt16 };
+            try
+            {
+                const int vertCount = 65535;
+                var verts = new Vector3[vertCount];
+                for (int i = 0; i < vertCount; i++) verts[i] = new Vector3(i & 255, i >> 8, 0f);
+                u16.vertices = verts;
+                int baseTris = (vertCount + 2) / 3;
+                var tris = new int[(baseTris + 1) * 3];
+                for (int t = 0; t < baseTris; t++)
+                {
+                    tris[t * 3] = Math.Min(t * 3, vertCount - 1);
+                    tris[t * 3 + 1] = Math.Min(t * 3 + 1, vertCount - 1);
+                    tris[t * 3 + 2] = Math.Min(t * 3 + 2, vertCount - 1);
+                }
+                int last = baseTris * 3;
+                tris[last] = 0; tris[last + 1] = 1; tris[last + 2] = 2;
+                u16.triangles = tris;
+                var uvs = new Vector2[tris.Length];
+                for (int i = 0; i < uvs.Length; i++) uvs[i] = new Vector2(0.1f, 0.2f);
+                uvs[last] = new Vector2(0.9f, 0.8f);
+                uvs[last + 1] = new Vector2(0.9f, 0.8f); // 65535 + 2 = 65537 > 65536
+                Assert.False(MeshUtility.SetPerTriangleUV2(u16, uvs));
+                Assert.Equal(IndexFormat.UInt16, u16.indexFormat);
+                Assert.Equal(vertCount, u16.vertexCount);
+                Assert.Empty(u16.uv2);
+            }
+            finally { UnityEngine.Object.DestroyImmediate(u16); }
         }
 
         [Fact]
@@ -187,8 +272,10 @@ namespace UnityEngine.Tests
                 Assert.Throws<ArgumentException>(() => cube.ConvertToEquirect(cube));
                 Assert.Throws<ArgumentException>(() => cube.ConvertToEquirect(eq, (Camera.MonoOrStereoscopicEye)99));
 
+                Assert.False(cube.IsCreated());
                 Assert.False(eq.IsCreated());
                 cube.ConvertToEquirect(eq);
+                Assert.False(cube.IsCreated());
                 Assert.True(eq.IsCreated());
                 Assert.Same(eq, RenderTexture.active);
             }

@@ -242,10 +242,12 @@ public sealed class GraphicsCore2Probe : MonoBehaviour
             Graphics.CopyTexture(grad, 0, 0, cube, (int)CubemapFace.PositiveZ, 0);
             UnityEngine.Object.DestroyImmediate(grad);
 
-            // Verify RenderTexture.active is preserved across ConvertToEquirect.
+            // Verify RenderTexture.active behavior across ConvertToEquirect.
             RenderTexture.active = marker;
             cube.ConvertToEquirect(eq, Camera.MonoOrStereoscopicEye.Mono);
             Rec("equirect.activePreserved", ReferenceEquals(RenderTexture.active, marker));
+            Rec("equirect.activeIsEq", ReferenceEquals(RenderTexture.active, eq));
+            Rec("equirect.activeIsNull", RenderTexture.active == null);
 
             var cpu = ReadRt(eq);
             try
@@ -317,6 +319,61 @@ public sealed class GraphicsCore2Probe : MonoBehaviour
                 UnityEngine.Object.DestroyImmediate(cpuStereo);
                 UnityEngine.Object.DestroyImmediate(cubeL);
                 UnityEngine.Object.DestroyImmediate(cubeR);
+            }
+
+            // Odd-height stereo target (16x33): check boundary rows y=15, 16, 17
+            var eqOdd = new RenderTexture(16, 33, 0, RenderTextureFormat.ARGBFloat);
+            var oddCubeL = new RenderTexture(8, 8, 0, RenderTextureFormat.ARGBFloat) { dimension = TextureDimension.Cube };
+            var oddCubeR = new RenderTexture(8, 8, 0, RenderTextureFormat.ARGBFloat) { dimension = TextureDimension.Cube };
+            try
+            {
+                eqOdd.Create();
+                oddCubeL.Create();
+                oddCubeR.Create();
+                for (int f = 0; f < 6; f++)
+                {
+                    Graphics.SetRenderTarget(oddCubeL, 0, (CubemapFace)f);
+                    GL.Clear(false, true, new Color(0.25f, 0.5f, 0.75f, 1f));
+                    Graphics.SetRenderTarget(oddCubeR, 0, (CubemapFace)f);
+                    GL.Clear(false, true, new Color(0.9f, 0.3f, 0.1f, 1f));
+                }
+                Graphics.SetRenderTarget(eqOdd);
+                GL.Clear(false, true, Color.black);
+                oddCubeL.ConvertToEquirect(eqOdd, Camera.MonoOrStereoscopicEye.Left);
+                oddCubeR.ConvertToEquirect(eqOdd, Camera.MonoOrStereoscopicEye.Right);
+                var cpuOdd = ReadRt(eqOdd);
+                try
+                {
+                    foreach (int y in new[] { 15, 16, 17 })
+                    {
+                        Color c = cpuOdd.GetPixel(8, y);
+                        RecNum($"equirect.oddStereo.y{y}.r", c.r);
+                        RecNum($"equirect.oddStereo.y{y}.g", c.g);
+                    }
+                }
+                finally { UnityEngine.Object.DestroyImmediate(cpuOdd); }
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(eqOdd);
+                UnityEngine.Object.DestroyImmediate(oddCubeL);
+                UnityEngine.Object.DestroyImmediate(oddCubeR);
+            }
+
+            // Uncreated source cubemap + uncreated destination equirect
+            var lazySrc = new RenderTexture(8, 8, 0, RenderTextureFormat.ARGB32) { dimension = TextureDimension.Cube };
+            var lazyDstForSrc = new RenderTexture(16, 8, 0, RenderTextureFormat.ARGB32);
+            try
+            {
+                Rec("equirect.lazySrc.before", lazySrc.IsCreated());
+                RecEx("equirect.lazySrc.call", () => lazySrc.ConvertToEquirect(lazyDstForSrc));
+                Rec("equirect.lazySrc.after", lazySrc.IsCreated());
+                Rec("equirect.lazySrc.dstAfter", lazyDstForSrc.IsCreated());
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(lazySrc);
+                UnityEngine.Object.DestroyImmediate(lazyDstForSrc);
             }
 
             // Uncreated destination auto-creation check
@@ -505,6 +562,14 @@ public sealed class GraphicsCore2Probe : MonoBehaviour
                 var degenUvs = Unwrapping.GeneratePerTriangleUV(degen);
                 Rec("unwrap.degen.isNull", degenUvs == null);
                 Rec("unwrap.degen.len", degenUvs == null ? -1 : degenUvs.Length);
+                if (degenUvs != null && degenUvs.Length >= 3)
+                {
+                    for (int i = 0; i < 3; i++)
+                    {
+                        RecNum($"unwrap.degen.uv{i}.x", degenUvs[i].x);
+                        RecNum($"unwrap.degen.uv{i}.y", degenUvs[i].y);
+                    }
+                }
             });
             RecEx("unwrap.degen.sec", () =>
             {
@@ -532,13 +597,165 @@ public sealed class GraphicsCore2Probe : MonoBehaviour
         {
             nonRead.UploadMeshData(true);
             Rec("unwrap.nonRead.isReadable", nonRead.isReadable);
+            Vector2[] nonReadUvs = null;
             RecEx("unwrap.nonRead.gen", () =>
             {
-                var uvs = Unwrapping.GeneratePerTriangleUV(nonRead);
-                Rec("unwrap.nonRead.len", uvs == null ? -1 : uvs.Length);
+                nonReadUvs = Unwrapping.GeneratePerTriangleUV(nonRead);
+                Rec("unwrap.nonRead.len", nonReadUvs == null ? -1 : nonReadUvs.Length);
+            });
+            RecEx("unwrap.nonRead.setuv2", () =>
+            {
+                bool ok = MeshUtility.SetPerTriangleUV2(nonRead, nonReadUvs);
+                Rec("unwrap.nonRead.setuv2Ret", ok);
+            });
+            RecEx("unwrap.nonRead.sec", () =>
+            {
+                bool ok = Unwrapping.GenerateSecondaryUVSet(nonRead);
+                Rec("unwrap.nonRead.secRet", ok);
             });
         }
         finally { UnityEngine.Object.DestroyImmediate(nonRead); }
+
+        // 8. Unreferenced far-outlier vertex (check whether extent scaling ignores or includes it)
+        var farMesh = new Mesh();
+        try
+        {
+            farMesh.vertices = new[]
+            {
+                new Vector3(0f, 0f, 0f), new Vector3(1f, 0f, 0f),
+                new Vector3(1f, 1f, 0f), new Vector3(0f, 1f, 0f),
+                new Vector3(1e8f, 0f, 0f),
+            };
+            farMesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+            RecEx("unwrap.unused.far", () =>
+            {
+                var uvs = Unwrapping.GeneratePerTriangleUV(farMesh);
+                Rec("unwrap.unused.far.len", uvs.Length);
+                RecNum("unwrap.unused.far.uv0.x", uvs[0].x);
+                RecNum("unwrap.unused.far.uv0.y", uvs[0].y);
+                RecNum("unwrap.unused.far.uv2.x", uvs[2].x);
+                RecNum("unwrap.unused.far.uv2.y", uvs[2].y);
+            });
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(farMesh);
+        }
+
+        // 9. Unreferenced vertex handling in SetPerTriangleUV2 (shared vs split)
+        var unusedShared = new Mesh();
+        var unusedSplit = new Mesh();
+        try
+        {
+            var fiveVerts = new[]
+            {
+                new Vector3(0f, 0f, 0f), new Vector3(1f, 0f, 0f),
+                new Vector3(1f, 1f, 0f), new Vector3(0f, 1f, 0f),
+                new Vector3(9f, 9f, 0f), // unreferenced
+            };
+            unusedShared.vertices = fiveVerts;
+            unusedShared.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+            var shUvs = new[]
+            {
+                new Vector2(0.1f, 0.1f), new Vector2(0.9f, 0.1f), new Vector2(0.9f, 0.9f),
+                new Vector2(0.1f, 0.1f), new Vector2(0.9f, 0.9f), new Vector2(0.1f, 0.9f),
+            };
+            Rec("setuv2.unusedShared.ret", MeshUtility.SetPerTriangleUV2(unusedShared, shUvs));
+            Rec("setuv2.unusedShared.vcount", unusedShared.vertexCount);
+
+            unusedSplit.vertices = fiveVerts;
+            unusedSplit.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+            var spUvs = new[]
+            {
+                new Vector2(0.0f, 0.0f), new Vector2(0.4f, 0.0f), new Vector2(0.4f, 0.4f),
+                new Vector2(0.6f, 0.6f), new Vector2(1.0f, 1.0f), new Vector2(0.6f, 1.0f),
+            };
+            Rec("setuv2.unusedSplit.ret", MeshUtility.SetPerTriangleUV2(unusedSplit, spUvs));
+            Rec("setuv2.unusedSplit.vcount", unusedSplit.vertexCount);
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(unusedShared);
+            UnityEngine.Object.DestroyImmediate(unusedSplit);
+        }
+
+        // 10. UInt16 65536/65537 vertex-limit boundary & UInt32 control (all vertices referenced)
+        Mesh MakeReferencedSplitMesh(int vertCount, int splitCount, IndexFormat fmt, out Vector2[] uvs)
+        {
+            var m = new Mesh { indexFormat = fmt };
+            var verts = new Vector3[vertCount];
+            for (int i = 0; i < vertCount; i++) verts[i] = new Vector3(i & 255, i >> 8, 0f);
+            m.vertices = verts;
+            int baseTris = (vertCount + 2) / 3;
+            var tris = new int[(baseTris + 1) * 3];
+            for (int t = 0; t < baseTris; t++)
+            {
+                int a = Math.Min(t * 3, vertCount - 1);
+                int b = Math.Min(t * 3 + 1, vertCount - 1);
+                int c = Math.Min(t * 3 + 2, vertCount - 1);
+                tris[t * 3] = a;
+                tris[t * 3 + 1] = b;
+                tris[t * 3 + 2] = c;
+            }
+            // Extra triangle reusing (0, 1, 2) with distinct UVs on first splitCount corners
+            int last = baseTris * 3;
+            tris[last] = 0; tris[last + 1] = 1; tris[last + 2] = 2;
+            m.triangles = tris;
+            uvs = new Vector2[tris.Length];
+            for (int i = 0; i < tris.Length; i++) uvs[i] = new Vector2(0.1f, 0.2f);
+            for (int s = 0; s < splitCount; s++) uvs[last + s] = new Vector2(0.9f, 0.8f);
+            return m;
+        }
+        // 65535 + 1 = 65536 (max 16-bit vertex count), 65535 + 2 = 65537 (exceeds 16-bit!)
+        var u16Fit = MakeReferencedSplitMesh(65535, 1, IndexFormat.UInt16, out var u16FitUvs);
+        var u16Over = MakeReferencedSplitMesh(65535, 2, IndexFormat.UInt16, out var u16OverUvs);
+        var u32Over = MakeReferencedSplitMesh(65535, 2, IndexFormat.UInt32, out var u32OverUvs);
+        try
+        {
+            bool fitOk = MeshUtility.SetPerTriangleUV2(u16Fit, u16FitUvs);
+            Rec("setuv2.u16.fit65536.ret", fitOk);
+            Rec("setuv2.u16.fit65536.vcount", u16Fit.vertexCount);
+            Rec("setuv2.u16.fit65536.fmt", u16Fit.indexFormat.ToString());
+
+            bool overOk = MeshUtility.SetPerTriangleUV2(u16Over, u16OverUvs);
+            Rec("setuv2.u16.over65537.ret", overOk);
+            Rec("setuv2.u16.over65537.vcount", u16Over.vertexCount);
+            Rec("setuv2.u16.over65537.fmt", u16Over.indexFormat.ToString());
+            Rec("setuv2.u16.over65537.uv2len", u16Over.uv2.Length);
+
+            bool u32Ok = MeshUtility.SetPerTriangleUV2(u32Over, u32OverUvs);
+            Rec("setuv2.u32.over65537.ret", u32Ok);
+            Rec("setuv2.u32.over65537.vcount", u32Over.vertexCount);
+            Rec("setuv2.u32.over65537.fmt", u32Over.indexFormat.ToString());
+        }
+        finally
+        {
+            UnityEngine.Object.DestroyImmediate(u16Fit);
+            UnityEngine.Object.DestroyImmediate(u16Over);
+            UnityEngine.Object.DestroyImmediate(u32Over);
+        }
+
+        // 11. HDR vertex colors across seam split
+        var hdrQuad = MakeQuad();
+        try
+        {
+            hdrQuad.colors = new[]
+            {
+                new Color(2f, 0.5f, 0f, 1f), new Color(3f, 0.25f, 0f, 1f),
+                new Color(4f, 0.75f, 0f, 1f), new Color(5f, 1f, 0f, 1f),
+            };
+            var split = new[]
+            {
+                new Vector2(0.0f, 0.0f), new Vector2(0.4f, 0.0f), new Vector2(0.4f, 0.4f),
+                new Vector2(0.6f, 0.6f), new Vector2(1.0f, 1.0f), new Vector2(0.6f, 1.0f),
+            };
+            bool hdrOk = MeshUtility.SetPerTriangleUV2(hdrQuad, split);
+            Rec("setuv2.hdr.ret", hdrOk);
+            Rec("setuv2.hdr.vcount", hdrQuad.vertexCount);
+            RecNum("setuv2.hdr.c0.r", hdrQuad.colors[0].r);
+            RecNum("setuv2.hdr.c4.r", hdrQuad.colors[hdrQuad.triangles[3]].r);
+        }
+        finally { UnityEngine.Object.DestroyImmediate(hdrQuad); }
     }
 #endif
 }

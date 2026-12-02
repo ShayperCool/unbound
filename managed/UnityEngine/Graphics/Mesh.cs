@@ -1635,8 +1635,10 @@ namespace UnityEngine
         }
 
         /// <summary>Applies per-triangle-corner UV2 coordinates (<see cref="UnityEditor.MeshUtility.SetPerTriangleUV2"/>),
-        /// splitting shared vertices along UV2 seams while preserving all per-vertex attributes,
-        /// bone weights, blend shapes, and submesh topology.</summary>
+        /// compacting unreferenced vertices and splitting shared vertices along UV2 seams while preserving
+        /// all per-vertex attributes, packed channels (including HDR colors), fixed/variable bone weights,
+        /// blend shapes, and submesh topology. Rejects <see cref="IndexFormat.UInt16"/> meshes whose output
+        /// exceeds 65,536 vertices without modifying the mesh.</summary>
         internal bool ApplyPerTriangleUV2(Vector2[] triUV)
         {
             using (EngineReads())
@@ -1656,24 +1658,56 @@ namespace UnityEngine
                 }
 
                 int oldCount = m_Vertices.Length;
-                if (oldCount == 0)
+                if (oldCount == 0 || triCount == 0)
                 {
-                    m_UVs[1] = Array.Empty<Vector4>();
+                    InvalidatePackedChannel(VertexAttribute.TexCoord1);
+                    EnsureTexCoord1Layout();
+                    m_UVs[1] = oldCount == 0 ? Array.Empty<Vector4>() : new Vector4[oldCount];
                     m_UVDimensions[1] = 2;
-                    Changed(false, false);
+                    Changed(vertices: true, indices: false);
                     return true;
                 }
 
-                var uv2Out = new List<Vector4>(oldCount);
-                var srcVertex = new List<int>(oldCount);
-                for (int i = 0; i < oldCount; i++)
+                // Collect referenced vertices across all submeshes (matches Unity 6000.0.71f1
+                // SetPerTriangleUV2 dropping unreferenced vertices on both shared and split meshes).
+                var used = new bool[oldCount];
+                for (int s = 0; s < m_SubMeshes.Count; s++)
                 {
-                    uv2Out.Add(default);
-                    srcVertex.Add(i);
+                    var sub = m_SubMeshes[s];
+                    int baseVertex = sub.BaseVertex;
+                    int limit = sub.Topology == MeshTopology.Triangles ? (sub.Indices.Length / 3) * 3 : sub.Indices.Length;
+                    for (int i = 0; i < limit; i++)
+                    {
+                        int orig = sub.Indices[i] + baseVertex;
+                        if ((uint)orig >= (uint)oldCount)
+                        {
+                            Debug.LogError($"Triangle index {orig} is out of range for mesh '{name}' with {oldCount} vertices.");
+                            return false;
+                        }
+                        used[orig] = true;
+                    }
                 }
 
-                var assigned = new bool[oldCount];
-                var headDup = new int[oldCount];
+                var baseOut = new int[oldCount];
+                var srcVertex = new List<int>(oldCount);
+                var uv2Out = new List<Vector4>(oldCount);
+                for (int i = 0; i < oldCount; i++)
+                {
+                    if (used[i])
+                    {
+                        baseOut[i] = srcVertex.Count;
+                        srcVertex.Add(i);
+                        uv2Out.Add(default);
+                    }
+                    else
+                    {
+                        baseOut[i] = -1;
+                    }
+                }
+
+                int keptCount = srcVertex.Count;
+                var assigned = new bool[keptCount];
+                var headDup = new int[keptCount];
                 Array.Fill(headDup, -1);
                 var nextDup = new List<int>();
                 var newSubIndices = new int[m_SubMeshes.Count][];
@@ -1682,33 +1716,36 @@ namespace UnityEngine
                 for (int s = 0; s < m_SubMeshes.Count; s++)
                 {
                     var sub = m_SubMeshes[s];
-                    if (sub.Topology != MeshTopology.Triangles) continue;
-                    int usable = (sub.Indices.Length / 3) * 3;
                     int baseVertex = sub.BaseVertex;
+                    if (sub.Topology != MeshTopology.Triangles)
+                    {
+                        var remappedNonTri = new int[sub.Indices.Length];
+                        for (int i = 0; i < sub.Indices.Length; i++)
+                            remappedNonTri[i] = baseOut[sub.Indices[i] + baseVertex];
+                        newSubIndices[s] = remappedNonTri;
+                        continue;
+                    }
+                    int usable = (sub.Indices.Length / 3) * 3;
                     var remapped = new int[sub.Indices.Length];
                     for (int i = 0; i < usable; i++)
                     {
                         int orig = sub.Indices[i] + baseVertex;
-                        if ((uint)orig >= (uint)oldCount)
-                        {
-                            Debug.LogError($"Triangle index {orig} is out of range for mesh '{name}' with {oldCount} vertices.");
-                            return false;
-                        }
+                        int b = baseOut[orig];
                         Vector2 uv = triUV[cursor++];
-                        if (!assigned[orig])
+                        if (!assigned[b])
                         {
-                            assigned[orig] = true;
-                            uv2Out[orig] = new Vector4(uv.x, uv.y, 0f, 0f);
-                            remapped[i] = orig;
+                            assigned[b] = true;
+                            uv2Out[b] = new Vector4(uv.x, uv.y, 0f, 0f);
+                            remapped[i] = b;
                         }
-                        else if (uv2Out[orig].x == uv.x && uv2Out[orig].y == uv.y)
+                        else if (uv2Out[b].x == uv.x && uv2Out[b].y == uv.y)
                         {
-                            remapped[i] = orig;
+                            remapped[i] = b;
                         }
                         else
                         {
                             int match = -1;
-                            for (int dup = headDup[orig]; dup >= 0; dup = nextDup[dup - oldCount])
+                            for (int dup = headDup[b]; dup >= 0; dup = nextDup[dup - keptCount])
                             {
                                 var existing = uv2Out[dup];
                                 if (existing.x == uv.x && existing.y == uv.y)
@@ -1722,24 +1759,30 @@ namespace UnityEngine
                                 match = srcVertex.Count;
                                 srcVertex.Add(orig);
                                 uv2Out.Add(new Vector4(uv.x, uv.y, 0f, 0f));
-                                nextDup.Add(headDup[orig]);
-                                headDup[orig] = match;
+                                nextDup.Add(headDup[b]);
+                                headDup[b] = match;
                             }
                             remapped[i] = match;
                         }
                     }
                     for (int i = usable; i < sub.Indices.Length; i++)
-                        remapped[i] = sub.Indices[i] + baseVertex;
+                    {
+                        int orig = sub.Indices[i] + baseVertex;
+                        remapped[i] = (uint)orig < (uint)oldCount && baseOut[orig] >= 0 ? baseOut[orig] : 0;
+                    }
                     newSubIndices[s] = remapped;
                 }
 
                 int newCount = srcVertex.Count;
-                bool split = newCount != oldCount;
-                if (split)
+                if (m_IndexFormat == IndexFormat.UInt16 && newCount > 65536)
                 {
-                    if (newCount > 65535 && m_IndexFormat == IndexFormat.UInt16)
-                        m_IndexFormat = IndexFormat.UInt32;
+                    Debug.LogError("SetPerIndexUVs failed because the output has too many vertices");
+                    return false;
+                }
 
+                bool topologyChanged = newCount != oldCount || keptCount != oldCount;
+                if (topologyChanged)
+                {
                     m_Vertices = RemapAttribute(m_Vertices, srcVertex);
                     if (m_Normals != null && m_Normals.Length == oldCount) m_Normals = RemapAttribute(m_Normals, srcVertex);
                     if (m_Tangents != null && m_Tangents.Length == oldCount) m_Tangents = RemapAttribute(m_Tangents, srcVertex);
@@ -1777,26 +1820,46 @@ namespace UnityEngine
                         InvalidateBlendShapeBuffers();
                     }
 
+                    RemapPackedChannels(srcVertex, oldCount, VertexAttribute.TexCoord1);
                     m_IndexBuffer = null;
                     m_Layout = null;
-                    ClearPackedChannels(keepLayout: false);
                     for (int s = 0; s < m_SubMeshes.Count; s++)
                     {
-                        if (newSubIndices[s] == null) continue;
                         var sub = m_SubMeshes[s];
+                        sub.IndexStart = -1;
+                        if (newSubIndices[s] == null) continue;
                         sub.Indices = newSubIndices[s];
                         sub.BaseVertex = 0;
-                        sub.IndexStart = -1;
                         sub.Measure(m_Vertices);
                     }
                     m_PositionsVersion++;
                 }
+                else
+                {
+                    InvalidatePackedChannel(VertexAttribute.TexCoord1);
+                    EnsureTexCoord1Layout();
+                }
 
                 m_UVs[1] = uv2Out.ToArray();
                 m_UVDimensions[1] = 2;
-                Changed(vertices: split, indices: split);
+                Changed(vertices: true, indices: topologyChanged);
                 return true;
             }
+        }
+
+        void EnsureTexCoord1Layout()
+        {
+            if (m_Layout == null) return;
+            for (int i = 0; i < m_Layout.Length; i++)
+            {
+                if (m_Layout[i].attribute == VertexAttribute.TexCoord1)
+                {
+                    if (m_Layout[i].format != VertexAttributeFormat.Float32 || m_Layout[i].dimension != 2)
+                        m_Layout[i] = new VertexAttributeDescriptor(VertexAttribute.TexCoord1, VertexAttributeFormat.Float32, 2, m_Layout[i].stream);
+                    return;
+                }
+            }
+            m_Layout = null;
         }
 
         static T[] RemapAttribute<T>(T[] source, List<int> srcVertex)
