@@ -11,6 +11,7 @@
     "managed/UnityEngine/Editor/ShaderData.cs",
     "managed/UnityEngine/Editor/EditorServices.cs",
     "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
-    "tests/projects/hdrreadbacksrp/"
+    "tests/projects/hdrreadbacksrp/",
+    "tests/projects/imguiskin/"
   ]
 }
