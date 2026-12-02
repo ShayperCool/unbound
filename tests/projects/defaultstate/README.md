@@ -1101,3 +1101,19 @@ indexer `not-readable`, `rows` `0`, `columns` `0`, `elements` `null`). All 5
 new rows match Unbound directly with zero new queued differences and no
 `UnityEngine.Object` allocations, so all earlier reference rows and queued
 `instanceID` values remain unchanged.
+
+The TerrainTools paint context and sprite metadata slice
+(`mac/q814-terrain-paint-context`) adds nine inventory entries (five concrete
+candidates: `UnityEditor.SpriteMetaData`,
+`UnityEditor.TerrainTools.DetailBrushBounds`,
+`UnityEditor.TerrainTools.DetailBrushRepresentation`,
+`UnityEditor.TerrainTools.OnInspectorGUIContext`, and
+`UnityEngine.TerrainTools.BrushTransform`; plus four `@factory`-only entries:
+`UnityEditor.TerrainTools.PaintTreesDetailsContext`,
+`UnityEditor.TerrainTools.TerrainPaintUtilityEditor`,
+`UnityEngine.TerrainTools.PaintContext`, and
+`UnityEngine.TerrainTools.TerrainPaintUtility`) and 23 byte-identical rows from
+two agreeing Unity 6000.0.71f1 Linux GPU Editor captures (`q846-tpc-a` and
+`q846-tpc-b`). All 23 new rows match Unbound directly with zero new queued
+differences; none of the nine types allocates a `UnityEngine.Object`, so no
+existing reference row or queued `instanceID` changes.

@@ -467,5 +467,40 @@ namespace UnityEngine.Tests
                 DisposeAll(cleanup);
             }
         }
+
+        [Fact]
+        public void GatherHeightmapAndGatherHolesRemainLoudlyStubbedUntilMeasured()
+        {
+            using var pin = TestRelease.Pin("6000.0.71f1");
+            var cleanup = new List<Object>();
+            static int HitsOf(string key)
+            {
+                foreach (var kv in Stubs.HitReport())
+                    if (kv.Key == key) return kv.Value;
+                return 0;
+            }
+            const string heightKey = "UnityEngine.TerrainTools.PaintContext.GatherHeightmap";
+            const string holesKey = "UnityEngine.TerrainTools.PaintContext.GatherHoles";
+            Stubs.Forget(heightKey);
+            Stubs.Forget(holesKey);
+            try
+            {
+                var t = MakeTerrain("GatherStubT", Vector3.zero, new Vector3(100, 50, 100), cleanup);
+                var pcH = TerrainPaintUtility.BeginPaintHeightmap(t, new Rect(0, 0, 20, 20));
+                Assert.NotNull(pcH);
+                Assert.True(HitsOf(heightKey) > 0, "BeginPaintHeightmap must report GatherHeightmap as stubbed until measured");
+                TerrainPaintUtility.ReleaseContextResources(pcH);
+
+                var pcHoles = TerrainPaintUtility.BeginPaintHoles(t, new Rect(0, 0, 20, 20));
+                Assert.NotNull(pcHoles);
+                Assert.True(HitsOf(holesKey) > 0, "BeginPaintHoles must report GatherHoles as stubbed until measured");
+                TerrainPaintUtility.ReleaseContextResources(pcHoles);
+            }
+            finally
+            {
+                PaintContext.ClearDomainState();
+                DisposeAll(cleanup);
+            }
+        }
     }
 }
