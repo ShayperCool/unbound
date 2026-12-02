@@ -239,6 +239,62 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void TreeSettingsFlushBeforeRootSleepAndDirectAccelerationModesAvoidRoundTripDrift()
+        {
+            if (!Compat.ArticulationPhysicsMeasured) return;
+            // Tree-wide settings flush: pending child drive update flushes before root.Sleep(), so the tree stays asleep across Simulate().
+            var root = CreateBody("TreeFlushRoot", new Vector3(0f, 60f, 0f));
+            root.useGravity = false;
+            var child = CreateBody("TreeFlushChild", Vector3.right * 2f, root.transform);
+            child.useGravity = false;
+            child.jointType = ArticulationJointType.RevoluteJoint;
+            Physics.Simulate(0.02f);
+
+            child.SetDriveTarget(ArticulationDriveAxis.X, 45f);
+            root.Sleep();
+            Assert.True(root.IsSleeping());
+            Physics.Simulate(0.02f);
+            Assert.True(root.IsSleeping());
+
+            // Direct PxForceMode::eACCELERATION on anisotropic rotated rod avoids I * I^-1 cross-axis drift.
+            var rodGo = new GameObject("AnisotropicRod");
+            m_Objects.Add(rodGo);
+            rodGo.transform.position = new Vector3(10f, 60f, 0f);
+            rodGo.transform.rotation = Quaternion.Euler(45f, 0f, 0f);
+            var box = rodGo.AddComponent<BoxCollider>();
+            box.size = new Vector3(0.1f, 0.1f, 2f);
+            var rod = rodGo.AddComponent<ArticulationBody>();
+            rod.useGravity = false;
+            rod.linearDamping = 0f;
+            rod.angularDamping = 0f;
+            rod.mass = 1f;
+            Physics.Simulate(0.02f);
+
+            // Direct PxForceMode::eACCELERATION and eVELOCITY_CHANGE on anisotropic rotated rod avoid I * I^-1 drift.
+            rod.AddTorque(new Vector3(0f, 1f, 0f), ForceMode.Acceleration);
+            Physics.Simulate(0.02f);
+            Assert.Equal(0f, rod.angularVelocity.x, 4);
+            Assert.Equal(0.02f, rod.angularVelocity.y, 4);
+            Assert.Equal(0f, rod.angularVelocity.z, 4);
+
+            rod.angularVelocity = Vector3.zero;
+            rod.AddTorque(new Vector3(0f, 0.5f, 0f), ForceMode.VelocityChange);
+            Physics.Simulate(0.02f);
+            Assert.Equal(0f, rod.angularVelocity.x, 4);
+            Assert.Equal(0.5f, rod.angularVelocity.y, 4);
+            Assert.Equal(0f, rod.angularVelocity.z, 4);
+
+            // Direct Acceleration/VelocityChange remain exact across extreme link masses.
+            rod.linearVelocity = Vector3.zero;
+            rod.mass = 1e-6f;
+            rod.AddForce(new Vector3(1f, 0f, 0f), ForceMode.Acceleration);
+            rod.AddForce(new Vector3(0f, 2f, 0f), ForceMode.VelocityChange);
+            Physics.Simulate(0.02f);
+            Assert.Equal(0.02f, rod.linearVelocity.x, 5);
+            Assert.Equal(2f, rod.linearVelocity.y, 5);
+        }
+
+        [Fact]
         public void UnmeasuredReleaseRetainsLoudStubs()
         {
             using var _ = TestRelease.Pin(TestRelease.Unmeasured);

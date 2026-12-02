@@ -1863,6 +1863,17 @@ UA3_API ua3_vec3 ua3_articulation_get_point_velocity( uint64_t handle, ua3_vec3 
 		: ua3_vec3( PxRigidBodyExt::getVelocityAtPos( *link, point ) );
 }
 
+static PxForceMode::Enum articulation_force_mode( int mode )
+{
+	switch ( mode )
+	{
+		case 1: return PxForceMode::eIMPULSE;
+		case 2: return PxForceMode::eVELOCITY_CHANGE;
+		case 5: return PxForceMode::eACCELERATION;
+		default: return PxForceMode::eFORCE;
+	}
+}
+
 UA3_API void ua3_articulation_add_force( uint64_t handle, ua3_vec3 forceIn, int mode, int relative,
 	int hasPosition, ua3_vec3 positionIn )
 {
@@ -1872,22 +1883,7 @@ UA3_API void ua3_articulation_add_force( uint64_t handle, ua3_vec3 forceIn, int 
 	PxVec3 force = forceIn;
 	if ( relative != 0 ) force = link->getGlobalPose().q.rotate( force );
 
-	PxForceMode::Enum pxMode = PxForceMode::eFORCE;
-	if ( mode == 1 )
-	{
-		pxMode = PxForceMode::eIMPULSE;
-	}
-	else if ( mode == 2 )
-	{
-		force *= link->getMass();
-		pxMode = PxForceMode::eIMPULSE;
-	}
-	else if ( mode == 5 )
-	{
-		force *= link->getMass();
-		pxMode = PxForceMode::eFORCE;
-	}
-
+	const PxForceMode::Enum pxMode = articulation_force_mode( mode );
 	link->addForce( force, pxMode, true );
 	if ( hasPosition != 0 )
 	{
@@ -1906,21 +1902,7 @@ UA3_API void ua3_articulation_add_torque( uint64_t handle, ua3_vec3 torqueIn, in
 	PxVec3 torque = torqueIn;
 	if ( relative != 0 ) torque = link->getGlobalPose().q.rotate( torque );
 
-	PxForceMode::Enum pxMode = PxForceMode::eFORCE;
-	if ( mode == 1 )
-	{
-		pxMode = PxForceMode::eIMPULSE;
-	}
-	else if ( mode == 2 || mode == 5 )
-	{
-		const PxQuat worldFrame = link->getGlobalPose().q * link->getCMassLocalPose().q;
-		const PxVec3 local = worldFrame.rotateInv( torque );
-		const PxVec3 inertia = link->getMassSpaceInertiaTensor();
-		torque = worldFrame.rotate( PxVec3( local.x * inertia.x, local.y * inertia.y, local.z * inertia.z ) );
-		pxMode = mode == 2 ? PxForceMode::eIMPULSE : PxForceMode::eFORCE;
-	}
-
-	link->addTorque( torque, pxMode, true );
+	link->addTorque( torque, articulation_force_mode( mode ), true );
 }
 
 UA3_API ua3_vec3 ua3_articulation_get_accumulated_force( uint64_t handle, float step )

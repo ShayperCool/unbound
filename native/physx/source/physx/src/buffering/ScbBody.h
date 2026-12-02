@@ -656,6 +656,8 @@ PX_INLINE void Body::getAccumulatedVelocityMods(PxVec3& linearPerSec, PxVec3& li
 	if(isBuffering())
 	{
 		const Buf* b = getBodyBuffer();
+		if(isBuffered(Buf::BF_PutToSleep))
+			linearPerSec = linearPerStep = angularPerSec = angularPerStep = PxVec3(0.0f);
 		if(isBuffered(Buf::BF_ClearAccelerationLinear)) linearPerSec = PxVec3(0.0f);
 		if(isBuffered(Buf::BF_ClearAccelerationAngular)) angularPerSec = PxVec3(0.0f);
 		if(isBuffered(Buf::BF_ClearDeltaVelocityLinear)) linearPerStep = PxVec3(0.0f);
