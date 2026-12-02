@@ -350,7 +350,15 @@ namespace Unbound.Runtime
                 FlushSpace(space);
             }
             if (body.m_Link == 0) return;
-            body.FlushMassIfDirty();
+            if (body.m_Tree is { } massTree && space.ArticulationMassDirty)
+            {
+                foreach (var member in massTree.Members)
+                    member.FlushMassIfDirty();
+            }
+            else
+            {
+                body.FlushMassIfDirty();
+            }
             if (body.m_Tree is { SettingsDirty: true } tree)
             {
                 tree.SettingsDirty = false;

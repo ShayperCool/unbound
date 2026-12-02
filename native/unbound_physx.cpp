@@ -47,7 +47,7 @@ using namespace physx;
 #endif
 
 // The version of this API; the managed side checks it.
-#define UA3_VERSION 23
+#define UA3_VERSION 24
 
 struct ua3_scene_def
 {
@@ -2090,27 +2090,176 @@ UA3_API void ua3_articulation_add_torque( uint64_t handle, ua3_vec3 torqueIn, in
 	link->addTorque( torque, articulation_force_mode( mode ), true );
 }
 
+static void articulation_accumulated_force_torque( const PxArticulationLink& link, float step,
+	PxVec3& outForce, PxVec3& outTorque )
+{
+	PxVec3 linPerSec, linPerStep, angPerSec, angPerStep;
+	link.getAccumulatedVelocityMods( linPerSec, linPerStep, angPerSec, angPerStep );
+	const PxVec3 totalAccel = linPerStep.isZero() ? linPerSec : ( linPerSec + linPerStep * ( 1.0f / step ) );
+	outForce = totalAccel * link.getMass();
+	const PxVec3 totalAngAccel = angPerStep.isZero() ? angPerSec : ( angPerSec + angPerStep * ( 1.0f / step ) );
+	const PxQuat worldFrame = link.getGlobalPose().q * link.getCMassLocalPose().q;
+	const PxVec3 local = worldFrame.rotateInv( totalAngAccel );
+	const PxVec3 inertia = link.getMassSpaceInertiaTensor();
+	outTorque = worldFrame.rotate( PxVec3( local.x * inertia.x, local.y * inertia.y, local.z * inertia.z ) );
+}
+
 UA3_API ua3_vec3 ua3_articulation_get_accumulated_force( uint64_t handle, float step )
 {
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr || link->getScene() == nullptr ) return ua3_vec3( PxVec3( 0.0f ) );
-	PxVec3 linPerSec, linPerStep, angPerSec, angPerStep;
-	link->getAccumulatedVelocityMods( linPerSec, linPerStep, angPerSec, angPerStep );
-	const PxVec3 totalAccel = linPerSec + linPerStep * ( 1.0f / step );
-	return ua3_vec3( totalAccel * link->getMass() );
+	PxVec3 force, torque;
+	articulation_accumulated_force_torque( *link, step, force, torque );
+	return ua3_vec3( force );
 }
 
 UA3_API ua3_vec3 ua3_articulation_get_accumulated_torque( uint64_t handle, float step )
 {
 	auto* link = articulation_link_of( handle );
 	if ( link == nullptr || link->getScene() == nullptr ) return ua3_vec3( PxVec3( 0.0f ) );
-	PxVec3 linPerSec, linPerStep, angPerSec, angPerStep;
-	link->getAccumulatedVelocityMods( linPerSec, linPerStep, angPerSec, angPerStep );
-	const PxVec3 totalAngAccel = angPerSec + angPerStep * ( 1.0f / step );
-	const PxQuat worldFrame = link->getGlobalPose().q * link->getCMassLocalPose().q;
-	const PxVec3 local = worldFrame.rotateInv( totalAngAccel );
-	const PxVec3 inertia = link->getMassSpaceInertiaTensor();
-	return ua3_vec3( worldFrame.rotate( PxVec3( local.x * inertia.x, local.y * inertia.y, local.z * inertia.z ) ) );
+	PxVec3 force, torque;
+	articulation_accumulated_force_torque( *link, step, force, torque );
+	return ua3_vec3( torque );
+}
+
+UA3_API int32_t ua3_articulation_get_dense_jacobian( uint64_t handle, int32_t* outRows, int32_t* outCols,
+	float* outValues, int32_t capacity )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return -1;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return -1;
+	const bool fixedBase = tree.getArticulationFlags().isSet( PxArticulationFlag::eFIX_BASE );
+	const uint32_t rootDofs = fixedBase ? 0u : 6u;
+	const uint32_t linkCount = tree.getNbLinks();
+	const uint32_t jointCount = linkCount > 0 ? linkCount - 1u : 0u;
+	uint32_t rows = rootDofs + jointCount * 6u;
+	uint32_t cols = rootDofs + tree.getDofs();
+	const int32_t count = static_cast<int32_t>( rows * cols );
+	if ( outValues != nullptr && capacity >= count && count > 0 )
+	{
+		PxArticulationCache* cache = articulation_cache( tree );
+		if ( cache == nullptr ) return -1;
+		std::memset( cache->denseJacobian, 0, sizeof( float ) * static_cast<size_t>( count ) );
+		PxU32 computedRows = 0, computedCols = 0;
+		tree.computeDenseJacobian( *cache, computedRows, computedCols );
+		rows = computedRows;
+		cols = computedCols;
+		const int32_t actual = static_cast<int32_t>( rows * cols );
+		if ( actual <= capacity && actual > 0 )
+			std::memcpy( outValues, cache->denseJacobian, sizeof( float ) * static_cast<size_t>( actual ) );
+		if ( outRows != nullptr ) *outRows = static_cast<int32_t>( rows );
+		if ( outCols != nullptr ) *outCols = static_cast<int32_t>( cols );
+		return actual;
+	}
+	if ( outRows != nullptr ) *outRows = static_cast<int32_t>( rows );
+	if ( outCols != nullptr ) *outCols = static_cast<int32_t>( cols );
+	return count;
+}
+
+UA3_API int32_t ua3_articulation_get_tree_inverse_dynamics( uint64_t handle, int32_t mode, float step,
+	float* outValues, int32_t capacity )
+{
+	auto* link = articulation_link_of( handle );
+	if ( link == nullptr ) return -1;
+	auto& tree = static_cast<PxArticulationReducedCoordinate&>( link->getArticulation() );
+	if ( tree.getScene() == nullptr ) return -1;
+	const bool fixedBase = tree.getArticulationFlags().isSet( PxArticulationFlag::eFIX_BASE );
+	const uint32_t rootDofs = fixedBase ? 0u : 6u;
+	const uint32_t jointDofs = tree.getDofs();
+	const uint32_t total = rootDofs + jointDofs;
+	if ( outValues != nullptr && capacity >= static_cast<int32_t>( total ) )
+	{
+		for ( uint32_t i = 0; i < rootDofs; ++i ) outValues[i] = 0.0f;
+		if ( jointDofs > 0 )
+		{
+			tree.commonInit();
+			PxArticulationCache* cache = articulation_cache( tree );
+			if ( cache == nullptr ) return -1;
+			if ( mode == 0 )
+			{
+				tree.copyInternalStateToCache( *cache, PxArticulationCache::ePOSITION );
+				tree.computeGeneralizedGravityForce( *cache );
+			}
+			else if ( mode == 1 )
+			{
+				tree.copyInternalStateToCache( *cache, PxArticulationCache::eVELOCITY );
+				tree.computeCoriolisAndCentrifugalForce( *cache );
+			}
+			else if ( mode == 2 )
+			{
+				tree.copyInternalStateToCache( *cache, PxArticulationCache::eFORCE );
+				const PxU32 nbLinks = tree.getNbLinks();
+				std::vector<PxArticulationLink*> links( nbLinks, nullptr );
+				tree.getLinks( links.data(), nbLinks );
+				for ( PxU32 i = 0; i < nbLinks; ++i )
+				{
+					PxArticulationLink* l = links[i];
+					if ( l == nullptr ) continue;
+					PxVec3 f( 0.0f ), t( 0.0f );
+					articulation_accumulated_force_torque( *l, step, f, t );
+					const PxU32 idx = l->getLinkIndex();
+					if ( idx < nbLinks )
+					{
+						cache->externalForces[idx].force = f;
+						cache->externalForces[idx].torque = t;
+					}
+				}
+				tree.computeGeneralizedExternalForce( *cache );
+			}
+			for ( uint32_t i = 0; i < jointDofs; ++i ) outValues[rootDofs + i] = cache->jointForce[i];
+		}
+	}
+	return static_cast<int32_t>( total );
+}
+
+UA3_API ua3_vec3 ua3_articulation_get_closest_point( uint64_t handle, ua3_vec3 linkPos, ua3_quat linkRot,
+	ua3_vec3 targetIn )
+{
+	auto* link = articulation_link_of( handle );
+	const PxVec3 target = targetIn;
+	if ( link == nullptr || !target.isFinite() ) return targetIn;
+	PxQuat rot = linkRot;
+	if ( !PxVec3( linkPos ).isFinite() || !rot.isFinite() ) return targetIn;
+	if ( rot.magnitudeSquared() > 0.0f ) rot.normalize();
+	else rot = PxQuat( PxIdentity );
+	const PxTransform linkPose( linkPos, rot );
+
+	const PxU32 nbShapes = link->getNbShapes();
+	if ( nbShapes == 0 )
+		return ua3_vec3( linkPose.transform( link->getCMassLocalPose().p ) );
+
+	PxVec3 bestPoint = linkPose.transform( link->getCMassLocalPose().p );
+	PxReal bestDistSq = PX_MAX_F32;
+	bool found = false;
+	PxShape* shapes[8];
+	PxU32 offset = 0;
+	while ( offset < nbShapes )
+	{
+		const PxU32 got = link->getShapes( shapes, 8, offset );
+		if ( got == 0 ) break;
+		offset += got;
+		for ( PxU32 i = 0; i < got; ++i )
+		{
+			PxShape* shape = shapes[i];
+			if ( shape == nullptr ) continue;
+			const PxGeometryHolder geometry = shape->getGeometry();
+			const PxGeometryType::Enum type = geometry.getType();
+			if ( type != PxGeometryType::eSPHERE && type != PxGeometryType::eCAPSULE &&
+				 type != PxGeometryType::eBOX && type != PxGeometryType::eCONVEXMESH )
+				continue;
+			const PxTransform shapeWorld = linkPose * shape->getLocalPose();
+			PxVec3 closest;
+			const PxReal distSq = PxGeometryQuery::pointDistance( target, geometry.any(), shapeWorld, &closest );
+			if ( distSq < bestDistSq )
+			{
+				bestDistSq = distSq;
+				bestPoint = distSq > 0.0f ? closest : target;
+				found = true;
+			}
+		}
+	}
+	return ua3_vec3( found ? bestPoint : linkPose.transform( link->getCMassLocalPose().p ) );
 }
 
 UA3_API void ua3_articulation_teleport_root( uint64_t handle, ua3_vec3 position, ua3_quat rotation )

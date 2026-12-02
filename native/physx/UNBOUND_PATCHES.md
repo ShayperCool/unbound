@@ -21,6 +21,7 @@ identified separately where relevant.
 | Combine articulation force and impulse accelerations | [ScBodySim.cpp](source/simulationcontroller/src/ScBodySim.cpp), `Sc::BodySim::updateForces` | ArticulationBody dynamics |
 | Read accumulated velocity modifications | [PxRigidBody.h](include/PxRigidBody.h), `PxRigidBody::getAccumulatedVelocityMods`; [NpRigidBodyTemplate.h](source/physx/src/NpRigidBodyTemplate.h), `NpRigidBodyTemplate::getAccumulatedVelocityMods`; [ScbBody.h](source/physx/src/buffering/ScbBody.h), `Scb::Body::getAccumulatedVelocityMods`; [ScBodyCore.h](source/simulationcontroller/include/ScBodyCore.h) & [ScBodyCore.cpp](source/simulationcontroller/src/ScBodyCore.cpp), `Sc::BodyCore::getAccumulatedVelocityMods` | ArticulationBody dynamics |
 | Read articulation joint drive forces in cache | [PxArticulationReducedCoordinate.h](include/PxArticulationReducedCoordinate.h), `PxArticulationCache::eDRIVEFORCE` & `jointDriveForce`; [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::createCache` & `getCacheDataSize`; [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `FeatherstoneArticulation::copyInternalStateToCache` | ArticulationBody batch |
+| Align articulation cache scratch block size to 16 bytes | [ScArticulationSim.cpp](source/simulationcontroller/src/ScArticulationSim.cpp), `Sc::ArticulationSim::getScratchMemorySize` | ArticulationBody inverse dynamics |
 | Free-spinning twist motor | [PxD6Joint.h](include/extensions/PxD6Joint.h), drive flags; [ExtConstraintHelper.h](source/physxextensions/src/ExtConstraintHelper.h), angular drive helper; [ExtD6Joint.cpp](source/physxextensions/src/ExtD6Joint.cpp), twist drive preparation | Q06 |
 | Refresh Discrete bodies moved by CCD | [ScScene.cpp](source/simulationcontroller/src/ScScene.cpp), `Sc::Scene::postCCDPass` | Q145 |
 | Retain breaking force and torque | [ScConstraintCore.h](source/simulationcontroller/include/ScConstraintCore.h), `Sc::ConstraintCore::setBreakingForce`; [ScConstraintCore.cpp](source/simulationcontroller/src/ScConstraintCore.cpp), `Sc::ConstraintCore::getForce`; [ScConstraintSim.cpp](source/simulationcontroller/src/ScConstraintSim.cpp), `Sc::ConstraintSim::checkMaxForceExceeded` | `1b53e844` |
@@ -115,6 +116,27 @@ in `tests/projects/jointprojection`, `articulation-batch` profile, canonical ref
 `mov/step1-df`). Dividing `ArticulationInternalConstraint::driveForce` by `dt` into a
 cache channel is an implementation that reproduces these measured drive-force values, not
 a claim about Unity's internal solver implementation.
+
+## Align articulation cache scratch block size to 16 bytes
+
+`Sc::ArticulationSim::getScratchMemorySize` rounds the returned byte count up to a 16-byte
+multiple (`(totalSize + 15u) & ~15u`). `PxcScratchAllocator::setBlock` places the top-down
+stack cursor at `mStart + size`, and `PxcScratchAllocator::alloc` aligns each requested size
+up to 16 bytes before subtracting from the cursor. When `totalDofs` is not a multiple of 4
+(for example, 5 DOFs gives `sizeof(PxReal) * 5 * 5 = 100` bytes), the unrounded cursor was
+misaligned by 4, 8, or 12 bytes, causing `allocateScratchSpatialData` to hand misaligned
+`Cm::SpatialVectorF*` (`PX_ALIGN(16)`) pointers to `FeatherstoneArticulation::computeLinkVelocities`
+and fault on x86_64 `movaps` during `computeCoriolisAndCentrifugalForce` /
+`computeGeneralizedExternalForce` / floating-base `computeGeneralizedGravityForce`.
+
+Measured requirement: Unity 6000.0.71f1 Linux Editor evaluates
+`ArticulationBody.GetJointCoriolisCentrifugalForces`, `GetJointExternalForces`, and
+`GetJointGravityForces` on a 5-DOF fixed-base branching articulation and a 1-DOF movable-base
+articulation (`tests/projects/jointprojection`, `articulation-invdyn` profile, canonical
+reference `tests/projects/jointprojection/Reference/unity-6000.0.71f1/articulation-invdyn/values.jsonl`).
+Rounding `getScratchMemorySize()` to 16 bytes is an internal PhysX alignment fix required for
+`PxcScratchAllocator` on trees with `totalDofs % 4 != 0`, not a claim about Unity's internal
+allocator.
 
 ## Refresh Discrete bodies moved by CCD
 

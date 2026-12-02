@@ -603,7 +603,7 @@ PxU32 Sc::ArticulationSim::getScratchMemorySize() const
 		+ sizeof(Dy::SpatialMatrix) * linkCount					//compositeSpatialInertias;
 		+ sizeof(PxReal) * totalDofs * 5;						//jointVelocity, jointAcceleration, jointForces, jointPositions, jointFrictionForces
 
-	return totalSize;
+	return (totalSize + 15u) & ~15u;
 }
 
 void Sc::ArticulationSim::zeroCache(PxArticulationCache& cache) const
