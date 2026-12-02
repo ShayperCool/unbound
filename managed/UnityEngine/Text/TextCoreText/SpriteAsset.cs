@@ -551,6 +551,24 @@ namespace UnityEngine.TextCore.Text
             return null;
         }
 
+        static List<T> StableSortBy<T>(List<T> items, Func<T, uint> keySelector)
+        {
+            int count = items.Count;
+            var entries = new (uint key, int order, T value)[count];
+            for (int i = 0; i < count; i++)
+                entries[i] = (keySelector(items[i]), i, items[i]);
+            if (count > 1)
+                Array.Sort(entries, static (a, b) =>
+                {
+                    int cmp = a.key.CompareTo(b.key);
+                    return cmp != 0 ? cmp : a.order.CompareTo(b.order);
+                });
+            var sorted = new List<T>(count);
+            for (int i = 0; i < count; i++)
+                sorted.Add(entries[i].value);
+            return sorted;
+        }
+
         [Unbound.ImplementedIn("6000.0")]
         public void SortGlyphTable()
         {
@@ -561,19 +579,7 @@ namespace UnityEngine.TextCore.Text
             }
             if (m_SpriteGlyphTable == null || m_SpriteGlyphTable.Count == 0)
                 return;
-            // Stable insertion sort matching Unity's LINQ OrderBy(item => item.index).
-            for (int i = 1; i < m_SpriteGlyphTable.Count; i++)
-            {
-                var cur = m_SpriteGlyphTable[i];
-                uint key = cur.index;
-                int j = i - 1;
-                while (j >= 0 && m_SpriteGlyphTable[j].index > key)
-                {
-                    m_SpriteGlyphTable[j + 1] = m_SpriteGlyphTable[j];
-                    j--;
-                }
-                m_SpriteGlyphTable[j + 1] = cur;
-            }
+            m_SpriteGlyphTable = StableSortBy(m_SpriteGlyphTable, static item => item.index);
         }
 
         [Unbound.ImplementedIn("6000.0")]
@@ -586,19 +592,7 @@ namespace UnityEngine.TextCore.Text
             }
             if (m_SpriteCharacterTable == null || m_SpriteCharacterTable.Count == 0)
                 return;
-            // Stable insertion sort matching Unity's LINQ OrderBy(c => c.unicode).
-            for (int i = 1; i < m_SpriteCharacterTable.Count; i++)
-            {
-                var cur = m_SpriteCharacterTable[i];
-                uint key = cur.unicode;
-                int j = i - 1;
-                while (j >= 0 && m_SpriteCharacterTable[j].unicode > key)
-                {
-                    m_SpriteCharacterTable[j + 1] = m_SpriteCharacterTable[j];
-                    j--;
-                }
-                m_SpriteCharacterTable[j + 1] = cur;
-            }
+            m_SpriteCharacterTable = StableSortBy(m_SpriteCharacterTable, static c => c.unicode);
         }
 
         [Unbound.ImplementedIn("6000.0")]
