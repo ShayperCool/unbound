@@ -186,6 +186,16 @@ namespace UnityEditor
             return path != null && s_ByPath.TryGetValue(path, out var e) && e.Kind == "folder";
         }
 
+        /// <summary>Folders accepted by <see cref="FindAssets(string, string[])"/> without a
+        /// "Folder not found" warning: any valid folder plus the virtual <c>Packages</c> root
+        /// (tests/projects/packagefolders <c>find.packagesFolder</c> + <c>logs</c>).</summary>
+        static bool IsValidSearchFolder(string path)
+        {
+            if (IsValidFolder(path)) return true;
+            var normalized = path?.Replace('\\', '/').TrimEnd('/');
+            return string.Equals(normalized, "Packages", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>The folders directly in a folder, in EditorUtility.NaturalCompare's order;
         /// none for a path that is no folder (Packages too: tests/projects/packagefolders
         /// subFolders.*).</summary>
@@ -586,7 +596,32 @@ namespace UnityEditor
                 else if (token.StartsWith("ref:", StringComparison.OrdinalIgnoreCase)) { }
                 else names.Add(token);
             }
-            var folders = searchInFolders?.Select(f => f.TrimEnd('/') + "/").ToArray();
+            string[] folders = null;
+            if (searchInFolders != null)
+            {
+                if (Compat.CollectHierarchyDepsMeasured)
+                {
+                    if (searchInFolders.Length > 0)
+                    {
+                        var valid = new List<string>(searchInFolders.Length);
+                        foreach (var raw in searchInFolders)
+                        {
+                            if (!IsValidSearchFolder(raw))
+                            {
+                                Debug.LogWarning($"AssetDatabase.FindAssets: Folder not found: '{raw ?? ""}'");
+                                continue;
+                            }
+                            valid.Add(raw.Replace('\\', '/').TrimEnd('/') + "/");
+                        }
+                        if (valid.Count == 0) return Array.Empty<string>();
+                        folders = valid.ToArray();
+                    }
+                }
+                else
+                {
+                    folders = searchInFolders.Select(f => f.TrimEnd('/') + "/").ToArray();
+                }
+            }
             var result = new List<string>();
             foreach (var e in Entries)
             {
