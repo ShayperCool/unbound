@@ -43,6 +43,21 @@
 {"k":"edge.getKw1","v":"KW_LIVE,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
 {"k":"passkw.invalid","v":"nullS=False|badPass=False|badSub=False|defKw=True"}
 {"k":"passkw.getInvalid","v":"nullS=0|badPass=0"}
+{"k":"mixed.runtime","v":"sub=1|passes=2|sub0Passes=2|q=2005|matP=2|matQ=2005"}
+{"k":"mixed.findPass","v":"p0=-1|p1=0|p2=-1|p3=1|n0=P1_GL|n1=P3_GL"}
+{"k":"mixed.tags","v":"lm0=LM1|lm1=LM3|pt0=T1|pt1=T3"}
+{"k":"mixed.sdata","v":"sub=1|ser=1|active=0|s0P=2|ser0P=2|ser0Custom=MixedSub|p0Name=P1_GL|p1Name=P3_GL|p0Tag=T1|p1Tag=T3"}
+{"k":"mixed.passkw.has","v":"p0D3d=True|p0Gl1=False|p1Gl1=True|p1Gl2=False|p2Excl=True|p3Gl2=True|p4=False"}
+{"k":"mixed.passkw.get0","v":"KW_MIX_D3D,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"mixed.passkw.get1","v":"KW_MIX_GL1,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"mixed.passkw.get2","v":"KW_MIX_EXCL,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"mixed.passkw.get3","v":"KW_MIX_GL2,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"mixed.passkw.get4","v":""}
+{"k":"mixedSub.sdata","v":"sub=1|ser=2|sub0Custom=Sub1Mixed|sub0P=1|ser0Custom=Sub0D3D|ser1Custom=Sub1Mixed|q=2009"}
+{"k":"mixedSub.passkw.get00","v":"KW_SO_D3D,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"mixedSub.passkw.get10","v":"KW_SO_DROP,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"mixedSub.passkw.get11","v":"KW_SO_KEEP,STEREO_CUBEMAP_RENDER_ON,STEREO_INSTANCING_ON,STEREO_MULTIVIEW_ON,UNITY_SINGLE_PASS_STEREO"}
+{"k":"mixedSub.passkw.get12","v":""}
 {"k":"lm.before.hasSettings","v":"false"}
 {"k":"lm.def.lightmapper","v":"PathTracer"}
 {"k":"lm.def.lightmapsMode","v":"Single, Dual"}

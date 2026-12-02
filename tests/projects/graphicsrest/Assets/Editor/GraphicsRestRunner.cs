@@ -76,6 +76,7 @@ public static class GraphicsRestRunner
             RecordPassIdentifier();
             RecordShaderInfo();
             RecordShaderDataAndPassKeywords();
+            RecordMixedSubShaderPasses();
             RecordLightmapEditorSettings();
             s_Out.Append("{\"k\":\"complete\",\"v\":true}\n");
             File.WriteAllText(Path.Combine(dir, "values.jsonl"), s_Out.ToString(), new UTF8Encoding(false));
@@ -265,6 +266,62 @@ public static class GraphicsRestRunner
         // Invalid inputs for PassHasKeyword / GetPassKeywords
         Emit("passkw.invalid", $"nullS={TryEval(() => ShaderUtil.PassHasKeyword(null, pid00, kwA))}|badPass={TryEval(() => ShaderUtil.PassHasKeyword(multi, new PassIdentifier(0, 99), kwA))}|badSub={TryEval(() => ShaderUtil.PassHasKeyword(multi, new PassIdentifier(99, 0), kwA))}|defKw={TryEval(() => ShaderUtil.PassHasKeyword(multi, pid00, default))}");
         Emit("passkw.getInvalid", $"nullS={TryEval(() => ShaderUtil.GetPassKeywords(null, pid00)?.Length)}|badPass={TryEval(() => ShaderUtil.GetPassKeywords(multi, new PassIdentifier(0, 99))?.Length)}");
+    }
+
+    static string SortedPassKws(Shader shader, uint subIdx, uint passIdx) =>
+        string.Join(",", ShaderUtil.GetPassKeywords(shader, new PassIdentifier(subIdx, passIdx)).Select(k => k.name).OrderBy(n => n, StringComparer.Ordinal));
+
+    static void RecordMixedSubShaderPasses()
+    {
+        var mixed = Shader.Find("Probe/GraphicsRestMixed");
+        if (mixed != null)
+        {
+            var mat = new Material(mixed);
+            try
+            {
+                Emit("mixed.runtime", $"sub={mixed.subshaderCount}|passes={mixed.passCount}|sub0Passes={mixed.GetPassCountInSubshader(0)}|q={mixed.renderQueue}|matP={mat.passCount}|matQ={mat.renderQueue}");
+                Emit("mixed.findPass", $"p0={mat.FindPass("P0_D3D")}|p1={mat.FindPass("P1_GL")}|p2={mat.FindPass("P2_EXCL")}|p3={mat.FindPass("P3_GL")}|n0={mat.GetPassName(0)}|n1={mat.GetPassName(1)}");
+                Emit("mixed.tags", $"lm0={mixed.FindPassTagValue(0, new ShaderTagId("LightMode")).name}|lm1={mixed.FindPassTagValue(1, new ShaderTagId("LightMode")).name}|pt0={mixed.FindPassTagValue(0, 0, new ShaderTagId("PassTag")).name}|pt1={mixed.FindPassTagValue(0, 1, new ShaderTagId("PassTag")).name}");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(mat);
+            }
+
+            var sd = ShaderUtil.GetShaderData(mixed);
+            var s0 = sd.GetSubshader(0);
+            var ser0 = sd.GetSerializedSubshader(0);
+            Emit("mixed.sdata", $"sub={sd.SubshaderCount}|ser={sd.SerializedSubshaderCount}|active={sd.ActiveSubshaderIndex}|s0P={s0.PassCount}|ser0P={ser0.PassCount}|ser0Custom={ser0.FindTagValue(new ShaderTagId("Custom")).name}|p0Name={s0.GetPass(0).Name}|p1Name={s0.GetPass(1).Name}|p0Tag={s0.GetPass(0).FindTagValue(new ShaderTagId("PassTag")).name}|p1Tag={s0.GetPass(1).FindTagValue(new ShaderTagId("PassTag")).name}");
+
+            var kwD3d = new LocalKeyword(mixed, "KW_MIX_D3D");
+            var kwGl1 = new LocalKeyword(mixed, "KW_MIX_GL1");
+            var kwExcl = new LocalKeyword(mixed, "KW_MIX_EXCL");
+            var kwGl2 = new LocalKeyword(mixed, "KW_MIX_GL2");
+            Emit("mixed.passkw.has",
+                $"p0D3d={ShaderUtil.PassHasKeyword(mixed, new PassIdentifier(0, 0), kwD3d)}|p0Gl1={ShaderUtil.PassHasKeyword(mixed, new PassIdentifier(0, 0), kwGl1)}" +
+                $"|p1Gl1={ShaderUtil.PassHasKeyword(mixed, new PassIdentifier(0, 1), kwGl1)}|p1Gl2={ShaderUtil.PassHasKeyword(mixed, new PassIdentifier(0, 1), kwGl2)}" +
+                $"|p2Excl={ShaderUtil.PassHasKeyword(mixed, new PassIdentifier(0, 2), kwExcl)}|p3Gl2={ShaderUtil.PassHasKeyword(mixed, new PassIdentifier(0, 3), kwGl2)}" +
+                $"|p4={ShaderUtil.PassHasKeyword(mixed, new PassIdentifier(0, 4), kwGl2)}");
+            Emit("mixed.passkw.get0", SortedPassKws(mixed, 0, 0));
+            Emit("mixed.passkw.get1", SortedPassKws(mixed, 0, 1));
+            Emit("mixed.passkw.get2", SortedPassKws(mixed, 0, 2));
+            Emit("mixed.passkw.get3", SortedPassKws(mixed, 0, 3));
+            Emit("mixed.passkw.get4", SortedPassKws(mixed, 0, 4));
+        }
+
+        var mixedSub = Shader.Find("Probe/GraphicsRestMixedSubOrder");
+        if (mixedSub != null)
+        {
+            var osd = ShaderUtil.GetShaderData(mixedSub);
+            var os0 = osd.GetSubshader(0);
+            var oser0 = osd.GetSerializedSubshader(0);
+            var oser1 = osd.GetSerializedSubshader(1);
+            Emit("mixedSub.sdata", $"sub={osd.SubshaderCount}|ser={osd.SerializedSubshaderCount}|sub0Custom={os0.FindTagValue(new ShaderTagId("Custom")).name}|sub0P={os0.PassCount}|ser0Custom={oser0.FindTagValue(new ShaderTagId("Custom")).name}|ser1Custom={oser1.FindTagValue(new ShaderTagId("Custom")).name}|q={mixedSub.renderQueue}");
+            Emit("mixedSub.passkw.get00", SortedPassKws(mixedSub, 0, 0));
+            Emit("mixedSub.passkw.get10", SortedPassKws(mixedSub, 1, 0));
+            Emit("mixedSub.passkw.get11", SortedPassKws(mixedSub, 1, 1));
+            Emit("mixedSub.passkw.get12", SortedPassKws(mixedSub, 1, 2));
+        }
     }
 
     static void RecordLightmapEditorSettings()
