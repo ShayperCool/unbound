@@ -182,5 +182,35 @@ namespace UnityEngine.VFX
                 }
             }
         }
+
+        [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
+        internal static void ResyncMaterials(VisualEffectAsset asset)
+        {
+            if (!Compat.VfxResourceRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.VFX.VFXManager.ResyncMaterials");
+                return;
+            }
+            Object.ThrowIfNullArgument(asset, nameof(asset));
+            var path = AssetDatabase.GetAssetPath(asset);
+            var resource = !string.IsNullOrEmpty(path) ? UnityEditor.VFX.VisualEffectResource.GetResourceAtPath(path) : null;
+            if (resource == null) return;
+            var processors = asset.m_Data.Processors;
+            var models = resource.m_Models;
+            HashSet<Material> seen = null;
+            for (int s = 0; s < processors.Length && s < models.Length; s++)
+            {
+                var sysProcs = processors[s];
+                var sysModels = models[s];
+                for (int t = 0; t < sysProcs.Length && t < sysModels.Length; t++)
+                {
+                    if (sysProcs[t] is Material material && (seen ??= new HashSet<Material>(ReferenceEqualityComparer.Instance)).Add(material))
+                    {
+                        try { resource.SetupMaterial(material, sysModels[t]); }
+                        catch (Exception e) { Debug.LogException(e); }
+                    }
+                }
+            }
+        }
     }
 }

@@ -240,6 +240,20 @@ namespace Unbound.Runtime
         /// <summary>The layout of the events' attributes: the first CPU buffer, by attribute name id.</summary>
         internal int[] EventAttributeIds = Array.Empty<int>();
 
+        /// <summary>Replaces the compiled graph's constant value sheet in place (for <see cref="VisualEffectResource.SetValueSheet"/>).</summary>
+        internal void UpdateValues(VFXExpressionValueContainerDesc[] values)
+        {
+            Values = values ?? Array.Empty<VFXExpressionValueContainerDesc>();
+            Array.Fill(ConstantOf, -1);
+            for (int i = 0; i < Values.Length; i++)
+            {
+                var entry = Values[i];
+                if (entry == null) continue;
+                uint idx = entry.expressionIndex;
+                if (idx < (uint)ConstantOf.Length) ConstantOf[idx] = i;
+            }
+        }
+
         /// <summary>Resolves the names lookups go by and lays out the expression values; called
         /// once the arrays are set.</summary>
         internal void Seal()

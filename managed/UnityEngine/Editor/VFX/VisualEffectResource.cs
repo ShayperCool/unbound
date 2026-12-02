@@ -413,5 +413,86 @@ namespace UnityEditor.VFX
                         return material;
             return null;
         }
+
+        [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
+        public void SetValueSheet(VFXExpressionValueContainerDesc[] values)
+        {
+            if (!Compat.VfxResourceRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.VFX.VisualEffectResource.SetValueSheet");
+                return;
+            }
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            var copy = new VFXExpressionValueContainerDesc[values.Length];
+            Array.Copy(values, copy, values.Length);
+            if (!ReferenceEquals(m_Data, VisualEffectCompiledData.Empty))
+                m_Data.UpdateValues(copy);
+            var targetAsset = asset;
+            if (targetAsset != null && !ReferenceEquals(targetAsset.m_Data, VisualEffectCompiledData.Empty))
+            {
+                if (!ReferenceEquals(targetAsset.m_Data, m_Data))
+                    targetAsset.m_Data.UpdateValues(copy);
+                foreach (var o in ObjectRegistry.All(typeof(VisualEffect)))
+                    if (o is VisualEffect effect && !effect.IsPersistentAsset && effect.visualEffectAsset == targetAsset)
+                        effect.RefreshConstants();
+            }
+        }
+
+        [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
+        [Unbound.EditorFaithful("Unbound already separates VisualEffectResource from its imported VisualEffectAsset (tests/projects/vfxresourcerest resource.validate)")]
+        public void ValidateAsset()
+        {
+            if (!Compat.VfxResourceRestMeasured)
+                Stubs.NotImplemented("UnityEditor.VFX.VisualEffectResource.ValidateAsset");
+        }
+
+        [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
+        [Unbound.EditorFaithful("DeleteAtPath leaves .vfx files on disk and Unbound keeps no separate unwritten-resource registry (tests/projects/vfxresourcerest resource.deleteAtPath.existing)")]
+        public static void DeleteAtPath(string path)
+        {
+            if (!Compat.VfxResourceRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.VFX.VisualEffectResource.DeleteAtPath");
+                return;
+            }
+            // Measured on Unity 6000.0.71f1 (tests/projects/vfxresourcerest resource.deleteAtPath.existing):
+            // DeleteAtPath does not delete the .vfx file on disk and returns without throwing for both
+            // existing and missing paths; Unbound keeps no separate unwritten-resource path registry.
+        }
+
+        [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
+        public void SetAssetPath(string path)
+        {
+            if (!Compat.VfxResourceRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
+                return;
+            }
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(path)))
+            {
+                Debug.LogError($"Invalid path:{path}");
+                return;
+            }
+            if (!ReferenceEquals(VisualEffectImports.ResourceAtPath(path), this))
+                Stubs.Ignored("UnityEditor.VFX.VisualEffectResource.SetAssetPath",
+                    "rebinding a VisualEffectResource to another existing asset path is not implemented");
+        }
+
+        [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
+        public void ShowGeneratedShaderFile(int index, int line = 0)
+        {
+            if (!Compat.VfxResourceRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.VFX.VisualEffectResource.ShowGeneratedShaderFile");
+                return;
+            }
+            if (index < 0 || index >= m_ShaderSources.Length)
+            {
+                Debug.LogError("Invalid shader source index");
+                return;
+            }
+            Stubs.Ignored("UnityEditor.VFX.VisualEffectResource.ShowGeneratedShaderFile",
+                "opening a generated shader file in an external code editor is not supported in Unbound");
+        }
     }
 }
