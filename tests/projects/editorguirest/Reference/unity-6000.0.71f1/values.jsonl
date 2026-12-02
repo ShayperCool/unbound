@@ -19,7 +19,7 @@
 {"k":"canCache.decoratorDrawer","v":true}
 {"k":"canCache.editorGui","v":[false,false]}
 {"k":"styles.fonts","v":["Inter-Regular","Inter-SemiBold","Inter-Small","Inter-SemiBold",true,false,false]}
-{"k":"styles.fonts.metrics","v":[["Inter-SemiBold",12,true,14,["Inter"]],["Inter-Small",11,true,13,["Inter","Inter Small"]],["Inter-SemiBold",12,true,14,["Inter"]]]}
+{"k":"styles.fonts.metrics","v":[["Inter-Regular",12,true,14,["Inter"]],["Inter-SemiBold",12,true,14,["Inter"]],["Inter-Small",11,true,13,["Inter","Inter Small"]],["Inter-SemiBold",12,true,14,["Inter"]]]}
 {"k":"delayedText.overloads","v":["hello",false,18,false,18,false,120,18]}
 {"k":"styles.knobSizes","v":[[40,40],[29,29]]}
 {"k":"styles.guiStyles","v":["ControlLabel",true,"MiniTextField","BoldToggle","FrameBox","",true,"HelpBoxLabel",true,true]}
