@@ -18269,7 +18269,6 @@
 {"key":"UnityEditor.TerrainTools.TerrainPaintToolWithOverlays`1/@factory","status":"excluded","value":"open-generic"}
 {"key":"UnityEditor.TerrainTools.TerrainPaintTool`1/@factory","status":"excluded","value":"open-generic"}
 {"key":"UnityEditorInternal.SpriteMaskUtility/@factory","status":"excluded","value":"static"}
-{"key":"complete","status":"value","value":"1"}
 {"key":"UnityEditor.SpriteInspector/@factory","status":"value","value":"scriptable"}
 {"key":"UnityEditor.SpriteInspector/Property/UnityEditor.Editor/hasUnsavedChanges","status":"value","value":"false"}
 {"key":"UnityEditor.SpriteInspector/Property/UnityEditor.Editor/saveChangesMessage","status":"value","value":"null"}
@@ -18279,3 +18278,4 @@
 {"key":"UnityEditor.SpriteInspector/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:0"}
 {"key":"UnityEditor.SpriteInspector/Property/UnityEngine.Object/name","status":"value","value":"string:"}
 {"key":"UnityEditorInternal.InternalSpriteUtility/@factory","status":"value","value":"class"}
+{"key":"complete","status":"value","value":"1"}
