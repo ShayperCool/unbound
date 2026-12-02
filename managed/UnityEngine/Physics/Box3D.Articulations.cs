@@ -122,6 +122,18 @@ namespace Unbound.Box3D
         internal static partial Vector3 ua3_articulation_get_accumulated_torque(ulong handle, float step);
 
         [LibraryImport(Library)]
+        internal static partial int ua3_articulation_get_dense_jacobian(ulong handle, out int rows, out int cols,
+            float* outValues, int capacity);
+
+        [LibraryImport(Library)]
+        internal static partial int ua3_articulation_get_tree_inverse_dynamics(ulong handle, int mode, float step,
+            float* outValues, int capacity);
+
+        [LibraryImport(Library)]
+        internal static partial Vector3 ua3_articulation_get_closest_point(ulong handle, Vector3 linkPos,
+            Quaternion linkRot, Vector3 point);
+
+        [LibraryImport(Library)]
         internal static partial void ua3_articulation_teleport_root(ulong handle, Vector3 position, Quaternion rotation);
 
         [LibraryImport(Library)]

@@ -9,26 +9,9 @@ namespace UnityEngine
 {
     unsafe partial class ArticulationBody
     {
-        [global::Unbound.Stub] public global::UnityEngine.Vector3 GetClosestPoint(global::UnityEngine.Vector3 point) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.GetClosestPoint"); return default; }
-        [global::Unbound.Stub] public int GetDenseJacobian(ref global::UnityEngine.ArticulationJacobian jacobian) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.GetDenseJacobian"); return default; }
-        [global::Unbound.Stub] public global::UnityEngine.ArticulationReducedSpace GetJointForcesForAcceleration(global::UnityEngine.ArticulationReducedSpace acceleration) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.GetJointForcesForAcceleration"); return default; }
-        [global::Unbound.Stub] public int GetJointGravityForces(global::System.Collections.Generic.List<float> forces) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.GetJointGravityForces"); return default; }
-        [global::Unbound.Stub] public int GetJointCoriolisCentrifugalForces(global::System.Collections.Generic.List<float> forces) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.GetJointCoriolisCentrifugalForces"); return default; }
-        [global::Unbound.Stub] public int GetJointExternalForces(global::System.Collections.Generic.List<float> forces, float step) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.GetJointExternalForces"); return default; }
-        [global::Unbound.Stub] public void PublishTransform() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.PublishTransform"); }
-        [global::Unbound.Stub] public void SnapAnchorToClosestContact() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.SnapAnchorToClosestContact"); }
         public global::UnityEngine.LayerMask excludeLayers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.excludeLayers"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.excludeLayers"); } }
         public global::UnityEngine.LayerMask includeLayers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.includeLayers"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.includeLayers"); } }
         public global::UnityEngine.CollisionDetectionMode collisionDetectionMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode"); } }
-    }
-    [global::Unbound.Stub]
-    public unsafe partial struct ArticulationJacobian
-    {
-        [global::Unbound.Stub] public ArticulationJacobian(int rows, int cols) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.ctor"); }
-        public float this[int p0, int p1] { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.this[]"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.this[]"); } }
-        public int rows { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.rows"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.rows"); } }
-        public int columns { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.columns"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.columns"); } }
-        public global::System.Collections.Generic.List<float> elements { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.elements"); return new global::System.Collections.Generic.List<float>(); } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationJacobian.elements"); } }
     }
     unsafe partial class CharacterController
     {
