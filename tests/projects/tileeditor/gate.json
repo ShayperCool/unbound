@@ -1,0 +1,23 @@
+{
+  "commands": [
+    "python3 tests/projects/tileeditor/run.py gate"
+  ],
+  "summary": "tileeditor: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/CustomEditorAttributes.cs",
+    "managed/UnityEngine/Editor/EditorGUI.MultiFields.cs",
+    "managed/UnityEngine/Editor/EditorGUI.PreviewTextures.cs",
+    "managed/UnityEngine/Editor/EditorGUIState.cs",
+    "managed/UnityEngine/Editor/EditorPlayMode.cs",
+    "managed/UnityEngine/Editor/EditorSpriteUtils.cs",
+    "managed/UnityEngine/Editor/Editors.cs",
+    "managed/UnityEngine/Editor/TileEditor.cs",
+    "managed/UnityEngine/Math/Matrix4x4.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "managed/UnityEngine/Tilemap/Tiles.cs",
+    "tests/projects/tileeditor/",
+    "tests/projects/analyticssession/ProjectSettings/",
+    "tests/projects/imguiskin/Assets/Editor/",
+    "tests/projects/imguiskin/Assets/Scenes/"
+  ]
+}
