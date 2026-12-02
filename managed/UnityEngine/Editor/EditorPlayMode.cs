@@ -107,8 +107,21 @@ namespace UnityEditor
         [global::Unbound.Stub]
         protected virtual void OnDisable() => Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDisable");
 
-        [global::Unbound.Stub]
-        protected virtual void OnDestroy() => Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDestroy");
+        [Unbound.ImplementedIn("6000.0")]
+        protected virtual void OnDestroy()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDestroy");
+                return;
+            }
+            if (m_Tracker != null)
+            {
+                var trackerToDestroy = m_Tracker;
+                m_Tracker = null;
+                trackerToDestroy.Destroy();
+            }
+        }
 
         [global::Unbound.Stub] public virtual void AddItemsToMenu(GenericMenu menu) { Stubs.NotImplemented("UnityEditor.PropertyEditor.AddItemsToMenu"); }
 

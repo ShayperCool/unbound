@@ -320,13 +320,30 @@ public sealed class EditorWindowGuiProbe : MonoBehaviour
         SetTrackerDataMode(t, 3); // DataMode.Runtime
         int runtimeDataMode = Convert.ToInt32(GetTrackerDataMode(t));
         bool afterDataMode = t.isDirty;
+        t.ForceRebuild();
+        bool dirtyBeforeDestroy = t.isDirty;
         t.Destroy();
+        bool dirtyAfterDestroy = t.isDirty;
+        int modeAfterDestroy = (int)t.inspectorMode;
+        int dataModeAfterDestroy = Convert.ToInt32(GetTrackerDataMode(t));
+        t.ForceRebuild();
+        t.inspectorMode = InspectorMode.Debug;
+        SetTrackerDataMode(t, 3);
+        bool dirtyAfterWrites = t.isDirty;
+        int modeAfterWrites = (int)t.inspectorMode;
+        int dataModeAfterWrites = Convert.ToInt32(GetTrackerDataMode(t));
+        var t2 = new ActiveEditorTracker();
+        t2.Destroy();
+        bool destroyedEqualsOther = t.Equals(t2);
+        bool destroyedHashEqual = t.GetHashCode() == t2.GetHashCode();
         Put("tracker/transitions",
             initialDirty, initialMode, initialDataMode, initialUnsaved, initialNoMulti, eqShared,
             afterSameMode, afterDebugMode, debugMode,
             afterClear, afterRebuildClean, afterForce, afterRebuildDirty,
             runtimeDataMode, afterDataMode,
-            t.isDirty, (int)t.inspectorMode, t.Equals(t), t.activeEditors.Length);
+            dirtyBeforeDestroy, dirtyAfterDestroy, modeAfterDestroy, dataModeAfterDestroy,
+            dirtyAfterWrites, modeAfterWrites, dataModeAfterWrites,
+            t.Equals(t), destroyedEqualsOther, destroyedHashEqual, t.activeEditors.Length);
 
         var peType = typeof(EditorWindow).Assembly.GetType("UnityEditor.PropertyEditor");
         var iwType = typeof(EditorWindow).Assembly.GetType("UnityEditor.InspectorWindow");

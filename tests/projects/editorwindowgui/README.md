@@ -18,8 +18,9 @@ The Unity 6000.0.71f1 Play mode capture (windowed Linux GPU Editor, two identica
 - `ActiveEditorTracker`, `PropertyEditor.tracker`, and `InspectorWindow.tracker` (`tracker/*`):
   Play-mode entry dirtying of `sharedTracker` and pre-existing trackers while `fallbackTracker`
   stays clean, `inspectorMode`/`dataMode`/`ClearDirty`/`RebuildIfNecessary`/`ForceRebuild`/`Destroy`
-  transitions, and `PropertyEditor` / concurrent `InspectorWindow` tracker isolation and
-  `GetInspectors()` lifecycle.
+  transitions (including diverged pre-`Destroy` state reset, post-`Destroy` mutability, and
+  distinct destroyed-instance identity), and `PropertyEditor` / concurrent `InspectorWindow`
+  tracker isolation and `GetInspectors()` lifecycle.
 
 ```sh
 UNBOUND_PROBE_UNITY_VERSION=6000.0.71f1 python3 tests/projects/editorwindowgui/run.py record --label native-a
