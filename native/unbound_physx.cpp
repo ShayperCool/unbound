@@ -1485,7 +1485,7 @@ static void apply_articulation_joint_drives( PxArticulationJointReducedCoordinat
 											 uint32_t motions, const ua3_articulation_drive_def drives[3],
 											 float maxJointVelocity )
 {
-	if ( maxJointVelocity >= 0.0f )
+	if ( std::isfinite( maxJointVelocity ) )
 	{
 		joint->setMaxJointVelocity( maxJointVelocity );
 	}

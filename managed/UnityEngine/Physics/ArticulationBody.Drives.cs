@@ -74,15 +74,19 @@ namespace UnityEngine
 
     public partial class ArticulationBody
     {
+        // Unity 6000.0.71f1 ignores SetDriveLimits updates whose deltas are below 1e-6
+        // (tests/projects/jointprojection articulation-drives validate/small-limits-y).
         const float LimitEpsilon = 1e-6f;
-        const string NonFiniteDriveError = "Supplied Articulation Body Drive property is not finite. The drive property was not set.";
+        const string NonFiniteDriveStructError = "The supplied joint drive has non-finite values. The drive was not set.";
+        const string NonFiniteDrivePropertyError = "Supplied Articulation Body Drive property is not finite. The drive property was not set.";
 
         static ArticulationDrive DefaultDrive() => new ArticulationDrive { forceLimit = float.MaxValue };
 
         ArticulationDrive m_XDrive = DefaultDrive();
         ArticulationDrive m_YDrive = DefaultDrive();
         ArticulationDrive m_ZDrive = DefaultDrive();
-        float m_MaxJointVelocity = -1f;
+        // NaN means "not explicitly set by script; keep the native joint default (100)".
+        float m_MaxJointVelocity = float.NaN;
         bool m_DrivesDirty;
 
         public ArticulationDrive xDrive
@@ -108,10 +112,10 @@ namespace UnityEngine
             get
             {
                 if (!Compat.ArticulationPhysicsMeasured) return 0f;
-                PhysicsWorld.Flush();
+                PhysicsWorld.FlushArticulationSettings();
                 if (m_Link != 0 && m_ParentBody != null)
                     return B3.ua3_articulation_get_max_joint_velocity(m_Link);
-                return m_MaxJointVelocity >= 0f && !isRoot ? m_MaxJointVelocity : 0f;
+                return 0f;
             }
             set
             {
@@ -201,7 +205,7 @@ namespace UnityEngine
         bool CheckFinite(float value)
         {
             if (float.IsFinite(value)) return true;
-            Debug.LogError(NonFiniteDriveError, this);
+            Debug.LogError(NonFiniteDrivePropertyError, this);
             return false;
         }
 
@@ -212,7 +216,7 @@ namespace UnityEngine
                 !float.IsFinite(value.forceLimit) || !float.IsFinite(value.target) ||
                 !float.IsFinite(value.targetVelocity))
             {
-                Debug.LogError(NonFiniteDriveError, this);
+                Debug.LogError(NonFiniteDriveStructError, this);
                 return;
             }
             value.lowerLimit = Mathf.Min(value.lowerLimit, value.upperLimit);
@@ -276,7 +280,7 @@ namespace UnityEngine
         unsafe ArticulationReducedSpace ReadJointDofs(uint cacheFlag)
         {
             if (!Compat.ArticulationPhysicsMeasured) return default;
-            PhysicsWorld.Flush();
+            PhysicsWorld.FlushArticulationSettings();
             if (m_Link == 0 || m_ParentBody == null) return default;
             float* buf = stackalloc float[3];
             int count = B3.ua3_articulation_get_joint_dofs(m_Link, cacheFlag, buf);
@@ -292,7 +296,7 @@ namespace UnityEngine
         unsafe void WriteJointDofs(uint cacheFlag, ArticulationReducedSpace value)
         {
             if (!Compat.ArticulationPhysicsMeasured) return;
-            PhysicsWorld.Flush();
+            PhysicsWorld.FlushArticulationSettings();
             if (m_Link == 0 || m_ParentBody == null || value.dofCount <= 0 || value.dofCount > 3) return;
             float* buf = stackalloc float[3];
             for (int i = 0; i < value.dofCount; i++)

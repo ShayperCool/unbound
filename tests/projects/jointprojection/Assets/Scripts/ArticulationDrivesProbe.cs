@@ -11,6 +11,7 @@ public sealed class ArticulationDrivesProbe : MonoBehaviour
     static string Output => Environment.GetEnvironmentVariable("ARTICULATION_DRIVES_OUT");
     static string F(float value) => value.ToString("R", CultureInfo.InvariantCulture);
     static string B(bool value) => value ? "true" : "false";
+    static string S(string value) => "\"" + (value ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r") + "\"";
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Launch()
@@ -98,8 +99,23 @@ public sealed class ArticulationDrivesProbe : MonoBehaviour
                 defChild.SetDriveLimits(ArticulationDriveAxis.X, 20f, -5f);
                 Row(file, "validate/after-invalid-and-limits", DriveVec(defChild.xDrive));
                 Row(file, "validate/error-count", logs.Count.ToString(CultureInfo.InvariantCulture));
+                Row(file, "validate/error-message", S(logs.Count > 0 ? logs[0] : ""));
+
+                // Small delta limits control (tests whether SetDriveLimits applies or drops < 1e-6 deltas)
+                defChild.SetDriveLimits(ArticulationDriveAxis.Y, 0f, 5e-7f);
+                Row(file, "validate/small-limits-y", $"[{F(defChild.yDrive.lowerLimit)},{F(defChild.yDrive.upperLimit)}]");
             }
             finally { Application.logMessageReceived -= capture; }
+
+            // Inactive child maxJointVelocity before and after activation
+            var inactGo = new GameObject("InactiveChild");
+            inactGo.SetActive(false);
+            inactGo.transform.SetParent(defRoot.transform, false);
+            var inactChild = inactGo.AddComponent<ArticulationBody>();
+            inactChild.jointType = ArticulationJointType.RevoluteJoint;
+            Row(file, "defaults/inactive-child-maxvel", F(inactChild.maxJointVelocity));
+            inactGo.SetActive(true);
+            Row(file, "defaults/reactivated-child-maxvel", F(inactChild.maxJointVelocity));
             defRoot.gameObject.SetActive(false);
 
             // 2. Revolute joint limits stopping gravity swing (anchor at parent pivot so gravity exerts torque)
@@ -370,6 +386,24 @@ public sealed class ArticulationDrivesProbe : MonoBehaviour
             Row(file, "chain/after-vel-force-l1-jpos", Space(link1.jointPosition));
             Row(file, "chain/after-vel-force-l2-jpos", Space(link2.jointPosition));
             Row(file, "chain/after-vel-force-l2-jvel", Space(link2.jointVelocity));
+
+            // 9. Live maxJointVelocity read-after-write, negative write, and post-rebuild persistence
+            var liveRoot = Body("LiveMaxVelRoot", new Vector3(115f, 30f, 0f));
+            liveRoot.immovable = true;
+            var liveChild = Body("LiveMaxVelChild", Vector3.right * 2f, liveRoot.transform);
+            liveChild.useGravity = false;
+            liveChild.jointType = ArticulationJointType.RevoluteJoint;
+            Step(1);
+            liveChild.maxJointVelocity = 5f;
+            Row(file, "maxvel/live-read-after-set", F(liveChild.maxJointVelocity));
+            liveChild.maxJointVelocity = -5f;
+            Row(file, "maxvel/after-negative-set", F(liveChild.maxJointVelocity));
+            Step(1);
+            Row(file, "maxvel/after-negative-step", F(liveChild.maxJointVelocity));
+            var liveSib = Body("LiveMaxVelSib", Vector3.left * 2f, liveRoot.transform);
+            liveSib.jointType = ArticulationJointType.RevoluteJoint;
+            Row(file, "maxvel/after-sibling-added", F(liveChild.maxJointVelocity));
+            liveRoot.gameObject.SetActive(false);
 
             bool oobThrew = false;
             try { var _ = new ArticulationReducedSpace(1f)[1]; }

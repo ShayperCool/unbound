@@ -4,6 +4,10 @@
 {"k":"validate/clamped-xdrive","v":[10,10,25,4,50,5,2,0]}
 {"k":"validate/after-invalid-and-limits","v":[-5,-5,25,4,50,5,2,0]}
 {"k":"validate/error-count","v":6}
+{"k":"validate/error-message","v":"The supplied joint drive has non-finite values. The drive was not set."}
+{"k":"validate/small-limits-y","v":[0,0]}
+{"k":"defaults/inactive-child-maxvel","v":0}
+{"k":"defaults/reactivated-child-maxvel","v":100}
 {"k":"revolute/limit-pos","v":[1.41421318,-1.41421318,-6.983118E-08]}
 {"k":"revolute/limit-jpos","v":[1,0.7853982]}
 {"k":"revolute/limit-jvel","v":[1,0]}
@@ -42,5 +46,9 @@
 {"k":"chain/after-vel-force-l1-jpos","v":[1,0.6155224]}
 {"k":"chain/after-vel-force-l2-jpos","v":[1,-0.149132445]}
 {"k":"chain/after-vel-force-l2-jvel","v":[1,1.68128932]}
+{"k":"maxvel/live-read-after-set","v":5}
+{"k":"maxvel/after-negative-set","v":-5}
+{"k":"maxvel/after-negative-step","v":-5}
+{"k":"maxvel/after-sibling-added","v":-5}
 {"k":"reducedspace/oob-indexoutofrange","v":true}
 {"k":"complete","v":true}
