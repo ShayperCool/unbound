@@ -1052,3 +1052,15 @@ The `FastAction` and `TextEventManager` slice adds five inventory entries
 6000.0.71f1 Linux GPU Editor captures. All five new rows match Unbound directly;
 none allocates a `ScriptableObject` or `UnityEngine.Object`, so no existing
 reference row or queued `instanceID` changes.
+
+The HDR color field, async GPU readback, shader compiler data, and graphics
+tool analytics slice adds six inventory entries
+(`UnityEditor.ColorPickerHDRConfig` `no-public-parameterless-constructor`,
+`UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic` and
+`UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic` `class`, and
+`UnityEditor.Rendering.ShaderCompilerData`,
+`UnityEditor.Rendering.ShaderSnippetData`, and
+`UnityEngine.Rendering.PlatformKeywordSet` `struct`) and 16 byte-identical rows
+from two agreeing Unity 6000.0.71f1 Linux GPU Editor captures. All 16 new rows
+match Unbound directly. None of the six types allocates a `UnityEngine.Object`,
+so no existing reference row or queued `instanceID` changes.

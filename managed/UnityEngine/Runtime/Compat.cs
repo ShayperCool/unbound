@@ -1690,6 +1690,16 @@ namespace Unbound.Runtime
         internal const string CollectHierarchyDepsFamily = "6000.0";
         internal static bool CollectHierarchyDepsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>ColorPickerHDRConfig</c>, obsolete <c>ColorPickerHDRConfig</c> overloads of
+        /// <c>EditorGUI.ColorField</c>, <c>EditorGUILayout.ColorField</c>, and
+        /// <c>MaterialEditor.TexturePropertyWithHDRColor</c>, <c>AsyncGPUReadback.RequestIntoNativeArrayAsync</c>
+        /// / <c>RequestIntoNativeSliceAsync</c>, <c>PlatformKeywordSet</c>, <c>ShaderSnippetData</c>,
+        /// <c>ShaderCompilerData</c>, <c>GraphicsToolLifetimeAnalytic</c>, and
+        /// <c>GraphicsToolUsageAnalytic</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/hdrreadbacksrp</c>). Other release families keep reporting
+        /// <c>Stubs.NotImplemented</c> on those members.</summary>
+        internal static bool HdrReadbackSrpMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary><c>GameObjectUtility</c> (duplicate and missing-script helpers),
         /// <c>UnityEditor.Callbacks</c> ordering attributes and <c>OrderedCallbackCollection</c>,
         /// <c>EditorGUIUtility</c> scopes and resource-cleanup helpers,

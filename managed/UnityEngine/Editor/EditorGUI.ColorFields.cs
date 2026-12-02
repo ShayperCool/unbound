@@ -7,6 +7,28 @@ using UnityEngine;
 
 namespace UnityEditor
 {
+    [Serializable, Obsolete]
+    public partial class ColorPickerHDRConfig
+    {
+        public float minBrightness;
+        public float maxBrightness;
+        public float minExposureValue;
+        public float maxExposureValue;
+
+        public ColorPickerHDRConfig(float minBrightness, float maxBrightness, float minExposureValue, float maxExposureValue)
+        {
+            if (!Compat.HdrReadbackSrpMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.ColorPickerHDRConfig.ctor");
+                return;
+            }
+            this.minBrightness = minBrightness;
+            this.maxBrightness = maxBrightness;
+            this.minExposureValue = minExposureValue;
+            this.maxExposureValue = maxExposureValue;
+        }
+    }
+
     /// <summary>
     /// EditorGUI's colour, curve and gradient fields as Unity 6000.0's C# does them: keyboard-
     /// focusable controls that open their editor window on a click or Space/Return (the colour
@@ -65,6 +87,17 @@ namespace UnityEditor
             if (!PickerFieldsMeasured("ColorField")) return value;
             int id = GUIUtility.GetControlID(s_ColorHash, FocusType.Keyboard, position);
             return DoColorField(PrefixLabel(position, id, label), id, value, showEyedropper, showAlpha, hdr);
+        }
+
+        [Obsolete("Use EditorGUI.ColorField(Rect position, GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr)")]
+        public static Color ColorField(Rect position, GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, ColorPickerHDRConfig hdrConfig)
+        {
+            if (!Compat.HdrReadbackSrpMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.ColorField");
+                return default;
+            }
+            return ColorField(position, label, value, showEyedropper, showAlpha, hdr);
         }
 
         static Color DoColorField(Rect position, int id, Color value, bool showEyedropper, bool showAlpha, bool hdr)
@@ -374,6 +407,17 @@ namespace UnityEditor
 
         public static Color ColorField(GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, params GUILayoutOption[] options) =>
             EditorGUI.ColorField(GetControlRect(true, EditorGUI.kSingleLineHeight, EditorGUI.ColorFieldStyle, options), label, value, showEyedropper, showAlpha, hdr);
+
+        [Obsolete("Use EditorGUILayout.ColorField(GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, params GUILayoutOption[] options)")]
+        public static Color ColorField(GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, ColorPickerHDRConfig hdrConfig, params GUILayoutOption[] options)
+        {
+            if (!Compat.HdrReadbackSrpMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUILayout.ColorField");
+                return default;
+            }
+            return ColorField(label, value, showEyedropper, showAlpha, hdr);
+        }
 
         // The curve fields take the colour field's style for their rect, as the Editor's do.
         public static AnimationCurve CurveField(AnimationCurve value, params GUILayoutOption[] options) =>

@@ -1,0 +1,15 @@
+{
+  "commands": [
+    "python3 tests/projects/hdrreadbacksrp/run.py gate"
+  ],
+  "summary": "hdrreadbacksrp: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/EditorGUI.ColorFields.cs",
+    "managed/UnityEngine/Editor/MaterialEditor.Fields.cs",
+    "managed/UnityEngine/Graphics/AsyncReadback.Awaitable.cs",
+    "managed/UnityEngine/Editor/ShaderData.cs",
+    "managed/UnityEngine/Editor/EditorServices.cs",
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "tests/projects/hdrreadbacksrp/"
+  ]
+}

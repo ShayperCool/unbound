@@ -1008,6 +1008,17 @@ namespace UnityEditor
             return r;
         }
 
+        [Obsolete("Use TexturePropertyWithHDRColor(GUIContent label, MaterialProperty textureProp, MaterialProperty colorProperty, bool showAlpha)")]
+        public Rect TexturePropertyWithHDRColor(GUIContent label, MaterialProperty textureProp, MaterialProperty colorProperty, ColorPickerHDRConfig hdrConfig, bool showAlpha)
+        {
+            if (!Compat.HdrReadbackSrpMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.MaterialEditor.TexturePropertyWithHDRColor");
+                return default;
+            }
+            return TexturePropertyWithHDRColor(label, textureProp, colorProperty, showAlpha);
+        }
+
         [Unbound.ImplementedIn(Compat.EditorMaterialEditorFamily)]
         public Rect TexturePropertyWithHDRColor(GUIContent label, MaterialProperty textureProp, MaterialProperty colorProperty, bool showAlpha)
         {

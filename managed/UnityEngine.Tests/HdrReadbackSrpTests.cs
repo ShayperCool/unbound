@@ -1,0 +1,312 @@
+#pragma warning disable 612, 618
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Runtime.Loader;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Unbound.Runtime;
+using Unity.Collections;
+using UnityEditor;
+using UnityEditor.Rendering;
+using UnityEditor.Rendering.Analytics;
+using UnityEngine;
+using UnityEngine.Analytics;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
+using Xunit;
+using Object = UnityEngine.Object;
+
+namespace UnityEngine.Tests
+{
+    public class HdrReadbackSrpTests
+    {
+        sealed class CollectingLogHandler : ILogHandler
+        {
+            readonly List<string> m_Messages;
+            public CollectingLogHandler(List<string> messages) => m_Messages = messages;
+            public void LogFormat(LogType logType, Object context, string format, params object[] args)
+                => m_Messages.Add(args == null || args.Length == 0 ? format : string.Format(format, args));
+            public void LogException(Exception exception, Object context)
+                => m_Messages.Add(exception?.ToString() ?? "");
+        }
+
+        [Fact]
+        public void ColorPickerHDRConfig_StoresAllFourFields()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var cfg = new ColorPickerHDRConfig(0.125f, 99f, -10f, 10f);
+                Assert.Equal(0.125f, cfg.minBrightness);
+                Assert.Equal(99f, cfg.maxBrightness);
+                Assert.Equal(-10f, cfg.minExposureValue);
+                Assert.Equal(10f, cfg.maxExposureValue);
+            }
+        }
+
+        [Fact]
+        public void ShaderSnippetCompilerAndPlatformKeywordSet_WorkOnMeasuredRelease()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var snippet = new ShaderSnippetData
+                {
+                    m_ShaderType = ShaderType.Fragment,
+                    m_PassType = PassType.ForwardBase,
+                    m_PassName = "Forward",
+                    m_Pass = new PassIdentifier(1, 2),
+                };
+                Assert.Equal(ShaderType.Fragment, snippet.shaderType);
+                Assert.Equal(PassType.ForwardBase, snippet.passType);
+                Assert.Equal("Forward", snippet.passName);
+                Assert.Equal(1u, snippet.pass.SubshaderIndex);
+                Assert.Equal(2u, snippet.pass.PassIndex);
+
+                var defSnippet = default(ShaderSnippetData);
+                Assert.Equal((ShaderType)0, defSnippet.shaderType);
+                Assert.Equal(PassType.Normal, defSnippet.passType);
+                Assert.Null(defSnippet.passName);
+
+                var compiler = new ShaderCompilerData
+                {
+                    m_ShaderRequirements = ShaderRequirements.Compute,
+                    m_GraphicsTier = GraphicsTier.Tier3,
+                    m_ShaderCompilerPlatform = ShaderCompilerPlatform.Vulkan,
+                    m_BuildTarget = BuildTarget.StandaloneLinux64,
+                };
+                Assert.Equal(ShaderRequirements.Compute, compiler.shaderRequirements);
+                Assert.Equal(GraphicsTier.Tier3, compiler.graphicsTier);
+                Assert.Equal(ShaderCompilerPlatform.Vulkan, compiler.shaderCompilerPlatform);
+                Assert.Equal(BuildTarget.StandaloneLinux64, compiler.buildTarget);
+
+                var pks = default(PlatformKeywordSet);
+                Assert.False(pks.IsEnabled(BuiltinShaderDefine.UNITY_NO_DXT5nm));
+                pks.Enable(BuiltinShaderDefine.UNITY_NO_DXT5nm);
+                pks.Enable(BuiltinShaderDefine.UNITY_ENABLE_REFLECTION_BUFFERS);
+                Assert.True(pks.IsEnabled(BuiltinShaderDefine.UNITY_NO_DXT5nm));
+                Assert.True(pks.IsEnabled(BuiltinShaderDefine.UNITY_ENABLE_REFLECTION_BUFFERS));
+                pks.Disable(BuiltinShaderDefine.UNITY_NO_DXT5nm);
+                Assert.False(pks.IsEnabled(BuiltinShaderDefine.UNITY_NO_DXT5nm));
+                Assert.True(pks.IsEnabled(BuiltinShaderDefine.UNITY_ENABLE_REFLECTION_BUFFERS));
+            }
+        }
+
+        [Fact]
+        public void GraphicsToolAnalytics_WorkAndHaveExpectedAttributes()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var l = new GraphicsToolLifetimeAnalytic();
+                Assert.NotNull(l);
+                GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
+                GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
+                GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
+
+                var u = new GraphicsToolUsageAnalytic();
+                Assert.NotNull(u);
+                GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>("click", new[] { "a", "b" });
+                GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>(null, null);
+
+                var meta = new GraphicsToolLifetimeAnalytic.WindowOpenedMetadata
+                {
+                    editorWindowType = typeof(EditorWindow),
+                    openEditorWindows = new List<string> { "InspectorWindow" },
+                    openedTime = DateTime.UtcNow,
+                };
+                var la = new GraphicsToolLifetimeAnalytic.Analytic(meta);
+                Assert.True(la.TryGatherData(out var lData, out var lErr));
+                Assert.NotNull(lData);
+                Assert.Null(lErr);
+                var lAttr = typeof(GraphicsToolLifetimeAnalytic.Analytic).GetCustomAttribute<AnalyticInfoAttribute>();
+                Assert.NotNull(lAttr);
+                Assert.Equal("uGraphicsToolLifetimeAnalytic", lAttr.eventName);
+                Assert.Equal("unity.graphics", lAttr.vendorKey);
+                Assert.Equal(2, lAttr.version);
+                Assert.Equal(100, lAttr.maxEventsPerHour);
+                Assert.Equal(1000, lAttr.maxNumberOfElements);
+                Assert.Equal(AnalyticsResult.Ok, EditorAnalytics.SendAnalytic(la));
+
+                var ua = new GraphicsToolUsageAnalytic.Analytic<EditorWindow>("act", new[] { "ctx" });
+                Assert.True(ua.TryGatherData(out var uData, out var uErr));
+                Assert.NotNull(uData);
+                Assert.Null(uErr);
+                var uAttr = typeof(GraphicsToolUsageAnalytic.Analytic<EditorWindow>).GetCustomAttribute<AnalyticInfoAttribute>();
+                Assert.NotNull(uAttr);
+                Assert.Equal("uGraphicsToolUsageAnalytic", uAttr.eventName);
+                Assert.Equal("unity.graphics", uAttr.vendorKey);
+                Assert.Equal(1, uAttr.version);
+                Assert.Equal(100, uAttr.maxEventsPerHour);
+                Assert.Equal(1000, uAttr.maxNumberOfElements);
+                Assert.Equal(AnalyticsResult.Ok, EditorAnalytics.SendAnalytic(ua));
+
+                // ClearDomainState strips collectible-domain EditorWindow entries while keeping host entries.
+                const string dynWinSrc = "public sealed class DynAnalyticWindow : UnityEditor.EditorWindow {}";
+                var refs = new List<MetadataReference>
+                {
+                    MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+                    MetadataReference.CreateFromFile(typeof(EditorWindow).Assembly.Location),
+                };
+                var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+                foreach (var name in new[] { "System.Runtime.dll", "netstandard.dll" })
+                {
+                    var p = Path.Combine(runtimeDir, name);
+                    if (File.Exists(p)) refs.Add(MetadataReference.CreateFromFile(p));
+                }
+                using var pe = new MemoryStream();
+                var emit = CSharpCompilation.Create("DynAnalyticWinAsm",
+                    new[] { CSharpSyntaxTree.ParseText(dynWinSrc) }, refs,
+                    new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(pe);
+                Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+                pe.Position = 0;
+
+                var domainAlc = new AssemblyLoadContext("HdrReadbackSrpDomain", isCollectible: true);
+                var otherAlc = new AssemblyLoadContext("HdrReadbackSrpOther", isCollectible: true);
+                var openDictField = typeof(GraphicsToolLifetimeAnalytic).GetField("s_OpenWindows", BindingFlags.Static | BindingFlags.NonPublic);
+                var openDict = (System.Collections.IDictionary)openDictField.GetValue(null);
+                try
+                {
+                    var dynType = domainAlc.LoadFromStream(pe).GetType("DynAnalyticWindow");
+                    var openMethod = typeof(GraphicsToolLifetimeAnalytic).GetMethod("WindowOpened").MakeGenericMethod(dynType);
+                    GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
+                    openMethod.Invoke(null, null);
+                    Assert.True(openDict.Contains(typeof(EditorWindow)));
+                    Assert.True(openDict.Contains(dynType));
+
+                    GraphicsToolLifetimeAnalytic.ClearDomainState(otherAlc);
+                    Assert.True(openDict.Contains(typeof(EditorWindow)));
+                    Assert.True(openDict.Contains(dynType));
+
+                    GraphicsToolLifetimeAnalytic.ClearDomainState(domainAlc);
+                    Assert.True(openDict.Contains(typeof(EditorWindow)));
+                    Assert.False(openDict.Contains(dynType));
+
+                    GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
+                    Assert.False(openDict.Contains(typeof(EditorWindow)));
+                }
+                finally
+                {
+                    GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
+                    GraphicsToolLifetimeAnalytic.ClearDomainState(domainAlc);
+                    domainAlc.Unload();
+                    otherAlc.Unload();
+                }
+            }
+        }
+
+        [Fact]
+        public void AsyncGPUReadback_IntoNativeAsync_NullBufferThrowsOnMeasured()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var arr = new NativeArray<uint>(4, Allocator.Persistent);
+                try
+                {
+                    var slice = new NativeSlice<uint>(arr);
+                    Assert.Throws<ArgumentNullException>(() => AsyncGPUReadback.RequestIntoNativeArrayAsync(ref arr, (ComputeBuffer)null));
+                    Assert.Throws<ArgumentNullException>(() => AsyncGPUReadback.RequestIntoNativeSliceAsync(ref slice, (GraphicsBuffer)null));
+                }
+                finally { arr.Dispose(); }
+            }
+        }
+
+        [Fact]
+        public void UnmeasuredRelease_ReportsNotImplementedForAllNewMembers()
+        {
+            var expectedKeys = new[]
+            {
+                "UnityEditor.ColorPickerHDRConfig.ctor",
+                "UnityEditor.EditorGUI.ColorField",
+                "UnityEditor.EditorGUILayout.ColorField",
+                "UnityEditor.MaterialEditor.TexturePropertyWithHDRColor",
+                "UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeArrayAsync",
+                "UnityEngine.Rendering.AsyncGPUReadback.RequestIntoNativeSliceAsync",
+                "UnityEngine.Rendering.PlatformKeywordSet.Enable",
+                "UnityEngine.Rendering.PlatformKeywordSet.IsEnabled",
+                "UnityEngine.Rendering.PlatformKeywordSet.Disable",
+                "UnityEditor.Rendering.ShaderSnippetData.shaderType",
+                "UnityEditor.Rendering.ShaderSnippetData.passType",
+                "UnityEditor.Rendering.ShaderSnippetData.passName",
+                "UnityEditor.Rendering.ShaderSnippetData.pass",
+                "UnityEditor.Rendering.ShaderCompilerData.shaderRequirements",
+                "UnityEditor.Rendering.ShaderCompilerData.graphicsTier",
+                "UnityEditor.Rendering.ShaderCompilerData.shaderCompilerPlatform",
+                "UnityEditor.Rendering.ShaderCompilerData.buildTarget",
+                "UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.ctor",
+                "UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.WindowOpened",
+                "UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.WindowClosed",
+                "UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.Analytic.ctor",
+                "UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.Analytic.TryGatherData",
+                "UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.ctor",
+                "UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.ActionPerformed",
+                "UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.Analytic<T>.ctor",
+                "UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.Analytic<T>.TryGatherData",
+            };
+            foreach (var k in expectedKeys) Stubs.Forget(k);
+
+            var messages = new List<string>();
+            var prevHandler = Debug.unityLogger.logHandler;
+            Debug.unityLogger.logHandler = new CollectingLogHandler(messages);
+            try
+            {
+                using (TestRelease.Pin(TestRelease.Unmeasured))
+                {
+                    var cfg = new ColorPickerHDRConfig(1f, 2f, 3f, 4f);
+                    Assert.Equal(0f, cfg.minBrightness);
+
+                    Assert.Equal(default, EditorGUI.ColorField(new Rect(0, 0, 100, 18), GUIContent.none, Color.red, true, true, true, null));
+                    Assert.Equal(default, EditorGUILayout.ColorField(GUIContent.none, Color.red, true, true, true, (ColorPickerHDRConfig)null, GUILayout.Height(40f)));
+
+                    var me = ScriptableObject.CreateInstance<MaterialEditor>();
+                    try { Assert.Equal(default, me.TexturePropertyWithHDRColor(GUIContent.none, null, null, null, true)); }
+                    finally { Object.DestroyImmediate(me); }
+
+                    var arr = new NativeArray<uint>(4, Allocator.Persistent);
+                    try
+                    {
+                        var slice = new NativeSlice<uint>(arr);
+                        Assert.Null(AsyncGPUReadback.RequestIntoNativeArrayAsync(ref arr, (ComputeBuffer)null));
+                        Assert.Null(AsyncGPUReadback.RequestIntoNativeSliceAsync(ref slice, (ComputeBuffer)null));
+                    }
+                    finally { arr.Dispose(); }
+
+                    var pks = default(PlatformKeywordSet);
+                    pks.Enable(BuiltinShaderDefine.UNITY_NO_DXT5nm);
+                    Assert.False(pks.IsEnabled(BuiltinShaderDefine.UNITY_NO_DXT5nm));
+                    pks.Disable(BuiltinShaderDefine.UNITY_NO_DXT5nm);
+
+                    var snippet = new ShaderSnippetData { m_ShaderType = ShaderType.Vertex, m_PassType = PassType.ForwardBase, m_PassName = "P" };
+                    Assert.Equal(default, snippet.shaderType);
+                    Assert.Equal(default, snippet.passType);
+                    Assert.Null(snippet.passName);
+                    Assert.Equal(default, snippet.pass);
+
+                    var compiler = new ShaderCompilerData { m_ShaderRequirements = ShaderRequirements.Compute, m_GraphicsTier = GraphicsTier.Tier3, m_ShaderCompilerPlatform = ShaderCompilerPlatform.Vulkan, m_BuildTarget = BuildTarget.StandaloneLinux64 };
+                    Assert.Equal(default, compiler.shaderRequirements);
+                    Assert.Equal(default, compiler.graphicsTier);
+                    Assert.Equal(default, compiler.shaderCompilerPlatform);
+                    Assert.Equal(default, compiler.buildTarget);
+
+                    _ = new GraphicsToolLifetimeAnalytic();
+                    GraphicsToolLifetimeAnalytic.WindowOpened<EditorWindow>();
+                    GraphicsToolLifetimeAnalytic.WindowClosed<EditorWindow>();
+                    var la = new GraphicsToolLifetimeAnalytic.Analytic(default);
+                    Assert.False(la.TryGatherData(out _, out _));
+
+                    _ = new GraphicsToolUsageAnalytic();
+                    GraphicsToolUsageAnalytic.ActionPerformed<EditorWindow>("a", null);
+                    var ua = new GraphicsToolUsageAnalytic.Analytic<EditorWindow>("a", null);
+                    Assert.False(ua.TryGatherData(out _, out _));
+                }
+
+                foreach (var k in expectedKeys)
+                    Assert.Contains(messages, m => m.Contains(k, StringComparison.Ordinal));
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+                foreach (var k in expectedKeys) Stubs.Forget(k);
+            }
+        }
+    }
+}
