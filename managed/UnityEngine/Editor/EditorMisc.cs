@@ -492,15 +492,19 @@ namespace UnityEditor
         static bool DoesBuildTargetSupportPlayerConnectionPlayerToEditor(BuildTarget targetPlatform)
         {
             if (!IsBuildPlatformSupported(targetPlatform)) return false;
-            return targetPlatform switch
+            switch (targetPlatform)
             {
-                BuildTarget.StandaloneOSX
-                    or BuildTarget.StandaloneWindows
-                    or BuildTarget.StandaloneWindows64
-                    or BuildTarget.Android
-                    or BuildTarget.iOS => true,
-                _ => false,
-            };
+                case BuildTarget.StandaloneOSX:
+                case BuildTarget.Android:
+                case BuildTarget.iOS:
+                    return true;
+                case BuildTarget.StandaloneLinux64:
+                    return false;
+                default:
+                    Stubs.Ignored($"UnityEditor.BuildPipeline.GetPlayerConnectionInitiateMode.{targetPlatform}",
+                        "is not measured for this installed build target yet");
+                    return false;
+            }
         }
 
         [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
@@ -612,9 +616,10 @@ namespace UnityEditor
 
     internal static partial class BuildTargetDiscovery
     {
-        /// <summary>Root system profile suffix for a loaded build target (<c>"macos"</c>,
-        /// <c>"win32"</c>, or <c>"linux"</c> matching Unity's <c>BaseBuildTarget.RootSystemType</c>),
-        /// or empty when the target's support module is not installed
+        /// <summary>Root system profile suffix for a loaded build target (<c>"macos"</c> or
+        /// <c>"linux"</c> for the measured installed targets <c>StandaloneOSX</c>, <c>iOS</c>,
+        /// <c>StandaloneLinux64</c>, and <c>Android</c>; emits <see cref="Stubs.Ignored"/> for
+        /// other installed targets), or empty when the target's support module is not installed
         /// (measured on Unity 6000.0.71f1 macOS and Linux, <c>tests/projects/editorgocallbacks</c>).</summary>
         [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
         public static string GetPlatformProfileSuffix(BuildTarget buildTarget)
@@ -626,17 +631,19 @@ namespace UnityEditor
             }
             if (!BuildPipeline.IsBuildPlatformSupported(buildTarget))
                 return string.Empty;
-            return buildTarget switch
+            switch (buildTarget)
             {
-                BuildTarget.StandaloneOSX
-                    or BuildTarget.iOS
-                    or BuildTarget.tvOS
-                    or BuildTarget.VisionOS => "macos",
-                BuildTarget.StandaloneWindows
-                    or BuildTarget.StandaloneWindows64
-                    or BuildTarget.WSAPlayer => "win32",
-                _ => "linux",
-            };
+                case BuildTarget.StandaloneOSX:
+                case BuildTarget.iOS:
+                    return "macos";
+                case BuildTarget.StandaloneLinux64:
+                case BuildTarget.Android:
+                    return "linux";
+                default:
+                    Stubs.Ignored($"UnityEditor.BuildTargetDiscovery.GetPlatformProfileSuffix.{buildTarget}",
+                        "is not measured for this installed build target yet");
+                    return "linux";
+            }
         }
     }
 

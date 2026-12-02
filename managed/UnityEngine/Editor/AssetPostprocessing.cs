@@ -381,8 +381,8 @@ namespace UnityEditor
         static readonly string[] s_Relations =
             { "RunAfterClass", "RunBeforeClass", "RunAfterPackage", "RunBeforePackage", "RunAfterAssembly", "RunBeforeAssembly" };
 
-        /// <summary>A callback's ordering attributes (read without making them: Unbound has no
-        /// classes of its own for them), as (attribute name, its class, assembly or package).</summary>
+        /// <summary>A callback's ordering attributes (read via metadata without instantiating them,
+        /// so unmeasured releases and reflection-only inspection still work), as (attribute name, its class, assembly or package).</summary>
         static IEnumerable<(string Relation, object Target)> OrderAttributes(MethodInfo method)
         {
             IList<CustomAttributeData> attributes;

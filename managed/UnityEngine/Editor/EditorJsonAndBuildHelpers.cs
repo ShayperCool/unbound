@@ -514,16 +514,23 @@ namespace UnityEditor
                 throw new ArgumentException("target must be valid");
             if (!BuildPipeline.IsBuildPlatformSupported(target))
                 return string.Empty;
-            return target switch
+            switch (target)
             {
-                BuildTarget.Android => EditorUserBuildSettings.exportAsGoogleAndroidProject
-                    ? ""
-                    : (EditorUserBuildSettings.buildAppBundle ? "aab" : "apk"),
-                BuildTarget.StandaloneOSX => (StandaloneBuildSubtarget)subtarget == StandaloneBuildSubtarget.Server ? "" : "app",
-                BuildTarget.StandaloneLinux64 => "x86_64",
-                BuildTarget.StandaloneWindows or BuildTarget.StandaloneWindows64 => "exe",
-                _ => "",
-            };
+                case BuildTarget.Android:
+                    return EditorUserBuildSettings.exportAsGoogleAndroidProject
+                        ? ""
+                        : (EditorUserBuildSettings.buildAppBundle ? "aab" : "apk");
+                case BuildTarget.iOS:
+                    return "";
+                case BuildTarget.StandaloneOSX:
+                    return (StandaloneBuildSubtarget)subtarget == StandaloneBuildSubtarget.Server ? "" : "app";
+                case BuildTarget.StandaloneLinux64:
+                    return "x86_64";
+                default:
+                    Stubs.Ignored($"UnityEditor.PostprocessBuildPlayer.GetExtensionForBuildTarget.{target}",
+                        "is not measured for this installed build target yet");
+                    return "";
+            }
         }
 
         [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
@@ -538,16 +545,18 @@ namespace UnityEditor
                 throw new ArgumentException("target must be valid");
             if (!BuildPipeline.IsBuildPlatformSupported(target))
                 return false;
-            return target switch
+            switch (target)
             {
-                BuildTarget.Android
-                    or BuildTarget.iOS
-                    or BuildTarget.StandaloneOSX
-                    or BuildTarget.StandaloneLinux64
-                    or BuildTarget.StandaloneWindows
-                    or BuildTarget.StandaloneWindows64 => true,
-                _ => false,
-            };
+                case BuildTarget.Android:
+                case BuildTarget.iOS:
+                case BuildTarget.StandaloneOSX:
+                case BuildTarget.StandaloneLinux64:
+                    return true;
+                default:
+                    Stubs.Ignored($"UnityEditor.PostprocessBuildPlayer.SupportsInstallInBuildFolder.{target}",
+                        "is not measured for this installed build target yet");
+                    return false;
+            }
         }
 
         [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
@@ -573,16 +582,18 @@ namespace UnityEditor
                 throw new ArgumentException("target must be valid");
             if (!BuildPipeline.IsBuildPlatformSupported(target))
                 return false;
-            return target switch
+            switch (target)
             {
-                BuildTarget.Android
-                    or BuildTarget.iOS
-                    or BuildTarget.StandaloneOSX
-                    or BuildTarget.StandaloneLinux64
-                    or BuildTarget.StandaloneWindows
-                    or BuildTarget.StandaloneWindows64 => true,
-                _ => false,
-            };
+                case BuildTarget.Android:
+                case BuildTarget.iOS:
+                case BuildTarget.StandaloneOSX:
+                case BuildTarget.StandaloneLinux64:
+                    return true;
+                default:
+                    Stubs.Ignored($"UnityEditor.PostprocessBuildPlayer.SupportsLz4Compression.{target}",
+                        "is not measured for this installed build target yet");
+                    return false;
+            }
         }
     }
 

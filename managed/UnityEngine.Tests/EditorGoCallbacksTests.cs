@@ -665,6 +665,32 @@ namespace UnityEngine.Tests
                 Assert.Throws<ArgumentException>(() => PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.NoTarget, 0, BuildOptions.None));
                 Assert.Throws<ArgumentException>(() => PostprocessBuildPlayer.SupportsInstallInBuildFolder(BuildTarget.NoTarget));
                 Assert.Throws<ArgumentException>(() => PostprocessBuildPlayer.SupportsLz4Compression(BuildTarget.NoTarget));
+
+                // Unmeasured installed targets (e.g. WindowsStandaloneSupport, WebGLSupport) report Stubs.Ignored loudly.
+                Directory.CreateDirectory(Path.Combine(fakeData, "PlaybackEngines", "WindowsStandaloneSupport"));
+                Directory.CreateDirectory(Path.Combine(fakeData, "PlaybackEngines", "WebGLSupport"));
+                Assert.True(BuildPipeline.IsBuildPlatformSupported(BuildTarget.StandaloneWindows64));
+                Assert.True(BuildPipeline.IsBuildPlatformSupported(BuildTarget.WebGL));
+
+                int connWinBefore = StubHits("UnityEditor.BuildPipeline.GetPlayerConnectionInitiateMode.StandaloneWindows64");
+                Assert.Equal(PlayerConnectionInitiateMode.PlayerListens, BuildPipeline.GetPlayerConnectionInitiateMode(BuildTarget.StandaloneWindows64, BuildOptions.ConnectWithProfiler));
+                Assert.True(StubHits("UnityEditor.BuildPipeline.GetPlayerConnectionInitiateMode.StandaloneWindows64") > connWinBefore);
+
+                int suffixWebBefore = StubHits("UnityEditor.BuildTargetDiscovery.GetPlatformProfileSuffix.WebGL");
+                Assert.Equal("linux", BuildTargetDiscovery.GetPlatformProfileSuffix(BuildTarget.WebGL));
+                Assert.True(StubHits("UnityEditor.BuildTargetDiscovery.GetPlatformProfileSuffix.WebGL") > suffixWebBefore);
+
+                int extWinBefore = StubHits("UnityEditor.PostprocessBuildPlayer.GetExtensionForBuildTarget.StandaloneWindows64");
+                Assert.Equal("", PostprocessBuildPlayer.GetExtensionForBuildTarget(BuildTarget.StandaloneWindows64, (int)StandaloneBuildSubtarget.Server, BuildOptions.None));
+                Assert.True(StubHits("UnityEditor.PostprocessBuildPlayer.GetExtensionForBuildTarget.StandaloneWindows64") > extWinBefore);
+
+                int instWebBefore = StubHits("UnityEditor.PostprocessBuildPlayer.SupportsInstallInBuildFolder.WebGL");
+                Assert.False(PostprocessBuildPlayer.SupportsInstallInBuildFolder(BuildTarget.WebGL));
+                Assert.True(StubHits("UnityEditor.PostprocessBuildPlayer.SupportsInstallInBuildFolder.WebGL") > instWebBefore);
+
+                int lz4WebBefore = StubHits("UnityEditor.PostprocessBuildPlayer.SupportsLz4Compression.WebGL");
+                Assert.False(PostprocessBuildPlayer.SupportsLz4Compression(BuildTarget.WebGL));
+                Assert.True(StubHits("UnityEditor.PostprocessBuildPlayer.SupportsLz4Compression.WebGL") > lz4WebBefore);
             }
             finally
             {

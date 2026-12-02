@@ -522,7 +522,7 @@ namespace UnityEditor
 
         /// <summary>Strips a trailing menu shortcut suffix (<c>" %s"</c>, <c>" #&amp;p"</c>,
         /// <c>" _g"</c>, <c>" ^b"</c>) before trimming trailing spaces, matching Unity 6000.0.71f1
-        /// across 19 measured cases (<c>tests/projects/editorgocallbacks</c>).</summary>
+        /// across 21 measured cases (<c>tests/projects/editorgocallbacks</c>).</summary>
         [Unbound.ImplementedIn(Compat.EditorGoCallbacksFamily)]
         internal static string ParseMenuName(string menuName)
         {
