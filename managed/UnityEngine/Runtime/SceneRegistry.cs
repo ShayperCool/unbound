@@ -422,6 +422,7 @@ namespace Unbound.Runtime
         internal static void SetSceneRecursive(Transform t, SceneHandle handle)
         {
             if (t == null) return;
+            PhysicsWorld.MarkSceneMembershipDirty();
             t.m_GameObject.m_Scene = handle;
             foreach (var child in t.m_Children) SetSceneRecursive(child, handle);
         }
