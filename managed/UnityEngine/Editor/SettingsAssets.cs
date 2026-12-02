@@ -314,7 +314,7 @@ namespace Unbound.Runtime
             readonly int m_DirtyCount;
             readonly string[] m_Tags = TagManager.All;
             readonly string[] m_Layers = (string[])TagManager.Layers.Clone();
-            readonly (string Name, int Id)[] m_SortingLayers = SortingLayer.s_Layers.ToArray();
+            readonly (string Name, int Id, bool Locked)[] m_SortingLayers = SortingLayer.s_Layers.ToArray();
             readonly string[] m_RenderingLayers = (string[])RenderingLayerMask.s_Names.Clone();
 
             internal PlayTagManagerState(SettingsFile file)
@@ -426,12 +426,12 @@ namespace Unbound.Runtime
             if (sorting != null && sorting.Count > 0)
             {
                 SortingLayer.s_Layers.Clear();
-                foreach (var l in sorting) SortingLayer.AddProjectLayer(l.Str("name"), unchecked((int)(uint)l.Long("uniqueID")));
+                foreach (var l in sorting) SortingLayer.AddProjectLayer(l.Str("name"), unchecked((int)(uint)l.Long("uniqueID")), l.Long("locked") != 0);
             }
             else if (Compat.TagManagerScalarLayoutMeasured && !IsUnparsedLayerList(sortingNode))
             {
                 SortingLayer.s_Layers.Clear();
-                SortingLayer.s_Layers.Add(("Default", 0));
+                SortingLayer.s_Layers.Add(("Default", 0, false));
             }
             var rendering = RenderingLayerNames(body.Get("m_RenderingLayers"));
             if (rendering != null && rendering.Length > 0) RenderingLayerMask.s_Names = rendering;

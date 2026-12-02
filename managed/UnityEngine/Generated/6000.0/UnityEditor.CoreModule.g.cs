@@ -10249,7 +10249,6 @@ namespace UnityEditor
         [global::Unbound.Stub] void Repaint() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IPropertyView.Repaint"); }
         [global::Unbound.Stub] void UnsavedChangesStateChanged(global::UnityEditor.Editor editor, bool value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IPropertyView.UnsavedChangesStateChanged"); }
         global::UnityEditor.ActiveEditorTracker tracker { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IPropertyView.tracker"); return default; } }
-        global::UnityEditor.InspectorMode inspectorMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IPropertyView.inspectorMode"); return default; } }
         global::System.Collections.Generic.HashSet<int> editorsWithImportedObjectLabel { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IPropertyView.editorsWithImportedObjectLabel"); return new global::System.Collections.Generic.HashSet<int>(); } }
         global::UnityEditor.Editor lastInteractedEditor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IPropertyView.lastInteractedEditor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IPropertyView.lastInteractedEditor"); } }
         global::UnityEditor.GUIView parent { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.IPropertyView.parent"); return default; } }
@@ -17308,7 +17307,6 @@ namespace UnityEditor
         public global::UnityEditor.Editor lastInteractedEditor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.lastInteractedEditor"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.lastInteractedEditor"); } }
         internal static global::UnityEditor.PropertyEditor HoveredPropertyEditor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.HoveredPropertyEditor"); return default; } }
         internal static global::UnityEditor.PropertyEditor FocusedPropertyEditor { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.FocusedPropertyEditor"); return default; } }
-        public global::UnityEditor.InspectorMode inspectorMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.inspectorMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.inspectorMode"); } }
         protected global::UnityEngine.Rect bottomAreaDropRectangle { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.bottomAreaDropRectangle"); return default; } }
         internal global::UnityEngine.Rect scrollViewportRect { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.scrollViewportRect"); return default; } }
         public bool showingPreview { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.showingPreview"); return default; } }
@@ -21204,6 +21202,10 @@ namespace UnityEditor
         [global::Unbound.Stub] protected override void OldOnGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Toolbar.OldOnGUI"); }
         [global::Unbound.Stub] protected override void OnBackingScaleFactorChanged() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Toolbar.OnBackingScaleFactorChanged"); }
         internal static string lastLoadedLayoutName { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Toolbar.lastLoadedLayoutName"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.Toolbar.lastLoadedLayoutName"); } }
+    }
+    unsafe partial class Tools
+    {
+        [global::Unbound.Stub] internal global::UnityEngine.Quaternion m_GlobalHandleRotation;
     }
     [global::Unbound.Stub]
     internal unsafe partial class TooltipView : global::UnityEditor.GUIView

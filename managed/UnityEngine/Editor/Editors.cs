@@ -23,6 +23,11 @@ namespace UnityEditor
         bool areToolModesAvailable { get; }
     }
 
+    internal partial interface IPropertyView
+    {
+        InspectorMode inspectorMode { get; }
+    }
+
     /// <summary>
     /// An inspector of objects: the [CustomEditor] class for their type (else the Editor's own for
     /// built-in types, a generic one for others), its targets and its SerializedObject, OnEnable when
@@ -58,7 +63,9 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.Editor.inspectorMode");
                     return default;
                 }
-                return m_InspectorMode;
+                return Compat.EditorToolsUtilsMeasured && m_PropertyViewer != null
+                    ? m_PropertyViewer.inspectorMode
+                    : m_InspectorMode;
             }
             set
             {
@@ -281,7 +288,19 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.Editor.propertyViewer");
                     return;
                 }
-                m_PropertyViewer = value;
+                if (m_PropertyViewer != value)
+                {
+                    m_PropertyViewer = value;
+                    if (value != null && m_InspectorMode != value.inspectorMode)
+                    {
+                        m_InspectorMode = value.inspectorMode;
+                        if (m_SerializedObject != null)
+                        {
+                            m_SerializedObject.Dispose();
+                            m_SerializedObject = null;
+                        }
+                    }
+                }
             }
         }
 
@@ -454,7 +473,7 @@ namespace UnityEditor
                 for (int i = 1; i < renderers.Length; i++) b.Encapsulate(renderers[i].bounds);
                 return b;
             }
-            return new Bounds();
+            return go.transform != null ? new Bounds(go.transform.position, Vector3.zero) : new Bounds();
         }
 
         [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]

@@ -90,6 +90,12 @@ namespace UnityEditor
         protected virtual void OnEnable() => Stubs.NotImplemented("UnityEditor.PropertyEditor.OnEnable");
 
         [global::Unbound.Stub] public virtual void AddItemsToMenu(GenericMenu menu) { Stubs.NotImplemented("UnityEditor.PropertyEditor.AddItemsToMenu"); }
+
+        public InspectorMode inspectorMode
+        {
+            [global::Unbound.Stub] get { Stubs.NotImplemented("UnityEditor.PropertyEditor.inspectorMode"); return default; }
+            [global::Unbound.Stub] set { Stubs.NotImplemented("UnityEditor.PropertyEditor.inspectorMode"); }
+        }
     }
     [EditorWindowTitle(title = "Inspector", useTypeNameAsIconName = true)]
     internal partial class InspectorWindow : PropertyEditor, IPropertyView, IHasCustomMenu

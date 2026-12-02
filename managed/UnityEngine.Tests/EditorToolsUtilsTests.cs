@@ -21,6 +21,21 @@ namespace UnityEngine.Tests
         class MultiBaseEd : Editor { }
         sealed class MultiDerivedEd : MultiBaseEd { }
 
+        sealed class TestPropertyView : IPropertyView
+        {
+            public InspectorMode inspectorMode { get; set; }
+            public UnityEngine.UIElements.IMGUIContainer CreateIMGUIContainer(Action headerOnGUI, string v) => null;
+            public bool WasEditorVisible(Editor[] editors, int editorIndex, Object target) => false;
+            public bool ShouldCullEditor(Editor[] editors, int editorIndex) => false;
+            public void Repaint() { }
+            public void UnsavedChangesStateChanged(Editor editor, bool value) { }
+            public ActiveEditorTracker tracker => null;
+            public System.Collections.Generic.HashSet<int> editorsWithImportedObjectLabel => new System.Collections.Generic.HashSet<int>();
+            public Editor lastInteractedEditor { get; set; }
+            public GUIView parent => null;
+            public EditorDragging editorDragging => null;
+        }
+
         static int StubHits(string id) =>
             Stubs.HitReport().FirstOrDefault(h => h.Key == id).Value;
 
@@ -102,6 +117,15 @@ namespace UnityEngine.Tests
                 var ex = Assert.Throws<ArgumentNullException>(() => TransformUtils.SetConstrainProportions(new[] { t1, null }, false));
                 Assert.Equal("transform", ex.ParamName);
                 Assert.Throws<NullReferenceException>(() => TransformUtils.SetConstrainProportions((Transform[])null, true));
+                Assert.Throws<NullReferenceException>(() => ConstrainProportionsTransformScale.SetConstrainProportions(null, true));
+
+                // Undo.PerformUndo reverts TransformUtils.SetConstrainProportions
+                TransformUtils.SetConstrainProportions(t1, false);
+                Undo.IncrementCurrentGroup();
+                TransformUtils.SetConstrainProportions(t1, true);
+                Assert.True(TransformUtils.GetConstrainProportions(t1));
+                Undo.PerformUndo();
+                Assert.False(TransformUtils.GetConstrainProportions(t1));
             }
             finally
             {
@@ -234,8 +258,61 @@ namespace UnityEngine.Tests
                 Assert.Contains(capturedLogs, e => e.type == LogType.Error && e.msg == "EditorGUIUtility.SetCurrentViewCursor called outside an editor OnGUI");
                 Assert.Contains(capturedLogs, e => e.type == LogType.Error && e.msg == "EditorGUIUtility.ClearCurrentViewCursor called outside an editor OnGUI");
 
-                edSingle.CleanupPropertyEditor();
+                // Inside Editor OnGUI, SetCurrentViewCursor / ClearCurrentViewCursor emit Stubs.Ignored
+                int beforeSetCur = StubHits("UnityEditor.EditorGUIUtility.SetCurrentViewCursor");
+                int beforeClrCur = StubHits("UnityEditor.EditorGUIUtility.ClearCurrentViewCursor");
+                GUIUtility.BeginGUI(1, 777, 0);
+                try
+                {
+                    EditorGUIUtility.SetCurrentViewCursor(null, Vector2.zero, MouseCursor.Arrow);
+                    EditorGUIUtility.ClearCurrentViewCursor();
+                    Assert.True(StubHits("UnityEditor.EditorGUIUtility.SetCurrentViewCursor") > beforeSetCur);
+                    Assert.True(StubHits("UnityEditor.EditorGUIUtility.ClearCurrentViewCursor") > beforeClrCur);
+                }
+                finally
+                {
+                    GUIUtility.EndGUI(0);
+                    Stubs.Forget("UnityEditor.EditorGUIUtility.SetCurrentViewCursor");
+                    Stubs.Forget("UnityEditor.EditorGUIUtility.ClearCurrentViewCursor");
+                }
+
+                // LoadIconForSkin shares HiDPI Stubs.Ignored with LoadIcon
+                float prevPpp = GUIUtility.pixelsPerPoint;
+                int beforeHiDpi = StubHits("UnityEditor.EditorGUIUtility.LoadIcon.HiDPI");
+                try
+                {
+                    GUIUtility.pixelsPerPoint = 2f;
+                    _ = EditorGUIUtility.LoadIconForSkin("MoveTool", 1);
+                    Assert.True(StubHits("UnityEditor.EditorGUIUtility.LoadIcon.HiDPI") > beforeHiDpi);
+                }
+                finally
+                {
+                    GUIUtility.pixelsPerPoint = prevPpp;
+                    Stubs.Forget("UnityEditor.EditorGUIUtility.LoadIcon.HiDPI");
+                }
+
+                // OnForceReloadInspector refreshes targets while m_SerializedObject is live;
+                // CleanupPropertyEditor disposes m_SerializedObject so next read rebuilds with m_Context (so).
                 edSingle.OnForceReloadInspector();
+                Assert.Same(so, edSingle.target);
+                Assert.Same(go, edSingle.serializedObject.context);
+                edSingle.CleanupPropertyEditor();
+                Assert.Same(so, edSingle.serializedObject.context);
+
+                // propertyViewer syncs inspectorMode and invalidates cached m_SerializedObject
+                var beforeViewerSo = edSingle.serializedObject;
+                var viewer = new TestPropertyView { inspectorMode = InspectorMode.Debug };
+                edSingle.propertyViewer = viewer;
+                Assert.Same(viewer, edSingle.propertyViewer);
+                Assert.Equal(InspectorMode.Debug, edSingle.inspectorMode);
+                Assert.NotSame(beforeViewerSo, edSingle.serializedObject);
+                edSingle.propertyViewer = null;
+
+                // GetWorldBoundsOfTarget on renderer-less Component returns Bounds(position, Vector3.zero)
+                go.transform.position = new Vector3(10f, 2f, 3f);
+                var bareBounds = edSingle.GetWorldBoundsOfTarget(go.transform);
+                Assert.Equal(new Vector3(10f, 2f, 3f), bareBounds.center);
+                Assert.Equal(Vector3.zero, bareBounds.size);
 
                 var owner = (IToolModeOwner)edSingle;
                 Assert.True(owner.areToolModesAvailable);
@@ -350,6 +427,10 @@ namespace UnityEngine.Tests
                 Assert.True(EditorUtility.IsValidUnityYAML("a: }\n"));
                 Assert.True(EditorUtility.IsValidUnityYAML("a: \"{\"\n"));
                 Assert.True(EditorUtility.IsValidUnityYAML("a: # {\n"));
+                Assert.True(EditorUtility.IsValidUnityYAML("a: {name: Player's, x: 1}\n"));
+                Assert.True(EditorUtility.IsValidUnityYAML("a: \"hello\nb: {x: 1\n"));
+                Assert.True(EditorUtility.IsValidUnityYAML("a: \"\\\"{\"\n"));
+                Assert.False(EditorUtility.IsValidUnityYAML("m_Name: Player's\nm_Bad: {unclosed\n"));
                 Assert.False(EditorUtility.IsValidUnityYAML("%YAML 1.1\n--- !u!1 &1\n  : : : [unclosed\n"));
                 Assert.False(EditorUtility.IsValidUnityYAML("a: {x: 1\n"));
                 Assert.False(EditorUtility.IsValidUnityYAML("a: {]\n"));
@@ -364,6 +445,41 @@ namespace UnityEngine.Tests
             {
                 Object.DestroyImmediate(r1);
                 Object.DestroyImmediate(r2);
+            }
+        }
+
+        [Fact]
+        public void DefaultWebScreenAndSortingLayerLockedReadProjectSettings()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            string tmpDir = Path.Combine(Path.GetTempPath(), "unbound_webscreen_test_" + Guid.NewGuid().ToString("N"));
+            string prevProject = ProjectInfo.ProjectPath;
+            var savedLayers = SortingLayer.s_Layers.ToArray();
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tmpDir, "ProjectSettings"));
+                File.WriteAllText(
+                    Path.Combine(tmpDir, "ProjectSettings", "ProjectSettings.asset"),
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  defaultScreenWidthWeb: 1280\n  defaultScreenHeightWeb: 720\n");
+                ProjectInfo.ProjectPath = tmpDir;
+
+                Assert.Equal(1280f, InternalEditorUtility.defaultWebScreenWidth);
+                Assert.Equal(720f, InternalEditorUtility.defaultWebScreenHeight);
+
+                SortingLayer.s_Layers.Clear();
+                SortingLayer.AddProjectLayer("Default", 0, locked: false);
+                SortingLayer.AddProjectLayer("LockedLayer", 1001, locked: true);
+                Assert.False(InternalEditorUtility.GetSortingLayerLocked(0));
+                Assert.True(InternalEditorUtility.GetSortingLayerLocked(1));
+                Assert.False(InternalEditorUtility.GetSortingLayerLocked(99));
+                Assert.False(InternalEditorUtility.GetSortingLayerLocked(-1));
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevProject;
+                SortingLayer.s_Layers.Clear();
+                SortingLayer.s_Layers.AddRange(savedLayers);
+                try { Directory.Delete(tmpDir, true); } catch { }
             }
         }
 

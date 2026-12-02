@@ -194,7 +194,9 @@ namespace UnityEditorInternal
                 Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.GetSortingLayerLocked");
                 return default;
             }
-            return false;
+            if (index < 0 || index >= SortingLayer.s_Layers.Count)
+                return false;
+            return SortingLayer.s_Layers[index].Locked;
         }
 
         [Unbound.ImplementedIn(Compat.EditorToolsUtilsFamily)]
@@ -314,7 +316,7 @@ namespace UnityEditorInternal
                     Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.defaultWebScreenWidth");
                     return default;
                 }
-                return ReadProjectSettingsInt("defaultWebScreenWidth", 960);
+                return ReadProjectSettingsInt("defaultScreenWidthWeb", 960);
             }
         }
 
@@ -328,7 +330,7 @@ namespace UnityEditorInternal
                     Stubs.NotImplemented("UnityEditorInternal.InternalEditorUtility.defaultWebScreenHeight");
                     return default;
                 }
-                return ReadProjectSettingsInt("defaultWebScreenHeight", 600);
+                return ReadProjectSettingsInt("defaultScreenHeightWeb", 600);
             }
         }
 

@@ -706,7 +706,7 @@ fn sorting_layers(project: &Project) -> Vec<Json> {
     let Ok(Some(tags)) =
         unbound_project::settings::read_tag_manager(&project.root, Some(project.version))
     else {
-        return vec![json!({ "name": "Default", "id": 0 })];
+        return vec![json!({ "name": "Default", "id": 0, "locked": false })];
     };
     let layers: Vec<Json> = tags
         .body
@@ -719,11 +719,12 @@ fn sorting_layers(project: &Project) -> Vec<Json> {
                 "name": l.get("name").and_then(Value::as_str).unwrap_or(""),
                 // Written unsigned; Unity reads the 32 bits as a signed id.
                 "id": l.get("uniqueID").and_then(Value::as_i64).unwrap_or(0) as u32 as i32,
+                "locked": l.get("locked").and_then(Value::as_i64).unwrap_or(0) != 0,
             })
         })
         .collect();
     if layers.is_empty() {
-        vec![json!({ "name": "Default", "id": 0 })]
+        vec![json!({ "name": "Default", "id": 0, "locked": false })]
     } else {
         layers
     }

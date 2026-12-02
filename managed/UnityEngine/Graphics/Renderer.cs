@@ -1861,10 +1861,10 @@ namespace UnityEngine
         internal static LayerChangedCallback onLayerChanged;
         internal delegate void LayerChangedCallback();
 
-        internal static readonly List<(string Name, int Id)> s_Layers = new List<(string, int)> { ("Default", 0) };
+        internal static readonly List<(string Name, int Id, bool Locked)> s_Layers = new List<(string, int, bool)> { ("Default", 0, false) };
 
-        internal static void AddProjectLayer(string name, int id) =>
-            s_Layers.Add((id == 0 && Compat.TagManagerScalarLayoutMeasured ? "Default" : name, id));
+        internal static void AddProjectLayer(string name, int id, bool locked = false) =>
+            s_Layers.Add((id == 0 && Compat.TagManagerScalarLayoutMeasured ? "Default" : name, id, locked));
 
         public int id => m_Id;
         public string name => IDToName(m_Id);
