@@ -118,3 +118,16 @@ validation diagnostics (`Inertia tensor must be greater than zero in all coordin
 rotation components must be finite.`, `+Infinity` inertia tensor pass-through to zero readback,
 unnormalized/zero quaternion, non-finite CoM); sibling-rebuild persistence; and `Object.Instantiate`
 cloning.
+
+The `articulation-batch` profile (111 values from two byte-identical Linux Unity 6000.0.71f1
+batch Editor captures) measures `GetJointPositions`/`SetJointPositions`, `GetJointVelocities`/
+`SetJointVelocities`, `GetJointAccelerations`/`SetJointAccelerations`, `GetJointForces`/`SetJointForces`,
+`GetDriveTargets`/`SetDriveTargets`, `GetDriveTargetVelocities`/`SetDriveTargetVelocities`,
+`driveForce`, and `GetDriveForces` across immovable-root (9-DOF tree with Revolute, X-axis Prismatic,
+1-DOF/2-DOF/3-DOF Spherical, and Fixed links) and movable-root (8-entry cache with 6 leading zeros
+plus Revolute and Y-axis Prismatic links) hierarchies: 2-unlocked-axis Spherical `dofCount == 3`,
+pre-filled list overwrite on cache reads vs immovable-root append on drive-target reads, non-root
+read/write access, radian/degree conversion on angular drives, Force/Acceleration/Target/Velocity
+drive forces and `forceLimit` clamping, cache-size mismatch error diagnostics, `null` list handling,
+non-finite drive-target rejection per link, inactive-body zero returns, and 0-DOF/6-DOF single-body
+trees.
