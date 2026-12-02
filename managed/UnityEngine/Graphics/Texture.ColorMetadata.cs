@@ -11,6 +11,8 @@ namespace UnityEngine
         {
             Texture2D texture => !texture.m_Linear,
             Cubemap cube => !cube.m_Linear,
+            Texture2DArray array => !array.m_Linear,
+            CubemapArray cubeArray => !cubeArray.m_Linear,
             _ => GraphicsFormatUtility.IsSRGBFormat(GraphicsFormatOf()),
         };
     }

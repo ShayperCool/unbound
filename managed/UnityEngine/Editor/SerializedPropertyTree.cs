@@ -840,6 +840,41 @@ namespace Unbound.Runtime
                     ReadOnly = true, Get = o => null,
                 };
             }
+            else if (target is Sprite)
+            {
+                yield return NameField(hidden: false);
+                yield return new NativeField
+                {
+                    Name = "m_Pivot", Type = typeof(Vector2), Shape = Shape.Vector2, TypeName = "Vector2f",
+                    Get = o =>
+                    {
+                        var sp = (Sprite)o;
+                        return new Vector2(
+                            sp.m_Rect.width > 0f ? sp.m_Pivot.x / sp.m_Rect.width : 0f,
+                            sp.m_Rect.height > 0f ? sp.m_Pivot.y / sp.m_Rect.height : 0f);
+                    },
+                    Set = (o, v) =>
+                    {
+                        var sp = (Sprite)o;
+                        var nv = (Vector2)v;
+                        sp.m_Pivot = new Vector2(nv.x * sp.m_Rect.width, nv.y * sp.m_Rect.height);
+                    },
+                };
+                yield return new NativeField
+                {
+                    Name = "m_ScriptableObjects", Type = typeof(List<ScriptableObject>), Shape = Shape.List, TypeName = "vector",
+                    ElementType = typeof(ScriptableObject), ElementShape = Shape.UnityObject,
+                    Get = o => ((Sprite)o).m_ScriptableObjects != null
+                        ? new List<ScriptableObject>(((Sprite)o).m_ScriptableObjects)
+                        : new List<ScriptableObject>(),
+                    Set = (o, v) =>
+                    {
+                        var sp = (Sprite)o;
+                        var list = v as List<ScriptableObject>;
+                        sp.m_ScriptableObjects = list != null && list.Count > 0 ? new List<ScriptableObject>(list) : null;
+                    },
+                };
+            }
             else if (!(target is Component))
             {
                 yield return NameField(hidden: false);

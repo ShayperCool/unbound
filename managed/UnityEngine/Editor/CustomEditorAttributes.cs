@@ -130,7 +130,10 @@ namespace UnityEditor
                     if (entries == null) continue;
                     var candidates = new List<MonoEditorType>();
                     foreach (var entry in entries)
+                    {
+                        if (entry.inspectorType == typeof(SpriteInspector) && !Compat.EditorSpriteUtilsMeasured) continue;
                         if ((inspected == type || entry.editorForChildClasses) && entry.isFallback == (pass == 1)) candidates.Add(entry);
+                    }
                     if (candidates.Count == 0) continue;
                     var strategies = GraphicsSettings.isScriptableRenderPipelineEnabled
                         ? registry.m_GetEditorWhenSRPEnabled : registry.m_GetEditorWhenBuiltinEnabled;

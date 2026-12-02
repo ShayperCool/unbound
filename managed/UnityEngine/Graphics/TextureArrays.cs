@@ -660,7 +660,7 @@ namespace UnityEngine
     public sealed partial class Texture2DArray : Texture
     {
         TextureFormat m_Format;
-        bool m_Linear;
+        internal bool m_Linear;
         bool m_Readable = true;
         LayeredPixels m_Pixels;
         int m_Depth;
@@ -915,7 +915,7 @@ namespace UnityEngine
     public sealed partial class CubemapArray : Texture
     {
         TextureFormat m_Format;
-        bool m_Linear;
+        internal bool m_Linear;
         bool m_Readable = true;
         LayeredPixels m_Pixels;
         int m_Count;

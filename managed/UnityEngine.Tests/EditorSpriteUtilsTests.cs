@@ -126,6 +126,61 @@ namespace UnityEngine.Tests
                     InternalSpriteUtility.GenerateGridSpriteRectangles(unrdTex, Vector2.zero, new Vector2(8, 8), Vector2.zero, false));
                 Assert.Equal(new[] { new Rect(2, 2, 6, 6) },
                     InternalSpriteUtility.GenerateAutomaticSpriteRectangles(unrdTex, 2, 0));
+
+                // Grid fractional negative padding (steps by (int)((int)(x + pad) + size))
+                var fracNeg = InternalSpriteUtility.GenerateGridSpriteRectangles(gridTex, new Vector2(1, 1), new Vector2(5.5f, 5.5f), new Vector2(-0.5f, -0.5f), true);
+                Assert.Equal(9, fracNeg.Length);
+                Assert.Equal(new Rect(1, 9.5f, 5.5f, 5.5f), fracNeg[0]);
+                Assert.Equal(new Rect(5, 9.5f, 5.5f, 5.5f), fracNeg[1]);
+                Assert.Equal(new Rect(9, 1.5f, 5.5f, 5.5f), fracNeg[8]);
+
+                // Arch scanned after two earlier inner islands removes BOTH inner islands
+                var archTex = MakeClear(24, 16);
+                var touchTex = MakeClear(24, 24);
+                var unionDownTex = MakeClear(28, 20);
+                var distTex = MakeClear(32, 8);
+                try
+                {
+                    FillRect(archTex, 4, 2, 4, 4, new Color32(255, 0, 0, 255));
+                    FillRect(archTex, 10, 2, 4, 4, new Color32(0, 255, 0, 255));
+                    FillRect(archTex, 18, 2, 2, 10, new Color32(0, 0, 255, 255));
+                    FillRect(archTex, 2, 10, 18, 2, new Color32(0, 0, 255, 255));
+                    FillRect(archTex, 2, 3, 2, 9, new Color32(0, 0, 255, 255));
+                    archTex.Apply(false, false);
+                    Assert.Equal(new[] { new Rect(2, 2, 18, 10) },
+                        InternalSpriteUtility.GenerateAutomaticSpriteRectangles(archTex, 4, 0));
+
+                    // Touching extruded rows (inclusive y overlap matches Editor)
+                    FillRect(touchTex, 2, 2, 4, 4, new Color32(255, 0, 0, 255));
+                    FillRect(touchTex, 10, 10, 4, 4, new Color32(0, 255, 0, 255));
+                    touchTex.Apply(false, false);
+                    Assert.Equal(new[] { new Rect(0, 0, 8, 8), new Rect(8, 8, 8, 8) },
+                        InternalSpriteUtility.GenerateAutomaticSpriteRectangles(touchTex, 4, 2));
+
+                    // Downward UnionRect pivot ordering (last-element pivot matches Editor)
+                    FillRect(unionDownTex, 0, 2, 4, 4, new Color32(255, 0, 0, 255));
+                    FillRect(unionDownTex, 22, 11, 4, 4, new Color32(0, 255, 0, 255));
+                    FillRect(unionDownTex, 14, 12, 4, 4, new Color32(0, 0, 255, 255));
+                    FillRect(unionDownTex, 14, 2, 2, 2, new Color32(255, 255, 255, 255));
+                    unionDownTex.Apply(false, false);
+                    Assert.Equal(new[] { new Rect(0, 2, 4, 4), new Rect(14, 2, 4, 14), new Rect(22, 11, 4, 4) },
+                        InternalSpriteUtility.GenerateAutomaticSpriteRectangles(unionDownTex, 4, 0));
+
+                    // Edge distance metric for small-island absorption
+                    FillRect(distTex, 0, 0, 20, 4, new Color32(255, 0, 0, 255));
+                    FillRect(distTex, 25, 0, 4, 4, new Color32(0, 255, 0, 255));
+                    FillRect(distTex, 21, 0, 2, 2, new Color32(255, 255, 255, 255));
+                    distTex.Apply(false, false);
+                    Assert.Equal(new[] { new Rect(0, 0, 23, 4), new Rect(25, 0, 4, 4) },
+                        InternalSpriteUtility.GenerateAutomaticSpriteRectangles(distTex, 4, 0));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(archTex);
+                    Object.DestroyImmediate(touchTex);
+                    Object.DestroyImmediate(unionDownTex);
+                    Object.DestroyImmediate(distTex);
+                }
             }
             finally
             {
@@ -182,6 +237,7 @@ namespace UnityEngine.Tests
             var cube = new Cubemap(8, TextureFormat.RGBA32, true);
             var t3d = new Texture3D(4, 4, 4, TextureFormat.RGBA32, false);
             var tArr = new Texture2DArray(8, 8, 3, TextureFormat.RGBA32, true);
+            var tArrLin = new Texture2DArray(8, 8, 3, TextureFormat.RGBA32, false, true);
             try
             {
                 Assert.Throws<ArgumentNullException>(() => TextureUtil.GetMipmapCount(null));
@@ -204,6 +260,11 @@ namespace UnityEngine.Tests
                 Assert.Equal(50, TextureUtil.GetDefaultCompressionQuality());
                 Assert.False(TextureUtil.GetLinearSampled(tPotNoMip));
                 Assert.True(TextureUtil.GetLinearSampled(tPotMip));
+                Assert.False(TextureUtil.GetLinearSampled(tArr));
+                Assert.True(TextureUtil.GetLinearSampled(tArrLin));
+                Assert.True(TextureUtil.GetLinearSampled(t3d));
+                Assert.True(TextureUtil.GetLinearSampled(cube));
+                Assert.True(TextureUtil.GetLinearSampled(rt));
                 Assert.Equal(new Vector4(1f / 16f, 1f / 32f, 16f, 32f), TextureUtil.GetTexelSizeVector(tPotNoMip));
 
                 Assert.Equal(2048L, TextureUtil.GetStorageMemorySizeLong(tPotNoMip));
@@ -230,6 +291,7 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(cube);
                 Object.DestroyImmediate(t3d);
                 Object.DestroyImmediate(tArr);
+                Object.DestroyImmediate(tArrLin);
             }
         }
 
@@ -238,24 +300,53 @@ namespace UnityEngine.Tests
         {
             using var release = TestRelease.Pin("6000.0.71f1");
 
-            // SavedRenderTargetState & rawViewportRect
-            var rtA = RenderTexture.GetTemporary(16, 16, 0);
-            var rtB = RenderTexture.GetTemporary(16, 16, 0);
+            // SavedRenderTargetState, rawViewportRect, rawScissorRect, SetRenderTextureNoViewport & GL matrix stack
+            var rtA = RenderTexture.GetTemporary(128, 128, 0);
+            var rtB = RenderTexture.GetTemporary(64, 64, 0);
             var origRt = RenderTexture.active;
             var origVp = ShaderUtil.rawViewportRect;
+            var origScissor = GfxStream.Current.Scissor;
+            var origMv = GL.modelview;
             try
             {
+                // RenderTexture.active updates effective rawViewportRect to full target (even after earlier GL.Viewport)
+                GL.Viewport(new Rect(0, 0, 10, 10));
                 RenderTexture.active = rtA;
-                ShaderUtil.rawViewportRect = new Rect(1, 2, 10, 12);
+                Assert.Equal(new Rect(0, 0, 128, 128), ShaderUtil.rawViewportRect);
+
+                // SetRenderTextureNoViewport preserves active viewport across target switch
+                GL.Viewport(new Rect(8, 12, 32, 24));
+                Assert.Equal(new Rect(8, 12, 32, 24), ShaderUtil.rawViewportRect);
+                EditorGUIUtility.SetRenderTextureNoViewport(rtB);
+                Assert.Same(rtB, RenderTexture.active);
+                Assert.Equal(new Rect(8, 12, 32, 24), ShaderUtil.rawViewportRect);
+
+                // rawScissorRect disabled vs enabled, plus SavedRenderTargetState restoring RT/viewport/scissor/modelview
+                RenderTexture.active = rtA;
+                GL.Viewport(new Rect(5, 7, 30, 20));
+                GfxStream.Scissor(null);
+                ShaderUtil.rawScissorRect = new Rect(1, 2, 10, 10);
+                Assert.Equal(default, ShaderUtil.rawScissorRect);
+                GfxStream.Scissor(new Rect(2, 4, 14, 12));
+                Assert.Equal(new Rect(2, 4, 14, 12), ShaderUtil.rawScissorRect);
+                GL.LoadIdentity();
+
                 var saved = new SavedRenderTargetState();
                 RenderTexture.active = rtB;
-                ShaderUtil.rawViewportRect = new Rect(0, 0, 4, 4);
+                GL.Viewport(new Rect(0, 0, 16, 16));
+                ShaderUtil.rawScissorRect = new Rect(3, 4, 6, 8);
+                GL.MultMatrix(Matrix4x4.Translate(new Vector3(10, 20, 30)));
                 saved.Restore();
+
                 Assert.Same(rtA, RenderTexture.active);
-                Assert.Equal(new Rect(1, 2, 10, 12), ShaderUtil.rawViewportRect);
+                Assert.Equal(new Rect(5, 7, 30, 20), ShaderUtil.rawViewportRect);
+                Assert.Equal(new Rect(2, 4, 14, 12), ShaderUtil.rawScissorRect);
+                Assert.Equal(Matrix4x4.identity, GL.modelview);
             }
             finally
             {
+                GfxStream.Scissor(origScissor);
+                GL.modelview = origMv;
                 RenderTexture.active = origRt;
                 ShaderUtil.rawViewportRect = origVp;
                 RenderTexture.ReleaseTemporary(rtA);
@@ -311,11 +402,35 @@ namespace UnityEngine.Tests
                 droppedUnnamed = UnityEditor.SpriteUtility.DropSpriteToSceneToCreateGO(unnamed, Vector3.zero);
                 Assert.Equal("Sprite", droppedUnnamed.name);
 
-                // SpriteInspector via Editor.CreateEditor
-                spriteEditor = Editor.CreateEditor(sprite);
+                // SpriteInspector via Editor.CreateEditor (including SerializedObject m_Pivot/m_ScriptableObjects and locale-invariant formatting)
+                var attachedSo = ScriptableObject.CreateInstance<ScriptableObject>();
+                attachedSo.name = "AttachedSO";
+                sprite.AddScriptableObject(attachedSo);
+                var prevCulture = System.Globalization.CultureInfo.CurrentCulture;
+                try
+                {
+                    System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+                    spriteEditor = Editor.CreateEditor(sprite);
+                }
+                finally
+                {
+                    System.Globalization.CultureInfo.CurrentCulture = prevCulture;
+                }
                 Assert.IsType<SpriteInspector>(spriteEditor);
                 Assert.True(spriteEditor.HasPreviewGUI());
                 Assert.Equal("(8x8)", spriteEditor.GetInfoString());
+                var soPivot = spriteEditor.serializedObject.FindProperty("m_Pivot");
+                var soObjs = spriteEditor.serializedObject.FindProperty("m_ScriptableObjects");
+                Assert.NotNull(soPivot);
+                Assert.Equal(new Vector2(0.5f, 0.5f), soPivot.vector2Value);
+                Assert.NotNull(soObjs);
+                Assert.True(soObjs.isArray);
+                Assert.Equal(1, soObjs.arraySize);
+                Assert.Same(attachedSo, soObjs.GetArrayElementAtIndex(0).objectReferenceValue);
+                var alignContent = typeof(SpriteInspector)
+                    .GetField("m_SpriteAlignmentContent", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                    ?.GetValue(spriteEditor) as GUIContent;
+                Assert.Equal("X:0.5, Y:0.5", alignContent?.text);
                 var gui = spriteEditor.CreateInspectorGUI();
                 Assert.NotNull(gui);
                 Assert.Equal(2, gui.childCount);
@@ -324,6 +439,10 @@ namespace UnityEngine.Tests
                 Assert.Equal("unity-list-m_ScriptableObjects", listView.name);
                 Assert.Equal("ScriptableObjects", listView.headerTitle);
                 Assert.Equal("m_ScriptableObjects", listView.bindingPath);
+                var lvProp = Assert.IsType<SerializedProperty>(listView.userData);
+                Assert.Equal("m_ScriptableObjects", lvProp.propertyPath);
+                Assert.Equal(1, lvProp.arraySize);
+                Object.DestroyImmediate(attachedSo);
 
                 // Standalone defaultstate-style instantiation without targets does not throw in OnEnable
                 standaloneInspector = ScriptableObject.CreateInstance<SpriteInspector>();
@@ -364,6 +483,22 @@ namespace UnityEngine.Tests
                 int tuBefore = StubHits("UnityEditor.TextureUtil.GetMipmapCount");
                 int dupBefore = StubHits("UnityEditor.SpriteUtility.CreateTemporaryDuplicate");
                 int buildBefore = StubHits("UnityEditor.SpriteInspector.BuildPreviewTexture");
+                int scissorBefore = StubHits("UnityEditor.ShaderUtil.rawScissorRect");
+                int siCtorBefore = StubHits("UnityEditor.SpriteInspector.ctor");
+
+                // Unmeasured release falls back to GenericInspector for Sprite (does not select SpriteInspector)
+                var unmeasuredEditor = Editor.CreateEditor(sprite);
+                try
+                {
+                    Assert.IsNotType<SpriteInspector>(unmeasuredEditor);
+                    Assert.False(unmeasuredEditor.HasPreviewGUI());
+                    Assert.Equal("", unmeasuredEditor.GetInfoString());
+                    Assert.Equal(siCtorBefore, StubHits("UnityEditor.SpriteInspector.ctor"));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(unmeasuredEditor);
+                }
 
                 _ = new InternalSpriteUtility();
                 Assert.Empty(InternalSpriteUtility.GenerateGridSpriteRectangles(tex, Vector2.zero, new Vector2(4, 4), Vector2.zero, false));
@@ -377,10 +512,20 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, TextureUtil.GetMipmapCount(tex));
                 Assert.Equal(0L, TextureUtil.GetStorageMemorySizeLong(tex));
                 Assert.Equal(Vector4.zero, TextureUtil.GetTexelSizeVector(tex));
+                _ = ShaderUtil.rawScissorRect;
                 _ = new SavedRenderTargetState();
                 Assert.Null(UnityEditor.SpriteUtility.RemapObjectToSprite(sprite));
                 Assert.Null(UnityEditor.SpriteUtility.CreateTemporaryDuplicate(tex, 8, 8));
                 Assert.Null(SpriteInspector.BuildPreviewTexture(sprite, null, false, 32, 32));
+                var directSi = ScriptableObject.CreateInstance<SpriteInspector>();
+                try
+                {
+                    Assert.Equal("", directSi.GetInfoString());
+                }
+                finally
+                {
+                    Object.DestroyImmediate(directSi);
+                }
 
                 Assert.True(StubHits("UnityEditorInternal.InternalSpriteUtility.GenerateGridSpriteRectangles") > gridBefore);
                 Assert.True(StubHits("UnityEditorInternal.InternalSpriteUtility.GenerateAutomaticSpriteRectangles") > autoBefore);
@@ -389,6 +534,7 @@ namespace UnityEngine.Tests
                 Assert.True(StubHits("UnityEditor.TextureUtil.GetMipmapCount") > tuBefore);
                 Assert.True(StubHits("UnityEditor.SpriteUtility.CreateTemporaryDuplicate") > dupBefore);
                 Assert.True(StubHits("UnityEditor.SpriteInspector.BuildPreviewTexture") > buildBefore);
+                Assert.True(StubHits("UnityEditor.ShaderUtil.rawScissorRect") > scissorBefore);
             }
             finally
             {

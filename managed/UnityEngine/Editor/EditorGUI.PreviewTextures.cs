@@ -304,13 +304,18 @@ namespace UnityEditor
             }
         }
 
-        /// <summary>Activates a render texture without resetting the current raw viewport rect
-        /// (Unity 6000.0.71f1, tests/projects/spriteeditorutils).</summary>
+        /// <summary>Activates a render texture while preserving the current raw viewport rect
+        /// (Unity 6000.0.71f1, tests/projects/spriteeditorutils vp.noVp*).</summary>
         [Unbound.ImplementedIn(Compat.EditorSpriteUtilsFamily)]
         internal static void SetRenderTextureNoViewport(RenderTexture rt)
         {
             if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.EditorGUIUtility.SetRenderTextureNoViewport"); return; }
+            Rect preserved = GfxStream.EffectiveViewport();
             RenderTexture.active = rt;
+            if (preserved.width > 0f && preserved.height > 0f)
+                GfxStream.Viewport(preserved);
+            else
+                GfxStream.SetViewportStateOnly(preserved);
         }
     }
 
