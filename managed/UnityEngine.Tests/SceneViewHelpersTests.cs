@@ -77,6 +77,9 @@ namespace UnityEngine.Tests
             return obj;
         }
 
+        void AssertNoNotImplementedLogs() =>
+            Assert.DoesNotContain(m_Logs.Messages, m => m.Contains("not implemented", StringComparison.OrdinalIgnoreCase));
+
         static void RunInGui(Event ev, Action body)
         {
             var prev = Event.current;
@@ -118,14 +121,33 @@ namespace UnityEngine.Tests
             var sv2 = Track(ScriptableObject.CreateInstance<SceneView>());
             Assert.Same(sv1, SceneView.lastActiveSceneView);
 
-            Object.DestroyImmediate(sv1, true);
-            Assert.True(cam1 == null);
-            Assert.Same(sv2, SceneView.lastActiveSceneView);
+            int lastActiveChanges = 0;
+            Action<SceneView, SceneView> onChanged = (_, _) => lastActiveChanges++;
+            SceneView.lastActiveSceneViewChanged += onChanged;
+            try
+            {
+                Object.DestroyImmediate(sv1, true);
+                Assert.True(cam1 == null);
+                Assert.Same(sv2, SceneView.lastActiveSceneView);
+                Assert.Equal(1, lastActiveChanges);
 
-            Object.DestroyImmediate(sv2, true);
-            Assert.Null(SceneView.lastActiveSceneView);
-            Assert.Null(SceneView.GetLastActiveSceneViewCamera());
-            Assert.Empty(SceneView.GetAllSceneCameras());
+                // Direct OnDisable() destroys m_Camera.gameObject and updates lastActiveSceneView
+                var cam2 = sv2.camera;
+                Assert.NotNull(cam2);
+                sv2.OnDisable();
+                Assert.True(cam2 == null);
+                Assert.Null(SceneView.lastActiveSceneView);
+                Assert.Equal(2, lastActiveChanges);
+
+                Object.DestroyImmediate(sv2, true);
+                Assert.Null(SceneView.GetLastActiveSceneViewCamera());
+                Assert.Empty(SceneView.GetAllSceneCameras());
+            }
+            finally
+            {
+                SceneView.lastActiveSceneViewChanged -= onChanged;
+            }
+            AssertNoNotImplementedLogs();
         }
 
         [Fact]
@@ -160,6 +182,7 @@ namespace UnityEngine.Tests
             sv.onValidateCameraMode -= blockWire;
             Assert.True(sv.IsCameraDrawModeEnabled(wire));
             sv.onValidateCameraMode -= allowAll;
+            AssertNoNotImplementedLogs();
         }
 
         [Fact]
@@ -186,8 +209,9 @@ namespace UnityEngine.Tests
             Assert.Equal(-10.4233f, sv.pivot.y, 3);
             Assert.Equal(35.7846f, sv.pivot.z, 3);
 
-            // Negative size with 90 deg FOV
+            // Negative size with 90 deg FOV in BOTH perspective and orthographic (FixNegativeSize always uses perspectiveFov)
             sv.cameraSettings.fieldOfView = 90f;
+            sv.orthographic = false;
             sv.pivot = new Vector3(1f, 2f, 3f);
             sv.size = -12f;
             sv.FixNegativeSize();
@@ -195,28 +219,63 @@ namespace UnityEngine.Tests
             Assert.Equal(24.1822f, sv.pivot.x, 3);
             Assert.Equal(-6.7846f, sv.pivot.y, 3);
             Assert.Equal(26.1822f, sv.pivot.z, 3);
-            sv.cameraSettings.fieldOfView = 60f;
 
-            // LookAt instant vs animated
+            sv.orthographic = true;
+            sv.pivot = new Vector3(1f, 2f, 3f);
+            sv.size = -12f;
+            sv.FixNegativeSize();
+            Assert.Equal(12f, sv.size);
+            Assert.Equal(24.1822f, sv.pivot.x, 3);
+            Assert.Equal(-6.7846f, sv.pivot.y, 3);
+            Assert.Equal(26.1822f, sv.pivot.z, 3);
+
+            // cameraDistance controls: persp 60, persp 90, ortho (camera.orthographic false vs true)
+            sv.cameraSettings.fieldOfView = 60f;
+            sv.orthographic = false;
+            sv.camera.orthographic = false;
+            sv.size = 10f;
+            Assert.Equal(20f, sv.cameraDistance, 3);
+            sv.cameraSettings.fieldOfView = 90f;
+            Assert.Equal(14.1421f, sv.cameraDistance, 3);
+            sv.cameraSettings.fieldOfView = 60f;
+            sv.orthographic = true;
+            sv.camera.orthographic = false;
+            Assert.Equal(SceneView.k_MaxSceneViewSize, sv.cameraDistance);
+            sv.camera.orthographic = true;
+            Assert.Equal(20f, sv.cameraDistance, 3);
+            sv.camera.orthographic = false;
+            sv.orthographic = false;
+
+            // LookAt instant vs animated + negative size handling
             var rotB = Quaternion.Euler(35f, -60f, 0f);
             sv.LookAt(new Vector3(10f, 20f, 30f), rotB, 18f, false, true);
             Assert.Equal(new Vector3(10f, 20f, 30f), sv.pivot);
             Assert.Equal(18f, sv.size);
             Assert.False(sv.orthographic);
 
+            sv.size = -12f;
+            sv.LookAt(new Vector3(4f, 5f, 6f));
+            Assert.Equal(12f, sv.size);
+
+            sv.LookAt(Vector3.zero, Quaternion.identity, -15f, false, true);
+            Assert.Equal(15f, sv.size);
+
             sv.LookAt(new Vector3(50f, 60f, 70f), rot, 40f, true, false);
-            Assert.Equal(new Vector3(10f, 20f, 30f), sv.pivot);
+            Assert.Equal(Vector3.zero, sv.pivot);
             Assert.Equal(new Vector3(50f, 60f, 70f), sv.m_Position.target);
             Assert.Equal(40f, sv.targetSize);
             Assert.True(sv.m_Ortho.target);
 
-            // LookAtDirect
-            sv.LookAtDirect(new Vector3(8f, -2f, 4f), rot, 22f);
+            // LookAtDirect + negative newSize
+            sv.LookAtDirect(new Vector3(8f, -2f, 4f), rot, -22f);
             Assert.Equal(new Vector3(8f, -2f, 4f), sv.pivot);
             Assert.Equal(22f, sv.size);
 
-            // Frame
+            // Frame uses m_Ortho.value (false), not m_Ortho.target (true)
+            sv.LookAt(Vector3.zero, Quaternion.identity, 10f, false, true);
+            sv.LookAt(Vector3.zero, Quaternion.identity, 10f, true, false);
             Assert.True(sv.Frame(new Bounds(new Vector3(5f, 6f, 7f), new Vector3(4f, 6f, 8f)), true));
+            Assert.False(sv.orthographic);
             Assert.Equal(new Vector3(5f, 6f, 7f), sv.pivot);
             Assert.Equal(Mathf.Sqrt(29f), sv.size, 4);
 
@@ -228,6 +287,7 @@ namespace UnityEngine.Tests
             Assert.False(sv.Frame(new Bounds(Vector3.zero, new Vector3(float.PositiveInfinity, 1f, 1f)), true));
             Assert.Equal(beforePivot, sv.pivot);
             Assert.Equal(beforeSize, sv.size);
+            AssertNoNotImplementedLogs();
         }
 
         [Fact]
@@ -261,20 +321,45 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector3(-5f, 4f, 5f), goA.transform.position);
             Assert.Equal(new Vector3(3f, 4f, 5f), goB.transform.position);
 
-            // AlignViewToObject
+            // MoveToView() fixes negative size and logs Stubs.Ignored on Renderer bounds in PivotMode.Center
+            sv.LookAt(new Vector3(1f, 2f, 3f), Quaternion.identity, 10f, false, true);
+            sv.size = -12f;
+            go1.transform.position = Vector3.zero;
+            Selection.objects = new Object[] { go1 };
+            sv.MoveToView();
+            Assert.Equal(12f, sv.size);
+            Assert.Equal(new Vector3(1f, 2f, 51f), go1.transform.position);
+
+            Stubs.Forget("UnityEditor.SceneView.MoveToView (Renderer bounds)");
+            var goMesh = Track(new GameObject("WithRenderer"));
+            goMesh.AddComponent<MeshRenderer>();
+            Tools.pivotMode = PivotMode.Center;
+            Selection.objects = new Object[] { goMesh };
+            sv.MoveToView();
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.SceneView.MoveToView (Renderer bounds)", StringComparison.Ordinal));
+
+            // AlignViewToObject resets size to 10 and uses CalcCameraDist() (0 in 3D ortho)
             var target = Track(new GameObject("Align"));
             target.transform.position = new Vector3(2f, 3f, 4f);
             target.transform.rotation = Quaternion.Euler(10f, 20f, 30f);
-            sv.LookAt(Vector3.zero, Quaternion.identity, 10f, false, true);
+            sv.LookAt(Vector3.zero, Quaternion.identity, 25f, false, true);
             sv.AlignViewToObject(target.transform);
+            Assert.Equal(10f, sv.size);
             Assert.Equal(2f, sv.cameraTargetPosition.x, 3);
             Assert.Equal(3f, sv.cameraTargetPosition.y, 3);
             Assert.Equal(4f, sv.cameraTargetPosition.z, 3);
             Assert.Throws<NullReferenceException>(() => sv.AlignViewToObject(null));
 
+            target.transform.rotation = Quaternion.identity;
+            sv.in2DMode = false;
+            sv.LookAt(Vector3.zero, Quaternion.identity, 10f, true, true);
+            sv.AlignViewToObject(target.transform);
+            Assert.Equal(new Vector3(2f, 3f, 4f), sv.m_Position.target);
+
             // AddCursorRect
             Assert.Throws<NullReferenceException>(() => SceneView.AddCursorRect(new Rect(0, 0, 10, 10), MouseCursor.Link));
             RunInGui(new Event { type = EventType.MouseDown }, () => SceneView.AddCursorRect(new Rect(0, 0, 10, 10), MouseCursor.Link));
+            AssertNoNotImplementedLogs();
         }
 
         [Fact]
@@ -287,7 +372,11 @@ namespace UnityEngine.Tests
             Track(w1);
             Assert.NotNull(w1);
             Assert.True(EditorWindow.HasOpenInstances<TestBackingScaleWindow>());
+            Assert.Equal(typeof(TestBackingScaleWindow).ToString(), w1.titleContent.text);
             Assert.Same(w1, EditorWindow.GetWindowDontShow<TestBackingScaleWindow>());
+            Assert.Same(w1, EditorWindow.GetWindow<TestBackingScaleWindow>(false, null, false));
+            EditorWindow.FocusWindowIfItsOpen<TestBackingScaleWindow>();
+            Assert.Same(w1, EditorWindow.focusedWindow);
             Assert.Same(w1.rootVisualElement, w1.baseRootVisualElement);
 
             w1.RepaintImmediately();
@@ -303,6 +392,7 @@ namespace UnityEngine.Tests
             var wm = Track(ScriptableObject.CreateInstance<TestModeWindow>());
             wm.ShowWithMode(ShowMode.PopupMenu);
             Assert.True(EditorWindow.HasOpenInstances<TestModeWindow>());
+            Assert.NotSame(wm, EditorWindow.focusedWindow);
             wm.Close();
 
             var wm2 = Track(ScriptableObject.CreateInstance<TestModeWindow>());
@@ -310,6 +400,12 @@ namespace UnityEngine.Tests
             Assert.True(EditorWindow.HasOpenInstances<TestModeWindow>());
             Assert.NotSame(wm2, EditorWindow.focusedWindow);
             wm2.Close();
+
+            Stubs.Forget("UnityEditor.EditorWindow.ShowWithMode (unmeasured ShowMode)");
+            var wmUnmeasured = Track(ScriptableObject.CreateInstance<TestModeWindow>());
+            wmUnmeasured.ShowWithMode(ShowMode.NoShadow);
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.EditorWindow.ShowWithMode (unmeasured ShowMode)", StringComparison.Ordinal));
+            wmUnmeasured.Close();
 
             // InspectorWindow.isLocked & RefreshInspectors
             Selection.objects = Array.Empty<Object>();
@@ -332,7 +428,11 @@ namespace UnityEngine.Tests
             Assert.Same(selGo, locked[0]);
             insp.isLocked = false;
             Assert.False(insp.isLocked);
+            ActiveEditorTracker.sharedTracker.ClearDirty();
+            Assert.False(ActiveEditorTracker.sharedTracker.isDirty);
             InspectorWindow.RefreshInspectors();
+            Assert.True(ActiveEditorTracker.sharedTracker.isDirty);
+            AssertNoNotImplementedLogs();
         }
 
         [Fact]
@@ -399,9 +499,8 @@ namespace UnityEngine.Tests
                 EditorGUILayout.PowerSlider(new GUIContent("PowC"), 4.25f, 0f, 10f, 3f);
                 EditorGUILayout.DelayedFloatField(prop);
                 EditorGUILayout.DelayedFloatField(prop, new GUIContent("Amt"));
-                EditorGUILayout.IconButton(9991, new GUIContent("L"), style, GUILayout.Width(80f), GUILayout.Height(20f));
             });
-            RunInGui(new Event { type = EventType.MouseDown, button = 0, mousePosition = new Vector2(10f, 10f) }, () =>
+            RunInGui(new Event { type = EventType.MouseDown, button = 0, mousePosition = new Vector2(500f, 500f) }, () =>
             {
                 Assert.Equal(2.5f, EditorGUILayout.PowerSlider("Pow", 2.5f, 0f, 10f, 2f));
                 Assert.Equal(4.25f, EditorGUILayout.PowerSlider(new GUIContent("PowC"), 4.25f, 0f, 10f, 3f));
@@ -410,9 +509,31 @@ namespace UnityEngine.Tests
                 EditorGUILayout.DelayedFloatField(prop, new GUIContent("Amt"));
                 Assert.True(EditorGUILayout.s_LastRect.height > 0f);
                 Assert.Equal(3.25f, prop.floatValue);
-                EditorGUILayout.IconButton(9991, new GUIContent("L"), style, GUILayout.Width(80f), GUILayout.Height(20f));
-                Assert.True(EditorGUILayout.s_LastRect.width > 0f && EditorGUILayout.s_LastRect.height > 0f);
             });
+            // Click-through test for EditorGUILayout.IconButton
+            GUIUtility.hotControl = 0;
+            Rect layoutIconRect = Rect.zero;
+            RunInGui(new Event { type = EventType.Layout }, () =>
+            {
+                EditorGUILayout.IconButton(9991, new GUIContent("L"), style, GUILayout.Width(80f), GUILayout.Height(20f));
+            });
+            RunInGui(new Event { type = EventType.Repaint }, () =>
+            {
+                EditorGUILayout.IconButton(9991, new GUIContent("L"), style, GUILayout.Width(80f), GUILayout.Height(20f));
+                layoutIconRect = EditorGUILayout.s_LastRect;
+            });
+            Assert.True(layoutIconRect.width > 0f && layoutIconRect.height > 0f);
+            RunInGui(new Event { type = EventType.MouseDown, button = 0, mousePosition = layoutIconRect.center }, () =>
+            {
+                Assert.True(EditorGUILayout.IconButton(9991, new GUIContent("L"), style, GUILayout.Width(80f), GUILayout.Height(20f)));
+                Assert.Equal(9991, GUIUtility.hotControl);
+            });
+            RunInGui(new Event { type = EventType.MouseUp, button = 0, mousePosition = layoutIconRect.center }, () =>
+            {
+                Assert.True(EditorGUILayout.IconButton(9991, new GUIContent("L"), style, GUILayout.Width(80f), GUILayout.Height(20f)));
+                Assert.Equal(0, GUIUtility.hotControl);
+            });
+            AssertNoNotImplementedLogs();
         }
 
         [Fact]
@@ -427,6 +548,7 @@ namespace UnityEngine.Tests
                 "UnityEditor.SceneView.SetSceneViewFiltering",
                 "UnityEditor.SceneView.onValidateCameraMode",
                 "UnityEditor.SceneView.IsCameraDrawModeEnabled",
+                "UnityEditor.SceneView.CalcCameraDist",
                 "UnityEditor.SceneView.FixNegativeSize",
                 "UnityEditor.SceneView.LookAt",
                 "UnityEditor.SceneView.LookAtDirect",
@@ -470,6 +592,7 @@ namespace UnityEngine.Tests
             sv.onValidateCameraMode += fn;
             sv.onValidateCameraMode -= fn;
             Assert.False(sv.IsCameraDrawModeEnabled(default));
+            Assert.Equal(0f, sv.CalcCameraDist());
             sv.FixNegativeSize();
             sv.LookAt(Vector3.zero);
             sv.LookAtDirect(Vector3.zero, Quaternion.identity);

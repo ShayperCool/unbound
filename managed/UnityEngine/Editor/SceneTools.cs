@@ -240,6 +240,42 @@ namespace UnityEditor
             }
         }
 
+        internal static Vector3 GetHandlePositionForMoveToView(Transform[] transforms)
+        {
+            if (s_LockHandlePositionActive)
+                return s_LockHandlePosition;
+            if (pivotMode == PivotMode.Center)
+            {
+                bool hasBounds = false;
+                bool hasRenderer = false;
+                Bounds combined = default;
+                for (int i = 0; i < transforms.Length; i++)
+                {
+                    var t = transforms[i];
+                    if (t == null) continue;
+                    if (!hasRenderer && t.GetComponentInChildren<Renderer>() != null)
+                        hasRenderer = true;
+                    if (!hasBounds)
+                    {
+                        combined = new Bounds(t.position, Vector3.zero);
+                        hasBounds = true;
+                    }
+                    else
+                    {
+                        combined.Encapsulate(t.position);
+                    }
+                }
+                if (hasRenderer)
+                {
+                    Stubs.Ignored("UnityEditor.SceneView.MoveToView (Renderer bounds)",
+                        "Renderer bounds are not computed for PivotMode.Center; using Transform positions");
+                }
+                Vector3 totalOffset = handleOffset + handleRotation * localHandleOffset;
+                return hasBounds ? combined.center + totalOffset : new Vector3(Mathf.Infinity, Mathf.Infinity, Mathf.Infinity);
+            }
+            return GetHandlePosition();
+        }
+
         internal static Vector3 GetHandlePosition()
         {
             Transform t = Selection.activeTransform;

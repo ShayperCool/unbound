@@ -345,11 +345,28 @@ namespace UnityEditor
                         return existing;
                 }
             }
-            return (T)Create(typeof(T), null);
+            return CreateInstance<T>();
         }
 
         public static void FocusWindowIfItsOpen(Type t)
         {
+            if (Compat.SceneViewHelpersMeasured)
+            {
+                if (t == null) return;
+                var found = Resources.FindObjectsOfTypeAll(t);
+                if (found != null)
+                {
+                    for (int i = 0; i < found.Length; i++)
+                    {
+                        if (found[i] is EditorWindow win && win != null)
+                        {
+                            win.Focus();
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
             s_Open.RemoveAll(w => w == null);
             foreach (var w in s_Open)
                 if (t.IsInstanceOfType(w))
@@ -367,12 +384,30 @@ namespace UnityEditor
                 throw new ArgumentException($"{type} is not an EditorWindow type");
             s_Open.RemoveAll(w => w == null);
             EditorWindow window = null;
-            foreach (var w in s_Open)
-                if (w.GetType() == type)
+            if (Compat.SceneViewHelpersMeasured)
+            {
+                var found = Resources.FindObjectsOfTypeAll(type);
+                if (found != null)
                 {
-                    window = w;
-                    break;
+                    for (int i = 0; i < found.Length; i++)
+                    {
+                        if (found[i] is EditorWindow w && w != null)
+                        {
+                            window = w;
+                            break;
+                        }
+                    }
                 }
+            }
+            if (window == null)
+            {
+                foreach (var w in s_Open)
+                    if (w.GetType() == type)
+                    {
+                        window = w;
+                        break;
+                    }
+            }
             bool created = window == null;
             // Unity's C# for GetWindowWithRect: an open window keeps its rect, size limits and
             // title, and is only focused (measured: tests/projects/editorwindowgui window/withRect*).
@@ -460,8 +495,16 @@ namespace UnityEditor
 
         public void Show() => Open();
         public void Show(bool immediateDisplay) => Open();
-        public void ShowUtility() => Open();
-        public void ShowPopup() => Open();
+        public void ShowUtility()
+        {
+            if (Compat.SceneViewHelpersMeasured) ShowWithMode(ShowMode.Utility);
+            else Open();
+        }
+        public void ShowPopup()
+        {
+            if (Compat.SceneViewHelpersMeasured) ShowPopupWithMode(ShowMode.PopupMenu, true);
+            else Open();
+        }
         public void ShowTab() => Open();
         /// <summary>Unity's C#: shown, then focused.</summary>
         public void ShowAuxWindow()
@@ -488,6 +531,8 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorWindow.ShowWithMode");
                 return;
             }
+            if (mode != ShowMode.NormalWindow && mode != ShowMode.PopupMenu && mode != ShowMode.Utility && mode != ShowMode.AuxWindow)
+                Stubs.Ignored("UnityEditor.EditorWindow.ShowWithMode (unmeasured ShowMode)", $"ShowMode.{mode} is unmeasured; opening without focus");
             Open(focus: false);
         }
 
@@ -499,6 +544,8 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorWindow.ShowPopupWithMode");
                 return;
             }
+            if (mode != ShowMode.PopupMenu && mode != ShowMode.Tooltip)
+                Stubs.Ignored("UnityEditor.EditorWindow.ShowPopupWithMode (unmeasured ShowMode)", $"ShowMode.{mode} is unmeasured; opening without focus");
             Open(focus: false);
         }
 
@@ -510,7 +557,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorWindow.ShowTooltip");
                 return;
             }
-            Open(focus: false);
+            ShowPopupWithMode(ShowMode.Tooltip, false);
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]

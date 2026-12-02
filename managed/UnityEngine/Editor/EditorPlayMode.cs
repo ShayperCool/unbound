@@ -339,7 +339,12 @@ namespace UnityEditor
             }
             PruneDestroyedInspectors();
             for (int i = 0; i < m_AllInspectors.Count; i++)
-                m_AllInspectors[i]?.m_Tracker?.ForceRebuild();
+            {
+                var insp = m_AllInspectors[i];
+                if (insp == null) continue;
+                insp.CreateTracker();
+                insp.m_Tracker?.ForceRebuild();
+            }
         }
 
         [global::Unbound.Stub] public override void AddItemsToMenu(GenericMenu menu) { Stubs.NotImplemented("UnityEditor.InspectorWindow.AddItemsToMenu"); }
