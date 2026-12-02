@@ -22,6 +22,8 @@
 {"k":"temp.before.cmp","v":"6"}
 {"k":"temp.afterRaw.cmp","v":"5"}
 {"k":"temp.afterRaw.raw","v":"5"}
+{"k":"afterShadowMap.beforeRaw.cmpHasContrast","v":"false"}
+{"k":"afterShadowMap.afterRaw.cmpHasContrast","v":"true"}
 {"k":"afterShadowMap.copy.hasDepthContrast","v":"true"}
 {"k":"afterShadowMap.cam.hasShadowContrast","v":"true"}
 {"k":"srp.inCmd.cmp","v":"5"}

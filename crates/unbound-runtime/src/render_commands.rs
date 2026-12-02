@@ -366,11 +366,13 @@ pub enum Command {
     /// never negative): how many top mips the textures that follow it drop, each at most its own
     /// limit (`texture-mipmap-limit`).
     MipmapLimit(i32),
-    /// Toggles depth-comparison sampling on a depth-only render texture
+    /// Toggles depth-comparison sampling (and optionally filter mode: `None` = unchanged,
+    /// `Some(0..=2)` = Point/Bilinear/Trilinear) on a depth-only render texture
     /// (`CommandBuffer.SetShadowSamplingMode`, `RenderTexture.SetShadowSamplingMode`).
     SetShadowSamplingMode {
         texture: u64,
         compare: bool,
+        filter: Option<i32>,
     },
     Draw(Box<Draw>),
     /// A buffer (GraphicsBuffer, ComputeBuffer) of `size` bytes, zeroed; [`buffer`] usage flags.
@@ -848,10 +850,24 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Command>, String> {
                 global_max: r.i32()?,
             },
             op::MIPMAP_LIMIT => Command::MipmapLimit(r.i32()?),
-            op::SHADOW_SAMPLING_MODE => Command::SetShadowSamplingMode {
-                texture: r.texture("SetShadowSamplingMode")?,
-                compare: r.u8()? != 0,
-            },
+            op::SHADOW_SAMPLING_MODE => {
+                let texture = r.texture("SetShadowSamplingMode")?;
+                let compare = r.u8()? != 0;
+                let filter = match r.u8()? as i8 {
+                    -1 => None,
+                    f @ 0..=2 => Some(i32::from(f)),
+                    other => {
+                        return Err(format!(
+                            "SetShadowSamplingMode: invalid filter mode byte {other}"
+                        ));
+                    }
+                };
+                Command::SetShadowSamplingMode {
+                    texture,
+                    compare,
+                    filter,
+                }
+            }
             op::DEPTH_BIAS => Command::DepthBias {
                 bias: r.f32()?,
                 slope: r.f32()?,
@@ -1337,10 +1353,19 @@ impl Writer {
                 self.bytes.push(op::MIPMAP_LIMIT);
                 self.bytes.extend_from_slice(&limit.to_le_bytes());
             }
-            Command::SetShadowSamplingMode { texture, compare } => {
+            Command::SetShadowSamplingMode {
+                texture,
+                compare,
+                filter,
+            } => {
                 self.bytes.push(op::SHADOW_SAMPLING_MODE);
                 self.bytes.extend_from_slice(&texture.to_le_bytes());
                 self.bytes.push(u8::from(*compare));
+                let filter_byte: i8 = match filter {
+                    None => -1,
+                    Some(f) => *f as i8,
+                };
+                self.bytes.push(filter_byte as u8);
             }
             Command::StateOverride(None) => self.bytes.extend_from_slice(&[op::STATE_OVERRIDE, 0]),
             Command::StateOverride(Some(s)) => {
@@ -1754,10 +1779,12 @@ mod tests {
             Command::SetShadowSamplingMode {
                 texture: 42,
                 compare: false,
+                filter: Some(0),
             },
             Command::SetShadowSamplingMode {
                 texture: 42,
                 compare: true,
+                filter: None,
             },
             Command::Draw(Box::new(Draw {
                 mesh: 7,
@@ -1913,6 +1940,15 @@ mod tests {
             encode(Command::SetShadowSamplingMode {
                 texture: depth,
                 compare: true,
+                filter: None,
+            })
+            .is_err()
+        );
+        assert!(
+            encode(Command::SetShadowSamplingMode {
+                texture: 7,
+                compare: true,
+                filter: Some(9),
             })
             .is_err()
         );

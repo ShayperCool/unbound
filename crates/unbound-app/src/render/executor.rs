@@ -4719,16 +4719,24 @@ impl UnityRenderer {
                             }
                         }
                     }
-                    Command::SetShadowSamplingMode { texture, compare } => {
+                    Command::SetShadowSamplingMode {
+                        texture,
+                        compare,
+                        filter,
+                    } => {
                         self.evict_texture_groups(texture);
                         if let Some(t) = self.textures.get_mut(&texture)
                             && t.depth_texture.is_some()
                         {
-                            if t.depth_compare != Some(compare) {
+                            let filter_changed = filter.is_some_and(|f| t.sampler_key.filter != f);
+                            if t.depth_compare != Some(compare) || filter_changed {
                                 self.compute_bindings.release_sampler(&t.texture);
                             }
                             self.generation += 1;
                             t.depth_compare = Some(compare);
+                            if let Some(f) = filter {
+                                t.sampler_key.filter = f;
+                            }
                             t.generation = self.generation;
                             t.bind_groups = [None, None];
                         }

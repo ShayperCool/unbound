@@ -232,8 +232,7 @@ namespace UnityEngine.Rendering
                     var shadowMap = context.ModifiedShadowMap;
                     var savedFilter = context.SavedShadowFilterMode;
                     context.ModifiedShadowMap = null;
-                    shadowMap.SetShadowSamplingMode(ShadowSamplingMode.CompareDepths);
-                    shadowMap.filterMode = savedFilter;
+                    shadowMap.ApplyShadowSamplingState(ShadowSamplingMode.CompareDepths, savedFilter);
                 }
                 else
                 {

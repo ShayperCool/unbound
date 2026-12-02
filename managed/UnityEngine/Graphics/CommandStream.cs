@@ -295,13 +295,15 @@ namespace Unbound.Runtime
             I32(limit);
         }
 
-        /// <summary>Toggles depth-comparison sampling on a created depth-only render texture
+        /// <summary>Toggles depth-comparison sampling (and optionally filter mode: -1 unchanged,
+        /// 0..2 Point/Bilinear/Trilinear) on a created depth-only render texture
         /// (<see cref="UnityEngine.Rendering.CommandBuffer.SetShadowSamplingMode"/>).</summary>
-        internal static void ShadowSamplingMode(ulong texture, bool compare)
+        internal static void ShadowSamplingMode(ulong texture, bool compare, sbyte filter = -1)
         {
             U8(ShadowSamplingModeOp);
             U64(texture);
             U8(compare ? (byte)1 : (byte)0);
+            U8(unchecked((byte)filter));
         }
 
         /// <summary>Ends the frame (the screen is shown) and hands it over.</summary>
