@@ -23,7 +23,6 @@ namespace Unbound.Runtime
         static readonly List<Canvas> s_OverlayBuffer = new List<Canvas>();
         static readonly Comparison<Canvas> s_MeasuredOrder = CompareMeasuredOrder;
         static bool s_RenderOrderDirty = true;
-        static bool s_HasLiveWorldCamera;
         static int s_ActiveSortingCount;
         static readonly int s_AlphaTexProperty = Shader.PropertyToID("_AlphaTex");
 
@@ -99,6 +98,12 @@ namespace Unbound.Runtime
 
         internal static void MarkLayoutDirty(Canvas canvas) => DriveRootRect(canvas);
 
+        static float CameraDepth(Canvas canvas)
+        {
+            var cam = canvas.rootCanvas.m_Camera;
+            return cam != null ? cam.transform.InverseTransformPoint(canvas.transform.position).z : 0f;
+        }
+
         static int CompareMeasuredOrder(Canvas a, Canvas b)
         {
             var modeA = a.renderMode;
@@ -114,7 +119,7 @@ namespace Unbound.Runtime
             {
                 c = b.rootCanvas.m_PlaneDistance.CompareTo(a.rootCanvas.m_PlaneDistance);
                 if (c != 0) return c;
-                c = b.transform.position.z.CompareTo(a.transform.position.z);
+                c = CameraDepth(b).CompareTo(CameraDepth(a));
                 if (c != 0) return c;
             }
             return a.m_InstanceID.CompareTo(b.m_InstanceID);
@@ -123,36 +128,20 @@ namespace Unbound.Runtime
         /// <summary>Computes <c>Canvas.renderOrder</c> across all active sorting canvases (roots
         /// and enabled <c>overrideSorting</c> nested canvases) as Unity 6000.0.71f1 does
         /// (tests/projects/canvasrenderorder): grouped by render mode (Overlay, ScreenSpaceCamera,
-        /// WorldSpace), then sortingOrder ascending for Overlay or planeDistance/world-Z descending
-        /// for ScreenSpaceCamera, then instance ID ascending. Inactive, disabled, and non-overriding
-        /// nested canvases receive <see cref="s_ActiveSortingCount"/>.</summary>
+        /// WorldSpace), then sortingOrder ascending for Overlay or planeDistance and camera-space
+        /// depth descending for ScreenSpaceCamera, then instance ID ascending. Inactive, disabled,
+        /// and non-overriding nested canvases receive <see cref="s_ActiveSortingCount"/>.</summary>
         static void EnsureRenderOrder()
         {
-            if (!s_RenderOrderDirty && s_HasLiveWorldCamera)
-            {
-                for (int i = 0; i < s_SortedCanvases.Count; i++)
-                {
-                    var root = s_SortedCanvases[i].rootCanvas;
-                    if (root.m_RenderMode == RenderMode.ScreenSpaceCamera && !ReferenceEquals(root.m_Camera, null) && root.m_Camera.m_Destroyed)
-                    {
-                        s_RenderOrderDirty = true;
-                        break;
-                    }
-                }
-            }
             if (!s_RenderOrderDirty) return;
             s_SortedCanvases.Clear();
             s_RenderOrder.Clear();
-            s_HasLiveWorldCamera = false;
             for (int i = 0; i < s_Canvases.Count; i++)
             {
                 var canvas = s_Canvases[i];
                 if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
                 if (!canvas.m_OverrideSorting && !canvas.isRootCanvas) continue;
                 s_SortedCanvases.Add(canvas);
-                var root = canvas.rootCanvas;
-                if (root.m_RenderMode == RenderMode.ScreenSpaceCamera && !ReferenceEquals(root.m_Camera, null) && !root.m_Camera.m_Destroyed)
-                    s_HasLiveWorldCamera = true;
             }
             s_SortedCanvases.Sort(s_MeasuredOrder);
             s_ActiveSortingCount = s_SortedCanvases.Count;
@@ -240,7 +229,11 @@ namespace Unbound.Runtime
                 SetWorldPose(rect, ct.position + ct.forward * distance, ct.rotation, unit);
             }
             var after = (rect.m_AnchorMin, rect.m_AnchorMax, rect.m_Pivot, rect.m_SizeDelta, rect.m_LocalRotation, rect.m_LocalScale, rect.m_LocalPosition, rect.m_AnchoredPosition);
-            if (!before.Equals(after)) rect.MarkChanged(layoutChanged: true, deferDirty: false);
+            if (!before.Equals(after))
+            {
+                if (canvas.m_RenderMode == RenderMode.ScreenSpaceCamera) MarkRenderOrderDirty();
+                rect.MarkChanged(layoutChanged: true, deferDirty: false);
+            }
             // A root update also releases the driver of canvases which have become nested.
             foreach (var nested in s_Canvases.ToArray())
                 if (nested != canvas && nested.rootCanvas == canvas) ReleaseNestedDriver(nested);

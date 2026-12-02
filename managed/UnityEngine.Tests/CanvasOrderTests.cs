@@ -161,7 +161,8 @@ namespace UnityEngine.Tests
                 Assert.Equal(2, oa.renderOrder);
                 Assert.Equal(1, ob.renderOrder);
 
-                // ScreenSpaceCamera sorts by planeDistance descending, not sortingOrder; WorldSpace sorts by InstanceID ascending.
+                // ScreenSpaceCamera sorts by planeDistance descending, then camera-space Z descending (nested offset),
+                // then InstanceID ascending; WorldSpace sorts by InstanceID ascending.
                 var scFar = new GameObject("scFar", typeof(RectTransform)).AddComponent<Canvas>();
                 scFar.renderMode = RenderMode.ScreenSpaceCamera;
                 scFar.worldCamera = cam;
@@ -173,24 +174,64 @@ namespace UnityEngine.Tests
                 w2.renderMode = RenderMode.WorldSpace;
                 w2.sortingOrder = 50;
                 w.sortingOrder = -50;
+                var camB = new GameObject("camB").AddComponent<Camera>();
+                camB.transform.position = new Vector3(0f, 0f, 5f);
+                var scZ = new GameObject("scZ", typeof(RectTransform)).AddComponent<Canvas>();
+                scZ.renderMode = RenderMode.ScreenSpaceCamera;
+                scZ.worldCamera = camB;
+                scZ.planeDistance = 50f;
+                var scNestFar = new GameObject("scNestFar", typeof(RectTransform)).AddComponent<Canvas>();
+                scNestFar.transform.SetParent(sc.transform, false);
+                scNestFar.overrideSorting = true;
+                scNestFar.transform.localPosition = new Vector3(0f, 0f, 50f);
+                var scNestNear = new GameObject("scNestNear", typeof(RectTransform)).AddComponent<Canvas>();
+                scNestNear.transform.SetParent(sc.transform, false);
+                scNestNear.overrideSorting = true;
+                scNestNear.transform.localPosition = new Vector3(0f, 0f, -50f);
                 try
                 {
                     Assert.True(scFar.renderOrder < sc.renderOrder);
                     Assert.True(w2.renderOrder < w.renderOrder);
+                    // Equal planeDistance (50) and equal camera-space depth (50): scZ (newer ID) < sc even after cam moves.
+                    Assert.True(scZ.renderOrder < sc.renderOrder);
+                    cam.transform.position = new Vector3(0f, 0f, 15f);
+                    CanvasSystem.MarkLayoutDirty(sc);
+                    Assert.True(scZ.renderOrder < sc.renderOrder);
+                    // Nested overriding canvases break equal planeDistance by camera-space Z descending (scNestFar < sc < scNestNear).
+                    Assert.True(scNestFar.renderOrder < sc.renderOrder);
+                    Assert.True(sc.renderOrder < scNestNear.renderOrder);
+                    cam.transform.position = Vector3.zero;
+                    CanvasSystem.MarkLayoutDirty(sc);
                 }
                 finally
                 {
                     Object.DestroyImmediate(scFar.gameObject);
                     Object.DestroyImmediate(w2.gameObject);
+                    Object.DestroyImmediate(scZ.gameObject);
+                    Object.DestroyImmediate(scNestFar.gameObject);
+                    Object.DestroyImmediate(scNestNear.gameObject);
+                    Object.DestroyImmediate(camB.gameObject);
                 }
 
-                // sortingLayerID setter is ignored on ScreenSpaceOverlay and non-overriding nested canvases,
-                // validates known layers on ScreenSpaceCamera, and preserves stored ID across mode switches.
+                // sortingLayerID setter is ignored on ScreenSpaceOverlay, ScreenSpaceCamera with null camera,
+                // and non-overriding nested canvases; validates known layers on ScreenSpaceCamera; preserves stored ID across mode switches.
                 SortingLayer.s_Layers.Add(("TestLayer1001", 1001));
                 try
                 {
                     oa.sortingLayerID = 1001;
                     Assert.Equal(0, oa.sortingLayerID);
+                    var nCamPlain = new GameObject("nCamPlain", typeof(RectTransform)).AddComponent<Canvas>();
+                    nCamPlain.transform.SetParent(sc.transform, false);
+                    nCamPlain.sortingLayerID = 1001;
+                    nCamPlain.overrideSorting = true;
+                    Assert.Equal(0, nCamPlain.sortingLayerID);
+                    Object.DestroyImmediate(nCamPlain.gameObject);
+                    var scNull = new GameObject("scNull", typeof(RectTransform)).AddComponent<Canvas>();
+                    scNull.renderMode = RenderMode.ScreenSpaceCamera;
+                    scNull.sortingLayerID = 1001;
+                    scNull.worldCamera = cam;
+                    Assert.Equal(0, scNull.sortingLayerID);
+                    Object.DestroyImmediate(scNull.gameObject);
                     sc.sortingLayerID = 1001;
                     Assert.Equal(1001, sc.sortingLayerID);
                     sc.sortingLayerID = 999999;

@@ -1634,12 +1634,13 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Canvas.renderOrder across all active sorting canvases (mode group -> sortingOrder
-        /// ascending for Overlay, planeDistance/world-Z descending for ScreenSpaceCamera -> instance ID
-        /// ascending, with inactive/disabled/non-overriding canvases returning the active sorting count),
-        /// sortingLayerID setter ignoring Overlay and non-overriding nested writes and validating known
-        /// layer IDs, disabled nested Canvas breaking ParentCanvas() inheritance, and overriding canvases
-        /// drawing under disabled parents measured on Unity 6000.0.71f1 (tests/projects/canvasrenderorder).
-        /// Other release families keep the earlier overlay-only renderOrder and draw ordering.</summary>
+        /// ascending for Overlay, planeDistance then camera-space Z descending for ScreenSpaceCamera ->
+        /// instance ID ascending, with inactive/disabled/non-overriding canvases returning the active
+        /// sorting count), sortingLayerID setter ignoring Overlay, ScreenSpaceCamera with null camera,
+        /// and non-overriding nested writes and validating known layer IDs, disabled nested Canvas
+        /// breaking ParentCanvas() inheritance, and overriding canvases drawing under disabled parents
+        /// measured on Unity 6000.0.71f1 (tests/projects/canvasrenderorder). Other release families keep
+        /// the earlier overlay-only renderOrder and draw ordering.</summary>
         internal static bool CanvasRenderOrderMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>The keywords of a shader's keyword space whose type is built-in (the four stereo
