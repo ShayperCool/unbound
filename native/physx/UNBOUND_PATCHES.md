@@ -3,7 +3,7 @@
 This is the complete source-patch inventory for the vendored PhysX 4.1.2 tree.
 [UNBOUND.md](UNBOUND.md) records its upstream revision,
 `a2c0428acab643e60618c681b501e86f7fd558cc`, and the directories retained at import.
-The local import is `9a4c8ad7`. Relative to that import, thirty SDK source/header
+The local import is `9a4c8ad7`. Relative to that import, thirty-five SDK source/header
 files have changes and one header is added, listed below. The import's directory exclusions and the
 Unbound build/shim code outside this directory are separate from these patches.
 
@@ -19,6 +19,7 @@ identified separately where relevant.
 | --- | --- | --- |
 | Articulation link damping | [DyFeatherstoneArticulation.cpp](source/lowleveldynamics/src/DyFeatherstoneArticulation.cpp), `FeatherstoneArticulation::computeD` | Q849 |
 | Combine articulation force and impulse accelerations | [ScBodySim.cpp](source/simulationcontroller/src/ScBodySim.cpp), `Sc::BodySim::updateForces` | ArticulationBody dynamics |
+| Read accumulated velocity modifications | [PxRigidBody.h](include/PxRigidBody.h), `PxRigidBody::getAccumulatedVelocityMods`; [NpRigidBodyTemplate.h](source/physx/src/NpRigidBodyTemplate.h), `NpRigidBodyTemplate::getAccumulatedVelocityMods`; [ScbBody.h](source/physx/src/buffering/ScbBody.h), `Scb::Body::getAccumulatedVelocityMods`; [ScBodyCore.h](source/simulationcontroller/include/ScBodyCore.h) & [ScBodyCore.cpp](source/simulationcontroller/src/ScBodyCore.cpp), `Sc::BodyCore::getAccumulatedVelocityMods` | ArticulationBody dynamics |
 | Free-spinning twist motor | [PxD6Joint.h](include/extensions/PxD6Joint.h), drive flags; [ExtConstraintHelper.h](source/physxextensions/src/ExtConstraintHelper.h), angular drive helper; [ExtD6Joint.cpp](source/physxextensions/src/ExtD6Joint.cpp), twist drive preparation | Q06 |
 | Refresh Discrete bodies moved by CCD | [ScScene.cpp](source/simulationcontroller/src/ScScene.cpp), `Sc::Scene::postCCDPass` | Q145 |
 | Retain breaking force and torque | [ScConstraintCore.h](source/simulationcontroller/include/ScConstraintCore.h), `Sc::ConstraintCore::setBreakingForce`; [ScConstraintCore.cpp](source/simulationcontroller/src/ScConstraintCore.cpp), `Sc::ConstraintCore::getForce`; [ScConstraintSim.cpp](source/simulationcontroller/src/ScConstraintSim.cpp), `Sc::ConstraintSim::checkMaxForceExceeded` | `1b53e844` |
@@ -70,6 +71,26 @@ linear velocity `(0.02, 0.5, 0)`). Before the patch, Unbound produced `(0.02, 0,
 force write overwrote the impulse acceleration; with the patch, `force/combo-vel` matches
 `(0.02, 0.5, 0)`. That Unity avoids the overwrite in `BodySim::updateForces` is an inference from
 the observed velocity sum, not a direct claim about Unity's internal PhysX version or patch.
+
+## Read accumulated velocity modifications
+
+`PxRigidBody::getAccumulatedVelocityMods` (declared in `PxRigidBody.h`, forwarded by
+`NpRigidBodyTemplate::getAccumulatedVelocityMods`, merged with buffered writes in
+`Scb::Body::getAccumulatedVelocityMods`, and read from `Sc::BodyCore::getAccumulatedVelocityMods`
+in `ScBodyCore.h`/`ScBodyCore.cpp`) reads the pending per-second acceleration and per-step
+velocity-delta vectors from `Sc::BodyCore`'s `VelocityMod` (plus any buffered modifications when
+`Scb::Body::isBuffering()` is active). It adds no storage, allocations, or simulation-path work.
+
+Measured requirement: Unity 6000.0.71f1 Linux Editor reports `ArticulationBody.GetAccumulatedForce`
+and `ArticulationBody.GetAccumulatedTorque` directly from PhysX's accumulated velocity
+modifications scaled by the link's current mass and world inertia tensor: when `mass` changes from
+`2` to `10` after `AddForce((4, 0, 0), ForceMode.Force)`, `GetAccumulatedForce(0.02f)` returns
+`(20, 0, 0)` and applying `-GetAccumulatedForce(0.02f)` cancels the pending acceleration to zero
+velocity (`tests/projects/jointprojection`, `articulation-dynamics` profile, canonical reference
+`tests/projects/jointprojection/Reference/unity-6000.0.71f1/articulation-dynamics/values.jsonl`,
+keys `ctrl/masschange-accum-f`, `ctrl/masschange-cancel-vel`, `torque/impulse-accum-dt002`,
+`torque/impulse-accum-dt01`). Reading `VelocityMod` directly matches both the mass-change
+cancellation contract and the inertia round-trip precision observed in the reference.
 
 ## Refresh Discrete bodies moved by CCD
 

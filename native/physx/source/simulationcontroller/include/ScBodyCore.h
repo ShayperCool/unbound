@@ -103,6 +103,7 @@ namespace Sc
 						void				clearSpatialAcceleration(bool force, bool torque);
 						void				addSpatialVelocity(Ps::Pool<SimStateData>* simStateDataPool, const PxVec3* linVelDelta, const PxVec3* angVelDelta);
 						void				clearSpatialVelocity(bool force, bool torque);
+						void				getAccumulatedVelocityMods(PxVec3& linearPerSec, PxVec3& linearPerStep, PxVec3& angularPerSec, PxVec3& angularPerStep) const;
 
 		PX_FORCE_INLINE PxReal				getMaxPenetrationBias() const		{ return mCore.maxPenBias; }
 		PX_FORCE_INLINE void				setMaxPenetrationBias(PxReal p)		{ mCore.maxPenBias = p; }

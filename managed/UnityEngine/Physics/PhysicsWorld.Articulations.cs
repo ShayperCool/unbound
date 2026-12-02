@@ -309,7 +309,7 @@ namespace Unbound.Runtime
             fixed (B3.ArticulationLinkDef* data = definitions)
             fixed (ulong* links = handles)
                 tree.Handle = B3.ua3_articulation_create(s_World, data, (uint)members.Count, root.immovable ? 1 : 0,
-                    (uint)root.solverIterations, (uint)root.solverVelocityIterations, links);
+                    (uint)root.solverIterations, (uint)root.solverVelocityIterations, Physics.sleepThreshold, links);
             if (tree.Handle == 0)
             {
                 Debug.LogError($"Unbound could not create the articulation rooted at '{root.name}'.", root);
@@ -327,25 +327,38 @@ namespace Unbound.Runtime
             if (!s_Space.ArticulationMassDirty) return;
             s_Space.ArticulationMassDirty = false;
             foreach (var body in s_Space.Articulations)
-                if (body.m_Link != 0) B3.ua3_articulation_link_mass(body.m_Link, body.mass);
+            {
+                if (!body.m_MassDirty || body.m_Link == 0) continue;
+                body.m_MassDirty = false;
+                B3.ua3_articulation_link_mass(body.m_Link, body.mass);
+            }
         }
 
-        internal static void FlushArticulationSettings()
+        internal static void FlushArticulation(ArticulationBody body)
         {
             if (s_Stepping) return;
-            Flush();
-            FlushArticulationSettings(s_Default);
-            for (int i = 0; i < s_Locals.Count; i++) FlushArticulationSettings(s_Locals[i]);
-        }
-
-        static void FlushArticulationSettings(Space space)
-        {
-            if ((!space.ArticulationSettingsDirty && !space.ArticulationMassDirty) || space.World == 0) return;
-            using (Enter(space))
+            if (s_Locals.Count > 0 && body.m_Space != null && !ReferenceEquals(SpaceOf(body.m_GameObject), body.m_Space))
+                Migrate();
+            var space = body.m_Space;
+            if (space == null) return;
+            if (body.m_Link == 0 || space.StructureDirty || space.ArticulationsDirty)
             {
-                UpdateArticulationMass();
-                UpdateArticulationSettings();
+                if (space.World == 0)
+                {
+                    using (Enter(space)) EnsureWorld();
+                }
+                FlushSpace(space);
             }
+            if (body.m_Link == 0) return;
+            if (body.m_MassDirty)
+            {
+                body.m_MassDirty = false;
+                B3.ua3_articulation_link_mass(body.m_Link, body.mass);
+            }
+            if (body.m_SimulationSettingsDirty) body.ApplySimulationSettings();
+            if (body.m_ParentBody != null && body.m_Tree is { Members.Count: > 0 } tree &&
+                tree.Members[0] is { m_SimulationSettingsDirty: true } root)
+                root.ApplySimulationSettings();
         }
 
         static void UpdateArticulationSettings()
@@ -364,7 +377,6 @@ namespace Unbound.Runtime
                 tree.HasStepped = true;
                 foreach (var body in tree.Members)
                 {
-                    body.ClearAccumulatedForces();
                     if (body.m_Link == 0) continue;
                     B3.ua3_body_get_transform(body.m_Link, out var position, out var rotation);
                     var t = body.transform;

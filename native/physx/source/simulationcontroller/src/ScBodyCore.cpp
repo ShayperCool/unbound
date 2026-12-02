@@ -226,6 +226,22 @@ void Sc::BodyCore::clearSpatialVelocity(bool force, bool torque)
 	}
 }
 
+void Sc::BodyCore::getAccumulatedVelocityMods(PxVec3& linearPerSec, PxVec3& linearPerStep, PxVec3& angularPerSec, PxVec3& angularPerStep) const
+{
+	if(mSimStateData && mSimStateData->isVelMod())
+	{
+		const VelocityMod* velmod = mSimStateData->getVelocityModData();
+		linearPerSec = velmod->getLinearVelModPerSec();
+		linearPerStep = velmod->getLinearVelModPerStep();
+		angularPerSec = velmod->getAngularVelModPerSec();
+		angularPerStep = velmod->getAngularVelModPerStep();
+	}
+	else
+	{
+		linearPerSec = linearPerStep = angularPerSec = angularPerStep = PxVec3(0.0f);
+	}
+}
+
 PxReal Sc::BodyCore::getInverseMass() const
 {
 	return mSimStateData && mSimStateData->isKine() ? mSimStateData->getKinematicData()->backupInvMass : mCore.inverseMass;

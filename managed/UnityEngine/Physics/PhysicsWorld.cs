@@ -600,7 +600,11 @@ namespace Unbound.Runtime
             }
             if (c.m_AttachedBody != null) c.m_AttachedBody.m_MassDirty = true;
             c.m_AttachedBody = null;
-            if (c.m_AttachedArticulation != null) s_Space.ArticulationMassDirty = true;
+            if (c.m_AttachedArticulation != null)
+            {
+                c.m_AttachedArticulation.m_MassDirty = true;
+                s_Space.ArticulationMassDirty = true;
+            }
             c.m_AttachedArticulation = null;
             c.m_ShapeArticulationTree = null;
             // As in Unity, a collider leaving the simulation sends no exit messages.
@@ -957,7 +961,16 @@ namespace Unbound.Runtime
             if (!keepPose) c.m_TransformVersion = transform.m_Version;
             c.m_Layer = c.m_GameObject.m_Layer;
             c.m_AttachedBody = rb;
-            if (art != null || c.m_AttachedArticulation != null) s_Space.ArticulationMassDirty = true;
+            if (c.m_AttachedArticulation != null)
+            {
+                c.m_AttachedArticulation.m_MassDirty = true;
+                s_Space.ArticulationMassDirty = true;
+            }
+            if (art != null)
+            {
+                art.m_MassDirty = true;
+                s_Space.ArticulationMassDirty = true;
+            }
             c.m_AttachedArticulation = art;
             c.m_ShapeArticulationTree = art?.m_Tree;
             bool addedPose = c.m_UseAddedPose;

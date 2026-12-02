@@ -12,16 +12,16 @@ namespace UnityEngine
         const string NonRootTeleportError = "Only the root body of this articulation can be teleported.";
         const string ZeroDeltaTimeError = "Delta time cannot be 0!";
 
-        // NaN means "not explicitly overridden while active; keep the native default"
-        // (tests/projects/jointprojection articulation-dynamics defaults/*, inactive/*, vel/after-sibling-limits).
-        float m_MaxLinearVelocity = float.NaN;
-        float m_MaxAngularVelocity = float.NaN;
-        float m_MaxDepenetrationVelocity = float.NaN;
+        const byte OverrideMaxLinear = 1 << 0;
+        const byte OverrideMaxAngular = 1 << 1;
+        const byte OverrideMaxDepenetration = 1 << 2;
 
-        Vector3 m_AccumulatedForce;
-        Vector3 m_AccumulatedImpulse;
-        Vector3 m_AccumulatedTorque;
-        Vector3 m_AccumulatedAngularImpulse;
+        // Explicit override mask so an explicit float.NaN write does not collide with "unset"
+        // (tests/projects/jointprojection articulation-dynamics defaults/*, inactive/*, vel/after-sibling-limits, ctrl/nan-limits).
+        byte m_LimitOverrides;
+        float m_MaxLinearVelocity;
+        float m_MaxAngularVelocity;
+        float m_MaxDepenetrationVelocity;
 
         public Vector3 linearVelocity
         {
@@ -32,7 +32,7 @@ namespace UnityEngine
                     Stubs.NotImplemented("UnityEngine.ArticulationBody.linearVelocity");
                     return default;
                 }
-                PhysicsWorld.FlushArticulationSettings();
+                PhysicsWorld.FlushArticulation(this);
                 return m_Link != 0 ? B3.ua3_articulation_get_linear_velocity(m_Link) : Vector3.zero;
             }
             set
@@ -43,7 +43,7 @@ namespace UnityEngine
                     return;
                 }
                 if (!CheckFiniteVector("articulationBody", "velocity", value)) return;
-                PhysicsWorld.FlushArticulationSettings();
+                PhysicsWorld.FlushArticulation(this);
                 if (m_Link != 0) B3.ua3_articulation_set_linear_velocity(m_Link, value);
             }
         }
@@ -64,7 +64,7 @@ namespace UnityEngine
                     Stubs.NotImplemented("UnityEngine.ArticulationBody.angularVelocity");
                     return default;
                 }
-                PhysicsWorld.FlushArticulationSettings();
+                PhysicsWorld.FlushArticulation(this);
                 return m_Link != 0 ? B3.ua3_articulation_get_angular_velocity(m_Link) : Vector3.zero;
             }
             set
@@ -75,7 +75,7 @@ namespace UnityEngine
                     return;
                 }
                 if (!CheckFiniteVector("articulationBody", "velocity", value)) return;
-                PhysicsWorld.FlushArticulationSettings();
+                PhysicsWorld.FlushArticulation(this);
                 if (m_Link != 0) B3.ua3_articulation_set_angular_velocity(m_Link, value);
             }
         }
@@ -111,7 +111,7 @@ namespace UnityEngine
                 Stubs.NotImplemented("UnityEngine.ArticulationBody.GetPointVelocity");
                 return default;
             }
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             return m_Link != 0 ? B3.ua3_articulation_get_point_velocity(m_Link, worldPoint, local: 0) : Vector3.zero;
         }
 
@@ -122,7 +122,7 @@ namespace UnityEngine
                 Stubs.NotImplemented("UnityEngine.ArticulationBody.GetRelativePointVelocity");
                 return default;
             }
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             return m_Link != 0 ? B3.ua3_articulation_get_point_velocity(m_Link, relativePoint, local: 1) : Vector3.zero;
         }
 
@@ -203,9 +203,8 @@ namespace UnityEngine
                 Debug.LogError(ZeroDeltaTimeError, this);
                 return Vector3.zero;
             }
-            PhysicsWorld.FlushArticulationSettings();
-            if (m_Link == 0) return Vector3.zero;
-            return m_AccumulatedForce + m_AccumulatedImpulse * (1f / step);
+            PhysicsWorld.FlushArticulation(this);
+            return m_Link != 0 ? B3.ua3_articulation_get_accumulated_force(m_Link, step) : Vector3.zero;
         }
 
         public Vector3 GetAccumulatedForce() => GetAccumulatedForce(Time.fixedDeltaTime);
@@ -222,9 +221,8 @@ namespace UnityEngine
                 Debug.LogError(ZeroDeltaTimeError, this);
                 return Vector3.zero;
             }
-            PhysicsWorld.FlushArticulationSettings();
-            if (m_Link == 0) return Vector3.zero;
-            return m_AccumulatedTorque + m_AccumulatedAngularImpulse * (1f / step);
+            PhysicsWorld.FlushArticulation(this);
+            return m_Link != 0 ? B3.ua3_articulation_get_accumulated_torque(m_Link, step) : Vector3.zero;
         }
 
         public Vector3 GetAccumulatedTorque() => GetAccumulatedTorque(Time.fixedDeltaTime);
@@ -236,7 +234,7 @@ namespace UnityEngine
                 Stubs.NotImplemented("UnityEngine.ArticulationBody.TeleportRoot");
                 return;
             }
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             if (m_Link == 0) return;
             if (m_ParentBody != null)
             {
@@ -253,17 +251,8 @@ namespace UnityEngine
                 Stubs.NotImplemented("UnityEngine.ArticulationBody.Sleep");
                 return;
             }
-            PhysicsWorld.FlushArticulationSettings();
-            if (m_Link == 0) return;
-            B3.ua3_articulation_set_awake(m_Link, 0);
-            if (m_Tree != null)
-            {
-                foreach (var member in m_Tree.Members) member.ClearAccumulatedForces();
-            }
-            else
-            {
-                ClearAccumulatedForces();
-            }
+            PhysicsWorld.FlushArticulation(this);
+            if (m_Link != 0) B3.ua3_articulation_set_awake(m_Link, 0);
         }
 
         public bool IsSleeping()
@@ -273,7 +262,7 @@ namespace UnityEngine
                 Stubs.NotImplemented("UnityEngine.ArticulationBody.IsSleeping");
                 return default;
             }
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             return m_Link != 0 && B3.ua3_articulation_is_sleeping(m_Link) != 0;
         }
 
@@ -284,7 +273,7 @@ namespace UnityEngine
                 Stubs.NotImplemented("UnityEngine.ArticulationBody.WakeUp");
                 return;
             }
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             if (m_Link != 0) B3.ua3_articulation_set_awake(m_Link, 1);
         }
 
@@ -292,34 +281,21 @@ namespace UnityEngine
         {
             if (!CheckFiniteVector("ArticulationBody", "force", force)) return;
             if (hasPosition && !CheckFiniteVector("ArticulationBody", "position", position)) return;
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             if (m_Link == 0) return;
             if (force.x == 0f && force.y == 0f && force.z == 0f) return;
             int rawMode = ValidateForceMode(mode);
-            int isImpulse = B3.ua3_articulation_add_force(m_Link, force, rawMode, relative ? 1 : 0,
-                hasPosition ? 1 : 0, position, out var appliedForce, out var appliedTorque);
-            if (isImpulse != 0)
-            {
-                m_AccumulatedImpulse += appliedForce;
-                m_AccumulatedAngularImpulse += appliedTorque;
-            }
-            else
-            {
-                m_AccumulatedForce += appliedForce;
-                m_AccumulatedTorque += appliedTorque;
-            }
+            B3.ua3_articulation_add_force(m_Link, force, rawMode, relative ? 1 : 0, hasPosition ? 1 : 0, position);
         }
 
         void ApplyTorque(Vector3 torque, ForceMode mode, bool relative)
         {
             if (!CheckFiniteVector("ArticulationBody", "torque", torque)) return;
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             if (m_Link == 0) return;
             if (torque.x == 0f && torque.y == 0f && torque.z == 0f) return;
             int rawMode = ValidateForceMode(mode);
-            int isImpulse = B3.ua3_articulation_add_torque(m_Link, torque, rawMode, relative ? 1 : 0, out var appliedTorque);
-            if (isImpulse != 0) m_AccumulatedAngularImpulse += appliedTorque;
-            else m_AccumulatedTorque += appliedTorque;
+            B3.ua3_articulation_add_torque(m_Link, torque, rawMode, relative ? 1 : 0);
         }
 
         int ValidateForceMode(ForceMode mode)
@@ -344,7 +320,7 @@ namespace UnityEngine
                 Stubs.NotImplemented(stubName);
                 return default;
             }
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             if (m_Link == 0 || B3.ua3_articulation_get_limits(m_Link, out float maxLin, out float maxAng,
                     out float maxDep, out float sleepThresh) == 0)
                 return 0f;
@@ -364,35 +340,44 @@ namespace UnityEngine
                 Stubs.NotImplemented(stubName);
                 return;
             }
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             if (m_Link == 0) return;
             B3.ua3_articulation_set_limit(m_Link, kind, value);
-            if (kind == 0) m_MaxLinearVelocity = value;
-            else if (kind == 1) m_MaxAngularVelocity = value;
-            else if (kind == 2) m_MaxDepenetrationVelocity = value;
+            if (kind == 0)
+            {
+                m_MaxLinearVelocity = value;
+                m_LimitOverrides |= OverrideMaxLinear;
+            }
+            else if (kind == 1)
+            {
+                m_MaxAngularVelocity = value;
+                m_LimitOverrides |= OverrideMaxAngular;
+            }
+            else if (kind == 2)
+            {
+                m_MaxDepenetrationVelocity = value;
+                m_LimitOverrides |= OverrideMaxDepenetration;
+            }
         }
 
         internal void PopulateLinkLimits(ref B3.ArticulationLinkDef def)
         {
+            def.LimitOverrides = m_LimitOverrides;
             def.MaxLinearVelocity = m_MaxLinearVelocity;
-            def.MaxAngularVelocity = m_MaxAngularVelocity;
-            def.MaxDepenetrationVelocity = m_MaxDepenetrationVelocity;
-        }
-
-        internal void ClearAccumulatedForces()
-        {
-            m_AccumulatedForce = Vector3.zero;
-            m_AccumulatedImpulse = Vector3.zero;
-            m_AccumulatedTorque = Vector3.zero;
-            m_AccumulatedAngularImpulse = Vector3.zero;
+            def.MaxAngularVelocity = (m_LimitOverrides & OverrideMaxAngular) != 0
+                ? m_MaxAngularVelocity
+                : Physics.defaultMaxAngularSpeed;
+            def.MaxDepenetrationVelocity = (m_LimitOverrides & OverrideMaxDepenetration) != 0
+                ? m_MaxDepenetrationVelocity
+                : Physics.defaultMaxDepenetrationVelocity;
         }
 
         internal void ResetTransientLimits()
         {
-            m_MaxLinearVelocity = float.NaN;
-            m_MaxAngularVelocity = float.NaN;
-            m_MaxDepenetrationVelocity = float.NaN;
-            ClearAccumulatedForces();
+            m_LimitOverrides = 0;
+            m_MaxLinearVelocity = 0f;
+            m_MaxAngularVelocity = 0f;
+            m_MaxDepenetrationVelocity = 0f;
         }
 
         bool CheckFiniteVector(string ownerLabel, string fieldLabel, Vector3 v)
