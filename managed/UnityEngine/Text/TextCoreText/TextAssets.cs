@@ -231,11 +231,6 @@ namespace UnityEngine.TextCore.Text
         internal static uint PairKey(uint first, uint second) => (second << 16) | first;
     }
 
-    /// <summary>Sprites in text are not supported yet: sprite assets are never found.</summary>
-    [global::UnityEngine.@ExcludeFromPresetAttribute] [global::UnityEngine.@HelpURLAttribute("https://docs.unity3d.com/2023.3/Documentation/Manual/UIE-sprite.html")] public partial class SpriteAsset : TextAsset
-    {
-    }
-
     /// <summary>A named pair of opening and closing tag sequences a &lt;style&gt; tag expands to.</summary>
     [Serializable]
     public partial class TextStyle

@@ -348,51 +348,6 @@ namespace UnityEngine.TextCore.Text
         [global::Unbound.Stub] public global::UnityEngine.TextCore.Text.ATGMeshInfo[] meshInfos;
         [global::Unbound.Stub] public bool isElided;
     }
-    unsafe partial class SpriteAsset
-    {
-        [global::Unbound.Stub] internal global::System.Collections.Generic.Dictionary<int, int> m_NameLookup;
-        [global::Unbound.Stub] internal global::System.Collections.Generic.Dictionary<uint, int> m_GlyphIndexLookup;
-        [global::Unbound.Stub] internal global::UnityEngine.TextCore.FaceInfo m_FaceInfo;
-        [global::Unbound.Stub] internal global::UnityEngine.Texture m_SpriteAtlasTexture;
-        [global::Unbound.Stub] internal global::System.Collections.Generic.Dictionary<uint, global::UnityEngine.TextCore.Text.SpriteCharacter> m_SpriteCharacterLookup;
-        [global::Unbound.Stub] internal global::System.Collections.Generic.Dictionary<uint, global::UnityEngine.TextCore.Text.SpriteGlyph> m_SpriteGlyphLookup;
-        [global::Unbound.Stub] public global::System.Collections.Generic.List<global::UnityEngine.TextCore.Text.SpriteAsset> fallbackSpriteAssets;
-        [global::Unbound.Stub] internal bool m_IsSpriteAssetLookupTablesDirty;
-        [global::Unbound.Stub] public void UpdateLookupTables() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.UpdateLookupTables"); }
-        [global::Unbound.Stub] public int GetSpriteIndexFromHashcode(int hashCode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.GetSpriteIndexFromHashcode"); return default; }
-        [global::Unbound.Stub] public int GetSpriteIndexFromUnicode(uint unicode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.GetSpriteIndexFromUnicode"); return default; }
-        [global::Unbound.Stub] public int GetSpriteIndexFromName(string name) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.GetSpriteIndexFromName"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.TextCore.Text.SpriteAsset SearchForSpriteByUnicode(global::UnityEngine.TextCore.Text.SpriteAsset spriteAsset, uint unicode, bool includeFallbacks, out int spriteIndex) { spriteIndex = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.SearchForSpriteByUnicode"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.TextCore.Text.SpriteAsset SearchForSpriteByHashCode(global::UnityEngine.TextCore.Text.SpriteAsset spriteAsset, int hashCode, bool includeFallbacks, out int spriteIndex, global::UnityEngine.TextCore.Text.TextSettings textSettings = null) { spriteIndex = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.SearchForSpriteByHashCode"); return default; }
-        [global::Unbound.Stub] public void SortGlyphTable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.SortGlyphTable"); }
-        [global::Unbound.Stub] internal void SortCharacterTable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.SortCharacterTable"); }
-        [global::Unbound.Stub] internal void SortGlyphAndCharacterTables() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.SortGlyphAndCharacterTables"); }
-        public global::UnityEngine.TextCore.FaceInfo faceInfo { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.faceInfo"); return default; } [global::Unbound.Stub] internal set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.faceInfo"); } }
-        public global::UnityEngine.Texture spriteSheet { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.spriteSheet"); return default; } [global::Unbound.Stub] internal set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.spriteSheet"); } }
-        internal float width { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.width"); return default; } }
-        internal float height { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.height"); return default; } }
-        public global::System.Collections.Generic.List<global::UnityEngine.TextCore.Text.SpriteCharacter> spriteCharacterTable { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.spriteCharacterTable"); return new global::System.Collections.Generic.List<global::UnityEngine.TextCore.Text.SpriteCharacter>(); } [global::Unbound.Stub] internal set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.spriteCharacterTable"); } }
-        public global::System.Collections.Generic.Dictionary<uint, global::UnityEngine.TextCore.Text.SpriteCharacter> spriteCharacterLookupTable { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.spriteCharacterLookupTable"); return new global::System.Collections.Generic.Dictionary<uint, global::UnityEngine.TextCore.Text.SpriteCharacter>(); } [global::Unbound.Stub] internal set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.spriteCharacterLookupTable"); } }
-        public global::System.Collections.Generic.List<global::UnityEngine.TextCore.Text.SpriteGlyph> spriteGlyphTable { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.spriteGlyphTable"); return new global::System.Collections.Generic.List<global::UnityEngine.TextCore.Text.SpriteGlyph>(); } [global::Unbound.Stub] internal set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteAsset.spriteGlyphTable"); } }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe partial class SpriteCharacter : global::UnityEngine.TextCore.Text.TextElement
-    {
-        [global::Unbound.Stub] public SpriteCharacter() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteCharacter.ctor"); }
-        [global::Unbound.Stub] public SpriteCharacter(uint unicode, global::UnityEngine.TextCore.Text.SpriteGlyph glyph) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteCharacter.ctor"); }
-        [global::Unbound.Stub] public SpriteCharacter(uint unicode, global::UnityEngine.TextCore.Text.SpriteAsset spriteAsset, global::UnityEngine.TextCore.Text.SpriteGlyph glyph) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteCharacter.ctor"); }
-        public string name { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteCharacter.name"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteCharacter.name"); } }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    public unsafe partial class SpriteGlyph : global::UnityEngine.TextCore.Glyph
-    {
-        [global::Unbound.Stub] public global::UnityEngine.Sprite sprite;
-        [global::Unbound.Stub] public SpriteGlyph() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteGlyph.ctor"); }
-        [global::Unbound.Stub] public SpriteGlyph(uint index, global::UnityEngine.TextCore.GlyphMetrics metrics, global::UnityEngine.TextCore.GlyphRect glyphRect, float scale, int atlasIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteGlyph.ctor"); }
-        [global::Unbound.Stub] public SpriteGlyph(uint index, global::UnityEngine.TextCore.GlyphMetrics metrics, global::UnityEngine.TextCore.GlyphRect glyphRect, float scale, int atlasIndex, global::UnityEngine.Sprite sprite) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TextCore.Text.SpriteGlyph.ctor"); }
-    }
     [global::Unbound.Stub]
     internal unsafe partial struct TextBackingContainer
     {
