@@ -53,7 +53,7 @@ namespace UnityEngine
             int expected = B3.ua3_articulation_get_tree_cache(m_Link, B3.ArticulationCacheAcceleration, null, 0);
             if (expected < 0) return;
             int supplied = accelerations?.Count ?? 0;
-            if (accelerations == null || supplied != expected)
+            if (supplied != expected)
                 LogCacheSizeMismatch(expected, supplied);
         }
 
@@ -150,8 +150,11 @@ namespace UnityEngine
                 switch ((ArticulationJointType)body.m_Settings.JointType)
                 {
                     case ArticulationJointType.RevoluteJoint:
-                        target?.Add(DegreesToRadians(ReadDriveField(body.m_XDrive, velocities)));
-                        count++;
+                        if (body.twistLock != ArticulationDofLock.LockedMotion)
+                        {
+                            target?.Add(DegreesToRadians(ReadDriveField(body.m_XDrive, velocities)));
+                            count++;
+                        }
                         break;
 
                     case ArticulationJointType.PrismaticJoint:
@@ -217,11 +220,12 @@ namespace UnityEngine
             for (int i = 1; i < members.Count; i++) expected += members[i].CountDofs();
 
             int supplied = values?.Count ?? 0;
-            if (values == null || supplied != expected)
+            if (supplied != expected)
             {
                 LogCacheSizeMismatch(expected, supplied);
                 return;
             }
+            if (values == null || expected == 0) return;
 
             int index = fixedBase ? 0 : MovableRootDofs;
             for (int i = 1; i < members.Count; i++)
@@ -230,7 +234,8 @@ namespace UnityEngine
                 switch ((ArticulationJointType)body.m_Settings.JointType)
                 {
                     case ArticulationJointType.RevoluteJoint:
-                        WriteAxisDrive(body, ArticulationDriveAxis.X, RadiansToDegrees(values[index++]), velocities);
+                        if (body.twistLock != ArticulationDofLock.LockedMotion)
+                            WriteAxisDrive(body, ArticulationDriveAxis.X, RadiansToDegrees(values[index++]), velocities);
                         break;
 
                     case ArticulationJointType.PrismaticJoint:

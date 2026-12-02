@@ -99,9 +99,10 @@ cancellation contract and the inertia round-trip precision observed in the refer
 (allocated in `Sc::ArticulationSim::createCache` / `getCacheDataSize` alongside the four
 existing per-DOF channels) expose the per-DOF solver drive force in
 `FeatherstoneArticulation::copyInternalStateToCache`. When `eDRIVEFORCE` is requested,
-`jointDriveForce` is zeroed and then populated by walking each link's active
-`mInternalConstraints` in `dofInternalConstraintMask` order and dividing each constraint's
-accumulated `driveForce` impulse by `mArticulationData.getDt()` (leaving entries at zero
+`jointDriveForce` is zeroed and then populated by walking links in depth-first pre-order
+(`ArticulationLowestSetBit(link.children)`, matching `setupInternalConstraintsRecursive`)
+through `mInternalConstraints` in `dofInternalConstraintMask` order, writing
+`constraint.driveForce / dt` at `jointDatum.jointOffset + dof` (leaving entries at zero
 before the first step or when `dt <= 0`). `eALL` and solver execution are unchanged.
 
 Measured requirement: Unity 6000.0.71f1 Linux Editor reports `ArticulationBody.driveForce`

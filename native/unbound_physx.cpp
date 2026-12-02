@@ -1998,6 +1998,8 @@ UA3_API int32_t ua3_articulation_set_tree_cache( uint64_t handle, uint32_t cache
 	if ( count != total || ( count > 0 && values == nullptr ) ) return 0;
 	if ( jointDofs > 0 )
 	{
+		for ( uint32_t i = 0; i < jointDofs; ++i )
+			if ( !PxIsFinite( values[rootDofs + i] ) ) return 1;
 		PxArticulationCache* cache = articulation_cache( tree );
 		if ( cache == nullptr ) return -1;
 		const PxArticulationCacheFlags flags( static_cast<PxU8>( cacheFlag ) );
