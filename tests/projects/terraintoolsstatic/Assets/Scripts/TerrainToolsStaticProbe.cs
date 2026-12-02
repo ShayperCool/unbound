@@ -761,6 +761,47 @@ public class TerrainToolsStaticProbe : MonoBehaviour
         twoLg.SetLODs(new[] { new LOD(0.1f, new Renderer[] { tcMrA, tcMrB }) });
         twoLg.RecalculateBounds();
 
+        var mutGo = new GameObject("TreeMut");
+        mutGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+        mutGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+        var nullThenMat1Go = new GameObject("TreeNullThenMat1Sub");
+        nullThenMat1Go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        nullThenMat1Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { null, mat };
+
+        var twoSubMesh = new Mesh { name = "TreeTwoSubMesh" };
+        twoSubMesh.vertices = new[]
+        {
+            new Vector3(-1, 0, -2),
+            new Vector3(1, 0, -2),
+            new Vector3(1, 4, 2),
+            new Vector3(-1, 4, 2)
+        };
+        twoSubMesh.subMeshCount = 2;
+        twoSubMesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+        twoSubMesh.SetTriangles(new[] { 0, 2, 3 }, 1);
+        twoSubMesh.RecalculateBounds();
+
+        var nullThenMat2Go = new GameObject("TreeNullThenMat2Sub");
+        nullThenMat2Go.AddComponent<MeshFilter>().sharedMesh = twoSubMesh;
+        nullThenMat2Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { null, mat };
+
+        var matThenNull2Go = new GameObject("TreeMatThenNull2Sub");
+        matThenNull2Go.AddComponent<MeshFilter>().sharedMesh = twoSubMesh;
+        matThenNull2Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { mat, null };
+
+        var matThenNull1Go = new GameObject("TreeMatThenNull1Sub");
+        matThenNull1Go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        matThenNull1Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { mat, null };
+
+        var oneMat2Go = new GameObject("TreeOneMat2Sub");
+        oneMat2Go.AddComponent<MeshFilter>().sharedMesh = twoSubMesh;
+        oneMat2Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { mat };
+
+        var twoMat2Go = new GameObject("TreeTwoMat2Sub");
+        twoMat2Go.AddComponent<MeshFilter>().sharedMesh = twoSubMesh;
+        twoMat2Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { mat, mat };
+
         try
         {
             Row("tiu.count.empty", mCount.Invoke(null, new object[] { t1.terrainData }));
@@ -781,13 +822,20 @@ public class TerrainToolsStaticProbe : MonoBehaviour
                 new TreePrototype { prefab = noMatGo },
                 new TreePrototype { prefab = nullMatGo },
                 new TreePrototype { prefab = twoChildLodGo },
+                new TreePrototype { prefab = mutGo },
+                new TreePrototype { prefab = nullThenMat1Go },
+                new TreePrototype { prefab = nullThenMat2Go },
+                new TreePrototype { prefab = matThenNull2Go },
+                new TreePrototype { prefab = matThenNull1Go },
+                new TreePrototype { prefab = oneMat2Go },
+                new TreePrototype { prefab = twoMat2Go },
             };
             t2.terrainData.treePrototypes = new[]
             {
                 new TreePrototype { prefab = meshGo, bendFactor = 0.25f }
             };
 
-            Row("tiu.count.fourteen", mCount.Invoke(null, new object[] { t1.terrainData }));
+            Row("tiu.count.twentyone", mCount.Invoke(null, new object[] { t1.terrainData }));
             Row("tiu.renderable.0null", mRenderable.Invoke(null, new object[] { t1.terrainData, 0 }));
             Row("tiu.renderable.1empty", mRenderable.Invoke(null, new object[] { t1.terrainData, 1 }));
             Row("tiu.renderable.2mesh", mRenderable.Invoke(null, new object[] { t1.terrainData, 2 }));
@@ -802,6 +850,12 @@ public class TerrainToolsStaticProbe : MonoBehaviour
             Row("tiu.renderable.11noMat", mRenderable.Invoke(null, new object[] { t1.terrainData, 11 }));
             Row("tiu.renderable.12nullMat", mRenderable.Invoke(null, new object[] { t1.terrainData, 12 }));
             Row("tiu.renderable.13twoChildLod", mRenderable.Invoke(null, new object[] { t1.terrainData, 13 }));
+            Row("tiu.renderable.15nullThenMat1Sub", mRenderable.Invoke(null, new object[] { t1.terrainData, 15 }));
+            Row("tiu.renderable.16nullThenMat2Sub", mRenderable.Invoke(null, new object[] { t1.terrainData, 16 }));
+            Row("tiu.renderable.17matThenNull2Sub", mRenderable.Invoke(null, new object[] { t1.terrainData, 17 }));
+            Row("tiu.renderable.18matThenNull1Sub", mRenderable.Invoke(null, new object[] { t1.terrainData, 18 }));
+            Row("tiu.renderable.19oneMat2Sub", mRenderable.Invoke(null, new object[] { t1.terrainData, 19 }));
+            Row("tiu.renderable.20twoMat2Sub", mRenderable.Invoke(null, new object[] { t1.terrainData, 20 }));
             Row("tiu.renderable.neg1", mRenderable.Invoke(null, new object[] { t1.terrainData, -1 }));
             Row("tiu.renderable.oob", mRenderable.Invoke(null, new object[] { t1.terrainData, 99 }));
             Row("tiu.extent.0null", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 0 })));
@@ -818,9 +872,20 @@ public class TerrainToolsStaticProbe : MonoBehaviour
             Row("tiu.extent.11noMat", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 11 })));
             Row("tiu.extent.12nullMat", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 12 })));
             Row("tiu.extent.13twoChildLod", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 13 })));
+            Row("tiu.extent.14mutBefore", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 14 })));
+            mutGo.transform.localScale = new Vector3(5f, 5f, 5f);
+            Row("tiu.extent.14mutNoRefresh", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 14 })));
+            t1.terrainData.RefreshPrototypes();
+            Row("tiu.extent.14mutAfterRefresh", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 14 })));
+            Row("tiu.extent.15nullThenMat1Sub", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 15 })));
+            Row("tiu.extent.16nullThenMat2Sub", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 16 })));
+            Row("tiu.extent.17matThenNull2Sub", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 17 })));
+            Row("tiu.extent.18matThenNull1Sub", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 18 })));
+            Row("tiu.extent.19oneMat2Sub", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 19 })));
+            Row("tiu.extent.20twoMat2Sub", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 20 })));
 
             Row("ptu.validate.neg1", mValTree.Invoke(null, new object[] { t1, -1 }));
-            Row("ptu.validate.oob", mValTree.Invoke(null, new object[] { t1, 14 }));
+            Row("ptu.validate.oob", mValTree.Invoke(null, new object[] { t1, 21 }));
             Row("ptu.validate.0null", mValTree.Invoke(null, new object[] { t1, 0 }));
             Row("ptu.validate.1empty", mValTree.Invoke(null, new object[] { t1, 1 }));
             Row("ptu.validate.2mesh", mValTree.Invoke(null, new object[] { t1, 2 }));
@@ -829,7 +894,7 @@ public class TerrainToolsStaticProbe : MonoBehaviour
             Row("ptu.validate.5childOnly", mValTree.Invoke(null, new object[] { t1, 5 }));
 
             Row("ptu.find.neg1", mFindTree.Invoke(null, new object[] { t2, t1, -1 }));
-            Row("ptu.find.oob", mFindTree.Invoke(null, new object[] { t2, t1, 14 }));
+            Row("ptu.find.oob", mFindTree.Invoke(null, new object[] { t2, t1, 21 }));
             Row("ptu.find.same", mFindTree.Invoke(null, new object[] { t1, t1, 2 }));
             Row("ptu.find.match", mFindTree.Invoke(null, new object[] { t2, t1, 2 }));
             Row("ptu.find.noMatch", mFindTree.Invoke(null, new object[] { t2, t1, 3 }));
@@ -862,10 +927,18 @@ public class TerrainToolsStaticProbe : MonoBehaviour
             DestroyImmediate(noMatGo);
             DestroyImmediate(nullMatGo);
             DestroyImmediate(twoChildLodGo);
+            DestroyImmediate(mutGo);
+            DestroyImmediate(nullThenMat1Go);
+            DestroyImmediate(nullThenMat2Go);
+            DestroyImmediate(matThenNull2Go);
+            DestroyImmediate(matThenNull1Go);
+            DestroyImmediate(oneMat2Go);
+            DestroyImmediate(twoMat2Go);
             DestroyImmediate(lodGo);
             DestroyImmediate(mat);
             DestroyImmediate(mesh);
             DestroyImmediate(bigMesh);
+            DestroyImmediate(twoSubMesh);
             DestroyTerrain(t1);
             DestroyTerrain(t2);
         }
@@ -917,7 +990,7 @@ public class TerrainToolsStaticProbe : MonoBehaviour
     {
         var mHasTan = typeof(ShaderUtil).GetMethod("HasTangentChannel", BindingFlags.Static | BindingFlags.NonPublic);
         Row("su.hasTan.null", TryType(() => mHasTan.Invoke(null, new object[] { null }).ToString()));
-        foreach (var name in new[] { "Unlit/Color", "Sprites/Default", "Standard", "Nature/Terrain/Standard", "Nature/Terrain/Diffuse", "Probe/WithTangent", "Probe/NoTangentTerrain" })
+        foreach (var name in new[] { "Unlit/Color", "Sprites/Default", "Standard", "Nature/Terrain/Standard", "Nature/Terrain/Diffuse", "Probe/WithTangent", "Probe/WithTangent0", "Probe/TangentInV2f", "Probe/NoTangentTerrain" })
         {
             var sh = Shader.Find(name);
             string key = name.Replace('/', '_').Replace(' ', '_');

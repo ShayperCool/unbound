@@ -318,6 +318,37 @@ namespace UnityEngine.Tests
             noMatGo.AddComponent<MeshFilter>().sharedMesh = mesh;
             noMatGo.AddComponent<MeshRenderer>().sharedMaterials = Array.Empty<Material>();
 
+            var mutGo = Track(new GameObject("MutTree"));
+            mutGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+            mutGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+            var nullThenMat1Go = Track(new GameObject("NullThenMat1Sub"));
+            nullThenMat1Go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            nullThenMat1Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { null, mat };
+
+            var matThenNull1Go = Track(new GameObject("MatThenNull1Sub"));
+            matThenNull1Go.AddComponent<MeshFilter>().sharedMesh = mesh;
+            matThenNull1Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { mat, null };
+
+            var twoSubMesh = Track(new Mesh());
+            twoSubMesh.vertices = new[] { new Vector3(-1, 0, -2), new Vector3(1, 0, -2), new Vector3(1, 4, 2), new Vector3(-1, 4, 2) };
+            twoSubMesh.subMeshCount = 2;
+            twoSubMesh.SetTriangles(new[] { 0, 1, 2 }, 0);
+            twoSubMesh.SetTriangles(new[] { 0, 2, 3 }, 1);
+            twoSubMesh.RecalculateBounds();
+
+            var nullThenMat2Go = Track(new GameObject("NullThenMat2Sub"));
+            nullThenMat2Go.AddComponent<MeshFilter>().sharedMesh = twoSubMesh;
+            nullThenMat2Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { null, mat };
+
+            var oneMat2Go = Track(new GameObject("OneMat2Sub"));
+            oneMat2Go.AddComponent<MeshFilter>().sharedMesh = twoSubMesh;
+            oneMat2Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { mat };
+
+            var twoMat2Go = Track(new GameObject("TwoMat2Sub"));
+            twoMat2Go.AddComponent<MeshFilter>().sharedMesh = twoSubMesh;
+            twoMat2Go.AddComponent<MeshRenderer>().sharedMaterials = new Material[] { mat, mat };
+
             Assert.False(TerrainEditorUtility.IsLODTreePrototype(null));
             Assert.False(TerrainEditorUtility.IsLODTreePrototype(plainGo));
             Assert.True(TerrainEditorUtility.IsLODTreePrototype(lodGo));
@@ -334,8 +365,14 @@ namespace UnityEngine.Tests
                 new TreePrototype { prefab = twoChildLodGo },
                 new TreePrototype { prefab = disabledGo },
                 new TreePrototype { prefab = noMatGo },
+                new TreePrototype { prefab = mutGo },
+                new TreePrototype { prefab = nullThenMat1Go },
+                new TreePrototype { prefab = matThenNull1Go },
+                new TreePrototype { prefab = nullThenMat2Go },
+                new TreePrototype { prefab = oneMat2Go },
+                new TreePrototype { prefab = twoMat2Go },
             };
-            Assert.Equal(10, TerrainInspectorUtil.GetPrototypeCount(t1.terrainData));
+            Assert.Equal(16, TerrainInspectorUtil.GetPrototypeCount(t1.terrainData));
             Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 0));
             Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 1));
             Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 2));
@@ -346,11 +383,19 @@ namespace UnityEngine.Tests
             Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 7));
             Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 8));
             Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 9));
+            Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 11));
+            Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 12));
+            Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 13));
+            Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 14));
+            Assert.True(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 15));
             Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, -1));
             Assert.False(TerrainInspectorUtil.PrototypeIsRenderable(t1.terrainData, 99));
             Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 0).x));
             Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 3).x));
             Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 9).x));
+            Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 11).x));
+            Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 12).x));
+            Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 13).x));
             Assert.True(float.IsNaN(TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, -1).x));
             Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 2));
             Assert.Equal(new Vector3(2f, 6f, 4f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 4));
@@ -358,9 +403,18 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector3(2f, 4f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 6));
             Assert.Equal(new Vector3(3f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 7));
             Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 8));
+            Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 14));
+            Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 15));
+
+            // Bounds are snapshotted on treePrototypes assignment and RefreshPrototypes(), not live-mutated
+            Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 10));
+            mutGo.transform.localScale = new Vector3(5f, 5f, 5f);
+            Assert.Equal(new Vector3(1f, 2f, 2f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 10));
+            t1.terrainData.RefreshPrototypes();
+            Assert.Equal(new Vector3(5f, 10f, 10f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 10));
 
             Assert.False(PaintTreesUtils.ValidateTreePrototype(t1, -1));
-            Assert.False(PaintTreesUtils.ValidateTreePrototype(t1, 10));
+            Assert.False(PaintTreesUtils.ValidateTreePrototype(t1, 16));
             Assert.True(PaintTreesUtils.ValidateTreePrototype(t1, 2));
             Assert.False(PaintTreesUtils.ValidateTreePrototype(t1, 3));
 
@@ -371,7 +425,8 @@ namespace UnityEngine.Tests
             Assert.Equal(1, t1.terrainData.treeInstanceCount);
 
             TerrainEditorUtility.RemoveTree(t1, 0);
-            Assert.Equal(9, t1.terrainData.treePrototypes.Length);
+            Assert.Equal(15, t1.terrainData.treePrototypes.Length);
+            Assert.Equal(new Vector3(5f, 10f, 10f), TerrainInspectorUtil.GetPrototypeExtent(t1.terrainData, 9));
             TerrainEditorUtility.RemoveDetail(t1, 0);
             Assert.Single(t1.terrainData.detailPrototypes);
 
@@ -404,11 +459,17 @@ namespace UnityEngine.Tests
 
             var rp = Track(ScriptableObject.CreateInstance<TestRpAsset>());
             var mat = Track(new Material(Shader.Find("Hidden/InternalErrorShader")));
-            var sh = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/NoTan\" { SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; };\nENDCG } } }", false));
-            var shTan = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Tan\" { SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nENDCG } } }", false));
-            var shStringTan = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/String : TANGENT\" { Properties { _A (\"appdata_full\", Float) = 0 } SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; };\nENDCG } } }", false));
-            var shInclude = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Inc\" { SubShader { Pass { CGPROGRAM\n#include \"UnityCG.cginc\"\nstruct a { float4 v : POSITION; };\nENDCG } } }", false));
-            var shMultiSub = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/MultiSub\" { SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nENDCG } } SubShader { Pass { CGPROGRAM\nstruct a { float4 v : POSITION; };\nENDCG } } }", false));
+            var sh = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/NoTan\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION; };\nfloat4 vert(a v) : SV_POSITION { return v.v; }\nENDCG } } }", false));
+            var shTan = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Tan\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nfloat4 vert(a v) : SV_POSITION { return v.v + v.t; }\nENDCG } } }", false));
+            var shTan0 = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Tan0\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION; float4 t : TANGENT0; };\nfloat4 vert(a v) : SV_POSITION { return v.v + v.t; }\nENDCG } } }", false));
+            var shV2fTan = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/V2fTan\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION; };\nstruct v2f { float4 p : SV_POSITION; float4 t : TANGENT; };\nv2f vert(a v) { v2f o; o.p = v.v; o.t = 0; return o; }\nENDCG } } }", false));
+            var shUnusedTan = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/UnusedTan\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct unused_s { float4 t : TANGENT; };\nstruct a { float4 v : POSITION; };\nfloat4 vert(a v) : SV_POSITION { return v.v; }\nENDCG } } }", false));
+            var shStringTan = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/String : TANGENT\" { Properties { _A (\"appdata_full\", Float) = 0 } SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION; };\nfloat4 vert(a v) : SV_POSITION { return v.v; }\nENDCG } } }", false));
+            var shIf0 = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/If0\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION;\n#if 0\nfloat4 t : TANGENT;\n#endif\n};\nfloat4 vert(a v) : SV_POSITION { return v.v; }\nENDCG } } }", false));
+            var shFeature = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Feat\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\n#pragma shader_feature _NORMALMAP\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nfloat4 vert(a v) : SV_POSITION { return v.v + v.t; }\nENDCG } } }", false));
+            var shDeadInput = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Dead\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nfloat4 vert(a v) : SV_POSITION { return v.v; }\nENDCG } } }", false));
+            var shInclude = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/Inc\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\n#include \"UnityCG.cginc\"\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nfloat4 vert(a v) : SV_POSITION { return v.v + v.t; }\nENDCG } } }", false));
+            var shMultiSub = Track(ShaderUtil.CreateShaderAsset("Shader \"Test/MultiSub\" { SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nfloat4 vert(a v) : SV_POSITION { return v.v + v.t; }\nENDCG } } SubShader { Pass { CGPROGRAM\n#pragma vertex vert\nstruct a { float4 v : POSITION; };\nfloat4 vert(a v) : SV_POSITION { return v.v; }\nENDCG } } }", false));
             rp.DefaultMat = mat;
             rp.TerrainMat = mat;
             rp.DefaultSh = sh;
@@ -425,29 +486,47 @@ namespace UnityEngine.Tests
             Assert.Throws<ArgumentNullException>(() => ShaderUtil.HasTangentChannel(null));
             Assert.False(ShaderUtil.HasTangentChannel(sh));
             Assert.True(ShaderUtil.HasTangentChannel(shTan));
+            Assert.True(ShaderUtil.HasTangentChannel(shTan0));
+            Assert.False(ShaderUtil.HasTangentChannel(shV2fTan));
+            Assert.False(ShaderUtil.HasTangentChannel(shUnusedTan));
             Assert.False(ShaderUtil.HasTangentChannel(shStringTan));
 
-            Assert.Null(ShaderLab.HasTangentChannel("#include \"UnityCG.cginc\"\nstruct a { float4 v : POSITION; };", isPassProgram: true));
-            Assert.True(ShaderLab.HasTangentChannel("#include \"UnityCG.cginc\"\nstruct a { float4 v : POSITION; float4 t : TANGENT; };", isPassProgram: true));
+            Assert.Null(ShaderLab.HasTangentChannel("#include \"UnityCG.cginc\"\n#pragma vertex vert\nstruct a { float4 v : POSITION; float4 t : TANGENT; };\nfloat4 vert(a v) : SV_POSITION { return v.v + v.t; }", isPassProgram: true));
+            Assert.Null(ShaderLab.HasTangentChannel("#if 0\nfloat4 t : TANGENT;\n#endif\n#pragma vertex vert\nfloat4 vert(float4 v : POSITION) : SV_POSITION { return v; }", isPassProgram: true));
 
             var capturedLogs = new List<string>();
             var prevHandler = Debug.unityLogger.logHandler;
             Debug.unityLogger.logHandler = new LogCapture(capturedLogs);
             try
             {
-                Stubs.Forget("ShaderUtil.HasTangentChannel of a shader Unbound cannot read");
-                Assert.False(ShaderUtil.HasTangentChannel(shInclude));
-                Assert.Contains(capturedLogs, l => l.Contains("ShaderUtil.HasTangentChannel of a shader Unbound cannot read"));
-
-                capturedLogs.Clear();
-                Stubs.Forget("ShaderUtil.HasTangentChannel of a shader Unbound cannot read");
-                Assert.False(ShaderUtil.HasTangentChannel(shMultiSub));
-                Assert.Contains(capturedLogs, l => l.Contains("ShaderUtil.HasTangentChannel of a shader Unbound cannot read"));
+                foreach (var ambiguous in new[] { shIf0, shFeature, shDeadInput, shInclude, shMultiSub })
+                {
+                    capturedLogs.Clear();
+                    Stubs.Forget("ShaderUtil.HasTangentChannel of a shader Unbound cannot read");
+                    Assert.False(ShaderUtil.HasTangentChannel(ambiguous));
+                    Assert.Contains(capturedLogs, l => l.Contains("ShaderUtil.HasTangentChannel of a shader Unbound cannot read"));
+                }
             }
             finally
             {
                 Debug.unityLogger.logHandler = prevHandler;
             }
+        }
+
+        [Fact]
+        public void DomainReload_ClearsSpriteMaskAndPaintDetailsStaticState()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            UnityEditorInternal.SpriteMaskUtility.EnableDebugMode(true);
+            PaintDetailsToolUtility.s_ShowTooManyDetailText = true;
+            Assert.True(UnityEditorInternal.SpriteMaskUtility.s_DebugModeEnabled);
+            Assert.True(PaintDetailsToolUtility.s_ShowTooManyDetailText);
+
+            GameDomain.Load(Array.Empty<GameAssembly>(), facadeDir: null, collectible: true);
+            Assert.True(EditStartupDomainReload.Reload());
+
+            Assert.False(UnityEditorInternal.SpriteMaskUtility.s_DebugModeEnabled);
+            Assert.False(PaintDetailsToolUtility.s_ShowTooManyDetailText);
         }
 
         sealed class LogCapture : ILogHandler

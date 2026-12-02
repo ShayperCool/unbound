@@ -270,7 +270,11 @@ namespace Unbound.Runtime
         static readonly Regex s_FallbackDecl = new Regex(@"\bFallback\s+""[^""]+""", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex s_RenderPipelineTag = new Regex(@"""RenderPipeline""\s*=", RegexOptions.IgnoreCase | RegexOptions.Compiled);
         static readonly Regex s_LodDecl = new Regex(@"\bLOD\s+\d+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-        static readonly Regex s_TangentSemantic = new Regex(@":\s*TANGENT\b|\bappdata_(?:tan|full)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_TangentSemantic = new Regex(@":\s*TANGENT0?\b|\bappdata_(?:tan|full)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_TangentFieldDecl = new Regex(@"\b(?<field>[A-Za-z_]\w*)\s*:\s*TANGENT0?\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_ParamHasSemantic = new Regex(@":\s*(?<sem>[A-Za-z_]\w*)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static readonly Regex s_ParamTypeAndName = new Regex(@"\b(?<type>[A-Za-z_]\w*)\s+(?<name>[A-Za-z_]\w*)\s*(?:$|:)", RegexOptions.Compiled);
+        static readonly Regex s_OutParam = new Regex(@"\bout\b", RegexOptions.Compiled);
 
         static string BlankComments(string source) =>
             s_SourceTrivia.Replace(source, m => m.Value[0] == '"' ? m.Value : s_NonNewline.Replace(m.Value, " "));
@@ -278,14 +282,27 @@ namespace Unbound.Runtime
         static string BlankCommentsAndStrings(string source) =>
             s_SourceTrivia.Replace(source, m => s_NonNewline.Replace(m.Value, " "));
 
-        /// <summary>Whether shader program source declares a vertex <c>TANGENT</c> semantic or
-        /// standard tangent vertex input struct (<c>appdata_tan</c>/<c>appdata_full</c>).
-        /// Returns null (so <see cref="UnityEngine.Shader.HasTangentChannelPass"/> emits
-        /// <c>Stubs.Ignored</c>) when the source uses constructs Unbound cannot fully analyze
-        /// (<c>#include</c>/<c>#include_with_pragmas</c>/<c>#pragma surface</c> without an inline
-        /// match, or for full ShaderLab sources: multiple <c>SubShader</c> blocks, <c>UsePass</c>,
-        /// <c>Fallback "..."</c>, <c>RenderPipeline</c>, <c>LOD</c>, or
-        /// <c>#pragma exclude_renderers</c>/<c>only_renderers</c>).</summary>
+        static string ExtractBracedBlock(string text, int openBraceIndex)
+        {
+            if (openBraceIndex < 0 || openBraceIndex >= text.Length || text[openBraceIndex] != '{')
+                return null;
+            int depth = 1;
+            for (int i = openBraceIndex + 1; i < text.Length; i++)
+            {
+                if (text[i] == '{') depth++;
+                else if (text[i] == '}' && --depth == 0)
+                    return text.Substring(openBraceIndex + 1, i - openBraceIndex - 1);
+            }
+            return null;
+        }
+
+        /// <summary>Whether shader program source has an active vertex-shader input using a
+        /// <c>TANGENT</c>/<c>TANGENT0</c> semantic or <c>appdata_tan</c>/<c>appdata_full</c>
+        /// <c>.tangent</c>. Returns null (so <see cref="UnityEngine.Shader.HasTangentChannelPass"/>
+        /// emits <c>Stubs.Ignored</c>) whenever preprocessor conditionals/includes/variants
+        /// (<c>#include</c>, <c>#include_with_pragmas</c>, <c>#if</c>/<c>#ifdef</c>/<c>#ifndef</c>,
+        /// <c>#pragma surface</c>/<c>shader_feature*</c>/<c>multi_compile*</c>), multi-SubShader
+        /// constructs, or unresolvable/unread vertex inputs make static analysis ambiguous.</summary>
         internal static bool? HasTangentChannel(string source, bool isPassProgram = false)
         {
             if (string.IsNullOrEmpty(source)) return false;
@@ -300,7 +317,7 @@ namespace Unbound.Runtime
                     return null;
             }
 
-            bool sawIncludeOrSurface = false;
+            string vertexFunc = null;
             using var reader = new System.IO.StringReader(stripped);
             string line;
             while ((line = reader.ReadLine()) != null)
@@ -309,20 +326,94 @@ namespace Unbound.Runtime
                 if (trimmed.Length == 0 || trimmed[0] != '#') continue;
                 var parts = trimmed.Substring(1).Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length == 0) continue;
-                if (parts[0] == "include" || parts[0] == "include_with_pragmas")
-                    sawIncludeOrSurface = true;
-                else if (parts[0] == "pragma" && parts.Length >= 2)
+                var dir = parts[0];
+                if (dir == "include" || dir == "include_with_pragmas"
+                    || dir == "if" || dir == "ifdef" || dir == "ifndef" || dir == "elif" || dir == "define")
+                    return null;
+                if (dir == "pragma" && parts.Length >= 2)
                 {
-                    if (!isPassProgram && (parts[1] == "exclude_renderers" || parts[1] == "only_renderers"))
+                    var pragma = parts[1];
+                    if (!isPassProgram && (pragma == "exclude_renderers" || pragma == "only_renderers"))
                         return null;
-                    if (parts[1] == "surface")
-                        sawIncludeOrSurface = true;
+                    if (pragma == "surface"
+                        || pragma.StartsWith("shader_feature", StringComparison.Ordinal)
+                        || pragma.StartsWith("multi_compile", StringComparison.Ordinal))
+                        return null;
+                    if (pragma == "vertex" && parts.Length >= 3)
+                    {
+                        if (vertexFunc != null && vertexFunc != parts[2])
+                            return null;
+                        vertexFunc = parts[2];
+                    }
                 }
             }
 
-            if (s_TangentSemantic.IsMatch(BlankCommentsAndStrings(source)))
-                return true;
-            return sawIncludeOrSurface ? null : false;
+            string code = BlankCommentsAndStrings(source);
+            if (!s_TangentSemantic.IsMatch(code))
+                return false;
+
+            if (string.IsNullOrEmpty(vertexFunc))
+                return null;
+
+            var fnMatches = Regex.Matches(code, $@"\b{Regex.Escape(vertexFunc)}\s*\((?<params>[^)]*)\)\s*(?::\s*[A-Za-z_]\w*\s*)?\{{");
+            if (fnMatches.Count != 1)
+                return null;
+            var fnMatch = fnMatches[0];
+            string body = ExtractBracedBlock(code, fnMatch.Index + fnMatch.Length - 1);
+            if (body == null)
+                return null;
+
+            string rawParams = fnMatch.Groups["params"].Value.Trim();
+            if (rawParams.Length == 0 || rawParams == "void")
+                return false;
+
+            bool anyAmbiguous = false;
+            foreach (var rawParam in rawParams.Split(','))
+            {
+                var p = rawParam.Trim();
+                if (p.Length == 0 || s_OutParam.IsMatch(p)) continue;
+
+                var semMatch = s_ParamHasSemantic.Match(p);
+                if (semMatch.Success)
+                {
+                    var sem = semMatch.Groups["sem"].Value;
+                    if (sem.Equals("TANGENT", StringComparison.OrdinalIgnoreCase)
+                        || sem.Equals("TANGENT0", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var tm = s_ParamTypeAndName.Match(p);
+                        if (!tm.Success) { anyAmbiguous = true; continue; }
+                        if (Regex.IsMatch(body, $@"\b{Regex.Escape(tm.Groups["name"].Value)}\b"))
+                            return true;
+                        anyAmbiguous = true;
+                    }
+                    continue;
+                }
+
+                var typeNameMatch = s_ParamTypeAndName.Match(p);
+                if (!typeNameMatch.Success) { anyAmbiguous = true; continue; }
+                string pType = typeNameMatch.Groups["type"].Value;
+                string pName = typeNameMatch.Groups["name"].Value;
+
+                if (pType == "appdata_tan" || pType == "appdata_full")
+                {
+                    if (Regex.IsMatch(body, $@"\b{Regex.Escape(pName)}\s*\.\s*tangent\b"))
+                        return true;
+                    anyAmbiguous = true;
+                    continue;
+                }
+
+                var structMatch = Regex.Match(code, $@"\bstruct\s+{Regex.Escape(pType)}\s*\{{(?<fields>[^}}]*)\}}");
+                if (!structMatch.Success) { anyAmbiguous = true; continue; }
+                foreach (Match fieldMatch in s_TangentFieldDecl.Matches(structMatch.Groups["fields"].Value))
+                {
+                    string field = fieldMatch.Groups["field"].Value;
+                    if (Regex.IsMatch(body, $@"\b{Regex.Escape(pName)}\s*\.\s*{Regex.Escape(field)}\b"))
+                        return true;
+                    anyAmbiguous = true;
+                }
+            }
+
+            return anyAmbiguous ? null : false;
         }
 
         /// <summary>Whether simple single-SubShader in-memory ShaderLab source declares GPU instancing

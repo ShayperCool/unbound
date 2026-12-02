@@ -89,7 +89,7 @@
 {"k":"teu.remDetail.afterLen","v":"1"}
 {"k":"teu.remDetail.remainingMinW","v":"3"}
 {"k":"tiu.count.empty","v":"0"}
-{"k":"tiu.count.fourteen","v":"14"}
+{"k":"tiu.count.twentyone","v":"21"}
 {"k":"tiu.renderable.0null","v":"False"}
 {"k":"tiu.renderable.1empty","v":"False"}
 {"k":"tiu.renderable.2mesh","v":"True"}
@@ -104,6 +104,12 @@
 {"k":"tiu.renderable.11noMat","v":"False"}
 {"k":"tiu.renderable.12nullMat","v":"False"}
 {"k":"tiu.renderable.13twoChildLod","v":"True"}
+{"k":"tiu.renderable.15nullThenMat1Sub","v":"False"}
+{"k":"tiu.renderable.16nullThenMat2Sub","v":"False"}
+{"k":"tiu.renderable.17matThenNull2Sub","v":"False"}
+{"k":"tiu.renderable.18matThenNull1Sub","v":"False"}
+{"k":"tiu.renderable.19oneMat2Sub","v":"True"}
+{"k":"tiu.renderable.20twoMat2Sub","v":"True"}
 {"k":"tiu.renderable.neg1","v":"False"}
 {"k":"tiu.renderable.oob","v":"False"}
 {"k":"tiu.extent.0null","v":"NaN,NaN,NaN"}
@@ -120,6 +126,15 @@
 {"k":"tiu.extent.11noMat","v":"NaN,NaN,NaN"}
 {"k":"tiu.extent.12nullMat","v":"NaN,NaN,NaN"}
 {"k":"tiu.extent.13twoChildLod","v":"3,2,2"}
+{"k":"tiu.extent.14mutBefore","v":"1,2,2"}
+{"k":"tiu.extent.14mutNoRefresh","v":"1,2,2"}
+{"k":"tiu.extent.14mutAfterRefresh","v":"5,10,10"}
+{"k":"tiu.extent.15nullThenMat1Sub","v":"NaN,NaN,NaN"}
+{"k":"tiu.extent.16nullThenMat2Sub","v":"NaN,NaN,NaN"}
+{"k":"tiu.extent.17matThenNull2Sub","v":"NaN,NaN,NaN"}
+{"k":"tiu.extent.18matThenNull1Sub","v":"NaN,NaN,NaN"}
+{"k":"tiu.extent.19oneMat2Sub","v":"1,2,2"}
+{"k":"tiu.extent.20twoMat2Sub","v":"1,2,2"}
 {"k":"ptu.validate.neg1","v":"False"}
 {"k":"ptu.validate.oob","v":"False"}
 {"k":"ptu.validate.0null","v":"False"}
@@ -157,6 +172,8 @@
 {"k":"su.hasTan.Nature_Terrain_Standard","v":"False"}
 {"k":"su.hasTan.Nature_Terrain_Diffuse","v":"False"}
 {"k":"su.hasTan.Probe_WithTangent","v":"True"}
+{"k":"su.hasTan.Probe_WithTangent0","v":"True"}
+{"k":"su.hasTan.Probe_TangentInV2f","v":"False"}
 {"k":"su.hasTan.Probe_NoTangentTerrain","v":"False"}
 {"k":"tiuGui.layout.valNull.drew","v":"False"}
 {"k":"tiuGui.layout.valUnlit.drew","v":"False"}
