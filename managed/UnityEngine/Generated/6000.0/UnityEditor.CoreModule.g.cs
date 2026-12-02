@@ -982,28 +982,18 @@ namespace UnityEditor
     }
     unsafe partial class ActiveEditorTracker
     {
-        [global::Unbound.Stub] public override bool Equals(object o) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.Equals"); return default; }
-        [global::Unbound.Stub] public override int GetHashCode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.GetHashCode"); return default; }
-        [global::Unbound.Stub] public void Destroy() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.Destroy"); }
         [global::Unbound.Stub] internal static void Internal_GetActiveEditorsNonAlloc(global::UnityEditor.ActiveEditorTracker self, ref global::UnityEditor.Editor[] editors) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.Internal_GetActiveEditorsNonAlloc"); }
         [global::Unbound.Stub] internal void GetObjectsLockedByThisTrackerInternal(object lockedObjects) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.GetObjectsLockedByThisTrackerInternal"); }
         [global::Unbound.Stub] internal void SetObjectsLockedByThisTracker(global::System.Collections.Generic.List<global::UnityEngine.Object> toBeLocked) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.SetObjectsLockedByThisTracker"); }
         [global::Unbound.Stub] internal void SetObjectsLockedByThisTrackerInternal(object toBeLocked) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.SetObjectsLockedByThisTrackerInternal"); }
         [global::Unbound.Stub] public int GetVisible(int index) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.GetVisible"); return default; }
         [global::Unbound.Stub] public void SetVisible(int index, int visible) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.SetVisible"); }
-        [global::Unbound.Stub] public void ClearDirty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.ClearDirty"); }
         [global::Unbound.Stub] internal void UnsavedChangesStateChanged(global::UnityEditor.Editor editor, bool value) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.UnsavedChangesStateChanged"); }
-        [global::Unbound.Stub] public void RebuildIfNecessary() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.RebuildIfNecessary"); }
         [global::Unbound.Stub] internal static void RebuildAllIfNecessary() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.RebuildAllIfNecessary"); }
         [global::Unbound.Stub] public void VerifyModifiedMonoBehaviours() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.VerifyModifiedMonoBehaviours"); }
         [global::System.Obsolete("Use Editor.CreateEditor instead")] [global::Unbound.Stub] public static global::UnityEditor.Editor MakeCustomEditor(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.MakeCustomEditor"); return default; }
         [global::Unbound.Stub] public static bool HasCustomEditor(global::UnityEngine.Object obj) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.HasCustomEditor"); return default; }
-        public bool isDirty { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.isDirty"); return default; } }
-        public bool hasUnsavedChanges { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.hasUnsavedChanges"); return default; } }
         internal static bool delayFlushDirtyRebuild { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.delayFlushDirtyRebuild"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.delayFlushDirtyRebuild"); } }
-        public global::UnityEditor.InspectorMode inspectorMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.inspectorMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.inspectorMode"); } }
-        public bool hasComponentsWhichCannotBeMultiEdited { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.hasComponentsWhichCannotBeMultiEdited"); return default; } }
-        internal global::UnityEditor.DataMode dataMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.dataMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ActiveEditorTracker.dataMode"); } }
     }
     internal unsafe delegate void AddApplyMenuItemDelegate(global::UnityEngine.GUIContent menuItem, global::UnityEngine.Object sourceObject, global::UnityEngine.Object instanceOrAssetObject);
     [global::Unbound.Stub]
@@ -10661,16 +10651,10 @@ namespace UnityEditor
     }
     unsafe partial class InspectorWindow
     {
-        [global::Unbound.Stub] internal void Awake() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.Awake"); }
-        [global::Unbound.Stub] protected override void OnDestroy() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.OnDestroy"); }
         [global::Unbound.Stub] protected override void OnUpdateSupportedDataModes(global::System.Collections.Generic.List<global::UnityEditor.DataMode> supportedModes) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.OnUpdateSupportedDataModes"); }
-        [global::Unbound.Stub] protected override void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.OnDisable"); }
-        [global::Unbound.Stub] internal static global::System.Collections.Generic.List<global::UnityEditor.InspectorWindow> GetInspectors() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetInspectors"); return new global::System.Collections.Generic.List<global::UnityEditor.InspectorWindow>(); }
         [global::Unbound.Stub] internal static void RedrawFromNative() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.RedrawFromNative"); }
-        [global::Unbound.Stub] internal static global::UnityEditor.InspectorWindow[] GetAllInspectorWindows() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetAllInspectorWindows"); return global::System.Array.Empty<global::UnityEditor.InspectorWindow>(); }
         [global::Unbound.Stub] protected override void RefreshTitle() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.RefreshTitle"); }
         [global::Unbound.Stub] protected override void UpdateWindowObjectNameTitle() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.UpdateWindowObjectNameTitle"); }
-        [global::Unbound.Stub] protected override void CreateTracker() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.CreateTracker"); }
         [global::Unbound.Stub] protected virtual void ShowButton(global::UnityEngine.Rect r) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.ShowButton"); }
         [global::Unbound.Stub] protected override bool CloseIfEmpty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.CloseIfEmpty"); return default; }
         [global::Unbound.Stub] protected override void BeginRebuildContentContainers() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.BeginRebuildContentContainers"); }
@@ -10680,8 +10664,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void ShowWindow() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.ShowWindow"); }
         [global::Unbound.Stub] internal void GetObjectsLocked(global::System.Collections.Generic.List<global::UnityEngine.Object> objs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetObjectsLocked"); }
         [global::Unbound.Stub] internal void SetObjectsLocked(global::System.Collections.Generic.List<global::UnityEngine.Object> objs) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.SetObjectsLocked"); }
-        [global::Unbound.Stub] internal static bool AddInspectorWindow(global::UnityEditor.InspectorWindow window) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.AddInspectorWindow"); return default; }
-        [global::Unbound.Stub] internal static void RemoveInspectorWindow(global::UnityEditor.InspectorWindow window) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.RemoveInspectorWindow"); }
         [global::Unbound.Stub] internal static void ApplyChanges() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.ApplyChanges"); }
         [global::Unbound.Stub] internal static void RefreshInspectors() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.RefreshInspectors"); }
         [global::Unbound.Stub] internal override global::UnityEngine.Object GetInspectedObject() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.InspectorWindow.GetInspectedObject"); return default; }
@@ -17196,7 +17178,6 @@ namespace UnityEditor
         [global::Unbound.Stub] protected int m_LastInspectedObjectInstanceID;
         [global::Unbound.Stub] protected float m_LastVerticalScrollValue;
         [global::Unbound.Stub] protected string m_GlobalObjectId;
-        [global::Unbound.Stub] protected global::UnityEditor.InspectorMode m_InspectorMode;
         [global::Unbound.Stub] protected int m_LastInitialEditorInstanceID;
         [global::Unbound.Stub] protected global::UnityEngine.Component[] m_ComponentsInPrefabSource;
         [global::Unbound.Stub] protected global::System.Collections.Generic.HashSet<global::UnityEngine.Component> m_RemovedComponents;
@@ -17205,7 +17186,6 @@ namespace UnityEditor
         [global::Unbound.Stub] protected global::System.Collections.Generic.List<global::UnityEngine.Component> m_AdditionalRemovedComponents;
         [global::Unbound.Stub] protected bool m_ResetKeyboardControl;
         [global::Unbound.Stub] internal bool m_OpenAddComponentMenu;
-        [global::Unbound.Stub] protected global::UnityEditor.ActiveEditorTracker m_Tracker;
         [global::Unbound.Stub] protected global::UnityEditor.AssetBundleNameGUI m_AssetBundleNameGUI;
         [global::Unbound.Stub] protected global::UnityEditor.TypeSelectionList m_TypeSelectionList;
         [global::Unbound.Stub] protected double m_lastRenderedTime;
@@ -17227,9 +17207,7 @@ namespace UnityEditor
         [global::Unbound.Stub] protected global::System.Collections.Generic.HashSet<int> m_DrawnSelection;
         [global::Unbound.Stub] protected global::UnityEngine.UIElements.TwoPaneSplitView m_SplitView;
         [global::Unbound.Stub] internal global::UnityEditor.PreviewRootElement previewRootElement;
-        [global::Unbound.Stub] protected virtual void OnDestroy() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDestroy"); }
         [global::Unbound.Stub] protected virtual void OnFocusChanged(bool focus) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnFocusChanged"); }
-        [global::Unbound.Stub] protected virtual void OnDisable() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDisable"); }
         [global::Unbound.Stub] protected virtual void OnLostFocus() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnLostFocus"); }
         [global::Unbound.Stub] protected virtual bool CloseIfEmpty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.CloseIfEmpty"); return default; }
         [global::Unbound.Stub] protected virtual void OnInspectorUpdate() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.OnInspectorUpdate"); }
@@ -17249,7 +17227,6 @@ namespace UnityEditor
         [global::Unbound.Stub] protected void CollapseAllComponents() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.CollapseAllComponents"); }
         [global::Unbound.Stub] protected bool IsAnyComponentExpanded() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.IsAnyComponentExpanded"); return default; }
         [global::Unbound.Stub] protected bool LoadPersistedObject() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.LoadPersistedObject"); return default; }
-        [global::Unbound.Stub] protected virtual void CreateTracker() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.CreateTracker"); }
         [global::Unbound.Stub] protected virtual void UpdateWindowObjectNameTitle() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.UpdateWindowObjectNameTitle"); }
         [global::Unbound.Stub] protected void CreatePreviewables() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.CreatePreviewables"); }
         [global::Unbound.Stub] protected void ClearPreviewables() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.PropertyEditor.ClearPreviewables"); }

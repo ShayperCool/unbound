@@ -61,6 +61,8 @@ namespace UnityEditor
 
     internal partial class PropertyEditor : EditorWindow, IPropertyView, IHasCustomMenu
     {
+        [SerializeField] protected InspectorMode m_InspectorMode;
+        protected ActiveEditorTracker m_Tracker;
         readonly EditorDragging m_EditorDragging;
 
         public EditorDragging editorDragging
@@ -86,8 +88,27 @@ namespace UnityEditor
             }
         }
 
+        [Unbound.ImplementedIn("6000.0")]
+        protected virtual void CreateTracker()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PropertyEditor.CreateTracker");
+                return;
+            }
+            if (m_Tracker != null)
+                return;
+            m_Tracker = new ActiveEditorTracker { inspectorMode = InspectorMode.Normal };
+        }
+
         [global::Unbound.Stub]
         protected virtual void OnEnable() => Stubs.NotImplemented("UnityEditor.PropertyEditor.OnEnable");
+
+        [global::Unbound.Stub]
+        protected virtual void OnDisable() => Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDisable");
+
+        [global::Unbound.Stub]
+        protected virtual void OnDestroy() => Stubs.NotImplemented("UnityEditor.PropertyEditor.OnDestroy");
 
         [global::Unbound.Stub] public virtual void AddItemsToMenu(GenericMenu menu) { Stubs.NotImplemented("UnityEditor.PropertyEditor.AddItemsToMenu"); }
 
@@ -100,6 +121,8 @@ namespace UnityEditor
     [EditorWindowTitle(title = "Inspector", useTypeNameAsIconName = true)]
     internal partial class InspectorWindow : PropertyEditor, IPropertyView, IHasCustomMenu
     {
+        static readonly List<InspectorWindow> m_AllInspectors = new List<InspectorWindow>();
+
         public bool isVisible
         {
             [Unbound.ImplementedIn("6000.0")]
@@ -115,6 +138,17 @@ namespace UnityEditor
         }
 
         [Unbound.ImplementedIn("6000.0")]
+        internal void Awake()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.Awake");
+                return;
+            }
+            AddInspectorWindow(this);
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
         protected override void OnEnable()
         {
             if (!Compat.DefaultConstructorStateMeasured)
@@ -124,6 +158,113 @@ namespace UnityEditor
             }
             antiAliasing = 4;
             titleContent = GetLocalizedTitleContent();
+            AddInspectorWindow(this);
+            CreateTracker();
+            var dmc = GetDataModeController_Internal();
+            if (dmc != null && m_Tracker != null)
+                m_Tracker.dataMode = dmc.dataMode;
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected override void OnDisable()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.OnDisable");
+                return;
+            }
+            RemoveInspectorWindow(this);
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected override void OnDestroy()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.OnDestroy");
+                return;
+            }
+            if (m_Tracker != null && !m_Tracker.Equals(ActiveEditorTracker.sharedTracker))
+            {
+                var trackerToDestroy = m_Tracker;
+                m_Tracker = null;
+                trackerToDestroy.Destroy();
+            }
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        protected override void CreateTracker()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.CreateTracker");
+                return;
+            }
+            if (m_Tracker != null)
+            {
+                m_Tracker.inspectorMode = m_InspectorMode;
+                return;
+            }
+            bool sharedInUse = false;
+            for (int i = 0; i < m_AllInspectors.Count; i++)
+            {
+                var inspector = m_AllInspectors[i];
+                if (inspector != null && inspector.m_Tracker != null && inspector.m_Tracker.Equals(ActiveEditorTracker.sharedTracker))
+                {
+                    sharedInUse = true;
+                    break;
+                }
+            }
+            m_Tracker = sharedInUse ? new ActiveEditorTracker() : ActiveEditorTracker.sharedTracker;
+            m_Tracker.inspectorMode = m_InspectorMode;
+            m_Tracker.RebuildIfNecessary();
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        internal static bool AddInspectorWindow(InspectorWindow window)
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.AddInspectorWindow");
+                return default;
+            }
+            if (m_AllInspectors.Contains(window))
+                return false;
+            m_AllInspectors.Add(window);
+            return true;
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        internal static void RemoveInspectorWindow(InspectorWindow window)
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.RemoveInspectorWindow");
+                return;
+            }
+            m_AllInspectors.Remove(window);
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        internal static List<InspectorWindow> GetInspectors()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.GetInspectors");
+                return new List<InspectorWindow>();
+            }
+            return m_AllInspectors;
+        }
+
+        [Unbound.ImplementedIn("6000.0")]
+        internal static InspectorWindow[] GetAllInspectorWindows()
+        {
+            if (!Compat.DefaultConstructorStateMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.InspectorWindow.GetAllInspectorWindows");
+                return Array.Empty<InspectorWindow>();
+            }
+            return m_AllInspectors.ToArray();
         }
 
         // EditorWindow.Repaint has no drawing work while this host runs a game.

@@ -373,6 +373,7 @@ namespace Unbound.Runtime
             }
             PlayerLoopDriver.SendPlayModeStart();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
+            ActiveEditorTracker.MarkAllDirtyForPlayMode();
             PlayerLoopDriver.RestartPlayMode(s_SingleSceneOpenedThisEditorUpdate);
         }
 
