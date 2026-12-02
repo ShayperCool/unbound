@@ -7,12 +7,6 @@
 
 namespace UnityEngine
 {
-    unsafe partial class ArticulationBody
-    {
-        public global::UnityEngine.LayerMask excludeLayers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.excludeLayers"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.excludeLayers"); } }
-        public global::UnityEngine.LayerMask includeLayers { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.includeLayers"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.includeLayers"); } }
-        public global::UnityEngine.CollisionDetectionMode collisionDetectionMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.ArticulationBody.collisionDetectionMode"); } }
-    }
     unsafe partial class CharacterController
     {
         internal bool isSupported { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.CharacterController.isSupported"); return default; } }

@@ -107,7 +107,11 @@ namespace UnityEngine
         /// document written before autoSyncTransforms existed always synced, and Unity keeps that.</summary>
         internal static void ReadSettings(YNode body)
         {
-            if (body.Get("m_Gravity") != null) s_Gravity = body.Vector3("m_Gravity");
+            if (body.Get("m_Gravity") != null)
+            {
+                s_Gravity = body.Vector3("m_Gravity");
+                PhysicsWorld.SyncGravity();
+            }
             s_BounceThreshold = body.Float("m_BounceThreshold", s_BounceThreshold);
             s_SleepThreshold = body.Float("m_SleepThreshold", s_SleepThreshold);
             s_DefaultContactOffset = body.Float("m_DefaultContactOffset", s_DefaultContactOffset);

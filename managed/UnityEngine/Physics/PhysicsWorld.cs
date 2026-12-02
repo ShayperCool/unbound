@@ -1048,7 +1048,7 @@ namespace Unbound.Runtime
             c.m_ShapeMatrix = matrix;
             if (!keepPose)
                 c.m_ShapeRotation = Quaternion.Inverse(frameRotation) * (rb == null && art == null && addedPose ? c.m_AddedRotation : transform.rotation);
-            var shapeDef = ShapeDefOf(c, rb);
+            var shapeDef = ShapeDefOf(c, rb, art);
             shapeDef.ExistingShape = Compat.ColliderLifetimeMeasured ? previousShape : 0;
             try
             {
@@ -1079,13 +1079,13 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The material and filter of a collider's shape.</summary>
-        static B3.ShapeDef ShapeDefOf(Collider c, Rigidbody rb)
+        static B3.ShapeDef ShapeDefOf(Collider c, Rigidbody rb, ArticulationBody art = null)
         {
             var material = Physics.MaterialOf(c);
             c.m_UsedMaterial = material;
             c.m_MaterialVersion = material != null ? material.m_ChangeVersion : 0;
             Physics.MaterialValues(material, out float friction, out float staticFriction, out float bounciness, out ulong modes);
-            FilterOf(c, rb, out ulong category, out ulong mask, out int layerFlags);
+            FilterOf(c, rb, art, out ulong category, out ulong mask, out int layerFlags);
             return new B3.ShapeDef
             {
                 Density = 1f,
@@ -1106,18 +1106,20 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A collider's filter: its layer, and the layers it decides to contact: its layer's
-        /// row of the collision matrix, plus its own and its rigidbody's include layers, minus both
-        /// exclude layers (6000.0 Collider.excludeLayers: includes first, then excludes). Any
-        /// include/exclude layer makes it an override for <see cref="Collider.layerOverridePriority"/>
+        /// row of the collision matrix, plus its own and its rigidbody's/articulation body's include
+        /// layers, minus both exclude layers (6000.0 Collider.excludeLayers: includes first, then
+        /// excludes). Any include/exclude layer makes it an override for <see cref="Collider.layerOverridePriority"/>
         /// (measured, 6000.0.71f1: also layers that do not change the decision). A rigidbody that
         /// does not detect collisions contacts nothing.</summary>
-        static void FilterOf(Collider c, Rigidbody rb, out ulong category, out ulong mask, out int layerFlags)
+        static void FilterOf(Collider c, Rigidbody rb, ArticulationBody art, out ulong category, out ulong mask, out int layerFlags)
         {
             int layer = c.m_GameObject.m_Layer & 31;
             category = 1UL << layer;
             uint bits = unchecked((uint)Physics.s_LayerCollisionMatrix[layer]);
-            int include = c.m_IncludeLayers | (rb != null ? rb.m_IncludeLayers : 0);
-            int exclude = c.m_ExcludeLayers | (rb != null ? rb.m_ExcludeLayers : 0);
+            int bodyInclude = rb != null ? rb.m_IncludeLayers : (art != null && Compat.ArticulationPhysicsMeasured ? art.m_IncludeLayers : 0);
+            int bodyExclude = rb != null ? rb.m_ExcludeLayers : (art != null && Compat.ArticulationPhysicsMeasured ? art.m_ExcludeLayers : 0);
+            int include = c.m_IncludeLayers | bodyInclude;
+            int exclude = c.m_ExcludeLayers | bodyExclude;
             mask = (bits | unchecked((uint)include)) & ~unchecked((uint)exclude);
             layerFlags = (include | exclude) != 0 ? B3.LayerOverride : 0;
             if (rb != null && !rb.m_DetectCollisions) layerFlags |= B3.LayerNoContacts;
@@ -1131,7 +1133,7 @@ namespace Unbound.Runtime
         {
             CompleteQueryJobs();
             if (c.m_Shape == 0) return;
-            FilterOf(c, c.m_AttachedBody, out var category, out var mask, out int layerFlags);
+            FilterOf(c, c.m_AttachedBody, c.m_AttachedArticulation, out var category, out var mask, out int layerFlags);
             if (c is CharacterController controller)
             {
                 controller.SetFilter(category, mask, layerFlags);
@@ -1151,6 +1153,7 @@ namespace Unbound.Runtime
 
         internal static void SyncGravity()
         {
+            CompleteQueryJobs();
             if (s_Default.World != 0) B3.ua3_world_set_gravity(s_Default.World, Physics.s_Gravity);
             foreach (var space in s_Locals)
                 if (space.World != 0) B3.ua3_world_set_gravity(space.World, Physics.s_Gravity);
