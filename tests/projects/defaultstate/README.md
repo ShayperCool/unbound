@@ -1003,3 +1003,12 @@ inventory entries (`struct` and `class`) and 16 rows from two agreeing Unity
 6000.0.71f1 Linux GPU Editor captures. Neither type allocates a `ScriptableObject`
 or `UnityEngine.Object`, so no existing reference row or queued `instanceID`
 changes.
+
+The Linux 1x display-scale refresh replaces the five previously macOS 2x Retina
+reference rows (`UnityEditor.UIElements.InspectorElement` `contentContainer` and
+`scaledPixelsPerPoint`; `UnityEditor.Search.ObjectField` `labelElement`,
+`contentContainer`, and `scaledPixelsPerPoint`) with their byte-identical Linux
+GPU 1x values from two agreeing Unity 6000.0.71f1 RTX 4060 Editor captures
+(`q846-editortools-r1a` and `q846-editortools-r1b`), retiring all five queued
+display-scale entries from `debt.json`. Every other reference row and inventory
+entry stays unchanged.
