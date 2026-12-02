@@ -1732,6 +1732,20 @@ namespace Unbound.Runtime
         internal const string EditorGuiRestFamily = "6000.0";
         internal static bool EditorGuiRestMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Static, abstract, and internal 2D and TerrainTools editor helpers
+        /// (<c>UnityEditorInternal.SpriteMaskUtility.EnableDebugMode</c>,
+        /// <c>TerrainUtility.ValidTerrainsExist</c>/<c>ClearConnectivity</c>/<c>CollectTerrains</c>,
+        /// <c>ITerrainPaintToolWithOverlays</c>, <c>TerrainPaintTool&lt;T&gt;</c>,
+        /// <c>TerrainPaintToolWithOverlaysBase</c>/<c>TerrainPaintToolWithOverlays&lt;T&gt;</c>,
+        /// <c>BrushesOverlay</c>, <c>PaintDetailsToolUtility</c>, <c>TerrainInspectorUtility</c>,
+        /// <c>TerrainEditorUtility</c>, <c>PaintTreesUtils</c>, <c>TerrainInspectorUtil</c>,
+        /// <c>GraphicsSettings.GetDefaultMaterial</c>/<c>GetDefaultShader</c>,
+        /// <c>ShaderUtil.HasTangentChannel</c>, and <c>EditorGUILayout.PowerSlider</c>) measured on
+        /// Unity 6000.0.71f1 (<c>tests/projects/terraintoolsstatic</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string EditorTerrainToolsStaticFamily = "6000.0";
+        internal static bool EditorTerrainToolsStaticMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

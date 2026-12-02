@@ -7169,8 +7169,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static void VUMeterHorizontal(float value, ref global::UnityEditor.EditorGUI.VUMeter.SmoothingData data, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.VUMeterHorizontal"); }
         [global::Unbound.Stub] public static void DelayedFloatField(global::UnityEditor.SerializedProperty property, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.DelayedFloatField"); }
         [global::Unbound.Stub] public static void DelayedFloatField(global::UnityEditor.SerializedProperty property, global::UnityEngine.GUIContent label, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.DelayedFloatField"); }
-        [global::Unbound.Stub] internal static float PowerSlider(string label, float value, float leftValue, float rightValue, float power, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.PowerSlider"); return default; }
-        [global::Unbound.Stub] internal static float PowerSlider(global::UnityEngine.GUIContent label, float value, float leftValue, float rightValue, float power, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.PowerSlider"); return default; }
         [global::Unbound.Stub] internal static int LogarithmicIntSlider(string label, int value, int leftValue, int rightValue, int logbase, int textFieldMin, int textFieldMax, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.LogarithmicIntSlider"); return default; }
         [global::Unbound.Stub] internal static int LogarithmicIntSlider(global::UnityEngine.GUIContent label, int value, int leftValue, int rightValue, int logbase, int textFieldMin, int textFieldMax, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.LogarithmicIntSlider"); return default; }
         [global::Unbound.Stub] internal static void Popup(global::UnityEditor.SerializedProperty property, global::UnityEngine.GUIContent[] displayedOptions, params global::UnityEngine.GUILayoutOption[] options) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.EditorGUILayout.Popup"); }
@@ -19534,7 +19532,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal static bool HasShadowCasterPass(global::UnityEngine.Shader s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.HasShadowCasterPass"); return default; }
         [global::Unbound.Stub] internal static bool DoesIgnoreProjector(global::UnityEngine.Shader s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.DoesIgnoreProjector"); return default; }
         [global::Unbound.Stub] internal static int GetRenderQueue(global::UnityEngine.Shader s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.GetRenderQueue"); return default; }
-        [global::Unbound.Stub] internal static bool HasTangentChannel(global::UnityEngine.Shader s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.HasTangentChannel"); return default; }
         [global::Unbound.Stub] internal static void FetchCachedMessages(global::UnityEngine.Shader s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.FetchCachedMessages"); }
         [global::Unbound.Stub] public static int GetRayGenerationShaderCount(global::UnityEngine.Rendering.RayTracingShader s) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.GetRayGenerationShaderCount"); return default; }
         [global::Unbound.Stub] public static string GetRayGenerationShaderName(global::UnityEngine.Rendering.RayTracingShader s, int shaderIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.ShaderUtil.GetRayGenerationShaderName"); return default; }
@@ -20383,14 +20380,10 @@ namespace UnityEditor
         Metal = 4,
         Automatic = -1,
     }
-    [global::Unbound.Stub]
-    internal unsafe static partial class TerrainInspectorUtil
+    unsafe static partial class TerrainInspectorUtil
     {
         [global::Unbound.Stub] public static float GetTreePlacementSize(global::UnityEngine.TerrainData terrainData, int prototypeIndex, float spacing, float treeCount) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspectorUtil.GetTreePlacementSize"); return default; }
         [global::Unbound.Stub] public static bool CheckTreeDistance(global::UnityEngine.TerrainData terrainData, global::UnityEngine.Vector3 position, int prototypeIndex, float distanceBias) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspectorUtil.CheckTreeDistance"); return default; }
-        [global::Unbound.Stub] public static global::UnityEngine.Vector3 GetPrototypeExtent(global::UnityEngine.TerrainData terrainData, int prototypeIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspectorUtil.GetPrototypeExtent"); return default; }
-        [global::Unbound.Stub] public static int GetPrototypeCount(global::UnityEngine.TerrainData terrainData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspectorUtil.GetPrototypeCount"); return default; }
-        [global::Unbound.Stub] public static bool PrototypeIsRenderable(global::UnityEngine.TerrainData terrainData, int prototypeIndex) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainInspectorUtil.PrototypeIsRenderable"); return default; }
     }
     [global::Unbound.Stub]
     internal unsafe partial struct TetrahedralizationData
@@ -44545,11 +44538,6 @@ namespace UnityEditorInternal
     internal unsafe static partial class SpriteExtensions
     {
         [global::Unbound.Stub] internal static global::UnityEngine.Texture GetTextureForPlayMode(this global::UnityEngine.Sprite sprite) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.SpriteExtensions.GetTextureForPlayMode"); return default; }
-    }
-    [global::Unbound.Stub]
-    public unsafe static partial class SpriteMaskUtility
-    {
-        [global::Unbound.Stub] public static void EnableDebugMode(bool enable) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditorInternal.SpriteMaskUtility.EnableDebugMode"); }
     }
     [global::Unbound.Stub]
     internal unsafe static partial class SysrootManager

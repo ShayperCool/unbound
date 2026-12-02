@@ -3170,31 +3170,6 @@ namespace UnityEngine.Rendering
         [global::Unbound.Stub] public int visibleOffscreenVertexLightCount;
         [global::Unbound.Stub] public int visibleReflectionProbeCount;
     }
-    internal enum DefaultMaterialType
-    {
-        Default = 0,
-        Particle = 1,
-        Line = 2,
-        Terrain = 3,
-        Sprite = 4,
-        SpriteMask = 5,
-        UGUI = 6,
-        UGUI_Overdraw = 7,
-        UGUI_ETC1Supported = 8,
-    }
-    internal enum DefaultShaderType
-    {
-        Default = 0,
-        AutodeskInteractive = 1,
-        AutodeskInteractiveTransparent = 2,
-        AutodeskInteractiveMasked = 3,
-        TerrainDetailLit = 4,
-        TerrainDetailGrass = 5,
-        TerrainDetailGrassBillboard = 6,
-        SpeedTree7 = 7,
-        SpeedTree8 = 8,
-        SpeedTree9 = 9,
-    }
     [global::System.Flags]
     internal enum DrawRendererFlags
     {
@@ -3296,8 +3271,6 @@ namespace UnityEngine.Rendering
     {
         [global::Unbound.Stub] internal static global::UnityEngine.Events.PropertyHelper<global::UnityEngine.Rendering.IRenderPipelineGraphicsSettings> s_PropertyHelper;
         [global::Unbound.Stub] internal static void Internal_SetAllRenderPipelineSettingsDirty() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.Internal_SetAllRenderPipelineSettingsDirty"); }
-        [global::Unbound.Stub] internal static global::UnityEngine.Shader GetDefaultShader(global::UnityEngine.Rendering.DefaultShaderType type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.GetDefaultShader"); return default; }
-        [global::Unbound.Stub] internal static global::UnityEngine.Material GetDefaultMaterial(global::UnityEngine.Rendering.DefaultMaterialType type) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.GetDefaultMaterial"); return default; }
         public static global::UnityEngine.Camera.GateFitMode defaultGateFitMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.defaultGateFitMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.defaultGateFitMode"); } }
         public static global::UnityEngine.Rendering.VideoShadersIncludeMode videoShadersIncludeMode { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.videoShadersIncludeMode"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.videoShadersIncludeMode"); } }
         public static global::UnityEngine.Rendering.LightProbeOutsideHullStrategy lightProbeOutsideHullStrategy { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.lightProbeOutsideHullStrategy"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.Rendering.GraphicsSettings.lightProbeOutsideHullStrategy"); } }

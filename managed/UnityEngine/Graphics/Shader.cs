@@ -64,6 +64,8 @@ namespace UnityEngine
         internal bool m_FallbackParsed;
         /// <summary>Whether an in-memory shader created from source declares GPU instancing (null: unknown or not created from source).</summary>
         internal bool? m_SourceInstancing;
+        /// <summary>Whether an in-memory shader created from source declares a vertex TANGENT channel (null: not created from source).</summary>
+        internal bool? m_SourceTangentChannel;
 
         internal string customEditor
         {

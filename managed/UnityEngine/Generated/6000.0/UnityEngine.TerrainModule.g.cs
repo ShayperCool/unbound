@@ -190,10 +190,4 @@ namespace UnityEngine.TerrainUtils
         SizeMismatch = 4,
         EdgeAlignmentMismatch = 8,
     }
-    unsafe static partial class TerrainUtility
-    {
-        [global::Unbound.Stub] internal static bool ValidTerrainsExist() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainUtils.TerrainUtility.ValidTerrainsExist"); return default; }
-        [global::Unbound.Stub] internal static void ClearConnectivity() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainUtils.TerrainUtility.ClearConnectivity"); }
-        [global::Unbound.Stub] internal static global::System.Collections.Generic.Dictionary<int, global::UnityEngine.TerrainUtils.TerrainMap> CollectTerrains(bool onlyAutoConnectedTerrains = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEngine.TerrainUtils.TerrainUtility.CollectTerrains"); return new global::System.Collections.Generic.Dictionary<int, global::UnityEngine.TerrainUtils.TerrainMap>(); }
-    }
 }
