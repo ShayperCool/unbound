@@ -46,6 +46,7 @@ namespace UnityEditor
     public partial class PopupWindow : EditorWindow
     {
         const double SameActivatorReopenDelay = 0.2;
+        static readonly Vector2 k_DefaultWindowSize = new Vector2(10f, 10f);
         static double s_LastClosedTime = double.NegativeInfinity;
         static Rect s_LastActivatorRect;
         PopupWindowContent m_Content;
@@ -146,7 +147,7 @@ namespace UnityEditor
             m_LastWantedSize = Vector2.zero;
             m_LocationPriorityOrder = locationPriorityOrder;
 
-            ShowAsDropDown(m_ActivatorRect, Vector2.zero, locationPriorityOrder, showMode, giveFocus);
+            ShowAsDropDown(m_ActivatorRect, k_DefaultWindowSize, locationPriorityOrder, showMode, giveFocus);
             if (this == null) return;
 
             m_UserContent = m_Content.CreateGUI();
