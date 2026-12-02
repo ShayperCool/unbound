@@ -2701,8 +2701,14 @@ namespace Unbound.Runtime
         {
             UnityEditor.Presets.Preset.ResetDefaultsCache();
             ImportedInSession(guid);
-            if (s_Files.Remove(guid))
+            if (s_Files.Remove(guid, out var file))
             {
+                if (file != null)
+                {
+                    if (file.MainObject is Shader mainShader) Shader.Unregister(mainShader);
+                    foreach (var obj in file.Objects.Values)
+                        if (obj is Shader shader) Shader.Unregister(shader);
+                }
                 var keys = new List<(string, long)>();
                 foreach (var key in s_Objects.Keys) if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase)) keys.Add(key);
                 foreach (var key in keys) s_Objects.Remove(key);

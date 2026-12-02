@@ -206,13 +206,26 @@ namespace UnityEngine.Tests
             Assert.Equal(0, cachedB.ExecutionOrder);
             Assert.Equal(100, cachedAttr.ExecutionOrder);
 
-            // Two plugin DLL scripts sharing one DLL GUID must not alias each other.
+            // Two plugin DLL scripts sharing one DLL GUID must not alias each other,
+            // and calling SetExecutionOrder on a non-.cs plugin script reports loudly via Stubs.Ignored.
             const string dllGuid = "1234567890abcdef1234567890abcdef";
             var scriptA = Track(MonoScript.ForPluginClass(typeof(MonoImporterPluginBehaviourA), dllGuid, 1001));
             var scriptB = Track(MonoScript.ForPluginClass(typeof(MonoImporterPluginBehaviourB), dllGuid, 1002));
             var scriptAttr = Track(MonoScript.ForPluginClass(typeof(MonoImporterAttrOrderedBehaviour), dllGuid, 1003));
 
-            MonoImporter.SetExecutionOrder(scriptA, -120);
+            Stubs.Forget("UnityEditor.MonoImporter.SetExecutionOrder(plugin)");
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new LogCapture();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                MonoImporter.SetExecutionOrder(scriptA, -120);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+            Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("SetExecutionOrder(plugin)"));
             Assert.Equal(-120, MonoImporter.GetExecutionOrder(scriptA));
             Assert.Equal(-120, ScriptMessages.For(typeof(MonoImporterPluginBehaviourA)).ExecutionOrder);
             Assert.Equal(0, MonoImporter.GetExecutionOrder(scriptB));
@@ -226,6 +239,103 @@ namespace UnityEngine.Tests
             MonoImporter.SetExecutionOrder(scriptAttr, 0);
             Assert.Equal(0, MonoImporter.GetExecutionOrder(scriptAttr));
             Assert.Equal(100, ScriptMessages.For(typeof(MonoImporterAttrOrderedBehaviour)).ExecutionOrder);
+
+            // Startup bulk SetExecutionOrders also wraps Int16 identically to MonoImporter.ReadSettings.
+            GameDomain.SetExecutionOrders(new Dictionary<string, int> { [ScriptGuid] = 50000 });
+            Assert.True(GameDomain.TryGetExecutionOrder(ScriptGuid, out int wrappedStartup));
+            Assert.Equal(-15536, wrappedStartup);
+        }
+
+        [Fact]
+        public void SetExecutionOrderReportsIgnoredOnReadOnlyPackageScript()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+
+            const string pkgGuid = "ffffffffffffffffffffffffffffffff";
+            const string pkgPath = "Packages/com.example/ReadOnly.cs";
+            var pkgDir = Path.Combine(m_TempRoot, "Packages", "com.example");
+            Directory.CreateDirectory(pkgDir);
+            File.WriteAllText(Path.Combine(pkgDir, "ReadOnly.cs"), "public class ReadOnly {}\n");
+            var pkgMeta = SampleMonoMeta.Replace(ScriptGuid, pkgGuid);
+            File.WriteAllText(Path.Combine(pkgDir, "ReadOnly.cs.meta"), pkgMeta);
+
+            AssetDatabase.SetRootsForTests(("Assets", true), ("Packages/com.example", false));
+            using var pkgList = AssetDatabase.ListForTests($$"""
+                [
+                  {"guid":"{{pkgGuid}}","path":"{{pkgPath}}","kind":"script","importer":"MonoImporter","labels":[]}
+                ]
+                """);
+            var script = Track(new MonoScript(Array.Empty<byte>(), "ReadOnly", pkgGuid));
+            Adopt(pkgGuid, pkgPath, script, 11500000);
+
+            Stubs.Forget("UnityEditor.MonoImporter.SetExecutionOrder(read-only)");
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new LogCapture();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                MonoImporter.SetExecutionOrder(script, 42);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+
+            Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("SetExecutionOrder(read-only)"));
+            Assert.Equal(42, MonoImporter.GetExecutionOrder(script));
+            Assert.Equal(pkgMeta, File.ReadAllText(Path.Combine(pkgDir, "ReadOnly.cs.meta")));
+        }
+
+        [Fact]
+        public void ShaderInvalidateUnregistersStaleShaderFromShaderFindAndReflectsUpdatedTextures()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+
+            const string shaderName = "UnboundTest/ReimportBlank";
+            var texA = Track(new Texture2D(2, 2) { name = "TexA" });
+            Adopt(TexAGuid, TexAPath, texA, 2800000, nativeAsset: false);
+            var texB = Track(new Texture2D(2, 2) { name = "TexB" });
+            Adopt(TexBGuid, TexBPath, texB, 2800000, nativeAsset: false);
+
+            var oldShader = Track(Shader.Create(shaderName, 2000));
+            Shader.Register(oldShader);
+            Adopt(ShaderGuid, ShaderPath, oldShader, 4800000, nativeAsset: false);
+            Shader reloadedShader = null;
+            try
+            {
+                Assert.Same(oldShader, Shader.Find(shaderName));
+                var beforeMat = Track(new Material(Shader.Find(shaderName)));
+                Assert.Null(beforeMat.GetTexture("_MainTex"));
+
+                // Invalidating the shader GUID (as ShaderImporter.SaveAndReimport does) unregisters
+                // the stale Shader from Shader.s_ByName so the reimported Shader takes its place.
+                AssetDatabaseRuntime.Invalidate(ShaderGuid);
+                reloadedShader = Track(Shader.Create(shaderName, 2000));
+                reloadedShader.m_Properties.AddRange(ShaderLab.Properties(
+                    "Shader \"UnboundTest/ReimportBlank\" { Properties { _MainTex (\"Main\", 2D) = \"white\" {} [NonModifiableTextureData] _Locked (\"Locked\", 2D) = \"white\" {} } SubShader { Pass {} } }",
+                    out bool _));
+                reloadedShader.m_ImporterTextures = new List<(string, ObjectRef, bool)>
+                {
+                    ("_MainTex", new ObjectRef(2800000, TexAGuid, 3), false),
+                    ("_Locked", new ObjectRef(2800000, TexBGuid, 3), true),
+                };
+                Shader.Register(reloadedShader);
+                Adopt(ShaderGuid, ShaderPath, reloadedShader, 4800000, nativeAsset: false);
+
+                var found = Shader.Find(shaderName);
+                Assert.Same(reloadedShader, found);
+                Assert.NotSame(oldShader, found);
+                var afterMat = Track(new Material(found));
+                Assert.Same(texA, afterMat.GetTexture("_MainTex"));
+                Assert.Same(texB, afterMat.GetTexture("_Locked"));
+            }
+            finally
+            {
+                Shader.Unregister(oldShader);
+                if (reloadedShader != null) Shader.Unregister(reloadedShader);
+            }
         }
 
         [Fact]

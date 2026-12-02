@@ -236,11 +236,22 @@ namespace UnityEditor
             int stored = unchecked((short)order);
             var type = script.GetClass();
             if (type != null) ScriptMessages.SetExecutionOrder(type, stored);
-            if (!IsSingleScriptAsset(script)) return;
+            if (!IsSingleScriptAsset(script))
+            {
+                Stubs.Ignored("UnityEditor.MonoImporter.SetExecutionOrder(plugin)",
+                    "for a non-.cs MonoScript (such as a plugin DLL script) is only kept in memory until domain reload and not persisted to its .meta (unmeasured)");
+                return;
+            }
             ResolveScriptLocation(script, out var guid, out var path);
             if (!string.IsNullOrEmpty(guid))
                 GameDomain.SetExecutionOrder(guid, stored);
-            if (string.IsNullOrEmpty(path) || !AssetDatabase.Editable(path)) return;
+            if (string.IsNullOrEmpty(path)) return;
+            if (!AssetDatabase.Editable(path))
+            {
+                Stubs.Ignored("UnityEditor.MonoImporter.SetExecutionOrder(read-only)",
+                    "for a read-only package script is only kept in memory and not persisted to its .meta (unmeasured)");
+                return;
+            }
             var meta = AssetDatabase.FileOf(path) + ".meta";
             if (!File.Exists(meta)) return;
             try

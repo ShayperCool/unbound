@@ -555,7 +555,7 @@ namespace UnityEngine
         /// <summary>Forgets a shader <see cref="Register"/> named (tests replace built-ins with stand-ins).</summary>
         internal static void Unregister(Shader shader)
         {
-            if (shader != null && s_ByName.TryGetValue(shader.m_Name, out var known) && ReferenceEquals(known, shader))
+            if (shader != null && !string.IsNullOrEmpty(shader.m_Name) && s_ByName.TryGetValue(shader.m_Name, out var known) && ReferenceEquals(known, shader))
                 s_ByName.Remove(shader.m_Name);
         }
 
