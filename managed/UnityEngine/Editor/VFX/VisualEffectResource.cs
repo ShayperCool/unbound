@@ -538,12 +538,13 @@ namespace UnityEditor.VFX
                 Stubs.NotImplemented("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
                 return;
             }
-            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets)))
+            var guid = string.IsNullOrEmpty(path) ? "" : AssetDatabase.AssetPathToGUID(path, AssetPathToGUIDOptions.OnlyExistingAssets);
+            if (string.IsNullOrEmpty(guid))
             {
                 Debug.LogError($"Invalid path:{path}");
                 return;
             }
-            if (!ReferenceEquals(VisualEffectImports.ResourceAtPath(path), this))
+            if (!AssetDatabaseRuntime.TryGetLocation(this, out var ownGuid, out _) || !string.Equals(ownGuid, guid, StringComparison.OrdinalIgnoreCase))
                 Stubs.Ignored("UnityEditor.VFX.VisualEffectResource.SetAssetPath",
                     "rebinding a VisualEffectResource to another existing asset path is not implemented");
         }

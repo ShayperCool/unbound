@@ -158,14 +158,26 @@ namespace Unbound.Runtime
             return null;
         }
 
-        /// <summary>Marks a loaded graph file's cached resource as evicted so the next
-        /// <see cref="ResourceAtPath"/> reloads the resource from disk while preserving the imported
-        /// <see cref="VisualEffectAsset"/> and its compiled shaders/materials (measured:
-        /// tests/projects/vfxresourcerest resource.deleteAtPath.{existing,compiled}).</summary>
+        /// <summary>Detaches a loaded graph file's cached resource and source objects from
+        /// <see cref="LoadedFile.Objects"/> and <see cref="AssetDatabaseRuntime"/> immediately and
+        /// marks it for reload on the next <see cref="ResourceAtPath"/> or <see cref="Reimport"/>,
+        /// while preserving the imported <see cref="VisualEffectAsset"/> and its compiled
+        /// shaders/materials (measured: tests/projects/vfxresourcerest resource.deleteAtPath.{existing,compiled}).</summary>
         internal static void EvictResource(string guid)
         {
-            if (!string.IsNullOrEmpty(guid) && AssetDatabaseRuntime.IsMainLoaded(guid))
-                s_EvictedResources.Add(guid);
+            if (string.IsNullOrEmpty(guid) || !AssetDatabaseRuntime.IsMainLoaded(guid)) return;
+            var file = AssetDatabaseRuntime.LoadFile(guid);
+            if (file != null && file.SourceObjects != null)
+            {
+                var removed = new List<long>();
+                foreach (var pair in file.Objects)
+                    if (pair.Key != AssetFileId && file.SourceObjects.Contains(pair.Value))
+                        removed.Add(pair.Key);
+                foreach (long id in removed) file.Objects.Remove(id);
+                file.SourceObjects = null;
+                if (removed.Count > 0) AssetDatabaseRuntime.RefreshObjects(file, removed);
+            }
+            s_EvictedResources.Add(guid);
         }
 
         static VisualEffectResource ReloadResource(string guid, string path, LoadedFile file)

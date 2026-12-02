@@ -298,7 +298,7 @@ namespace Unbound.Runtime
                     var desc = idx < (uint)Expressions.Length ? Expressions[idx] : ExpressionsPerSpawnEventAttribute[idx - Expressions.Length];
                     if (desc.op != VFXExpressionOperation.Value || !ContainerMatchesType(entry, ExpressionType((int)idx))) continue;
                     int found = -1;
-                    for (int k = 0; k < merged.Count; k++)
+                    for (int k = merged.Count - 1; k >= 0; k--)
                     {
                         if (merged[k] != null && merged[k].expressionIndex == idx) { found = k; break; }
                     }

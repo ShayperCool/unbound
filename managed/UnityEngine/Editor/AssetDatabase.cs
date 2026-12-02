@@ -346,7 +346,7 @@ namespace UnityEditor
             if (assetObject is LightingDataAsset lightingData)
                 return lightingData.ProjectGuid != null ? GUIDToAssetPath(lightingData.ProjectGuid)
                     : lightingData.IsPersistentAsset && Compat.LightmappingHooksMeasured ? "Resources/unity_builtin_extra" : "";
-            if (assetObject is UnityEditor.VFX.VisualEffectResource vfxResource && vfxResource.m_AssetGuid != null)
+            if (assetObject is UnityEditor.VFX.VisualEffectResource vfxResource && Lists(vfxResource.m_AssetGuid))
                 return GUIDToAssetPath(vfxResource.m_AssetGuid);
             if (AssetDatabaseRuntime.TryGetLocation(assetObject, out var guid, out _) || BuiltinObjects.TryGetLocation(assetObject, out guid, out _))
                 return BuiltinResourcePath(guid) ?? GUIDToAssetPath(guid);

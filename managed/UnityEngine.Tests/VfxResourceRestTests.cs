@@ -275,6 +275,23 @@ namespace UnityEngine.Tests
                     Assert.Same(tex2, VisualEffectUtility.GetExpressionTexture(vfx2, 8));
                     Assert.Same(mesh2, VisualEffectUtility.GetExpressionMesh(vfx2, 9));
 
+                    // Duplicate unsealed Values entry: UpdateValues overwrites the last entry to match Seal().
+                    var dupCompiled = new VisualEffectCompiledData
+                    {
+                        Expressions = new[] { new VFXExpressionDesc { op = VFXExpressionOperation.Value, data = new[] { 0, 0, 0, (int)VFXValueType.Float } } },
+                        Values = new VFXExpressionValueContainerDesc[]
+                        {
+                            new VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 1f },
+                            new VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 2f },
+                        },
+                    };
+                    dupCompiled.UpdateValues(new VFXExpressionValueContainerDesc[]
+                    {
+                        new VFXExpressionValueContainerDesc<float> { expressionIndex = 0, value = 9f },
+                    });
+                    dupCompiled.Seal();
+                    Assert.Equal(9f, new VisualEffectValues(dupCompiled).GetFloat(0));
+
                     // SetRuntimeData with legacy <Texture>/<Mesh> containers also loads cleanly via VisualEffectValues.LoadConstant.
                     var legacySheet = new VFXExpressionSheet
                     {
@@ -406,6 +423,33 @@ namespace UnityEngine.Tests
                     VisualEffectResource.DeleteAtPath("Assets/Test.vfx");
                     res.m_AssetGuid = "22222222222222222222222222222222";
                     Assert.Equal("Assets/Test.vfx", AssetDatabase.GetAssetPath(res));
+                    // Deleting the asset from AssetDatabase makes GetAssetPath return "" (not a stale deleted path).
+                    using (AssetDatabase.ListForTests("[]"))
+                    {
+                        Assert.Equal("", AssetDatabase.GetAssetPath(res));
+                    }
+                    // EvictResource immediately detaches SourceObjects from LoadedFile/s_Objects while preserving MainObject.
+                    const string evictGuid = "33333333333333333333333333333333";
+                    var evictAsset = VisualEffectAsset.Create();
+                    var evictRes = new VisualEffectResource { m_Object = evictAsset, m_AssetGuid = evictGuid };
+                    try
+                    {
+                        var evictFile = AssetDatabaseRuntime.Adopt(evictGuid, "Assets/Evict.vfx", evictAsset, VisualEffectImports.AssetFileId);
+                        AssetDatabaseRuntime.AddObject(evictFile, evictRes, 11400000L);
+                        evictFile.SourceObjects = new HashSet<Object>(ReferenceEqualityComparer.Instance) { evictRes };
+                        Assert.True(AssetDatabaseRuntime.TryGetLocation(evictRes, out _, out _));
+                        Assert.True(AssetDatabaseRuntime.TryGetLocation(evictAsset, out _, out _));
+                        VisualEffectImports.EvictResource(evictGuid);
+                        Assert.False(AssetDatabaseRuntime.TryGetLocation(evictRes, out _, out _));
+                        Assert.True(AssetDatabaseRuntime.TryGetLocation(evictAsset, out _, out _));
+                        Assert.Null(evictFile.SourceObjects);
+                    }
+                    finally
+                    {
+                        AssetDatabaseRuntime.Invalidate(evictGuid);
+                        Object.DestroyImmediate(evictRes);
+                        Object.DestroyImmediate(evictAsset);
+                    }
                     res.m_AssetGuid = null;
                     res.SetAssetPath("Assets/DoesNotExist.vfx");
                     Assert.Contains(messages, m => m.Contains("Invalid path:Assets/DoesNotExist.vfx", StringComparison.Ordinal));
