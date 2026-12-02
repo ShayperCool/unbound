@@ -226,7 +226,7 @@ namespace UnityEngine.Tests
 
                 // sortingLayerID setter is ignored on ScreenSpaceOverlay, ScreenSpaceCamera with null camera,
                 // and non-overriding nested canvases; validates known layers on ScreenSpaceCamera; preserves stored ID across mode switches.
-                SortingLayer.s_Layers.Add(("TestLayer1001", 1001));
+                SortingLayer.s_Layers.Add(("TestLayer1001", 1001, false));
                 try
                 {
                     oa.sortingLayerID = 1001;
