@@ -506,6 +506,7 @@ namespace Unbound.Runtime
             else RuntimeInitializers.Run(RuntimeInitializeLoadType.BeforeSceneLoad);
             SendPlayModeStart();
             RuntimeInitializers.Run(RuntimeInitializeLoadType.AfterSceneLoad);
+            UnityEditor.ActiveEditorTracker.MarkAllDirtyForPlayMode();
             s_Booted = true;
         }
 

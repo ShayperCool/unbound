@@ -15,21 +15,26 @@ namespace UnityEditor
         static PropertyEditor s_LastFocusedInspector;
 
         Object m_InspectedObject;
-        ActiveEditorTracker m_FocusedTracker;
+        bool m_IsFocusedInspector;
 
         public ActiveEditorTracker tracker
         {
             get
             {
-                if (m_FocusedTracker != null) return m_FocusedTracker;
-                Stubs.NotImplemented("UnityEditor.PropertyEditor.tracker");
-                return null;
+                if (m_IsFocusedInspector && m_Tracker != null) return m_Tracker;
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.PropertyEditor.tracker");
+                    return null;
+                }
+                CreateTracker();
+                return m_Tracker;
             }
         }
 
         internal virtual Object GetInspectedObject()
         {
-            if (m_FocusedTracker == null) Stubs.NotImplemented("UnityEditor.PropertyEditor.GetInspectedObject");
+            if (!m_IsFocusedInspector) Stubs.NotImplemented("UnityEditor.PropertyEditor.GetInspectedObject");
             return m_InspectedObject;
         }
 
@@ -48,7 +53,8 @@ namespace UnityEditor
             }
             var inspector = CreateInstance<PropertyEditor>();
             inspector.m_InspectedObject = obj;
-            inspector.m_FocusedTracker = new ActiveEditorTracker(obj);
+            inspector.m_Tracker = new ActiveEditorTracker(obj);
+            inspector.m_IsFocusedInspector = true;
             inspector.titleContent = new GUIContent(obj.name, AssetPreview.MiniThumbnail(obj), TargetTooltip(obj));
             if (showWindow)
             {
