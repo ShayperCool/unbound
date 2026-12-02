@@ -130,9 +130,10 @@ public sealed class ArticulationLayersCcdProbe : MonoBehaviour
             Row(file, "ccd/dynamic-speculative", RunCcdDynamicWallCase(CollisionDetectionMode.ContinuousSpeculative));
 
             // Child link in a prismatic articulation with CCD vs thin static wall
-            Row(file, "ccd/child-prismatic-discrete", RunCcdChildLinkCase(CollisionDetectionMode.Discrete));
-            Row(file, "ccd/child-prismatic-continuous", RunCcdChildLinkCase(CollisionDetectionMode.Continuous));
-            Row(file, "ccd/child-prismatic-speculative", RunCcdChildLinkCase(CollisionDetectionMode.ContinuousSpeculative));
+            Row(file, "ccd/child-prismatic-discrete", RunCcdChildLinkCase(CollisionDetectionMode.Discrete, rootSpeculativeThenDiscrete: false));
+            Row(file, "ccd/child-prismatic-continuous", RunCcdChildLinkCase(CollisionDetectionMode.Continuous, rootSpeculativeThenDiscrete: false));
+            Row(file, "ccd/child-prismatic-speculative", RunCcdChildLinkCase(CollisionDetectionMode.ContinuousSpeculative, rootSpeculativeThenDiscrete: false));
+            Row(file, "ccd/child-speculative-after-root-discrete", RunCcdChildLinkCase(CollisionDetectionMode.ContinuousSpeculative, rootSpeculativeThenDiscrete: true));
 
             Row(file, "complete", "true");
         }
@@ -319,7 +320,7 @@ public sealed class ArticulationLayersCcdProbe : MonoBehaviour
         return result;
     }
 
-    static string RunCcdChildLinkCase(CollisionDetectionMode mode)
+    static string RunCcdChildLinkCase(CollisionDetectionMode mode, bool rootSpeculativeThenDiscrete)
     {
         var wallGo = new GameObject("CcdChildWall");
         wallGo.transform.position = new Vector3(0f, 40f, 0f);
@@ -330,6 +331,8 @@ public sealed class ArticulationLayersCcdProbe : MonoBehaviour
         var root = rootGo.AddComponent<ArticulationBody>();
         root.immovable = true;
         root.useGravity = false;
+        if (rootSpeculativeThenDiscrete)
+            root.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
 
         var childGo = new GameObject("CcdChildSlider");
         childGo.transform.SetParent(rootGo.transform, false);
@@ -351,6 +354,8 @@ public sealed class ArticulationLayersCcdProbe : MonoBehaviour
         var counter = childGo.AddComponent<ContactCounter>();
 
         Physics.Simulate(Dt);
+        if (rootSpeculativeThenDiscrete)
+            root.collisionDetectionMode = CollisionDetectionMode.Discrete;
         child.jointVelocity = new ArticulationReducedSpace(60f);
         for (int i = 0; i < 3; i++)
             Physics.Simulate(Dt);

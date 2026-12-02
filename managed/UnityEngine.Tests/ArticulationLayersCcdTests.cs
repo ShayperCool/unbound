@@ -171,10 +171,17 @@ namespace UnityEngine.Tests
                 foreach (var m in members)
                     Assert.Contains(capture.Entries, e => e.Message.Contains(m));
 
-                // Unmeasured release still flags non-zero serialized settings as unsupported.
-                var yaml = YMap(("m_CollisionDetectionMode", YScalar("1")));
-                ab.ReadSerialized(yaml, null);
+                // Unmeasured release still flags non-zero serialized settings as unsupported (each field independently).
+                ab.ReadSerialized(YMap(("m_CollisionDetectionMode", YScalar("1"))), null);
                 Assert.NotNull(ab.UnsupportedSettings);
+
+                var abInc = new GameObject("UnmeasuredInc").AddComponent<ArticulationBody>();
+                abInc.ReadSerialized(YMap(("m_IncludeLayers", YMap(("m_Bits", YScalar("256"))))), null);
+                Assert.NotNull(abInc.UnsupportedSettings);
+
+                var abExc = new GameObject("UnmeasuredExc").AddComponent<ArticulationBody>();
+                abExc.ReadSerialized(YMap(("m_ExcludeLayers", YMap(("m_Bits", YScalar("512"))))), null);
+                Assert.NotNull(abExc.UnsupportedSettings);
             }
             finally { logger.logHandler = prev; }
         }
