@@ -211,13 +211,14 @@ namespace Unbound.Runtime
             rect.m_DrivenProperties = DrivenTransformProperties.All;
             // The hierarchy below is marked changed only when a driven value changes: marking it
             // every frame re-ran every child rect's change test (most of an idle UI frame).
-            // Driven root-canvas layout writes backing fields directly so they do not dirty the
-            // RectTransform or run dimension-change callbacks inside QuietScope.
+            // Driven root-canvas layout updates each backing field and notifies dimension listeners
+            // without dirtying the RectTransform or running callbacks inside QuietScope
+            // (matches Unity 6000.0.71f1: tests/projects/canvaslifecycle).
             var before = (rect.m_AnchorMin, rect.m_AnchorMax, rect.m_Pivot, rect.m_SizeDelta, rect.m_LocalRotation, rect.m_LocalScale, rect.m_LocalPosition, rect.m_AnchoredPosition);
-            rect.m_AnchorMin = Vector2.zero;
-            rect.m_AnchorMax = Vector2.zero;
-            rect.m_Pivot = new Vector2(0.5f, 0.5f);
-            rect.m_SizeDelta = size;
+            SetDriven(rect, ref rect.m_AnchorMin, Vector2.zero);
+            SetDriven(rect, ref rect.m_AnchorMax, Vector2.zero);
+            SetDriven(rect, ref rect.m_Pivot, new Vector2(0.5f, 0.5f));
+            SetDriven(rect, ref rect.m_SizeDelta, size);
             if (camera == null)
             {
                 SetWorldPose(rect, new Vector3(pixels.x + pixels.width / 2f, pixels.y + pixels.height / 2f, 0f),
@@ -242,6 +243,13 @@ namespace Unbound.Runtime
             // A root update also releases the driver of canvases which have become nested.
             foreach (var nested in s_Canvases.ToArray())
                 if (nested != canvas && nested.rootCanvas == canvas) ReleaseNestedDriver(nested);
+        }
+
+        static void SetDriven(RectTransform rect, ref Vector2 field, Vector2 value)
+        {
+            if (field == value) return;
+            field = value;
+            rect.DimensionsChanged();
         }
 
         static void ReleaseNestedDriver(Canvas canvas)
