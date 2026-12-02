@@ -1,0 +1,31 @@
+{
+  "commands": [
+    "python3 tests/projects/modelaudioimporters/run.py gate"
+  ],
+  "summary": "modelaudioimporters: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/Editor/AssetDatabase.cs",
+    "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
+    "managed/UnityEngine/Editor/ImporterSettings.cs",
+    "managed/UnityEngine/Editor/SessionImports.cs",
+    "managed/UnityEngine/Runtime/Compat.cs",
+    "crates/unbound-assets/src/audio.rs",
+    "crates/unbound-assets/src/model/",
+    "crates/unbound-assets/src/new_meta/",
+    "tests/projects/importermeta/Assets/Audio.meta",
+    "tests/projects/importermeta/Assets/Audio/Current.wav",
+    "tests/projects/importermeta/Assets/Audio/Current.wav.meta",
+    "tests/projects/importermeta/Assets/Models.meta",
+    "tests/projects/importermeta/Assets/Models/Current.obj",
+    "tests/projects/importermeta/Assets/Models/Current.obj.meta",
+    "tests/projects/importermeta/Packages/",
+    "tests/projects/importermeta/ProjectSettings/",
+    "tests/projects/animoptimize/Assets/Resources.meta",
+    "tests/projects/animoptimize/Assets/Resources/Models.meta",
+    "tests/projects/animoptimize/Assets/Resources/Models/RigExposed.fbx",
+    "tests/projects/animoptimize/Assets/Resources/Models/RigExposed.fbx.meta",
+    "tests/projects/modelimport/Assets/Resources/Smoothing.meta",
+    "tests/projects/modelimport/Assets/Resources/Smoothing/EdgesCross.fbx",
+    "tests/projects/modelimport/Assets/Resources/Smoothing/EdgesCross.fbx.meta"
+  ]
+}
