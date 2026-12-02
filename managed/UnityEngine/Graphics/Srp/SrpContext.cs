@@ -1114,6 +1114,19 @@ namespace UnityEngine.Rendering
         /// <summary>The camera the last SetupCameraProperties set up.</summary>
         internal static Camera CurrentCamera => s_Camera;
 
+        /// <summary>Clears static SRP camera and profiler draw state during Edit-startup domain
+        /// reload so cameras set outside <see cref="EnterRender"/> (e.g. via
+        /// <see cref="CommandBuffer.SetupCameraProperties"/>) cannot pin an unloading collectible
+        /// domain.</summary>
+        internal static void ClearDomainState()
+        {
+            s_Camera = null;
+            s_Cameras = new List<Camera>();
+            s_ProfilerContext = IntPtr.Zero;
+            s_ProfilerDrawStart = 0;
+            s_ProfilerDrawMaterials.Clear();
+        }
+
         internal void GetCameras(List<Camera> results)
         {
             results.Clear();
@@ -1986,6 +1999,7 @@ namespace Unbound.Runtime
         {
             EndFrame();
             RenderPasses.End();
+            ScriptableRenderContext.ClearDomainState();
             s_VisibleLights.Clear();
             s_LocalLights.Clear();
             s_Probes.Clear();

@@ -1199,6 +1199,9 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
                         srpCtx.BeginSubPass(colors);
                         srpCtx.EndSubPass();
                         srpCtx.EndRenderPass();
+                        // Leave a second pass open to also exercise Culling.ClearDomainState() -> RenderPasses.End().
+                        srpCtx.BeginRenderPass(4, 4, 1, attachments, -1);
+                        srpCtx.BeginSubPass(colors);
                     }
                     finally
                     {
@@ -1206,6 +1209,12 @@ public sealed class DomainRenderedMarker : MonoBehaviour { }
                         colors.Dispose();
                     }
                     srpCtx.Submit();
+                }
+
+                using (var cb = new UnityEngine.Rendering.CommandBuffer())
+                {
+                    cb.SetupCameraProperties(cam);
+                    Graphics.ExecuteCommandBuffer(cb);
                 }
             }
             finally
