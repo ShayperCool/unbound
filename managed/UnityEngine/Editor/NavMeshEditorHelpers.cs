@@ -384,9 +384,6 @@ namespace UnityEditor.AI
             }
 
             if (!hasBounds) return new NavMeshData(settings.agentTypeID);
-            // Unbound Recast bounds margin around static scene geometry so edge tiles are included.
-            const float k_BoundsPadding = 2f;
-            bounds.Expand(Vector3.one * k_BoundsPadding);
             return UnityEngine.AI.NavMeshBuilder.BuildNavMeshData(settings, sources, bounds, Vector3.zero, Quaternion.identity)
                 ?? new NavMeshData(settings.agentTypeID);
         }
@@ -478,7 +475,15 @@ namespace UnityEditor.AI
             for (int i = 0; i < paths.Length; i++)
             {
                 if (EditorSceneManager.OpenScene(paths[i], OpenSceneMode.Single).IsValid())
+                {
+                    // BuildNavMesh() replaces paths[0]'s on-disk <Scene>/NavMesh.asset before this
+                    // reopen loop reloads the unsaved paths[0], leaving no stale pre-bake NavWorld
+                    // entry on paths[0]; subsequent scenes (i > 0) keep their own loaded NavWorld
+                    // data intact until saved and reloaded (measured: navb.multi.single, navb.multi.two).
+                    if (i == 0)
+                        SceneNavMesh.ClearLiveWorld(SceneRegistry.Active);
                     sceneNavMeshData = asset;
+                }
             }
 
             Stubs.Ignored("UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes",

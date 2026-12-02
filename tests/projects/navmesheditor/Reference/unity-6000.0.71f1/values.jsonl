@@ -6,7 +6,7 @@
 {"k":"navb.multi.missing","v":"ERR:ArgumentException"}
 {"k":"navb.multi.null","v":"ERR:NullReferenceException"}
 {"k":"navb.multi.nullDup","v":"ERR:Exception:No duplicate scene names are allowed"}
-{"k":"navb.multi.single","v":"res=ok|active=Assets/Scenes/Second.unity|scenes=1|hasData=True"}
+{"k":"navb.multi.single","v":"res=ok|active=Assets/Scenes/Second.unity|scenes=1|hasData=True|hit=False|miss=False"}
 {"k":"navb.multi.two","v":"res=ok|active=Assets/Scenes/Second.unity|scenes=1|hasData=True|hitBaked=False|hitSecond=True"}
 {"k":"navb.sceneData.sample","v":"cleared=False|hasData=True|sample=False"}
 {"k":"navh.displayInstall","v":"ERR:ArgumentException"}
