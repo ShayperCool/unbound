@@ -34,5 +34,5 @@ and RenderTexture `Camera`s):
 python3 tests/projects/handlesmanipulators/run.py record /tmp/hm-a
 python3 tests/projects/handlesmanipulators/run.py record /tmp/hm-b
 python3 tests/projects/handlesmanipulators/run.py publish /tmp/hm-a /tmp/hm-b
-python3 tests/projects/handlesmanipulators/run.py check
+python3 tests/projects/handlesmanipulators/run.py gate
 ```
