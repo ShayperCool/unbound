@@ -396,6 +396,15 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Clears transient motion-tracking queues and destroyed-camera motion textures during
+        /// Edit-startup domain reload so destroyed transforms/renderers/cameras cannot pin the unloading
+        /// collectible <see cref="System.Runtime.Loader.AssemblyLoadContext"/>.</summary>
+        internal static void ClearDomainState()
+        {
+            ForgetMotionChanges();
+            PurgeMotionTextures();
+        }
+
         static void ForgetMotionChanges()
         {
             System.Threading.Volatile.Write(ref s_MotionSeeded, false);
@@ -413,6 +422,7 @@ namespace Unbound.Runtime
                     s_MotionDirtyTransforms[i].m_MotionDirty = false;
                 s_MotionDirtyTransforms.Clear();
             }
+            s_MotionDirtyScratch.Clear();
         }
 
         /// <summary>After a frame whose player-loop cameras drew motion vectors, the renderers'

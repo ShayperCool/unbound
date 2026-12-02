@@ -22,6 +22,8 @@ namespace UnityEngine.Tests
             QualitySettings.maximumLODLevel = m_MaxLod;
             foreach (var o in m_Objects)
                 if (o != null) Object.DestroyImmediate(o);
+            FrameBuilder.s_MotionRendered = false;
+            FrameBuilder.EndFrameMotion();
             Culling.EndFrame();
         }
 
