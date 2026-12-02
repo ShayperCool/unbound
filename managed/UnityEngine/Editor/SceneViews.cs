@@ -803,7 +803,8 @@ namespace UnityEditor
         protected bool showGizmos { get => UnityEngine.Gizmos.GameViewEnabled; set { UnityEngine.Gizmos.GameViewEnabled = value; } }
 
         /// <summary>The main play-mode view's target size: <c>(640, 480)</c> when no PlayModeView
-        /// window is open (measured: tests/projects/editorguirest <c>gameViewSize.*</c>).</summary>
+        /// window is open (measured: tests/projects/editorguirest <c>gameViewSize.*</c>); logs
+        /// ignored if a <see cref="PlayModeView"/> window is open (unmeasured).</summary>
         [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
         internal static Vector2 GetMainPlayModeViewTargetSize()
         {
@@ -812,6 +813,9 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.PlayModeView.GetMainPlayModeViewTargetSize");
                 return default;
             }
+            if (HasOpenInstances<PlayModeView>())
+                Stubs.Ignored("UnityEditor.PlayModeView.GetMainPlayModeViewTargetSize (open window)",
+                    "open PlayModeView target size is unmeasured; returning default (640, 480)");
             return new Vector2(640f, 480f);
         }
     }

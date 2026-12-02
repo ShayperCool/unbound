@@ -60,6 +60,8 @@ namespace UnityEditor
 
         internal static bool IsHiddenObject(GameObject gameObject) => gameObject != null && Hidden.Contains(gameObject.GetInstanceID());
 
+        internal static bool IsHiddenAndVisibilityEnabled(GameObject gameObject) => s_VisibilityActive && IsHiddenObject(gameObject);
+
         static bool IsPickingDisabledObject(GameObject gameObject) => gameObject != null && s_PickingDisabled.Contains(gameObject.GetInstanceID());
 
         /// <summary>Adds the object (and, with descendants, its hierarchy) to a set or takes it out.</summary>

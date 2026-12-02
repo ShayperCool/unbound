@@ -134,13 +134,17 @@ namespace UnityEditor
             {
                 var go = component.gameObject;
                 if (go == null || !go.activeInHierarchy) return false;
-                if (SceneVisibilityManager.instance.IsHidden(go)) return false;
+                if (SceneVisibilityManager.IsHiddenAndVisibilityEnabled(go)) return false;
                 var cam = Camera.current;
                 if (cam != null)
                 {
-                    ulong camMask = cam.overrideSceneCullingMask != 0UL
-                        ? cam.overrideSceneCullingMask
-                        : (cam.gameObject != null ? cam.gameObject.sceneCullingMask : SceneManagement.SceneCullingMasks.DefaultSceneCullingMask);
+                    ulong camMask;
+                    if (cam.overrideSceneCullingMask != 0UL)
+                        camMask = cam.overrideSceneCullingMask;
+                    else if (cam.scene.IsValid())
+                        camMask = SceneManagement.EditorSceneManager.GetSceneCullingMask(cam.scene);
+                    else
+                        camMask = cam.gameObject != null ? cam.gameObject.sceneCullingMask : SceneManagement.SceneCullingMasks.DefaultSceneCullingMask;
                     if ((go.sceneCullingMask & camMask) == 0UL) return false;
                 }
                 return true;
