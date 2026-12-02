@@ -1431,6 +1431,7 @@ namespace Unbound.Runtime
             QueuedLightRanges.Clear();
             LightIndicesBuilt = false;
             ProbeIndicesBuilt = false;
+            HasSubtractiveLight = false;
             Unbound.Runtime.BatchCulling.Release(Batches);
         }
     }

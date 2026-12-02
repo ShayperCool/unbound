@@ -508,7 +508,8 @@ namespace UnityEngine.Tests
             Object.DestroyImmediate(ptI2.gameObject);
             Culling.EndFrame();
 
-            // 9. Subtractive-lightmapped renderer sets HasSubtractiveLight and emits Stubs.Ignored once
+            // 9. Subtractive-lightmapped renderer sets HasSubtractiveLight and emits Stubs.Ignored once,
+            //    while ApplyPerObjectLights(..., lightmaps: true) excludes Subtractive lights and keeps non-Subtractive lights
             var rLm = MakeRenderer("RLm", Vector3.zero, ReflectionProbeUsage.Off);
             rLm.lightmapIndex = 0;
             var lSub = MakeLight("DirSub", LightType.Directional, Vector3.zero, 0f, 1f);
@@ -526,11 +527,52 @@ namespace UnityEngine.Tests
                 var cullSub = Cull(cam);
                 Assert.Equal(1, cullSub.lightIndexCount);
                 Assert.True(cullSub.Data.HasSubtractiveLight);
+                var subItems = new List<FrameBuilder.DrawItem> { new FrameBuilder.DrawItem { Renderer = rLm } };
+                FrameBuilder.ApplyPerObjectLights(cullSub.Data, subItems, mainLight: 0, lightmaps: true);
+                Assert.Equal(new Vector4(0f, 0f, 0f, 0f), (Vector4)subItems[0].Properties[lightDataId]);
             }
             finally { logger.logHandler = prevHandler; }
             Assert.Contains(subCapture.Entries, e => e.Message.Contains("CullingResults.lightIndexCount(subtractive lightmap)"));
+            Culling.EndFrame();
+
+            lSub.bakingOutput = new LightBakingOutput
+            {
+                isBaked = true,
+                lightmapBakeType = LightmapBakeType.Mixed,
+                mixedLightingMode = MixedLightingMode.Shadowmask,
+            };
+            var cullSm = Cull(cam);
+            var smItems = new List<FrameBuilder.DrawItem> { new FrameBuilder.DrawItem { Renderer = rLm } };
+            FrameBuilder.ApplyPerObjectLights(cullSm.Data, smItems, mainLight: 0, lightmaps: true);
+            Assert.False(cullSm.Data.HasSubtractiveLight);
+            Assert.Equal(new Vector4(0f, 1f, 1f, 0f), (Vector4)smItems[0].Properties[lightDataId]);
             Object.DestroyImmediate(rLm.gameObject);
             Object.DestroyImmediate(lSub.gameObject);
+            Culling.EndFrame();
+
+            // 10. Two coincident queued draws on different layers do not collide in s_QueuedLights
+            var lMask0 = MakeLight("DirLayer0", LightType.Directional, Vector3.zero, 0f, 1f);
+            lMask0.cullingMask = 1 << 0;
+            Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Material, 0, cam);
+            Graphics.DrawMesh(m_Quad, Matrix4x4.identity, m_Material, 1, cam);
+            var cullLayer = Cull(cam);
+            var lmDrop = cullLayer.GetLightIndexMap(Allocator.Temp);
+            try
+            {
+                for (int i = 0; i < lmDrop.Length; i++) lmDrop[i] = -1;
+                cullLayer.SetLightIndexMap(lmDrop);
+            }
+            finally { lmDrop.Dispose(); }
+            var sharedBounds = new Bounds(Vector3.zero, new Vector3(1f, 1f, 0.01f));
+            var layerItems = new List<FrameBuilder.DrawItem>
+            {
+                new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, CullBounds = sharedBounds, Layer = 0, QueuedVisibleSlot = 1 },
+                new FrameBuilder.DrawItem { Lighting = ImmediateLighting.Default, CullBounds = sharedBounds, Layer = 1, QueuedVisibleSlot = 2 },
+            };
+            FrameBuilder.ApplyPerObjectLights(cullLayer.Data, layerItems, mainLight: 0, lightmaps: false);
+            Assert.Equal(new Vector4(0f, 0f, 1f, 0f), (Vector4)layerItems[0].Properties[lightDataId]);
+            Assert.Equal(new Vector4(0f, 0f, 0f, 0f), (Vector4)layerItems[1].Properties[lightDataId]);
+            Object.DestroyImmediate(lMask0.gameObject);
             Culling.EndFrame();
         }
 

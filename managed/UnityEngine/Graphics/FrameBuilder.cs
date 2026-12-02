@@ -1379,8 +1379,8 @@ namespace Unbound.Runtime
 
         static readonly Dictionary<(Renderer Renderer, Dictionary<int, object> Own, MaterialPropertyBlock Block), Dictionary<int, object>> s_RendererLights =
             new Dictionary<(Renderer, Dictionary<int, object>, MaterialPropertyBlock), Dictionary<int, object>>();
-        static readonly Dictionary<(Dictionary<int, object> Own, Bounds Bounds, int Offset, int Count), Dictionary<int, object>> s_QueuedLights =
-            new Dictionary<(Dictionary<int, object>, Bounds, int, int), Dictionary<int, object>>();
+        static readonly Dictionary<(Dictionary<int, object> Own, Bounds Bounds, int Layer, int Offset, int Count), Dictionary<int, object>> s_QueuedLights =
+            new Dictionary<(Dictionary<int, object>, Bounds, int, int, int), Dictionary<int, object>>();
 
         /// <summary>
         /// The per-object lights of a renderer list's draws, added to their properties: a
@@ -1436,7 +1436,7 @@ namespace Unbound.Runtime
                     // (A BatchRendererGroup draw's lights are in its header.)
                     int qOffset = 0, qCount = 0;
                     bool hasSlice = measuredIndices && item.QueuedVisibleSlot > 0 && Culling.TryGetQueuedLights(data, item.QueuedVisibleSlot - 1, out qOffset, out qCount);
-                    var key = (item.Properties, item.CullBounds, hasSlice ? qOffset : -1, hasSlice ? qCount : -1);
+                    var key = (item.Properties, item.CullBounds, item.Layer, hasSlice ? qOffset : -1, hasSlice ? qCount : -1);
                     if (!s_QueuedLights.TryGetValue(key, out var merged))
                     {
                         var perObject = hasSlice
