@@ -159,14 +159,7 @@ namespace UnityEngine
             if (!transform.parent) return;
             var parent = transform.parent.GetComponentInParent<ArticulationBody>();
             while (parent && !parent.enabled)
-            {
-                if (!parent.transform.parent)
-                {
-                    parent = null;
-                    break;
-                }
                 parent = parent.transform.parent.GetComponentInParent<ArticulationBody>();
-            }
             if (!parent) return;
 
             Vector3 parentCom = parent.worldCenterOfMass;

@@ -113,12 +113,23 @@ namespace UnityEngine.Tests
             Assert.True(Quaternion.Angle(rotBefore, childGo.transform.rotation) > 45f);
             Assert.Equal(new Vector3(0f, 10f, 2f), childGo.transform.position);
 
+            // GetJointExternalForces(buf, 0f) without pending impulses produces NaN (0 * (1/0)), matching Unity 6000.0.71f1.
+            var extZero = new List<float>();
+            Assert.Equal(1, root.GetJointExternalForces(extZero, 0f));
+            Assert.True(float.IsNaN(extZero[0]));
+
             // GetClosestPoint with non-finite input returns point safely without crashing.
             var nanPoint = new Vector3(float.NaN, 1f, 2f);
             var nanRes = child.GetClosestPoint(nanPoint);
             Assert.True(float.IsNaN(nanRes.x));
 
-            // SnapAnchorToClosestContact when parent chain has only a disabled top-level ArticulationBody is a safe no-op.
+            // SnapAnchorToClosestContact with matchAnchors = true updates both child and parent anchors.
+            var parentAnchorBefore = child.parentAnchorPosition;
+            child.matchAnchors = true;
+            child.SnapAnchorToClosestContact();
+            Assert.NotEqual(parentAnchorBefore, child.parentAnchorPosition);
+
+            // SnapAnchorToClosestContact under a disabled top-level ArticulationBody throws NullReferenceException as in Unity.
             var disRootGo = new GameObject("DisabledOnlyRoot");
             SceneManager.MoveGameObjectToScene(disRootGo, localScene);
             var disRoot = disRootGo.AddComponent<ArticulationBody>();
@@ -128,9 +139,7 @@ namespace UnityEngine.Tests
             orphanGo.transform.localPosition = new Vector3(1f, 0f, 0f);
             orphanGo.AddComponent<BoxCollider>();
             var orphan = orphanGo.AddComponent<ArticulationBody>();
-            orphan.anchorPosition = new Vector3(3f, 4f, 5f);
-            orphan.SnapAnchorToClosestContact();
-            Assert.Equal(new Vector3(3f, 4f, 5f), orphan.anchorPosition);
+            Assert.Throws<NullReferenceException>(() => orphan.SnapAnchorToClosestContact());
 
             // GetJointForcesForAcceleration mismatch logs exact Unity diagnostic.
             var logger = Debug.unityLogger;

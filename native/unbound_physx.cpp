@@ -2095,9 +2095,9 @@ static void articulation_accumulated_force_torque( const PxArticulationLink& lin
 {
 	PxVec3 linPerSec, linPerStep, angPerSec, angPerStep;
 	link.getAccumulatedVelocityMods( linPerSec, linPerStep, angPerSec, angPerStep );
-	const PxVec3 totalAccel = linPerStep.isZero() ? linPerSec : ( linPerSec + linPerStep * ( 1.0f / step ) );
-	outForce = totalAccel * link.getMass();
-	const PxVec3 totalAngAccel = angPerStep.isZero() ? angPerSec : ( angPerSec + angPerStep * ( 1.0f / step ) );
+	const float invStep = 1.0f / step;
+	outForce = ( linPerSec + linPerStep * invStep ) * link.getMass();
+	const PxVec3 totalAngAccel = angPerSec + angPerStep * invStep;
 	const PxQuat worldFrame = link.getGlobalPose().q * link.getCMassLocalPose().q;
 	const PxVec3 local = worldFrame.rotateInv( totalAngAccel );
 	const PxVec3 inertia = link.getMassSpaceInertiaTensor();
@@ -2188,10 +2188,16 @@ UA3_API int32_t ua3_articulation_get_tree_inverse_dynamics( uint64_t handle, int
 			}
 			else if ( mode == 2 )
 			{
-				tree.copyInternalStateToCache( *cache, PxArticulationCache::eFORCE );
 				const PxU32 nbLinks = tree.getNbLinks();
-				std::vector<PxArticulationLink*> links( nbLinks, nullptr );
-				tree.getLinks( links.data(), nbLinks );
+				PxArticulationLink* stackLinks[64];
+				std::vector<PxArticulationLink*> heapLinks;
+				PxArticulationLink** links = stackLinks;
+				if ( nbLinks > 64 )
+				{
+					heapLinks.resize( nbLinks, nullptr );
+					links = heapLinks.data();
+				}
+				tree.getLinks( links, nbLinks );
 				for ( PxU32 i = 0; i < nbLinks; ++i )
 				{
 					PxArticulationLink* l = links[i];

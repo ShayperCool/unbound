@@ -340,7 +340,7 @@ public sealed class ArticulationInverseDynamicsProbe : MonoBehaviour
                 noCol.centerOfMass = new Vector3(1f, 2f, 3f);
                 Row(file, "cp/no-collider", Vec3(noCol.GetClosestPoint(new Vector3(99f, 99f, 99f))));
 
-                // SnapAnchorToClosestContact: active child, root no-op, and skipping disabled intermediate body
+                // SnapAnchorToClosestContact: active child (matchAnchors=false and matchAnchors=true), root no-op, and skipping disabled intermediate body
                 var snapChildGo = new GameObject("SnapChild");
                 snapChildGo.transform.SetParent(cpRootGo.transform, false);
                 snapChildGo.transform.localPosition = new Vector3(0f, -3f, 2f);
@@ -353,6 +353,24 @@ public sealed class ArticulationInverseDynamicsProbe : MonoBehaviour
                 snapChild.SnapAnchorToClosestContact();
                 Row(file, "snap/child-anchor-pos", Vec3(snapChild.anchorPosition));
                 Row(file, "snap/child-anchor-rot", Quat(snapChild.anchorRotation));
+
+                // Control for documented guarantee: matchAnchors=true updates parentAnchorPosition/Rotation too.
+                var snapMatchGo = new GameObject("SnapChildMatch");
+                snapMatchGo.transform.SetParent(cpRootGo.transform, false);
+                snapMatchGo.transform.localPosition = new Vector3(0f, -3f, 2f);
+                snapMatchGo.transform.localRotation = Quaternion.Euler(0f, 0f, 30f);
+                var snapMatchBox = snapMatchGo.AddComponent<BoxCollider>();
+                snapMatchBox.size = new Vector3(1f, 2f, 1f);
+                var snapMatch = snapMatchGo.AddComponent<ArticulationBody>();
+                snapMatch.jointType = ArticulationJointType.RevoluteJoint;
+                snapMatch.matchAnchors = true;
+                Row(file, "snap/match-parent-pos-before", Vec3(snapMatch.parentAnchorPosition));
+                Row(file, "snap/match-parent-rot-before", Quat(snapMatch.parentAnchorRotation));
+                snapMatch.SnapAnchorToClosestContact();
+                Row(file, "snap/match-child-pos", Vec3(snapMatch.anchorPosition));
+                Row(file, "snap/match-child-rot", Quat(snapMatch.anchorRotation));
+                Row(file, "snap/match-parent-pos-after", Vec3(snapMatch.parentAnchorPosition));
+                Row(file, "snap/match-parent-rot-after", Quat(snapMatch.parentAnchorRotation));
 
                 // Root SnapAnchorToClosestContact (no parent -> no-op)
                 cpRoot.anchorPosition = new Vector3(1f, 2f, 3f);

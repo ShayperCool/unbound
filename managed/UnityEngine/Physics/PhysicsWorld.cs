@@ -608,7 +608,7 @@ namespace Unbound.Runtime
             if (c.m_AttachedArticulation != null)
             {
                 c.m_AttachedArticulation.m_MassDirty = true;
-                s_Space.ArticulationMassDirty = true;
+                MarkArticulationMassDirty(c.m_AttachedArticulation);
             }
             c.m_AttachedArticulation = null;
             c.m_ShapeArticulationTree = null;
@@ -969,12 +969,12 @@ namespace Unbound.Runtime
             if (c.m_AttachedArticulation != null)
             {
                 c.m_AttachedArticulation.m_MassDirty = true;
-                s_Space.ArticulationMassDirty = true;
+                MarkArticulationMassDirty(c.m_AttachedArticulation);
             }
             if (art != null)
             {
                 art.m_MassDirty = true;
-                s_Space.ArticulationMassDirty = true;
+                MarkArticulationMassDirty(art);
             }
             c.m_AttachedArticulation = art;
             c.m_ShapeArticulationTree = art?.m_Tree;
