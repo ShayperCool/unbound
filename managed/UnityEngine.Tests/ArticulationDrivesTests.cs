@@ -82,13 +82,20 @@ namespace UnityEngine.Tests
             finally { logger.logHandler = prev; }
 
             Assert.Equal(7, capture.Entries.Count);
-            foreach (var entry in capture.Entries)
+            Assert.Equal(LogType.Error, capture.Entries[0].Type);
+            Assert.Equal("The supplied joint drive has non-finite values. The drive was not set.", capture.Entries[0].Message);
+            for (int i = 1; i < capture.Entries.Count; i++)
             {
-                Assert.Equal(LogType.Error, entry.Type);
-                Assert.Equal("Supplied Articulation Body Drive property is not finite. The drive property was not set.", entry.Message);
+                Assert.Equal(LogType.Error, capture.Entries[i].Type);
+                Assert.Equal("Supplied Articulation Body Drive property is not finite. The drive property was not set.", capture.Entries[i].Message);
             }
             Assert.Equal(30f, body.xDrive.stiffness);
             Assert.Equal(10f, body.xDrive.target);
+
+            // SetDriveLimits ignores deltas smaller than 1e-6 (matches Unity 6000.0.71f1)
+            body.SetDriveLimits(ArticulationDriveAxis.Y, 0f, 5e-7f);
+            Assert.Equal(0f, body.yDrive.lowerLimit);
+            Assert.Equal(0f, body.yDrive.upperLimit);
 
             // SetDrive* helpers update matching axis and ignore invalid enum axis safely
             body.SetDriveTarget(ArticulationDriveAxis.Y, 22f);
@@ -197,6 +204,51 @@ namespace UnityEngine.Tests
             Assert.Equal(ArticulationDriveType.Velocity, loaded.yDrive.driveType);
             Assert.Equal(float.MaxValue, loaded.zDrive.forceLimit);
             Assert.Null(loaded.UnsupportedSettings);
+        }
+
+        [Fact]
+        public void LiveMaxJointVelocityFlushesImmediatelyAndPreservesNegativeValuesAcrossRebuilds()
+        {
+            var root = MakeBody("LiveRoot");
+            root.immovable = true;
+            var child = MakeBody("LiveChild", root.transform);
+            child.jointType = ArticulationJointType.RevoluteJoint;
+            child.useGravity = false;
+
+            // Inactive child reads 0 before activation and 100 once active on measured release
+            var inactGo = new GameObject("InactiveChild");
+            inactGo.SetActive(false);
+            inactGo.transform.SetParent(root.transform, false);
+            m_Objects.Add(inactGo);
+            var inactChild = inactGo.AddComponent<ArticulationBody>();
+            inactChild.jointType = ArticulationJointType.RevoluteJoint;
+            Assert.Equal(0f, inactChild.maxJointVelocity);
+            inactGo.SetActive(true);
+            Assert.Equal(Compat.ArticulationPhysicsMeasured ? 100f : 0f, inactChild.maxJointVelocity);
+
+            // Live read-after-write without an intervening Simulate returns the written value immediately
+            Physics.Simulate(0.02f);
+            child.maxJointVelocity = 5f;
+            Assert.Equal(Compat.ArticulationPhysicsMeasured ? 5f : 0f, child.maxJointVelocity);
+            child.maxJointVelocity = -5f;
+            Assert.Equal(Compat.ArticulationPhysicsMeasured ? -5f : 0f, child.maxJointVelocity);
+            Physics.Simulate(0.02f);
+            Assert.Equal(Compat.ArticulationPhysicsMeasured ? -5f : 0f, child.maxJointVelocity);
+
+            // Adding a sibling rebuilds the native articulation tree and must preserve -5f
+            var sib = MakeBody("LiveSib", root.transform);
+            sib.jointType = ArticulationJointType.RevoluteJoint;
+            Assert.Equal(Compat.ArticulationPhysicsMeasured ? -5f : 0f, child.maxJointVelocity);
+
+            // Live anchor edit followed immediately by jointPosition flushes joint frames before applying cache
+            child.anchorPosition = new Vector3(-1f, 0f, 0f);
+            child.jointPosition = new ArticulationReducedSpace(0.4f);
+            if (Compat.ArticulationPhysicsMeasured)
+            {
+                Assert.False(child.m_SimulationSettingsDirty);
+                Assert.Equal(1, child.jointPosition.dofCount);
+                Assert.InRange(child.jointPosition[0], 0.399f, 0.401f);
+            }
         }
 
         [Fact]

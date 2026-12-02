@@ -330,6 +330,12 @@ namespace Unbound.Runtime
                 if (body.m_Link != 0) B3.ua3_articulation_link_mass(body.m_Link, body.mass);
         }
 
+        internal static void FlushArticulationSettings()
+        {
+            Flush();
+            if (s_Space != null) UpdateArticulationSettings();
+        }
+
         static void UpdateArticulationSettings()
         {
             if (!s_Space.ArticulationSettingsDirty) return;
