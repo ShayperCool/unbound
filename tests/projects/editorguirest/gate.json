@@ -12,6 +12,7 @@
     "managed/UnityEngine/Editor/Handles.Math.cs",
     "managed/UnityEngine/Editor/SceneViews.cs",
     "managed/UnityEngine/Editor/SceneVisibilityManager.cs",
+    "managed/UnityEngine/IMGUI/GUIStyle.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "tests/projects/uitkbindings/Assets/Scenes/",
     "tests/projects/uitkbindings/Assets/Scenes.meta",

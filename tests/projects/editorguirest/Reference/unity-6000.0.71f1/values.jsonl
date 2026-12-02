@@ -11,16 +11,19 @@
 {"k":"snapValue.on.vec2","v":[1.5,-3]}
 {"k":"snapValue.on.vec3","v":[1.5,-3,0.5]}
 {"k":"snapValue.on.vec3ZeroComp","v":[1.5,-2.74,0]}
-{"k":"snapValue.gridActive.float","v":1.5}
-{"k":"snapValue.gridActive.vec2","v":[1.5,-3]}
-{"k":"snapValue.gridActive.vec3","v":[1.5,-3,0.5]}
+{"k":"snapValue.gridActive.flags","v":[true,false]}
+{"k":"snapValue.gridActive.float","v":1.3}
+{"k":"snapValue.gridActive.vec2","v":[1.26,-2.74]}
+{"k":"snapValue.gridActive.vec3","v":[1.26,-2.74,0.49]}
 {"k":"canCache.propertyDrawer","v":[true,true]}
 {"k":"canCache.decoratorDrawer","v":true}
 {"k":"canCache.editorGui","v":[false,false]}
 {"k":"styles.fonts","v":["Inter-Regular","Inter-SemiBold","Inter-Small","Inter-SemiBold",true,false,false]}
+{"k":"styles.fonts.metrics","v":[["Inter-SemiBold",12,true,14,["Inter"]],["Inter-Small",11,true,13,["Inter","Inter Small"]],["Inter-SemiBold",12,true,14,["Inter"]]]}
 {"k":"delayedText.overloads","v":["hello",false,18,false,18,false,120,18]}
 {"k":"styles.knobSizes","v":[[40,40],[29,29]]}
 {"k":"styles.guiStyles","v":["ControlLabel",true,"MiniTextField","BoldToggle","FrameBox","",true,"HelpBoxLabel",true,true]}
+{"k":"styles.helpBoxLabel.mutated","v":[true,"HelpBoxLabel",10,3]}
 {"k":"cycleButton.guiPassive","v":[1,false,0,true,0,true]}
 {"k":"cycleButton.layoutOobNeg","v":"throws IndexOutOfRangeException"}
 {"k":"cycleButton.layoutOobHi","v":"throws IndexOutOfRangeException"}
@@ -66,7 +69,12 @@
 {"k":"gizmosAllowed.sceneMaskMismatch.light","v":false}
 {"k":"gizmosAllowed.sceneMaskMismatch.mat","v":true}
 {"k":"gizmosAllowed.sceneVisHidden","v":false}
+{"k":"gizmosAllowed.sceneVisHiddenDisabled","v":true}
 {"k":"gizmosAllowed.sceneVisShown","v":true}
+{"k":"gizmosAllowed.destroyedComponent","v":true}
+{"k":"gizmosAllowed.annotationDisabledLight","v":true}
+{"k":"gizmosAllowed.camPreviewScene.defaultGo","v":false}
+{"k":"gizmosAllowed.camPreviewScene.previewGo","v":true}
 {"k":"cycleButton.guiClick.0","v":[1,true]}
 {"k":"cycleButton.guiClick.1","v":[2,true]}
 {"k":"cycleButton.guiClick.2","v":[0,true]}

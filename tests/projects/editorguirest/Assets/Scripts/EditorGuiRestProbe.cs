@@ -7,6 +7,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
@@ -62,6 +63,8 @@ public sealed class EditorGuiRestProbe : MonoBehaviour
     static readonly PropertyInfo s_FoldoutSelected = typeof(EditorStyles).GetProperty("foldoutSelected", StaticAny);
     static readonly PropertyInfo s_HelpBoxLabel = typeof(EditorStyles).GetProperty("helpBoxLabel", StaticAny);
     static readonly FieldInfo s_LayoutLastRect = typeof(EditorGUILayout).GetField("s_LastRect", StaticAny);
+    static readonly MethodInfo s_SetGizmoEnabled = typeof(EditorWindow).Assembly.GetType("UnityEditor.AnnotationUtility")?.GetMethod("SetGizmoEnabled", StaticAny);
+    static readonly PropertyInfo s_EnableSceneVisibility = typeof(SceneVisibilityManager).GetProperty("enableSceneVisibility", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void StartProbe()
@@ -201,6 +204,8 @@ public sealed class EditorGuiRestProbe : MonoBehaviour
         // 3. Handles.SnapValue (float, Vector2, Vector3)
         bool prevSnap = EditorSnapSettings.snapEnabled;
         bool prevGrid = EditorSnapSettings.gridSnapEnabled;
+        var prevTool = Tools.current;
+        var prevPivotRot = Tools.pivotRotation;
         try
         {
             EditorSnapSettings.snapEnabled = false;
@@ -219,8 +224,13 @@ public sealed class EditorGuiRestProbe : MonoBehaviour
             Put("snapValue.on.vec3", V(Handles.SnapValue(new Vector3(1.26f, -2.74f, 0.49f), new Vector3(0.5f, 1f, 0.25f))));
             Put("snapValue.on.vec3ZeroComp", V(Handles.SnapValue(new Vector3(1.26f, -2.74f, 0.49f), new Vector3(0.5f, 0f, 1f))));
 
+            // Divergent control: Global + Move + gridSnapEnabled makes gridSnapActive = true
+            // and incrementalSnapActive = false while snapEnabled = true.
+            Tools.pivotRotation = PivotRotation.Global;
+            Tools.current = Tool.Move;
             EditorSnapSettings.snapEnabled = true;
             EditorSnapSettings.gridSnapEnabled = true;
+            Put("snapValue.gridActive.flags", EditorSnapSettings.gridSnapActive, EditorSnapSettings.incrementalSnapActive);
             Put("snapValue.gridActive.float", Handles.SnapValue(1.3f, 0.5f));
             Put("snapValue.gridActive.vec2", V(Handles.SnapValue(new Vector2(1.26f, -2.74f), new Vector2(0.5f, 1f))));
             Put("snapValue.gridActive.vec3", V(Handles.SnapValue(new Vector3(1.26f, -2.74f, 0.49f), new Vector3(0.5f, 1f, 0.25f))));
@@ -229,6 +239,8 @@ public sealed class EditorGuiRestProbe : MonoBehaviour
         {
             EditorSnapSettings.snapEnabled = prevSnap;
             EditorSnapSettings.gridSnapEnabled = prevGrid;
+            Tools.current = prevTool;
+            Tools.pivotRotation = prevPivotRot;
         }
 
         // 4. PropertyDrawer / DecoratorDrawer / EditorGUI CanCacheInspectorGUI
@@ -252,7 +264,15 @@ public sealed class EditorGuiRestProbe : MonoBehaviour
             ReferenceEquals(boldF, miniBoldF),
             ReferenceEquals(stdF, boldF),
             ReferenceEquals(stdF, miniF));
+        Put("styles.fonts.metrics",
+            FontInfo(boldF),
+            FontInfo(miniF),
+            FontInfo(miniBoldF));
     }
+
+    static object[] FontInfo(Font f) => f == null
+        ? new object[] { "<null>" }
+        : new object[] { f.name, f.fontSize, f.dynamic, f.lineHeight, f.fontNames };
 
     void RunInsideGui()
     {
@@ -363,6 +383,18 @@ public sealed class EditorGuiRestProbe : MonoBehaviour
                     hbl != null ? hbl.name : "<null>",
                     hbl != null && hbl.normal.background == null && hbl.hover.background == null && hbl.active.background == null && hbl.focused.background == null,
                     hbl != null && hbl.onNormal.background == null && hbl.onHover.background == null && hbl.onActive.background == null && hbl.onFocused.background == null);
+                if (hbl != null)
+                {
+                    hbl.fontSize = 20;
+                    hbl.alignment = TextAnchor.LowerRight;
+                    hbl.name = "Tmp";
+                    var hbl2 = (GUIStyle)s_HelpBoxLabel.GetValue(null);
+                    Put("styles.helpBoxLabel.mutated",
+                        ReferenceEquals(hbl, hbl2),
+                        hbl2.name,
+                        hbl2.fontSize,
+                        (int)hbl2.alignment);
+                }
 
                 // Passive out-of-range checks
                 GUI.changed = false;
@@ -505,8 +537,39 @@ public sealed class EditorGuiRestProbe : MonoBehaviour
 
             SceneVisibilityManager.instance.Hide(activeGo, false);
             Put("gizmosAllowed.sceneVisHidden", Try(() => IsGizmoAllowed(gizmoBeh)));
+            bool prevVisEnabled = (bool)s_EnableSceneVisibility.GetValue(SceneVisibilityManager.instance);
+            s_EnableSceneVisibility.SetValue(SceneVisibilityManager.instance, false);
+            Put("gizmosAllowed.sceneVisHiddenDisabled", Try(() => IsGizmoAllowed(gizmoBeh)));
+            s_EnableSceneVisibility.SetValue(SceneVisibilityManager.instance, prevVisEnabled);
             SceneVisibilityManager.instance.Show(activeGo, false);
             Put("gizmosAllowed.sceneVisShown", Try(() => IsGizmoAllowed(gizmoBeh)));
+
+            // Destroyed component
+            var destroyedComp = activeGo.AddComponent<ProbePlainBehaviour>();
+            Object.DestroyImmediate(destroyedComp);
+            Put("gizmosAllowed.destroyedComponent", Try(() => IsGizmoAllowed(destroyedComp)));
+
+            // AnnotationUtility gizmo toggle
+            s_SetGizmoEnabled.Invoke(null, new object[] { 108, "", 0, false }); // Light classID 108
+            Put("gizmosAllowed.annotationDisabledLight", Try(() => IsGizmoAllowed(light)));
+            s_SetGizmoEnabled.Invoke(null, new object[] { 108, "", 1, false });
+
+            // Camera.scene set to a preview scene (overrideSceneCullingMask == 0)
+            var previewScene = EditorSceneManager.NewPreviewScene();
+            var previewGo = new GameObject("PreviewGo");
+            EditorSceneManager.MoveGameObjectToScene(previewGo, previewScene);
+            var prevCamScene = m_Ortho.scene;
+            try
+            {
+                m_Ortho.scene = previewScene;
+                Put("gizmosAllowed.camPreviewScene.defaultGo", Try(() => IsGizmoAllowed(gizmoBeh)));
+                Put("gizmosAllowed.camPreviewScene.previewGo", Try(() => IsGizmoAllowed(previewGo.transform)));
+            }
+            finally
+            {
+                m_Ortho.scene = prevCamScene;
+                EditorSceneManager.ClosePreviewScene(previewScene);
+            }
         }
         finally
         {

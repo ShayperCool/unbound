@@ -1130,6 +1130,10 @@ namespace UnityEditor
         /// <summary>For tests, whose host has no skin images: the toggle style both themes give
         /// (null restores the skin's).</summary>
         internal static void SetToggleForTests(GUIStyle style) => s_DarkToggle = s_LightToggle = style;
+
+        /// <summary>For tests, whose host has no skin images: the helpBox style both themes give
+        /// (null restores the skin's).</summary>
+        internal static void SetHelpBoxForTests(GUIStyle style) => s_DarkHelpBox = s_LightHelpBox = style;
         public static GUIStyle radioButton => SkinStyle("Radio");
         internal static GUIStyle minMaxHorizontalSliderThumb => SkinStyle("MinMaxHorizontalSliderThumb");
         public static GUIStyle foldout => SkinStyle("Foldout");
@@ -1340,7 +1344,6 @@ namespace UnityEditor
         }
 
         static GUIStyle s_HelpBoxLabel;
-        static GUIStyle s_HelpBoxLabelSource;
 
         internal static GUIStyle helpBoxLabel
         {
@@ -1353,11 +1356,11 @@ namespace UnityEditor
                     return default;
                 }
                 var source = helpBox;
-                if (s_HelpBoxLabel == null || s_HelpBoxLabelSource != source)
-                {
-                    s_HelpBoxLabelSource = source;
-                    s_HelpBoxLabel = new GUIStyle(source) { name = "HelpBoxLabel" };
-                }
+                if (s_HelpBoxLabel == null)
+                    s_HelpBoxLabel = new GUIStyle(source);
+                else
+                    s_HelpBoxLabel.CopyFrom(source);
+                s_HelpBoxLabel.name = "HelpBoxLabel";
                 s_HelpBoxLabel.normal.background = null;
                 s_HelpBoxLabel.hover.background = null;
                 s_HelpBoxLabel.active.background = null;
@@ -1546,13 +1549,19 @@ namespace UnityEditor
 
     internal static class EditorFonts
     {
+        const string BoldFontPath = "Fonts/Inter/Inter-SemiBold.ttf";
+        const string MiniFontPath = "Fonts/Inter/Inter-Small.ttf";
+
         static Font s_Standard;
         static Font s_Bold;
         static Font s_Mini;
 
         internal static Font Standard => s_Standard ??= MakeFont("Inter-Regular");
-        internal static Font Bold => s_Bold ??= MakeFont("Inter-SemiBold");
-        internal static Font Mini => s_Mini ??= MakeFont("Inter-Small");
+        internal static Font Bold => s_Bold != null ? s_Bold : s_Bold = LoadEditorFont(BoldFontPath, "Inter-SemiBold");
+        internal static Font Mini => s_Mini != null ? s_Mini : s_Mini = LoadEditorFont(MiniFontPath, "Inter-Small");
+
+        static Font LoadEditorFont(string resourcePath, string fallbackName) =>
+            Unbound.UIElements.UiResources.EditorLoad(resourcePath) as Font ?? MakeFont(fallbackName);
 
         static Font MakeFont(string name)
         {

@@ -149,12 +149,7 @@ namespace UnityEngine
 
         public GUIStyleState() { }
 
-        internal GUIStyleState(GUIStyleState other)
-        {
-            m_Background = other.m_Background;
-            m_ScaledBackgrounds = (Texture2D[])other.m_ScaledBackgrounds?.Clone() ?? Array.Empty<Texture2D>();
-            m_TextColor = other.m_TextColor;
-        }
+        internal GUIStyleState(GUIStyleState other) => CopyFrom(other);
 
         public Texture2D background
         {
@@ -179,6 +174,26 @@ namespace UnityEngine
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/editorobjectfields style/*:
         /// ObjectField and ColorField keep their @2x images).</summary>
         internal void ClearBackgrounds() => m_Background = null;
+
+        internal void CopyFrom(GUIStyleState other)
+        {
+            if (other == null) return;
+            m_Background = other.m_Background;
+            m_TextColor = other.m_TextColor;
+            var src = other.m_ScaledBackgrounds;
+            if (src == null || src.Length == 0)
+            {
+                m_ScaledBackgrounds = Array.Empty<Texture2D>();
+            }
+            else if (m_ScaledBackgrounds != null && m_ScaledBackgrounds.Length == src.Length)
+            {
+                Array.Copy(src, m_ScaledBackgrounds, src.Length);
+            }
+            else
+            {
+                m_ScaledBackgrounds = (Texture2D[])src.Clone();
+            }
+        }
     }
 
     /// <summary>
@@ -224,7 +239,24 @@ namespace UnityEngine
 
         public GUIStyle() { }
 
-        public GUIStyle(GUIStyle other)
+        public GUIStyle(GUIStyle other) => CopyFrom(other);
+
+        static void CopyInto(RectOffset dst, RectOffset src)
+        {
+            if (src == null)
+            {
+                dst.left = dst.right = dst.top = dst.bottom = 0;
+            }
+            else
+            {
+                dst.left = src.left;
+                dst.right = src.right;
+                dst.top = src.top;
+                dst.bottom = src.bottom;
+            }
+        }
+
+        internal void CopyFrom(GUIStyle other)
         {
             if (other == null)
             {
@@ -232,18 +264,18 @@ namespace UnityEngine
                 other = GUISkin.error;
             }
             m_Name = other.m_Name;
-            m_Normal = new GUIStyleState(other.m_Normal);
-            m_Hover = new GUIStyleState(other.m_Hover);
-            m_Active = new GUIStyleState(other.m_Active);
-            m_Focused = new GUIStyleState(other.m_Focused);
-            m_OnNormal = new GUIStyleState(other.m_OnNormal);
-            m_OnHover = new GUIStyleState(other.m_OnHover);
-            m_OnActive = new GUIStyleState(other.m_OnActive);
-            m_OnFocused = new GUIStyleState(other.m_OnFocused);
-            m_Border = Copy(other.m_Border);
-            m_Margin = Copy(other.m_Margin);
-            m_Padding = Copy(other.m_Padding);
-            m_Overflow = Copy(other.m_Overflow);
+            m_Normal.CopyFrom(other.m_Normal);
+            m_Hover.CopyFrom(other.m_Hover);
+            m_Active.CopyFrom(other.m_Active);
+            m_Focused.CopyFrom(other.m_Focused);
+            m_OnNormal.CopyFrom(other.m_OnNormal);
+            m_OnHover.CopyFrom(other.m_OnHover);
+            m_OnActive.CopyFrom(other.m_OnActive);
+            m_OnFocused.CopyFrom(other.m_OnFocused);
+            CopyInto(m_Border, other.m_Border);
+            CopyInto(m_Margin, other.m_Margin);
+            CopyInto(m_Padding, other.m_Padding);
+            CopyInto(m_Overflow, other.m_Overflow);
             m_Font = other.m_Font;
             m_FontSize = other.m_FontSize;
             m_FontStyle = other.m_FontStyle;
@@ -259,8 +291,6 @@ namespace UnityEngine
             m_StretchHeight = other.m_StretchHeight;
             m_IsSDF = other.m_IsSDF;
         }
-
-        static RectOffset Copy(RectOffset o) => o == null ? new RectOffset() : new RectOffset(o.left, o.right, o.top, o.bottom);
 
         public static GUIStyle none => s_None ??= new GUIStyle();
 

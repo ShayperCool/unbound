@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using Unbound.Runtime;
 using UnityEditor;
+using UnityEditor.SceneManagement;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -37,6 +38,8 @@ namespace UnityEngine.Tests
         readonly List<Object> m_Created = new List<Object>();
         readonly bool m_PrevSnap = EditorSnapSettings.snapEnabled;
         readonly bool m_PrevGrid = EditorSnapSettings.gridSnapEnabled;
+        readonly Tool m_PrevTool = Tools.current;
+        readonly PivotRotation m_PrevPivotRot = Tools.pivotRotation;
         readonly Matrix4x4 m_PrevMatrix = Handles.matrix;
 
         public EditorGuiRestTests()
@@ -49,8 +52,11 @@ namespace UnityEngine.Tests
             Debug.unityLogger.logHandler = m_PrevLog;
             EditorSnapSettings.snapEnabled = m_PrevSnap;
             EditorSnapSettings.gridSnapEnabled = m_PrevGrid;
+            Tools.current = m_PrevTool;
+            Tools.pivotRotation = m_PrevPivotRot;
             Handles.matrix = m_PrevMatrix;
             Camera.SetupCurrent(null);
+            EditorStyles.SetHelpBoxForTests(null);
             for (int i = m_Created.Count - 1; i >= 0; i--)
             {
                 var obj = m_Created[i];
@@ -80,11 +86,29 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void GameViewSizeReturnsDefault640x480WhenNoPlayModeViewExists()
+        public void GameViewSizeReturnsDefault640x480AndLogsIgnoredWhenPlayModeViewOpen()
         {
             if (!TestRelease.RunMeasured) return;
+            Stubs.Forget("UnityEditor.PlayModeView.GetMainPlayModeViewTargetSize (open window)");
+            Assert.False(EditorWindow.HasOpenInstances<PlayModeView>());
+            m_Logs.Messages.Clear();
             Assert.Equal(new Vector2(640f, 480f), PlayModeView.GetMainPlayModeViewTargetSize());
             Assert.Equal(new Vector2(640f, 480f), Handles.GetMainGameViewSize());
+            Assert.DoesNotContain(m_Logs.Messages, m => m.Contains("GetMainPlayModeViewTargetSize"));
+
+            var gv = EditorWindow.GetWindow<GameView>();
+            try
+            {
+                Assert.True(EditorWindow.HasOpenInstances<PlayModeView>());
+                m_Logs.Messages.Clear();
+                Assert.Equal(new Vector2(640f, 480f), Handles.GetMainGameViewSize());
+                Assert.Contains(m_Logs.Messages, m => m.Contains("GetMainPlayModeViewTargetSize (open window)"));
+            }
+            finally
+            {
+                gv.Close();
+                Stubs.Forget("UnityEditor.PlayModeView.GetMainPlayModeViewTargetSize (open window)");
+            }
         }
 
         [Fact]
@@ -107,12 +131,17 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector3(1.5f, -3f, 0.5f), Handles.SnapValue(new Vector3(1.26f, -2.74f, 0.49f), new Vector3(0.5f, 1f, 0.25f)));
             Assert.Equal(new Vector3(1.5f, -2.74f, 0f), Handles.SnapValue(new Vector3(1.26f, -2.74f, 0.49f), new Vector3(0.5f, 0f, 1f)));
 
-            // With gridSnapEnabled = true, SnapValue still matches EditorSnapSettings.incrementalSnapActive.
+            // Divergent control: Global + Move + gridSnapEnabled sets gridSnapActive = true and
+            // incrementalSnapActive = false while snapEnabled = true, so SnapValue must NOT snap.
+            Tools.pivotRotation = PivotRotation.Global;
+            Tools.current = Tool.Move;
+            EditorSnapSettings.snapEnabled = true;
             EditorSnapSettings.gridSnapEnabled = true;
-            bool inc = EditorSnapSettings.incrementalSnapActive;
-            Assert.Equal(inc ? 1.5f : 1.3f, Handles.SnapValue(1.3f, 0.5f));
-            Assert.Equal(inc ? new Vector2(1.5f, -3f) : new Vector2(1.26f, -2.74f), Handles.SnapValue(new Vector2(1.26f, -2.74f), new Vector2(0.5f, 1f)));
-            Assert.Equal(inc ? new Vector3(1.5f, -3f, 0.5f) : new Vector3(1.26f, -2.74f, 0.49f), Handles.SnapValue(new Vector3(1.26f, -2.74f, 0.49f), new Vector3(0.5f, 1f, 0.25f)));
+            Assert.True(EditorSnapSettings.gridSnapActive);
+            Assert.False(EditorSnapSettings.incrementalSnapActive);
+            Assert.Equal(1.3f, Handles.SnapValue(1.3f, 0.5f));
+            Assert.Equal(new Vector2(1.26f, -2.74f), Handles.SnapValue(new Vector2(1.26f, -2.74f), new Vector2(0.5f, 1f)));
+            Assert.Equal(new Vector3(1.26f, -2.74f, 0.49f), Handles.SnapValue(new Vector3(1.26f, -2.74f, 0.49f), new Vector3(0.5f, 1f, 0.25f)));
         }
 
         [Fact]
@@ -152,6 +181,39 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector2(29f, 29f), EditorStyles.miniKnobSize);
             Assert.Same(EditorStyles.label, EditorStyles.structHeadingLabel);
             Assert.Same(GUIStyle.none, EditorStyles.foldoutSelected);
+
+            // helpBoxLabel copies from helpBox on every read, preserving instance identity and clearing backgrounds.
+            var bgTex = Track(new Texture2D(2, 2));
+            var baseHelpBox = new GUIStyle
+            {
+                name = "HelpBox",
+                fontSize = 10,
+                alignment = TextAnchor.MiddleLeft,
+                wordWrap = true,
+            };
+            baseHelpBox.normal.background = bgTex;
+            baseHelpBox.onNormal.background = bgTex;
+            EditorStyles.SetHelpBoxForTests(baseHelpBox);
+
+            var hbl1 = EditorStyles.helpBoxLabel;
+            Assert.Equal("HelpBoxLabel", hbl1.name);
+            Assert.Equal(10, hbl1.fontSize);
+            Assert.Equal(TextAnchor.MiddleLeft, hbl1.alignment);
+            Assert.Null(hbl1.normal.background);
+            Assert.Null(hbl1.onNormal.background);
+
+            // Mutating helpBoxLabel is reset on the next read, and helpBox edits propagate.
+            hbl1.fontSize = 20;
+            hbl1.alignment = TextAnchor.LowerRight;
+            hbl1.name = "Tmp";
+            hbl1.hover.background = bgTex;
+            baseHelpBox.fontSize = 14;
+            var hbl2 = EditorStyles.helpBoxLabel;
+            Assert.Same(hbl1, hbl2);
+            Assert.Equal("HelpBoxLabel", hbl2.name);
+            Assert.Equal(14, hbl2.fontSize);
+            Assert.Equal(TextAnchor.MiddleLeft, hbl2.alignment);
+            Assert.Null(hbl2.hover.background);
         }
 
         [Fact]
@@ -238,17 +300,43 @@ namespace UnityEngine.Tests
                 Assert.True(EditorGUIUtility.IsGizmosAllowedForObject(tex));
                 cam.overrideSceneCullingMask = 0UL;
 
-                // SceneVisibilityManager hidden state hides component gizmos.
+                // SceneVisibilityManager hidden state hides component gizmos when enableSceneVisibility is true.
                 SceneVisibilityManager.instance.Hide(activeGo, false);
+                bool prevVis = SceneVisibilityManager.instance.enableSceneVisibility;
                 try
                 {
                     Assert.False(EditorGUIUtility.IsGizmosAllowedForObject(activeBeh));
+                    SceneVisibilityManager.instance.enableSceneVisibility = false;
+                    Assert.True(EditorGUIUtility.IsGizmosAllowedForObject(activeBeh));
                 }
                 finally
                 {
+                    SceneVisibilityManager.instance.enableSceneVisibility = prevVis;
                     SceneVisibilityManager.instance.Show(activeGo, false);
                 }
                 Assert.True(EditorGUIUtility.IsGizmosAllowedForObject(activeBeh));
+
+                // Destroyed component returns true.
+                var destroyedComp = activeGo.AddComponent<TestBehaviour>();
+                Object.DestroyImmediate(destroyedComp);
+                Assert.True(EditorGUIUtility.IsGizmosAllowedForObject(destroyedComp));
+
+                // Camera.scene set to a preview scene overrides cam.gameObject.sceneCullingMask.
+                var previewScene = EditorSceneManager.NewPreviewScene();
+                var previewGo = Track(new GameObject("PreviewGo"));
+                EditorSceneManager.MoveGameObjectToScene(previewGo, previewScene);
+                var prevCamScene = cam.scene;
+                try
+                {
+                    cam.scene = previewScene;
+                    Assert.False(EditorGUIUtility.IsGizmosAllowedForObject(activeBeh));
+                    Assert.True(EditorGUIUtility.IsGizmosAllowedForObject(previewGo.transform));
+                }
+                finally
+                {
+                    cam.scene = prevCamScene;
+                    EditorSceneManager.ClosePreviewScene(previewScene);
+                }
 
                 // Null Camera.current stays safe without throwing.
                 Camera.SetupCurrent(null);
@@ -372,6 +460,33 @@ namespace UnityEngine.Tests
         public void UnmeasuredReleaseReportsStubsNotImplementedForAllMembers()
         {
             using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+            foreach (var name in new[]
+            {
+                "UnityEditor.PlayModeView.GetMainPlayModeViewTargetSize",
+                "UnityEditor.Handles.GetMainGameViewSize",
+                "UnityEditor.Handles.SnapValue",
+                "UnityEditor.HandleUtility.DistanceToDiamond",
+                "UnityEditor.HandleUtility.DistanceToDiamondInternal",
+                "UnityEditor.EditorGUIUtility.IsGizmosAllowedForObject",
+                "UnityEditor.EditorStyles.boldFont",
+                "UnityEditor.EditorStyles.miniFont",
+                "UnityEditor.EditorStyles.miniBoldFont",
+                "UnityEditor.EditorStyles.structHeadingLabel",
+                "UnityEditor.EditorStyles.miniTextField",
+                "UnityEditor.EditorStyles.toggleGroup",
+                "UnityEditor.EditorStyles.frameBox",
+                "UnityEditor.EditorStyles.foldoutSelected",
+                "UnityEditor.EditorStyles.helpBoxLabel",
+                "UnityEditor.EditorStyles.knobSize",
+                "UnityEditor.EditorStyles.miniKnobSize",
+                "UnityEditor.PropertyDrawer.CanCacheInspectorGUI",
+                "UnityEditor.DecoratorDrawer.CanCacheInspectorGUI",
+                "UnityEditor.EditorGUI.CanCacheInspectorGUI",
+                "UnityEditor.EditorGUI.CycleButton",
+                "UnityEditor.EditorGUILayout.CycleButton",
+                "UnityEditor.EditorGUILayout.DelayedTextField",
+            })
+                Stubs.Forget(name);
             var so = new SerializedObject(Track(ScriptableObject.CreateInstance<TestData>()));
             var prop = so.FindProperty("labelText");
             var pd = new TestPropertyDrawer();
@@ -414,9 +529,19 @@ namespace UnityEngine.Tests
             Assert.Contains(m_Logs.Messages, m => m.Contains("Handles.GetMainGameViewSize"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("Handles.SnapValue"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("HandleUtility.DistanceToDiamond"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("HandleUtility.DistanceToDiamondInternal"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("EditorGUIUtility.IsGizmosAllowedForObject"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.boldFont"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.miniFont"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.miniBoldFont"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.structHeadingLabel"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.miniTextField"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.toggleGroup"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.frameBox"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.foldoutSelected"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.helpBoxLabel"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.knobSize"));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("EditorStyles.miniKnobSize"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("PropertyDrawer.CanCacheInspectorGUI"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("DecoratorDrawer.CanCacheInspectorGUI"));
             Assert.Contains(m_Logs.Messages, m => m.Contains("EditorGUI.CanCacheInspectorGUI"));
