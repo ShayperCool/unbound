@@ -219,8 +219,16 @@ namespace UnityEditor
         static readonly System.Reflection.FieldInfo s_ActiveInstanceField =
             typeof(Editor).Assembly.GetType("UnityEditor.TerrainInspector")?
                 .GetField("s_activeTerrainInspectorInstance", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+        static readonly System.Reflection.MethodInfo s_ShowBrushesMethod =
+            typeof(Editor).Assembly.GetType("UnityEditor.TerrainInspector")?
+                .GetMethod("ShowBrushes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
 
         internal static object ActiveInstance => s_ActiveInstanceField?.GetValue(null);
+
+        internal static void ShowBrushes(object inspector, int spacing, bool showBrushes, bool showBrushEditor, bool showBrushSize, bool showBrushStrength, int textureResolutionPerTile)
+        {
+            s_ShowBrushesMethod?.Invoke(inspector, new object[] { spacing, showBrushes, showBrushEditor, showBrushSize, showBrushStrength, textureResolutionPerTile });
+        }
     }
 }
 
@@ -711,7 +719,8 @@ namespace UnityEditor.TerrainTools
                 Stubs.NotImplemented("UnityEditor.TerrainTools.TerrainPaintToolWithOverlaysBase.OnWillBeDeactivated");
                 return;
             }
-            // PaintContext delayed actions will be flushed here once PaintContext is implemented (Q814 Slice B2).
+            if (Compat.EditorTerrainPaintContextMeasured)
+                UnityEngine.TerrainTools.PaintContext.ApplyDelayedActions();
             OnExitToolMode();
         }
 

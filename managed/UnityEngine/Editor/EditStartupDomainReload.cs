@@ -337,6 +337,10 @@ namespace UnityEditor
             UnityEngine.UIElements.UIElementsUtility.ClearContainerStack();
             UnityEditorInternal.SpriteMaskUtility.ClearDomainState();
             UnityEditor.TerrainTools.PaintDetailsToolUtility.ClearDomainState();
+            UnityEngine.TerrainTools.PaintContext.ClearDomainState();
+            UnityEngine.TerrainTools.TerrainPaintUtility.ClearDomainState();
+            UnityEditor.TerrainTools.TerrainPaintUtilityEditor.ClearDomainState();
+            UnityEditor.TerrainTools.PaintTreesDetailsContext.ClearDomainState();
         }
 
         internal static void StripAllDomainDelegates(AssemblyLoadContext oldContext)
@@ -358,6 +362,7 @@ namespace UnityEditor
             Toolbar.RemoveDomainSubToolbars(oldContext);
             StageNavigationManager.RemoveDomainDelegates(oldContext);
             UnityEngine.TextCore.Text.TextEventManager.RemoveDomainDelegates(oldContext);
+            UnityEngine.TerrainTools.PaintContext.RemoveDomainDelegates(oldContext);
             DragAndDrop.ClearDropHandlers();
         }
 
