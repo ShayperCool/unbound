@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""What importing SpeedTree 7 (.spm) trees gives; see README.md.
+
+The trees are not part of the repository: every run stages them into its private project copy
+from $UNBOUND_SPEEDTREE_SAMPLES, else $XDG_CACHE_HOME/unbound/speedtree-samples (~/.cache by
+default), and stops when they are not there.
+
+    python3 tests/projects/speedtree7/run.py record --label A   # Editor capture (macOS batch is fine)
+    python3 tests/projects/speedtree7/run.py publish A B        # two identical captures
+    python3 tests/projects/speedtree7/run.py gate               # the engine against Reference/
+    python3 tests/projects/speedtree7/run.py gate --if-staged   # the same, a SKIPPED line without the samples
+
+The landing gate (gate.json) runs `gate --if-staged`: where the samples are not staged it says so
+and stops with success instead of failing every landing; everywhere else `gate` stops with an error.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import sys
+import time
+import zlib
+
+PROBE = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROBE.parents[1]))
+import value_probe  # noqa: E402
+
+VARIABLE = 'SPEEDTREE7_PROBE_OUT'
+SAMPLE_SET = 'v7'
+PROFILE_MARKER = 'SpeedTree7Profile.txt'
+
+
+def samples():
+    root = os.environ.get('UNBOUND_SPEEDTREE_SAMPLES')
+    if not root:
+        cache = os.environ.get('XDG_CACHE_HOME') or str(Path.home() / '.cache')
+        root = str(Path(cache) / 'unbound' / 'speedtree-samples')
+    source = Path(root) / SAMPLE_SET
+    if not source.is_dir():
+        raise SystemExit(
+            f'speedtree7: the SpeedTree sample trees are not staged: no {source} '
+            '(set UNBOUND_SPEEDTREE_SAMPLES to a directory with v7/; they are never part of the repository)'
+        )
+    return source
+
+
+def split_spm(data):
+    """Splits a .spm file into (gzip_prefix, srt_bytes_with_checksum)."""
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    dec.decompress(data)
+    srt = bytearray(dec.unused_data)
+    return data[: len(data) - len(srt)], srt
+
+
+def with_checksum(prefix, srt):
+    body = srt[:-2]
+    s = 0
+    for i in range(0, len(body) - 1, 2):
+        s = (s + (body[i] | (body[i + 1] << 8))) & 0xffffffff
+    if len(body) & 1:
+        s = (s + body[-1]) & 0xffffffff
+    while s >> 16:
+        s = (s & 0xffff) + (s >> 16)
+    chk = (~s) & 0xffff
+    srt[-2] = chk & 0xff
+    srt[-1] = (chk >> 8) & 0xff
+    return prefix + bytes(srt)
+
+
+def set_wind_options(data, options):
+    prefix, srt = split_spm(data)
+    for i in range(28):
+        srt[1396 + i] = 0
+    for opt in options:
+        srt[1396 + opt] = 1
+    return with_checksum(prefix, srt)
+
+
+def strip_billboard(data):
+    prefix, srt = split_spm(data)
+    pos = 1440
+    n_str = struct.unpack_from('<I', srt, pos)[0]
+    pos += 4
+    lens = [struct.unpack_from('<II', srt, pos + 8 * i)[1] for i in range(n_str)]
+    pos += 8 * n_str + sum(lens)
+    n_col = struct.unpack_from('<I', srt, pos)[0]
+    pos += 4 + n_col * 36
+    vb_start = pos
+    vb_nimg = struct.unpack_from('<I', srt, pos + 12)[0]
+    pos += 16 + 16 * vb_nimg + ((vb_nimg + 3) & ~3)
+    vb_nv, vb_ni = struct.unpack_from('<II', srt, pos)
+    pos += 8 + 8 * vb_nv + ((vb_ni * 2 + 3) & ~3)
+    new_srt = bytearray(srt[:vb_start] + struct.pack('<3fIII', 0.0, 0.0, 0.0, 0, 0, 0) + srt[pos:])
+    return with_checksum(prefix, new_srt)
+
+
+def meta_v7(guid, *, file_id_type=2, material_location=1, scale_factor=0.3048, unit_conversion=1,
+            motion_vector=-1, smooth=1, animate=1, bb_fade=0.25, fade_out=0.25, has_billboard=1,
+            enable_hue=0, enable_bump=1, alpha_test=0.33, selected_wind=4, colliders=1, rigidbody=1):
+    levels = [
+        (0, 0.5, 1, 1, selected_wind),
+        (0, 0.25, 1, 1, selected_wind),
+        (0, 0.125 if has_billboard else 0.01, 1, 1, selected_wind),
+    ]
+    if has_billboard:
+        levels.append((1, 0.01, 0, 0, min(selected_wind, 1)))
+    lod_yaml = ''
+    for over, height, lp, rp, wq in levels:
+        lod_yaml += (
+            f'  - enableSettingOverride: {over}\n'
+            f'    height: {height}\n'
+            f'    castShadows: 1\n'
+            f'    receiveShadows: 1\n'
+            f'    useLightProbes: {lp}\n'
+            f'    reflectionProbeUsage: {rp}\n'
+            f'    enableBump: {enable_bump}\n'
+            f'    enableHue: {enable_hue}\n'
+            f'    enableSubsurface: 1\n'
+            f'    windQuality: {wq}\n'
+        )
+    return (
+        f'fileFormatVersion: 2\n'
+        f'guid: {guid}\n'
+        f'SpeedTreeImporter:\n'
+        f'  externalObjects: {{}}\n'
+        f'  serializedVersion: 7\n'
+        f'  mainColor: {{r: 1, g: 1, b: 1, a: 1}}\n'
+        f'  hueVariation: {{r: 1, g: 0.5, b: 0, a: 0.1}}\n'
+        f'  alphaTestRef: {alpha_test}\n'
+        f'  enableHueVariation: {enable_hue}\n'
+        f'  enableBumpMapping: {enable_bump}\n'
+        f'  enableSubsurfaceScattering: 1\n'
+        f'  bestWindQuality: 4\n'
+        f'  selectedWindQuality: {selected_wind}\n'
+        f'  enableShadowCasting: 1\n'
+        f'  enableShadowReceiving: 1\n'
+        f'  enableLightProbes: 1\n'
+        f'  reflectionProbeEnumValue: 1\n'
+        f'  hasBillboard: {has_billboard}\n'
+        f'  lODSettings:\n'
+        f'{lod_yaml}'
+        f'  enableSmoothLODTransition: {smooth}\n'
+        f'  animateCrossFading: {animate}\n'
+        f'  billboardTransitionCrossFadeWidth: {bb_fade}\n'
+        f'  fadeOutWidth: {fade_out}\n'
+        f'  scaleFactor: {scale_factor}\n'
+        f'  unitConversionEnumValue: {unit_conversion}\n'
+        f'  motionVectorModeEnumValue: {motion_vector}\n'
+        f'  generateColliders: {colliders}\n'
+        f'  generateRigidbody: {rigidbody}\n'
+        f'  materialVersion: 3\n'
+        f'  materialLocation: {material_location}\n'
+        f'  fileIDType: {file_id_type}\n'
+        f'  userData: \n'
+        f'  assetBundleName: \n'
+        f'  assetBundleVariant: \n'
+    )
+
+
+def variant_meta(text, guid, settings, remaps):
+    text = re.sub(r'(?m)^guid: \w+$', 'guid: ' + guid, text)
+    for key, value in settings.items():
+        text, n = re.subn(rf'(?m)^( +){key}: .*$', rf'\g<1>{key}: {value}', text)
+        if n != 1:
+            raise SystemExit(f'speedtree7: the sample .meta has no single {key}')
+    if remaps == 'dangling':
+        text, n = re.subn(r'guid: \w+, type: 2\}', 'guid: 0123456789abcdef0123456789abcdef, type: 2}', text)
+        if n == 0:
+            raise SystemExit('speedtree7: the sample .meta has no material remap')
+    return text
+
+
+def stage(project):
+    source = samples()
+    target = project / 'Assets' / 'Trees' / SAMPLE_SET
+    shutil.copytree(source, target)
+
+    broadleaf = (source / 'Broadleaf_Desktop_OptionsOn.spm').read_bytes()
+    beech = (source / 'EU_Beech/EuropeanBeech_Desktop.spm').read_bytes()
+
+    # Embedded materials, non-animated cross-fade widths, hue variation, custom cutoff and wind quality.
+    (target / 'Broadleaf_Embedded.spm').write_bytes(broadleaf)
+    (target / 'Broadleaf_Embedded.spm.meta').write_text(meta_v7(
+        '71a1b2c3d4e5f60718293a4b5c6d7e01',
+        animate=0, bb_fade=0.3, fade_out=0.4, enable_hue=1, alpha_test=0.45, selected_wind=2,
+    ))
+
+    # fileIDType 1, smooth transitions off, bump off, motionVector=0, no colliders/rigidbody, custom scale.
+    (target / 'Broadleaf_FileId1.spm').write_bytes(broadleaf)
+    (target / 'Broadleaf_FileId1.spm.meta').write_text(meta_v7(
+        '71a1b2c3d4e5f60718293a4b5c6d7e02',
+        file_id_type=1, smooth=0, animate=0, enable_bump=0, motion_vector=0,
+        colliders=0, rigidbody=0, unit_conversion=4, scale_factor=0.5,
+    ))
+
+    # Inches conversion + motionVector=1.
+    (target / 'Broadleaf_Inches.spm').write_bytes(broadleaf)
+    (target / 'Broadleaf_Inches.spm.meta').write_text(meta_v7(
+        '71a1b2c3d4e5f60718293a4b5c6d7e03',
+        unit_conversion=3, motion_vector=1,
+    ))
+
+    # Dangling InPrefab material remaps -> null slots on MeshRenderer and BillboardAsset.
+    (target / 'Broadleaf_Dangling.spm').write_bytes(broadleaf)
+    (target / 'Broadleaf_Dangling.spm.meta').write_text(variant_meta(
+        (source / 'Broadleaf_Desktop_OptionsOn.spm.meta').read_text(),
+        '71a1b2c3d4e5f60718293a4b5c6d7e04', {'materialLocation': '1'}, 'dangling',
+    ))
+
+    # Stripped vertical billboard -> 3 mesh LODs only, no BillboardAsset/BillboardRenderer.
+    (target / 'Broadleaf_NoBillboard.spm').write_bytes(strip_billboard(broadleaf))
+    (target / 'Broadleaf_NoBillboard.spm.meta').write_text(meta_v7(
+        '71a1b2c3d4e5f60718293a4b5c6d7e05', has_billboard=0,
+    ))
+
+    # Beech beside bark + detail textures -> verifies Branches_0._DetailTex=Detail_Lichen vs Branches_1._DetailTex=Bark.
+    detail_dir = target / 'EU_Beech_Detail'
+    detail_dir.mkdir(parents=True, exist_ok=True)
+    (detail_dir / 'Beech_WithDetail.spm').write_bytes(beech)
+    (detail_dir / 'Beech_WithDetail.spm.meta').write_text(meta_v7('71a1b2c3d4e5f60718293a4b5c6d7e06'))
+    shutil.copyfile(source / 'BroadleafBark.tga', detail_dir / 'EuropeanBeechBark.tga')
+    (detail_dir / 'EuropeanBeechBark.tga.meta').write_text(variant_meta(
+        (source / 'BroadleafBark.tga.meta').read_text(), '71a1b2c3d4e5f60718293a4b5c6d7e07', {}, False,
+    ))
+    shutil.copyfile(source / 'Broadleaf_Desktop_Atlas.tga', detail_dir / 'Detail_Lichen.tga')
+    (detail_dir / 'Detail_Lichen.tga.meta').write_text(variant_meta(
+        (source / 'Broadleaf_Desktop_Atlas.tga.meta').read_text(), '71a1b2c3d4e5f60718293a4b5c6d7e08', {}, False,
+    ))
+
+    print(f'staged {sum(1 for p in target.rglob("*") if p.is_file())} sample files and variants from {source}')
+
+
+def meta_texture_v13(guid, alpha_is_transparency=0, mip_maps_preserve_coverage=0):
+    return (
+        'fileFormatVersion: 2\n'
+        f'guid: {guid}\n'
+        'TextureImporter:\n'
+        '  internalIDToNameTable: []\n'
+        '  externalObjects: {}\n'
+        '  serializedVersion: 13\n'
+        '  mipmaps:\n'
+        '    mipMapMode: 0\n'
+        '    enableMipMap: 1\n'
+        '    sRGBTexture: 1\n'
+        '    linearTexture: 0\n'
+        '    fadeOut: 0\n'
+        '    borderMipMap: 0\n'
+        f'    mipMapsPreserveCoverage: {mip_maps_preserve_coverage}\n'
+        '    alphaTestReferenceValue: 0.5\n'
+        '    mipMapFadeDistanceStart: 1\n'
+        '    mipMapFadeDistanceEnd: 3\n'
+        '  bumpmap:\n'
+        '    convertToNormalMap: 0\n'
+        '    externalNormalMap: 0\n'
+        '    heightScale: 0.25\n'
+        '    normalMapFilter: 0\n'
+        '    flipGreenChannel: 0\n'
+        '  isReadable: 0\n'
+        '  streamingMipmaps: 0\n'
+        '  streamingMipmapsPriority: 0\n'
+        '  vTOnly: 0\n'
+        '  ignoreMipmapLimit: 0\n'
+        '  grayScaleToAlpha: 0\n'
+        '  generateCubemap: 6\n'
+        '  cubemapConvolution: 0\n'
+        '  seamlessCubemap: 0\n'
+        '  textureFormat: -1\n'
+        '  maxTextureSize: 2048\n'
+        '  textureSettings:\n'
+        '    serializedVersion: 2\n'
+        '    filterMode: 1\n'
+        '    aniso: 1\n'
+        '    mipBias: 0\n'
+        '    wrapU: 0\n'
+        '    wrapV: 0\n'
+        '    wrapW: 0\n'
+        '  nPOTScale: 1\n'
+        '  lightmap: 0\n'
+        '  compressionQuality: 50\n'
+        '  spriteMode: 0\n'
+        '  spriteExtrude: 1\n'
+        '  spriteMeshType: 1\n'
+        '  alignment: 0\n'
+        '  spritePivot: {x: 0.5, y: 0.5}\n'
+        '  spritePixelsToUnits: 100\n'
+        '  spriteBorder: {x: 0, y: 0, z: 0, w: 0}\n'
+        '  spriteGenerateFallbackPhysicsShape: 1\n'
+        '  alphaUsage: 1\n'
+        f'  alphaIsTransparency: {alpha_is_transparency}\n'
+        '  spriteTessellationDetail: -1\n'
+        '  textureType: 0\n'
+        '  textureShape: 1\n'
+        '  singleChannelComponent: 0\n'
+        '  flipbookRows: 1\n'
+        '  flipbookColumns: 1\n'
+        '  maxTextureSizeSet: 0\n'
+        '  compressionQualitySet: 0\n'
+        '  textureFormatSet: 0\n'
+        '  ignorePngGamma: 0\n'
+        '  applyGammaDecoding: 1\n'
+        '  swizzle: 50462976\n'
+        '  cookieLightType: 1\n'
+        '  platformSettings:\n'
+        '  - serializedVersion: 4\n'
+        '    buildTarget: DefaultTexturePlatform\n'
+        '    maxTextureSize: 2048\n'
+        '    resizeAlgorithm: 0\n'
+        '    textureFormat: -1\n'
+        '    textureCompression: 1\n'
+        '    compressionQuality: 50\n'
+        '    crunchedCompression: 0\n'
+        '    allowsAlphaSplitting: 0\n'
+        '    overridden: 0\n'
+        '    ignorePlatformSupport: 0\n'
+        '    androidETC2FallbackOverride: 0\n'
+        '    forceMaximumCompressionQuality_BC6H_BC7: 1\n'
+        '  - serializedVersion: 4\n'
+        '    buildTarget: Standalone\n'
+        '    maxTextureSize: 2048\n'
+        '    resizeAlgorithm: 0\n'
+        '    textureFormat: -1\n'
+        '    textureCompression: 1\n'
+        '    compressionQuality: 50\n'
+        '    crunchedCompression: 0\n'
+        '    allowsAlphaSplitting: 0\n'
+        '    overridden: 0\n'
+        '    ignorePlatformSupport: 0\n'
+        '    androidETC2FallbackOverride: 0\n'
+        '    forceMaximumCompressionQuality_BC6H_BC7: 1\n'
+        '  spriteSheet:\n'
+        '    serializedVersion: 2\n'
+        '    sprites: []\n'
+        '    outline: []\n'
+        '    customData: \n'
+        '    physicsShape: []\n'
+        '    bones: []\n'
+        '    spriteID: \n'
+        '    internalID: 0\n'
+        '    vertices: []\n'
+        '    indices: \n'
+        '    edges: []\n'
+        '    weights: []\n'
+        '    secondaryTextures: []\n'
+        '    spriteCustomMetadata:\n'
+        '      entries: []\n'
+        '    nameFileIdTable: {}\n'
+        '  mipmapLimitGroupName: \n'
+        '  pSDRemoveMatte: 0\n'
+        '  userData: \n'
+        '  assetBundleName: \n'
+        '  assetBundleVariant: \n'
+    )
+
+
+def stage_fresh(project):
+    """The v7 samples without any .meta or material file, plus fresh wind/billboard/alpha variants."""
+    source = samples()
+    target = project / 'Assets' / 'Trees' / SAMPLE_SET
+    for f in sorted(source.rglob('*')):
+        rel = f.relative_to(source)
+        if not f.is_file() or f.suffix in ('.meta', '.mat') or any(p == 'Materials' or p.endswith(' Materials') for p in rel.parts[:-1]):
+            continue
+        (target / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, target / rel)
+
+    broadleaf = (source / 'Broadleaf_Desktop_OptionsOn.spm').read_bytes()
+    # Fresh wind quality variants (no .meta -> generated from SRT 07.0.0).
+    (target / 'Broadleaf_WindNone.spm').write_bytes(set_wind_options(broadleaf, []))
+    (target / 'Broadleaf_WindPalm.spm').write_bytes(set_wind_options(broadleaf, [0, 4]))
+    (target / 'Broadleaf_NoBillboard.spm').write_bytes(strip_billboard(broadleaf))
+
+    # AlphaCheck: tree with existing .meta beside 24-bit Bark (stays alphaIsTransparency=0)
+    # and 32-bit Atlas with alphaIsTransparency=0 (reimports to 1 + mipMapsPreserveCoverage=1).
+    alpha_dir = target / 'AlphaCheck'
+    alpha_dir.mkdir(parents=True, exist_ok=True)
+    (alpha_dir / 'Broadleaf_Alpha.spm').write_bytes(broadleaf)
+    (alpha_dir / 'Broadleaf_Alpha.spm.meta').write_text(meta_v7('72a1b2c3d4e5f60718293a4b5c6d7e01'))
+    shutil.copyfile(source / 'BroadleafBark.tga', alpha_dir / 'BroadleafBark.tga')
+    (alpha_dir / 'BroadleafBark.tga.meta').write_text(variant_meta(
+        (source / 'BroadleafBark.tga.meta').read_text(), '72a1b2c3d4e5f60718293a4b5c6d7e02', {}, False,
+    ))
+    shutil.copyfile(source / 'Broadleaf_Desktop_Atlas.tga', alpha_dir / 'Broadleaf_Desktop_Atlas.tga')
+    (alpha_dir / 'Broadleaf_Desktop_Atlas.tga.meta').write_text(
+        meta_texture_v13('72a1b2c3d4e5f60718293a4b5c6d7e03', alpha_is_transparency=0, mip_maps_preserve_coverage=0)
+    )
+
+    (project / PROFILE_MARKER).write_text('fresh\n')
+    print(f'staged {sum(1 for p in target.rglob("*") if p.is_file())} files of the fresh profile from {source}')
+
+
+PROFILES = {None: None, 'fresh': stage_fresh}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('mode', choices=('record', 'publish', 'gate'))
+    parser.add_argument('labels', nargs='*')
+    parser.add_argument('--label', default=None)
+    parser.add_argument('--profile', choices=[p for p in PROFILES if p], default=None,
+                        help='fresh: the samples without .meta files (what a first import writes)')
+    parser.add_argument('--if-staged', action='store_true',
+                        help='gate only where the samples are staged; elsewhere print SKIPPED and succeed')
+    args = parser.parse_args()
+    label = args.label or time.strftime('check-%Y%m%d-%H%M%S-') + str(os.getpid())
+    configure = PROFILES[args.profile] or stage
+    if args.mode == 'record':
+        samples()
+        return value_probe.record(PROBE, 'ProbeRunner.Record', VARIABLE, label, True, macos_batch=True, configure=configure)
+    if args.mode == 'publish':
+        return value_probe.publish(PROBE, args.labels, profile=args.profile)
+    try:
+        samples()
+    except SystemExit as absent:
+        if not args.if_staged:
+            raise
+        print(f'speedtree7: SKIPPED, nothing compared: {absent}')
+        return 0
+    return value_probe.gate(
+        PROBE, VARIABLE, label, 0, ['--frames', '10', '--size', '64x64'],
+        configure=configure, profile=args.profile,
+        residuals_file=f'residuals-{args.profile}.json' if args.profile else 'residuals.json',
+    )
+
+
+if __name__ == '__main__':
+    sys.exit(main())
