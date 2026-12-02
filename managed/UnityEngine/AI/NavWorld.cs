@@ -860,6 +860,14 @@ namespace Unbound.Runtime
             return s_SceneAssets.TryGetValue(scene.Handle.Value, out var data) ? data : null;
         }
 
+        /// <summary>Removes only the scene's live <see cref="NavWorld"/> instance without altering
+        /// its serialized <c>m_NavMeshData</c> reference.</summary>
+        internal static void ClearLiveWorld(SceneData scene)
+        {
+            if (scene == null) return;
+            if (s_ByScene.Remove(scene.Handle.Value, out int id)) NavWorld.RemoveData(id);
+        }
+
         /// <summary>Updates the scene's serialized <c>m_NavMeshData</c> reference without modifying
         /// the live <see cref="NavWorld"/> (measured: tests/projects/navmesheditor
         /// <c>navb.sceneData.sample</c>, <c>navb.multi.two</c>).</summary>

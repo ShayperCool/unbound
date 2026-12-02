@@ -247,7 +247,9 @@ public static class NavMeshEditorRunner
 
         string multiSingle = TryEval(() => { UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes(new[] { "Assets/Scenes/Second.unity" }); return "ok"; });
         bool multiHasData = (sceneDataProp?.GetValue(null) as UnityEngine.Object) != null;
-        Emit("navb.multi.single", $"res={multiSingle}|active={EditorSceneManager.GetActiveScene().path}|scenes={EditorSceneManager.sceneCount}|hasData={multiHasData}");
+        bool multiSampleHit = NavMesh.SamplePosition(new Vector3(17f, 0f, 2f), out _, 5f, NavMesh.AllAreas);
+        bool multiSampleMiss = NavMesh.SamplePosition(new Vector3(100f, 0f, 100f), out _, 2f, NavMesh.AllAreas);
+        Emit("navb.multi.single", $"res={multiSingle}|active={EditorSceneManager.GetActiveScene().path}|scenes={EditorSceneManager.sceneCount}|hasData={multiHasData}|hit={multiSampleHit}|miss={multiSampleMiss}");
 
         // Two-scene multi-scene bake control: reopens each scene single, leaving paths[^1] active with sceneCount == 1
         EditorSceneManager.OpenScene("Assets/Scenes/Baked.unity", OpenSceneMode.Single);
