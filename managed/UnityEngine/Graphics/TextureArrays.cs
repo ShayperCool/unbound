@@ -1083,7 +1083,7 @@ namespace UnityEngine
     public sealed partial class Texture3D : Texture
     {
         TextureFormat m_Format;
-        bool m_Linear = true;
+        internal bool m_Linear = true;
         bool m_Readable = true;
         LayeredPixels m_Pixels;
         int m_Depth;

@@ -12,6 +12,8 @@
 {"k":"isu.grid.fracNegPad","v":"9:(1,9.5,5.5,5.5);(5,9.5,5.5,5.5);(9,9.5,5.5,5.5);(1,5.5,5.5,5.5);(5,5.5,5.5,5.5);(9,5.5,5.5,5.5);(1,1.5,5.5,5.5);(5,1.5,5.5,5.5);(9,1.5,5.5,5.5)"}
 {"k":"isu.grid.largerThanTex","v":"0:"}
 {"k":"isu.grid.fracKeepFalse","v":"2:(1,4.6,5.6,4.4);(7,4.6,5.6,4.4)"}
+{"k":"isu.grid.fracBoundY","v":"1:(1,4.6,5.6,4.4)"}
+{"k":"isu.grid.fracBoundX","v":"0:"}
 {"k":"isu.grid.emptyFalse","v":"0:"}
 {"k":"isu.grid.emptyTrue","v":"4:(0,8,8,8);(8,8,8,8);(0,0,8,8);(8,0,8,8)"}
 {"k":"isu.auto.empty","v":"0:"}
@@ -28,6 +30,7 @@
 {"k":"isu.auto.unionDown","v":"3:(0,2,4,4);(14,2,4,14);(22,11,4,4)"}
 {"k":"isu.auto.alpha1","v":"1:(2,2,6,6)"}
 {"k":"isu.auto.distMetric","v":"2:(0,0,23,4);(25,0,4,4)"}
+{"k":"isu.auto.twoSmall","v":"2:(0,0,4,4);(10,0,14,4)"}
 {"k":"isu.auto.sameXTie","v":"3:(2,8,4,4);(10,2,4,12);(2,2,4,4)"}
 {"k":"isu.auto.extrudeClamp","v":"1:(0,0,9,9)"}
 {"k":"isu.grid.unreadableRuntime","v":"1:(0,0,8,8)"}
@@ -78,7 +81,10 @@
 {"k":"tu.linearSampled.tArrSrgb","v":"False"}
 {"k":"tu.linearSampled.tArrLin","v":"True"}
 {"k":"tu.linearSampled.t3d","v":"True"}
+{"k":"tu.linearSampled.t3dSrgb","v":"False"}
 {"k":"tu.linearSampled.cube","v":"True"}
+{"k":"tu.linearSampled.cubeArrSrgb","v":"False"}
+{"k":"tu.linearSampled.cubeArrLin","v":"True"}
 {"k":"tu.linearSampled.rtSrgb","v":"True"}
 {"k":"tu.linearSampled.rtLin","v":"True"}
 {"k":"tu.texelSize.null","v":"EX:ArgumentNullException"}
@@ -127,6 +133,8 @@
 {"k":"savedRT.vpRestored","v":"(5,7,30,20)"}
 {"k":"savedRT.scissorRestored","v":"(2,4,14,12)"}
 {"k":"savedRT.modelviewRestored","v":"True"}
+{"k":"scissor.afterZeroWhileEnabled","v":"(2,4,14,12)"}
+{"k":"scissor.afterReSetPostZero","v":"(2,4,14,12)"}
 {"k":"egu.blit2srgb.nonNull","v":"True"}
 {"k":"egu.blit2srgb.shader","v":"Hidden/GUITextureBlit2SRGB"}
 {"k":"egu.blit2srgb.manualFloat","v":"0"}

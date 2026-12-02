@@ -99,9 +99,7 @@ namespace UnityEditor
             set
             {
                 if (!Compat.EditorSpriteUtilsMeasured) { Stubs.NotImplemented("UnityEditor.ShaderUtil.rawScissorRect"); return; }
-                if (value.width <= 0f || value.height <= 0f)
-                    GfxStream.Scissor(null);
-                else if (GfxStream.Current.Scissor.HasValue)
+                if (GfxStream.Current.Scissor.HasValue && value.width > 0f && value.height > 0f)
                     GfxStream.Scissor(value);
             }
         }

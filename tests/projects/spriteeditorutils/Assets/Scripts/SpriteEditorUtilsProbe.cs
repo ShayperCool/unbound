@@ -200,13 +200,25 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         Row("isu.grid.fracNegPad", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(gridTex, new Vector2(1, 1), new Vector2(5.5f, 5.5f), new Vector2(-0.5f, -0.5f), true)));
         Row("isu.grid.largerThanTex", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(gridTex, Vector2.zero, new Vector2(32, 32), Vector2.zero, true)));
 
-        // Fractional keepEmptyRects=false boundary check
+        // Fractional keepEmptyRects=false boundary checks
         var fracKeepTex = MakeClear(16, 16);
         fracKeepTex.SetPixel(4, 5, new Color32(255, 255, 255, 255));
         fracKeepTex.SetPixel(9, 6, new Color32(255, 255, 255, 255));
         fracKeepTex.Apply(false, false);
         Row("isu.grid.fracKeepFalse", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(fracKeepTex, new Vector2(1.7f, 2.3f), new Vector2(5.6f, 4.4f), new Vector2(1.5f, 1.5f), false)));
         DestroyImmediate(fracKeepTex);
+
+        var fracBoundYTex = MakeClear(16, 16);
+        fracBoundYTex.SetPixel(4, 4, new Color32(255, 255, 255, 255));
+        fracBoundYTex.Apply(false, false);
+        Row("isu.grid.fracBoundY", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(fracBoundYTex, new Vector2(1.7f, 2.3f), new Vector2(5.6f, 4.4f), new Vector2(1.5f, 1.5f), false)));
+        DestroyImmediate(fracBoundYTex);
+
+        var fracBoundXTex = MakeClear(16, 16);
+        fracBoundXTex.SetPixel(6, 5, new Color32(255, 255, 255, 255));
+        fracBoundXTex.Apply(false, false);
+        Row("isu.grid.fracBoundX", Rects(InternalSpriteUtility.GenerateGridSpriteRectangles(fracBoundXTex, new Vector2(1.7f, 2.3f), new Vector2(5.6f, 4.4f), new Vector2(1.5f, 1.5f), false)));
+        DestroyImmediate(fracBoundXTex);
 
         // Completely transparent texture
         var emptyTex = MakeClear(16, 16);
@@ -297,6 +309,16 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         distTex.Apply(false, false);
         Row("isu.auto.distMetric", Rects(InternalSpriteUtility.GenerateAutomaticSpriteRectangles(distTex, 4, 0)));
         DestroyImmediate(distTex);
+
+        // Two small islands distinguishing reverse/forward/non-mutating absorption order
+        var twoSmallTex = MakeClear(24, 8);
+        FillRect(twoSmallTex, 0, 0, 4, 4, new Color32(255, 0, 0, 255));
+        FillRect(twoSmallTex, 20, 0, 4, 4, new Color32(0, 255, 0, 255));
+        FillRect(twoSmallTex, 10, 0, 2, 2, new Color32(255, 255, 255, 255));
+        FillRect(twoSmallTex, 15, 2, 2, 2, new Color32(255, 255, 0, 255));
+        twoSmallTex.Apply(false, false);
+        Row("isu.auto.twoSmall", Rects(InternalSpriteUtility.GenerateAutomaticSpriteRectangles(twoSmallTex, 4, 0)));
+        DestroyImmediate(twoSmallTex);
 
         // Same-x vertical stacking in one row-band (tests yMax tie-breaker)
         var tieTex = MakeClear(24, 24);
@@ -406,8 +428,11 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         rtMip.Create();
         var cube = new Cubemap(8, TextureFormat.RGBA32, true);
         var t3d = new Texture3D(4, 4, 4, TextureFormat.RGBA32, false);
+        var t3dSrgb = new Texture3D(4, 4, 4, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_SRGB, UnityEngine.Experimental.Rendering.TextureCreationFlags.None);
         var tArr = new Texture2DArray(8, 8, 3, TextureFormat.RGBA32, true);
         var tArrLin = new Texture2DArray(8, 8, 3, TextureFormat.RGBA32, false, true);
+        var cubeArrSrgb = new CubemapArray(4, 2, TextureFormat.RGBA32, false, false);
+        var cubeArrLin = new CubemapArray(4, 2, TextureFormat.RGBA32, false, true);
         var rtLin = new RenderTexture(16, 16, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
         rtLin.Create();
         var rtSrgb = new RenderTexture(16, 16, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
@@ -446,7 +471,10 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         Row("tu.linearSampled.tArrSrgb", M("GetLinearSampled").Invoke(null, new object[] { tArr }));
         Row("tu.linearSampled.tArrLin", M("GetLinearSampled").Invoke(null, new object[] { tArrLin }));
         Row("tu.linearSampled.t3d", M("GetLinearSampled").Invoke(null, new object[] { t3d }));
+        Row("tu.linearSampled.t3dSrgb", M("GetLinearSampled").Invoke(null, new object[] { t3dSrgb }));
         Row("tu.linearSampled.cube", M("GetLinearSampled").Invoke(null, new object[] { cube }));
+        Row("tu.linearSampled.cubeArrSrgb", M("GetLinearSampled").Invoke(null, new object[] { cubeArrSrgb }));
+        Row("tu.linearSampled.cubeArrLin", M("GetLinearSampled").Invoke(null, new object[] { cubeArrLin }));
         Row("tu.linearSampled.rtSrgb", M("GetLinearSampled").Invoke(null, new object[] { rtSrgb }));
         Row("tu.linearSampled.rtLin", M("GetLinearSampled").Invoke(null, new object[] { rtLin }));
 
@@ -478,8 +506,11 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
         DestroyImmediate(rtMip);
         DestroyImmediate(cube);
         DestroyImmediate(t3d);
+        DestroyImmediate(t3dSrgb);
         DestroyImmediate(tArr);
         DestroyImmediate(tArrLin);
+        DestroyImmediate(cubeArrSrgb);
+        DestroyImmediate(cubeArrLin);
         rtLin.Release();
         DestroyImmediate(rtLin);
         rtSrgb.Release();
@@ -533,6 +564,10 @@ public class SpriteEditorUtilsProbe : MonoBehaviour
             Row("savedRT.vpRestored", R4((Rect)rawVpProp.GetValue(null)));
             Row("savedRT.scissorRestored", R4((Rect)rawScissorProp.GetValue(null)));
             Row("savedRT.modelviewRestored", GL.modelview == Matrix4x4.identity);
+            rawScissorProp.SetValue(null, new Rect(0, 0, 0, 0));
+            Row("scissor.afterZeroWhileEnabled", R4((Rect)rawScissorProp.GetValue(null)));
+            rawScissorProp.SetValue(null, new Rect(2, 4, 14, 12));
+            Row("scissor.afterReSetPostZero", R4((Rect)rawScissorProp.GetValue(null)));
             cb.Clear();
             cb.DisableScissorRect();
             Graphics.ExecuteCommandBuffer(cb);

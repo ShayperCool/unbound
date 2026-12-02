@@ -140,7 +140,12 @@ namespace Unbound.Runtime
             internal uint Flags;
         }
 
-        static State s_State = new State { View = Matrix4x4.identity, Projection = Matrix4x4.identity };
+        static State s_State = new State
+        {
+            Viewport = new Rect(0, 0, float.MaxValue, float.MaxValue),
+            View = Matrix4x4.identity,
+            Projection = Matrix4x4.identity,
+        };
         internal static State Current => s_State;
 
         internal static void Restore(in State state)
@@ -589,7 +594,10 @@ namespace Unbound.Runtime
                 return vp;
             var active = RenderTexture.ActiveTarget;
             if (active != null)
-                return new Rect(0, 0, active.width, active.height);
+            {
+                int mip = Math.Max(0, s_State.Mip);
+                return new Rect(0, 0, Math.Max(1, active.width >> mip), Math.Max(1, active.height >> mip));
+            }
             return new Rect(0, 0, Screen.width, Screen.height);
         }
 
