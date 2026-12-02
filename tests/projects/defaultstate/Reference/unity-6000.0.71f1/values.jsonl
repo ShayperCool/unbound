@@ -18322,4 +18322,10 @@
 {"key":"UnityEditor.TileEditor/Property/UnityEditor.Editor/targets","status":"value","value":"null"}
 {"key":"UnityEditor.TileEditor/Property/UnityEngine.Object/hideFlags","status":"value","value":"enum:0"}
 {"key":"UnityEditor.TileEditor/Property/UnityEngine.Object/name","status":"value","value":"string:"}
+{"key":"UnityEditor.UnwrapParam/@factory","status":"value","value":"struct"}
+{"key":"UnityEditor.UnwrapParam/Field/UnityEditor.UnwrapParam/angleError","status":"value","value":"0"}
+{"key":"UnityEditor.UnwrapParam/Field/UnityEditor.UnwrapParam/areaError","status":"value","value":"0"}
+{"key":"UnityEditor.UnwrapParam/Field/UnityEditor.UnwrapParam/hardAngle","status":"value","value":"0"}
+{"key":"UnityEditor.UnwrapParam/Field/UnityEditor.UnwrapParam/packMargin","status":"value","value":"0"}
+{"key":"UnityEditor.Unwrapping/@factory","status":"excluded","value":"static"}
 {"key":"complete","status":"value","value":"1"}
