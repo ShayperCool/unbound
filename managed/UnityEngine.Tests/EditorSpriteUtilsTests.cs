@@ -134,11 +134,33 @@ namespace UnityEngine.Tests
                 Assert.Equal(new Rect(5, 9.5f, 5.5f, 5.5f), fracNeg[1]);
                 Assert.Equal(new Rect(9, 1.5f, 5.5f, 5.5f), fracNeg[8]);
 
+                // Fractional keepEmptyRects=false boundary pixels: (int) truncation on y0=4.6 and x1=6.6
+                var fracBoundY = MakeClear(16, 16);
+                var fracBoundX = MakeClear(16, 16);
+                try
+                {
+                    fracBoundY.SetPixel(4, 4, new Color32(255, 255, 255, 255));
+                    fracBoundY.Apply(false, false);
+                    Assert.Equal(new[] { new Rect(1, 4.6f, 5.6f, 4.4f) },
+                        InternalSpriteUtility.GenerateGridSpriteRectangles(fracBoundY, new Vector2(1.7f, 2.3f), new Vector2(5.6f, 4.4f), new Vector2(1.5f, 1.5f), false));
+
+                    fracBoundX.SetPixel(6, 5, new Color32(255, 255, 255, 255));
+                    fracBoundX.Apply(false, false);
+                    Assert.Empty(
+                        InternalSpriteUtility.GenerateGridSpriteRectangles(fracBoundX, new Vector2(1.7f, 2.3f), new Vector2(5.6f, 4.4f), new Vector2(1.5f, 1.5f), false));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(fracBoundY);
+                    Object.DestroyImmediate(fracBoundX);
+                }
+
                 // Arch scanned after two earlier inner islands removes BOTH inner islands
                 var archTex = MakeClear(24, 16);
                 var touchTex = MakeClear(24, 24);
                 var unionDownTex = MakeClear(28, 20);
                 var distTex = MakeClear(32, 8);
+                var twoSmallTex = MakeClear(24, 8);
                 try
                 {
                     FillRect(archTex, 4, 2, 4, 4, new Color32(255, 0, 0, 255));
@@ -173,6 +195,15 @@ namespace UnityEngine.Tests
                     distTex.Apply(false, false);
                     Assert.Equal(new[] { new Rect(0, 0, 23, 4), new Rect(25, 0, 4, 4) },
                         InternalSpriteUtility.GenerateAutomaticSpriteRectangles(distTex, 4, 0));
+
+                    // Two small islands: reverse in-place mutating absorption order matches Editor
+                    FillRect(twoSmallTex, 0, 0, 4, 4, new Color32(255, 0, 0, 255));
+                    FillRect(twoSmallTex, 20, 0, 4, 4, new Color32(0, 255, 0, 255));
+                    FillRect(twoSmallTex, 10, 0, 2, 2, new Color32(255, 255, 255, 255));
+                    FillRect(twoSmallTex, 15, 2, 2, 2, new Color32(255, 255, 0, 255));
+                    twoSmallTex.Apply(false, false);
+                    Assert.Equal(new[] { new Rect(0, 0, 4, 4), new Rect(10, 0, 14, 4) },
+                        InternalSpriteUtility.GenerateAutomaticSpriteRectangles(twoSmallTex, 4, 0));
                 }
                 finally
                 {
@@ -180,6 +211,7 @@ namespace UnityEngine.Tests
                     Object.DestroyImmediate(touchTex);
                     Object.DestroyImmediate(unionDownTex);
                     Object.DestroyImmediate(distTex);
+                    Object.DestroyImmediate(twoSmallTex);
                 }
             }
             finally
@@ -236,8 +268,11 @@ namespace UnityEngine.Tests
             var rt = new RenderTexture(32, 16, 0);
             var cube = new Cubemap(8, TextureFormat.RGBA32, true);
             var t3d = new Texture3D(4, 4, 4, TextureFormat.RGBA32, false);
+            var t3dSrgb = new Texture3D(4, 4, 4, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_SRGB, UnityEngine.Experimental.Rendering.TextureCreationFlags.None);
             var tArr = new Texture2DArray(8, 8, 3, TextureFormat.RGBA32, true);
             var tArrLin = new Texture2DArray(8, 8, 3, TextureFormat.RGBA32, false, true);
+            var cubeArrSrgb = new CubemapArray(4, 2, TextureFormat.RGBA32, false, false);
+            var cubeArrLin = new CubemapArray(4, 2, TextureFormat.RGBA32, false, true);
             try
             {
                 Assert.Throws<ArgumentNullException>(() => TextureUtil.GetMipmapCount(null));
@@ -263,7 +298,10 @@ namespace UnityEngine.Tests
                 Assert.False(TextureUtil.GetLinearSampled(tArr));
                 Assert.True(TextureUtil.GetLinearSampled(tArrLin));
                 Assert.True(TextureUtil.GetLinearSampled(t3d));
+                Assert.False(TextureUtil.GetLinearSampled(t3dSrgb));
                 Assert.True(TextureUtil.GetLinearSampled(cube));
+                Assert.False(TextureUtil.GetLinearSampled(cubeArrSrgb));
+                Assert.True(TextureUtil.GetLinearSampled(cubeArrLin));
                 Assert.True(TextureUtil.GetLinearSampled(rt));
                 Assert.Equal(new Vector4(1f / 16f, 1f / 32f, 16f, 32f), TextureUtil.GetTexelSizeVector(tPotNoMip));
 
@@ -290,8 +328,11 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(rt);
                 Object.DestroyImmediate(cube);
                 Object.DestroyImmediate(t3d);
+                Object.DestroyImmediate(t3dSrgb);
                 Object.DestroyImmediate(tArr);
                 Object.DestroyImmediate(tArrLin);
+                Object.DestroyImmediate(cubeArrSrgb);
+                Object.DestroyImmediate(cubeArrLin);
             }
         }
 
@@ -342,6 +383,14 @@ namespace UnityEngine.Tests
                 Assert.Equal(new Rect(5, 7, 30, 20), ShaderUtil.rawViewportRect);
                 Assert.Equal(new Rect(2, 4, 14, 12), ShaderUtil.rawScissorRect);
                 Assert.Equal(Matrix4x4.identity, GL.modelview);
+
+                // Setting zero scissor rect while enabled leaves active scissor unchanged (matches Editor)
+                ShaderUtil.rawScissorRect = new Rect(0, 0, 0, 0);
+                Assert.Equal(new Rect(2, 4, 14, 12), ShaderUtil.rawScissorRect);
+
+                // Mip-level target binding reflects mip dimensions in rawViewportRect
+                Graphics.SetRenderTarget(rtA, 1);
+                Assert.Equal(new Rect(0, 0, 64, 64), ShaderUtil.rawViewportRect);
             }
             finally
             {
