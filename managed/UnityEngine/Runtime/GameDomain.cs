@@ -183,17 +183,24 @@ namespace Unbound.Runtime
         /// applies them whenever the game domain loads or reloads.</summary>
         internal static void SetExecutionOrders(IReadOnlyDictionary<string, int> orders)
         {
-            s_ExecutionOrders = orders == null ? null : new Dictionary<string, int>(orders, StringComparer.OrdinalIgnoreCase);
+            if (orders == null) s_ExecutionOrders = null;
+            else
+            {
+                s_ExecutionOrders = new Dictionary<string, int>(orders.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var (guid, order) in orders)
+                    s_ExecutionOrders[guid] = unchecked((short)order);
+            }
             ApplyExecutionOrders();
         }
 
         internal static void SetExecutionOrder(string guid, int order)
         {
             if (string.IsNullOrEmpty(guid)) return;
+            int stored = unchecked((short)order);
             s_ExecutionOrders ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            s_ExecutionOrders[guid] = order;
+            s_ExecutionOrders[guid] = stored;
             var type = ResolveScript(guid, 11500000);
-            if (type != null) ScriptMessages.SetExecutionOrder(type, order);
+            if (type != null) ScriptMessages.SetExecutionOrder(type, stored);
         }
 
         internal static bool TryGetExecutionOrder(string guid, out int order)
