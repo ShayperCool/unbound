@@ -245,6 +245,12 @@ namespace UnityEngine.Rendering
                 Debug.LogWarning("CommandBuffer.SetShadowSamplingMode should be used on a depth-only texture.", rt);
                 return;
             }
+            if (!c.KeepShadowSamplingMode && c.ModifiedShadowMap != null && c.ModifiedShadowMap != rt)
+            {
+                Unbound.Runtime.Stubs.Ignored(
+                    "CommandBuffer.SetShadowSamplingMode (multiple shadow maps)",
+                    "changing more than one shadow map in a single CommandBuffer is unmeasured; only the last modified shadow map is restored");
+            }
             c.ModifiedShadowMap = rt;
             c.SavedShadowFilterMode = rt.filterMode;
             rt.ApplyShadowSamplingState(mode, mode == ShadowSamplingMode.RawDepth ? FilterMode.Point : (FilterMode?)null);

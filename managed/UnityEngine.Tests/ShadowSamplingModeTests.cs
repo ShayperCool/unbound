@@ -220,6 +220,7 @@ namespace UnityEngine.Tests
                 overwrite.ExecuteIn(new CommandBuffer.Context());
                 overwrite.Release();
                 Assert.True(CommandBuffer.NamedTemporaries.TryGetValue(id1, out var third));
+                Assert.Same(freshCompare, third);
                 Assert.Equal(ShadowSamplingMode.CompareDepths, third.descriptor.shadowSamplingMode);
                 Assert.Equal(FilterMode.Point, third.filterMode);
                 CommandBuffer.ReleaseNamedTemporaries();
@@ -309,6 +310,82 @@ namespace UnityEngine.Tests
             Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.RenderTexture.SetShadowSamplingMode"));
             Assert.Equal(ShadowSamplingMode.CompareDepths, shadow.descriptor.shadowSamplingMode);
             Assert.Equal(FilterMode.Bilinear, shadow.filterMode);
+        }
+
+        [Fact]
+        public void MultipleShadowMapsInNonSrpBufferWarnLoudlyAndMetalRemainsGated()
+        {
+            var shadowA = MakeDepthRt(ShadowSamplingMode.CompareDepths);
+            var shadowB = MakeDepthRt(ShadowSamplingMode.CompareDepths);
+
+            var logger = Debug.unityLogger;
+            var prevHandler = logger.logHandler;
+            var capture = new LogCapture();
+            logger.logHandler = capture;
+            try
+            {
+                if (RenderTexture.ShadowSamplingMeasured)
+                {
+                    // Non-SRP buffer modifying two distinct shadow maps reports a loud Stubs.Ignored notice.
+                    Stubs.Forget("CommandBuffer.SetShadowSamplingMode (multiple shadow maps)");
+                    var nonSrp = new CommandBuffer();
+                    nonSrp.SetShadowSamplingMode(shadowA, ShadowSamplingMode.RawDepth);
+                    nonSrp.SetShadowSamplingMode(shadowB, ShadowSamplingMode.RawDepth);
+                    Graphics.ExecuteCommandBuffer(nonSrp);
+                    nonSrp.Release();
+
+                    Assert.Contains(capture.Entries, e => e.Message.Contains("CommandBuffer.SetShadowSamplingMode (multiple shadow maps)"));
+                    Assert.Equal(ShadowSamplingMode.CompareDepths, shadowB.descriptor.shadowSamplingMode);
+
+                    // Control: SRP buffer (KeepShadowSamplingMode = true) leaves both active with no notice.
+                    shadowA.SetShadowSamplingMode(ShadowSamplingMode.CompareDepths);
+                    shadowB.SetShadowSamplingMode(ShadowSamplingMode.CompareDepths);
+                    capture.Entries.Clear();
+                    Stubs.Forget("CommandBuffer.SetShadowSamplingMode (multiple shadow maps)");
+                    var srp = new CommandBuffer();
+                    srp.SetShadowSamplingMode(shadowA, ShadowSamplingMode.RawDepth);
+                    srp.SetShadowSamplingMode(shadowB, ShadowSamplingMode.RawDepth);
+                    srp.ExecuteIn(new CommandBuffer.Context { KeepShadowSamplingMode = true });
+                    srp.Release();
+
+                    Assert.DoesNotContain(capture.Entries, e => e.Message.Contains("multiple shadow maps"));
+                    Assert.Equal(ShadowSamplingMode.RawDepth, shadowA.descriptor.shadowSamplingMode);
+                    Assert.Equal(ShadowSamplingMode.RawDepth, shadowB.descriptor.shadowSamplingMode);
+                }
+
+                // Metal remains gated even on a measured Unity 6000.0 release.
+                var metalTarget = MakeDepthRt(ShadowSamplingMode.CompareDepths);
+                capture.Entries.Clear();
+                var previousProfile = GraphicsDeviceProfile.Current;
+                try
+                {
+                    GraphicsDeviceProfile.Select("Metal");
+                    Assert.False(RenderTexture.ShadowSamplingMeasured);
+                    Stubs.Forget("CommandBuffer.SetShadowSamplingMode");
+                    Stubs.Forget("UnityEngine.RenderTexture.SetShadowSamplingMode");
+                    GfxStream.Flush();
+
+                    var metalCmd = new CommandBuffer();
+                    metalCmd.SetShadowSamplingMode(metalTarget, ShadowSamplingMode.RawDepth);
+                    metalCmd.ExecuteIn(new CommandBuffer.Context());
+                    metalCmd.Release();
+                    metalTarget.SetShadowSamplingMode(ShadowSamplingMode.RawDepth);
+
+                    Assert.Equal(0, GfxStream.Recorded.Length);
+                    Assert.Equal(ShadowSamplingMode.CompareDepths, metalTarget.descriptor.shadowSamplingMode);
+                    Assert.Equal(FilterMode.Bilinear, metalTarget.filterMode);
+                    Assert.Contains(capture.Entries, e => e.Message.Contains("CommandBuffer.SetShadowSamplingMode") && e.Message.Contains("is not honoured yet"));
+                    Assert.Contains(capture.Entries, e => e.Message.Contains("UnityEngine.RenderTexture.SetShadowSamplingMode"));
+                }
+                finally
+                {
+                    GraphicsDeviceProfile.Select(previousProfile.Type.ToString());
+                }
+            }
+            finally
+            {
+                logger.logHandler = prevHandler;
+            }
         }
     }
 }
