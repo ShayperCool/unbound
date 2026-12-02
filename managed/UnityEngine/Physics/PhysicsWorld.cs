@@ -1333,7 +1333,6 @@ namespace Unbound.Runtime
         {
             if (s_World == 0 || deltaTime <= 0f) return;
             SyncCurrent();
-            UpdateArticulationMass();
             UpdateArticulationSettings();
             UpdateContactRequests();
             B3.ua3_world_set_gravity(s_World, Physics.s_Gravity);
