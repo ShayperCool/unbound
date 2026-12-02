@@ -1,5 +1,8 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using Unbound.Runtime;
+using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.AI;
 using UnityEngine.SceneManagement;
@@ -8,9 +11,234 @@ using Object = UnityEngine.Object;
 namespace UnityEditor.AI
 {
     /// <summary>The Editor's NavMesh helpers packages use to collect sources (NavMeshSurface does
-    /// when it bakes in an Editor stage): the sources of the stage scene's objects.</summary>
+    /// when it bakes in an Editor stage) and manage Navigation window/diagram UI helpers.</summary>
     public static partial class NavMeshEditorHelpers
     {
+        const string k_OpenAgentSettings = "NavMeshAgentInspector-OpenAgentSettings";
+
+        internal static readonly bool isPackageInstalled;
+
+        static NavMeshEditorHelpers()
+        {
+            var root = !string.IsNullOrEmpty(ProjectInfo.ProjectRootPath) ? ProjectInfo.ProjectRootPath : ProjectInfo.ProjectPath;
+            var packagePath = !string.IsNullOrEmpty(root)
+                ? Path.Combine(root, "Packages", "com.unity.ai.navigation", "package.json")
+                : Path.GetFullPath("Packages/com.unity.ai.navigation/package.json");
+            isPackageInstalled = File.Exists(packagePath);
+
+            EditorApplication.delayCall += () =>
+            {
+                if (SessionState.GetBool(k_OpenAgentSettings, false))
+                {
+                    SessionState.SetBool(k_OpenAgentSettings, false);
+                    OpenAgentSettings(-1);
+                }
+            };
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        public static void OpenAgentSettings(int agentTypeID)
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.OpenAgentSettings");
+                return;
+            }
+            if (!isPackageInstalled)
+            {
+                if (EditorUtility.DisplayDialog(
+                        L10n.Tr("AI Navigation Package Not Installed"),
+                        L10n.Tr("Agent types cannot be configured, because the AI Navigation package is not installed. Would you like to install it?"),
+                        L10n.Tr("Install"),
+                        L10n.Tr("Cancel")))
+                {
+                    PackageManager.Client.Add("com.unity.ai.navigation");
+                    SessionState.SetBool(k_OpenAgentSettings, true);
+                }
+                else
+                {
+                    Debug.LogWarning(L10n.Tr("Unable to open Agent settings because the Navigation window is not available. Please install the AI Navigation package to add that window."));
+                }
+            }
+
+            agentTypeSettingsClicked?.Invoke(agentTypeID);
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        public static void OpenAreaSettings()
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.OpenAreaSettings");
+                return;
+            }
+            if (!isPackageInstalled)
+                Debug.LogWarning(L10n.Tr("Unable to open Area settings because the Navigation window is not available. Please install the AI Navigation package to add that window."));
+
+            areaSettingsClicked?.Invoke();
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        internal static void DisplayInstallPackageButtonIfNeeded()
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.DisplayInstallPackageButtonIfNeeded");
+                return;
+            }
+            if (isPackageInstalled)
+                return;
+            if (GUILayout.Button(Content.InstallPackage))
+                PackageManager.Client.Add("com.unity.ai.navigation");
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        public static void DrawAgentDiagram(Rect rect, float agentRadius, float agentHeight, float agentClimb, float agentSlope)
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.DrawAgentDiagram");
+                return;
+            }
+            if (Event.current.type != EventType.Repaint)
+                return;
+
+            float cylinderRadius = agentRadius;
+            float cylinderHeight = agentHeight;
+            float stepHeight = agentClimb;
+            float squash = 0.35f;
+            float paddingTop = 20.0f;
+            float paddingBottom = 10.0f;
+
+            float viewSize = rect.height - (paddingTop + paddingBottom);
+            float scale = Mathf.Min(
+                viewSize / (cylinderHeight + cylinderRadius * 2.0f * squash),
+                viewSize / (cylinderRadius * 2.0f));
+
+            cylinderHeight *= scale;
+            cylinderRadius *= scale;
+            stepHeight *= scale;
+            stepHeight = Mathf.Min(stepHeight, viewSize - cylinderRadius * squash);
+
+            float baseX = rect.xMin + rect.width * 0.5f;
+            float baseY = rect.yMax - paddingBottom - cylinderRadius * squash;
+
+            const int kDivs = 20;
+            var cylinderOutline = new Vector3[kDivs * 2];
+            var topRim = new Vector3[kDivs];
+            var climbRim = new Vector3[kDivs];
+
+            for (int i = 0; i < kDivs; i++)
+            {
+                float angle = (float)i / (float)(kDivs - 1) * Mathf.PI;
+                float dx = Mathf.Cos(angle);
+                float dy = Mathf.Sin(angle);
+                cylinderOutline[i] = new Vector3(baseX + dx * cylinderRadius, baseY - cylinderHeight - dy * cylinderRadius * squash, 0f);
+                cylinderOutline[i + kDivs] = new Vector3(baseX - dx * cylinderRadius, baseY + dy * cylinderRadius * squash, 0f);
+                topRim[i] = new Vector3(baseX - dx * cylinderRadius, baseY - cylinderHeight + dy * cylinderRadius * squash, 0f);
+                climbRim[i] = new Vector3(baseX - dx * cylinderRadius, baseY - stepHeight + dy * cylinderRadius * squash, 0f);
+            }
+
+            Color oldColor = Handles.color;
+
+            float startX = rect.xMin;
+            float startY = baseY - stepHeight;
+            float stepX = baseX - viewSize * 0.75f;
+            float stepY = baseY;
+            float slopeStartX = baseX + viewSize * 0.75f;
+            float slopeStartY = baseY;
+            float length = Mathf.Min(rect.xMax - slopeStartX, viewSize);
+            float slopeEndX = slopeStartX + Mathf.Cos(agentSlope * Mathf.Deg2Rad) * length;
+            float slopeEndY = slopeStartY - Mathf.Sin(agentSlope * Mathf.Deg2Rad) * length;
+
+            var groundReference = new[]
+            {
+                new Vector3(startX, baseY, 0.0f),
+                new Vector3(slopeStartX + length, baseY, 0.0f),
+            };
+            var ground = new[]
+            {
+                new Vector3(startX, startY, 0.0f),
+                new Vector3(stepX, startY, 0.0f),
+                new Vector3(stepX, stepY, 0.0f),
+                new Vector3(slopeStartX, slopeStartY, 0.0f),
+                new Vector3(slopeEndX, slopeEndY, 0.0f),
+            };
+
+            Handles.color = EditorGUIUtility.isProSkin ? new Color(0f, 0f, 0f, 0.5f) : new Color(1f, 1f, 1f, 0.5f);
+            Handles.DrawAAPolyLine(2.0f, groundReference);
+
+            Handles.color = EditorGUIUtility.isProSkin ? new Color(1f, 1f, 1f, 0.5f) : new Color(0f, 0f, 0f, 0.5f);
+            Handles.DrawAAPolyLine(3.0f, ground);
+
+            Handles.color = Color.Lerp(new Color(0.0f, 0.75f, 1.0f, 1.0f), new Color(0.5f, 0.5f, 0.5f, 0.5f), 0.2f);
+            Handles.DrawAAConvexPolygon(cylinderOutline);
+
+            if (agentClimb <= agentHeight)
+            {
+                Handles.color = new Color(0f, 0f, 0f, 0.5f);
+                Handles.DrawAAPolyLine(2.0f, climbRim);
+            }
+
+            Handles.color = new Color(1f, 1f, 1f, 0.4f);
+            Handles.DrawAAPolyLine(2.0f, topRim);
+
+            var radiusLine = new[]
+            {
+                new Vector3(baseX, baseY - cylinderHeight, 0f),
+                new Vector3(baseX + cylinderRadius, baseY - cylinderHeight, 0f),
+            };
+            Handles.color = new Color(0f, 0f, 0f, 0.5f);
+            Handles.DrawAAPolyLine(2.0f, radiusLine);
+
+            GUI.Label(new Rect(baseX + cylinderRadius + 5f, baseY - cylinderHeight * 0.5f - 10f, 150f, 20f), UnityString.Format("H = {0}", agentHeight));
+            GUI.Label(new Rect(baseX, baseY - cylinderHeight - cylinderRadius * squash - 15f, 150f, 20f), UnityString.Format("R = {0}", agentRadius));
+            GUI.Label(new Rect((startX + stepX) * 0.5f - 20f, startY - 15f, 150f, 20f), UnityString.Format("{0}", agentClimb));
+            GUI.Label(new Rect(slopeStartX + 20f, slopeStartY - 15f, 150f, 20f), UnityString.Format("{0}\u00b0", agentSlope));
+
+            Handles.color = oldColor;
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        public static void DrawBuildDebug(NavMeshData navMeshData)
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.DrawBuildDebug");
+                return;
+            }
+            DrawBuildDebug(navMeshData, NavMeshBuildDebugFlags.All);
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        public static void DrawBuildDebug(NavMeshData navMeshData, NavMeshBuildDebugFlags flags)
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.DrawBuildDebug");
+                return;
+            }
+            if (navMeshData == null || flags == NavMeshBuildDebugFlags.None || navMeshData.m_Tiles.Count == 0)
+                return;
+            Stubs.Ignored("UnityEditor.AI.NavMeshEditorHelpers.DrawBuildDebug",
+                "scene-view NavMesh build debug gizmo rendering is not implemented");
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        [Unbound.EditorFaithful("Unbound has no legacy Navigation editor window UI to configure (tests/projects/navmesheditor navh.setupLegacy)")]
+        internal static void SetupLegacyNavigationWindow()
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.SetupLegacyNavigationWindow");
+        }
+
+        static class Content
+        {
+            public static readonly GUIContent InstallPackage = EditorGUIUtility.TrTextContent(
+                "Install AI Navigation Package",
+                "Install the AI Navigation package in order to access all navigation components and workflows.");
+        }
+
         internal static bool HasPendingAgentDebugInfoRequests() => false;
 
         internal static void GetAgentsDebugInfoRejectedRequestsCount(out int rejected, out int allowed)
@@ -70,8 +298,10 @@ namespace UnityEditor.AI
         static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SceneData, Object> s_NavMeshSettings =
             new System.Runtime.CompilerServices.ConditionalWeakTable<SceneData, Object>();
 
-        [Unbound.EditorFaithful("no asynchronous legacy NavMesh bake runs in Unbound (tests/projects/uitknav navb.isRunning)")]
-        public static bool isRunning => false;
+        static bool s_AsyncRunning;
+        static int s_AsyncGeneration;
+
+        public static bool isRunning => s_AsyncRunning;
 
         /// <summary>The active scene's legacy NavMeshSettings object (matches the Unity 6000.0.71f1
         /// Editor type identity, tests/projects/uitknav navb.settingsObj; serialized properties are
@@ -100,10 +330,125 @@ namespace UnityEditor.AI
             set => SceneNavMesh.SetSceneData(SceneRegistry.Active, value);
         }
 
+        static NavMeshData BuildLoadedScenesNavMesh()
+        {
+            var settings = NavMesh.GetSettingsByID(0);
+            var sources = new List<NavMeshBuildSource>();
+            var bounds = default(Bounds);
+            bool hasBounds = false;
+
+            const uint k_NavigationStatic = 8u;
+            foreach (var go in Object.FindObjectsByType<GameObject>(FindObjectsInactive.Exclude, FindObjectsSortMode.InstanceID))
+            {
+                if (!go.activeInHierarchy || (go.m_StaticEditorFlags & k_NavigationStatic) == 0) continue;
+                #pragma warning disable 618
+                int area = GameObjectUtility.GetNavMeshArea(go);
+                #pragma warning restore 618
+                var filter = go.GetComponent<MeshFilter>();
+                var renderer = go.GetComponent<MeshRenderer>();
+                if (filter != null && filter.sharedMesh != null && renderer != null && renderer.enabled)
+                {
+                    sources.Add(new NavMeshBuildSource
+                    {
+                        shape = NavMeshBuildSourceShape.Mesh,
+                        sourceObject = filter.sharedMesh,
+                        transform = go.transform.localToWorldMatrix,
+                        component = filter,
+                        area = area,
+                    });
+                    if (!hasBounds) { bounds = renderer.bounds; hasBounds = true; }
+                    else bounds.Encapsulate(renderer.bounds);
+                }
+                var terrain = go.GetComponent<Terrain>();
+                if (terrain != null && terrain.enabled && terrain.terrainData != null)
+                {
+                    var size = terrain.terrainData.size;
+                    var pos = terrain.transform.position;
+                    var tBounds = new Bounds(pos + size * 0.5f, size);
+                    sources.Add(new NavMeshBuildSource
+                    {
+                        shape = NavMeshBuildSourceShape.Terrain,
+                        sourceObject = terrain.terrainData,
+                        transform = Matrix4x4.Translate(pos),
+                        component = terrain,
+                        area = area,
+                    });
+                    if (!hasBounds) { bounds = tBounds; hasBounds = true; }
+                    else bounds.Encapsulate(tBounds);
+                }
+            }
+
+            if (!hasBounds) return new NavMeshData(settings.agentTypeID);
+            bounds.Expand(Vector3.one * 2f);
+            return UnityEngine.AI.NavMeshBuilder.BuildNavMeshData(settings, sources, bounds, Vector3.zero, Quaternion.identity)
+                ?? new NavMeshData(settings.agentTypeID);
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        public static void BuildNavMesh()
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshBuilder.BuildNavMesh");
+                return;
+            }
+            Cancel();
+            var data = BuildLoadedScenesNavMesh();
+            SceneNavMesh.SetSceneData(SceneRegistry.Active, data, registerInWorld: true);
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        public static void BuildNavMeshAsync()
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshBuilder.BuildNavMeshAsync");
+                return;
+            }
+            int gen = ++s_AsyncGeneration;
+            s_AsyncRunning = true;
+            EditorApplication.delayCall += () =>
+            {
+                if (!s_AsyncRunning || s_AsyncGeneration != gen) return;
+                s_AsyncRunning = false;
+                var data = BuildLoadedScenesNavMesh();
+                SceneNavMesh.SetSceneData(SceneRegistry.Active, data, registerInWorld: true);
+            };
+        }
+
+        [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
+        public static void BuildNavMeshForMultipleScenes(string[] paths)
+        {
+            if (!Compat.NavMeshEditorRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes");
+                return;
+            }
+            if (paths == null) throw new NullReferenceException();
+            if (paths.Length == 0) return;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < paths.Length; i++)
+            {
+                if (paths[i] != null && !seen.Add(paths[i]))
+                    throw new Exception("No duplicate scene names are allowed");
+            }
+            Cancel();
+            EditorSceneManager.OpenScene(paths[0], OpenSceneMode.Single);
+            for (int i = 1; i < paths.Length; i++)
+                EditorSceneManager.OpenScene(paths[i], OpenSceneMode.Additive);
+            var data = BuildLoadedScenesNavMesh();
+            SceneNavMesh.SetSceneData(SceneRegistry.Active, data, registerInWorld: false);
+            Stubs.Ignored("UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes",
+                "writing baked NavMesh.asset files and saving scenes during multi-scene bake is not implemented");
+        }
+
         public static void ClearAllNavMeshes() => SceneNavMesh.ClearAll();
 
-        [Unbound.EditorFaithful("no asynchronous legacy NavMesh bake runs in Unbound (tests/projects/uitknav navb.cancel)")]
-        public static void Cancel() { }
+        public static void Cancel()
+        {
+            s_AsyncRunning = false;
+            s_AsyncGeneration++;
+        }
     }
 
     /// <summary>Scene-view NavMesh visualization settings (matches the Unity 6000.0.71f1 Editor,

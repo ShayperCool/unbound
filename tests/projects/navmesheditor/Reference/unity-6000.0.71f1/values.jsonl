@@ -1,0 +1,23 @@
+{"k":"navb.buildAsync","v":"res=ok|running=True|afterCancel=False"}
+{"k":"navb.buildBaked","v":"cleared=False|res=ok|hasData=True|sample=True|miss=False|running=False"}
+{"k":"navb.multi.dup","v":"ERR:Exception:No duplicate scene names are allowed"}
+{"k":"navb.multi.empty","v":"ok"}
+{"k":"navb.multi.null","v":"ERR:NullReferenceException"}
+{"k":"navb.multi.single","v":"res=ok|active=Assets/Scenes/Second.unity|scenes=1|hasData=True|hit=False|miss=False"}
+{"k":"navh.displayInstall","v":"ERR:ArgumentException"}
+{"k":"navh.displayInstall.layout","v":"ok"}
+{"k":"navh.displayInstall.repaint","v":"ok"}
+{"k":"navh.drawAgentDiagram.layout","v":"ok"}
+{"k":"navh.drawAgentDiagram.outside","v":"ERR:NullReferenceException"}
+{"k":"navh.drawAgentDiagram.repaint","v":"res=ok|colorRestored=True"}
+{"k":"navh.drawBuildDebug.data1","v":"ok"}
+{"k":"navh.drawBuildDebug.data2","v":"ok"}
+{"k":"navh.drawBuildDebug.null1","v":"ok"}
+{"k":"navh.drawBuildDebug.null2","v":"ok"}
+{"k":"navh.isPackageInstalled","v":"False"}
+{"k":"navh.openAgent.noSub","v":"res=ok|logs=Warning:Unable to open Agent settings because the Navigation window is not available. Please install the AI Navigation package to add that window."}
+{"k":"navh.openAgent.withSub","v":"r0=ok|rNeg=ok|ids=0,-12345|logs=Warning:Unable to open Agent settings because the Navigation window is not available. Please install the AI Navigation package to add that window.;Warning:Unable to open Agent settings because the Navigation window is not available. Please install the AI Navigation package to add that window."}
+{"k":"navh.openArea.noSub","v":"res=ok|logs=Warning:Unable to open Area settings because the Navigation window is not available. Please install the AI Navigation package to add that window."}
+{"k":"navh.openArea.withSub","v":"r=ok|count=1|logs=Warning:Unable to open Area settings because the Navigation window is not available. Please install the AI Navigation package to add that window."}
+{"k":"navh.setupLegacy","v":"ok"}
+{"k":"complete","v":true}
