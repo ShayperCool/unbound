@@ -94,6 +94,20 @@ namespace UnityEditor
     [EditorWindowTitle(title = "Inspector", useTypeNameAsIconName = true)]
     internal partial class InspectorWindow : PropertyEditor, IPropertyView, IHasCustomMenu
     {
+        public bool isVisible
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.InspectorWindow.isVisible");
+                    return default;
+                }
+                return m_Parent.actualView == this;
+            }
+        }
+
         [Unbound.ImplementedIn("6000.0")]
         protected override void OnEnable()
         {

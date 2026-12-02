@@ -543,6 +543,33 @@ namespace UnityEditor
         }
     }
 
+    internal partial interface IWindowModel { }
+
+    internal partial interface IEditorWindowModel : IWindowModel { }
+
+    internal partial class HostView : GUIView, IEditorWindowModel, IWindowModel
+    {
+        [SerializeField] EditorWindow m_ActualView;
+
+        internal EditorWindow actualView
+        {
+            [Unbound.ImplementedIn("6000.0")]
+            get
+            {
+                if (!Compat.DefaultConstructorStateMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.HostView.actualView");
+                    return default;
+                }
+                return m_ActualView;
+            }
+            [global::Unbound.Stub]
+            set => Stubs.NotImplemented("UnityEditor.HostView.actualView");
+        }
+
+        internal void SetActualViewForLayout(EditorWindow view) => m_ActualView = view;
+    }
+
     internal partial class MainView : View
     {
         internal const float kToolbarHeight = Toolbar.k_ToolbarHeight;
