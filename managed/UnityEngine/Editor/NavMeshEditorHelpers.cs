@@ -15,25 +15,43 @@ namespace UnityEditor.AI
     public static partial class NavMeshEditorHelpers
     {
         const string k_OpenAgentSettings = "NavMeshAgentInspector-OpenAgentSettings";
+        const int k_DiagramDivs = 20;
+
+        static readonly Vector3[] s_CylinderOutline = new Vector3[k_DiagramDivs * 2];
+        static readonly Vector3[] s_TopRim = new Vector3[k_DiagramDivs];
+        static readonly Vector3[] s_ClimbRim = new Vector3[k_DiagramDivs];
+        static readonly Vector3[] s_GroundReference = new Vector3[2];
+        static readonly Vector3[] s_Ground = new Vector3[5];
+        static readonly Vector3[] s_RadiusLine = new Vector3[2];
 
         internal static readonly bool isPackageInstalled;
 
         static NavMeshEditorHelpers()
         {
-            var root = !string.IsNullOrEmpty(ProjectInfo.ProjectRootPath) ? ProjectInfo.ProjectRootPath : ProjectInfo.ProjectPath;
-            var packagePath = !string.IsNullOrEmpty(root)
-                ? Path.Combine(root, "Packages", "com.unity.ai.navigation", "package.json")
-                : Path.GetFullPath("Packages/com.unity.ai.navigation/package.json");
-            isPackageInstalled = File.Exists(packagePath);
+            if (!Compat.NavMeshEditorRestMeasured)
+                return;
+
+            isPackageInstalled = CheckPackageInstalled();
 
             EditorApplication.delayCall += () =>
             {
-                if (SessionState.GetBool(k_OpenAgentSettings, false))
+                if (Compat.NavMeshEditorRestMeasured && SessionState.GetBool(k_OpenAgentSettings, false))
                 {
                     SessionState.SetBool(k_OpenAgentSettings, false);
                     OpenAgentSettings(-1);
                 }
             };
+        }
+
+        internal static bool CheckPackageInstalled()
+        {
+            // Prefer ProjectPath (Unbound's ProjectView, where resolved registry, local, and
+            // built-in packages live under Packages/<name>) over ProjectRootPath.
+            var root = !string.IsNullOrEmpty(ProjectInfo.ProjectPath) ? ProjectInfo.ProjectPath : ProjectInfo.ProjectRootPath;
+            var packagePath = !string.IsNullOrEmpty(root)
+                ? Path.Combine(root, "Packages", "com.unity.ai.navigation", "package.json")
+                : Path.GetFullPath("Packages/com.unity.ai.navigation/package.json");
+            return File.Exists(packagePath);
         }
 
         [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
@@ -123,20 +141,15 @@ namespace UnityEditor.AI
             float baseX = rect.xMin + rect.width * 0.5f;
             float baseY = rect.yMax - paddingBottom - cylinderRadius * squash;
 
-            const int kDivs = 20;
-            var cylinderOutline = new Vector3[kDivs * 2];
-            var topRim = new Vector3[kDivs];
-            var climbRim = new Vector3[kDivs];
-
-            for (int i = 0; i < kDivs; i++)
+            for (int i = 0; i < k_DiagramDivs; i++)
             {
-                float angle = (float)i / (float)(kDivs - 1) * Mathf.PI;
+                float angle = (float)i / (float)(k_DiagramDivs - 1) * Mathf.PI;
                 float dx = Mathf.Cos(angle);
                 float dy = Mathf.Sin(angle);
-                cylinderOutline[i] = new Vector3(baseX + dx * cylinderRadius, baseY - cylinderHeight - dy * cylinderRadius * squash, 0f);
-                cylinderOutline[i + kDivs] = new Vector3(baseX - dx * cylinderRadius, baseY + dy * cylinderRadius * squash, 0f);
-                topRim[i] = new Vector3(baseX - dx * cylinderRadius, baseY - cylinderHeight + dy * cylinderRadius * squash, 0f);
-                climbRim[i] = new Vector3(baseX - dx * cylinderRadius, baseY - stepHeight + dy * cylinderRadius * squash, 0f);
+                s_CylinderOutline[i] = new Vector3(baseX + dx * cylinderRadius, baseY - cylinderHeight - dy * cylinderRadius * squash, 0f);
+                s_CylinderOutline[i + k_DiagramDivs] = new Vector3(baseX - dx * cylinderRadius, baseY + dy * cylinderRadius * squash, 0f);
+                s_TopRim[i] = new Vector3(baseX - dx * cylinderRadius, baseY - cylinderHeight + dy * cylinderRadius * squash, 0f);
+                s_ClimbRim[i] = new Vector3(baseX - dx * cylinderRadius, baseY - stepHeight + dy * cylinderRadius * squash, 0f);
             }
 
             Color oldColor = Handles.color;
@@ -151,45 +164,37 @@ namespace UnityEditor.AI
             float slopeEndX = slopeStartX + Mathf.Cos(agentSlope * Mathf.Deg2Rad) * length;
             float slopeEndY = slopeStartY - Mathf.Sin(agentSlope * Mathf.Deg2Rad) * length;
 
-            var groundReference = new[]
-            {
-                new Vector3(startX, baseY, 0.0f),
-                new Vector3(slopeStartX + length, baseY, 0.0f),
-            };
-            var ground = new[]
-            {
-                new Vector3(startX, startY, 0.0f),
-                new Vector3(stepX, startY, 0.0f),
-                new Vector3(stepX, stepY, 0.0f),
-                new Vector3(slopeStartX, slopeStartY, 0.0f),
-                new Vector3(slopeEndX, slopeEndY, 0.0f),
-            };
+            s_GroundReference[0] = new Vector3(startX, baseY, 0.0f);
+            s_GroundReference[1] = new Vector3(slopeStartX + length, baseY, 0.0f);
+
+            s_Ground[0] = new Vector3(startX, startY, 0.0f);
+            s_Ground[1] = new Vector3(stepX, startY, 0.0f);
+            s_Ground[2] = new Vector3(stepX, stepY, 0.0f);
+            s_Ground[3] = new Vector3(slopeStartX, slopeStartY, 0.0f);
+            s_Ground[4] = new Vector3(slopeEndX, slopeEndY, 0.0f);
 
             Handles.color = EditorGUIUtility.isProSkin ? new Color(0f, 0f, 0f, 0.5f) : new Color(1f, 1f, 1f, 0.5f);
-            Handles.DrawAAPolyLine(2.0f, groundReference);
+            Handles.DrawAAPolyLine(2.0f, s_GroundReference);
 
             Handles.color = EditorGUIUtility.isProSkin ? new Color(1f, 1f, 1f, 0.5f) : new Color(0f, 0f, 0f, 0.5f);
-            Handles.DrawAAPolyLine(3.0f, ground);
+            Handles.DrawAAPolyLine(3.0f, s_Ground);
 
             Handles.color = Color.Lerp(new Color(0.0f, 0.75f, 1.0f, 1.0f), new Color(0.5f, 0.5f, 0.5f, 0.5f), 0.2f);
-            Handles.DrawAAConvexPolygon(cylinderOutline);
+            Handles.DrawAAConvexPolygon(s_CylinderOutline);
 
             if (agentClimb <= agentHeight)
             {
                 Handles.color = new Color(0f, 0f, 0f, 0.5f);
-                Handles.DrawAAPolyLine(2.0f, climbRim);
+                Handles.DrawAAPolyLine(2.0f, s_ClimbRim);
             }
 
             Handles.color = new Color(1f, 1f, 1f, 0.4f);
-            Handles.DrawAAPolyLine(2.0f, topRim);
+            Handles.DrawAAPolyLine(2.0f, s_TopRim);
 
-            var radiusLine = new[]
-            {
-                new Vector3(baseX, baseY - cylinderHeight, 0f),
-                new Vector3(baseX + cylinderRadius, baseY - cylinderHeight, 0f),
-            };
+            s_RadiusLine[0] = new Vector3(baseX, baseY - cylinderHeight, 0f);
+            s_RadiusLine[1] = new Vector3(baseX + cylinderRadius, baseY - cylinderHeight, 0f);
             Handles.color = new Color(0f, 0f, 0f, 0.5f);
-            Handles.DrawAAPolyLine(2.0f, radiusLine);
+            Handles.DrawAAPolyLine(2.0f, s_RadiusLine);
 
             GUI.Label(new Rect(baseX + cylinderRadius + 5f, baseY - cylinderHeight * 0.5f - 10f, 150f, 20f), UnityString.Format("H = {0}", agentHeight));
             GUI.Label(new Rect(baseX, baseY - cylinderHeight - cylinderRadius * squash - 15f, 150f, 20f), UnityString.Format("R = {0}", agentRadius));
@@ -379,7 +384,9 @@ namespace UnityEditor.AI
             }
 
             if (!hasBounds) return new NavMeshData(settings.agentTypeID);
-            bounds.Expand(Vector3.one * 2f);
+            // Unbound Recast bounds margin around static scene geometry so edge tiles are included.
+            const float k_BoundsPadding = 2f;
+            bounds.Expand(Vector3.one * k_BoundsPadding);
             return UnityEngine.AI.NavMeshBuilder.BuildNavMeshData(settings, sources, bounds, Vector3.zero, Quaternion.identity)
                 ?? new NavMeshData(settings.agentTypeID);
         }
@@ -394,7 +401,9 @@ namespace UnityEditor.AI
             }
             Cancel();
             var data = BuildLoadedScenesNavMesh();
-            SceneNavMesh.SetSceneData(SceneRegistry.Active, data, registerInWorld: true);
+            SceneNavMesh.SetBakedData(SceneRegistry.Active, data);
+            Stubs.Ignored("UnityEditor.AI.NavMeshBuilder.BuildNavMesh",
+                "writing baked <Scene>/NavMesh.asset and reading per-scene NavMeshSettings.m_BuildSettings are not implemented");
         }
 
         [Unbound.ImplementedIn(Compat.NavMeshEditorRestFamily)]
@@ -405,6 +414,8 @@ namespace UnityEditor.AI
                 Stubs.NotImplemented("UnityEditor.AI.NavMeshBuilder.BuildNavMeshAsync");
                 return;
             }
+            Stubs.Ignored("UnityEditor.AI.NavMeshBuilder.BuildNavMeshAsync",
+                "writing baked <Scene>/NavMesh.asset and reading per-scene NavMeshSettings.m_BuildSettings are not implemented");
             int gen = ++s_AsyncGeneration;
             s_AsyncRunning = true;
             EditorApplication.delayCall += () =>
@@ -412,7 +423,7 @@ namespace UnityEditor.AI
                 if (!s_AsyncRunning || s_AsyncGeneration != gen) return;
                 s_AsyncRunning = false;
                 var data = BuildLoadedScenesNavMesh();
-                SceneNavMesh.SetSceneData(SceneRegistry.Active, data, registerInWorld: true);
+                SceneNavMesh.SetBakedData(SceneRegistry.Active, data);
             };
         }
 
@@ -426,18 +437,50 @@ namespace UnityEditor.AI
             }
             if (paths == null) throw new NullReferenceException();
             if (paths.Length == 0) return;
+
             var seen = new HashSet<string>(StringComparer.Ordinal);
+            bool seenNull = false;
             for (int i = 0; i < paths.Length; i++)
             {
-                if (paths[i] != null && !seen.Add(paths[i]))
+                if (paths[i] == null)
+                {
+                    if (seenNull)
+                        throw new Exception("No duplicate scene names are allowed");
+                    seenNull = true;
+                }
+                else if (!seen.Add(paths[i]))
+                {
                     throw new Exception("No duplicate scene names are allowed");
+                }
             }
-            Cancel();
-            EditorSceneManager.OpenScene(paths[0], OpenSceneMode.Single);
+
+            if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo())
+                return;
+
+            if (string.IsNullOrEmpty(paths[0]))
+                throw new ArgumentException("Scene path cannot be null or empty.", nameof(paths));
+            if (!SceneManagerInternal.SceneAssetExists(paths[0]))
+                throw new ArgumentException($"Cannot open scene with path \"{paths[0]}\".");
+            if (!EditorSceneManager.OpenScene(paths[0], OpenSceneMode.Single).IsValid())
+                throw new Exception("Could not open scene: " + paths[0]);
             for (int i = 1; i < paths.Length; i++)
+            {
+                if (string.IsNullOrEmpty(paths[i]))
+                    throw new ArgumentException("Scene path cannot be null or empty.", nameof(paths));
+                if (!SceneManagerInternal.SceneAssetExists(paths[i]))
+                    throw new ArgumentException($"Cannot open scene with path \"{paths[i]}\".");
                 EditorSceneManager.OpenScene(paths[i], OpenSceneMode.Additive);
-            var data = BuildLoadedScenesNavMesh();
-            SceneNavMesh.SetSceneData(SceneRegistry.Active, data, registerInWorld: false);
+            }
+
+            BuildNavMesh();
+            Object asset = sceneNavMeshData;
+
+            for (int i = 0; i < paths.Length; i++)
+            {
+                if (EditorSceneManager.OpenScene(paths[i], OpenSceneMode.Single).IsValid())
+                    sceneNavMeshData = asset;
+            }
+
             Stubs.Ignored("UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes",
                 "writing baked NavMesh.asset files and saving scenes during multi-scene bake is not implemented");
         }
