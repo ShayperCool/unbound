@@ -224,9 +224,9 @@ namespace UnityEngine
         /// passes, or under a render pipeline (which declared SubShader it selects is not
         /// measured; nothing is warned about, the pipeline's own code asks every frame).
         /// </summary>
-        internal List<string> ActivePassNames(string api)
+        internal List<string> ActivePassNames(string api, bool allowRenderPipeline = false)
         {
-            if (globalRenderPipeline.Length != 0) return null;
+            if (!allowRenderPipeline && globalRenderPipeline.Length != 0) return null;
             var sub = ActiveSubShader(api, "follows the renderer's pass list");
             if (sub == null) return null;
             foreach (var name in sub.PassNames)

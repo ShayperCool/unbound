@@ -575,7 +575,8 @@ namespace UnityEngine.Tests
                 Xunit.Assert.Equal("LM1", shader.FindPassTagValue(0, new ShaderTagId("LightMode")).name);
                 Xunit.Assert.Equal("LM3", shader.FindPassTagValue(1, new ShaderTagId("LightMode")).name);
 
-                // Also verify headless fallback (ShaderPassInfo unavailable) reads runtime kept passes from ShaderDeclarations.
+                // Also verify headless fallback (ShaderPassInfo unavailable) reads runtime kept passes
+                // from ShaderDeclarations consistently under both built-in RP and an active SRP.
                 Unbound.Runtime.ShaderPassInfo.s_CallForTests = null;
                 Unbound.Runtime.ShaderPassInfo.ResetForTests();
                 Xunit.Assert.Equal(-1, mat.FindPass("P0_D3D"));
@@ -587,14 +588,39 @@ namespace UnityEngine.Tests
                 Xunit.Assert.Equal("LM1", shader.FindPassTagValue(0, new ShaderTagId("LightMode")).name);
                 Xunit.Assert.Equal("LM3", shader.FindPassTagValue(1, new ShaderTagId("LightMode")).name);
 
-                // Also verify LOD-hidden FindPass/GetPassName path reads runtime kept passes from ShaderDeclarations.
+                string prevPipeline = Shader.globalRenderPipeline;
+                try
+                {
+                    Shader.globalRenderPipeline = "UniversalPipeline";
+                    Xunit.Assert.Equal(2, mat.passCount);
+                    Xunit.Assert.Equal(-1, mat.FindPass("P0_D3D"));
+                    Xunit.Assert.Equal(0, mat.FindPass("P1_GL"));
+                    Xunit.Assert.Equal(1, mat.FindPass("P3_GL"));
+                    Xunit.Assert.Equal("P1_GL", mat.GetPassName(0));
+                    Xunit.Assert.Equal("P3_GL", mat.GetPassName(1));
+                    Xunit.Assert.Equal("LM1", shader.FindPassTagValue(0, new ShaderTagId("LightMode")).name);
+                    Xunit.Assert.Equal("LM3", shader.FindPassTagValue(1, new ShaderTagId("LightMode")).name);
+                }
+                finally
+                {
+                    Shader.globalRenderPipeline = prevPipeline;
+                }
+
+                // Also verify LOD-hidden FindPass/GetPassName path enters HiddenPassNames (IsLodHidden == true)
+                // and reads runtime kept passes from ShaderDeclarations instead of the error-shader fallback.
+                Unbound.Runtime.ShaderPassInfo.ResetForTests();
+                Unbound.Runtime.ShaderPassInfo.s_CallForTests = name =>
+                    name == shaderName ? passInfoJson : "{\"shader\":\"\",\"found\":false,\"tags\":{},\"passes\":[]}";
                 shader.maximumLOD = 50;
+                Xunit.Assert.True(shader.IsLodHidden);
                 Xunit.Assert.Equal(-1, mat.FindPass("P0_D3D"));
                 Xunit.Assert.Equal(0, mat.FindPass("P1_GL"));
                 Xunit.Assert.Equal(1, mat.FindPass("P3_GL"));
                 Xunit.Assert.Equal("P1_GL", mat.GetPassName(0));
                 Xunit.Assert.Equal("P3_GL", mat.GetPassName(1));
                 shader.maximumLOD = int.MaxValue;
+                Unbound.Runtime.ShaderPassInfo.s_CallForTests = null;
+                Unbound.Runtime.ShaderPassInfo.ResetForTests();
 
                 var sd = ShaderUtil.GetShaderData(shader);
                 Xunit.Assert.Equal(1, sd.SubshaderCount);

@@ -1948,20 +1948,109 @@ fn mixed_srp_subshader_separates_runtime_and_serialized_passes() {
         }"#,
     );
 
-    // Control: mixed SRP shader where a dropped pass fails to resolve stays serialized_subshaders_known=false.
+    // Controls: unmeasured dropped LightModes (SRPDefaultUnlit, GrabPass) and SubShader-inherited
+    // LightMode on an untagged dropped pass all stay in has_mixed_unmeasured.
+    scratch.write(
+        "Assets/MixedSrpDefaultUnlit.shader",
+        r#"Shader "Tests/Q864MixedSrpDefaultUnlit" {
+            SubShader {
+                Pass {
+                    Name "DROP_DEF"
+                    Tags { "LightMode"="SRPDefaultUnlit" }
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+                Pass {
+                    Name "KEEP_GL"
+                    Tags { "LightMode"="UniversalForward" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    scratch.write(
+        "Assets/MixedGrabLm.shader",
+        r#"Shader "Tests/Q864MixedGrabLm" {
+            SubShader {
+                Pass {
+                    Name "DROP_GRAB"
+                    Tags { "LightMode"="GrabPass" }
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+                Pass {
+                    Name "KEEP_GL"
+                    Tags { "LightMode"="UniversalForward" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    scratch.write(
+        "Assets/MixedSubInheritedLm.shader",
+        r#"Shader "Tests/Q864MixedSubInheritedLm" {
+            SubShader {
+                Tags { "LightMode"="CustomSubMode" }
+                Pass {
+                    Name "DROP_UNTAGGED"
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+                Pass {
+                    Name "KEEP_GL"
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+
+    // Control: mixed SRP shader where serialized subshader_list(true) fails resolution (unmeasured
+    // surface option in unsupported SubShader 0) keeps subshaders_known=true and reports the surface
+    // option error rather than silently succeeding or misreporting mixed-pass error.
     scratch.write(
         "Assets/MixedBadDrop.shader",
         r#"Shader "Tests/Q864MixedBadDrop" {
             SubShader {
-                Tags { "LightMode"="UniversalGBuffer" }
+                Tags { "Custom"="UnsupBadSurf" }
                 CGPROGRAM
                 #pragma only_renderers d3d11
                 #pragma surface surf Lambert nolightmap
                 struct Input { float2 uv; };
                 void surf(Input i, inout SurfaceOutput o) {}
                 ENDCG
+            }
+            SubShader {
+                Tags { "Custom"="MixedGood" }
                 Pass {
-                    Name "KEEP_GL"
+                    Name "S1_DROP"
+                    Tags { "LightMode"="UniversalGBuffer" }
+                    HLSLPROGRAM
+                    #pragma only_renderers d3d11
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    ENDHLSL
+                }
+                Pass {
+                    Name "S1_KEEP"
+                    Tags { "LightMode"="UniversalForward" }
                     HLSLPROGRAM
                     #pragma vertex vert
                     #pragma fragment frag
@@ -2036,20 +2125,36 @@ fn mixed_srp_subshader_separates_runtime_and_serialized_passes() {
     assert_eq!(ser_subs[1]["passes"][0]["name"], "S1_DROP");
     assert_eq!(ser_subs[1]["passes"][1]["name"], "S1_KEEP");
 
-    let builtin_lm = ask(&provider, "Tests/Q864MixedBuiltinLm");
-    assert_eq!(builtin_lm["subshaders_known"], true, "{builtin_lm}");
-    assert_eq!(
-        builtin_lm["serialized_subshaders_known"], false,
-        "{builtin_lm}"
-    );
-    assert!(builtin_lm["serialized_subshaders"].is_null());
-    assert!(!builtin_lm["reason"].as_str().unwrap_or("").is_empty());
+    for name in [
+        "Tests/Q864MixedBuiltinLm",
+        "Tests/Q864MixedSrpDefaultUnlit",
+        "Tests/Q864MixedGrabLm",
+        "Tests/Q864MixedSubInheritedLm",
+    ] {
+        let res = ask(&provider, name);
+        assert_eq!(res["subshaders_known"], true, "{name}: {res}");
+        assert_eq!(res["serialized_subshaders_known"], false, "{name}: {res}");
+        assert!(res["serialized_subshaders"].is_null(), "{name}: {res}");
+        assert!(
+            res["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mixed supported and renderer-excluded passes are not measured"),
+            "{name}: {res}"
+        );
+    }
 
     let bad_drop = ask(&provider, "Tests/Q864MixedBadDrop");
     assert_eq!(bad_drop["subshaders_known"], true, "{bad_drop}");
     assert_eq!(bad_drop["serialized_subshaders_known"], false, "{bad_drop}");
     assert!(bad_drop["serialized_subshaders"].is_null());
-    assert!(!bad_drop["reason"].as_str().unwrap_or("").is_empty());
+    assert!(
+        bad_drop["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("surface shader option `nolightmap` is not measured"),
+        "{bad_drop}"
+    );
 
     // Unmeasured release stays gated by Compat/ShaderKeywordRules.
     let unmeasured = Provider::new(inputs(
