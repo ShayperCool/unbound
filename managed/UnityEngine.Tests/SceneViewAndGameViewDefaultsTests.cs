@@ -223,12 +223,14 @@ namespace UnityEngine.Tests
                 view.size = 20f;
                 Assert.Equal(40f, view.cameraDistance, 4);
 
-                // Orthographic cameraDistance reports loud Ignored notice while returning size * 2f.
-                Unbound.Runtime.Stubs.Forget("UnityEditor.SceneView.cameraDistance.orthographic");
+                // Orthographic cameraDistance checks m_Camera.orthographic (Unity 6000.0): perspective camera yields clamped +Inf, orthographic camera yields size * 2f.
                 view.orthographic = true;
                 view.size = 7f;
+                Assert.False(view.camera.orthographic);
+                Assert.Equal(SceneView.k_MaxSceneViewSize, view.cameraDistance);
+                view.camera.orthographic = true;
                 Assert.Equal(14f, view.cameraDistance);
-                Assert.Contains(capture.Logs, e => e.Message.Contains("UnityEditor.SceneView.cameraDistance.orthographic", StringComparison.Ordinal));
+                view.camera.orthographic = false;
 
                 // Boolean toggle events fire once per actual change and suppress no-op writes.
                 int lightingCalls = 0, gizmoCalls = 0, gridCalls = 0;

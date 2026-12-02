@@ -161,6 +161,8 @@ namespace UnityEditor
         {
             s_UserDefinedModes.Clear();
             PruneSceneViews();
+            if (s_LastActiveSceneView == null)
+                s_LastActiveSceneView = null;
         }
 
         static void PruneSceneViews()
@@ -170,8 +172,6 @@ namespace UnityEditor
                 if (s_SceneViews[i] is not SceneView sv || sv == null)
                     s_SceneViews.RemoveAt(i);
             }
-            if (s_LastActiveSceneView == null && s_SceneViews.Count > 0)
-                lastActiveSceneView = (SceneView)s_SceneViews[0];
         }
 
         void CreateCamera()
@@ -648,6 +648,13 @@ namespace UnityEditor
         static float GetPerspectiveCameraDistance(float objectSize, float fov) =>
             objectSize / Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad);
 
+        static Camera RequireLiveCamera(Camera cam)
+        {
+            if (ReferenceEquals(cam, null)) throw new NullReferenceException();
+            if (!cam) throw ObjectErrors.Argument(cam, "camera");
+            return cam;
+        }
+
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
         internal float CalcCameraDist()
         {
@@ -660,7 +667,7 @@ namespace UnityEditor
             float fov = m_Ortho.Fade(perspectiveFov, 0f);
             if (fov > kOrthoThresholdAngle)
             {
-                if (m_Camera != null) m_Camera.orthographic = false;
+                RequireLiveCamera(m_Camera).orthographic = false;
                 return GetPerspectiveCameraDistance(size, fov);
             }
             return 0f;
@@ -683,7 +690,7 @@ namespace UnityEditor
                 float res;
                 if (Compat.SceneViewHelpersMeasured)
                 {
-                    if (m_Camera == null || !m_Camera.orthographic)
+                    if (!RequireLiveCamera(m_Camera).orthographic)
                     {
                         float fov = m_Ortho.Fade(perspectiveFov, 0f);
                         res = GetPerspectiveCameraDistance(size, fov);
@@ -896,7 +903,6 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SceneView.AlignViewToObject");
                 return;
             }
-            if (t == null) throw new NullReferenceException();
             FixNegativeSize();
             size = kDefaultViewSize;
             LookAt(t.position + t.forward * CalcCameraDist(), t.rotation);
