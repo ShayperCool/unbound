@@ -335,6 +335,45 @@ namespace UnityEditor
             }
             return selected;
         }
+
+        /// <summary>An icon button control: grabs <see cref="GUIUtility.hotControl"/> and returns
+        /// <c>true</c> on left-button <see cref="EventType.MouseDown"/> inside
+        /// <paramref name="position"/>, and releases <see cref="GUIUtility.hotControl"/> and
+        /// returns <c>true</c> on <see cref="EventType.MouseUp"/> inside <paramref name="position"/>
+        /// while hot (measured: tests/projects/sceneviewhelpers <c>editorGui.iconButton.*</c>).</summary>
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal static bool IconButton(int id, Rect position, GUIContent content, GUIStyle style)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.IconButton");
+                return default;
+            }
+            Event evt = Event.current;
+            switch (evt.GetTypeForControl(id))
+            {
+                case EventType.MouseDown:
+                    if (position.Contains(evt.mousePosition) && evt.button == 0)
+                    {
+                        GUIUtility.hotControl = id;
+                        evt.Use();
+                        return true;
+                    }
+                    break;
+                case EventType.MouseUp:
+                    if (GUIUtility.hotControl == id)
+                    {
+                        GUIUtility.hotControl = 0;
+                        evt.Use();
+                        return position.Contains(evt.mousePosition);
+                    }
+                    break;
+                case EventType.Repaint:
+                    style?.Draw(position, content, id, false, position.Contains(evt.mousePosition));
+                    break;
+            }
+            return false;
+        }
     }
 
     public sealed partial class EditorGUILayout
@@ -364,6 +403,34 @@ namespace UnityEditor
             if (!EditorGUI.MiscMeasured("UnityEditor.EditorGUILayout.DelayedIntField")) return;
             Rect r = s_LastRect = GetControlRect(EditorGUI.LabelHasContent(label), EditorGUI.kSingleLineHeight, EditorStyles.numberField, options);
             EditorGUI.DelayedIntField(r, property, label);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public static void DelayedFloatField(SerializedProperty property, params GUILayoutOption[] options) =>
+            DelayedFloatField(property, null, options);
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        public static void DelayedFloatField(SerializedProperty property, GUIContent label, params GUILayoutOption[] options)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUILayout.DelayedFloatField");
+                return;
+            }
+            Rect r = s_LastRect = GetControlRect(EditorGUI.LabelHasContent(label), EditorGUI.kSingleLineHeight, EditorStyles.numberField, options);
+            EditorGUI.DelayedFloatField(r, property, label);
+        }
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal static bool IconButton(int id, GUIContent content, GUIStyle style, params GUILayoutOption[] options)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUILayout.IconButton");
+                return default;
+            }
+            Rect r = s_LastRect = GUILayoutUtility.GetRect(content, style, options);
+            return EditorGUI.IconButton(id, r, content, style);
         }
 
         [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]

@@ -184,19 +184,6 @@
       }
     },
     {
-      "key": "UnityEditor.SceneView/Property/UnityEditor.SceneView/camera",
-      "module": "UnityEditor.CoreModule",
-      "reason": "Base EditorWindow scalar initialization now matches independent constructor/Awake/write controls. This built-in window retains its own constructor, resource or lifecycle state; its raw difference remains queued pending paired initialized-window controls.",
-      "expected": {
-        "status": "value",
-        "value": "object:UnityEngine.Camera:SceneCamera"
-      },
-      "actual": {
-        "status": "value",
-        "value": "null"
-      }
-    },
-    {
       "key": "UnityEditor.SearchableEditorWindow/Property/UnityEditor.EditorWindow/rootVisualElement",
       "module": "UnityEditor.CoreModule",
       "reason": "Editor window roots are made as Unity's (EditorWindow.rootVisualElement) but without the default editor style sheet (styleSheets count 1 in the Editor), and the session's first root name goes to the toolbar root Unbound makes at startup (the batch Editor that recorded this has none), so this root is rootVisualContainer2.",

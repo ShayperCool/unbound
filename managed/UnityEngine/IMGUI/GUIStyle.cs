@@ -339,6 +339,18 @@ namespace UnityEngine
 
         internal Vector2 Internal_clipOffset { get; set; }
 
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal static void SetMouseTooltip(string tooltip, Rect screenRect)
+        {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEngine.GUIStyle.SetMouseTooltip");
+                return;
+            }
+            if (!string.IsNullOrEmpty(tooltip))
+                GUI.SetMouseTooltipInternal(tooltip);
+        }
+
         /// <summary>The font this style draws with: its own, else the current skin's, else the built-in one.</summary>
         internal Font ResolvedFont => m_Font != null ? m_Font : GetDefaultFont();
 
