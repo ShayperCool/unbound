@@ -3218,6 +3218,18 @@
     },
     {
       "category": "scriptable",
+      "module": "UnityEditor.TilemapModule",
+      "status": "candidate",
+      "type": "UnityEditor.TileBaseEditor"
+    },
+    {
+      "category": "scriptable",
+      "module": "UnityEditor.TilemapModule",
+      "status": "candidate",
+      "type": "UnityEditor.TileEditor"
+    },
+    {
+      "category": "scriptable",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
       "type": "UnityEditor.Toolbar"
