@@ -238,6 +238,9 @@ namespace UnityEngine
                 return;
             }
 
+            if (m_NativeHandle == 0 && (m_Pixels != null || m_Hdr != null || m_Raw != null))
+                Upload();
+
             byte[] rawCopy = null;
             if (!SourceBlocks && m_Width > 0 && m_Height > 0)
             {

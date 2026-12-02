@@ -4,13 +4,15 @@
 {"k":"fastaction.generics","v":"7|True:hi;|3:ok:True;|ERR:ArgumentNullException|ERR:ArgumentNullException|ERR:ArgumentNullException"}
 {"k":"textevents.fieldsNonNull","v":"true"}
 {"k":"textevents.allDispatch","v":"pre|mat:True:Mat1|font:True:EvtFont|font:False:null|sprite:True:EvtFont|tmp:False:EvtGo|dnd:EvtGo:Mat1:Mat2|style:True|grad:EvtFont|text:EvtGo|settings|res|ugui:True:EvtGo"}
+{"k":"trm.unnamed","v":"firstFam=True|firstZero=False|secondFam=False|secondZero=True"}
 {"k":"trm.lookup","v":"liveName=True|liveFamZero=True|deadName=True|deadFam=True"}
-{"k":"trm.rebuild","v":"before=0|after=True|hasTab=True|deadPrunedName=True|deadPrunedFam=True|events=True:null"}
+{"k":"trm.rebuild","v":"before=0|after=True|hasTab=True|deadBeforeName=True|deadBeforeNull=True|deadBeforeFam=True|deadPrunedName=True|deadPrunedFam=True|events=True:null"}
 {"k":"trm.clearGlyphCache","v":"after=True|events=True:null"}
 {"k":"trm.rekey","v":"oldNameGone=True|newNameFound=True|oldFamGone=True|newFamFound=True"}
 {"k":"fontatlas.found","v":"true"}
 {"k":"fontatlas.toggleRGBA32","v":"r0=False|read0=ERR:ArgumentException|r1=True|read1=10,20,30,200|r2=False|read2=ERR:ArgumentException|r3=True|read3=10,20,30,200|reinit=True"}
 {"k":"fontatlas.toggleAlpha8","v":"a0=False|a1=True|val=177|a2=False"}
+{"k":"fontatlas.clearFontAssetDataSameSizeUnreadable","v":"before=False|res=ok|after=True|size=1024x1024"}
 {"k":"fontatlas.clearFontAssetDataUnreadable","v":"before=False|res=ok|after=True|size=1x1"}
 {"k":"animplayback.lifecycle","v":"p0=False|p1=True|m1=False|ps2=2|p2=False|pe2=2"}
 {"k":"animplayback.modeAndSample","v":"se1=1|msUnstarted=1|inModeAfterUnstarted=True|msStopped=2|pAfterModeStop=True"}

@@ -315,8 +315,11 @@ public static class TextCoreEventsRunner
             faLive.characterLookupTable.Clear();
             int countBefore = faLive.characterLookupTable.Count;
 
-            // Destroy faDead without RemoveFontAsset to verify pruning on RebuildFontAssetCache.
+            // Destroy faDead without RemoveFontAsset to verify pruning happens in RebuildFontAssetCache.
             Object.DestroyImmediate(faDead);
+            bool deadBeforeRebuildName = TryName(Hash("ProbeDeadFont"), out var deadBeforeObj);
+            bool deadBeforeIsNull = deadBeforeObj == null;
+            bool deadBeforeRebuildFamily = TryFamily(Hash("ProbeFamilyDead"), Hash("Bold"), out _);
 
             rebuildCache.Invoke(null, null);
             int countAfterRebuild = faLive.characterLookupTable.Count;
@@ -341,8 +344,29 @@ public static class TextCoreEventsRunner
             bool oldFamGone = !TryFamily(Hash("ProbeFamilyLive"), Hash("Regular"), out _);
             bool newFamFound = TryFamily(Hash("ProbeFamilyRenamed"), Hash("Italic"), out var got6) && got6 == faLive;
 
+            // Unnamed FontAsset (hashCode == 0): initial registration keys by familyNameHashCode; re-add re-keys to 0.
+            var faUnnamed = FontAsset.CreateFontAsset(legacyFont, 24, 4, GlyphRenderMode.SDFAA, 64, 64, AtlasPopulationMode.Dynamic, false);
+            try
+            {
+                removeMethod.Invoke(null, new object[] { faUnnamed });
+                faUnnamed.name = "";
+                faUnnamed.faceInfo = new FaceInfo { familyName = "ProbeUnnamedFam", styleName = "Regular", pointSize = 24, lineHeight = 28 };
+                faUnnamed.ReadFontAssetDefinition();
+                bool firstByFam = TryName(Hash("ProbeUnnamedFam"), out var u1) && u1 == faUnnamed;
+                bool firstByZero = TryName(0, out var u0) && u0 == faUnnamed;
+                addMethod.Invoke(null, new object[] { faUnnamed });
+                bool secondByFam = TryName(Hash("ProbeUnnamedFam"), out var u2) && u2 == faUnnamed;
+                bool secondByZero = TryName(0, out var u3) && u3 == faUnnamed;
+                Emit("trm.unnamed", $"firstFam={firstByFam}|firstZero={firstByZero}|secondFam={secondByFam}|secondZero={secondByZero}");
+            }
+            finally
+            {
+                removeMethod.Invoke(null, new object[] { faUnnamed });
+                Object.DestroyImmediate(faUnnamed);
+            }
+
             Emit("trm.lookup", $"liveName={foundLiveByName}|liveFamZero={foundLiveByFamilyZeroStyle}|deadName={foundDeadByName}|deadFam={foundDeadByFamily}");
-            Emit("trm.rebuild", $"before={countBefore}|after={countAfterRebuild > 0}|hasTab={hasSynthTab}|deadPrunedName={!deadAfterRebuildName}|deadPrunedFam={!deadAfterRebuildFamily}|events={eventsAfterRebuild}");
+            Emit("trm.rebuild", $"before={countBefore}|after={countAfterRebuild > 0}|hasTab={hasSynthTab}|deadBeforeName={deadBeforeRebuildName}|deadBeforeNull={deadBeforeIsNull}|deadBeforeFam={deadBeforeRebuildFamily}|deadPrunedName={!deadAfterRebuildName}|deadPrunedFam={!deadAfterRebuildFamily}|events={eventsAfterRebuild}");
             Emit("trm.clearGlyphCache", $"after={countAfterClear > 0}|events={eventsAfterClear}");
             Emit("trm.rekey", $"oldNameGone={oldNameGone}|newNameFound={newNameFound}|oldFamGone={oldFamGone}|newFamFound={newFamFound}");
         }
@@ -404,11 +428,19 @@ public static class TextCoreEventsRunner
         Emit("fontatlas.toggleAlpha8", $"a0={a0}|a1={a1}|val={a1Val}|a2={a2}");
         Object.DestroyImmediate(alpha);
 
-        // End-to-end FontAsset.ClearFontAssetData with an unreadable atlas texture.
+        // End-to-end FontAsset.ClearFontAssetData with an unreadable atlas texture (same-size and zero-size).
         var legacyFont = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
         var fa = FontAsset.CreateFontAsset(legacyFont, 24, 4, GlyphRenderMode.SDFAA, 64, 64, AtlasPopulationMode.Dynamic, false);
         try
         {
+            fa.atlasTextures[0].Apply(false, true);
+            bool beforeSame = fa.atlasTextures[0].isReadable;
+            string clearSameRes = TryEval(() => { fa.ClearFontAssetData(false); return "ok"; });
+            bool afterSame = fa.atlasTextures[0].isReadable;
+            int sw = fa.atlasTextures[0].width;
+            int sh = fa.atlasTextures[0].height;
+            Emit("fontatlas.clearFontAssetDataSameSizeUnreadable", $"before={beforeSame}|res={clearSameRes}|after={afterSame}|size={sw}x{sh}");
+
             fa.atlasTextures[0].Apply(false, true);
             bool beforeReadable = fa.atlasTextures[0].isReadable;
             string clearRes = TryEval(() => { fa.ClearFontAssetData(true); return "ok"; });
