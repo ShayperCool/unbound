@@ -143,3 +143,14 @@ trees, inactive bodies, null list arguments, DOF-mismatch diagnostics, diverged-
 `PublishTransform` restoration, compound/trigger/no-collider `GetClosestPoint`, and parent-chain
 `SnapAnchorToClosestContact` (both `matchAnchors = false` and `matchAnchors = true` parent-anchor
 update control, root no-op, and skipping disabled intermediate articulation bodies).
+
+The `articulation-layers-ccd` profile (35 values from two byte-identical Linux Unity 6000.0.71f1
+batch Editor captures) measures `ArticulationBody.includeLayers`, `excludeLayers`, and
+`collisionDetectionMode`: defaults, inactive reads/writes, `Instantiate` cloning, static-wall
+and articulation-vs-articulation `excludeLayers`/`includeLayers` filtering (with `excludeLayers`
+taking precedence over `includeLayers`), compound child-collider inheritance, combined
+`Collider`/`ArticulationBody` masks, `Collider.layerOverridePriority` tie-breaking, live refilter
+after clearing `excludeLayers`, trigger overlaps, and `Discrete`/`Continuous`/`ContinuousDynamic`/
+`ContinuousSpeculative` CCD (including live switching from `Discrete` to `Continuous`, dynamic
+`Discrete` wall penetration vs `ContinuousDynamic`/`ContinuousSpeculative` stopping, and
+prismatic child-link CCD).

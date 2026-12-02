@@ -11,9 +11,10 @@
     "python3 tests/projects/jointprojection/articulations.py gate dynamics-$$ --profile articulation-dynamics",
     "python3 tests/projects/jointprojection/articulations.py gate mass-$$ --profile articulation-mass",
     "python3 tests/projects/jointprojection/articulations.py gate batch-$$ --profile articulation-batch",
-    "python3 tests/projects/jointprojection/articulations.py gate invdyn-$$ --profile articulation-invdyn"
+    "python3 tests/projects/jointprojection/articulations.py gate invdyn-$$ --profile articulation-invdyn",
+    "python3 tests/projects/jointprojection/articulations.py gate layers-ccd-$$ --profile articulation-layers-ccd"
   ],
-  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime|controls|drives|dynamics|mass|batch|invdyn))?: .*",
+  "summary": "jointprojection(?: articulation-(?:tree|axes|ownership|settings|runtime|controls|drives|dynamics|mass|batch|invdyn|layers-ccd))?: .*",
   "engine_paths": [
     "managed/UnityEngine/Physics/Joints.cs",
     "managed/UnityEngine/Physics/ArticulationBody.cs",
