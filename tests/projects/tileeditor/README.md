@@ -8,6 +8,8 @@ Measures `UnityEditor.TileBaseEditor` and `UnityEditor.TileEditor` in Unity 6000
 - `TileEditor.OnEnable` cached `SerializedProperty` fields (`m_Color`, `m_ColliderType`, `m_Sprite`, `m_InstancedGameObject`, `m_Flags`, `m_Transform`) and `TileEditor.RenderStaticPreview`.
 - `TileEditor.DoTilePreview`, `TileEditor.TransformMatrixOnGUI` (valid TRS, zero matrix, perspective matrix), and `TileEditor.OnInspectorGUI` (with sprite, without sprite, with `TileFlags.LockTransform`, and multi-object editing) in IMGUI `Layout` and `MouseDown` passes.
 
+Because `tbe.valid.pixels` and `te.rsp.pixels` render a `0.5f`-tinted sprite to `RGBA32` (`0.5 * 255 = 127.5`), NVIDIA OpenGLCore rounds those channels to `127` (`Reference/unity-6000.0.71f1/values.jsonl`) while macOS Metal rounds them to `128` (`Reference/unity-6000.0.71f1/metal/values.jsonl`); `run.py` sets `metal=True` so each platform compares against its graphics device reference.
+
 ## Commands
 
 ```sh
