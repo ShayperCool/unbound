@@ -1549,14 +1549,18 @@ namespace UnityEditor
 
     internal static class EditorFonts
     {
+        const string StandardFontPath = "Fonts/Inter/Inter-Regular.ttf";
         const string BoldFontPath = "Fonts/Inter/Inter-SemiBold.ttf";
         const string MiniFontPath = "Fonts/Inter/Inter-Small.ttf";
 
         static Font s_Standard;
+        static Font s_StandardUnmeasured;
         static Font s_Bold;
         static Font s_Mini;
 
-        internal static Font Standard => s_Standard ??= MakeFont("Inter-Regular");
+        internal static Font Standard => Compat.EditorGuiRestMeasured
+            ? (s_Standard != null ? s_Standard : s_Standard = LoadEditorFont(StandardFontPath, "Inter-Regular"))
+            : (s_StandardUnmeasured != null ? s_StandardUnmeasured : s_StandardUnmeasured = MakeFont("Inter-Regular"));
         internal static Font Bold => s_Bold != null ? s_Bold : s_Bold = LoadEditorFont(BoldFontPath, "Inter-SemiBold");
         internal static Font Mini => s_Mini != null ? s_Mini : s_Mini = LoadEditorFont(MiniFontPath, "Inter-Small");
 

@@ -265,6 +265,7 @@ public sealed class EditorGuiRestProbe : MonoBehaviour
             ReferenceEquals(stdF, boldF),
             ReferenceEquals(stdF, miniF));
         Put("styles.fonts.metrics",
+            FontInfo(stdF),
             FontInfo(boldF),
             FontInfo(miniF),
             FontInfo(miniBoldF));

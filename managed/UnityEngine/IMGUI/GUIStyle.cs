@@ -160,7 +160,7 @@ namespace UnityEngine
         public Texture2D[] scaledBackgrounds
         {
             get => m_ScaledBackgrounds;
-            set => m_ScaledBackgrounds = value ?? Array.Empty<Texture2D>();
+            set => m_ScaledBackgrounds = value == null || value.Length == 0 ? Array.Empty<Texture2D>() : (Texture2D[])value.Clone();
         }
 
         public Color textColor

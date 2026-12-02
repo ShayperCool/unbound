@@ -214,6 +214,16 @@ namespace UnityEngine.Tests
             Assert.Equal(14, hbl2.fontSize);
             Assert.Equal(TextAnchor.MiddleLeft, hbl2.alignment);
             Assert.Null(hbl2.hover.background);
+
+            // Setting scaledBackgrounds clones caller arrays so CopyFrom does not mutate them in place.
+            var texA = Track(new Texture2D(2, 2));
+            var texB = Track(new Texture2D(2, 2));
+            var sharedArr = new[] { texA };
+            hbl2.normal.scaledBackgrounds = sharedArr;
+            baseHelpBox.normal.scaledBackgrounds = new[] { texB };
+            var hbl3 = EditorStyles.helpBoxLabel;
+            Assert.Same(texA, sharedArr[0]);
+            Assert.Same(texB, hbl3.normal.scaledBackgrounds[0]);
         }
 
         [Fact]
