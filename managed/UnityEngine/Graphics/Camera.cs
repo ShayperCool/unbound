@@ -95,6 +95,7 @@ namespace UnityEngine
             s_Enabled.Remove(this);
             if (Compat.CameraSetupCurrentMeasured && ReferenceEquals(s_Current, this)) s_Current = null;
             LineRenderMeshes.Release(this);
+            CanvasSystem.MarkRenderOrderDirty();
         }
 
         // ------------------------------------------------------------------ statics

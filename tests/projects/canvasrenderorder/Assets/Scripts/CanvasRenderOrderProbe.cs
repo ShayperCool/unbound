@@ -223,17 +223,88 @@ public sealed class CanvasRenderOrderProbe : MonoBehaviour
 
             // Switching ScreenSpaceCamera -> ScreenSpaceOverlay preserves stored sortingLayerID,
             // while subsequent writes on Overlay are ignored; invalid layer IDs on Camera reset to 0.
+            // Also test non-overriding nested canvas under ScreenSpaceCamera and ScreenSpaceCamera with null camera.
+            var nCamPlain = MakeNested("NCamPlain", scDef.transform, false, 0, Color.yellow, raycaster: false);
+            nCamPlain.sortingLayerName = "Front";
+            nCamPlain.overrideSorting = true;
+            int idNestedPlainSet = nCamPlain.sortingLayerID;
+
+            var scNullSet = MakeRoot("SCNullSet", RenderMode.ScreenSpaceCamera, 0, Color.cyan);
+            scNullSet.sortingLayerName = "Front";
+            scNullSet.worldCamera = m_Cam;
+            int idNullCamSet = scNullSet.sortingLayerID;
+
             scFront.renderMode = RenderMode.ScreenSpaceOverlay;
             int idAfterSwitch = scFront.sortingLayerID;
             scFront.sortingLayerName = "Back";
             int idAfterOverlaySet = scFront.sortingLayerID;
             scBack.sortingLayerID = 999999;
             int idAfterInvalidSet = scBack.sortingLayerID;
-            Rec("layersCam.setter", $"{idAfterSwitch},{idAfterOverlaySet},{idAfterInvalidSet}");
+            Rec("layersCam.setter", $"{idAfterSwitch},{idAfterOverlaySet},{idAfterInvalidSet},{idNestedPlainSet},{idNullCamSet}");
 
             ClearScene();
             yield return null;
             yield return null;
+
+            // 5a2. ScreenSpaceCamera rotated 180 deg (planeDistance DESC vs world Z DESC) and equal planeDistance differing world Z
+            {
+                var rotCamGo = new GameObject("RotCam");
+                rotCamGo.transform.position = new Vector3(0f, 0f, 10f);
+                rotCamGo.transform.rotation = Quaternion.Euler(0f, 180f, 0f);
+                var rotCam = rotCamGo.AddComponent<Camera>();
+                rotCam.enabled = false;
+                var scFar = MakeRoot("SCFar", RenderMode.ScreenSpaceCamera, 0, Color.red);
+                scFar.worldCamera = rotCam;
+                scFar.planeDistance = 20f;
+                var scNear = MakeRoot("SCNear", RenderMode.ScreenSpaceCamera, 0, Color.green);
+                scNear.worldCamera = rotCam;
+                scNear.planeDistance = 5f;
+                yield return null;
+                yield return null;
+                RecOrders("camRot", scFar, scNear);
+                ClearScene();
+                DestroyImmediate(rotCamGo);
+                yield return null;
+                yield return null;
+
+                var camAGo = new GameObject("CamA");
+                camAGo.transform.position = new Vector3(0f, 0f, 0f);
+                var camA = camAGo.AddComponent<Camera>();
+                camA.enabled = false;
+                var camBGo = new GameObject("CamB");
+                camBGo.transform.position = new Vector3(0f, 0f, 5f);
+                var camB = camBGo.AddComponent<Camera>();
+                camB.enabled = false;
+                var scA = MakeRoot("SCA", RenderMode.ScreenSpaceCamera, 0, Color.red);
+                scA.worldCamera = camA;
+                scA.planeDistance = 10f;
+                var scB = MakeRoot("SCB", RenderMode.ScreenSpaceCamera, 0, Color.green);
+                scB.worldCamera = camB;
+                scB.planeDistance = 10f;
+                yield return null;
+                yield return null;
+                RecOrders("camTieZ", scA, scB);
+                // Move CamA farther in +Z than CamB: camera-space depth is still planeDistance (10), so order stays unchanged.
+                camAGo.transform.position = new Vector3(0f, 0f, 15f);
+                yield return null;
+                yield return null;
+                RecOrders("camTieZ.moved", scA, scB);
+
+                // Nested overriding canvases under one ScreenSpaceCamera root: camera-space Z descending breaks equal planeDistance.
+                var scNestFar = MakeNested("SCNestFar", scA.transform, true, 0, Color.blue, raycaster: false);
+                scNestFar.transform.localPosition = new Vector3(0f, 0f, 50f);
+                var scNestNear = MakeNested("SCNestNear", scA.transform, true, 0, Color.yellow, raycaster: false);
+                scNestNear.transform.localPosition = new Vector3(0f, 0f, -50f);
+                yield return null;
+                yield return null;
+                RecOrders("camNestZ", scA, scB, scNestFar, scNestNear);
+
+                ClearScene();
+                DestroyImmediate(camAGo);
+                DestroyImmediate(camBGo);
+                yield return null;
+                yield return null;
+            }
 
             // 5b. WorldSpace renderOrder ignores sortingOrder and orders by InstanceID ascending
             var wa = MakeWorld("WA", Vector3.zero, Color.red);

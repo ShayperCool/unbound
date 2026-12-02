@@ -178,6 +178,8 @@ namespace UnityEngine
                 if (m_PlaneDistance == value) return;
                 m_PlaneDistance = value;
                 CanvasSystem.MarkRenderOrderDirty();
+                if (m_RenderMode == RenderMode.ScreenSpaceCamera)
+                    CanvasSystem.MarkLayoutDirty(this);
             }
         }
         public int renderOrder => CanvasSystem.RenderOrderOf(this);
