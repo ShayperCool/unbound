@@ -595,14 +595,16 @@ namespace UnityEditor
                     {
                         _ = Entries;
                         var valid = new List<string>(searchInFolders.Length);
+                        bool expandedPackages = false;
                         foreach (var raw in searchInFolders)
                         {
-                            if (string.Equals(raw, "Packages", StringComparison.Ordinal))
+                            if (!expandedPackages && string.Equals(raw, "Packages", StringComparison.Ordinal))
                             {
+                                expandedPackages = true;
                                 valid.Add("Packages/");
                                 continue;
                             }
-                            string sanitized = raw == null ? "" : raw.Replace('\\', '/').TrimEnd('/');
+                            string sanitized = raw.Replace('\\', '/').TrimEnd('/');
                             if (s_ByPath.TryGetValue(sanitized, out var entry))
                             {
                                 if (entry.Kind == "folder")
