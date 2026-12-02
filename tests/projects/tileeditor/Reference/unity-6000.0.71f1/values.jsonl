@@ -15,7 +15,7 @@
 {"k":"targetless.tile.leakedPreview","v":"False"}
 {"k":"tbe.valid.observed","v":"pos=(0, 0, 0) go=Preview grid=True rend=True initSpr=True initCol=(0,0,0,0) initValidTrs=False"}
 {"k":"tbe.valid.meta","v":"32x32:RGBA32"}
-{"k":"tbe.valid.pixels","v":"255,0,0,255|0,128,0,255|0,0,128,255|255,128,0,255"}
+{"k":"tbe.valid.pixels","v":"255,0,0,255|0,127,0,255|0,0,127,255|255,127,0,255"}
 {"k":"tbe.valid.leakedPreview","v":"False"}
 {"k":"tbe.nullSprite.isNull","v":"True"}
 {"k":"tbe.nullSprite.calledGetTileData","v":"True"}
@@ -29,7 +29,7 @@
 {"k":"te.onEnable.m_Flags","v":"m_Flags"}
 {"k":"te.onEnable.m_Transform","v":"m_Transform"}
 {"k":"te.rsp.meta","v":"32x32:RGBA32"}
-{"k":"te.rsp.pixels","v":"0,0,128,255|128,255,0,255|0,0,0,0|0,0,0,0"}
+{"k":"te.rsp.pixels","v":"0,0,127,255|127,255,0,255|0,0,0,0|0,0,0,0"}
 {"k":"te.rsp.leakedPreview","v":"False"}
 {"k":"te.rspNull.isNull","v":"True"}
 {"k":"gui.layout.preview.null.logs","v":"<none>"}
