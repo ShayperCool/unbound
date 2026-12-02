@@ -113,7 +113,7 @@ namespace UnityEngine
             get
             {
                 if (!Compat.ArticulationPhysicsMeasured) return 0f;
-                PhysicsWorld.FlushArticulationSettings();
+                PhysicsWorld.FlushArticulation(this);
                 if (m_Link != 0 && m_ParentBody != null)
                     return B3.ua3_articulation_get_max_joint_velocity(m_Link);
                 return 0f;
@@ -280,7 +280,7 @@ namespace UnityEngine
         unsafe ArticulationReducedSpace ReadJointDofs(uint cacheFlag)
         {
             if (!Compat.ArticulationPhysicsMeasured) return default;
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             if (m_Link == 0 || m_ParentBody == null) return default;
             float* buf = stackalloc float[3];
             int count = B3.ua3_articulation_get_joint_dofs(m_Link, cacheFlag, buf);
@@ -296,7 +296,7 @@ namespace UnityEngine
         unsafe void WriteJointDofs(uint cacheFlag, ArticulationReducedSpace value)
         {
             if (!Compat.ArticulationPhysicsMeasured) return;
-            PhysicsWorld.FlushArticulationSettings();
+            PhysicsWorld.FlushArticulation(this);
             if (m_Link == 0 || m_ParentBody == null || value.dofCount <= 0 || value.dofCount > 3) return;
             float* buf = stackalloc float[3];
             for (int i = 0; i < value.dofCount; i++)

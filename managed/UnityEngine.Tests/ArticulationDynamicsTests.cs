@@ -174,12 +174,68 @@ namespace UnityEngine.Tests
             Assert.True(body.angularVelocity.x > 0.01f, $"Expected positive angularVelocity.x, got {body.angularVelocity}");
             Assert.True(body.angularVelocity.y > 0.1f, $"Expected positive angularVelocity.y, got {body.angularVelocity}");
 
-            // Defensive edge cases: PositiveInfinity limit survives sibling rebuild; non-finite TeleportRoot does not crash.
+            // Defensive edge cases: PositiveInfinity and NaN limits survive sibling rebuild without sentinel collision;
+            // non-finite TeleportRoot does not crash.
             body.maxLinearVelocity = float.PositiveInfinity;
             CreateBody("SiblingChild", Vector3.right * 2f, body.transform);
             Assert.True(float.IsPositiveInfinity(body.maxLinearVelocity));
+
+            body.maxLinearVelocity = float.NaN;
+            CreateBody("SiblingChild2", Vector3.left * 2f, body.transform);
+            Assert.True(float.IsNaN(body.maxLinearVelocity));
+
             body.TeleportRoot(new Vector3(float.NaN, 0f, 0f), Quaternion.identity);
             body.TeleportRoot(Vector3.zero, new Quaternion(float.NaN, 0f, 0f, 1f));
+        }
+
+        [Fact]
+        public void LivePhysicsGlobalsAndMassChangeAccumulatedForceCancellation()
+        {
+            if (!Compat.ArticulationPhysicsMeasured) return;
+            float savedSleep = Physics.sleepThreshold;
+            float savedMaxDep = Physics.defaultMaxDepenetrationVelocity;
+            float savedMaxAng = Physics.defaultMaxAngularSpeed;
+            try
+            {
+                // Ensure world is already initialized before modifying live globals.
+                Physics.Simulate(0.02f);
+                Physics.sleepThreshold = 0.25f;
+                Physics.defaultMaxDepenetrationVelocity = 4f;
+                Physics.defaultMaxAngularSpeed = 12f;
+
+                var body = CreateBody("LiveGlobalsRoot", new Vector3(0f, 50f, 0f));
+                body.useGravity = false;
+                body.linearDamping = 0f;
+                body.angularDamping = 0f;
+                Assert.Equal(0.25f, body.sleepThreshold, 4);
+                Assert.Equal(4f, body.maxDepenetrationVelocity, 4);
+                Assert.Equal(12f, body.maxAngularVelocity, 4);
+                Assert.Equal(100f, body.maxLinearVelocity, 4);
+
+                // Sibling rebuild picks up live Physics.sleepThreshold.
+                body.sleepThreshold = 0.75f;
+                CreateBody("LiveGlobalsChild", Vector3.right * 2f, body.transform);
+                Assert.Equal(0.25f, body.sleepThreshold, 4);
+
+                // Mass change after AddForce rescales GetAccumulatedForce from PhysX VelocityMod so -acc cancels motion.
+                body.mass = 2f;
+                Physics.Simulate(0.02f);
+                body.AddForce(new Vector3(4f, 0f, 0f), ForceMode.Force);
+                body.mass = 10f;
+                var acc = body.GetAccumulatedForce(0.02f);
+                Assert.Equal(20f, acc.x, 3);
+                Assert.Equal(0f, acc.y, 3);
+                Assert.Equal(0f, acc.z, 3);
+                body.AddForce(-acc, ForceMode.Force);
+                Physics.Simulate(0.02f);
+                Assert.Equal(0f, body.linearVelocity.x, 3);
+            }
+            finally
+            {
+                Physics.sleepThreshold = savedSleep;
+                Physics.defaultMaxDepenetrationVelocity = savedMaxDep;
+                Physics.defaultMaxAngularSpeed = savedMaxAng;
+            }
         }
 
         [Fact]

@@ -99,6 +99,7 @@ public:
 	// Velocity
 	virtual			PxVec3				getLinearVelocity()	const;
 	virtual			PxVec3				getAngularVelocity() const;
+	virtual			void				getAccumulatedVelocityMods(PxVec3& linearPerSec, PxVec3& linearPerStep, PxVec3& angularPerSec, PxVec3& angularPerStep) const;
 
 	virtual			bool				attachShape(PxShape& shape);
 
@@ -297,6 +298,14 @@ PxVec3 NpRigidBodyTemplate<APIClass>::getAngularVelocity() const
 	NP_READ_CHECK(NpActor::getOwnerScene(*this));
 
 	return mBody.getAngularVelocity();
+}
+
+template<class APIClass>
+void NpRigidBodyTemplate<APIClass>::getAccumulatedVelocityMods(PxVec3& linearPerSec, PxVec3& linearPerStep, PxVec3& angularPerSec, PxVec3& angularPerStep) const
+{
+	NP_READ_CHECK(NpActor::getOwnerScene(*this));
+
+	mBody.getAccumulatedVelocityMods(linearPerSec, linearPerStep, angularPerSec, angularPerStep);
 }
 
 

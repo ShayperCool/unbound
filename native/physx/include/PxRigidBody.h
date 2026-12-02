@@ -616,6 +616,8 @@ public:
 	*/
 	virtual		void			setForceAndTorque(const PxVec3& force, const PxVec3& torque, PxForceMode::Enum mode = PxForceMode::eFORCE) = 0;
 
+	virtual		void			getAccumulatedVelocityMods(PxVec3& linearPerSec, PxVec3& linearPerStep, PxVec3& angularPerSec, PxVec3& angularPerStep) const = 0;
+
 	/**
 	\brief Raises or clears a particular rigid body flag.
 	

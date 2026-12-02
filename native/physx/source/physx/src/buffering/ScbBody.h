@@ -249,6 +249,7 @@ public:
 	PX_INLINE		void				clearSpatialAcceleration(bool force, bool torque);
 	PX_INLINE		void				addSpatialVelocity(const PxVec3* linVelDelta, const PxVec3* angVelDelta);
 	PX_INLINE		void				clearSpatialVelocity(bool force, bool torque);
+	PX_INLINE		void				getAccumulatedVelocityMods(PxVec3& linearPerSec, PxVec3& linearPerStep, PxVec3& angularPerSec, PxVec3& angularPerStep) const;
 
 	PX_INLINE		bool				getKinematicTarget(PxTransform& p) const;
 	PX_INLINE		void				setKinematicTarget(const PxTransform& p);
@@ -646,6 +647,23 @@ PX_INLINE void Body::clearSpatialVelocity(bool force, bool torque)
 	{
 		Buf* b = getBodyBuffer();
 		resetAccumulator(b->mLinDeltaVelocity, b->mAngDeltaVelocity, Buf::BF_DeltaVelocityLinear, Buf::BF_DeltaVelocityAngular, Buf::BF_ClearDeltaVelocityLinear, PxU32(Buf::BF_ClearDeltaVelocityAngular), force, torque);
+	}
+}
+
+PX_INLINE void Body::getAccumulatedVelocityMods(PxVec3& linearPerSec, PxVec3& linearPerStep, PxVec3& angularPerSec, PxVec3& angularPerStep) const
+{
+	mBodyCore.getAccumulatedVelocityMods(linearPerSec, linearPerStep, angularPerSec, angularPerStep);
+	if(isBuffering())
+	{
+		const Buf* b = getBodyBuffer();
+		if(isBuffered(Buf::BF_ClearAccelerationLinear)) linearPerSec = PxVec3(0.0f);
+		if(isBuffered(Buf::BF_ClearAccelerationAngular)) angularPerSec = PxVec3(0.0f);
+		if(isBuffered(Buf::BF_ClearDeltaVelocityLinear)) linearPerStep = PxVec3(0.0f);
+		if(isBuffered(Buf::BF_ClearDeltaVelocityAngular)) angularPerStep = PxVec3(0.0f);
+		if(isBuffered(Buf::BF_AccelerationLinear)) linearPerSec += b->mLinAcceleration;
+		if(isBuffered(Buf::BF_AccelerationAngular)) angularPerSec += b->mAngAcceleration;
+		if(isBuffered(Buf::BF_DeltaVelocityLinear)) linearPerStep += b->mLinDeltaVelocity;
+		if(isBuffered(Buf::BF_DeltaVelocityAngular)) angularPerStep += b->mAngDeltaVelocity;
 	}
 }
 

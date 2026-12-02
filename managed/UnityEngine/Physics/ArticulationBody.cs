@@ -40,6 +40,7 @@ namespace UnityEngine
 
         internal PhysicsWorld.Space m_Space;
         internal PhysicsWorld.ArticulationTree m_Tree;
+        internal bool m_MassDirty;
         internal ArticulationBody m_ParentBody;
         internal int m_Index;
         internal ulong m_Link;
@@ -83,6 +84,7 @@ namespace UnityEngine
                 float next = Mathf.Max(1e-7f, value);
                 if (next.Equals(m_Settings.Mass)) return;
                 m_Settings.Mass = next;
+                m_MassDirty = true;
                 if (m_Space is { } space) space.ArticulationMassDirty = true;
             }
         }
@@ -275,10 +277,10 @@ namespace UnityEngine
         {
             // A new link starts with the current definition. Pending updates were for its predecessor.
             m_Link = link;
+            m_MassDirty = link != 0;
             m_JointFramesDirty = false;
             m_DrivesDirty = false;
             m_SimulationSettingsDirty = false;
-            ClearAccumulatedForces();
         }
 
         internal void ApplySimulationSettings()

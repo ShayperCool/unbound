@@ -27,6 +27,7 @@ namespace Unbound.Box3D
             internal ArticulationDriveDef DriveX, DriveY, DriveZ;
             internal float MaxJointVelocity;
             internal float MaxLinearVelocity, MaxAngularVelocity, MaxDepenetrationVelocity;
+            internal uint LimitOverrides;
         }
 
         internal const uint ArticulationCacheVelocity = 1u << 0;
@@ -36,7 +37,7 @@ namespace Unbound.Box3D
 
         [LibraryImport(Library)]
         internal static partial ulong ua3_articulation_create(uint world, ArticulationLinkDef* definitions,
-            uint count, int fixedBase, uint positionIterations, uint velocityIterations, ulong* handles);
+            uint count, int fixedBase, uint positionIterations, uint velocityIterations, float sleepThreshold, ulong* handles);
 
         [LibraryImport(Library)]
         internal static partial void ua3_articulation_destroy(uint world, ulong handle);
@@ -81,12 +82,17 @@ namespace Unbound.Box3D
         internal static partial Vector3 ua3_articulation_get_point_velocity(ulong handle, Vector3 point, int local);
 
         [LibraryImport(Library)]
-        internal static partial int ua3_articulation_add_force(ulong handle, Vector3 force, int mode, int relative,
-            int hasPosition, Vector3 position, out Vector3 appliedForce, out Vector3 appliedTorque);
+        internal static partial void ua3_articulation_add_force(ulong handle, Vector3 force, int mode, int relative,
+            int hasPosition, Vector3 position);
 
         [LibraryImport(Library)]
-        internal static partial int ua3_articulation_add_torque(ulong handle, Vector3 torque, int mode, int relative,
-            out Vector3 appliedTorque);
+        internal static partial void ua3_articulation_add_torque(ulong handle, Vector3 torque, int mode, int relative);
+
+        [LibraryImport(Library)]
+        internal static partial Vector3 ua3_articulation_get_accumulated_force(ulong handle, float step);
+
+        [LibraryImport(Library)]
+        internal static partial Vector3 ua3_articulation_get_accumulated_torque(ulong handle, float step);
 
         [LibraryImport(Library)]
         internal static partial void ua3_articulation_teleport_root(ulong handle, Vector3 position, Quaternion rotation);
