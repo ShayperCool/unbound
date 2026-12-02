@@ -1,5 +1,13 @@
 # Default state of implemented API types
 
+The Q814 Slice B1 static/abstract 2D and TerrainTools slice adds 7 excluded `@factory` rows and 7
+inventory entries for `UnityEditor.TerrainTools.BrushesOverlay` (`static`),
+`PaintDetailsToolUtility` (`static`), `TerrainInspectorUtility` (`static`),
+`TerrainPaintToolWithOverlaysBase` (`abstract`), `TerrainPaintToolWithOverlays\`1` (`open-generic`),
+`TerrainPaintTool\`1` (`open-generic`), and `UnityEditorInternal.SpriteMaskUtility` (`static`),
+appended before the completion row from two agreeing macOS Unity 6000.0.71f1 Editor captures; every
+earlier row and inventory entry is unchanged.
+
 The `TerrainCallbacks` slice adds one row and one inventory entry: the static `UnityEngine.TerrainCallbacks`, now written by hand, is excluded (`@factory` `static`), from two independent Linux GPU Editor captures (`6000.0.71f1`) that agree on it; earlier rows and inventory entries are unchanged.
 
 The low-level physics geometry slice (Q813) adds 22 rows and 7 inventory entries for the
