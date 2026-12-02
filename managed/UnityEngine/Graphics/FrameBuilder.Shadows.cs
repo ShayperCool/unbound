@@ -635,10 +635,12 @@ namespace Unbound.Runtime
             if (light.commandBufferCount == 0) return;
             light.CommandBuffersAt(evt, pass, s_LightBuffers);
             if (s_LightBuffers.Count == 0) return;
+            var buffers = s_LightBuffers.ToArray();
+            s_LightBuffers.Clear();
             var saved = GfxStream.Current;
             var previous = RenderTexture.active;
             RenderTexture.SetActiveQuietly(active);
-            foreach (var buffer in s_LightBuffers.ToArray())
+            foreach (var buffer in buffers)
             {
                 var context = new CommandBuffer.Context { Camera = camera, CameraTarget = camera.targetTexture };
                 try { buffer.ExecuteIn(context); }

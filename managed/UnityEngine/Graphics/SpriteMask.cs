@@ -266,6 +266,15 @@ namespace Unbound.Runtime
             s_Masks = null;
         }
 
+        internal static void ClearDomainState()
+        {
+            s_Camera = null;
+            s_Context = null;
+            s_Masks = null;
+            s_Stencil.Clear();
+            s_Wanted.Clear();
+        }
+
         /// <summary>A target's depth and stencil were cleared.</summary>
         internal static void Cleared(ulong color, ulong depth) => s_Stencil.Remove((color, depth));
 
