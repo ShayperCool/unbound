@@ -198,6 +198,15 @@ namespace Unbound.Runtime
             return attribute?.order ?? 0;
         }
 
+        internal static void SetExecutionOrder(Type type, int order)
+        {
+            if (type == null) return;
+            if (order == 0) ExecutionOrders.TryRemove(type, out _);
+            else ExecutionOrders[type] = order;
+            if (s_Cache.TryGetValue(type, out var cached))
+                cached.ExecutionOrder = OrderOf(type);
+        }
+
         /// <summary>The method Unity would call: declared on the type or a script base class.</summary>
         internal static MethodInfo Find(Type type, string name, Type[] parameters)
         {

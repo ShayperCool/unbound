@@ -8,12 +8,18 @@ using Xunit;
 
 namespace UnityEngine.Tests
 {
+    public sealed class MonoImporterPluginBehaviourA : MonoBehaviour { }
+    public sealed class MonoImporterPluginBehaviourB : MonoBehaviour { }
+    [DefaultExecutionOrder(100)]
+    public sealed class MonoImporterAttrOrderedBehaviour : MonoBehaviour { }
+
     /// <summary>MonoImporter (SetExecutionOrder, default references, icon) and ShaderImporter
     /// (GetShader, default/non-modifiable textures), measured against Unity 6000.0.71f1
     /// (tests/projects/monoshaderimporters).</summary>
     [Collection("EditorState")]
     public sealed class MonoAndShaderImportersTests : IDisposable
     {
+
         const string ScriptGuid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const string ScriptPath = "Assets/Scripts/Sample.cs";
         const string ShaderGuid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -24,6 +30,8 @@ namespace UnityEngine.Tests
         const string TexBPath = "Assets/Textures/TexB.png";
         const string MatGuid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
         const string MatPath = "Assets/Materials/Mat.mat";
+        const string BuiltinExtraGuid = "0000000000000000f000000000000000";
+        const string BuiltinDefaultGuid = "0000000000000000e000000000000000";
 
         const string SampleMonoMeta =
             "fileFormatVersion: 2\n" +
@@ -85,6 +93,9 @@ namespace UnityEngine.Tests
             AssetImporter.Evict(ScriptPath);
             AssetImporter.Evict(ShaderPath);
             GameDomain.SetExecutionOrders(null);
+            ScriptMessages.SetExecutionOrder(typeof(MonoImporterPluginBehaviourA), 0);
+            ScriptMessages.SetExecutionOrder(typeof(MonoImporterPluginBehaviourB), 0);
+            ScriptMessages.SetExecutionOrder(typeof(MonoImporterAttrOrderedBehaviour), 0);
             foreach (var obj in m_Objects)
                 if (obj != null) Object.DestroyImmediate(obj, true);
             m_Listing.Dispose();
@@ -124,8 +135,16 @@ namespace UnityEngine.Tests
             return Track((ShaderImporter)AssetImporter.FromMeta(ShaderPath, ShaderGuid, "ShaderImporter", body));
         }
 
+        sealed class LogCapture : ILogHandler
+        {
+            internal readonly List<(LogType Type, string Message)> Entries = new List<(LogType, string)>();
+            public void LogException(Exception exception, Object context) => Entries.Add((LogType.Exception, exception.Message));
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Entries.Add((logType, string.Format(System.Globalization.CultureInfo.InvariantCulture, format, args)));
+        }
+
         [Fact]
-        public void SetExecutionOrderWrapsInt16PersistsImmediatelyAndDoesNotFlushUnsavedImporterEdits()
+        public void SetExecutionOrderWrapsInt16PersistsStagedEditsAndResolvesHeldScript()
         {
             using var _ = TestRelease.Pin(TestRelease.Measured);
             using var engine = MainThreadCheck.Engine();
@@ -140,7 +159,9 @@ namespace UnityEngine.Tests
 
             using (AssetImporter.Importing(ScriptPath, importer))
             {
-                // Stage an unsaved icon edit on the cached MonoImporter before SetExecutionOrder.
+                // Stage an unsaved icon edit on the MonoImporter before SetExecutionOrder.
+                // Measured in Unity 6000.0.71f1 (mono.order.stagedEdits): SetExecutionOrder saves
+                // the MonoImporter settings (including staged icon/defaultReferences) and reimports.
                 importer.SetIcon(icon);
                 Assert.True(EditorUtility.IsDirty(importer));
 
@@ -151,9 +172,7 @@ namespace UnityEngine.Tests
                 var metaPath = Path.Combine(m_TempRoot, "Assets", "Scripts", "Sample.cs.meta");
                 var afterOrder = File.ReadAllText(metaPath);
                 Assert.Contains("executionOrder: -15536", afterOrder);
-                // Unsaved icon edit must NOT have been flushed prematurely by SetExecutionOrder.
-                Assert.Contains("icon: {instanceID: 0}", afterOrder);
-                Assert.True(EditorUtility.IsDirty(importer));
+                Assert.Contains($"icon: {{fileID: 2800000, guid: {TexAGuid}, type: 3}}", afterOrder);
 
                 // Script reference held across Invalidate (as after SaveAndReimport) still resolves via m_Guid.
                 AssetDatabaseRuntime.Invalidate(ScriptGuid);
@@ -161,17 +180,122 @@ namespace UnityEngine.Tests
                 Assert.Equal(15536, MonoImporter.GetExecutionOrder(script));
                 Assert.Contains("executionOrder: 15536", File.ReadAllText(metaPath));
 
-                // A subsequent ImporterMeta.Write must keep the updated executionOrder alongside the icon.
-                Assert.True(ImporterMeta.Write(importer));
-                var afterFullWrite = File.ReadAllText(metaPath);
-                Assert.Contains("executionOrder: 15536", afterFullWrite);
-                Assert.Contains($"icon: {{fileID: 2800000, guid: {TexAGuid}, type: 3}}", afterFullWrite);
+                // External .meta reload via ReadSettings wraps Int16 and syncs GameDomain so GetExecutionOrder updates.
+                var editedMeta = File.ReadAllText(metaPath).Replace("executionOrder: 15536", "executionOrder: 40000");
+                importer.ReadSettings(UnityYamlText.ParseTopLevel(editedMeta).Get("MonoImporter").ToNode());
+                Assert.Equal(unchecked((short)40000), MonoImporter.GetExecutionOrder(script));
 
                 // Resetting back to 0 overrides the prior non-zero order.
                 MonoImporter.SetExecutionOrder(script, 0);
                 Assert.Equal(0, MonoImporter.GetExecutionOrder(script));
                 Assert.Contains("executionOrder: 0", File.ReadAllText(metaPath));
             }
+        }
+
+        [Fact]
+        public void SetExecutionOrderUpdatesCachedScriptMessagesAndDoesNotAliasPluginScripts()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+
+            // Pre-populate ScriptMessages.s_Cache before SetExecutionOrder.
+            var cachedA = ScriptMessages.For(typeof(MonoImporterPluginBehaviourA));
+            var cachedB = ScriptMessages.For(typeof(MonoImporterPluginBehaviourB));
+            var cachedAttr = ScriptMessages.For(typeof(MonoImporterAttrOrderedBehaviour));
+            Assert.Equal(0, cachedA.ExecutionOrder);
+            Assert.Equal(0, cachedB.ExecutionOrder);
+            Assert.Equal(100, cachedAttr.ExecutionOrder);
+
+            // Two plugin DLL scripts sharing one DLL GUID must not alias each other.
+            const string dllGuid = "1234567890abcdef1234567890abcdef";
+            var scriptA = Track(MonoScript.ForPluginClass(typeof(MonoImporterPluginBehaviourA), dllGuid, 1001));
+            var scriptB = Track(MonoScript.ForPluginClass(typeof(MonoImporterPluginBehaviourB), dllGuid, 1002));
+            var scriptAttr = Track(MonoScript.ForPluginClass(typeof(MonoImporterAttrOrderedBehaviour), dllGuid, 1003));
+
+            MonoImporter.SetExecutionOrder(scriptA, -120);
+            Assert.Equal(-120, MonoImporter.GetExecutionOrder(scriptA));
+            Assert.Equal(-120, ScriptMessages.For(typeof(MonoImporterPluginBehaviourA)).ExecutionOrder);
+            Assert.Equal(0, MonoImporter.GetExecutionOrder(scriptB));
+            Assert.Equal(0, ScriptMessages.For(typeof(MonoImporterPluginBehaviourB)).ExecutionOrder);
+
+            // Setting order to non-zero overrides [DefaultExecutionOrder(100)] immediately in s_Cache;
+            // setting back to 0 removes the override so s_Cache matches startup (config.rs) and GetExecutionOrder stays 0.
+            MonoImporter.SetExecutionOrder(scriptAttr, -50);
+            Assert.Equal(-50, MonoImporter.GetExecutionOrder(scriptAttr));
+            Assert.Equal(-50, ScriptMessages.For(typeof(MonoImporterAttrOrderedBehaviour)).ExecutionOrder);
+            MonoImporter.SetExecutionOrder(scriptAttr, 0);
+            Assert.Equal(0, MonoImporter.GetExecutionOrder(scriptAttr));
+            Assert.Equal(100, ScriptMessages.For(typeof(MonoImporterAttrOrderedBehaviour)).ExecutionOrder);
+        }
+
+        [Fact]
+        public void SetExecutionOrderWarnsOnGuidOnlyScriptMetaWithoutMonoImporterSection()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+
+            var scriptFile = Path.Combine(m_TempRoot, "Assets", "Scripts", "Sample.cs");
+            const string guidOnlyMeta = "fileFormatVersion: 2\nguid: " + ScriptGuid + "\n";
+            File.WriteAllText(scriptFile, "public class Sample {}\n");
+            File.WriteAllText(scriptFile + ".meta", guidOnlyMeta);
+            var script = Track(new MonoScript(Array.Empty<byte>(), "Sample", ScriptGuid));
+            Adopt(ScriptGuid, ScriptPath, script, 11500000);
+
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new LogCapture();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                MonoImporter.SetExecutionOrder(script, 25);
+            }
+            finally
+            {
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+
+            Assert.Contains(capture.Entries, e => e.Type == LogType.Warning && e.Message.Contains("no MonoImporter section"));
+            Assert.Equal(25, MonoImporter.GetExecutionOrder(script));
+            Assert.Equal(guidOnlyMeta, File.ReadAllText(scriptFile + ".meta"));
+        }
+
+        [Fact]
+        public void BuiltinReferencesPreserveAndWriteTypeZeroAcrossRoundTripAndLiveSet()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            using var engine = MainThreadCheck.Engine();
+
+            // 1. Existing .meta containing built-in type: 0 refs must stay type: 0 when saving unrelated userData.
+            string presetMeta =
+                "fileFormatVersion: 2\n" +
+                "guid: " + ScriptGuid + "\n" +
+                "MonoImporter:\n" +
+                "  externalObjects: {}\n" +
+                "  serializedVersion: 2\n" +
+                "  defaultReferences:\n" +
+                "  - defaultMat: {fileID: 10303, guid: " + BuiltinExtraGuid + ", type: 0}\n" +
+                "  executionOrder: 0\n" +
+                "  icon: {fileID: 10305, guid: " + BuiltinDefaultGuid + ", type: 0}\n" +
+                "  userData: \n" +
+                "  assetBundleName: \n" +
+                "  assetBundleVariant: \n";
+
+            var importer = CreateMonoImporter(presetMeta);
+            var metaPath = Path.Combine(m_TempRoot, "Assets", "Scripts", "Sample.cs.meta");
+
+            importer.userData = "touched";
+            Assert.True(ImporterMeta.Write(importer));
+            var afterUserData = File.ReadAllText(metaPath);
+            Assert.Contains($"- defaultMat: {{fileID: 10303, guid: {BuiltinExtraGuid}, type: 0}}", afterUserData);
+            Assert.Contains($"icon: {{fileID: 10305, guid: {BuiltinDefaultGuid}, type: 0}}", afterUserData);
+
+            // 2. Setting a live built-in resource emits type: 0 (matching mono.refs.builtin).
+            var matShader = Track(Shader.Create("UnboundTest/BuiltinMat", 2000));
+            var builtinMat = Track(new Material(matShader) { name = "Default-Material" });
+            Adopt(BuiltinExtraGuid, "Resources/unity_builtin_extra", builtinMat, 10303, nativeAsset: false);
+
+            importer.SetDefaultReferences(new[] { "builtin" }, new Object[] { builtinMat });
+            Assert.True(ImporterMeta.Write(importer));
+            Assert.Contains($"- builtin: {{fileID: 10303, guid: {BuiltinExtraGuid}, type: 0}}", File.ReadAllText(metaPath));
         }
 
         [Fact]
@@ -191,6 +315,8 @@ namespace UnityEngine.Tests
             var runtimeTex = Track(new Texture2D(2, 2) { name = "RuntimeTex" });
 
             Assert.Throws<ArgumentException>(() => importer.SetDefaultReferences(new[] { "a", "b" }, new Object[] { texA }));
+            Assert.Throws<ArgumentException>(() => importer.SetDefaultReferences(new[] { "a" }, null));
+            Assert.Throws<ArgumentException>(() => importer.SetDefaultReferences(null, new Object[] { texA }));
 
             using (AssetImporter.Importing(ScriptPath, importer))
             {
@@ -302,7 +428,11 @@ namespace UnityEngine.Tests
 
             Assert.Same(shader, importer.GetShader());
             Assert.Throws<ArgumentException>(() => importer.SetDefaultTextures(new[] { "_A", "_B" }, new Texture[] { texA }));
+            Assert.Throws<ArgumentException>(() => importer.SetDefaultTextures(new[] { "_A" }, null));
+            Assert.Throws<ArgumentException>(() => importer.SetDefaultTextures(null, new Texture[] { texA }));
             Assert.Throws<ArgumentException>(() => importer.SetNonModifiableTextures(new[] { "_A" }, new Texture[] { texA, texB }));
+            Assert.Throws<ArgumentException>(() => importer.SetNonModifiableTextures(new[] { "_A" }, null));
+            Assert.Throws<ArgumentException>(() => importer.SetNonModifiableTextures(null, new Texture[] { texA }));
 
             importer.SetDefaultTextures(new[] { "_MainTex", "_MainTex", "_Runtime" }, new Texture[] { texA, texB, runtimeTex });
             importer.SetNonModifiableTextures(new[] { "_Locked", "_Null" }, new Texture[] { texB, null });

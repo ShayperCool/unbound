@@ -41,12 +41,12 @@ namespace UnityEditor
 
         internal static void SetList<T>(List<NamedRef> list, string[] names, T[] values) where T : Object
         {
-            if (names == null || values == null)
+            if (names == null && values == null)
             {
                 list.Clear();
                 return;
             }
-            if (names.Length != values.Length)
+            if (names == null || values == null || names.Length != values.Length)
                 throw new ArgumentException("Name and target arrays must have the same length.");
             list.Clear();
             for (int i = 0; i < names.Length; i++)
@@ -95,6 +95,14 @@ namespace UnityEditor
             return null;
         }
 
+        static bool IsBuiltinGuid(string guid)
+        {
+            if (guid == null || !guid.StartsWith("0000000000000000", StringComparison.Ordinal))
+                return false;
+            try { return UnityYamlWriter.Writer.IsBuiltinGuid(guid); }
+            catch (InvalidOperationException) { return guid != "00000000000000001000000000000000"; }
+        }
+
         internal static YText FormatObjectRef(Object live, ObjectRef stored, bool hasLive)
         {
             if (!hasLive)
@@ -106,7 +114,7 @@ namespace UnityEditor
             {
                 return ZeroInstanceIdMap();
             }
-            int type = AssetDatabase.IsNativeAsset(live) ? 2 : 3;
+            int type = IsBuiltinGuid(guid) ? 0 : AssetDatabase.IsNativeAsset(live) ? 2 : 3;
             return ExternalRefMap(fileId, guid, type);
         }
 
@@ -114,7 +122,7 @@ namespace UnityEditor
         {
             if (stored.IsNull || string.IsNullOrEmpty(stored.Guid))
                 return ZeroInstanceIdMap();
-            int type = stored.Type != 0 ? stored.Type : 3;
+            int type = IsBuiltinGuid(stored.Guid) ? 0 : (stored.Type != 0 ? stored.Type : 3);
             return ExternalRefMap(stored.FileId, stored.Guid, type);
         }
 
@@ -169,11 +177,13 @@ namespace UnityEditor
 
         internal override void ReadSettings(YNode body)
         {
-            m_ExecutionOrder = body?.Int("executionOrder") ?? 0;
+            m_ExecutionOrder = unchecked((short)(body?.Int("executionOrder") ?? 0));
             m_IconStored = body?.Ref("icon") ?? default;
             m_IconLive = null;
             m_HasIconLive = false;
             ImporterMetaRefs.ReadList(body, "defaultReferences", m_DefaultReferences);
+            if (m_Loaded && Compat.MonoShaderImportersMeasured && !string.IsNullOrEmpty(m_Guid))
+                GameDomain.SetExecutionOrder(m_Guid, m_ExecutionOrder);
         }
 
         internal override bool WriteCustomMeta(YText section)
@@ -189,6 +199,9 @@ namespace UnityEditor
             if (Compat.MonoShaderImportersMeasured && Native.IsReady)
                 ReloadSettings();
         }
+
+        internal static bool IsSingleScriptAsset(MonoScript script) =>
+            !script.m_FromPlugin && script.m_FileId == MonoScript.ScriptFileId;
 
         internal static void ResolveScriptLocation(MonoScript script, out string guid, out string path)
         {
@@ -208,9 +221,9 @@ namespace UnityEditor
             catch (InvalidOperationException) { path = ""; }
         }
 
-        /// <summary>Sets a script's execution order (stored as signed 16-bit integer) and writes
-        /// <c>executionOrder</c> into its <c>.meta</c> immediately (matches Unity 6000.0.71f1,
-        /// tests/projects/monoshaderimporters mono.order.*).</summary>
+        /// <summary>Sets a script's execution order (stored as signed 16-bit integer), saves the
+        /// <see cref="MonoImporter"/> settings into its <c>.meta</c>, and reimports the script
+        /// (matches Unity 6000.0.71f1, tests/projects/monoshaderimporters mono.order.*).</summary>
         [Unbound.ImplementedIn(Compat.MonoShaderImportersFamily)]
         public static void SetExecutionOrder(MonoScript script, int order)
         {
@@ -221,39 +234,39 @@ namespace UnityEditor
             }
             if (script == null) throw new ArgumentNullException(nameof(script));
             int stored = unchecked((short)order);
+            var type = script.GetClass();
+            if (type != null) ScriptMessages.SetExecutionOrder(type, stored);
+            if (!IsSingleScriptAsset(script)) return;
             ResolveScriptLocation(script, out var guid, out var path);
             if (!string.IsNullOrEmpty(guid))
                 GameDomain.SetExecutionOrder(guid, stored);
-            var type = script.GetClass();
-            if (type != null) ScriptMessages.ExecutionOrders[type] = stored;
-            if (!string.IsNullOrEmpty(path))
-                WriteExecutionOrder(path, stored);
-        }
-
-        static void WriteExecutionOrder(string path, int stored)
-        {
-            if (AssetImporter.TryGetCached(path) is MonoImporter cached)
-                cached.m_ExecutionOrder = stored;
-            if (!AssetDatabase.Editable(path)) return;
+            if (string.IsNullOrEmpty(path) || !AssetDatabase.Editable(path)) return;
             var meta = AssetDatabase.FileOf(path) + ".meta";
             if (!File.Exists(meta)) return;
             try
             {
-                var text = File.ReadAllText(meta);
-                var root = UnityYamlText.ParseTopLevel(text);
+                var root = UnityYamlText.ParseTopLevel(File.ReadAllText(meta));
                 var section = root.Get("MonoImporter");
-                if (section == null || section.Kind != YKind.Map) return;
-                section.Set("executionOrder", YText.Scalar(stored.ToString(CultureInfo.InvariantCulture)));
-                var written = UnityYamlText.WriteTopLevel(root);
-                if (written != text.Replace("\r\n", "\n"))
+                if (section == null || section.Kind != YKind.Map)
                 {
-                    File.WriteAllText(meta, written);
-                    ProjectImports.Wrote(meta);
+                    Debug.LogWarning($"Unbound: {path}.meta has no MonoImporter section; executionOrder was not written to disk.");
+                    return;
                 }
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
-                Debug.LogError($"Unbound: writing the .meta of {path}: {e.Message}");
+                Debug.LogError($"Unbound: reading the .meta of {path}: {e.Message}");
+                return;
+            }
+            if (AssetImporter.GetAtPath(path) is MonoImporter importer)
+            {
+                importer.m_ExecutionOrder = stored;
+                importer.m_SettingsChanged = true;
+                EditorUtility.SetDirty(importer);
+                if (Native.IsReady)
+                    importer.SaveAndReimport();
+                else
+                    ImporterMeta.Write(importer);
             }
         }
 

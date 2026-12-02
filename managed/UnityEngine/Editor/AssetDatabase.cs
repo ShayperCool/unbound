@@ -892,12 +892,12 @@ namespace UnityEditor
         internal long m_FileId = ScriptFileId;
         /// <summary>A plugin DLL's script: the class it stands for, which GetClass answers.</summary>
         Type m_PluginClass;
-        bool m_FromPlugin;
+        internal bool m_FromPlugin;
 
         internal bool HoldsDomainType(System.Runtime.Loader.AssemblyLoadContext context) =>
             m_PluginClass != null && GameDomain.BelongsTo(m_PluginClass, context);
 
-        const long ScriptFileId = 11500000;
+        internal const long ScriptFileId = 11500000;
 
         public MonoScript() { }
 

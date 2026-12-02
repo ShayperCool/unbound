@@ -193,7 +193,7 @@ namespace Unbound.Runtime
             s_ExecutionOrders ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             s_ExecutionOrders[guid] = order;
             var type = ResolveScript(guid, 11500000);
-            if (type != null) ScriptMessages.ExecutionOrders[type] = order;
+            if (type != null) ScriptMessages.SetExecutionOrder(type, order);
         }
 
         internal static bool TryGetExecutionOrder(string guid, out int order)
@@ -210,7 +210,7 @@ namespace Unbound.Runtime
             foreach (var (guid, order) in s_ExecutionOrders)
             {
                 var type = ResolveScript(guid, 11500000);
-                if (type != null) ScriptMessages.ExecutionOrders[type] = order;
+                if (type != null) ScriptMessages.SetExecutionOrder(type, order);
             }
         }
 

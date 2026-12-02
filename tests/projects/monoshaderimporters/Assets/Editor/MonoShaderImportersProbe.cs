@@ -13,6 +13,16 @@ using Object = UnityEngine.Object;
 /// and ShaderImporter (GetShader, SetDefaultTextures, GetDefaultTexture,
 /// SetNonModifiableTextures, GetNonModifiableTexture), including .meta persistence.
 /// </summary>
+public sealed class MonoShaderPostprocessTracker : AssetPostprocessor
+{
+    internal static readonly List<string> Imported = new List<string>();
+
+    static void OnPostprocessAllAssets(string[] importedAssets, string[] deletedAssets, string[] movedAssets, string[] movedFromAssetPaths)
+    {
+        if (importedAssets != null) Imported.AddRange(importedAssets);
+    }
+}
+
 public static class MonoShaderImportersProbe
 {
     static readonly MethodInfo s_GetDefaultRefOut = typeof(MonoImporter).GetMethod(
@@ -419,6 +429,36 @@ public static class MonoShaderImportersProbe
                 return "def=" + DescribeObj(after.GetDefaultTexture("_MainTex"))
                     + "|nm=" + DescribeObj(after.GetNonModifiableTexture("_LockedTex"))
                     + "|meta=" + ReadMetaLines(blankPath, "defaultTextures", "nonModifiableTextures");
+            }));
+
+            // ============================================================
+            // 6. Built-in reference type & SetExecutionOrder staged edits / reimport
+            // ============================================================
+            Add("mono.refs.builtin", TryCall(() =>
+            {
+                var builtinMat = AssetDatabase.GetBuiltinExtraResource<Material>("Default-Material.mat");
+                var fresh = (MonoImporter)AssetImporter.GetAtPath(defPath);
+                fresh.SetDefaultReferences(new[] { "builtin" }, new Object[] { builtinMat });
+                fresh.SaveAndReimport();
+                var after = (MonoImporter)AssetImporter.GetAtPath(defPath);
+                return "after=" + DescribeObj(after.GetDefaultReference("builtin"))
+                    + "|metaAfter=" + ReadMetaLines(defPath, "defaultReferences");
+            }));
+
+            Add("mono.order.stagedEdits", TryCall(() =>
+            {
+                var imp = (MonoImporter)AssetImporter.GetAtPath(defPath);
+                imp.SetIcon(tex1);
+                imp.SetDefaultReferences(new[] { "staged" }, new Object[] { secTex });
+                MonoShaderPostprocessTracker.Imported.Clear();
+                MonoImporter.SetExecutionOrder(defScript, 55);
+                var fresh = (MonoImporter)AssetImporter.GetAtPath(defPath);
+                return "reimported=" + MonoShaderPostprocessTracker.Imported.Contains(defPath)
+                    + "|impIcon=" + DescribeObj(imp.GetIcon())
+                    + "|impRef=" + DescribeObj(imp.GetDefaultReference("staged"))
+                    + "|freshIcon=" + DescribeObj(fresh.GetIcon())
+                    + "|freshRef=" + DescribeObj(fresh.GetDefaultReference("staged"))
+                    + "|meta=" + ReadMetaLines(defPath, "executionOrder", "icon", "defaultReferences");
             }));
         }
         finally

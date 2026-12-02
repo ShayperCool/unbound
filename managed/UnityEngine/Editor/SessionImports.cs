@@ -69,9 +69,9 @@ namespace UnityEditor
 
         static bool Reported => s_Muted == 0 && !EditorInitialization.DomainLoading;
 
-        internal static void Imported(string path, bool bytesChanged = false)
+        internal static void Imported(string path, bool bytesChanged = false, bool includeScript = false)
         {
-            if (!Reported || string.IsNullOrEmpty(path) || IsScript(path)) return;
+            if (!Reported || string.IsNullOrEmpty(path) || (!includeScript && IsScript(path))) return;
             if (bytesChanged) s_BytesChanged = true;
             if (s_ImportedSet.Add(path)) s_Imported.Add(path);
             Ended();
