@@ -542,6 +542,7 @@ namespace UnityEditor
         internal static float DoRadiusHandle(Quaternion rotation, Vector3 position, float radius, bool handlesOnly)
         {
             if (!ManipMeasured(nameof(DoRadiusHandle))) return default;
+            EditorGUI.RequireGUI();
             Vector3 planeNormal;
             float frontAngle = 90f;
             for (int i = 0; i < 6; i++)
@@ -950,6 +951,7 @@ namespace UnityEditor
         {
             if (!ManipMeasured(nameof(DoPositionHandle))) return default;
             var ids = PosIds.Default;
+            EditorGUI.RequireGUI();
             Event evt = Event.current;
             switch (evt.type)
             {
@@ -1175,9 +1177,8 @@ namespace UnityEditor
 
         static Quaternion DoRotationHandleCore(RotIds ids, Quaternion rotation, Vector3 position, RotParam param)
         {
+            EditorGUI.RequireGUI();
             Event evt = Event.current;
-            if (evt == null)
-                throw new NullReferenceException("Object reference not set to an instance of an object");
             Vector3 camForward = inverseMatrix.MultiplyVector(Camera.current != null ? Camera.current.transform.forward : Vector3.forward);
 
             float size = HandleUtility.GetHandleSize(position);
@@ -1265,6 +1266,7 @@ namespace UnityEditor
 
         static Vector3 DoScaleHandleCore(ScaleIds ids, Vector3 scale, Vector3 position, Quaternion rotation, float handleSize, ScaleParam param, bool isProportionalScale = false)
         {
+            EditorGUI.RequireGUI();
             Vector3 handlePosition = matrix.MultiplyPoint3x4(position);
             Matrix4x4 drawToWorld = matrix * Matrix4x4.TRS(position, rotation, Vector3.one);
             Matrix4x4 invDrawToWorld = drawToWorld.inverse;
@@ -1375,6 +1377,7 @@ namespace UnityEditor
 
         static void TransformHandleCore(TransformIds ids, ref Vector3 position, ref Quaternion rotation, ref Vector3 scale, TransformParam param)
         {
+            EditorGUI.RequireGUI();
             Quaternion workingRotation = rotation;
             PosParam pParam = param.position;
             RotParam rParam = param.rotation;
@@ -1625,6 +1628,7 @@ namespace UnityEditorInternal
         internal static bool Do(int id, Vector3 position, Quaternion direction, float size, float pickSize, Handles.CapFunction capFunction, bool useLayoutAndMouseMove)
         {
             if (!Measured(nameof(Do))) return default;
+            EditorGUI.RequireGUI();
             if (!useLayoutAndMouseMove)
             {
                 Event evt = Event.current;
@@ -1641,6 +1645,7 @@ namespace UnityEditorInternal
         public static bool Do(int id, Vector3 position, Quaternion direction, float size, float pickSize, Handles.CapFunction capFunction)
         {
             if (!Measured(nameof(Do))) return default;
+            EditorGUI.RequireGUI();
             Event evt = Event.current;
             switch (evt.GetTypeForControl(id))
             {
@@ -1714,6 +1719,7 @@ namespace UnityEditorInternal
         internal static Vector3 Do(int id, Vector3 position, Vector3 offset, Vector3 handleDirection, Vector3 slideDirection, float size, Handles.CapFunction capFunction, float snap)
         {
             if (!Measured(nameof(Do))) return default;
+            EditorGUI.RequireGUI();
             Event evt = Event.current;
             switch (evt.GetTypeForControl(id))
             {
@@ -1732,9 +1738,7 @@ namespace UnityEditorInternal
                         s_ConstraintOrigin = Handles.matrix.MultiplyPoint3x4(position);
                         s_StartPosition = position;
                         s_ConstraintDirection = Handles.matrix.MultiplyVector(slideDirection);
-                        Vector3 point = Vector3.zero;
-                        s_HandleOffset = Camera.current != null
-                            && HandleUtility.CalcPositionOnConstraint(Camera.current, evt.mousePosition, s_ConstraintOrigin, s_ConstraintDirection, out point)
+                        s_HandleOffset = HandleUtility.CalcPositionOnConstraint(Camera.current, evt.mousePosition, s_ConstraintOrigin, s_ConstraintDirection, out Vector3 point)
                             ? s_ConstraintOrigin - point
                             : Vector3.zero;
                         evt.Use();
@@ -1746,8 +1750,7 @@ namespace UnityEditorInternal
                     capFunction?.Invoke(id, position + offset, ToQuaternion(handleDirection), size, EventType.Layout);
                     if (GUIUtility.hotControl == id)
                     {
-                        if (Camera.current != null
-                            && HandleUtility.CalcPositionOnConstraint(Camera.current, evt.mousePosition, s_ConstraintOrigin, s_ConstraintDirection, out Vector3 worldPosition))
+                        if (HandleUtility.CalcPositionOnConstraint(Camera.current, evt.mousePosition, s_ConstraintOrigin, s_ConstraintDirection, out Vector3 worldPosition))
                         {
                             Vector3 handleOffset = s_StartHandleSize != 0f
                                 ? s_HandleOffset * (HandleUtility.GetHandleSize(worldPosition) / s_StartHandleSize)
@@ -1879,6 +1882,7 @@ namespace UnityEditorInternal
             Quaternion rotation = Quaternion.LookRotation(handleDir, slideDir1);
             Vector2 deltaDistance = Vector2.zero;
 
+            EditorGUI.RequireGUI();
             Event evt = Event.current;
             switch (evt.GetTypeForControl(id))
             {
@@ -2005,6 +2009,7 @@ namespace UnityEditorInternal
         public static Vector3 Do(int id, Vector3 position, float size, Vector3 snap, Handles.CapFunction handleFunction)
         {
             if (!Measured(nameof(Do))) return default;
+            EditorGUI.RequireGUI();
             Vector3 worldPos = Handles.matrix.MultiplyPoint(position);
             Matrix4x4 origMatrix = Handles.matrix;
 
@@ -2014,11 +2019,7 @@ namespace UnityEditorInternal
                 case EventType.MouseMove:
                 case EventType.Layout:
                     Handles.matrix = Matrix4x4.identity;
-                    try
-                    {
-                        Quaternion rot = Camera.current != null ? Camera.current.transform.rotation : Quaternion.identity;
-                        handleFunction?.Invoke(id, worldPos, rot, size, EventType.Layout);
-                    }
+                    try { handleFunction?.Invoke(id, worldPos, Camera.current.transform.rotation, size, EventType.Layout); }
                     finally { Handles.matrix = origMatrix; }
                     break;
                 case EventType.MouseDown:
@@ -2047,15 +2048,14 @@ namespace UnityEditorInternal
                             Vector2 mouseDelta = evt.mousePosition - s_CurrentMousePositionScreen;
                             s_CurrentMousePositionScreen += mouseDelta;
                             s_CurrentMousePosition += new Vector2(mouseDelta.x, -mouseDelta.y) * EditorGUIUtility.pixelsPerPoint;
-                            if (Camera.current != null)
-                            {
-                                Vector3 screenPos = Camera.current.WorldToScreenPoint(Handles.matrix.MultiplyPoint(s_StartPosition));
-                                screenPos += (Vector3)(s_CurrentMousePosition - s_StartMousePosition);
-                                position = Handles.inverseMatrix.MultiplyPoint(Camera.current.ScreenToWorldPoint(screenPos));
-                            }
+                            Vector3 screenPos = Camera.current.WorldToScreenPoint(Handles.matrix.MultiplyPoint(s_StartPosition));
+                            screenPos += (Vector3)(s_CurrentMousePosition - s_StartMousePosition);
+                            position = Handles.inverseMatrix.MultiplyPoint(Camera.current.ScreenToWorldPoint(screenPos));
 
                             if (Tools.vertexDragging)
                             {
+                                if (HandleUtility.ignoreRaySnapObjects == null)
+                                    Stubs.Ignored("UnityEditorInternal.FreeMove.Do", "vertex-dragging ignore list (Handles.SetupIgnoreRaySnapObjects) is not yet implemented");
                                 if (HandleUtility.FindNearestVertex(evt.mousePosition, null, out Vector3 near))
                                     position = Handles.inverseMatrix.MultiplyPoint(near);
                             }
@@ -2083,11 +2083,7 @@ namespace UnityEditorInternal
                 case EventType.Repaint:
                     Handles.SetupHandleColor(id, evt, out Color prevColor, out _);
                     Handles.matrix = Matrix4x4.identity;
-                    try
-                    {
-                        Quaternion rot = Camera.current != null ? Camera.current.transform.rotation : Quaternion.identity;
-                        handleFunction?.Invoke(id, worldPos, rot, size, EventType.Repaint);
-                    }
+                    try { handleFunction?.Invoke(id, worldPos, Camera.current.transform.rotation, size, EventType.Repaint); }
                     finally
                     {
                         Handles.matrix = origMatrix;
@@ -2135,6 +2131,7 @@ namespace UnityEditorInternal
         public static Quaternion Do(int id, Quaternion rotation, Vector3 position, Vector3 axis, float size, bool cutoffPlane, float snap, bool enableRayDrag, bool showHotArc, Color fillColor)
         {
             if (!Measured(nameof(Do))) return default;
+            EditorGUI.RequireGUI();
             Vector3 cam = Handles.inverseMatrix.MultiplyVector(Camera.current != null ? Camera.current.transform.forward : Vector3.forward);
             if (Mathf.Abs(Vector3.Dot(cam, axis)) > 0.999f)
                 cutoffPlane = false;
@@ -2312,6 +2309,7 @@ namespace UnityEditorInternal
         internal static Quaternion Do(int id, Quaternion rotation, Vector3 position, float size, bool drawCircle)
         {
             if (!Measured(nameof(Do))) return default;
+            EditorGUI.RequireGUI();
             Vector3 worldPos = Handles.matrix.MultiplyPoint(position);
             Matrix4x4 origMatrix = Handles.matrix;
 
@@ -2342,11 +2340,10 @@ namespace UnityEditorInternal
                         {
                             Stubs.Ignored("UnityEditorInternal.FreeRotate.Do", "ray-snap look-at rotation (HandleUtility.RaySnap) is not yet implemented");
                         }
-                        else if (Camera.current != null)
+                        else
                         {
                             Vector3 rotDir = Camera.current.transform.TransformDirection(new Vector3(-evt.delta.y, -evt.delta.x, 0f));
-                            if (rotDir.sqrMagnitude > 1e-12f)
-                                rotation = Quaternion.AngleAxis(evt.delta.magnitude, rotDir.normalized) * rotation;
+                            rotation = Quaternion.AngleAxis(evt.delta.magnitude, rotDir.normalized) * rotation;
                         }
                         GUI.changed = true;
                         evt.Use();
@@ -2375,15 +2372,12 @@ namespace UnityEditorInternal
                     Handles.matrix = Matrix4x4.identity;
                     try
                     {
-                        if (Camera.current != null)
+                        if (drawCircle)
+                            Handles.DrawWireDisc(worldPos, Camera.current.transform.forward, size, thickness);
+                        if (isHover || isHot)
                         {
-                            if (drawCircle)
-                                Handles.DrawWireDisc(worldPos, Camera.current.transform.forward, size, thickness);
-                            if (isHover || isHot)
-                            {
-                                Handles.color = s_DimmingColor;
-                                Handles.DrawSolidDisc(worldPos, Camera.current.transform.forward, size);
-                            }
+                            Handles.color = s_DimmingColor;
+                            Handles.DrawSolidDisc(worldPos, Camera.current.transform.forward, size);
                         }
                     }
                     finally
@@ -2439,6 +2433,7 @@ namespace UnityEditorInternal
         internal static float DoAxis(int id, float scale, Vector3 position, Vector3 direction, Quaternion rotation, float size, float snap, float handleOffset, float lineScale)
         {
             if (!Measured(nameof(DoAxis))) return default;
+            EditorGUI.RequireGUI();
             if (GUIUtility.hotControl == id)
                 Handles.handleLength = size * scale / s_StartScale;
 
@@ -2519,6 +2514,7 @@ namespace UnityEditorInternal
         public static float DoCenter(int id, float value, Vector3 position, Quaternion rotation, float size, Handles.CapFunction capFunction, float snap)
         {
             if (!Measured(nameof(DoCenter))) return default;
+            EditorGUI.RequireGUI();
             Event evt = Event.current;
             switch (evt.GetTypeForControl(id))
             {
