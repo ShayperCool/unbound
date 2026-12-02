@@ -22,6 +22,7 @@ public class UitkProbe : MonoBehaviour
     Material m_Cmp;
     Material m_Raw;
     Material m_BlitRaw;
+    Material m_BlitCmp;
     RenderTexture m_OutRt;
     Texture2D m_Read;
     MethodInfo m_SetShadowMode;
@@ -45,6 +46,7 @@ public class UitkProbe : MonoBehaviour
             m_Cmp = new Material(Shader.Find("Probe/ShadowSampling/SampleCmp"));
             m_Raw = new Material(Shader.Find("Probe/ShadowSampling/SampleRaw"));
             m_BlitRaw = new Material(Shader.Find("Probe/ShadowSampling/BlitRaw"));
+            m_BlitCmp = new Material(Shader.Find("Probe/ShadowSampling/BlitCmp"));
             m_OutRt = new RenderTexture(1, 1, 0, RenderTextureFormat.RFloat);
             m_OutRt.Create();
             m_Read = new Texture2D(1, 1, TextureFormat.RFloat, false, true);
@@ -259,31 +261,65 @@ public class UitkProbe : MonoBehaviour
 
         var copyRt = new RenderTexture(16, 16, 0, RenderTextureFormat.RFloat);
         copyRt.Create();
+        var cmpBeforeRt = new RenderTexture(16, 16, 0, RenderTextureFormat.RFloat);
+        cmpBeforeRt.Create();
+        var cmpAfterRt = new RenderTexture(16, 16, 0, RenderTextureFormat.RFloat);
+        cmpAfterRt.Create();
 
-        var cmd = new CommandBuffer { name = "AfterShadowRaw" };
-        cmd.SetShadowSamplingMode(BuiltinRenderTextureType.CurrentActive, ShadowSamplingMode.RawDepth);
-        cmd.Blit(BuiltinRenderTextureType.CurrentActive, copyRt, m_BlitRaw);
-        light.AddCommandBuffer(LightEvent.AfterShadowMap, cmd);
-
+        // Pass A: Blit(CurrentActive, cmpBeforeRt, BlitCmp) WITHOUT SetShadowSamplingMode ->
+        // CurrentActive is still in CompareDepths mode, so extreme refZ returns uniform 1.0 (no contrast).
+        var cmdBefore = new CommandBuffer { name = "AfterShadowBefore" };
+        cmdBefore.Blit(BuiltinRenderTextureType.CurrentActive, cmpBeforeRt, m_BlitCmp);
+        light.AddCommandBuffer(LightEvent.AfterShadowMap, cmdBefore);
         cam.Render();
+        light.RemoveCommandBuffer(LightEvent.AfterShadowMap, cmdBefore);
+        cmdBefore.Release();
 
-        // Read back copyRt and verify it contains distinct non-empty depth values (both caster & background)
-        var copyTex = new Texture2D(16, 16, TextureFormat.RFloat, false, true);
-        var prev = RenderTexture.active;
-        RenderTexture.active = copyRt;
-        copyTex.ReadPixels(new Rect(0, 0, 16, 16), 0, 0, false);
-        copyTex.Apply(false, false);
-        float minD = float.MaxValue, maxD = float.MinValue;
-        var px = copyTex.GetPixels();
-        for (int i = 0; i < px.Length; i++)
+        // Pass B: SetShadowSamplingMode(CurrentActive, RawDepth) BEFORE Blit changes CurrentActive ->
+        // the exact same BlitCmp shader now reads raw stored depth (caster vs background contrast),
+        // and end-of-buffer restoration keeps CompareDepths working for the camera's shadow pass.
+        var cmdAfter = new CommandBuffer { name = "AfterShadowAfter" };
+        cmdAfter.SetShadowSamplingMode(BuiltinRenderTextureType.CurrentActive, ShadowSamplingMode.RawDepth);
+        cmdAfter.Blit(BuiltinRenderTextureType.CurrentActive, cmpAfterRt, m_BlitCmp);
+        light.AddCommandBuffer(LightEvent.AfterShadowMap, cmdAfter);
+        cam.Render();
+        light.RemoveCommandBuffer(LightEvent.AfterShadowMap, cmdAfter);
+        cmdAfter.Release();
+
+        // Pass C: BlitRaw copy of CurrentActive in RawDepth mode
+        var cmdCopy = new CommandBuffer { name = "AfterShadowCopy" };
+        cmdCopy.SetShadowSamplingMode(BuiltinRenderTextureType.CurrentActive, ShadowSamplingMode.RawDepth);
+        cmdCopy.Blit(BuiltinRenderTextureType.CurrentActive, copyRt, m_BlitRaw);
+        light.AddCommandBuffer(LightEvent.AfterShadowMap, cmdCopy);
+        cam.Render();
+        light.RemoveCommandBuffer(LightEvent.AfterShadowMap, cmdCopy);
+        cmdCopy.Release();
+
+        bool HasContrast(RenderTexture rt)
         {
-            if (px[i].r < minD) minD = px[i].r;
-            if (px[i].r > maxD) maxD = px[i].r;
+            var tex = new Texture2D(16, 16, TextureFormat.RFloat, false, true);
+            var saved = RenderTexture.active;
+            RenderTexture.active = rt;
+            tex.ReadPixels(new Rect(0, 0, 16, 16), 0, 0, false);
+            tex.Apply(false, false);
+            RenderTexture.active = saved;
+            float minD = float.MaxValue, maxD = float.MinValue;
+            var px = tex.GetPixels();
+            for (int i = 0; i < px.Length; i++)
+            {
+                if (px[i].r < minD) minD = px[i].r;
+                if (px[i].r > maxD) maxD = px[i].r;
+            }
+            DestroyImmediate(tex);
+            return (maxD - minD) > 0.01f;
         }
-        bool hasDepthContrast = (maxD - minD) > 0.01f;
-        Record("afterShadowMap.copy.hasDepthContrast", hasDepthContrast ? "true" : "false");
+
+        Record("afterShadowMap.beforeRaw.cmpHasContrast", HasContrast(cmpBeforeRt) ? "true" : "false");
+        Record("afterShadowMap.afterRaw.cmpHasContrast", HasContrast(cmpAfterRt) ? "true" : "false");
+        Record("afterShadowMap.copy.hasDepthContrast", HasContrast(copyRt) ? "true" : "false");
 
         // Verify camera output still has lit vs shadowed pixels (shadow collector ran with CompareDepths restored)
+        var prev = RenderTexture.active;
         var camTex = new Texture2D(32, 32, TextureFormat.RGBA32, false);
         RenderTexture.active = camRt;
         camTex.ReadPixels(new Rect(0, 0, 32, 32), 0, 0, false);
@@ -302,11 +338,10 @@ public class UitkProbe : MonoBehaviour
         }
         Record("afterShadowMap.cam.hasShadowContrast", (maxL - minL) > 0.15f ? "true" : "false");
 
-        light.RemoveCommandBuffer(LightEvent.AfterShadowMap, cmd);
-        cmd.Release();
+        cmpBeforeRt.Release();
+        cmpAfterRt.Release();
         copyRt.Release();
         camRt.Release();
-        DestroyImmediate(copyTex);
         DestroyImmediate(camTex);
         DestroyImmediate(caster);
         DestroyImmediate(floor);

@@ -63,6 +63,11 @@ namespace UnityEngine
         public int anisoLevel { get => m_AnisoLevel; set { SamplerEdited(m_AnisoLevel != value); m_AnisoLevel = value; OnSamplerChanged(); } }
         public float mipMapBias { get => m_MipMapBias; set { SamplerEdited(m_MipMapBias != value); m_MipMapBias = value; EmitSamplerMetadata(); } }
 
+        /// <summary>The engine's own change of the filter mode during command-buffer shadow
+        /// sampling switches: updates the managed field without marking persistent assets dirty
+        /// or flushing the command stream (the new filter travels in the binary stream command).</summary>
+        internal void SetFilterModeInStream(FilterMode mode) => m_FilterMode = mode;
+
         /// <summary>The engine's own change of the mip bias (a supersampled screen capture's), no
         /// edit of an asset.</summary>
         internal void SetMipMapBiasQuietly(float bias)

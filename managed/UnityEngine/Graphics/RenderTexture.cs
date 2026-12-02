@@ -211,7 +211,11 @@ namespace UnityEngine
                         Debug.LogWarning($"{value} RenderTexture requested without a depth buffer. Changing to a 16 bit depth buffer. To resolve this warning, please specify the desired number of depth bits when creating the render texture.");
                         m_Descriptor.depthStencilFormat = RenderableDepthFormat(GraphicsFormat.D16_UNorm);
                     }
-                    if (value == RenderTextureFormat.Shadowmap) m_Descriptor.shadowSamplingMode = ShadowSamplingMode.CompareDepths;
+                    if (value == RenderTextureFormat.Shadowmap)
+                    {
+                        if (ShadowSamplingMeasured) SetShadowSamplingMode(ShadowSamplingMode.CompareDepths);
+                        else m_Descriptor.shadowSamplingMode = ShadowSamplingMode.CompareDepths;
+                    }
                 }
                 m_Descriptor.graphicsFormat = GraphicsFormatUtility.GetGraphicsFormat(value, m_Descriptor.sRGB);
             }
@@ -380,6 +384,11 @@ namespace UnityEngine
         [global::System.@ObsoleteAttribute("This function has no effect.", false)] [Unbound.EditorFaithful("only silences a tile-GPU restore warning: nothing a game observes")]
         public void MarkRestoreExpected() { }
 
+        /// <summary>Shadow sampling mode switching is measured for Unity 6000.0 on OpenGL Core and
+        /// Vulkan; Metal and other release families retain their unmeasured stubs.</summary>
+        internal static bool ShadowSamplingMeasured =>
+            Compat.RenderingMeasured && SystemInfo.graphicsDeviceType != GraphicsDeviceType.Metal;
+
         internal bool IsDepthOnly =>
             m_Descriptor.graphicsFormat == GraphicsFormat.None && m_Descriptor.depthStencilFormat != GraphicsFormat.None;
 
@@ -388,15 +397,39 @@ namespace UnityEngine
 
         internal void SetShadowSamplingMode(ShadowSamplingMode samplingMode)
         {
-            if (m_Descriptor.shadowSamplingMode == samplingMode) return;
-            if (m_Created && samplingMode != ShadowSamplingMode.None && m_Descriptor.shadowSamplingMode == ShadowSamplingMode.None)
+            if (!ShadowSamplingMeasured)
             {
-                Debug.LogWarning(ShadowSamplingNoneWarning, this);
+                Stubs.NotImplemented("UnityEngine.RenderTexture.SetShadowSamplingMode");
                 return;
             }
-            m_Descriptor.shadowSamplingMode = samplingMode;
-            if (m_Created && m_NativeHandle != 0 && Compat.RenderingMeasured)
-                GfxStream.ShadowSamplingMode(m_NativeHandle, samplingMode == ShadowSamplingMode.CompareDepths);
+            ApplyShadowSamplingState(samplingMode, null);
+        }
+
+        internal void ApplyShadowSamplingState(ShadowSamplingMode samplingMode, FilterMode? newFilter)
+        {
+            bool modeChanged = false;
+            if (m_Descriptor.shadowSamplingMode != samplingMode)
+            {
+                if (m_Created && samplingMode != ShadowSamplingMode.None && m_Descriptor.shadowSamplingMode == ShadowSamplingMode.None)
+                {
+                    Debug.LogWarning(ShadowSamplingNoneWarning, this);
+                }
+                else
+                {
+                    m_Descriptor.shadowSamplingMode = samplingMode;
+                    modeChanged = true;
+                }
+            }
+            bool filterChanged = false;
+            sbyte filterByte = -1;
+            if (newFilter is { } f && filterMode != f)
+            {
+                SetFilterModeInStream(f);
+                filterChanged = true;
+                filterByte = (sbyte)f;
+            }
+            if ((modeChanged || filterChanged) && m_Created && m_NativeHandle != 0)
+                GfxStream.ShadowSamplingMode(m_NativeHandle, m_Descriptor.shadowSamplingMode == ShadowSamplingMode.CompareDepths, filterByte);
         }
 
         public void GenerateMips()
