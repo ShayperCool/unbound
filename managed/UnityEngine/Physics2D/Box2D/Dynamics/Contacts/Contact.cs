@@ -28,6 +28,10 @@ namespace Unbound.Box2D.Dynamics.Contacts
         /// pre-solve.</summary>
         internal bool NoResponseA, NoResponseB;
 
+        /// <summary>Unbound: whether BeginContact captured this contact under both colliders'
+        /// <c>contactCaptureLayers</c> masks (tests/projects/contactcapturelayers2d).</summary>
+        internal bool Captured;
+
         internal float Friction;
 
         /// <summary>
@@ -73,6 +77,7 @@ namespace Unbound.Box2D.Dynamics.Contacts
         {
             Flags = ContactFlag.EnabledFlag;
             NoResponseA = NoResponseB = false;
+            Captured = false;
 
             FixtureA = fixtureA;
             FixtureB = fixtureB;
@@ -92,6 +97,7 @@ namespace Unbound.Box2D.Dynamics.Contacts
         internal virtual void Reset()
         {
             NoResponseA = NoResponseB = false;
+            Captured = false;
             FixtureA = default;
             FixtureB = default;
             Flags = default;

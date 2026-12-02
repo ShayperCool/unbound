@@ -421,7 +421,17 @@ namespace UnityEngine
         public LayerMask contactCaptureLayers
         {
             get => m_ContactCaptureLayers;
-            set => m_ContactCaptureLayers = value;
+            set
+            {
+                m_ContactCaptureLayers = value;
+                if (!Unbound.Runtime.Compat.Physics2DSimulationMeasured)
+                {
+                    if (m_ContactCaptureLayers != Physics2D.AllLayers)
+                        Unbound.Runtime.Stubs.Ignored("Collider2D.contactCaptureLayers", "this release is unmeasured; contact capture layer filtering is not applied");
+                    return;
+                }
+                if (m_Registered) W.RecalculateContactCapture(this);
+            }
         }
 
         public LayerMask callbackLayers
