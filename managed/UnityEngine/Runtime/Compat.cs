@@ -1756,9 +1756,11 @@ namespace Unbound.Runtime
         /// <c>InspectorWindow</c>/<c>ActiveEditorTracker</c> lock and refresh helpers,
         /// <c>GUIStyle.SetMouseTooltip</c>, <c>GUIUtility.s_EditorScreenPointOffset</c>, and
         /// <c>EditorGUI</c>/<c>EditorGUILayout</c> <c>IconButton</c>/
-        /// <c>DelayedFloatField(SerializedProperty, ...)</c> helpers measured on Unity 6000.0.71f1
-        /// (<c>tests/projects/sceneviewhelpers</c>). Other release families report
-        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        /// <c>DelayedFloatField(SerializedProperty, ...)</c> helpers, and
+        /// <c>SceneViewGrid</c>/<c>DrawGridParameters</c>/<c>SceneView.sceneViewGrids</c>/
+        /// <c>SceneView.ResetGridPivot</c> measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/sceneviewhelpers</c>, <c>tests/projects/sceneviewgrid</c>). Other
+        /// release families report <c>Stubs.NotImplemented</c> on the new members.</summary>
         internal const string SceneViewHelpersFamily = "6000.0";
         internal static bool SceneViewHelpersMeasured => Family == ReleaseFamily.Unity6000_0;
         /// <summary><c>UnityEditorInternal.InternalSpriteUtility</c>, <c>UnityEditor.PreviewHelpers</c>,

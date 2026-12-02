@@ -6573,14 +6573,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public DragRectGUI() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.DragRectGUI.ctor"); }
     }
     [global::Unbound.Stub]
-    internal unsafe partial struct DrawGridParameters
-    {
-        [global::Unbound.Stub] public int gridID;
-        [global::Unbound.Stub] public global::UnityEngine.Vector3 pivot;
-        [global::Unbound.Stub] public global::UnityEngine.Color color;
-        [global::Unbound.Stub] public global::UnityEngine.Vector2 size;
-    }
-    [global::Unbound.Stub]
     internal unsafe partial struct DrawStats
     {
         [global::Unbound.Stub] public int batches;
@@ -18063,7 +18055,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal void OnNewProjectLayoutWasCreated() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.OnNewProjectLayoutWasCreated"); }
         [global::Unbound.Stub] internal void RebuildBreadcrumbBar() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.RebuildBreadcrumbBar"); }
         [global::Unbound.Stub] internal static void RebuildBreadcrumbBarInAll() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.RebuildBreadcrumbBarInAll"); }
-        [global::Unbound.Stub] internal void ResetGridPivot() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.ResetGridPivot"); }
         [global::Unbound.Stub] internal void SetOverlayVisible(string id, bool show) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SetOverlayVisible"); }
         internal bool showExposureSettings { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.showExposureSettings"); return default; } }
         internal bool showLightmapResolutionToggle { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.showLightmapResolutionToggle"); return default; } }
@@ -18084,7 +18075,6 @@ namespace UnityEditor
         internal bool debugDrawModesUseInteractiveLightBakingData { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.debugDrawModesUseInteractiveLightBakingData"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.debugDrawModesUseInteractiveLightBakingData"); } }
         internal bool usesInteractiveLightBakingData { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.usesInteractiveLightBakingData"); return default; } }
         public bool validateTrueMetals { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.validateTrueMetals"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.validateTrueMetals"); } }
-        internal global::UnityEditor.SceneViewGrid sceneViewGrids { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.sceneViewGrids"); return default; } }
         internal global::UnityEditor.RectSelection rectSelection { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.rectSelection"); return default; } }
         internal global::UnityEditor.SceneViewMotion sceneViewMotion { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.sceneViewMotion"); return default; } }
         internal global::UnityEditor.SceneViewViewpoint viewpoint { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.viewpoint"); return default; } }
@@ -18183,51 +18173,6 @@ namespace UnityEditor
         [global::Unbound.Stub] public override void OnGUI(global::UnityEngine.Rect rect) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewCameraWindow.OnGUI"); }
         [global::Unbound.Stub] internal static void ShowContextMenu(global::UnityEditor.SceneView view) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewCameraWindow.ShowContextMenu"); }
         public static event global::System.Action<global::UnityEditor.SceneView> additionalSettingsGui { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewCameraWindow.additionalSettingsGui"); } [global::Unbound.Stub] remove { } }
-    }
-    [global::System.Serializable]
-    [global::Unbound.Stub]
-    internal unsafe partial class SceneViewGrid
-    {
-        public const float defaultGridOpacity = 0.5f;
-        public const global::UnityEditor.SceneViewGrid.GridRenderAxis defaultRenderAxis = (global::UnityEditor.SceneViewGrid.GridRenderAxis)1;
-        public const bool defaultShowGrid = true;
-        [global::Unbound.Stub] internal static global::UnityEditor.PrefColor kViewGridColor;
-        [global::Unbound.Stub] internal void UpdateGridColor() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.UpdateGridColor"); }
-        [global::Unbound.Stub] internal void OnEnable(global::UnityEditor.SceneView view) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.OnEnable"); }
-        [global::Unbound.Stub] internal void OnDisable(global::UnityEditor.SceneView view) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.OnDisable"); }
-        [global::Unbound.Stub] internal void SetAllGridsPivot(global::UnityEngine.Vector3 pivot) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.SetAllGridsPivot"); }
-        [global::Unbound.Stub] internal void SetPivot(global::UnityEditor.SceneViewGrid.GridRenderAxis axis, global::UnityEngine.Vector3 pivot) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.SetPivot"); }
-        [global::Unbound.Stub] internal global::UnityEngine.Vector3 GetPivot(global::UnityEditor.SceneViewGrid.GridRenderAxis axis) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.GetPivot"); return default; }
-        [global::Unbound.Stub] internal void ResetPivot(global::UnityEditor.SceneViewGrid.GridRenderAxis axis) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.ResetPivot"); }
-        [global::Unbound.Stub] internal void UpdateGridsVisibility(global::UnityEngine.Quaternion rotation, bool orthoMode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.UpdateGridsVisibility"); }
-        [global::Unbound.Stub] internal void SkipFading() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.SkipFading"); }
-        [global::Unbound.Stub] internal global::UnityEditor.DrawGridParameters PrepareGridRender(global::UnityEngine.Camera camera, global::UnityEngine.Vector3 pivot, global::UnityEngine.Quaternion rotation, float size, bool orthoMode) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.PrepareGridRender"); return default; }
-        [global::Unbound.Stub] internal void Reset() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Reset"); }
-        [global::Unbound.Stub] public SceneViewGrid() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.ctor"); }
-        internal bool showGrid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.showGrid"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.showGrid"); } }
-        internal float gridOpacity { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.gridOpacity"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.gridOpacity"); } }
-        internal global::UnityEditor.SceneViewGrid.GridRenderAxis gridAxis { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.gridAxis"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.gridAxis"); } }
-        internal global::UnityEditor.SceneViewGrid.Grid activeGrid { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.activeGrid"); return default; } }
-        internal event global::System.Action<bool> gridVisibilityChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.gridVisibilityChanged"); } [global::Unbound.Stub] remove { } }
-        internal event global::System.Action<global::UnityEditor.SceneViewGrid.GridRenderAxis> gridRenderAxisChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.gridRenderAxisChanged"); } [global::Unbound.Stub] remove { } }
-        internal enum GridRenderAxis
-        {
-            X = 0,
-            Y = 1,
-            Z = 2,
-            All = 3,
-        }
-        [global::System.Serializable]
-        [global::Unbound.Stub]
-        internal unsafe partial class Grid
-        {
-            [global::Unbound.Stub] internal global::UnityEditor.DrawGridParameters PrepareGridRender(int gridID, float opacity) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.PrepareGridRender"); return default; }
-            [global::Unbound.Stub] public Grid() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.ctor"); }
-            internal global::UnityEditor.AnimatedValues.AnimBool fade { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.fade"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.fade"); } }
-            internal global::UnityEngine.Color color { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.color"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.color"); } }
-            internal global::UnityEngine.Vector3 pivot { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.pivot"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.pivot"); } }
-            internal global::UnityEngine.Vector2 size { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.size"); return default; } [global::Unbound.Stub] set { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneViewGrid.Grid.size"); } }
-        }
     }
     [global::Unbound.Stub]
     internal unsafe partial class SceneViewMotion
