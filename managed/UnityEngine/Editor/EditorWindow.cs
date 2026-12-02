@@ -254,7 +254,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.EditorWindow.baseRootVisualElement");
                     return default;
                 }
-                return rootVisualElement;
+                return m_UIRootElement ??= CreateRoot();
             }
         }
 
@@ -532,8 +532,8 @@ namespace UnityEditor
                 return;
             }
             if (mode != ShowMode.NormalWindow && mode != ShowMode.PopupMenu && mode != ShowMode.Utility && mode != ShowMode.AuxWindow)
-                Stubs.Ignored("UnityEditor.EditorWindow.ShowWithMode (unmeasured ShowMode)", $"ShowMode.{mode} is unmeasured; opening without focus");
-            Open(focus: false);
+                Stubs.Ignored("UnityEditor.EditorWindow.ShowWithMode (unmeasured ShowMode)", $"ShowMode.{mode} is unmeasured; opening with default focus");
+            Open(focus: true);
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -545,8 +545,8 @@ namespace UnityEditor
                 return;
             }
             if (mode != ShowMode.PopupMenu && mode != ShowMode.Tooltip)
-                Stubs.Ignored("UnityEditor.EditorWindow.ShowPopupWithMode (unmeasured ShowMode)", $"ShowMode.{mode} is unmeasured; opening without focus");
-            Open(focus: false);
+                Stubs.Ignored("UnityEditor.EditorWindow.ShowPopupWithMode (unmeasured ShowMode)", $"ShowMode.{mode} is unmeasured; opening with giveFocus={giveFocus}");
+            Open(focus: giveFocus);
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]

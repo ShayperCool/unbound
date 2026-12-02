@@ -192,11 +192,8 @@ namespace UnityEditor
 
         void DestroyCamera()
         {
-            if (m_Camera == null) return;
-            var camGo = m_Camera.gameObject;
-            m_Camera = null;
-            if (camGo != null)
-                DestroyImmediate(camGo, true);
+            if (m_Camera != null)
+                DestroyImmediate(m_Camera.gameObject, true);
         }
 
         void UnregisterSceneView()
@@ -287,6 +284,34 @@ namespace UnityEditor
             {
                 Stubs.NotImplemented("UnityEditor.SceneView.IsCameraDrawModeEnabled");
                 return default;
+            }
+            if (!m_Camera)
+                throw ObjectErrors.Argument(m_Camera, "camera");
+            bool usingSrp = UnityEngine.Rendering.GraphicsSettings.currentRenderPipeline != null;
+            if (usingSrp)
+            {
+                Stubs.Ignored("UnityEditor.SceneView.IsCameraDrawModeEnabled (SRP)",
+                    $"SRP camera draw-mode support for DrawCameraMode.{mode.drawMode} is unmeasured");
+            }
+            switch (mode.drawMode)
+            {
+                case DrawCameraMode.Textured:
+                case DrawCameraMode.Wireframe:
+                case DrawCameraMode.TexturedWire:
+                    break;
+                case DrawCameraMode.DeferredDiffuse:
+                case DrawCameraMode.DeferredSpecular:
+                case DrawCameraMode.DeferredSmoothness:
+                case DrawCameraMode.DeferredNormal:
+                    if (usingSrp || m_Camera.actualRenderingPath != RenderingPath.DeferredShading)
+                        return false;
+                    Stubs.Ignored("UnityEditor.SceneView.IsCameraDrawModeEnabled (Deferred)",
+                        $"Deferred DrawCameraMode.{mode.drawMode} is unmeasured under DeferredShading");
+                    break;
+                default:
+                    Stubs.Ignored("UnityEditor.SceneView.IsCameraDrawModeEnabled (unmeasured DrawCameraMode)",
+                        $"DrawCameraMode.{mode.drawMode} is unmeasured; consulting onValidateCameraMode only");
+                    break;
             }
             if (m_OnValidateCameraMode == null) return true;
             foreach (Delegate del in m_OnValidateCameraMode.GetInvocationList())
@@ -842,11 +867,8 @@ namespace UnityEditor
                 return;
             }
             FixNegativeSize();
+            Vector3 dif = pivot - Tools.handlePosition;
             var transforms = Selection.transforms;
-            if (transforms == null || transforms.Length == 0) return;
-
-            Vector3 anchor = Tools.GetHandlePositionForMoveToView(transforms);
-            Vector3 dif = pivot - anchor;
             Undo.RecordObjects(transforms, "Move to view");
             for (int i = 0; i < transforms.Length; i++)
             {
@@ -888,7 +910,9 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SceneView.AddCursorRect");
                 return;
             }
-            EditorGUIUtility.AddCursorRect(rect, cursor);
+            var eventType = Event.current.type;
+            if (eventType == EventType.Repaint || eventType == EventType.MouseMove)
+                Stubs.Ignored("UnityEditor.SceneView.AddCursorRect", "SceneView cursor rects are not rendered");
         }
 
         internal float targetSize
@@ -1144,8 +1168,6 @@ namespace UnityEditor
                 CreateCamera();
                 if (!s_SceneViews.Contains(this))
                     s_SceneViews.Add(this);
-                if (lastActiveSceneView == null)
-                    lastActiveSceneView = this;
             }
         }
 
@@ -1169,9 +1191,6 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SceneView.OnDestroy");
                 return;
             }
-            if (m_Camera != null)
-                DestroyCamera();
-            UnregisterSceneView();
         }
 
         public static Action<SceneView, SceneView> lastActiveSceneViewChanged;

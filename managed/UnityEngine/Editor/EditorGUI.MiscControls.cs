@@ -336,11 +336,12 @@ namespace UnityEditor
             return selected;
         }
 
-        /// <summary>An icon button control: grabs <see cref="GUIUtility.hotControl"/> and returns
-        /// <c>true</c> on left-button <see cref="EventType.MouseDown"/> inside
-        /// <paramref name="position"/>, and releases <see cref="GUIUtility.hotControl"/> and
-        /// returns <c>true</c> on <see cref="EventType.MouseUp"/> inside <paramref name="position"/>
-        /// while hot (measured: tests/projects/sceneviewhelpers <c>editorGui.iconButton.*</c>).</summary>
+        /// <summary>An icon button control: grabs <see cref="GUIUtility.hotControl"/>, consumes the
+        /// event, and returns <c>true</c> on <see cref="EventType.MouseDown"/> or
+        /// <see cref="EventType.MouseDrag"/> inside <paramref name="position"/>; releases
+        /// <see cref="GUIUtility.hotControl"/> and returns <c>true</c> on
+        /// <see cref="EventType.MouseUp"/> inside <paramref name="position"/> while hot
+        /// (measured: tests/projects/sceneviewhelpers <c>editorGui.iconButton.*</c>).</summary>
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
         internal static bool IconButton(int id, Rect position, GUIContent content, GUIStyle style)
         {
@@ -349,17 +350,18 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.EditorGUI.IconButton");
                 return default;
             }
+            GUIUtility.CheckOnGUI();
             Event evt = Event.current;
             switch (evt.GetTypeForControl(id))
             {
                 case EventType.MouseDown:
-                    if (position.Contains(evt.mousePosition) && evt.button == 0)
+                    if (position.Contains(evt.mousePosition))
                     {
                         GUIUtility.hotControl = id;
                         evt.Use();
                         return true;
                     }
-                    break;
+                    return false;
                 case EventType.MouseUp:
                     if (GUIUtility.hotControl == id)
                     {
@@ -367,9 +369,17 @@ namespace UnityEditor
                         evt.Use();
                         return position.Contains(evt.mousePosition);
                     }
+                    return false;
+                case EventType.MouseDrag:
+                    if (position.Contains(evt.mousePosition))
+                    {
+                        GUIUtility.hotControl = id;
+                        evt.Use();
+                        return true;
+                    }
                     break;
                 case EventType.Repaint:
-                    style?.Draw(position, content, id, false, position.Contains(evt.mousePosition));
+                    style.Draw(position, content, id);
                     break;
             }
             return false;

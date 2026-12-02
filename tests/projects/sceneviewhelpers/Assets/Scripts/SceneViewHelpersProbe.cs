@@ -28,7 +28,11 @@ public sealed class ProbeAuxWindow : EditorWindow
     public void InvokeBackingScaleFactorChanged() => OnBackingScaleFactorChanged();
 }
 
-public sealed class ProbeModeWindow : EditorWindow { }
+public sealed class ProbeModeWindow : EditorWindow
+{
+    public int CreateGuiCalls;
+    void CreateGUI() => CreateGuiCalls++;
+}
 
 namespace ProbeNs
 {
@@ -47,6 +51,8 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
     Rect m_LayoutIconBtnRect;
     bool m_GuiPass1Recorded;
     bool m_GuiIconDownHit, m_GuiIconUpHit, m_GuiIconMissUp, m_GuiIconDownMiss, m_GuiIconUpNoDown, m_GuiIconHotZeroAfterUp;
+    bool m_GuiIconRightDownHit, m_GuiIconRightHotMatched, m_GuiIconDragHit, m_GuiIconDragHotMatched, m_GuiIconDragMiss;
+    int m_GuiIconRightEvAfter, m_GuiIconDragEvAfter;
     bool m_LayoutIconDownHit, m_LayoutIconUpHit;
     int m_GuiIconHotAfterDown, m_LayoutIconHotAfterDown;
     bool m_GuiIconIdMatchedHot, m_LayoutIconIdMatchedHot;
@@ -86,6 +92,7 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
     static readonly MethodInfo s_GetWindowDontShow = FindGenericMethod(typeof(EditorWindow), "GetWindowDontShow", StaticAny, 1, 0);
 
     static readonly MethodInfo s_SetMouseTooltip = typeof(GUIStyle).GetMethod("SetMouseTooltip", StaticAny, null, new[] { typeof(string), typeof(Rect) }, null);
+    static readonly PropertyInfo s_GuiMouseTooltip = typeof(GUI).GetProperty("mouseTooltip", StaticAny);
     static readonly PropertyInfo s_EditorScreenPointOffset = typeof(GUIUtility).GetProperty("s_EditorScreenPointOffset", StaticAny);
     static readonly MethodInfo s_LayoutPowerSliderStr = typeof(EditorGUILayout).GetMethod("PowerSlider", StaticAny, null, new[] { typeof(string), typeof(float), typeof(float), typeof(float), typeof(float), typeof(GUILayoutOption[]) }, null);
     static readonly MethodInfo s_LayoutPowerSliderContent = typeof(EditorGUILayout).GetMethod("PowerSlider", StaticAny, null, new[] { typeof(GUIContent), typeof(float), typeof(float), typeof(float), typeof(float), typeof(GUILayoutOption[]) }, null);
@@ -181,6 +188,26 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         SendMouse(container, EventType.MouseUp, s_GuiIconRect.center);
         yield return null;
 
+        m_GuiStage = 10;
+        SendMouse(container, EventType.MouseDown, s_GuiIconRect.center);
+        yield return null;
+
+        m_GuiStage = 11;
+        SendMouse(container, EventType.MouseUp, s_GuiIconRect.center);
+        yield return null;
+
+        m_GuiStage = 12;
+        SendMouse(container, EventType.MouseDown, s_GuiIconRect.center);
+        yield return null;
+
+        m_GuiStage = 13;
+        SendMouse(container, EventType.MouseUp, s_GuiIconRect.center);
+        yield return null;
+
+        m_GuiStage = 14;
+        SendMouse(container, EventType.MouseDown, new Vector2(5, 5));
+        yield return null;
+
         Put("editorGui.iconButton.stagesMask", m_StagesMask);
         Put("editorGui.iconButton.downHit", m_GuiIconDownHit);
         Put("editorGui.iconButton.hotNonZero", m_GuiIconHotAfterDown != 0);
@@ -191,6 +218,13 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         Put("editorGui.iconButton.missUp", m_GuiIconMissUp);
         Put("editorGui.iconButton.downMiss", m_GuiIconDownMiss);
         Put("editorGui.iconButton.upWithoutDown", m_GuiIconUpNoDown);
+        Put("editorGui.iconButton.rightDownHit", m_GuiIconRightDownHit);
+        Put("editorGui.iconButton.rightHotSet", m_GuiIconRightHotMatched);
+        Put("editorGui.iconButton.rightEvAfter", m_GuiIconRightEvAfter);
+        Put("editorGui.iconButton.dragHit", m_GuiIconDragHit);
+        Put("editorGui.iconButton.dragHotSet", m_GuiIconDragHotMatched);
+        Put("editorGui.iconButton.dragEvAfter", m_GuiIconDragEvAfter);
+        Put("editorGui.iconButton.dragMiss", m_GuiIconDragMiss);
         Put("editorGuiLayout.iconButton.rectPositive", m_LayoutIconBtnRect.width > 0f && m_LayoutIconBtnRect.height > 0f);
         Put("editorGuiLayout.iconButton.downHit", m_LayoutIconDownHit);
         Put("editorGuiLayout.iconButton.hotNonZero", m_LayoutIconHotAfterDown != 0);
@@ -225,18 +259,27 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         if (origEv == null) return;
 
         bool substituted = false;
-        if (origEv.type != EventType.Layout && m_GuiStage >= 2 && m_GuiStage <= 9)
+        if (origEv.type != EventType.Layout && m_GuiStage >= 2 && m_GuiStage <= 14)
         {
-            EventType targetType = (m_GuiStage == 2 || m_GuiStage == 4 || m_GuiStage == 6 || m_GuiStage == 8) ? EventType.MouseDown : EventType.MouseUp;
+            EventType targetType;
+            int targetBtn = 0;
+            if (m_GuiStage == 12 || m_GuiStage == 14) targetType = EventType.MouseDrag;
+            else if (m_GuiStage == 2 || m_GuiStage == 4 || m_GuiStage == 6 || m_GuiStage == 8 || m_GuiStage == 10) targetType = EventType.MouseDown;
+            else targetType = EventType.MouseUp;
+            if (m_GuiStage == 10 || m_GuiStage == 11) targetBtn = 1;
+
             Vector2 targetPos;
-            if (m_GuiStage == 2 || m_GuiStage == 3 || m_GuiStage == 4 || m_GuiStage == 9) targetPos = s_GuiIconRect.center;
-            else if (m_GuiStage == 5 || m_GuiStage == 8) targetPos = new Vector2(5f, 5f);
-            else targetPos = m_LayoutIconBtnRect.width > 0f ? m_LayoutIconBtnRect.center : new Vector2(40f, 10f);
+            if (m_GuiStage == 2 || m_GuiStage == 3 || m_GuiStage == 4 || m_GuiStage == 9 || m_GuiStage == 10 || m_GuiStage == 11 || m_GuiStage == 12 || m_GuiStage == 13)
+                targetPos = s_GuiIconRect.center;
+            else if (m_GuiStage == 5 || m_GuiStage == 8 || m_GuiStage == 14)
+                targetPos = new Vector2(5f, 5f);
+            else
+                targetPos = m_LayoutIconBtnRect.width > 0f ? m_LayoutIconBtnRect.center : new Vector2(40f, 10f);
             Event.current = new Event
             {
                 type = targetType,
                 mousePosition = targetPos,
-                button = 0,
+                button = targetBtn,
                 clickCount = 1,
             };
             substituted = true;
@@ -299,6 +342,19 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
             if (m_GuiStage == 5 && (ev.type == EventType.MouseUp || ev.type == EventType.Used)) m_GuiIconMissUp = guiClicked;
             if (m_GuiStage == 8 && (ev.type == EventType.MouseDown || ev.type == EventType.Used)) m_GuiIconDownMiss = guiClicked;
             if (m_GuiStage == 9 && (ev.type == EventType.MouseUp || ev.type == EventType.Used)) m_GuiIconUpNoDown = guiClicked;
+            if (m_GuiStage == 10 && (ev.type == EventType.MouseDown || ev.type == EventType.Used))
+            {
+                m_GuiIconRightDownHit = guiClicked;
+                m_GuiIconRightHotMatched = GUIUtility.hotControl == guiIconId;
+                m_GuiIconRightEvAfter = (int)ev.type;
+            }
+            if (m_GuiStage == 12 && (ev.type == EventType.MouseDrag || ev.type == EventType.Used))
+            {
+                m_GuiIconDragHit = guiClicked;
+                m_GuiIconDragHotMatched = GUIUtility.hotControl == guiIconId;
+                m_GuiIconDragEvAfter = (int)ev.type;
+            }
+            if (m_GuiStage == 14 && (ev.type == EventType.MouseDrag || ev.type == EventType.Used)) m_GuiIconDragMiss = guiClicked;
 
             int layoutIconId = GUIUtility.GetControlID(FocusType.Passive);
             bool layoutClicked = s_LayoutIconButton != null && (bool)s_LayoutIconButton.Invoke(null, new object[]
@@ -349,6 +405,7 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         ev.type = EventType.Repaint;
         s_SetMouseTooltip?.Invoke(null, new object[] { "hitTip", new Rect(0, 0, 50, 50) });
         Put("guiStyle.setMouseTooltip.repaintHit", GUI.tooltip);
+        Put("guiStyle.setMouseTooltip.repaintHitMouseTooltip", s_GuiMouseTooltip?.GetValue(null) as string ?? "null");
 
         GUI.tooltip = "";
         ev.mousePosition = new Vector2(100f, 100f);
@@ -385,8 +442,13 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         Put("guiUtility.screenOffset.guiToScreenDelta", V(ptAfter - ptBefore));
         Put("guiUtility.screenOffset.roundtrip", V(roundtrip));
 
-        // 3. SceneView.AddCursorRect inside GUI
+        // 3. SceneView.AddCursorRect inside GUI across MouseDown, Repaint, MouseMove
         Put("sceneView.addCursorRect.inGui", Catch(() => s_AddCursorRect?.Invoke(null, new object[] { new Rect(0, 0, 20, 20), MouseCursor.Link })));
+        ev.type = EventType.Repaint;
+        Put("sceneView.addCursorRect.repaint", Catch(() => s_AddCursorRect?.Invoke(null, new object[] { new Rect(0, 0, 20, 20), MouseCursor.Link })));
+        ev.type = EventType.MouseMove;
+        Put("sceneView.addCursorRect.mouseMove", Catch(() => s_AddCursorRect?.Invoke(null, new object[] { new Rect(0, 0, 20, 20), MouseCursor.Link })));
+        ev.type = savedType;
 
         // 4. EditorGUILayout.PowerSlider (string & GUIContent)
         Put("editorGuiLayout.powerSlider.stringValue", psStr);
@@ -421,45 +483,63 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         Put("sceneView.sceneViews.before", SceneView.sceneViews.Count);
         Put("sceneView.allCameras.before", SceneView.GetAllSceneCameras().Length);
 
-        var sv = ScriptableObject.CreateInstance<SceneView>();
-        var cam = sv.camera;
-        Put("sceneView.camera.notNull", cam != null);
-        if (cam != null)
+        int createLastActiveChanges = 0;
+        Action<SceneView, SceneView> onCreateLastChanged = (oldSv, newSv) => createLastActiveChanges++;
+        SceneView.lastActiveSceneViewChanged += onCreateLastChanged;
+        SceneView sv;
+        try
         {
-            Put("sceneView.camera.name", cam.name);
-            Put("sceneView.camera.hideFlags", (int)cam.hideFlags);
-            Put("sceneView.camera.goName", cam.gameObject.name);
-            Put("sceneView.camera.goHideFlags", (int)cam.gameObject.hideFlags);
-            Put("sceneView.camera.cameraType", (int)cam.cameraType);
-            Put("sceneView.camera.enabled", cam.enabled);
-            Put("sceneView.camera.orthographic", cam.orthographic);
-            Put("sceneView.camera.fov", cam.fieldOfView);
-            Put("sceneView.camera.nearClip", cam.nearClipPlane);
-            Put("sceneView.camera.farClip", cam.farClipPlane);
-            Put("sceneView.camera.cullingMask", cam.cullingMask);
+            sv = ScriptableObject.CreateInstance<SceneView>();
+            Put("sceneView.lastActiveChanged.onCreate", createLastActiveChanges);
+            var cam = sv.camera;
+            Put("sceneView.camera.notNull", cam != null);
+            if (cam != null)
+            {
+                Put("sceneView.camera.name", cam.name);
+                Put("sceneView.camera.hideFlags", (int)cam.hideFlags);
+                Put("sceneView.camera.goName", cam.gameObject.name);
+                Put("sceneView.camera.goHideFlags", (int)cam.gameObject.hideFlags);
+                Put("sceneView.camera.cameraType", (int)cam.cameraType);
+                Put("sceneView.camera.enabled", cam.enabled);
+                Put("sceneView.camera.orthographic", cam.orthographic);
+                Put("sceneView.camera.fov", cam.fieldOfView);
+                Put("sceneView.camera.nearClip", cam.nearClipPlane);
+                Put("sceneView.camera.farClip", cam.farClipPlane);
+                Put("sceneView.camera.cullingMask", cam.cullingMask);
+            }
+            Put("sceneView.sceneViews.afterCreate", SceneView.sceneViews.Count);
+            Put("sceneView.allCameras.afterCreate", SceneView.GetAllSceneCameras().Length);
+            var lastCamDuring = s_GetLastActiveSceneViewCamera?.Invoke(null, null) as Camera;
+            Put("sceneView.lastActiveCam.during", ReferenceEquals(lastCamDuring, cam));
+            Put("sceneView.lastActiveChanged.afterFirstRead", createLastActiveChanges);
+            Put("sceneView.lastActive.afterCreate", ReferenceEquals(SceneView.lastActiveSceneView, sv));
         }
-        Put("sceneView.sceneViews.afterCreate", SceneView.sceneViews.Count);
-        Put("sceneView.allCameras.afterCreate", SceneView.GetAllSceneCameras().Length);
-        var lastCamDuring = s_GetLastActiveSceneViewCamera?.Invoke(null, null) as Camera;
-        Put("sceneView.lastActiveCam.during", ReferenceEquals(lastCamDuring, cam));
-        Put("sceneView.lastActive.afterCreate", ReferenceEquals(SceneView.lastActiveSceneView, sv));
+        finally
+        {
+            SceneView.lastActiveSceneViewChanged -= onCreateLastChanged;
+        }
 
         var sv2 = ScriptableObject.CreateInstance<SceneView>();
         Put("sceneView.sceneViews.twoCreated", SceneView.sceneViews.Count);
         Put("sceneView.lastActive.afterSecond", ReferenceEquals(SceneView.lastActiveSceneView, sv) ? "sv1" : (ReferenceEquals(SceneView.lastActiveSceneView, sv2) ? "sv2" : "other"));
 
-        // Verify lastActiveSceneViewChanged fires on destroy transitions and OnDisable destroys camera
+        // Verify lastActiveSceneViewChanged fires on destroy transitions, direct OnDestroy leaves camera/list intact, and OnDisable destroys camera
         int lastActiveChanges = 0;
         Action<SceneView, SceneView> onLastChanged = (oldSv, newSv) => lastActiveChanges++;
         SceneView.lastActiveSceneViewChanged += onLastChanged;
         try
         {
+            var cam1 = sv.camera;
             DestroyImmediate(sv);
-            Put("sceneView.camera.destroyedWithSv", cam == null);
+            Put("sceneView.camera.destroyedWithSv", cam1 == null);
             Put("sceneView.sceneViews.afterFirstDestroy", SceneView.sceneViews.Count);
             Put("sceneView.lastActive.afterFirstDestroy", ReferenceEquals(SceneView.lastActiveSceneView, sv2) ? "sv2" : (SceneView.lastActiveSceneView == null ? "null" : "other"));
 
             var cam2 = sv2.camera;
+            sv2.OnDestroy();
+            Put("sceneView.onDestroy.keepsCamera", cam2 != null);
+            Put("sceneView.onDestroy.keepsSceneViewsCount", SceneView.sceneViews.Count);
+
             sv2.OnDisable();
             Put("sceneView.onDisable.destroysCamera", cam2 == null);
             Put("sceneView.onDisable.sceneViewsCount", SceneView.sceneViews.Count);
@@ -493,8 +573,12 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         var sv = ScriptableObject.CreateInstance<SceneView>();
         var shaded = SceneView.GetBuiltinCameraMode(DrawCameraMode.Textured);
         var wire = SceneView.GetBuiltinCameraMode(DrawCameraMode.Wireframe);
+        var texturedWire = SceneView.GetBuiltinCameraMode(DrawCameraMode.TexturedWire);
+        var deferredDiffuse = SceneView.GetBuiltinCameraMode(DrawCameraMode.DeferredDiffuse);
         Put("sceneView.drawMode.enabledDefaultShaded", sv.IsCameraDrawModeEnabled(shaded));
         Put("sceneView.drawMode.enabledDefaultWire", sv.IsCameraDrawModeEnabled(wire));
+        Put("sceneView.drawMode.enabledDefaultTexturedWire", sv.IsCameraDrawModeEnabled(texturedWire));
+        Put("sceneView.drawMode.enabledDefaultDeferredDiffuse", sv.IsCameraDrawModeEnabled(deferredDiffuse));
 
         int callsA = 0, callsB = 0;
         Func<SceneView.CameraMode, bool> allowAll = mode => { callsA++; return true; };
@@ -515,6 +599,10 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         Put("sceneView.validateMode.callsAAfterUnsub", callsA);
         Put("sceneView.validateMode.callsBAfterUnsub", callsB);
         sv.onValidateCameraMode -= allowAll;
+
+        sv.OnDisable();
+        Put("sceneView.drawMode.destroyedCameraShaded", Catch(() => sv.IsCameraDrawModeEnabled(shaded)));
+        Put("sceneView.drawMode.destroyedCameraWire", Catch(() => sv.IsCameraDrawModeEnabled(wire)));
         DestroyImmediate(sv);
     }
 
@@ -726,6 +814,7 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         goA.transform.position = new Vector3(2f, 0f, 0f);
         goB.transform.position = new Vector3(10f, 0f, 0f);
         Selection.objects = new Object[] { goB, goA };
+        Put("sceneView.moveToView.center.handlePos", V(Tools.handlePosition));
         sv.MoveToView();
         Put("sceneView.moveToView.center.selA", V(goA.transform.position));
         Put("sceneView.moveToView.center.selB", V(goB.transform.position));
@@ -734,6 +823,7 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         goA.transform.position = new Vector3(2f, 0f, 0f);
         goB.transform.position = new Vector3(10f, 0f, 0f);
         Selection.objects = new Object[] { goB, goA };
+        Put("sceneView.moveToView.pivot.handlePos", V(Tools.handlePosition));
         sv.MoveToView();
         Put("sceneView.moveToView.pivot.selA", V(goA.transform.position));
         Put("sceneView.moveToView.pivot.selB", V(goB.transform.position));
@@ -834,41 +924,51 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
 
         w1.Close();
 
-        // EditorWindow.ShowWithMode / ShowPopupWithMode across ShowModes
+        // EditorWindow.ShowWithMode / ShowPopupWithMode across ShowModes (panel attachment, CreateGUI, idempotency)
         var wm1 = ScriptableObject.CreateInstance<ProbeModeWindow>();
         var showModePopup = s_ShowModeType != null ? Enum.ToObject(s_ShowModeType, 1) : null;
         Put("editorWindow.showWithMode", Catch(() => s_ShowWithMode?.Invoke(wm1, new[] { showModePopup })));
         Put("editorWindow.showWithMode.hasOpen", EditorWindow.HasOpenInstances<ProbeModeWindow>());
-        Put("editorWindow.showWithMode.popupIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wm1));
+        Put("editorWindow.showWithMode.popupHasPanel", wm1.rootVisualElement.panel != null);
+        Put("editorWindow.showWithMode.popupCreateGui", wm1.CreateGuiCalls);
+        s_ShowWithMode?.Invoke(wm1, new[] { showModePopup });
+        Put("editorWindow.showWithMode.popupCreateGuiAfterSecondShow", wm1.CreateGuiCalls);
         wm1.Close();
 
         var wmNormal = ScriptableObject.CreateInstance<ProbeModeWindow>();
         var showModeNormal = s_ShowModeType != null ? Enum.ToObject(s_ShowModeType, 0) : null;
         Put("editorWindow.showWithMode.normal", Catch(() => s_ShowWithMode?.Invoke(wmNormal, new[] { showModeNormal })));
-        Put("editorWindow.showWithMode.normalIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wmNormal));
+        Put("editorWindow.showWithMode.normalHasPanel", wmNormal.rootVisualElement.panel != null);
+        Put("editorWindow.showWithMode.normalCreateGui", wmNormal.CreateGuiCalls);
         wmNormal.Close();
 
         var wmUtil = ScriptableObject.CreateInstance<ProbeModeWindow>();
         var showModeUtil = s_ShowModeType != null ? Enum.ToObject(s_ShowModeType, 2) : null;
         Put("editorWindow.showWithMode.utility", Catch(() => s_ShowWithMode?.Invoke(wmUtil, new[] { showModeUtil })));
-        Put("editorWindow.showWithMode.utilityIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wmUtil));
+        Put("editorWindow.showWithMode.utilityHasPanel", wmUtil.rootVisualElement.panel != null);
+        Put("editorWindow.showWithMode.utilityCreateGui", wmUtil.CreateGuiCalls);
         wmUtil.Close();
 
         var wmAux = ScriptableObject.CreateInstance<ProbeModeWindow>();
         var showModeAux = s_ShowModeType != null ? Enum.ToObject(s_ShowModeType, 5) : null;
         Put("editorWindow.showWithMode.aux", Catch(() => s_ShowWithMode?.Invoke(wmAux, new[] { showModeAux })));
-        Put("editorWindow.showWithMode.auxIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wmAux));
+        Put("editorWindow.showWithMode.auxHasPanel", wmAux.rootVisualElement.panel != null);
+        Put("editorWindow.showWithMode.auxCreateGui", wmAux.CreateGuiCalls);
         wmAux.Close();
 
         var wm2 = ScriptableObject.CreateInstance<ProbeModeWindow>();
         Put("editorWindow.showPopupWithMode.noFocus", Catch(() => s_ShowPopupWithMode?.Invoke(wm2, new[] { showModePopup, false })));
         Put("editorWindow.showPopupWithMode.hasOpen", EditorWindow.HasOpenInstances<ProbeModeWindow>());
-        Put("editorWindow.showPopupWithMode.noFocusIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wm2));
+        Put("editorWindow.showPopupWithMode.noFocusHasPanel", wm2.rootVisualElement.panel != null);
+        Put("editorWindow.showPopupWithMode.noFocusCreateGui", wm2.CreateGuiCalls);
+        s_ShowPopupWithMode?.Invoke(wm2, new[] { showModePopup, false });
+        Put("editorWindow.showPopupWithMode.noFocusCreateGuiAfterSecondShow", wm2.CreateGuiCalls);
         wm2.Close();
 
         var wm3 = ScriptableObject.CreateInstance<ProbeModeWindow>();
         Put("editorWindow.showPopupWithMode.giveFocus", Catch(() => s_ShowPopupWithMode?.Invoke(wm3, new[] { showModePopup, true })));
-        Put("editorWindow.showPopupWithMode.giveFocusIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wm3));
+        Put("editorWindow.showPopupWithMode.giveFocusHasPanel", wm3.rootVisualElement.panel != null);
+        Put("editorWindow.showPopupWithMode.giveFocusCreateGui", wm3.CreateGuiCalls);
         wm3.Close();
 
         // InspectorWindow.isLocked & ActiveEditorTracker.isLocked & RefreshInspectors
@@ -883,6 +983,22 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
             s_InspectorIsLocked.SetValue(inspEmpty, true);
             Put("inspector.isLocked.emptySelection", (bool)s_InspectorIsLocked.GetValue(inspEmpty));
             DestroyImmediate(inspEmpty);
+
+            // Standalone ActiveEditorTracker lock/unlock with empty vs non-empty selection
+            var standalone = new ActiveEditorTracker();
+            Selection.activeGameObject = null;
+            standalone.isLocked = true;
+            Put("tracker.standalone.lockEmpty", standalone.isLocked);
+            Selection.activeGameObject = selGo;
+            standalone.isLocked = true;
+            Put("tracker.standalone.lockSelected", standalone.isLocked);
+            Selection.activeGameObject = otherGo;
+            var standaloneLocked = new System.Collections.Generic.List<Object>();
+            s_GetObjectsLockedByThisTracker?.Invoke(standalone, new object[] { standaloneLocked });
+            Put("tracker.standalone.lockedTarget", standaloneLocked.Count > 0 && standaloneLocked[0] != null ? standaloneLocked[0].name : "none");
+            standalone.isLocked = false;
+            Put("tracker.standalone.afterUnlock", standalone.isLocked);
+            standalone.Destroy();
 
             Selection.activeGameObject = selGo;
             var insp = ScriptableObject.CreateInstance(s_InspectorWindowType) as EditorWindow;
@@ -916,12 +1032,14 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
     void RecordOutsideGuiErrors()
     {
         var amountProp = m_Serialized.FindProperty("amount");
+        Put("outside.iconButton", Catch(() => s_GuiIconButton?.Invoke(null, new object[] { 1234, s_GuiIconRect, new GUIContent("G"), m_BtnStyle })));
         Put("outside.delayedFloat.prop", Catch(() => EditorGUILayout.DelayedFloatField(amountProp)));
         Put("outside.powerSlider", Catch(() => s_LayoutPowerSliderStr?.Invoke(null, new object[] { "P", 1f, 0f, 2f, 2f, Array.Empty<GUILayoutOption>() })));
         Put("outside.addCursorRect", Catch(() => s_AddCursorRect?.Invoke(null, new object[] { new Rect(0, 0, 10, 10), MouseCursor.Link })));
         GUI.tooltip = "";
         Put("outside.setMouseTooltip", Catch(() => s_SetMouseTooltip?.Invoke(null, new object[] { "outTip", new Rect(0, 0, 10, 10) })));
         Put("outside.setMouseTooltip.tooltipValue", GUI.tooltip);
+        Put("outside.setMouseTooltip.mouseTooltipValue", s_GuiMouseTooltip?.GetValue(null) as string ?? "null");
         GUI.tooltip = "";
     }
 
