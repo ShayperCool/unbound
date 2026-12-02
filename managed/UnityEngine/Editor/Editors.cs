@@ -1963,6 +1963,8 @@ namespace UnityEditor
         /// OnGUI each id logs a pending prefix label's exception before the handle throws).</summary>
         public static Vector3 PositionHandle(Vector3 position, Quaternion rotation)
         {
+            if (Compat.EditorHandlesManipulatorsMeasured)
+                return DoPositionHandle(position, rotation);
             GUIUtility.GetControlID(s_xAxisMoveHandleHash, FocusType.Passive);
             GUIUtility.GetControlID(s_yAxisMoveHandleHash, FocusType.Passive);
             GUIUtility.GetControlID(s_zAxisMoveHandleHash, FocusType.Passive);
@@ -1977,7 +1979,9 @@ namespace UnityEditor
         /// <summary>As Unity's: the button takes its control id, then needs a scene view's GUI.</summary>
         public static bool Button(Vector3 position, Quaternion direction, float size, float pickSize, CapFunction capFunction)
         {
-            GUIUtility.GetControlID(s_ButtonHash, FocusType.Passive);
+            int id = GUIUtility.GetControlID(s_ButtonHash, FocusType.Passive);
+            if (Compat.EditorHandlesManipulatorsMeasured)
+                return Button(id, position, direction, size, pickSize, capFunction);
             RequireSceneGUI();
             return false;
         }

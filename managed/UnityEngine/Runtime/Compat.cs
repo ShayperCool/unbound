@@ -1832,6 +1832,18 @@ namespace Unbound.Runtime
         internal const string EditorTerrainPaintContextFamily = "6000.0";
         internal static bool EditorTerrainPaintContextMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>Handles</c> 3D manipulator controls (<c>Slider</c>, <c>Slider2D</c>,
+        /// <c>FreeMoveHandle</c>, <c>Disc</c>, <c>FreeRotateHandle</c>, <c>ScaleSlider</c>,
+        /// <c>ScaleValueHandle</c>, <c>RadiusHandle</c>, <c>Button</c>, <c>PositionHandle</c>,
+        /// <c>DoPositionHandle</c>, <c>RotationHandle</c>, <c>DoRotationHandle</c>,
+        /// <c>ScaleHandle</c>, <c>DoScaleHandle</c>, <c>TransformHandle</c>, internal
+        /// <c>UnityEditorInternal</c> handle helpers, and <c>Handles</c>/<c>HandleUtility</c>
+        /// color/hover/mesh/constraint helpers) measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/handlesmanipulators</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string EditorHandlesManipulatorsFamily = "6000.0";
+        internal static bool EditorHandlesManipulatorsMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",
