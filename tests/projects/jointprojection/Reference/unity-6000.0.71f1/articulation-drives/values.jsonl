@@ -5,7 +5,12 @@
 {"k":"validate/after-invalid-and-limits","v":[-5,-5,25,4,50,5,2,0]}
 {"k":"validate/error-count","v":6}
 {"k":"validate/error-message","v":"The supplied joint drive has non-finite values. The drive was not set."}
+{"k":"validate/error-message-prop","v":"Supplied Articulation Body Drive property is not finite. The drive property was not set."}
+{"k":"validate/error-message-limits","v":""}
 {"k":"validate/small-limits-y","v":[0,0]}
+{"k":"validate/small-limits-2e6","v":[0,2E-06]}
+{"k":"validate/small-limits-large-mag","v":[100,100.000053]}
+{"k":"validate/small-siblings-y","v":[0,0,0,0,0]}
 {"k":"defaults/inactive-child-maxvel","v":0}
 {"k":"defaults/reactivated-child-maxvel","v":100}
 {"k":"revolute/limit-pos","v":[1.41421318,-1.41421318,-6.983118E-08]}

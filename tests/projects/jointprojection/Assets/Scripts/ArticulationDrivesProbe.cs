@@ -100,10 +100,29 @@ public sealed class ArticulationDrivesProbe : MonoBehaviour
                 Row(file, "validate/after-invalid-and-limits", DriveVec(defChild.xDrive));
                 Row(file, "validate/error-count", logs.Count.ToString(CultureInfo.InvariantCulture));
                 Row(file, "validate/error-message", S(logs.Count > 0 ? logs[0] : ""));
+                Row(file, "validate/error-message-prop", S(logs.Count > 1 ? logs[1] : ""));
 
-                // Small delta limits control (tests whether SetDriveLimits applies or drops < 1e-6 deltas)
+                int beforeLim = logs.Count;
+                defChild.SetDriveLimits(ArticulationDriveAxis.X, float.NaN, 10f);
+                Row(file, "validate/error-message-limits", S(logs.Count > beforeLim ? logs[beforeLim] : ""));
+
+                // Small delta limits controls (bracket threshold & absolute-vs-relative) + sibling SetDrive* mutators
                 defChild.SetDriveLimits(ArticulationDriveAxis.Y, 0f, 5e-7f);
                 Row(file, "validate/small-limits-y", $"[{F(defChild.yDrive.lowerLimit)},{F(defChild.yDrive.upperLimit)}]");
+                defChild.SetDriveLimits(ArticulationDriveAxis.Y, 0f, 2e-6f);
+                Row(file, "validate/small-limits-2e6", $"[{F(defChild.yDrive.lowerLimit)},{F(defChild.yDrive.upperLimit)}]");
+                defChild.SetDriveLimits(ArticulationDriveAxis.Y, 100f, 100f);
+                defChild.SetDriveLimits(ArticulationDriveAxis.Y, 100f, 100.00005f);
+                Row(file, "validate/small-limits-large-mag", $"[{F(defChild.yDrive.lowerLimit)},{F(defChild.yDrive.upperLimit)}]");
+
+                defChild.SetDriveTarget(ArticulationDriveAxis.Y, 5e-7f);
+                defChild.SetDriveTargetVelocity(ArticulationDriveAxis.Y, 5e-7f);
+                defChild.SetDriveStiffness(ArticulationDriveAxis.Y, 5e-7f);
+                defChild.SetDriveDamping(ArticulationDriveAxis.Y, 5e-7f);
+                defChild.SetDriveForceLimit(ArticulationDriveAxis.Y, 0f);
+                defChild.SetDriveForceLimit(ArticulationDriveAxis.Y, 5e-7f);
+                var sy = defChild.yDrive;
+                Row(file, "validate/small-siblings-y", $"[{F(sy.target)},{F(sy.targetVelocity)},{F(sy.stiffness)},{F(sy.damping)},{F(sy.forceLimit)}]");
             }
             finally { Application.logMessageReceived -= capture; }
 
