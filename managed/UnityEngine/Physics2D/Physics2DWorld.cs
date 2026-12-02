@@ -817,6 +817,58 @@ namespace Unbound.Runtime
             if (world != null) world.HasNewContacts = true;
         }
 
+        /// <summary>Rebuilds contact capture state after <see cref="Collider2D.contactCaptureLayers"/>
+        /// is assigned on a registered collider (matches the Unity 6000.0.71f1 Editor,
+        /// tests/projects/contactcapturelayers2d live.*): existing Box2D contacts and captured pairs
+        /// for this collider are removed silently without Exit callbacks, its attached body wakes,
+        /// and contacts are refiltered for the next step.</summary>
+        internal static void RecalculateContactCapture(Collider2D c)
+        {
+            using (Enter(SpaceOf(c)))
+            {
+                if (s_World == null) return;
+                FlushCurrent();
+                bool wasSilent = s_SilentRemoval;
+                s_SilentRemoval = true;
+                try
+                {
+                    var cm = s_World.ContactManager;
+                    for (int i = 0; i < c.m_Fixtures.Count; i++)
+                    {
+                        var f = c.m_Fixtures[i];
+                        var body = f.Body;
+                        if (body == null) continue;
+                        var node = body.ContactEdges.First;
+                        while (node != null)
+                        {
+                            var next = node.Next;
+                            var contact = node.Value.Contact;
+                            if (contact.FixtureA == f || contact.FixtureB == f)
+                                cm.Destroy(contact);
+                            node = next;
+                        }
+                    }
+                    for (int i = s_ContactPairs.Count - 1; i >= 0; i--)
+                    {
+                        var p = s_ContactPairs[i];
+                        if (ReferenceEquals(p.A, c) || ReferenceEquals(p.B, c))
+                            Listener.Forget(p);
+                    }
+                    List<Pair> stale = null;
+                    foreach (var p in s_Pairs.Values)
+                        if (ReferenceEquals(p.A, c) || ReferenceEquals(p.B, c))
+                            (stale ??= new List<Pair>()).Add(p);
+                    if (stale != null)
+                        for (int i = 0; i < stale.Count; i++)
+                            Listener.Forget(stale[i]);
+                }
+                finally { s_SilentRemoval = wasSilent; }
+                if (c.m_AttachedBody?.m_Body is { } rb && rb.BodyType != BodyType.StaticBody)
+                    rb.IsAwake = true;
+                Refilter(c);
+            }
+        }
+
         internal static void RefilterAll()
         {
             foreach (var c in s_Default.Colliders) Refilter(c);
@@ -864,6 +916,8 @@ namespace Unbound.Runtime
                 if (go.m_Layer != c.m_Layer)
                 {
                     c.m_Layer = go.m_Layer;
+                    if (s_MeasuredSimulation && c.m_AttachedBody?.m_Body is { } layerBody && layerBody.BodyType != BodyType.StaticBody)
+                        layerBody.IsAwake = true;
                     Refilter(c);
                 }
                 var t = go.m_Transform;
@@ -1461,12 +1515,32 @@ namespace Unbound.Runtime
                 s_ContactObservations.Clear();
             }
 
+            static bool CapturesContact(Collider2D a, Collider2D b)
+            {
+                if (!s_MeasuredSimulation)
+                {
+                    if (a.m_ContactCaptureLayers != Physics2D.AllLayers || b.m_ContactCaptureLayers != Physics2D.AllLayers)
+                        Stubs.Ignored("Collider2D.contactCaptureLayers", "this release is unmeasured; contact capture layer filtering is not applied");
+                    return true;
+                }
+                int layerA = a.m_GameObject != null ? a.m_GameObject.m_Layer : 0;
+                int layerB = b.m_GameObject != null ? b.m_GameObject.m_Layer : 0;
+                return (a.m_ContactCaptureLayers & (1 << layerB)) != 0
+                    && (b.m_ContactCaptureLayers & (1 << layerA)) != 0;
+            }
+
             public void BeginContact(Contact contact)
             {
                 using var scope = Enter(m_Owner);
                 var a = contact.FixtureA.UserData as Collider2D;
                 var b = contact.FixtureB.UserData as Collider2D;
                 if (a == null || b == null) return;
+                if (!CapturesContact(a, b))
+                {
+                    contact.Captured = false;
+                    return;
+                }
+                contact.Captured = true;
                 var key = new PairKey(a, b);
                 if (!s_Pairs.TryGetValue(key, out var pair))
                 {
@@ -1496,6 +1570,8 @@ namespace Unbound.Runtime
                 using var scope = Enter(m_Owner);
                 s_ContactObservations.Remove(contact);
                 Physics2DEffectors.End(contact);
+                if (!contact.Captured) return;
+                contact.Captured = false;
                 var a = contact.FixtureA.UserData as Collider2D;
                 var b = contact.FixtureB.UserData as Collider2D;
                 if (a == null || b == null) return;
@@ -1535,6 +1611,7 @@ namespace Unbound.Runtime
                 var b = contact.FixtureB.UserData as Collider2D;
                 if (a == null || b == null) return;
                 ApplyForceLayers(contact, a, b);
+                if (!CapturesContact(a, b)) return;
                 Physics2DEffectors.PreSolve(contact, a, b);
                 if (!s_ContactObservations.TryGetValue(contact, out var observation))
                     s_ContactObservations[contact] = observation = new ContactObservation();
@@ -1563,6 +1640,9 @@ namespace Unbound.Runtime
             public void PostSolve(Contact contact, in ContactImpulse impulse)
             {
                 using var scope = Enter(m_Owner);
+                var a = contact.FixtureA.UserData as Collider2D;
+                var b = contact.FixtureB.UserData as Collider2D;
+                if (a == null || b == null || !CapturesContact(a, b)) return;
                 // Accumulate every solve in this step, including time-of-impact solves.
                 // The manifold impulses remain the discrete solver's warm-start cache.
                 if (s_MeasuredSimulation && s_ContactObservations.TryGetValue(contact, out var observation))
@@ -1575,7 +1655,7 @@ namespace Unbound.Runtime
             }
 
 
-            static void Forget(Pair pair)
+            internal static void Forget(Pair pair)
             {
                 s_Pairs.Remove(new PairKey(pair.A, pair.B));
                 RemovePublicContactPair(pair);
@@ -1771,7 +1851,7 @@ namespace Unbound.Runtime
                 for (var edge = fixture.Body.ContactEdges.First; edge != null; edge = edge.Next)
                 {
                     var contact = edge.Value.Contact;
-                    if (!contact.IsTouching || !contact.IsEnabled) continue;
+                    if (!contact.IsTouching || !contact.IsEnabled || !contact.Captured) continue;
                     if (contact.FixtureA == fixture && contact.FixtureB.UserData == (object)other
                         || contact.FixtureB == fixture && contact.FixtureA.UserData == (object)other) return true;
                 }
@@ -1787,7 +1867,7 @@ namespace Unbound.Runtime
                 foreach (var edge in fixture.Body.ContactEdges)
                 {
                     var contact = edge.Contact;
-                    if (!contact.IsTouching || contact.Manifold.PointCount == 0) continue;
+                    if (!contact.IsTouching || !contact.Captured || contact.Manifold.PointCount == 0) continue;
                     if (contact.FixtureA == fixture && contact.FixtureB.UserData == (object)other ||
                         contact.FixtureB == fixture && contact.FixtureA.UserData == (object)other) return true;
                 }
@@ -1813,7 +1893,7 @@ namespace Unbound.Runtime
                     if (contact.FixtureA == f && (other == null || contact.FixtureB.UserData == (object)other)) selfIsA = true;
                     else if (contact.FixtureB == f && (other == null || contact.FixtureA.UserData == (object)other)) selfIsA = false;
                     else continue;
-                    if (!contact.IsTouching) continue;
+                    if (!contact.IsTouching || !contact.Captured) continue;
                     var otherCollider = (selfIsA ? contact.FixtureB.UserData : contact.FixtureA.UserData) as Collider2D;
                     enabled &= contact.IsEnabled;
                     int count = contact.Manifold.PointCount;
