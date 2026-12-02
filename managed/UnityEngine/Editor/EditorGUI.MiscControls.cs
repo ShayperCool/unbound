@@ -296,6 +296,45 @@ namespace UnityEditor
             Rect dragZone = LabelHasContent(label) ? DragZoneRect(position) : new Rect();
             return Mathf.RoundToInt(DoSlider(controlRect, dragZone, id, sliderValue, leftValue, rightValue, kIntFieldFormatString, textFieldMin, textFieldMax, power: 1, logbase: logbase));
         }
+
+        [Obsolete("CanCacheInspectorGUI has been deprecated and is no longer used.", false)]
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public static bool CanCacheInspectorGUI(SerializedProperty property)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.CanCacheInspectorGUI");
+                return default;
+            }
+            return false;
+        }
+
+        /// <summary>A button that cycles <paramref name="selected"/> through
+        /// <paramref name="options"/> on click, clamping out-of-range indices to 0 with
+        /// <see cref="GUI.changed"/> set (measured: tests/projects/editorguirest
+        /// <c>cycleButton.*</c>).</summary>
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        internal static int CycleButton(Rect position, int selected, GUIContent[] options, GUIStyle style)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUI.CycleButton");
+                return default;
+            }
+            if (selected >= options.Length || selected < 0)
+            {
+                selected = 0;
+                GUI.changed = true;
+            }
+            if (GUI.Button(position, options[selected], style))
+            {
+                selected++;
+                if (selected >= options.Length)
+                    selected = 0;
+                GUI.changed = true;
+            }
+            return selected;
+        }
     }
 
     public sealed partial class EditorGUILayout
@@ -325,6 +364,50 @@ namespace UnityEditor
             if (!EditorGUI.MiscMeasured("UnityEditor.EditorGUILayout.DelayedIntField")) return;
             Rect r = s_LastRect = GetControlRect(EditorGUI.LabelHasContent(label), EditorGUI.kSingleLineHeight, EditorStyles.numberField, options);
             EditorGUI.DelayedIntField(r, property, label);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public static void DelayedTextField(SerializedProperty property, params GUILayoutOption[] options) =>
+            DelayedTextField(property, null, options);
+
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        public static void DelayedTextField(SerializedProperty property, GUIContent label, params GUILayoutOption[] options)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUILayout.DelayedTextField");
+                return;
+            }
+            DelayedTextField(property, label, EditorStyles.textField, options);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        internal static void DelayedTextField(SerializedProperty property, GUIContent label, GUIStyle style, params GUILayoutOption[] options)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUILayout.DelayedTextField");
+                return;
+            }
+            Rect r = s_LastRect = GetControlRect(EditorGUI.LabelHasContent(label), EditorGUI.kSingleLineHeight, EditorStyles.textField, options);
+            EditorGUI.DelayedTextFieldHelper(r, property, label, style);
+        }
+
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        internal static int CycleButton(int selected, GUIContent[] contents, GUIStyle style, params GUILayoutOption[] options)
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.EditorGUILayout.CycleButton");
+                return default;
+            }
+            if (GUILayout.Button(contents[selected], style, options))
+            {
+                selected++;
+                if (selected >= contents.Length)
+                    selected = 0;
+            }
+            return selected;
         }
 
         public static bool DropdownButton(GUIContent content, FocusType focusType, params GUILayoutOption[] options)

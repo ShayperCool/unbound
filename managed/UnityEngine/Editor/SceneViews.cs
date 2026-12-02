@@ -801,6 +801,19 @@ namespace UnityEditor
     internal abstract partial class PlayModeView : EditorWindow
     {
         protected bool showGizmos { get => UnityEngine.Gizmos.GameViewEnabled; set { UnityEngine.Gizmos.GameViewEnabled = value; } }
+
+        /// <summary>The main play-mode view's target size: <c>(640, 480)</c> when no PlayModeView
+        /// window is open (measured: tests/projects/editorguirest <c>gameViewSize.*</c>).</summary>
+        [Unbound.ImplementedIn(Compat.EditorGuiRestFamily)]
+        internal static Vector2 GetMainPlayModeViewTargetSize()
+        {
+            if (!Compat.EditorGuiRestMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.PlayModeView.GetMainPlayModeViewTargetSize");
+                return default;
+            }
+            return new Vector2(640f, 480f);
+        }
     }
 
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Game", useTypeNameAsIconName = true)] internal partial class GameView : PlayModeView

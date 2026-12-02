@@ -1719,6 +1719,19 @@ namespace Unbound.Runtime
         /// <c>Stubs.NotImplemented</c> on those members and retain prior unmeasured behaviour.</summary>
         internal static bool TextCoreAndAnimationEventsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Non-visual Editor GUI, Handles, HandleUtility, EditorStyles, and drawer helpers
+        /// (<c>EditorGUIUtility.IsGizmosAllowedForObject</c>, <c>Handles.GetMainGameViewSize</c>,
+        /// <c>PlayModeView.GetMainPlayModeViewTargetSize</c>, <c>Handles.SnapValue</c>,
+        /// <c>HandleUtility.DistanceToDiamond</c>/<c>DistanceToDiamondInternal</c>,
+        /// <c>EditorStyles</c> fonts/knob sizes/styles,
+        /// <c>EditorGUILayout.DelayedTextField(SerializedProperty, ...)</c>,
+        /// <c>EditorGUI.CycleButton</c>, <c>EditorGUILayout.CycleButton</c>, and
+        /// <c>CanCacheInspectorGUI</c>) measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/editorguirest</c>). Other release families report
+        /// <c>Stubs.NotImplemented</c> on the new members.</summary>
+        internal const string EditorGuiRestFamily = "6000.0";
+        internal static bool EditorGuiRestMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",
