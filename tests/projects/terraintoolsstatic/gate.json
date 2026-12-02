@@ -4,9 +4,12 @@
   ],
   "summary": "terraintoolsstatic: [0-9]+/[0-9]+ values match.*",
   "engine_paths": [
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "managed/UnityEngine/Editor/EditorGUI.Fields.cs",
     "managed/UnityEngine/Editor/EditorGUI.TogglesSliders.cs",
     "managed/UnityEngine/Editor/EditorTerrainTools.cs",
     "managed/UnityEngine/Editor/ShaderUtil.cs",
+    "managed/UnityEngine/Graphics/Shader.cs",
     "managed/UnityEngine/Graphics/ShaderLab.cs",
     "managed/UnityEngine/Graphics/ShaderPasses.cs",
     "managed/UnityEngine/Graphics/SpriteMask.cs",

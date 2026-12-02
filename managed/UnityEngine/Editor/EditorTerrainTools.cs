@@ -110,7 +110,6 @@ namespace UnityEditor
             if (prefab == null) return false;
 
             var root = prefab.transform;
-            var rootToLocal = root.worldToLocalMatrix;
             bool hasBounds = false;
 
             var lodGroup = prefab.GetComponent<LODGroup>();
@@ -124,7 +123,7 @@ namespace UnityEditor
                     for (int r = 0; r < renderers.Length; r++)
                     {
                         if (renderers[r] is MeshRenderer mr && mr != null)
-                            AccumulateMeshBounds(mr, rootToLocal, ref hasBounds, ref combined);
+                            AccumulateMeshBounds(mr, root, ref hasBounds, ref combined);
                     }
                 }
                 return hasBounds;
@@ -132,17 +131,43 @@ namespace UnityEditor
 
             var rootMr = prefab.GetComponent<MeshRenderer>();
             if (rootMr != null)
-                AccumulateMeshBounds(rootMr, rootToLocal, ref hasBounds, ref combined);
+                AccumulateMeshBounds(rootMr, root, ref hasBounds, ref combined);
             return hasBounds;
         }
 
-        static void AccumulateMeshBounds(MeshRenderer mr, Matrix4x4 rootToLocal, ref bool hasBounds, ref Bounds combined)
+        static bool HasRenderableMaterial(MeshRenderer mr)
         {
+            var mats = mr.sharedMaterials;
+            if (mats == null || mats.Length == 0) return false;
+            for (int i = 0; i < mats.Length; i++)
+            {
+                if (mats[i] != null) return true;
+            }
+            return false;
+        }
+
+        static Matrix4x4 RelativeToRootScaled(Transform target, Transform root)
+        {
+            Matrix4x4 rel = Matrix4x4.identity;
+            Transform cur = target;
+            while (cur != null && cur != root)
+            {
+                rel = Matrix4x4.TRS(cur.localPosition, cur.localRotation, cur.localScale) * rel;
+                cur = cur.parent;
+            }
+            if (cur != root)
+                rel = root.worldToLocalMatrix * target.localToWorldMatrix;
+            return Matrix4x4.Scale(root.localScale) * rel;
+        }
+
+        static void AccumulateMeshBounds(MeshRenderer mr, Transform root, ref bool hasBounds, ref Bounds combined)
+        {
+            if (!HasRenderableMaterial(mr)) return;
             var mf = mr.GetComponent<MeshFilter>();
             var mesh = mf != null ? mf.sharedMesh : null;
             if (mesh == null) return;
             var local = mesh.bounds;
-            var matrix = rootToLocal * mr.transform.localToWorldMatrix;
+            var matrix = RelativeToRootScaled(mr.transform, root);
             var transformed = TransformBounds(matrix, local);
             if (!hasBounds)
             {
@@ -870,24 +895,6 @@ namespace UnityEditor.TerrainTools
         }
 
         [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
-        public static int ClampedDetailPatchesGUI(Terrain terrain, out Vector2 detailMinMaxHeight, out List<Vector4> clampedDetailPatchIconScreenPositions)
-        {
-            detailMinMaxHeight = Vector2.zero;
-            clampedDetailPatchIconScreenPositions = null;
-            if (!Compat.EditorTerrainToolsStaticMeasured)
-            {
-                Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI");
-                return default;
-            }
-            if (SceneView.currentDrawingSceneView == null || !SceneView.currentDrawingSceneView.drawGizmos || terrain == null || terrain.terrainData == null)
-                return -1;
-            if (terrain.terrainData.detailPrototypes.Length == 0)
-                return -1;
-            Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI");
-            return -1;
-        }
-
-        [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
         public static void DrawClampedDetailPatchGUI(int mouseOnPatchIndex, List<Vector4> clampedDetailPatchIconScreenPositions, Vector2 detailMinMaxHeight, Terrain terrain, IOnSceneGUI editContext)
         {
             if (!Compat.EditorTerrainToolsStaticMeasured)
@@ -897,9 +904,18 @@ namespace UnityEditor.TerrainTools
             }
             if (mouseOnPatchIndex == -1)
                 s_ShowTooManyDetailText = false;
-            if (clampedDetailPatchIconScreenPositions == null || Event.current == null || Event.current.type != EventType.Repaint)
+            if (clampedDetailPatchIconScreenPositions == null || Event.current.type != EventType.Repaint)
                 return;
             Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsToolUtility.DrawClampedDetailPatchGUI");
+        }
+
+        internal static void ClearDomainState()
+        {
+            s_CachedClampedPatches = null;
+            s_ShowTooManyDetailText = false;
+            s_LastTerrainDataDirtyCount = -1;
+            s_LastTerrainDetailDensity = 0f;
+            s_CachedPatchHeightMinMax.Clear();
         }
 
         [Unbound.ImplementedIn(Compat.EditorTerrainToolsStaticFamily)]
@@ -910,11 +926,7 @@ namespace UnityEditor.TerrainTools
                 Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsToolUtility.ResetDetailsUtilityData");
                 return;
             }
-            s_CachedClampedPatches = null;
-            s_ShowTooManyDetailText = false;
-            s_LastTerrainDataDirtyCount = -1;
-            s_LastTerrainDetailDensity = 0f;
-            s_CachedPatchHeightMinMax.Clear();
+            ClearDomainState();
         }
     }
 

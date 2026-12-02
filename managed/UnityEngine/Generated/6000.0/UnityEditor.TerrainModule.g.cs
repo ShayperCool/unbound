@@ -622,6 +622,10 @@ namespace UnityEditor.TerrainTools
         public override bool HasBrushAttributes { [global::Unbound.Stub] get { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsTool.HasBrushAttributes"); return default; } }
         internal static event global::System.Action BrushTargetStrengthChanged { [global::Unbound.Stub] add { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsTool.BrushTargetStrengthChanged"); } [global::Unbound.Stub] remove { } }
     }
+    unsafe static partial class PaintDetailsToolUtility
+    {
+        [global::Unbound.Stub] public static int ClampedDetailPatchesGUI(global::UnityEngine.Terrain terrain, out global::UnityEngine.Vector2 detailMinMaxHeight, out global::System.Collections.Generic.List<global::UnityEngine.Vector4> clampedDetailPatchIconScreenPositions) { detailMinMaxHeight = default; clampedDetailPatchIconScreenPositions = default; global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.TerrainTools.PaintDetailsToolUtility.ClampedDetailPatchesGUI"); return default; }
+    }
     [global::Unbound.Stub]
     internal unsafe partial class PaintHeightTool : global::UnityEditor.TerrainTools.TerrainPaintToolWithOverlays<global::UnityEditor.TerrainTools.PaintHeightTool>
     {

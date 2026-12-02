@@ -543,11 +543,16 @@ public class TerrainToolsStaticProbe : MonoBehaviour
             Row("pd.icons.2", $"{icons[2].text}|{icons[2].tooltip}");
             Row("pd.icons.3", $"{icons[3].text}|{icons[3].tooltip}|{icons[3].image == null}");
 
-            // ResetDetailsUtilityData + DrawClampedDetailPatchGUI null list early return
+            // ResetDetailsUtilityData + DrawClampedDetailPatchGUI null vs non-null list outside OnGUI
             Row("pd.reset", Try(() => { PaintDetailsToolUtility.ResetDetailsUtilityData(); return "ok"; }));
             Row("pd.drawNullList", Try(() =>
             {
                 PaintDetailsToolUtility.DrawClampedDetailPatchGUI(-1, null, Vector2.zero, t1, null);
+                return "ok";
+            }));
+            Row("pd.drawNonNullOutsideGui", TryType(() =>
+            {
+                PaintDetailsToolUtility.DrawClampedDetailPatchGUI(0, new List<Vector4>(), Vector2.zero, t1, null);
                 return "ok";
             }));
         }
@@ -670,6 +675,92 @@ public class TerrainToolsStaticProbe : MonoBehaviour
         lodGroup.SetLODs(new[] { new LOD(0.1f, new Renderer[] { cmr }) });
         lodGroup.RecalculateBounds();
 
+        var bigMesh = new Mesh { name = "TreeBigBox" };
+        bigMesh.vertices = new[]
+        {
+            new Vector3(-3, 0, -3),
+            new Vector3(3, 0, -3),
+            new Vector3(3, 10, 3),
+            new Vector3(-3, 10, 3)
+        };
+        bigMesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+        bigMesh.RecalculateBounds();
+
+        var scaledGo = new GameObject("TreeScaled");
+        scaledGo.transform.localScale = new Vector3(2f, 3f, 2f);
+        scaledGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+        scaledGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+        var rotGo = new GameObject("TreeRot");
+        rotGo.transform.localRotation = Quaternion.Euler(0f, 90f, 0f);
+        rotGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+        rotGo.AddComponent<MeshRenderer>().sharedMaterial = mat;
+
+        var offsetLodGo = new GameObject("TreeOffsetLod");
+        offsetLodGo.transform.localScale = new Vector3(2f, 1f, 1f);
+        var offsetLg = offsetLodGo.AddComponent<LODGroup>();
+        var offsetChild = new GameObject("OffsetChild");
+        offsetChild.transform.SetParent(offsetLodGo.transform, false);
+        offsetChild.transform.localPosition = new Vector3(5f, 0f, 0f);
+        offsetChild.transform.localScale = new Vector3(1f, 2f, 1f);
+        offsetChild.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var offsetMr = offsetChild.AddComponent<MeshRenderer>();
+        offsetMr.sharedMaterial = mat;
+        offsetLg.SetLODs(new[] { new LOD(0.1f, new Renderer[] { offsetMr }) });
+        offsetLg.RecalculateBounds();
+
+        var multiLodGo = new GameObject("TreeMultiLod");
+        var multiLg = multiLodGo.AddComponent<LODGroup>();
+        var mLod0 = new GameObject("MLod0");
+        mLod0.transform.SetParent(multiLodGo.transform, false);
+        mLod0.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var mMr0 = mLod0.AddComponent<MeshRenderer>();
+        mMr0.sharedMaterial = mat;
+        var mLod1 = new GameObject("MLod1");
+        mLod1.transform.SetParent(multiLodGo.transform, false);
+        mLod1.AddComponent<MeshFilter>().sharedMesh = bigMesh;
+        var mMr1 = mLod1.AddComponent<MeshRenderer>();
+        mMr1.sharedMaterial = mat;
+        multiLg.SetLODs(new[]
+        {
+            new LOD(0.5f, new Renderer[] { mMr0 }),
+            new LOD(0.1f, new Renderer[] { mMr1 }),
+        });
+        multiLg.RecalculateBounds();
+
+        var disabledGo = new GameObject("TreeDisabledMr");
+        disabledGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var disabledMr = disabledGo.AddComponent<MeshRenderer>();
+        disabledMr.sharedMaterial = mat;
+        disabledMr.enabled = false;
+
+        var noMatGo = new GameObject("TreeNoMat");
+        noMatGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var noMatMr = noMatGo.AddComponent<MeshRenderer>();
+        noMatMr.sharedMaterials = Array.Empty<Material>();
+
+        var nullMatGo = new GameObject("TreeNullMat");
+        nullMatGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var nullMatMr = nullMatGo.AddComponent<MeshRenderer>();
+        nullMatMr.sharedMaterials = new Material[] { null };
+
+        var twoChildLodGo = new GameObject("TreeTwoChildLod");
+        var twoLg = twoChildLodGo.AddComponent<LODGroup>();
+        var tcA = new GameObject("TC_A");
+        tcA.transform.SetParent(twoChildLodGo.transform, false);
+        tcA.transform.localPosition = new Vector3(-2f, 0f, 0f);
+        tcA.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var tcMrA = tcA.AddComponent<MeshRenderer>();
+        tcMrA.sharedMaterial = mat;
+        var tcB = new GameObject("TC_B");
+        tcB.transform.SetParent(twoChildLodGo.transform, false);
+        tcB.transform.localPosition = new Vector3(2f, 0f, 0f);
+        tcB.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var tcMrB = tcB.AddComponent<MeshRenderer>();
+        tcMrB.sharedMaterial = mat;
+        twoLg.SetLODs(new[] { new LOD(0.1f, new Renderer[] { tcMrA, tcMrB }) });
+        twoLg.RecalculateBounds();
+
         try
         {
             Row("tiu.count.empty", mCount.Invoke(null, new object[] { t1.terrainData }));
@@ -681,29 +772,55 @@ public class TerrainToolsStaticProbe : MonoBehaviour
                 new TreePrototype { prefab = meshGo, bendFactor = 0.25f },
                 new TreePrototype { prefab = lodGo, bendFactor = 0.5f },
                 new TreePrototype { prefab = noMeshGo },
-                new TreePrototype { prefab = childOnlyGo }
+                new TreePrototype { prefab = childOnlyGo },
+                new TreePrototype { prefab = scaledGo },
+                new TreePrototype { prefab = rotGo },
+                new TreePrototype { prefab = offsetLodGo },
+                new TreePrototype { prefab = multiLodGo },
+                new TreePrototype { prefab = disabledGo },
+                new TreePrototype { prefab = noMatGo },
+                new TreePrototype { prefab = nullMatGo },
+                new TreePrototype { prefab = twoChildLodGo },
             };
             t2.terrainData.treePrototypes = new[]
             {
                 new TreePrototype { prefab = meshGo, bendFactor = 0.25f }
             };
 
-            Row("tiu.count.six", mCount.Invoke(null, new object[] { t1.terrainData }));
+            Row("tiu.count.fourteen", mCount.Invoke(null, new object[] { t1.terrainData }));
             Row("tiu.renderable.0null", mRenderable.Invoke(null, new object[] { t1.terrainData, 0 }));
             Row("tiu.renderable.1empty", mRenderable.Invoke(null, new object[] { t1.terrainData, 1 }));
             Row("tiu.renderable.2mesh", mRenderable.Invoke(null, new object[] { t1.terrainData, 2 }));
             Row("tiu.renderable.3lod", mRenderable.Invoke(null, new object[] { t1.terrainData, 3 }));
             Row("tiu.renderable.4noMesh", mRenderable.Invoke(null, new object[] { t1.terrainData, 4 }));
             Row("tiu.renderable.5childOnly", mRenderable.Invoke(null, new object[] { t1.terrainData, 5 }));
+            Row("tiu.renderable.6scaled", mRenderable.Invoke(null, new object[] { t1.terrainData, 6 }));
+            Row("tiu.renderable.7rot", mRenderable.Invoke(null, new object[] { t1.terrainData, 7 }));
+            Row("tiu.renderable.8offsetLod", mRenderable.Invoke(null, new object[] { t1.terrainData, 8 }));
+            Row("tiu.renderable.9multiLod", mRenderable.Invoke(null, new object[] { t1.terrainData, 9 }));
+            Row("tiu.renderable.10disabled", mRenderable.Invoke(null, new object[] { t1.terrainData, 10 }));
+            Row("tiu.renderable.11noMat", mRenderable.Invoke(null, new object[] { t1.terrainData, 11 }));
+            Row("tiu.renderable.12nullMat", mRenderable.Invoke(null, new object[] { t1.terrainData, 12 }));
+            Row("tiu.renderable.13twoChildLod", mRenderable.Invoke(null, new object[] { t1.terrainData, 13 }));
+            Row("tiu.renderable.neg1", mRenderable.Invoke(null, new object[] { t1.terrainData, -1 }));
+            Row("tiu.renderable.oob", mRenderable.Invoke(null, new object[] { t1.terrainData, 99 }));
             Row("tiu.extent.0null", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 0 })));
             Row("tiu.extent.1empty", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 1 })));
             Row("tiu.extent.2mesh", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 2 })));
             Row("tiu.extent.3lod", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 3 })));
             Row("tiu.extent.4noMesh", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 4 })));
             Row("tiu.extent.5childOnly", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 5 })));
+            Row("tiu.extent.6scaled", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 6 })));
+            Row("tiu.extent.7rot", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 7 })));
+            Row("tiu.extent.8offsetLod", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 8 })));
+            Row("tiu.extent.9multiLod", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 9 })));
+            Row("tiu.extent.10disabled", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 10 })));
+            Row("tiu.extent.11noMat", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 11 })));
+            Row("tiu.extent.12nullMat", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 12 })));
+            Row("tiu.extent.13twoChildLod", V3((Vector3)mExtent.Invoke(null, new object[] { t1.terrainData, 13 })));
 
             Row("ptu.validate.neg1", mValTree.Invoke(null, new object[] { t1, -1 }));
-            Row("ptu.validate.oob", mValTree.Invoke(null, new object[] { t1, 6 }));
+            Row("ptu.validate.oob", mValTree.Invoke(null, new object[] { t1, 14 }));
             Row("ptu.validate.0null", mValTree.Invoke(null, new object[] { t1, 0 }));
             Row("ptu.validate.1empty", mValTree.Invoke(null, new object[] { t1, 1 }));
             Row("ptu.validate.2mesh", mValTree.Invoke(null, new object[] { t1, 2 }));
@@ -712,7 +829,7 @@ public class TerrainToolsStaticProbe : MonoBehaviour
             Row("ptu.validate.5childOnly", mValTree.Invoke(null, new object[] { t1, 5 }));
 
             Row("ptu.find.neg1", mFindTree.Invoke(null, new object[] { t2, t1, -1 }));
-            Row("ptu.find.oob", mFindTree.Invoke(null, new object[] { t2, t1, 6 }));
+            Row("ptu.find.oob", mFindTree.Invoke(null, new object[] { t2, t1, 14 }));
             Row("ptu.find.same", mFindTree.Invoke(null, new object[] { t1, t1, 2 }));
             Row("ptu.find.match", mFindTree.Invoke(null, new object[] { t2, t1, 2 }));
             Row("ptu.find.noMatch", mFindTree.Invoke(null, new object[] { t2, t1, 3 }));
@@ -737,9 +854,18 @@ public class TerrainToolsStaticProbe : MonoBehaviour
             DestroyImmediate(meshGo);
             DestroyImmediate(noMeshGo);
             DestroyImmediate(childOnlyGo);
+            DestroyImmediate(scaledGo);
+            DestroyImmediate(rotGo);
+            DestroyImmediate(offsetLodGo);
+            DestroyImmediate(multiLodGo);
+            DestroyImmediate(disabledGo);
+            DestroyImmediate(noMatGo);
+            DestroyImmediate(nullMatGo);
+            DestroyImmediate(twoChildLodGo);
             DestroyImmediate(lodGo);
             DestroyImmediate(mat);
             DestroyImmediate(mesh);
+            DestroyImmediate(bigMesh);
             DestroyTerrain(t1);
             DestroyTerrain(t2);
         }

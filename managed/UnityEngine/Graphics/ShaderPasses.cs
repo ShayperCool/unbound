@@ -305,11 +305,13 @@ namespace UnityEngine
             foreach (var code in active.SourceCodes)
             {
                 if (code == null) { unknown = true; continue; }
-                if (Unbound.Runtime.ShaderLab.HasTangentChannel(code)) return true;
+                var has = Unbound.Runtime.ShaderLab.HasTangentChannel(code, isPassProgram: true);
+                if (has == true) return true;
+                unknown |= has == null;
             }
             if (unknown)
                 Unbound.Runtime.Stubs.Ignored(api + " of a shader whose pass sources are not all read",
-                    "answers false for passes without source code (serialized built-in shaders, UsePass, surface passes)");
+                    "answers false for passes Unbound cannot fully analyze (serialized built-in shaders, UsePass, surface passes, #include)");
             return false;
         }
 
