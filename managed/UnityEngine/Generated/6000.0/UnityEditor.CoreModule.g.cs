@@ -946,26 +946,6 @@ namespace Unity.Profiling.Memory.Editor
         [global::Unbound.Stub] public static void InjectCompileGuard() { global::Unbound.Runtime.Stubs.NotImplemented("Unity.Profiling.Memory.Editor.MemoryProfilerCompilationGuard.InjectCompileGuard"); }
     }
 }
-namespace UnityEditor.AI
-{
-    unsafe partial class NavMeshBuilder
-    {
-        [global::Unbound.Stub] public static void BuildNavMesh() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshBuilder.BuildNavMesh"); }
-        [global::Unbound.Stub] public static void BuildNavMeshAsync() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshBuilder.BuildNavMeshAsync"); }
-        [global::Unbound.Stub] public static void BuildNavMeshForMultipleScenes(string[] paths) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshBuilder.BuildNavMeshForMultipleScenes"); }
-    }
-    unsafe static partial class NavMeshEditorHelpers
-    {
-        [global::Unbound.Stub] internal static readonly bool isPackageInstalled;
-        [global::Unbound.Stub] public static void OpenAgentSettings(int agentTypeID) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.OpenAgentSettings"); }
-        [global::Unbound.Stub] public static void OpenAreaSettings() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.OpenAreaSettings"); }
-        [global::Unbound.Stub] internal static void DisplayInstallPackageButtonIfNeeded() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.DisplayInstallPackageButtonIfNeeded"); }
-        [global::Unbound.Stub] public static void DrawAgentDiagram(global::UnityEngine.Rect rect, float agentRadius, float agentHeight, float agentClimb, float agentSlope) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.DrawAgentDiagram"); }
-        [global::Unbound.Stub] public static void DrawBuildDebug(global::UnityEngine.AI.NavMeshData navMeshData) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.DrawBuildDebug"); }
-        [global::Unbound.Stub] public static void DrawBuildDebug(global::UnityEngine.AI.NavMeshData navMeshData, global::UnityEngine.AI.NavMeshBuildDebugFlags flags) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.DrawBuildDebug"); }
-        [global::Unbound.Stub] internal static void SetupLegacyNavigationWindow() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.AI.NavMeshEditorHelpers.SetupLegacyNavigationWindow"); }
-    }
-}
 namespace UnityEditor
 {
     [global::Unbound.Stub]

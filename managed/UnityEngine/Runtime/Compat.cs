@@ -1804,6 +1804,13 @@ namespace Unbound.Runtime
         internal const string EditorHeaderDropdownsFamily = "6000.0";
         internal static bool EditorHeaderDropdownsMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary><c>UnityEditor.AI.NavMeshEditorHelpers</c> and legacy
+        /// <c>UnityEditor.AI.NavMeshBuilder</c> bake helpers measured on Unity 6000.0.71f1
+        /// (<c>tests/projects/navmesheditor</c>). Other release families keep reporting
+        /// <c>Stubs.NotImplemented</c> on those members.</summary>
+        internal const string NavMeshEditorRestFamily = "6000.0";
+        internal static bool NavMeshEditorRestMeasured => Family == ReleaseFamily.Unity6000_0;
+
         static readonly string[] s_ImplicitShaderKeywords6000_0_71f1 =
         {
             "STEREO_INSTANCING_ON", "UNITY_SINGLE_PASS_STEREO", "STEREO_MULTIVIEW_ON", "STEREO_CUBEMAP_RENDER_ON",

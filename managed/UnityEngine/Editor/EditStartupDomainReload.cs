@@ -286,6 +286,9 @@ namespace UnityEditor
             UnityEditor.SceneManagement.StageNavigationManager.ClearDomainState(oldContext);
             UnityEditor.EditorTools.EditorToolManager.ClearDomainState(oldContext);
             UnityEditor.EditorTools.EditorToolUtility.ClearDomainCaches();
+            #pragma warning disable 618
+            UnityEditor.AI.NavMeshBuilder.Cancel();
+            #pragma warning restore 618
             Tools.ClearDomainState();
             UnityEditorInternal.InternalEditorUtility.ClearDomainState();
             L10n.ClearDomainCaches();

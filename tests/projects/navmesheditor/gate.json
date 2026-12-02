@@ -1,0 +1,14 @@
+{
+  "commands": [
+    "python3 tests/projects/navmesheditor/run.py gate"
+  ],
+  "summary": "navmesheditor: [0-9]+/[0-9]+ values match.*",
+  "engine_paths": [
+    "managed/UnityEngine/AI/NavWorld.cs",
+    "managed/UnityEngine/Editor/EditStartupDomainReload.cs",
+    "managed/UnityEngine/Editor/NavMeshEditorHelpers.cs",
+    "managed/UnityEngine/Editor/EditorPlayMode.cs",
+    "tests/projects/navbaked/",
+    "tests/projects/navmesheditor/"
+  ]
+}

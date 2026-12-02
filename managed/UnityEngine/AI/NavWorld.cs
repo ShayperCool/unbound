@@ -860,7 +860,7 @@ namespace Unbound.Runtime
             return s_SceneAssets.TryGetValue(scene.Handle.Value, out var data) ? data : null;
         }
 
-        internal static void SetSceneData(SceneData scene, Object data)
+        internal static void SetSceneData(SceneData scene, Object data, bool registerInWorld = true)
         {
             if (scene == null) return;
             int handle = scene.Handle.Value;
@@ -871,7 +871,7 @@ namespace Unbound.Runtime
                 return;
             }
             s_SceneAssets[handle] = data;
-            if (data is NavMeshData navMeshData)
+            if (registerInWorld && data is NavMeshData navMeshData)
                 s_ByScene[handle] = NavWorld.AddData(navMeshData, navMeshData.position, navMeshData.rotation);
         }
 
