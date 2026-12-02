@@ -36,8 +36,8 @@ namespace UnityEngine
                     return;
                 }
                 if (m_ImplicitCom == value) return;
-                m_ImplicitCom = value;
                 PhysicsWorld.FlushArticulation(this);
+                m_ImplicitCom = value;
                 if (m_Link != 0 && (m_ImplicitCom || m_ImplicitTensor)) ApplyMassDistribution();
             }
         }
@@ -61,8 +61,8 @@ namespace UnityEngine
                     return;
                 }
                 if (m_ImplicitTensor == value) return;
-                m_ImplicitTensor = value;
                 PhysicsWorld.FlushArticulation(this);
+                m_ImplicitTensor = value;
                 if (m_Link != 0 && (m_ImplicitCom || m_ImplicitTensor)) ApplyMassDistribution();
             }
         }
@@ -88,9 +88,9 @@ namespace UnityEngine
                     Stubs.NotImplemented("UnityEngine.ArticulationBody.centerOfMass");
                     return;
                 }
+                PhysicsWorld.FlushArticulation(this);
                 m_CenterOfMass = value;
                 m_ImplicitCom = false;
-                PhysicsWorld.FlushArticulation(this);
                 if (m_Link == 0) return;
                 if (m_ImplicitTensor) ApplyMassDistribution();
                 else B3.ua3_articulation_set_center_of_mass(m_Link, value);
@@ -139,9 +139,9 @@ namespace UnityEngine
                     Debug.LogError(InvalidInertiaTensorError, this);
                     return;
                 }
+                PhysicsWorld.FlushArticulation(this);
                 m_ImplicitTensor = false;
                 m_InertiaTensor = value;
-                PhysicsWorld.FlushArticulation(this);
                 if (m_Link == 0) return;
                 if (m_ImplicitCom) ApplyMassDistribution();
                 else B3.ua3_articulation_set_inertia_tensor(m_Link, value);
@@ -174,10 +174,10 @@ namespace UnityEngine
                     Debug.LogError(InvalidInertiaRotationError, this);
                     return;
                 }
+                PhysicsWorld.FlushArticulation(this);
                 bool wasImplicitTensor = m_ImplicitTensor;
                 m_InertiaRotation = value;
                 m_ImplicitTensor = false;
-                PhysicsWorld.FlushArticulation(this);
                 if (m_Link == 0) return;
                 if (m_ImplicitCom)
                 {
@@ -220,8 +220,8 @@ namespace UnityEngine
                 return;
             }
             if (m_ImplicitCom) return;
-            m_ImplicitCom = true;
             PhysicsWorld.FlushArticulation(this);
+            m_ImplicitCom = true;
             if (m_Link != 0) ApplyMassDistribution();
         }
 
@@ -233,8 +233,8 @@ namespace UnityEngine
                 return;
             }
             if (m_ImplicitTensor) return;
-            m_ImplicitTensor = true;
             PhysicsWorld.FlushArticulation(this);
+            m_ImplicitTensor = true;
             if (m_Link != 0) ApplyMassDistribution();
         }
 
