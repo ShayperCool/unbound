@@ -141,38 +141,192 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
-        public void SetValueSheet_UpdatesNonOverriddenAndPreservesOverrides()
+        public void SetValueSheet_ValidationLegacyCloneAndPartialMerge_MatchMeasured()
         {
             using (TestRelease.Pin(TestRelease.Measured))
             {
                 var (res, asset, go, vfx, tex, mesh) = BuildTestVfx();
+                var tex2 = new Texture2D(2, 2, TextureFormat.RGBA32, false) { name = "VfxTestTex2" };
+                var mesh2 = new Mesh { name = "VfxTestMesh2" };
+                var go2 = new GameObject("VfxUnitTestGo2");
                 try
                 {
                     vfx.SetFloat("ExpOverridden", 100f);
                     Assert.Throws<ArgumentNullException>(() => res.SetValueSheet(null));
 
+                    // Atomic validation: null element or unknown container subclass throws without mutating prior entries.
+                    Assert.Throws<NullReferenceException>(() => res.SetValueSheet(new VFXExpressionValueContainerDesc[]
+                    {
+                        new VFXExpressionValueContainerDesc<int> { expressionIndex = 1, value = 555 },
+                        null,
+                    }));
+                    Assert.Equal(-42, VisualEffectUtility.GetExpressionInt(vfx, 1));
+
+                    Assert.Throws<InvalidOperationException>(() => res.SetValueSheet(new VFXExpressionValueContainerDesc[]
+                    {
+                        new VFXExpressionValueContainerDesc<int> { expressionIndex = 1, value = 666 },
+                        new VFXExpressionValueContainerDesc<double> { expressionIndex = 3, value = 1.0 },
+                    }));
+                    Assert.Equal(-42, VisualEffectUtility.GetExpressionInt(vfx, 1));
+
+                    // Legacy Texture/Mesh containers, GraphicsBuffer no-op, and AnimationCurve/Gradient clone isolation.
+                    var curve2 = new AnimationCurve(new Keyframe(0f, 0.9f), new Keyframe(1f, 0.1f));
+                    var grad2 = new Gradient();
+                    grad2.SetKeys(
+                        new[] { new GradientColorKey(Color.green, 0f), new GradientColorKey(Color.yellow, 1f) },
+                        new[] { new GradientAlphaKey(0.2f, 0f), new GradientAlphaKey(0.8f, 1f) });
+
                     res.SetValueSheet(new VFXExpressionValueContainerDesc[]
                     {
                         new VFXExpressionValueContainerDesc<bool> { expressionIndex = 0, value = false },
                         new VFXExpressionValueContainerDesc<int> { expressionIndex = 1, value = 123 },
+                        new VFXExpressionValueContainerDesc<uint> { expressionIndex = 2, value = 999u },
                         new VFXExpressionValueContainerDesc<float> { expressionIndex = 3, value = 9.25f },
+                        new VFXExpressionValueContainerDesc<Texture> { expressionIndex = 8, value = tex2 },
+                        new VFXExpressionValueContainerDesc<Mesh> { expressionIndex = 9, value = mesh2 },
+                        new VFXExpressionValueContainerDesc<AnimationCurve> { expressionIndex = 10, value = curve2 },
+                        new VFXExpressionValueContainerDesc<Gradient> { expressionIndex = 11, value = grad2 },
                         new VFXExpressionValueContainerDesc<float> { expressionIndex = 12, value = 2.5f },
+                        new VFXExpressionValueContainerDesc<GraphicsBuffer> { expressionIndex = 3, value = null },
                     });
+
+                    var storedCurve1 = vfx.Values.GetObject(10);
+                    var storedGrad1 = vfx.Values.GetObject(11);
+                    Assert.NotSame(curve2, storedCurve1);
+                    Assert.NotSame(grad2, storedGrad1);
+
+                    // Post-call caller mutation does not leak into stored constants.
+                    curve2.MoveKey(0, new Keyframe(0f, 0.33f));
+                    grad2.SetKeys(
+                        new[] { new GradientColorKey(Color.black, 0f) },
+                        new[] { new GradientAlphaKey(0.99f, 0f) });
 
                     Assert.False(VisualEffectUtility.GetExpressionBool(vfx, 0));
                     Assert.Equal(123, VisualEffectUtility.GetExpressionInt(vfx, 1));
+                    Assert.Equal(999u, VisualEffectUtility.GetExpressionUInt(vfx, 2));
                     Assert.Equal(9.25f, VisualEffectUtility.GetExpressionFloat(vfx, 3));
                     Assert.Equal(9.25f, vfx.GetFloat("ExpFloat"));
                     Assert.Equal(100f, vfx.GetFloat("ExpOverridden"));
                     Assert.Equal(100f, VisualEffectUtility.GetExpressionFloat(vfx, 12));
+                    Assert.Same(tex2, VisualEffectUtility.GetExpressionTexture(vfx, 8));
+                    Assert.Same(mesh2, VisualEffectUtility.GetExpressionMesh(vfx, 9));
+                    Assert.Equal(0.9f, VisualEffectUtility.GetExpressionAnimationCurve(vfx, 10).keys[0].value);
+                    Assert.Equal(0.2f, VisualEffectUtility.GetExpressionGradient(vfx, 11).alphaKeys[0].alpha);
+
+                    // Re-passing the same mutated curve/gradient instances yields fresh object references for VFXBakedTexture invalidation.
+                    res.SetValueSheet(new VFXExpressionValueContainerDesc[]
+                    {
+                        new VFXExpressionValueContainerDesc<AnimationCurve> { expressionIndex = 10, value = curve2 },
+                        new VFXExpressionValueContainerDesc<Gradient> { expressionIndex = 11, value = grad2 },
+                    });
+                    Assert.NotSame(storedCurve1, vfx.Values.GetObject(10));
+                    Assert.NotSame(storedGrad1, vfx.Values.GetObject(11));
+                    Assert.Equal(0.33f, VisualEffectUtility.GetExpressionAnimationCurve(vfx, 10).keys[0].value);
+                    Assert.Equal(0.99f, VisualEffectUtility.GetExpressionGradient(vfx, 11).alphaKeys[0].alpha);
+
+                    // Partial SetValueSheet merges into existing sheet for both live and newly bound VisualEffects + ResetOverride.
+                    res.SetValueSheet(new VFXExpressionValueContainerDesc[]
+                    {
+                        new VFXExpressionValueContainerDesc<float> { expressionIndex = 3, value = 42.5f },
+                        new VFXExpressionValueContainerDesc<float> { expressionIndex = 12, value = 7.5f },
+                    });
+
+                    Assert.Equal(999u, VisualEffectUtility.GetExpressionUInt(vfx, 2));
+                    Assert.Equal(123, VisualEffectUtility.GetExpressionInt(vfx, 1));
+                    Assert.Equal(42.5f, VisualEffectUtility.GetExpressionFloat(vfx, 3));
+                    vfx.ResetOverride("ExpOverridden");
+                    Assert.Equal(7.5f, vfx.GetFloat("ExpOverridden"));
+
+                    var vfx2 = go2.AddComponent<VisualEffect>();
+                    vfx2.visualEffectAsset = asset;
+                    Assert.Equal(999u, VisualEffectUtility.GetExpressionUInt(vfx2, 2));
+                    Assert.Equal(123, VisualEffectUtility.GetExpressionInt(vfx2, 1));
+                    Assert.Equal(42.5f, VisualEffectUtility.GetExpressionFloat(vfx2, 3));
+                    Assert.Equal(7.5f, VisualEffectUtility.GetExpressionFloat(vfx2, 12));
+                    Assert.Same(tex2, VisualEffectUtility.GetExpressionTexture(vfx2, 8));
+                    Assert.Same(mesh2, VisualEffectUtility.GetExpressionMesh(vfx2, 9));
                 }
                 finally
                 {
+                    Object.DestroyImmediate(go2);
                     Object.DestroyImmediate(go);
                     Object.DestroyImmediate(asset);
                     Object.DestroyImmediate(res);
                     Object.DestroyImmediate(tex);
                     Object.DestroyImmediate(mesh);
+                    Object.DestroyImmediate(tex2);
+                    Object.DestroyImmediate(mesh2);
+                }
+            }
+        }
+
+        [Fact]
+        public void VFXManagerResyncMaterials_SyncsLiveRenderersWithoutSetupOrMutatingMaterial()
+        {
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                var mat = new Material(Shader.Find("Hidden/InternalErrorShader")) { name = "VfxResyncMat", renderQueue = 3123 };
+                var otherMat = new Material(Shader.Find("Hidden/InternalErrorShader")) { name = "VfxOtherMat" };
+                var asset = VisualEffectAsset.Create();
+                var otherAsset = VisualEffectAsset.Create();
+                var task = new VFXEditorTaskDesc { type = VFXTaskType.ParticleQuadOutput };
+                var sys = new VFXEditorSystemDesc { type = VFXSystemType.Particle, name = "S0", tasks = new[] { task } };
+                asset.m_Data = new VisualEffectCompiledData
+                {
+                    Systems = new[] { sys },
+                    Processors = new Object[][] { new Object[] { mat } },
+                };
+                asset.m_Data.Seal();
+                otherAsset.m_Data = new VisualEffectCompiledData
+                {
+                    Systems = new[] { sys },
+                    Processors = new Object[][] { new Object[] { otherMat } },
+                };
+                otherAsset.m_Data.Seal();
+
+                var go = new GameObject("VfxResyncGo");
+                var otherGo = new GameObject("VfxOtherGo");
+                int setupCalls = 0;
+                var prevSetup = VisualEffectResource.onSetupMaterial;
+                VisualEffectResource.onSetupMaterial = (_, _, _) => setupCalls++;
+                try
+                {
+                    var vfx = go.AddComponent<VisualEffect>();
+                    vfx.visualEffectAsset = asset;
+                    var ren = go.GetComponent<VFXRenderer>();
+                    Assert.Single(ren.sharedMaterials);
+                    Assert.Same(mat, ren.sharedMaterials[0]);
+
+                    // Script writes to VFXRenderer.sharedMaterials are ignored (measured: vfxmgr.resync.valid).
+                    ren.sharedMaterials = Array.Empty<Material>();
+                    Assert.Single(ren.sharedMaterials);
+                    Assert.Same(mat, ren.sharedMaterials[0]);
+
+                    var otherVfx = otherGo.AddComponent<VisualEffect>();
+                    otherVfx.visualEffectAsset = otherAsset;
+                    var otherRen = otherGo.GetComponent<VFXRenderer>();
+                    otherRen.m_Materials = Array.Empty<Material>();
+
+                    // Simulate stale renderer material slots and resync only `asset`.
+                    ren.m_Materials = Array.Empty<Material>();
+                    Assert.Empty(ren.sharedMaterials);
+
+                    UnityEngine.VFX.VFXManager.ResyncMaterials(asset);
+                    Assert.Single(ren.sharedMaterials);
+                    Assert.Same(mat, ren.sharedMaterials[0]);
+                    Assert.Equal(0, setupCalls);
+                    Assert.Equal(3123, mat.renderQueue);
+                    Assert.Empty(otherRen.sharedMaterials);
+                }
+                finally
+                {
+                    VisualEffectResource.onSetupMaterial = prevSetup;
+                    Object.DestroyImmediate(go);
+                    Object.DestroyImmediate(otherGo);
+                    Object.DestroyImmediate(asset);
+                    Object.DestroyImmediate(otherAsset);
+                    Object.DestroyImmediate(mat);
+                    Object.DestroyImmediate(otherMat);
                 }
             }
         }
@@ -181,7 +335,7 @@ namespace UnityEngine.Tests
         public void ResourceHelpersAndResyncMaterials_HandleEdgeCases()
         {
             using (TestRelease.Pin(TestRelease.Measured))
-            using (AssetDatabase.ListForTests("[]"))
+            using (AssetDatabase.ListForTests("[{\"guid\":\"11111111111111111111111111111111\",\"path\":\"Assets/Existing.mat\"}]"))
             {
                 var res = new VisualEffectResource();
                 var asset = VisualEffectAsset.Create();
@@ -192,8 +346,13 @@ namespace UnityEngine.Tests
                 {
                     res.ValidateAsset();
                     VisualEffectResource.DeleteAtPath("Assets/DoesNotExist.vfx");
+                    VisualEffectResource.DeleteAtPath("Assets/Existing.mat");
                     res.SetAssetPath("Assets/DoesNotExist.vfx");
                     Assert.Contains(messages, m => m.Contains("Invalid path:Assets/DoesNotExist.vfx", StringComparison.Ordinal));
+
+                    Stubs.Forget("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
+                    res.SetAssetPath("Assets/Existing.mat");
+                    Assert.Contains(messages, m => m.Contains("UnityEditor.VFX.VisualEffectResource.SetAssetPath", StringComparison.Ordinal));
 
                     res.ShowGeneratedShaderFile(-1, 0);
                     res.ShowGeneratedShaderFile(999, 0);
@@ -210,6 +369,7 @@ namespace UnityEngine.Tests
                 finally
                 {
                     Debug.unityLogger.logHandler = prevHandler;
+                    Stubs.Forget("UnityEditor.VFX.VisualEffectResource.SetAssetPath");
                     Stubs.Forget("UnityEditor.VFX.VisualEffectResource.ShowGeneratedShaderFile");
                     Object.DestroyImmediate(asset);
                     Object.DestroyImmediate(res);

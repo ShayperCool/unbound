@@ -47,6 +47,8 @@ namespace Unbound.Runtime
                 case VFXExpressionValueContainerDesc<AnimationCurve> v: m_Objects[at] = v.value; break;
                 case VFXExpressionValueContainerDesc<Gradient> v: m_Objects[at] = v.value; break;
                 case VFXExpressionValueContainerDesc<GraphicsBuffer> v: m_Objects[at] = v.value; break;
+                case VFXExpressionValueContainerDesc<Texture> v: m_Objects[at] = v.value; break;
+                case VFXExpressionValueContainerDesc<Mesh> v: SetObject(expression, v.value); break;
                 case VFXExpressionObjectValueContainerDesc<Texture> v: m_Objects[at] = ObjectRegistry.FindById(v.instanceID); break;
                 case VFXExpressionObjectValueContainerDesc<Mesh> v: SetObject(expression, ObjectRegistry.FindById(v.instanceID)); break;
                 case VFXExpressionObjectValueContainerDesc<SkinnedMeshRenderer> v: m_Objects[at] = ObjectRegistry.FindById(v.instanceID); break;

@@ -191,9 +191,7 @@ namespace UnityEditor.VFX
         {
             if (!Compat.VfxResourceRestMeasured) { Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.GetExpressionAnimationCurve"); return default; }
             int idx = ValidateExpression(effect, expressionIndex, VFXValueType.Curve);
-            var curve = new AnimationCurve();
-            if (effect.Values.GetObject(idx) is AnimationCurve source) curve.CopyFrom(source);
-            return curve;
+            return VisualEffect.Copy(effect.Values.GetObject(idx) as AnimationCurve) ?? new AnimationCurve();
         }
 
         [Unbound.ImplementedIn(Compat.VfxResourceRestFamily)]
@@ -201,14 +199,7 @@ namespace UnityEditor.VFX
         {
             if (!Compat.VfxResourceRestMeasured) { Stubs.NotImplemented("UnityEditor.VFX.VisualEffectUtility.GetExpressionGradient"); return default; }
             int idx = ValidateExpression(effect, expressionIndex, VFXValueType.ColorGradient);
-            var gradient = new Gradient();
-            if (effect.Values.GetObject(idx) is Gradient source)
-            {
-                gradient.mode = source.mode;
-                gradient.colorSpace = source.colorSpace;
-                gradient.SetKeys(source.colorKeys, source.alphaKeys);
-            }
-            return gradient;
+            return VisualEffect.Copy(effect.Values.GetObject(idx) as Gradient) ?? new Gradient();
         }
     }
 }

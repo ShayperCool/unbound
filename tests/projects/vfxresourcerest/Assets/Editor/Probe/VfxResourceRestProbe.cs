@@ -190,69 +190,198 @@ public static class VfxResourceRestProbe
                 Row("expr.wrongType.float", TryEval(() => VisualEffectUtility.GetExpressionFloat(vfx, 1)));
                 Row("expr.wrongType.tex", TryEval(() => VisualEffectUtility.GetExpressionTexture(vfx, 3)));
 
-                // 2. VisualEffectResource.SetValueSheet (with an overridden exposed float and derived Add expression)
+                // 2. VisualEffectResource.SetValueSheet (with overridden exposed float, curve/grad mutation isolation,
+                //    legacy <Texture>/<Mesh> containers, partial sheet live vs new instance, and validation errors)
                 vfx.SetFloat("ExpOverridden", 100f);
                 vfx.Simulate(0.016f, 1);
                 Row("expr.derived.before", VisualEffectUtility.GetExpressionFloat(vfx, 13).ToString("R", Inv));
-                var updatedValues = new VFXExpressionValueContainerDesc[]
+                var tex2 = new Texture2D(2, 2, TextureFormat.RGBA32, false) { name = "VfxRestTex2" };
+                var mesh2 = new Mesh { name = "VfxRestMesh2" };
+                var curve2 = new AnimationCurve(new Keyframe(0f, 0.9f), new Keyframe(1f, 0.1f));
+                var grad2 = new Gradient();
+                grad2.SetKeys(
+                    new[] { new GradientColorKey(Color.green, 0f), new GradientColorKey(Color.yellow, 1f) },
+                    new[] { new GradientAlphaKey(0.2f, 0f), new GradientAlphaKey(0.8f, 1f) });
+                var go2 = new GameObject("VfxResourceRestProbeGo2");
+                var goAsset = new GameObject("VfxResourceRestAssetGo");
+                try
                 {
-                    new VFXExpressionValueContainerDesc<bool> { expressionIndex = 0, value = false },
-                    new VFXExpressionValueContainerDesc<int> { expressionIndex = 1, value = 123 },
-                    new VFXExpressionValueContainerDesc<uint> { expressionIndex = 2, value = 999u },
-                    new VFXExpressionValueContainerDesc<float> { expressionIndex = 3, value = 9.25f },
-                    new VFXExpressionValueContainerDesc<Vector2> { expressionIndex = 4, value = new Vector2(10f, 20f) },
-                    new VFXExpressionValueContainerDesc<Vector3> { expressionIndex = 5, value = new Vector3(11f, 12f, 13f) },
-                    new VFXExpressionValueContainerDesc<Vector4> { expressionIndex = 6, value = new Vector4(1f, 2f, 3f, 4f) },
-                    new VFXExpressionValueContainerDesc<Matrix4x4> { expressionIndex = 7, value = Matrix4x4.identity },
-                    new VFXExpressionObjectValueContainerDesc<Texture> { expressionIndex = 8, instanceID = tex.GetInstanceID() },
-                    new VFXExpressionObjectValueContainerDesc<Mesh> { expressionIndex = 9, instanceID = mesh.GetInstanceID() },
-                    new VFXExpressionValueContainerDesc<AnimationCurve> { expressionIndex = 10, value = curve },
-                    new VFXExpressionValueContainerDesc<Gradient> { expressionIndex = 11, value = grad },
-                    new VFXExpressionValueContainerDesc<float> { expressionIndex = 12, value = 2.5f },
-                };
-                string setSheetRes = TryEval(() => { tmpRes.SetValueSheet(updatedValues); return "ok"; });
-                float fImmediate = VisualEffectUtility.GetExpressionFloat(vfx, 3);
-                int iImmediate = VisualEffectUtility.GetExpressionInt(vfx, 1);
-                bool bImmediate = VisualEffectUtility.GetExpressionBool(vfx, 0);
-                float propImmediate = vfx.GetFloat("ExpFloat");
-                float ovrImmediate = vfx.GetFloat("ExpOverridden");
-                float ovrExprImm = VisualEffectUtility.GetExpressionFloat(vfx, 12);
-                vfx.Simulate(0.016f, 1);
-                float derivedAfterSim = VisualEffectUtility.GetExpressionFloat(vfx, 13);
-                vfx.Reinit();
-                float fAfterReinit = VisualEffectUtility.GetExpressionFloat(vfx, 3);
-                float ovrAfterReinit = vfx.GetFloat("ExpOverridden");
-                Row("setValueSheet.update",
-                    string.Format(Inv, "res={0}|fImm={1:R}|iImm={2}|bImm={3}|pImm={4:R}|ovrP={5:R}|ovrE={6:R}|derSim={7:R}|fReinit={8:R}|ovrReinit={9:R}",
-                        setSheetRes, fImmediate, iImmediate, bImmediate, propImmediate, ovrImmediate, ovrExprImm, derivedAfterSim, fAfterReinit, ovrAfterReinit));
-                Row("setValueSheet.null", TryEval(() => { tmpRes.SetValueSheet(null); return "ok"; }));
+                    var updatedValues = new VFXExpressionValueContainerDesc[]
+                    {
+                        new VFXExpressionValueContainerDesc<bool> { expressionIndex = 0, value = false },
+                        new VFXExpressionValueContainerDesc<int> { expressionIndex = 1, value = 123 },
+                        new VFXExpressionValueContainerDesc<uint> { expressionIndex = 2, value = 999u },
+                        new VFXExpressionValueContainerDesc<float> { expressionIndex = 3, value = 9.25f },
+                        new VFXExpressionValueContainerDesc<Vector2> { expressionIndex = 4, value = new Vector2(10f, 20f) },
+                        new VFXExpressionValueContainerDesc<Vector3> { expressionIndex = 5, value = new Vector3(11f, 12f, 13f) },
+                        new VFXExpressionValueContainerDesc<Vector4> { expressionIndex = 6, value = new Vector4(1f, 2f, 3f, 4f) },
+                        new VFXExpressionValueContainerDesc<Matrix4x4> { expressionIndex = 7, value = Matrix4x4.identity },
+                        new VFXExpressionValueContainerDesc<Texture> { expressionIndex = 8, value = tex2 },
+                        new VFXExpressionValueContainerDesc<Mesh> { expressionIndex = 9, value = mesh2 },
+                        new VFXExpressionValueContainerDesc<AnimationCurve> { expressionIndex = 10, value = curve2 },
+                        new VFXExpressionValueContainerDesc<Gradient> { expressionIndex = 11, value = grad2 },
+                        new VFXExpressionValueContainerDesc<float> { expressionIndex = 12, value = 2.5f },
+                    };
+                    vfx.ResetOverride("ExpTex");
+                    vfx.ResetOverride("ExpMesh");
+                    string setSheetRes = TryEval(() => { tmpRes.SetValueSheet(updatedValues); return "ok"; });
+                    // Mutate curve2/grad2 after SetValueSheet to verify snapshot isolation.
+                    curve2.MoveKey(0, new Keyframe(0f, 0.33f));
+                    grad2.SetKeys(
+                        new[] { new GradientColorKey(Color.black, 0f) },
+                        new[] { new GradientAlphaKey(0.99f, 0f) });
+                    float fImmediate = VisualEffectUtility.GetExpressionFloat(vfx, 3);
+                    int iImmediate = VisualEffectUtility.GetExpressionInt(vfx, 1);
+                    bool bImmediate = VisualEffectUtility.GetExpressionBool(vfx, 0);
+                    float propImmediate = vfx.GetFloat("ExpFloat");
+                    float ovrImmediate = vfx.GetFloat("ExpOverridden");
+                    float ovrExprImm = VisualEffectUtility.GetExpressionFloat(vfx, 12);
+                    var legacyTexGot = VisualEffectUtility.GetExpressionTexture(vfx, 8);
+                    var legacyMeshGot = VisualEffectUtility.GetExpressionMesh(vfx, 9);
+                    var curveAfterMut = VisualEffectUtility.GetExpressionAnimationCurve(vfx, 10);
+                    var gradAfterMut = VisualEffectUtility.GetExpressionGradient(vfx, 11);
+                    vfx.Simulate(0.016f, 1);
+                    float derivedAfterSim = VisualEffectUtility.GetExpressionFloat(vfx, 13);
+                    vfx.Reinit();
+                    float fAfterReinit = VisualEffectUtility.GetExpressionFloat(vfx, 3);
+                    float ovrAfterReinit = vfx.GetFloat("ExpOverridden");
+                    Row("setValueSheet.update",
+                        string.Format(Inv, "res={0}|fImm={1:R}|iImm={2}|bImm={3}|pImm={4:R}|ovrP={5:R}|ovrE={6:R}|derSim={7:R}|fReinit={8:R}|ovrReinit={9:R}",
+                            setSheetRes, fImmediate, iImmediate, bImmediate, propImmediate, ovrImmediate, ovrExprImm, derivedAfterSim, fAfterReinit, ovrAfterReinit));
+                    Row("setValueSheet.legacyAndClone",
+                        string.Format(Inv, "tex={0}|mesh={1}|ck0={2:R}|ga0={3:R}",
+                            legacyTexGot == tex2 ? "same2" : (legacyTexGot == null ? "null" : legacyTexGot.name),
+                            legacyMeshGot == mesh2 ? "same2" : (legacyMeshGot == null ? "null" : legacyMeshGot.name),
+                            curveAfterMut != null && curveAfterMut.length > 0 ? curveAfterMut.keys[0].value : -1f,
+                            gradAfterMut != null && gradAfterMut.alphaKeys.Length > 0 ? gradAfterMut.alphaKeys[0].alpha : -1f));
 
-                // 3. VisualEffectResource.ValidateAsset, SetAssetPath, DeleteAtPath, ShowGeneratedShaderFile (oob)
-                Row("resource.validate", TryEval(() => { resource.ValidateAsset(); return "ok"; }));
-                Row("resource.showShaderOobNeg", TryEval(() => { resource.ShowGeneratedShaderFile(-1, 0); return "ok"; }));
-                Row("resource.showShaderOobHigh", TryEval(() => { resource.ShowGeneratedShaderFile(999, 0); return "ok"; }));
+                    // Partial SetValueSheet: only update expr 3 and expr 12, omitting expr 1 (int 123) and expr 2 (uint 999u).
+                    string partialRes = TryEval(() =>
+                    {
+                        tmpRes.SetValueSheet(new VFXExpressionValueContainerDesc[]
+                        {
+                            new VFXExpressionValueContainerDesc<float> { expressionIndex = 3, value = 42.5f },
+                            new VFXExpressionValueContainerDesc<float> { expressionIndex = 12, value = 7.5f },
+                        });
+                        return "ok";
+                    });
+                    uint uExisting = VisualEffectUtility.GetExpressionUInt(vfx, 2);
+                    int iExisting = VisualEffectUtility.GetExpressionInt(vfx, 1);
+                    float fExisting = VisualEffectUtility.GetExpressionFloat(vfx, 3);
+                    vfx.ResetOverride("ExpOverridden");
+                    float ovrAfterReset = vfx.GetFloat("ExpOverridden");
+                    var vfx2 = go2.AddComponent<VisualEffect>();
+                    vfx2.visualEffectAsset = tmpAsset;
+                    uint uNew = VisualEffectUtility.GetExpressionUInt(vfx2, 2);
+                    int iNew = VisualEffectUtility.GetExpressionInt(vfx2, 1);
+                    float fNew = VisualEffectUtility.GetExpressionFloat(vfx2, 3);
+                    Row("setValueSheet.partial",
+                        string.Format(Inv, "res={0}|uEx={1}|iEx={2}|fEx={3:R}|ovrReset={4:R}|uNew={5}|iNew={6}|fNew={7:R}",
+                            partialRes, uExisting, iExisting, fExisting, ovrAfterReset, uNew, iNew, fNew));
 
-                string customPath = "Assets/Graphs/VfxResourceRestCustom.vfx";
-                string customSetPath = TryEval(() => { customRes.SetAssetPath(customPath); return "ok"; });
-                Row("resource.setAssetPath.new",
-                    $"res={customSetPath}|assetPath={AssetDatabase.GetAssetPath(customRes)}|atCustom={VisualEffectResource.GetResourceAtPath(customPath) == customRes}|fileCustom={File.Exists(customPath)}");
-                VisualEffectResource.DeleteAtPath(customPath);
+                    Row("setValueSheet.null", TryEval(() => { tmpRes.SetValueSheet(null); return "ok"; }));
+                    Row("setValueSheet.nullElem", TryEval(() => { tmpRes.SetValueSheet(new VFXExpressionValueContainerDesc[] { null }); return "ok"; }));
+                    Row("setValueSheet.unknownType", TryEval(() => { tmpRes.SetValueSheet(new VFXExpressionValueContainerDesc[] { new VFXExpressionValueContainerDesc<double> { expressionIndex = 3, value = 1.0 } }); return "ok"; }));
 
-                string movedPath = "Assets/Graphs/VfxResourceRestMoved.vfx";
-                string setPathRes = TryEval(() => { tmpRes.SetAssetPath(movedPath); return "ok"; });
-                Row("resource.setAssetPath",
-                    $"res={setPathRes}|assetPath={AssetDatabase.GetAssetPath(tmpRes)}|atOld={VisualEffectResource.GetResourceAtPath(tmpPath) != null}|atNew={VisualEffectResource.GetResourceAtPath(movedPath) != null}|fileOld={File.Exists(tmpPath)}|fileNew={File.Exists(movedPath)}");
+                    // 3. VisualEffectResource.ValidateAsset, SetAssetPath, DeleteAtPath, ShowGeneratedShaderFile (oob)
+                    // Capture Error logs directly into values.jsonl alongside return values.
+                    var errLogs = new List<string>();
+                    Application.LogCallback onLog = (cond, _, type) => { if (type == LogType.Error) errLogs.Add(cond); };
+                    Application.logMessageReceived += onLog;
+                    try
+                    {
+                        Row("resource.validate", TryEval(() => { resource.ValidateAsset(); return "ok"; }));
 
-                bool tmpExistedBefore = File.Exists(tmpPath);
-                string delExistingRes = TryEval(() => { VisualEffectResource.DeleteAtPath(tmpPath); return "ok"; });
-                Row("resource.deleteAtPath.existing",
-                    $"res={delExistingRes}|before={tmpExistedBefore}|atTmp={VisualEffectResource.GetResourceAtPath(tmpPath) != null}|fileTmp={File.Exists(tmpPath)}");
-                string delMissing = TryEval(() => { VisualEffectResource.DeleteAtPath("Assets/Graphs/DoesNotExist.vfx"); return "ok"; });
-                Row("resource.deleteMissing", delMissing);
+                        errLogs.Clear();
+                        string shNeg = TryEval(() => { resource.ShowGeneratedShaderFile(-1, 0); return "ok"; });
+                        Row("resource.showShaderOobNeg", $"res={shNeg}|err={string.Join(";", errLogs)}");
 
-                // 4. VFXManager.ResyncMaterials
-                Row("vfxmgr.resync.valid", TryEval(() => { UnityEngine.VFX.VFXManager.ResyncMaterials(asset); return "ok"; }));
-                Row("vfxmgr.resync.null", TryEval(() => { UnityEngine.VFX.VFXManager.ResyncMaterials(null); return "ok"; }));
+                        errLogs.Clear();
+                        string shHigh = TryEval(() => { resource.ShowGeneratedShaderFile(999, 0); return "ok"; });
+                        Row("resource.showShaderOobHigh", $"res={shHigh}|err={string.Join(";", errLogs)}");
+
+                        errLogs.Clear();
+                        string customPath = "Assets/Graphs/VfxResourceRestCustom.vfx";
+                        string customSetPath = TryEval(() => { customRes.SetAssetPath(customPath); return "ok"; });
+                        Row("resource.setAssetPath.new",
+                            $"res={customSetPath}|err={string.Join(";", errLogs)}|assetPath={AssetDatabase.GetAssetPath(customRes)}|atCustom={VisualEffectResource.GetResourceAtPath(customPath) == customRes}|fileCustom={File.Exists(customPath)}");
+                        VisualEffectResource.DeleteAtPath(customPath);
+
+                        errLogs.Clear();
+                        string movedPath = "Assets/Graphs/VfxResourceRestMoved.vfx";
+                        string setPathRes = TryEval(() => { tmpRes.SetAssetPath(movedPath); return "ok"; });
+                        Row("resource.setAssetPath",
+                            $"res={setPathRes}|err={string.Join(";", errLogs)}|assetPath={AssetDatabase.GetAssetPath(tmpRes)}|atOld={VisualEffectResource.GetResourceAtPath(tmpPath) != null}|atNew={VisualEffectResource.GetResourceAtPath(movedPath) != null}|fileOld={File.Exists(tmpPath)}|fileNew={File.Exists(movedPath)}");
+
+                        errLogs.Clear();
+                        string ownSetPath = TryEval(() => { tmpRes.SetAssetPath(tmpPath); return "ok"; });
+                        Row("resource.setAssetPath.own", $"res={ownSetPath}|err={string.Join(";", errLogs)}");
+
+                        // DeleteAtPath live resource + unsaved state control
+                        uint origStep = tmpRes.preWarmStepCount;
+                        tmpRes.preWarmStepCount = 42u;
+                        bool tmpExistedBefore = File.Exists(tmpPath);
+                        string delExistingRes = TryEval(() => { VisualEffectResource.DeleteAtPath(tmpPath); return "ok"; });
+                        var afterDelRes = VisualEffectResource.GetResourceAtPath(tmpPath);
+                        Row("resource.deleteAtPath.existing",
+                            $"res={delExistingRes}|before={tmpExistedBefore}|alive={tmpRes != null}|atTmp={afterDelRes != null}|sameRef={ReferenceEquals(afterDelRes, tmpRes)}|stepAfter={(afterDelRes != null ? afterDelRes.preWarmStepCount.ToString(Inv) : "null")}|fileTmp={File.Exists(tmpPath)}");
+                        if (afterDelRes != null) afterDelRes.preWarmStepCount = origStep;
+
+                        string delMissing = TryEval(() => { VisualEffectResource.DeleteAtPath("Assets/Graphs/DoesNotExist.vfx"); return "ok"; });
+                        Row("resource.deleteMissing", delMissing);
+                    }
+                    finally
+                    {
+                        Application.logMessageReceived -= onLog;
+                    }
+
+                    // 4. VFXManager.ResyncMaterials: hook onSetupMaterial and inspect output material & VFXRenderer
+                    var assetVfx = goAsset.AddComponent<VisualEffect>();
+                    assetVfx.visualEffectAsset = asset;
+                    var vfxRen = goAsset.GetComponent<VFXRenderer>();
+                    int renMatsOrig = vfxRen != null ? vfxRen.sharedMaterials.Length : -1;
+                    if (vfxRen != null) vfxRen.sharedMaterials = Array.Empty<Material>();
+                    int renMatsBefore = vfxRen != null ? vfxRen.sharedMaterials.Length : -1;
+                    Material targetMat = null;
+                    foreach (var sub in AssetDatabase.LoadAllAssetsAtPath(AssetDatabase.GetAssetPath(asset)))
+                        if (sub is Material mSub) { targetMat = mSub; break; }
+                    int rqOrig = targetMat != null ? targetMat.renderQueue : -1;
+                    if (targetMat != null)
+                    {
+                        targetMat.renderQueue = 3123;
+                        EditorUtility.ClearDirty(targetMat);
+                    }
+                    int setupCalls = 0;
+                    Action<VisualEffectResource, Material, Object> prevSetup = VisualEffectResource.onSetupMaterial;
+                    VisualEffectResource.onSetupMaterial = (r, mat, model) =>
+                    {
+                        setupCalls++;
+                        prevSetup?.Invoke(r, mat, model);
+                    };
+                    string resyncValid;
+                    try
+                    {
+                        resyncValid = TryEval(() => { UnityEngine.VFX.VFXManager.ResyncMaterials(asset); return "ok"; });
+                    }
+                    finally
+                    {
+                        VisualEffectResource.onSetupMaterial = prevSetup;
+                    }
+                    int renMatsAfter = vfxRen != null ? vfxRen.sharedMaterials.Length : -1;
+                    bool matDirtyAfter = targetMat != null && EditorUtility.IsDirty(targetMat);
+                    int rqAfter = targetMat != null ? targetMat.renderQueue : -1;
+                    if (targetMat != null) targetMat.renderQueue = rqOrig;
+                    Row("vfxmgr.resync.valid",
+                        $"res={resyncValid}|hasMat={targetMat != null}|setupCalls={setupCalls}|dirtyAfter={matDirtyAfter}|rqChanged={rqAfter != 3123}|renOrig={renMatsOrig}|renBefore={renMatsBefore}|renAfter={renMatsAfter}");
+                    Row("vfxmgr.resync.null", TryEval(() => { UnityEngine.VFX.VFXManager.ResyncMaterials(null); return "ok"; }));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(go2);
+                    Object.DestroyImmediate(goAsset);
+                    Object.DestroyImmediate(tex2);
+                    Object.DestroyImmediate(mesh2);
+                }
             }
             finally
             {

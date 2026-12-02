@@ -16,14 +16,19 @@
 {"k":"expr.wrongType.tex","v":"ERR:ArgumentException"}
 {"k":"expr.derived.before","v":"NaN"}
 {"k":"setValueSheet.update","v":"res=ok|fImm=9.25|iImm=123|bImm=False|pImm=9.25|ovrP=100|ovrE=100|derSim=NaN|fReinit=9.25|ovrReinit=100"}
+{"k":"setValueSheet.legacyAndClone","v":"tex=same2|mesh=same2|ck0=0.9|ga0=0.2"}
+{"k":"setValueSheet.partial","v":"res=ok|uEx=999|iEx=123|fEx=42.5|ovrReset=7.5|uNew=999|iNew=123|fNew=42.5"}
 {"k":"setValueSheet.null","v":"ERR:ArgumentNullException"}
+{"k":"setValueSheet.nullElem","v":"ERR:NullReferenceException"}
+{"k":"setValueSheet.unknownType","v":"ERR:InvalidOperationException"}
 {"k":"resource.validate","v":"ok"}
-{"k":"resource.showShaderOobNeg","v":"ok"}
-{"k":"resource.showShaderOobHigh","v":"ok"}
-{"k":"resource.setAssetPath.new","v":"res=ok|assetPath=|atCustom=False|fileCustom=False"}
-{"k":"resource.setAssetPath","v":"res=ok|assetPath=Assets/Graphs/VfxResourceRestTmp.vfx|atOld=True|atNew=False|fileOld=True|fileNew=False"}
-{"k":"resource.deleteAtPath.existing","v":"res=ok|before=True|atTmp=True|fileTmp=True"}
+{"k":"resource.showShaderOobNeg","v":"res=ok|err=Invalid shader source index"}
+{"k":"resource.showShaderOobHigh","v":"res=ok|err=Invalid shader source index"}
+{"k":"resource.setAssetPath.new","v":"res=ok|err=Invalid path:Assets/Graphs/VfxResourceRestCustom.vfx|assetPath=|atCustom=False|fileCustom=False"}
+{"k":"resource.setAssetPath","v":"res=ok|err=Invalid path:Assets/Graphs/VfxResourceRestMoved.vfx|assetPath=Assets/Graphs/VfxResourceRestTmp.vfx|atOld=True|atNew=False|fileOld=True|fileNew=False"}
+{"k":"resource.setAssetPath.own","v":"res=ok|err="}
+{"k":"resource.deleteAtPath.existing","v":"res=ok|before=True|alive=True|atTmp=True|sameRef=False|stepAfter=0|fileTmp=True"}
 {"k":"resource.deleteMissing","v":"ok"}
-{"k":"vfxmgr.resync.valid","v":"ok"}
+{"k":"vfxmgr.resync.valid","v":"res=ok|hasMat=True|setupCalls=0|dirtyAfter=False|rqChanged=False|renOrig=1|renBefore=1|renAfter=1"}
 {"k":"vfxmgr.resync.null","v":"ERR:ArgumentNullException"}
 {"k":"complete","v":true}
