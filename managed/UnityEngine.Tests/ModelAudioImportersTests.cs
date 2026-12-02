@@ -1,0 +1,535 @@
+#pragma warning disable CS0618
+using System;
+using System.Collections.Generic;
+using System.IO;
+using Unbound.Runtime;
+using UnityEditor;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    /// <summary>ModelImporter settings/aliases/sourceAvatar/ExtractTextures and AudioImporter
+    /// per-platform sample setting overrides, measured against Unity 6000.0.71f1
+    /// (tests/projects/modelaudioimporters).</summary>
+    [Collection("EditorState")]
+    public sealed class ModelAudioImportersTests : IDisposable
+    {
+        const string FbxGuid = "11111111111111111111111111111111";
+        const string FbxPath = "Assets/Models/Test.fbx";
+        const string ObjGuid = "22222222222222222222222222222222";
+        const string ObjPath = "Assets/Models/Test.obj";
+        const string RigGuid = "33333333333333333333333333333333";
+        const string RigPath = "Assets/Models/Rig.fbx";
+        const string WavGuid = "44444444444444444444444444444444";
+        const string WavPath = "Assets/Audio/Test.wav";
+
+        static string SampleModelMeta(string guid) =>
+            "fileFormatVersion: 2\n" +
+            "guid: " + guid + "\n" +
+            "ModelImporter:\n" +
+            "  serializedVersion: 22200\n" +
+            "  internalIDToNameTable: []\n" +
+            "  externalObjects: {}\n" +
+            "  materials:\n" +
+            "    materialImportMode: 2\n" +
+            "    materialName: 0\n" +
+            "    materialSearch: 1\n" +
+            "    materialLocation: 1\n" +
+            "  animations:\n" +
+            "    legacyGenerateAnimations: 4\n" +
+            "    bakeSimulation: 0\n" +
+            "    resampleCurves: 1\n" +
+            "    optimizeGameObjects: 0\n" +
+            "    removeConstantScaleCurves: 0\n" +
+            "    motionNodeName: \n" +
+            "    importAnimatedCustomProperties: 0\n" +
+            "    importConstraints: 0\n" +
+            "    animationCompression: 1\n" +
+            "    animationRotationError: 0.5\n" +
+            "    animationPositionError: 0.5\n" +
+            "    animationScaleError: 0.5\n" +
+            "    animationWrapMode: 0\n" +
+            "    extraExposedTransformPaths: []\n" +
+            "    extraUserProperties: []\n" +
+            "    clipAnimations: []\n" +
+            "    isReadable: 0\n" +
+            "  meshes:\n" +
+            "    globalScale: 1\n" +
+            "    meshCompression: 0\n" +
+            "    addColliders: 0\n" +
+            "    useSRGBMaterialColor: 1\n" +
+            "    sortHierarchyByName: 1\n" +
+            "    importVisibility: 1\n" +
+            "    importBlendShapes: 1\n" +
+            "    importCameras: 1\n" +
+            "    importLights: 1\n" +
+            "    swapUVChannels: 0\n" +
+            "    generateSecondaryUV: 0\n" +
+            "    useFileUnits: 1\n" +
+            "    keepQuads: 0\n" +
+            "    weldVertices: 1\n" +
+            "    bakeAxisConversion: 0\n" +
+            "    preserveHierarchy: 0\n" +
+            "    skinWeightsMode: 0\n" +
+            "    maxBonesPerVertex: 4\n" +
+            "    minBoneWeight: 0.001\n" +
+            "    optimizeBones: 1\n" +
+            "    meshOptimizationFlags: -1\n" +
+            "    indexFormat: 0\n" +
+            "    secondaryUVAngleDistortion: 8\n" +
+            "    secondaryUVAreaDistortion: 15.000001\n" +
+            "    secondaryUVHardAngle: 88\n" +
+            "    secondaryUVMarginMethod: 1\n" +
+            "    secondaryUVMinLightmapResolution: 40\n" +
+            "    secondaryUVMinObjectScale: 1\n" +
+            "    secondaryUVPackMargin: 4\n" +
+            "    useFileScale: 1\n" +
+            "    strictVertexDataChecks: 0\n" +
+            "  tangentSpace:\n" +
+            "    normalSmoothAngle: 60\n" +
+            "    normalImportMode: 0\n" +
+            "    tangentImportMode: 3\n" +
+            "    normalCalculationMode: 4\n" +
+            "    legacyComputeAllNormalsFromSmoothingGroupsWhenMeshHasBlendShapes: 0\n" +
+            "    blendShapeNormalImportMode: 1\n" +
+            "    normalSmoothingSource: 0\n" +
+            "  referencedClips: []\n" +
+            "  importAnimation: 1\n" +
+            "  lastHumanDescriptionAvatarSource: {instanceID: 0}\n" +
+            "  autoGenerateAvatarMappingIfUnspecified: 1\n" +
+            "  animationType: 2\n" +
+            "  humanoidOversampling: 1\n" +
+            "  avatarSetup: 0\n" +
+            "  importBlendShapeDeformPercent: 1\n" +
+            "  userData: \n" +
+            "  assetBundleName: \n" +
+            "  assetBundleVariant: \n";
+
+        static string SampleAudioMeta(string guid, string overridesBlock = "  platformSettingOverrides: {}\n") =>
+            "fileFormatVersion: 2\n" +
+            "guid: " + guid + "\n" +
+            "AudioImporter:\n" +
+            "  externalObjects: {}\n" +
+            "  serializedVersion: 8\n" +
+            "  defaultSettings:\n" +
+            "    serializedVersion: 2\n" +
+            "    loadType: 0\n" +
+            "    sampleRateSetting: 0\n" +
+            "    sampleRateOverride: 44100\n" +
+            "    compressionFormat: 1\n" +
+            "    quality: 1\n" +
+            "    conversionMode: 0\n" +
+            "    preloadAudioData: 0\n" +
+            overridesBlock +
+            "  forceToMono: 0\n" +
+            "  normalize: 1\n" +
+            "  loadInBackground: 0\n" +
+            "  ambisonic: 0\n" +
+            "  3D: 1\n" +
+            "  userData: \n" +
+            "  assetBundleName: \n" +
+            "  assetBundleVariant: \n";
+
+        readonly List<Object> m_Objects = new List<Object>();
+        readonly List<string> m_AdoptedGuids = new List<string>();
+        readonly IDisposable m_Listing;
+        readonly string m_PrevProject;
+        readonly string m_TempRoot;
+
+        public ModelAudioImportersTests()
+        {
+            m_TempRoot = Path.Combine(Path.GetTempPath(), "unbound-modelaudio-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(m_TempRoot, "Assets", "Models"));
+            Directory.CreateDirectory(Path.Combine(m_TempRoot, "Assets", "Audio"));
+            m_PrevProject = ProjectInfo.ProjectPath;
+            ProjectInfo.ProjectPath = m_TempRoot;
+            AssetDatabase.SetRootsForTests(("Assets", true));
+            m_Listing = AssetDatabase.ListForTests($$"""
+                [
+                  {"guid":"00000000000000001000000000000000","path":"Assets","kind":"folder","importer":"DefaultImporter","labels":[]},
+                  {"guid":"{{FbxGuid}}","path":"{{FbxPath}}","kind":"model","importer":"ModelImporter","labels":[]},
+                  {"guid":"{{ObjGuid}}","path":"{{ObjPath}}","kind":"model","importer":"ModelImporter","labels":[]},
+                  {"guid":"{{RigGuid}}","path":"{{RigPath}}","kind":"model","importer":"ModelImporter","labels":[]},
+                  {"guid":"{{WavGuid}}","path":"{{WavPath}}","kind":"audio","importer":"AudioImporter","labels":[]}
+                ]
+                """);
+        }
+
+        public void Dispose()
+        {
+            foreach (var guid in m_AdoptedGuids) AssetDatabaseRuntime.Invalidate(guid);
+            AssetImporter.Evict(FbxPath);
+            AssetImporter.Evict(ObjPath);
+            AssetImporter.Evict(RigPath);
+            AssetImporter.Evict(WavPath);
+            foreach (var obj in m_Objects)
+                if (obj != null) Object.DestroyImmediate(obj, true);
+            m_Listing.Dispose();
+            AssetDatabase.SetRootsForTests(null);
+            ProjectInfo.ProjectPath = m_PrevProject;
+            try { Directory.Delete(m_TempRoot, true); } catch { }
+        }
+
+        ModelImporter CreateModelImporter(string path = FbxPath, string guid = FbxGuid, string metaText = null)
+        {
+            metaText ??= SampleModelMeta(guid);
+            var body = UnityYamlText.ParseTopLevel(metaText).Get("ModelImporter").ToNode();
+            var imp = (ModelImporter)AssetImporter.FromMeta(path, guid, "ModelImporter", body);
+            m_Objects.Add(imp);
+            return imp;
+        }
+
+        AudioImporter CreateAudioImporter(string metaText = null)
+        {
+            metaText ??= SampleAudioMeta(WavGuid);
+            var body = UnityYamlText.ParseTopLevel(metaText).Get("AudioImporter").ToNode();
+            var imp = (AudioImporter)AssetImporter.FromMeta(WavPath, WavGuid, "AudioImporter", body);
+            m_Objects.Add(imp);
+            return imp;
+        }
+
+        [Fact]
+        public void ModelImporter_MeshOptimizationFlags_Aliases_And_RangeValidation()
+        {
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            var m = CreateModelImporter();
+
+            Assert.Equal(MeshOptimizationFlags.Everything, m.meshOptimizationFlags);
+            Assert.True(m.optimizeMeshPolygons);
+            Assert.True(m.optimizeMeshVertices);
+            Assert.True(m.optimizeMesh);
+
+            m.optimizeMeshPolygons = false;
+            Assert.Equal((MeshOptimizationFlags)(-2), m.meshOptimizationFlags);
+            Assert.False(m.optimizeMeshPolygons);
+            Assert.True(m.optimizeMeshVertices);
+            Assert.True(m.optimizeMesh);
+
+            m.meshOptimizationFlags = 0;
+            Assert.False(m.optimizeMesh);
+            m.optimizeMesh = true;
+            Assert.Equal(MeshOptimizationFlags.Everything, m.meshOptimizationFlags);
+            m.optimizeMesh = false;
+            Assert.Equal((MeshOptimizationFlags)(-3), m.meshOptimizationFlags);
+            Assert.True(m.optimizeMeshPolygons);
+            Assert.False(m.optimizeMeshVertices);
+            Assert.True(m.optimizeMesh);
+
+            // Obsolete aliases & splitTangentsAcrossSeams
+            m.normalImportMode = ModelImporterTangentSpaceMode.None;
+            Assert.Equal(ModelImporterNormals.None, m.importNormals);
+            m.importTangents = ModelImporterTangents.CalculateLegacy;
+            Assert.False(m.splitTangentsAcrossSeams);
+            m.splitTangentsAcrossSeams = true;
+            Assert.Equal(ModelImporterTangents.CalculateLegacyWithSplitTangents, m.importTangents);
+            Assert.True(m.splitTangentsAcrossSeams);
+            m.splitTangentsAcrossSeams = false;
+            Assert.Equal(ModelImporterTangents.CalculateLegacy, m.importTangents);
+            m.importTangents = ModelImporterTangents.CalculateMikk;
+            m.splitTangentsAcrossSeams = true;
+            Assert.Equal(ModelImporterTangents.CalculateMikk, m.importTangents);
+            m.resampleRotations = false;
+            Assert.False(m.resampleCurves);
+
+            // Range validation
+            var exBones = Assert.Throws<ArgumentOutOfRangeException>(() => m.maxBonesPerVertex = 0);
+            Assert.Equal("maxBonesPerVertex", exBones.ParamName);
+            Assert.Throws<ArgumentOutOfRangeException>(() => m.maxBonesPerVertex = 256);
+            m.maxBonesPerVertex = 1;
+            Assert.Equal(1, m.maxBonesPerVertex);
+            m.maxBonesPerVertex = 255;
+            Assert.Equal(255, m.maxBonesPerVertex);
+
+            var exWeight = Assert.Throws<ArgumentOutOfRangeException>(() => m.minBoneWeight = -0.1f);
+            Assert.Equal("minBoneWeight", exWeight.ParamName);
+            Assert.Throws<ArgumentOutOfRangeException>(() => m.minBoneWeight = 1.1f);
+            Assert.Throws<ArgumentOutOfRangeException>(() => m.minBoneWeight = float.NaN);
+            m.minBoneWeight = 0f;
+            Assert.Equal(0f, m.minBoneWeight);
+            m.minBoneWeight = 1f;
+            Assert.Equal(1f, m.minBoneWeight);
+
+            // Null normalization
+            m.extraExposedTransformPaths = null;
+            Assert.Empty(m.extraExposedTransformPaths);
+            m.extraUserProperties = null;
+            Assert.Empty(m.extraUserProperties);
+            m.motionNodeName = null;
+            Assert.Equal("", m.motionNodeName);
+
+            // Extension capabilities
+            Assert.True(m.isTangentImportSupported);
+            Assert.False(m.isBakeIKSupported);
+            Assert.False(m.isUseFileUnitsSupported);
+            Assert.False(m.isAssetOlderOr42);
+            var objM = CreateModelImporter(ObjPath, ObjGuid);
+            Assert.False(objM.isTangentImportSupported);
+        }
+
+        [Fact]
+        public void ModelImporter_SourceAvatar_Transitions_MetaRewrite_And_ExtractTextures()
+        {
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            var rigAvatar = (Avatar)ObjectConstruction.CreateWithBacking(typeof(Avatar));
+            rigAvatar.name = "RigAvatar";
+            m_Objects.Add(rigAvatar);
+            AssetDatabaseRuntime.Adopt(RigGuid, RigPath, rigAvatar, 9000000);
+            m_AdoptedGuids.Add(RigGuid);
+
+            string metaText = SampleModelMeta(FbxGuid);
+            var m = CreateModelImporter(FbxPath, FbxGuid, metaText);
+
+            // Transitions measured in Unity 6000.0.71f1
+            Assert.Equal(ModelImporterAvatarSetup.NoAvatar, m.avatarSetup);
+            m.sourceAvatar = rigAvatar;
+            Assert.Equal(ModelImporterAvatarSetup.CopyFromOther, m.avatarSetup);
+            Assert.Same(rigAvatar, m.sourceAvatar);
+
+            m.sourceAvatar = null;
+            Assert.Equal(ModelImporterAvatarSetup.CreateFromThisModel, m.avatarSetup);
+            Assert.Null(m.sourceAvatar);
+
+            m.animationType = ModelImporterAnimationType.None;
+            Assert.Equal(ModelImporterAvatarSetup.NoAvatar, m.avatarSetup);
+
+            m.animationType = ModelImporterAnimationType.Generic;
+            m.avatarSetup = ModelImporterAvatarSetup.CreateFromThisModel;
+            m.animationType = ModelImporterAnimationType.Legacy;
+            Assert.Equal(ModelImporterAvatarSetup.NoAvatar, m.avatarSetup);
+
+            // Persist sourceAvatar and dynamic arrays to .meta
+            m.animationType = ModelImporterAnimationType.Generic;
+            m.sourceAvatar = rigAvatar;
+            m.extraExposedTransformPaths = new[] { "Root/BoneA", "Root/BoneB" };
+            m.extraUserProperties = new[] { "PropOne" };
+            m.autoGenerateAvatarMappingIfUnspecified = false;
+            var unwritten = new List<string>();
+            string rewritten = ImporterMeta.Rewritten(metaText, "ModelImporter", m.m_Settings, m.SavedSettings(), ("", "", ""), "", unwritten);
+            Assert.NotNull(rewritten);
+            Assert.Empty(unwritten);
+            Assert.Contains("  lastHumanDescriptionAvatarSource: {fileID: 9000000, guid: " + RigGuid + ", type: 3}\n", rewritten);
+            Assert.Contains("    extraExposedTransformPaths:\n    - Root/BoneA\n    - Root/BoneB\n", rewritten);
+            Assert.Contains("    extraUserProperties:\n    - PropOne\n", rewritten);
+            Assert.Contains("  autoGenerateAvatarMappingIfUnspecified: 0\n", rewritten);
+
+            // Reimported resets autoGenerateAvatarMappingIfUnspecified to true
+            m.Reimported();
+            Assert.True(m.autoGenerateAvatarMappingIfUnspecified);
+            // Reload from written meta resolves sourceAvatar back
+            var mReload = CreateModelImporter(FbxPath, FbxGuid, rewritten);
+            Assert.Same(rigAvatar, mReload.sourceAvatar);
+
+            // ExtractTextures: empty/null throw, no embedded textures returns true, embedded FBX logs Ignored
+            var exEmpty = Assert.Throws<ArgumentException>(() => m.ExtractTextures(""));
+            Assert.Equal("The path cannot be empty", exEmpty.Message);
+            Assert.Throws<ArgumentException>(() => m.ExtractTextures(null));
+            Assert.True(m.ExtractTextures("Assets/Extracted"));
+
+            File.WriteAllText(Path.Combine(m_TempRoot, FbxPath), "; FBX with Video and Content embedded\nVideo: { Content: 123 }");
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new TestLogCapture();
+            Debug.unityLogger.logHandler = capture;
+            Stubs.Forget("UnityEditor.ModelImporter.ExtractTextures.Embedded");
+            try
+            {
+                Assert.False(m.ExtractTextures("Assets/Extracted"));
+                Assert.Contains(capture.Messages, msg => msg.Contains("ModelImporter.ExtractTextures", StringComparison.Ordinal));
+            }
+            finally
+            {
+                Stubs.Forget("UnityEditor.ModelImporter.ExtractTextures.Embedded");
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+        }
+
+        [Fact]
+        public void AudioImporter_PlatformOverrides_Validation_Aliases_And_MetaPersistence()
+        {
+            using var _ = TestRelease.Pin("6000.0.71f1");
+            string metaText = SampleAudioMeta(WavGuid);
+            var a = CreateAudioImporter(metaText);
+
+            Assert.False(a.ContainsSampleSettingsOverride("Android"));
+            Assert.False(a.ContainsSampleSettingsOverride(BuildTargetGroup.Android));
+            Assert.False(a.ContainsSampleSettingsOverride("Default"));
+            Assert.False(a.ContainsSampleSettingsOverride((string)null));
+
+            // WebGL default adjustment when no override exists
+            var webglDef = a.GetOverrideSampleSettings("WebGL");
+            Assert.Equal(AudioClipLoadType.DecompressOnLoad, webglDef.loadType);
+            Assert.Equal(AudioSampleRateSetting.OverrideSampleRate, webglDef.sampleRateSetting);
+            Assert.Equal(AudioCompressionFormat.AAC, webglDef.compressionFormat);
+
+            // Set Android, iPhone (check iOS alias), Standalone
+            var androidS = new AudioImporterSampleSettings
+            {
+                loadType = AudioClipLoadType.Streaming,
+                sampleRateSetting = AudioSampleRateSetting.OverrideSampleRate,
+                sampleRateOverride = 22050,
+                compressionFormat = AudioCompressionFormat.ADPCM,
+                quality = 0.5f,
+                conversionMode = 1,
+                preloadAudioData = true,
+            };
+            Assert.True(a.SetOverrideSampleSettings("Android", androidS));
+            Assert.True(a.ContainsSampleSettingsOverride(BuildTargetGroup.Android));
+            Assert.Equal(22050u, a.GetOverrideSampleSettings(BuildTargetGroup.Android).sampleRateOverride);
+
+            var iosS = new AudioImporterSampleSettings
+            {
+                loadType = AudioClipLoadType.CompressedInMemory,
+                sampleRateSetting = AudioSampleRateSetting.OptimizeSampleRate,
+                sampleRateOverride = 48000,
+                compressionFormat = AudioCompressionFormat.Vorbis,
+                quality = 0.75f,
+                conversionMode = 0,
+                preloadAudioData = false,
+            };
+            Assert.True(a.SetOverrideSampleSettings("iOS", iosS));
+            Assert.True(a.ContainsSampleSettingsOverride("iPhone"));
+            Assert.True(a.ContainsSampleSettingsOverride(BuildTargetGroup.iOS));
+            Assert.Equal(48000u, a.Internal_GetOverrideSampleSettings("iPhone").sampleRateOverride);
+
+            // Validation rejects unsupported platform/codec combinations
+            var badAndroid = androidS; badAndroid.compressionFormat = AudioCompressionFormat.AAC;
+            Assert.False(a.SetOverrideSampleSettings("Android", badAndroid));
+            Assert.False(a.SetOverrideSampleSettings("WebGL", androidS)); // Streaming unsupported on WebGL
+            Assert.False(a.SetOverrideSampleSettings("Default", androidS));
+            Assert.False(a.SetOverrideSampleSettings("NotAPlatform", androidS));
+            Assert.False(a.SetOverrideSampleSettings(BuildTargetGroup.Unknown, androidS));
+
+            // Rewrite .meta has sorted canonical keys (Android, iPhone) with serializedVersion: 2
+            var unwritten = new List<string>();
+            string rewritten = ImporterMeta.Rewritten(metaText, "AudioImporter", a.m_Settings, a.SavedSettings(), ("", "", ""), "", unwritten);
+            Assert.NotNull(rewritten);
+            Assert.Empty(unwritten);
+            int idxAndroid = rewritten.IndexOf("    Android:\n      serializedVersion: 2\n", StringComparison.Ordinal);
+            int idxIphone = rewritten.IndexOf("    iPhone:\n      serializedVersion: 2\n", StringComparison.Ordinal);
+            Assert.True(idxAndroid > 0 && idxIphone > idxAndroid);
+
+            // Clear overrides restores {}
+            Assert.True(a.ClearSampleSettingOverride("Android"));
+            Assert.False(a.ClearSampleSettingOverride("Android"));
+            Assert.True(a.Internal_ClearSampleSettingOverride("iPhone"));
+            Assert.False(a.ClearSampleSettingOverride("Default"));
+            string cleared = ImporterMeta.Rewritten(rewritten, "AudioImporter", a.m_Settings, a.SavedSettings(), ("", "", ""), "", unwritten);
+            Assert.NotNull(cleared);
+            Assert.Contains("  platformSettingOverrides: {}\n", cleared);
+
+            // Legacy numeric key ("7" for Android) is readable and canonicalized on set
+            string legacyMeta = SampleAudioMeta(WavGuid,
+                "  platformSettingOverrides:\n" +
+                "    7:\n" +
+                "      loadType: 2\n" +
+                "      sampleRateSetting: 2\n" +
+                "      sampleRateOverride: 16000\n" +
+                "      compressionFormat: 1\n" +
+                "      quality: 0.4\n" +
+                "      conversionMode: 0\n" +
+                "      preloadAudioData: 0\n");
+            var legacyA = CreateAudioImporter(legacyMeta);
+            Assert.True(legacyA.ContainsSampleSettingsOverride("Android"));
+            Assert.Equal(16000u, legacyA.GetOverrideSampleSettings("Android").sampleRateOverride);
+        }
+
+        [Fact]
+        public void UninitializedImporters_ThrowNullReferenceException_And_UnmeasuredRelease_LogsNotImplemented()
+        {
+            using (TestRelease.Pin("6000.0.71f1"))
+            {
+                var bareModel = new ModelImporter();
+                Assert.Throws<NullReferenceException>(() => { var v = bareModel.materialLocation; return v; });
+                Assert.Throws<NullReferenceException>(() => { var v = bareModel.meshOptimizationFlags; return v; });
+                Assert.Throws<NullReferenceException>(() => { var v = bareModel.sourceAvatar; return v; });
+                Assert.Throws<NullReferenceException>(() => bareModel.ExtractTextures("Assets"));
+
+                var bareAudio = new AudioImporter();
+                Assert.Throws<NullReferenceException>(() => bareAudio.ContainsSampleSettingsOverride("Android"));
+                Assert.Throws<NullReferenceException>(() => bareAudio.GetOverrideSampleSettings("Android"));
+                Assert.Throws<NullReferenceException>(() => bareAudio.SetOverrideSampleSettings("Android", default));
+                Assert.Throws<NullReferenceException>(() => bareAudio.ClearSampleSettingOverride("Android"));
+            }
+
+            string[] keys =
+            {
+                "UnityEditor.ModelImporter.materialName",
+                "UnityEditor.ModelImporter.materialSearch",
+                "UnityEditor.ModelImporter.materialLocation",
+                "UnityEditor.ModelImporter.importVisibility",
+                "UnityEditor.ModelImporter.bakeAxisConversion",
+                "UnityEditor.ModelImporter.meshOptimizationFlags",
+                "UnityEditor.ModelImporter.optimizeMeshPolygons",
+                "UnityEditor.ModelImporter.optimizeMeshVertices",
+                "UnityEditor.ModelImporter.optimizeMesh",
+                "UnityEditor.ModelImporter.importTangents",
+                "UnityEditor.ModelImporter.normalSmoothingAngle",
+                "UnityEditor.ModelImporter.normalCalculationMode",
+                "UnityEditor.ModelImporter.avatarSetup",
+                "UnityEditor.ModelImporter.sourceAvatar",
+                "UnityEditor.ModelImporter.optimizeGameObjects",
+                "UnityEditor.ModelImporter.importConstraints",
+                "UnityEditor.ModelImporter.indexFormat",
+                "UnityEditor.ModelImporter.keepQuads",
+                "UnityEditor.ModelImporter.weldVertices",
+                "UnityEditor.ModelImporter.swapUVChannels",
+                "UnityEditor.ModelImporter.ExtractTextures",
+                "UnityEditor.AudioImporter.ContainsSampleSettingsOverride",
+                "UnityEditor.AudioImporter.GetOverrideSampleSettings",
+                "UnityEditor.AudioImporter.SetOverrideSampleSettings",
+                "UnityEditor.AudioImporter.ClearSampleSettingOverride",
+            };
+            foreach (var k in keys) Stubs.Forget(k);
+            var prevHandler = Debug.unityLogger.logHandler;
+            var capture = new TestLogCapture();
+            Debug.unityLogger.logHandler = capture;
+            try
+            {
+                using var release = TestRelease.Pin(TestRelease.Unmeasured);
+                var m = CreateModelImporter();
+                var a = CreateAudioImporter();
+                _ = m.materialName;
+                _ = m.materialSearch;
+                _ = m.materialLocation;
+                _ = m.importVisibility;
+                _ = m.bakeAxisConversion;
+                _ = m.meshOptimizationFlags;
+                _ = m.optimizeMeshPolygons;
+                _ = m.optimizeMeshVertices;
+                _ = m.optimizeMesh;
+                _ = m.importTangents;
+                _ = m.normalSmoothingAngle;
+                _ = m.normalCalculationMode;
+                _ = m.avatarSetup;
+                _ = m.sourceAvatar;
+                _ = m.optimizeGameObjects;
+                _ = m.importConstraints;
+                _ = m.indexFormat;
+                _ = m.keepQuads;
+                _ = m.weldVertices;
+                _ = m.swapUVChannels;
+                _ = m.ExtractTextures("Assets");
+                _ = a.ContainsSampleSettingsOverride("Android");
+                _ = a.GetOverrideSampleSettings("Android");
+                _ = a.SetOverrideSampleSettings("Android", default);
+                _ = a.ClearSampleSettingOverride("Android");
+
+                foreach (var k in keys)
+                    Assert.Contains(capture.Messages, msg => msg.Contains(k, StringComparison.Ordinal));
+            }
+            finally
+            {
+                foreach (var k in keys) Stubs.Forget(k);
+                Debug.unityLogger.logHandler = prevHandler;
+            }
+        }
+
+        sealed class TestLogCapture : ILogHandler
+        {
+            internal readonly List<string> Messages = new List<string>();
+            public void LogFormat(LogType logType, Object context, string format, params object[] args) =>
+                Messages.Add(args != null && args.Length > 0 ? string.Format(format, args) : format);
+            public void LogException(Exception exception, Object context) =>
+                Messages.Add(exception?.ToString() ?? "");
+        }
+    }
+}
