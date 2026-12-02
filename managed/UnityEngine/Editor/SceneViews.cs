@@ -26,6 +26,8 @@ namespace UnityEditor
     [global::UnityEditor.@EditorWindowTitleAttribute(title = "Scene", useTypeNameAsIconName = true)] public partial class SceneView : SearchableEditorWindow
     {
         static readonly ArrayList s_SceneViews = new ArrayList();
+        static SceneView s_LastActiveSceneView;
+        static readonly PrefColor s_SelectedOutlineColor = new PrefColor("Scene/Selected Outline", 255f / 255f, 102f / 255f, 0f, 0f);
         internal const float k_MaxSceneViewSize = 3.2E+34f;
         [NonSerialized] static readonly Quaternion kDefaultRotation = Quaternion.LookRotation(new Vector3(-1f, -0.7f, -1f));
         const float kDefaultViewSize = 10f;
@@ -168,8 +170,8 @@ namespace UnityEditor
                 if (s_SceneViews[i] is not SceneView sv || sv == null)
                     s_SceneViews.RemoveAt(i);
             }
-            if (lastActiveSceneView == null)
-                lastActiveSceneView = s_SceneViews.Count > 0 ? (SceneView)s_SceneViews[0] : null;
+            if (s_LastActiveSceneView == null && s_SceneViews.Count > 0)
+                lastActiveSceneView = (SceneView)s_SceneViews[0];
         }
 
         void CreateCamera()
@@ -200,8 +202,12 @@ namespace UnityEditor
         void UnregisterSceneView()
         {
             s_SceneViews.Remove(this);
-            PruneSceneViews();
-            if (ReferenceEquals(lastActiveSceneView, this))
+            for (int i = s_SceneViews.Count - 1; i >= 0; i--)
+            {
+                if (s_SceneViews[i] is not SceneView sv || sv == null)
+                    s_SceneViews.RemoveAt(i);
+            }
+            if (ReferenceEquals(s_LastActiveSceneView, this))
                 lastActiveSceneView = s_SceneViews.Count > 0 ? (SceneView)s_SceneViews[0] : null;
         }
 
@@ -229,7 +235,7 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.selectedOutlineColor");
                     return default;
                 }
-                return new Color(1f, 0.4f, 0f, 0f);
+                return s_SelectedOutlineColor.Color;
             }
         }
 
@@ -610,30 +616,34 @@ namespace UnityEditor
             }
         }
 
-        float ComputeCameraDistance(bool logOrtho)
+        float perspectiveFov => Compat.SceneViewHelpersMeasured && cameraSettings != null
+            ? cameraSettings.fieldOfView
+            : kDefaultPerspectiveFov;
+
+        static float GetPerspectiveCameraDistance(float objectSize, float fov) =>
+            objectSize / Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad);
+
+        [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
+        internal float CalcCameraDist()
         {
+            if (!Compat.SceneViewHelpersMeasured)
+            {
+                Stubs.NotImplemented("UnityEditor.SceneView.CalcCameraDist");
+                return default;
+            }
             EnsureAnimFields();
-            float perspectiveFov = Compat.SceneViewHelpersMeasured && cameraSettings != null
-                ? cameraSettings.fieldOfView
-                : kDefaultPerspectiveFov;
             float fov = m_Ortho.Fade(perspectiveFov, 0f);
-            float res;
             if (fov > kOrthoThresholdAngle)
             {
-                res = size / Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad);
+                if (m_Camera != null) m_Camera.orthographic = false;
+                return GetPerspectiveCameraDistance(size, fov);
             }
-            else
-            {
-                if (logOrtho && !Compat.SceneViewHelpersMeasured)
-                    Stubs.Ignored("UnityEditor.SceneView.cameraDistance.orthographic", "SceneView has no active camera; using orthographic size * 2f");
-                res = size * 2f;
-            }
-            return Mathf.Clamp(res, -k_MaxSceneViewSize, k_MaxSceneViewSize);
+            return 0f;
         }
 
         /// <summary>
         /// Distance from the scene camera to the pivot (measured: tests/projects/sceneviewhelpers
-        /// <c>sceneView.fixNeg.*</c> and <c>sceneView.align.*</c>).
+        /// <c>sceneView.cameraDistance.*</c>).
         /// </summary>
         public float cameraDistance
         {
@@ -644,7 +654,34 @@ namespace UnityEditor
                     Stubs.NotImplemented("UnityEditor.SceneView.cameraDistance");
                     return default;
                 }
-                return ComputeCameraDistance(logOrtho: true);
+                EnsureAnimFields();
+                float res;
+                if (Compat.SceneViewHelpersMeasured)
+                {
+                    if (m_Camera == null || !m_Camera.orthographic)
+                    {
+                        float fov = m_Ortho.Fade(perspectiveFov, 0f);
+                        res = GetPerspectiveCameraDistance(size, fov);
+                    }
+                    else
+                    {
+                        res = size * 2f;
+                    }
+                }
+                else
+                {
+                    float fov = m_Ortho.Fade(kDefaultPerspectiveFov, 0f);
+                    if (fov > kOrthoThresholdAngle)
+                    {
+                        res = size / Mathf.Sin(fov * 0.5f * Mathf.Deg2Rad);
+                    }
+                    else
+                    {
+                        Stubs.Ignored("UnityEditor.SceneView.cameraDistance.orthographic", "SceneView has no active camera; using orthographic size * 2f");
+                        res = size * 2f;
+                    }
+                }
+                return Mathf.Clamp(res, -k_MaxSceneViewSize, k_MaxSceneViewSize);
             }
         }
 
@@ -657,11 +694,16 @@ namespace UnityEditor
                 return;
             }
             EnsureAnimFields();
-            if (m_Size.value < 0f)
+            if (size == 0f)
+                size = float.Epsilon;
+            float fov = perspectiveFov;
+            if (size < 0f)
             {
-                float dist = ComputeCameraDistance(logOrtho: false);
-                m_Position.value -= rotation * Vector3.forward * (2f * dist);
-                m_Size.value = -m_Size.value;
+                float distance = GetPerspectiveCameraDistance(size, fov);
+                Vector3 p = m_Position.value + rotation * new Vector3(0f, 0f, -distance);
+                size = -size;
+                distance = GetPerspectiveCameraDistance(size, fov);
+                m_Position.value = p + rotation * new Vector3(0f, 0f, distance);
             }
         }
 
@@ -674,7 +716,8 @@ namespace UnityEditor
                 return;
             }
             EnsureAnimFields();
-            LookAt(point, m_Rotation.target, m_Size.target, m_Ortho.target, false);
+            FixNegativeSize();
+            m_Position.target = point;
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -686,7 +729,9 @@ namespace UnityEditor
                 return;
             }
             EnsureAnimFields();
-            LookAt(point, direction, m_Size.target, m_Ortho.target, false);
+            FixNegativeSize();
+            m_Position.target = point;
+            m_Rotation.target = direction;
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -698,7 +743,10 @@ namespace UnityEditor
                 return;
             }
             EnsureAnimFields();
-            LookAt(point, direction, newSize, m_Ortho.target, false);
+            FixNegativeSize();
+            m_Position.target = point;
+            m_Rotation.target = direction;
+            m_Size.target = ValidateSceneSize(Mathf.Abs(newSize));
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -721,19 +769,19 @@ namespace UnityEditor
                 return;
             }
             EnsureAnimFields();
-            newSize = ValidateSceneSize(newSize);
+            FixNegativeSize();
             if (instant)
             {
                 m_Position.value = point;
                 m_Rotation.value = direction;
-                m_Size.value = newSize;
+                size = Mathf.Abs(newSize);
                 m_Ortho.value = ortho;
             }
             else
             {
                 m_Position.target = point;
                 m_Rotation.target = direction;
-                m_Size.target = newSize;
+                m_Size.target = ValidateSceneSize(Mathf.Abs(newSize));
                 m_Ortho.target = ortho;
             }
         }
@@ -747,7 +795,9 @@ namespace UnityEditor
                 return;
             }
             EnsureAnimFields();
-            LookAtDirect(point, direction, m_Size.value);
+            FixNegativeSize();
+            m_Position.value = point;
+            m_Rotation.value = direction;
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -759,9 +809,10 @@ namespace UnityEditor
                 return;
             }
             EnsureAnimFields();
+            FixNegativeSize();
             m_Position.value = point;
             m_Rotation.value = direction;
-            m_Size.value = ValidateSceneSize(newSize);
+            size = Mathf.Abs(newSize);
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -773,12 +824,12 @@ namespace UnityEditor
                 return default;
             }
             float newSize = bounds.extents.magnitude;
-            if (float.IsInfinity(newSize) || float.IsNaN(newSize))
+            if (float.IsInfinity(newSize))
                 return false;
-            if (newSize == 0f)
+            if (newSize < Mathf.Epsilon)
                 newSize = kDefaultViewSize;
             EnsureAnimFields();
-            LookAt(bounds.center, m_Rotation.target, newSize, m_Ortho.target, instant);
+            LookAt(bounds.center, m_Rotation.target, newSize, m_Ortho.value, instant);
             return true;
         }
 
@@ -790,43 +841,17 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SceneView.MoveToView");
                 return;
             }
+            FixNegativeSize();
             var transforms = Selection.transforms;
             if (transforms == null || transforms.Length == 0) return;
 
-            Vector3 anchor;
-            if (Tools.pivotMode == PivotMode.Center)
-            {
-                bool hasBounds = false;
-                Bounds combined = default;
-                for (int i = 0; i < transforms.Length; i++)
-                {
-                    var t = transforms[i];
-                    if (t == null) continue;
-                    if (!hasBounds)
-                    {
-                        combined = new Bounds(t.position, Vector3.zero);
-                        hasBounds = true;
-                    }
-                    else
-                    {
-                        combined.Encapsulate(t.position);
-                    }
-                }
-                if (!hasBounds) return;
-                anchor = combined.center;
-            }
-            else
-            {
-                var active = Selection.activeTransform ?? transforms[0];
-                if (active == null) return;
-                anchor = active.position;
-            }
-
-            Vector3 delta = pivot - anchor;
+            Vector3 anchor = Tools.GetHandlePositionForMoveToView(transforms);
+            Vector3 dif = pivot - anchor;
+            Undo.RecordObjects(transforms, "Move to view");
             for (int i = 0; i < transforms.Length; i++)
             {
                 if (transforms[i] != null)
-                    transforms[i].position += delta;
+                    transforms[i].position += dif;
             }
         }
 
@@ -850,11 +875,9 @@ namespace UnityEditor
                 return;
             }
             if (t == null) throw new NullReferenceException();
-            EnsureAnimFields();
-            Vector3 targetPivot = m_2DMode
-                ? t.position
-                : t.position + t.rotation * Vector3.forward * ComputeCameraDistance(logOrtho: false);
-            LookAt(targetPivot, t.rotation, m_Size.value, m_Ortho.value, instant: false);
+            FixNegativeSize();
+            size = kDefaultViewSize;
+            LookAt(t.position + t.forward * CalcCameraDist(), t.rotation);
         }
 
         [Unbound.ImplementedIn(Compat.SceneViewHelpersFamily)]
@@ -1134,6 +1157,7 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SceneView.OnDisable");
                 return;
             }
+            DestroyCamera();
             UnregisterSceneView();
         }
 
@@ -1145,8 +1169,9 @@ namespace UnityEditor
                 Stubs.NotImplemented("UnityEditor.SceneView.OnDestroy");
                 return;
             }
+            if (m_Camera != null)
+                DestroyCamera();
             UnregisterSceneView();
-            DestroyCamera();
         }
 
         public static Action<SceneView, SceneView> lastActiveSceneViewChanged;
@@ -1156,7 +1181,24 @@ namespace UnityEditor
 
         public static ArrayList sceneViews => s_SceneViews;
 
-        public static SceneView lastActiveSceneView { get; private set; }
+        public static SceneView lastActiveSceneView
+        {
+            get
+            {
+                if (Compat.SceneViewHelpersMeasured && s_LastActiveSceneView == null && s_SceneViews.Count > 0)
+                    lastActiveSceneView = s_SceneViews[0] as SceneView;
+                return s_LastActiveSceneView;
+            }
+            private set
+            {
+                if (ReferenceEquals(value, s_LastActiveSceneView))
+                    return;
+                var oldValue = s_LastActiveSceneView;
+                s_LastActiveSceneView = value;
+                if (Compat.SceneViewHelpersMeasured)
+                    lastActiveSceneViewChanged?.Invoke(oldValue, value);
+            }
+        }
 
         public static SceneView currentDrawingSceneView => null;
 

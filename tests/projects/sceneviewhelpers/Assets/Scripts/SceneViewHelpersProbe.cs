@@ -30,6 +30,11 @@ public sealed class ProbeAuxWindow : EditorWindow
 
 public sealed class ProbeModeWindow : EditorWindow { }
 
+namespace ProbeNs
+{
+    public sealed class NamespacedAuxWindow : EditorWindow { }
+}
+
 public sealed class SceneViewHelpersProbe : MonoBehaviour
 {
     StringBuilder m_Output;
@@ -442,13 +447,33 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         var sv2 = ScriptableObject.CreateInstance<SceneView>();
         Put("sceneView.sceneViews.twoCreated", SceneView.sceneViews.Count);
         Put("sceneView.lastActive.afterSecond", ReferenceEquals(SceneView.lastActiveSceneView, sv) ? "sv1" : (ReferenceEquals(SceneView.lastActiveSceneView, sv2) ? "sv2" : "other"));
-        DestroyImmediate(sv);
-        Put("sceneView.camera.destroyedWithSv", cam == null);
-        Put("sceneView.sceneViews.afterFirstDestroy", SceneView.sceneViews.Count);
-        Put("sceneView.lastActive.afterFirstDestroy", ReferenceEquals(SceneView.lastActiveSceneView, sv2) ? "sv2" : (SceneView.lastActiveSceneView == null ? "null" : "other"));
-        DestroyImmediate(sv2);
-        Put("sceneView.sceneViews.afterBothDestroy", SceneView.sceneViews.Count);
-        Put("sceneView.lastActive.afterBothDestroy", SceneView.lastActiveSceneView == null ? "null" : "set");
+
+        // Verify lastActiveSceneViewChanged fires on destroy transitions and OnDisable destroys camera
+        int lastActiveChanges = 0;
+        Action<SceneView, SceneView> onLastChanged = (oldSv, newSv) => lastActiveChanges++;
+        SceneView.lastActiveSceneViewChanged += onLastChanged;
+        try
+        {
+            DestroyImmediate(sv);
+            Put("sceneView.camera.destroyedWithSv", cam == null);
+            Put("sceneView.sceneViews.afterFirstDestroy", SceneView.sceneViews.Count);
+            Put("sceneView.lastActive.afterFirstDestroy", ReferenceEquals(SceneView.lastActiveSceneView, sv2) ? "sv2" : (SceneView.lastActiveSceneView == null ? "null" : "other"));
+
+            var cam2 = sv2.camera;
+            sv2.OnDisable();
+            Put("sceneView.onDisable.destroysCamera", cam2 == null);
+            Put("sceneView.onDisable.sceneViewsCount", SceneView.sceneViews.Count);
+            Put("sceneView.onDisable.lastActive", SceneView.lastActiveSceneView == null ? "null" : "set");
+            Put("sceneView.lastActiveChanged.count", lastActiveChanges);
+
+            DestroyImmediate(sv2);
+            Put("sceneView.sceneViews.afterBothDestroy", SceneView.sceneViews.Count);
+            Put("sceneView.lastActive.afterBothDestroy", SceneView.lastActiveSceneView == null ? "null" : "set");
+        }
+        finally
+        {
+            SceneView.lastActiveSceneViewChanged -= onLastChanged;
+        }
     }
 
     void RecordSceneViewFilteringAndColors()
@@ -534,7 +559,32 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         sv.FixNegativeSize();
         Put("sceneView.fixNeg.fov90.pivot", V(sv.pivot));
         Put("sceneView.fixNeg.fov90.size", sv.size);
+
+        // FixNegativeSize: divergent control — orthographic + 90 deg FOV still uses perspectiveFov
+        sv.orthographic = true;
+        sv.cameraSettings.fieldOfView = 90f;
+        sv.pivot = new Vector3(1f, 2f, 3f);
+        sv.rotation = Quaternion.Euler(15f, 45f, 0f);
+        sv.size = -12f;
+        sv.FixNegativeSize();
+        Put("sceneView.fixNeg.orthoFov90.pivot", V(sv.pivot));
+        Put("sceneView.fixNeg.orthoFov90.size", sv.size);
+
+        // cameraDistance controls: perspective 60, perspective 90, ortho (camera.orthographic false vs true)
         sv.cameraSettings.fieldOfView = 60f;
+        sv.orthographic = false;
+        sv.camera.orthographic = false;
+        sv.size = 10f;
+        Put("sceneView.cameraDistance.persp60", sv.cameraDistance);
+        sv.cameraSettings.fieldOfView = 90f;
+        Put("sceneView.cameraDistance.persp90", sv.cameraDistance);
+        sv.cameraSettings.fieldOfView = 60f;
+        sv.orthographic = true;
+        sv.camera.orthographic = false;
+        Put("sceneView.cameraDistance.orthoCamFalse", sv.cameraDistance);
+        sv.camera.orthographic = true;
+        Put("sceneView.cameraDistance.orthoCamTrue", sv.cameraDistance);
+        sv.camera.orthographic = false;
 
         // LookAt overloads
         sv.in2DMode = false;
@@ -547,6 +597,18 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         Put("sceneView.lookAt1.pivot", V(sv.pivot));
         Put("sceneView.lookAt1.target", V(GetAnimVec3Target(sv)));
         Put("sceneView.lookAt1.size", sv.size);
+
+        // Divergent controls: LookAt/LookAtDirect fix negative current size and Mathf.Abs(newSize)
+        sv.size = -12f;
+        sv.LookAt(new Vector3(4f, 5f, 6f));
+        Put("sceneView.lookAt1.fixesNegSize", sv.size);
+        sv.LookAt(Vector3.zero, Quaternion.identity, -15f, false, true);
+        Put("sceneView.lookAt5.negNewSize", sv.size);
+        sv.LookAtDirect(Vector3.zero, Quaternion.identity, -17f);
+        Put("sceneView.lookAtDirect3.negNewSize", sv.size);
+        sv.pivot = Vector3.zero;
+        sv.rotation = Quaternion.identity;
+        sv.size = 10f;
 
         var rotA = Quaternion.Euler(20f, 30f, 0f);
         sv.LookAt(new Vector3(7f, 8f, 9f), rotA);
@@ -631,6 +693,12 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         Put("sceneView.frame.anim.pivotTarget", V(GetAnimVec3Target(sv)));
         Put("sceneView.frame.anim.targetSize", GetTargetSize(sv));
 
+        // Divergent control: Frame uses m_Ortho.value (false), not m_Ortho.target (true)
+        sv.LookAt(Vector3.zero, Quaternion.identity, 10f, false, true);
+        sv.LookAt(Vector3.zero, Quaternion.identity, 10f, true, false);
+        sv.Frame(new Bounds(Vector3.one, Vector3.one), true);
+        Put("sceneView.frame.usesOrthoValue", sv.orthographic);
+
         DestroyImmediate(sv);
     }
 
@@ -697,6 +765,31 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         Put("sceneView.align2D.rot", V(sv.rotation));
         Put("sceneView.align2D.ortho", sv.orthographic);
 
+        // AlignViewToObject divergent controls: size != 10 resets to 10; 3D orthographic uses 0 offset
+        sv.in2DMode = false;
+        sv.LookAt(Vector3.zero, Quaternion.identity, 25f, false, true);
+        goAlign.transform.position = new Vector3(2f, 3f, 4f);
+        goAlign.transform.rotation = Quaternion.identity;
+        sv.AlignViewToObject(goAlign.transform);
+        Put("sceneView.align.size25.size", sv.size);
+        Put("sceneView.align.size25.pivotTarget", V(GetAnimVec3Target(sv)));
+
+        sv.LookAt(Vector3.zero, Quaternion.identity, 10f, true, true);
+        sv.AlignViewToObject(goAlign.transform);
+        Put("sceneView.align.ortho3D.pivotTarget", V(GetAnimVec3Target(sv)));
+
+        // MoveToView() fixes negative size before computing delta
+        sv.in2DMode = false;
+        sv.LookAt(new Vector3(1f, 2f, 3f), Quaternion.identity, 10f, false, true);
+        sv.size = -12f;
+        go1.transform.position = Vector3.zero;
+        Selection.objects = new Object[] { go1 };
+        sv.MoveToView();
+        Put("sceneView.moveToView.fixesNegSize", sv.size);
+        Put("sceneView.moveToView.afterNegPos", V(go1.transform.position));
+        Selection.objects = prevSel;
+        Selection.activeObject = prevActive;
+
         DestroyImmediate(go1);
         DestroyImmediate(goA);
         DestroyImmediate(goB);
@@ -709,13 +802,20 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         // PlayModeView.RepaintAll
         Put("playModeView.repaintAll", Catch(() => s_PlayModeViewRepaintAll?.Invoke(null, null)));
 
-        // EditorWindow.GetWindowDontShow<T>
+        // EditorWindow.GetWindowDontShow<T> + namespaced title + GetWindow reuse
         var getDontShow = s_GetWindowDontShow?.MakeGenericMethod(typeof(ProbeAuxWindow));
         var w1 = getDontShow?.Invoke(null, null) as ProbeAuxWindow;
         Put("editorWindow.getDontShow.notNull", w1 != null);
         Put("editorWindow.getDontShow.hasOpen", EditorWindow.HasOpenInstances<ProbeAuxWindow>());
         var w2 = getDontShow?.Invoke(null, null) as ProbeAuxWindow;
         Put("editorWindow.getDontShow.reusesSame", ReferenceEquals(w1, w2));
+
+        var getDontShowNs = s_GetWindowDontShow?.MakeGenericMethod(typeof(ProbeNs.NamespacedAuxWindow));
+        var wNs = getDontShowNs?.Invoke(null, null) as ProbeNs.NamespacedAuxWindow;
+        Put("editorWindow.getDontShow.nsTitle", wNs != null ? wNs.titleContent.text : "null");
+        var wNsGet = EditorWindow.GetWindow<ProbeNs.NamespacedAuxWindow>(false, null, false);
+        Put("editorWindow.getDontShow.thenGetWindowSame", ReferenceEquals(wNs, wNsGet));
+        if (wNs != null) DestroyImmediate(wNs);
 
         // EditorWindow.baseRootVisualElement
         var baseRoot = s_BaseRootVisualElement?.GetValue(w1) as VisualElement;
@@ -734,12 +834,31 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
 
         w1.Close();
 
-        // EditorWindow.ShowWithMode / ShowPopupWithMode
+        // EditorWindow.ShowWithMode / ShowPopupWithMode across ShowModes
         var wm1 = ScriptableObject.CreateInstance<ProbeModeWindow>();
         var showModePopup = s_ShowModeType != null ? Enum.ToObject(s_ShowModeType, 1) : null;
         Put("editorWindow.showWithMode", Catch(() => s_ShowWithMode?.Invoke(wm1, new[] { showModePopup })));
         Put("editorWindow.showWithMode.hasOpen", EditorWindow.HasOpenInstances<ProbeModeWindow>());
+        Put("editorWindow.showWithMode.popupIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wm1));
         wm1.Close();
+
+        var wmNormal = ScriptableObject.CreateInstance<ProbeModeWindow>();
+        var showModeNormal = s_ShowModeType != null ? Enum.ToObject(s_ShowModeType, 0) : null;
+        Put("editorWindow.showWithMode.normal", Catch(() => s_ShowWithMode?.Invoke(wmNormal, new[] { showModeNormal })));
+        Put("editorWindow.showWithMode.normalIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wmNormal));
+        wmNormal.Close();
+
+        var wmUtil = ScriptableObject.CreateInstance<ProbeModeWindow>();
+        var showModeUtil = s_ShowModeType != null ? Enum.ToObject(s_ShowModeType, 2) : null;
+        Put("editorWindow.showWithMode.utility", Catch(() => s_ShowWithMode?.Invoke(wmUtil, new[] { showModeUtil })));
+        Put("editorWindow.showWithMode.utilityIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wmUtil));
+        wmUtil.Close();
+
+        var wmAux = ScriptableObject.CreateInstance<ProbeModeWindow>();
+        var showModeAux = s_ShowModeType != null ? Enum.ToObject(s_ShowModeType, 5) : null;
+        Put("editorWindow.showWithMode.aux", Catch(() => s_ShowWithMode?.Invoke(wmAux, new[] { showModeAux })));
+        Put("editorWindow.showWithMode.auxIsFocused", ReferenceEquals(EditorWindow.focusedWindow, wmAux));
+        wmAux.Close();
 
         var wm2 = ScriptableObject.CreateInstance<ProbeModeWindow>();
         Put("editorWindow.showPopupWithMode.noFocus", Catch(() => s_ShowPopupWithMode?.Invoke(wm2, new[] { showModePopup, false })));
@@ -800,7 +919,10 @@ public sealed class SceneViewHelpersProbe : MonoBehaviour
         Put("outside.delayedFloat.prop", Catch(() => EditorGUILayout.DelayedFloatField(amountProp)));
         Put("outside.powerSlider", Catch(() => s_LayoutPowerSliderStr?.Invoke(null, new object[] { "P", 1f, 0f, 2f, 2f, Array.Empty<GUILayoutOption>() })));
         Put("outside.addCursorRect", Catch(() => s_AddCursorRect?.Invoke(null, new object[] { new Rect(0, 0, 10, 10), MouseCursor.Link })));
+        GUI.tooltip = "";
         Put("outside.setMouseTooltip", Catch(() => s_SetMouseTooltip?.Invoke(null, new object[] { "outTip", new Rect(0, 0, 10, 10) })));
+        Put("outside.setMouseTooltip.tooltipValue", GUI.tooltip);
+        GUI.tooltip = "";
     }
 
     static Vector3 GetAnimVec3Target(SceneView sv) => (s_SvPosition?.GetValue(sv) as AnimVector3)?.target ?? Vector3.zero;

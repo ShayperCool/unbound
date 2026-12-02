@@ -18157,7 +18157,6 @@ namespace UnityEditor
         [global::Unbound.Stub] internal void SwitchToRenderMode(global::UnityEditor.SceneView.CameraMode mode, bool sceneLighting = true) { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SwitchToRenderMode"); }
         [global::Unbound.Stub] internal void SwitchToUnlit() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.SwitchToUnlit"); }
         [global::Unbound.Stub] internal void ToggleLastDebugDrawMode() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.ToggleLastDebugDrawMode"); }
-        [global::Unbound.Stub] internal float CalcCameraDist() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.CalcCameraDist"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.Camera GetMainCamera() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.GetMainCamera"); return default; }
         [global::Unbound.Stub] internal static global::UnityEngine.RenderingPath GetSceneViewRenderingPath() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.GetSceneViewRenderingPath"); return default; }
         [global::Unbound.Stub] internal static bool IsUsingDeferredRenderingPath() { global::Unbound.Runtime.Stubs.NotImplemented("UnityEditor.SceneView.IsUsingDeferredRenderingPath"); return default; }
