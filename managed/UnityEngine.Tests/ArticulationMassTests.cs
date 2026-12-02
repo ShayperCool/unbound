@@ -139,6 +139,58 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void DeferredMassColliderAndActivationFlushBeforeMassPropertySetters()
+        {
+            if (!Compat.ArticulationPhysicsMeasured) return;
+
+            // 1. Pending mass update under automaticInertiaTensor==true must rescale inertia before freezing.
+            var go1 = new GameObject("DeferredMassFreeze");
+            m_Objects.Add(go1);
+            var box1 = go1.AddComponent<BoxCollider>();
+            box1.size = new Vector3(2f, 2f, 2f);
+            box1.center = new Vector3(1f, 0f, 0f);
+            var ab1 = go1.AddComponent<ArticulationBody>();
+            ab1.mass = 6f;
+            ab1.centerOfMass = new Vector3(3f, 0f, 0f);
+            ab1.mass = 12f;
+            ab1.automaticInertiaTensor = false;
+            var inertia1 = ab1.inertiaTensor;
+            Assert.Equal(8f, inertia1.x, 3);
+            Assert.Equal(56f, inertia1.y, 3);
+            Assert.Equal(56f, inertia1.z, 3);
+
+            // 2. Pending collider recenter under automaticCenterOfMass==true must update CoM before freezing.
+            var go2 = new GameObject("DeferredColliderFreeze");
+            m_Objects.Add(go2);
+            var box2 = go2.AddComponent<BoxCollider>();
+            box2.size = new Vector3(2f, 2f, 2f);
+            box2.center = new Vector3(1f, 0f, 0f);
+            var ab2 = go2.AddComponent<ArticulationBody>();
+            ab2.inertiaTensor = new Vector3(3f, 4f, 5f);
+            box2.center = new Vector3(5f, 0f, 0f);
+            ab2.automaticCenterOfMass = false;
+            Assert.Equal(new Vector3(5f, 0f, 0f), ab2.centerOfMass);
+
+            // 3. Immediate inertiaTensor.set after SetActive(true) flushes initial automatic inertia first,
+            //    preserving identity rotation when automaticCenterOfMass==false (matches mode/tensor-flip-explicit-com-rot).
+            var go3 = new GameObject("DeferredActivateTensorFlip");
+            m_Objects.Add(go3);
+            go3.SetActive(false);
+            go3.AddComponent<BoxCollider>();
+            var ab3 = go3.AddComponent<ArticulationBody>();
+            ab3.centerOfMass = new Vector3(0.5f, 0f, 0f);
+            ab3.inertiaTensorRotation = Quaternion.Euler(0f, 30f, 0f);
+            ab3.automaticInertiaTensor = true;
+            go3.SetActive(true);
+            ab3.inertiaTensor = new Vector3(6f, 7f, 8f);
+            Assert.Equal(Quaternion.identity, ab3.inertiaTensorRotation);
+            var inertia3 = ab3.inertiaTensor;
+            Assert.Equal(6f, inertia3.x, 4);
+            Assert.Equal(7f, inertia3.y, 4);
+            Assert.Equal(8f, inertia3.z, 4);
+        }
+
+        [Fact]
         public void UnmeasuredReleaseRetainsLoudStubsForMassProperties()
         {
             using var _ = TestRelease.Pin(TestRelease.Unmeasured);

@@ -236,6 +236,7 @@ public sealed class ArticulationMassProbe : MonoBehaviour
                 Row(file, "mode/toggle-com-off-second-inertia", Vec3(mode.inertiaTensor));
 
                 // Collider resize recomputes when auto=true and preserves custom mass when auto=false
+                mode.automaticCenterOfMass = true;
                 mode.automaticInertiaTensor = true;
                 modeBox.size = new Vector3(4f, 2f, 2f);
                 modeBox.center = new Vector3(2f, 0f, 0f);
