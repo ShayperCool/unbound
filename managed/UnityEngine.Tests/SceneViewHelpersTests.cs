@@ -121,10 +121,13 @@ namespace UnityEngine.Tests
                 Assert.Equal(-1, cam1.cullingMask);
 
                 Assert.True(SceneView.sceneViews.Contains(sv1));
+                // GetAllSceneCameras() and ClearDomainState() must NOT eagerly set lastActiveSceneView
+                Assert.Contains(cam1, SceneView.GetAllSceneCameras());
+                SceneView.ClearDomainState();
+                Assert.Equal(0, createChanges);
                 Assert.Same(sv1, SceneView.lastActiveSceneView);
                 Assert.Equal(1, createChanges);
                 Assert.Same(cam1, SceneView.GetLastActiveSceneViewCamera());
-                Assert.Contains(cam1, SceneView.GetAllSceneCameras());
             }
             finally
             {
@@ -317,6 +320,12 @@ namespace UnityEngine.Tests
             Assert.False(sv.Frame(new Bounds(Vector3.zero, new Vector3(float.PositiveInfinity, 1f, 1f)), true));
             Assert.Equal(beforePivot, sv.pivot);
             Assert.Equal(beforeSize, sv.size);
+            // Destroyed camera throws MissingReferenceException on cameraDistance and CalcCameraDist
+            var svDestroyedCam = Track(ScriptableObject.CreateInstance<SceneView>());
+            svDestroyedCam.orthographic = false;
+            svDestroyedCam.OnDisable();
+            Assert.Throws<MissingReferenceException>(() => { var d = svDestroyedCam.cameraDistance; });
+            Assert.Throws<MissingReferenceException>(() => svDestroyedCam.CalcCameraDist());
             AssertNoNotImplementedLogs();
         }
 
@@ -376,19 +385,41 @@ namespace UnityEngine.Tests
             Selection.objects = new Object[] { goRect };
             var rectPos = Tools.handlePosition;
             Assert.Equal(Vector3.zero, rectPos);
-            Assert.Contains(m_Logs.Messages, m => m.Contains("RectTransform bounds", StringComparison.Ordinal));
+            Assert.Contains(m_Logs.Messages, m => m.Contains("RectTransform", StringComparison.Ordinal));
 
-            // AlignViewToObject resets size to 10 and uses CalcCameraDist() (0 in 3D ortho)
+            m_Logs.Messages.Clear();
+            Stubs.Forget("UnityEditor.Tools.handlePosition(PivotMode.Center)");
+            var goParent = Track(new GameObject("ParentWithChild"));
+            var goChild = Track(new GameObject("Child"));
+            goChild.transform.SetParent(goParent.transform, false);
+            goChild.transform.localPosition = new Vector3(4f, 0f, 0f);
+            Selection.objects = new Object[] { goParent };
+            var parentPos = Tools.handlePosition;
+            Assert.Equal(Vector3.zero, parentPos);
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.Tools.handlePosition(PivotMode.Center)", StringComparison.Ordinal));
+
+            m_Logs.Messages.Clear();
+            Stubs.Forget("UnityEditor.Tools.handlePosition(PivotMode.Center)");
+            var goCol = Track(new GameObject("WithCollider"));
+            goCol.AddComponent<BoxCollider>();
+            Selection.objects = new Object[] { goCol };
+            var colPos = Tools.handlePosition;
+            Assert.Equal(Vector3.zero, colPos);
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.Tools.handlePosition(PivotMode.Center)", StringComparison.Ordinal));
+
+            // AlignViewToObject resets size to 10 (even before throwing on null) and uses CalcCameraDist() (0 in 3D ortho)
             var target = Track(new GameObject("Align"));
             target.transform.position = new Vector3(2f, 3f, 4f);
             target.transform.rotation = Quaternion.Euler(10f, 20f, 30f);
+            sv.LookAt(Vector3.zero, Quaternion.identity, 25f, false, true);
+            Assert.Throws<NullReferenceException>(() => sv.AlignViewToObject(null));
+            Assert.Equal(10f, sv.size);
             sv.LookAt(Vector3.zero, Quaternion.identity, 25f, false, true);
             sv.AlignViewToObject(target.transform);
             Assert.Equal(10f, sv.size);
             Assert.Equal(2f, sv.cameraTargetPosition.x, 3);
             Assert.Equal(3f, sv.cameraTargetPosition.y, 3);
             Assert.Equal(4f, sv.cameraTargetPosition.z, 3);
-            Assert.Throws<NullReferenceException>(() => sv.AlignViewToObject(null));
 
             target.transform.rotation = Quaternion.identity;
             sv.in2DMode = false;
@@ -426,6 +457,7 @@ namespace UnityEngine.Tests
             Assert.Same(w1, EditorWindow.GetWindow<TestBackingScaleWindow>(false, null, false));
             EditorWindow.FocusWindowIfItsOpen<TestBackingScaleWindow>();
             Assert.Same(w1, EditorWindow.focusedWindow);
+            Assert.Throws<NullReferenceException>(() => EditorWindow.FocusWindowIfItsOpen(null));
             Assert.Same(w1.rootVisualElement, w1.baseRootVisualElement);
 
             w1.RepaintImmediately();
@@ -754,6 +786,17 @@ namespace UnityEngine.Tests
 
             foreach (var k in keys)
                 Assert.Contains(m_Logs.Messages, m => m.Contains(k, StringComparison.Ordinal));
+
+            // Unmeasured family preserves legacy Tools.handlePosition(PivotMode.Center) fallback with Stubs.Ignored
+            Stubs.Forget("UnityEditor.Tools.handlePosition(PivotMode.Center)");
+            var uA = Track(new GameObject("UnmA"));
+            var uB = Track(new GameObject("UnmB"));
+            uA.transform.position = new Vector3(2f, 0f, 0f);
+            uB.transform.position = new Vector3(10f, 0f, 0f);
+            Tools.pivotMode = PivotMode.Center;
+            Selection.objects = new Object[] { uB, uA };
+            Assert.Equal(new Vector3(10f, 0f, 0f), Tools.handlePosition);
+            Assert.Contains(m_Logs.Messages, m => m.Contains("UnityEditor.Tools.handlePosition(PivotMode.Center)", StringComparison.Ordinal));
         }
     }
 }

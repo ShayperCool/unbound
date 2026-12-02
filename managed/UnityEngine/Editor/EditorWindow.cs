@@ -352,19 +352,10 @@ namespace UnityEditor
         {
             if (Compat.SceneViewHelpersMeasured)
             {
-                if (t == null) return;
                 var found = Resources.FindObjectsOfTypeAll(t);
-                if (found != null)
-                {
-                    for (int i = 0; i < found.Length; i++)
-                    {
-                        if (found[i] is EditorWindow win && win != null)
-                        {
-                            win.Focus();
-                            return;
-                        }
-                    }
-                }
+                var win = found.Length > 0 ? found[0] as EditorWindow : null;
+                if (win != null)
+                    win.Focus();
                 return;
             }
             s_Open.RemoveAll(w => w == null);
