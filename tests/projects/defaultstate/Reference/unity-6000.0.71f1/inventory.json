@@ -1,13 +1,4 @@
 {
-  "constructorStores": {
-    "branchingConstructors": 1246,
-    "differences": [],
-    "equal": 507,
-    "unknown": 1488,
-    "unmatchedConstructors": 2015,
-    "unmatchedFields": 2030
-  },
-  "release": "6000.0.71f1",
   "types": [
     {
       "category": "class",
