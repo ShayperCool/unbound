@@ -1,4 +1,13 @@
 {
+  "constructorStores": {
+    "branchingConstructors": 1246,
+    "differences": [],
+    "equal": 507,
+    "unknown": 1488,
+    "unmatchedConstructors": 2015,
+    "unmatchedFields": 2030
+  },
+  "release": "6000.0.71f1",
   "types": [
     {
       "category": "class",
@@ -3103,6 +3112,12 @@
       "type": "UnityEditor.SpriteInspector"
     },
     {
+      "category": "struct",
+      "module": "UnityEditor.CoreModule",
+      "status": "candidate",
+      "type": "UnityEditor.SpriteMetaData"
+    },
+    {
       "category": "scriptable",
       "module": "UnityEditor.CoreModule",
       "status": "candidate",
@@ -3127,10 +3142,34 @@
       "type": "UnityEditor.TerrainTools.BrushesOverlay"
     },
     {
+      "category": "struct",
+      "module": "UnityEditor.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEditor.TerrainTools.DetailBrushBounds"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEditor.TerrainTools.DetailBrushRepresentation"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEditor.TerrainTools.OnInspectorGUIContext"
+    },
+    {
       "category": "class",
       "module": "UnityEditor.TerrainModule",
       "status": "static",
       "type": "UnityEditor.TerrainTools.PaintDetailsToolUtility"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.TerrainModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEditor.TerrainTools.PaintTreesDetailsContext"
     },
     {
       "category": "class",
@@ -3155,6 +3194,12 @@
       "module": "UnityEditor.TerrainModule",
       "status": "open-generic",
       "type": "UnityEditor.TerrainTools.TerrainPaintTool`1"
+    },
+    {
+      "category": "class",
+      "module": "UnityEditor.TerrainModule",
+      "status": "static",
+      "type": "UnityEditor.TerrainTools.TerrainPaintUtilityEditor"
     },
     {
       "category": "class",
@@ -9275,6 +9320,24 @@
       "module": "UnityEngine.TerrainModule",
       "status": "candidate",
       "type": "UnityEngine.TerrainLayer"
+    },
+    {
+      "category": "struct",
+      "module": "UnityEngine.TerrainModule",
+      "status": "candidate",
+      "type": "UnityEngine.TerrainTools.BrushTransform"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.TerrainModule",
+      "status": "no-public-parameterless-constructor",
+      "type": "UnityEngine.TerrainTools.PaintContext"
+    },
+    {
+      "category": "class",
+      "module": "UnityEngine.TerrainModule",
+      "status": "static",
+      "type": "UnityEngine.TerrainTools.TerrainPaintUtility"
     },
     {
       "category": "class",
