@@ -445,7 +445,8 @@ namespace UnityEngine.Tests
                 Assert.Equal(0, AssetDatabase.GetMainAssetInstanceID(""));
                 Assert.Equal(0, AssetDatabase.GetMainAssetInstanceID(null));
 
-                // Unloaded TextAsset via Resources.UnloadAsset keeps persistent ID & flags without reloading.
+                // Unloaded TextAsset via Resources.UnloadAsset keeps persistent ID & flags without reloading,
+                // across both (int) and (Object) overloads.
                 int textId = textAsset.GetInstanceID();
                 Resources.UnloadAsset(textAsset);
                 Assert.False(AssetDatabase.IsMainAssetAtPathLoaded("Assets/Data/A.txt"));
@@ -453,6 +454,8 @@ namespace UnityEngine.Tests
                 Assert.False(AssetDatabase.IsSubAsset(textId));
                 Assert.False(AssetDatabase.IsNativeAsset(textId));
                 Assert.True(AssetDatabase.IsForeignAsset(textId));
+                Assert.True(AssetDatabase.IsMainAsset(textAsset));
+                Assert.False(AssetDatabase.IsSubAsset(textAsset));
                 Assert.False(AssetDatabase.IsMainAssetAtPathLoaded("Assets/Data/A.txt"));
 
                 // LazyLoadReference<T> resolves loaded, sub-asset, and unloaded without loading.
@@ -499,6 +502,24 @@ namespace UnityEngine.Tests
                 {
                     var ex = Assert.Throws<ArgumentException>(() => AssetDatabase.InstanceIDsToGUIDs(ids2, guids1));
                     Assert.Equal("instanceIDs and guidsOut size mismatch!", ex.Message);
+                }
+
+                // Uninitialized NativeArrays throw ArgumentException("NativeArray is uninitialized", paramName)
+                // before the length check (matching Unity 6000.0 AssetDatabase.bindings.cs).
+                {
+                    var exBoth = Assert.Throws<ArgumentException>(() => AssetDatabase.InstanceIDsToGUIDs(default, default));
+                    Assert.Equal("instanceIDs", exBoth.ParamName);
+                    Assert.StartsWith("NativeArray is uninitialized", exBoth.Message);
+
+                    using var created0 = new NativeArray<int>(0, Allocator.Temp);
+                    var exOut = Assert.Throws<ArgumentException>(() => AssetDatabase.InstanceIDsToGUIDs(created0, default));
+                    Assert.Equal("guidsOut", exOut.ParamName);
+                    Assert.StartsWith("NativeArray is uninitialized", exOut.Message);
+
+                    using var created1 = new NativeArray<GUID>(1, Allocator.Temp);
+                    var exIn = Assert.Throws<ArgumentException>(() => AssetDatabase.InstanceIDsToGUIDs(default, created1));
+                    Assert.Equal("instanceIDs", exIn.ParamName);
+                    Assert.StartsWith("NativeArray is uninitialized", exIn.Message);
                 }
 
                 Assert.Empty(m_Logs.Lines);
@@ -595,6 +616,140 @@ namespace UnityEngine.Tests
 
                 Assert.Equal(0u, AssetDatabase.UnregisterCustomDependencyPrefixFilter("k"));
                 Assert.Equal(unregDep + 1, StubHits("UnityEditor.AssetDatabase.UnregisterCustomDependencyPrefixFilter"));
+            }
+        }
+
+        [Fact]
+        public void UnloadedMainFileIdCoversAllAssetKindsAndReservesStableIdsWithoutLoading()
+        {
+            using var pin = TestRelease.Pin(TestRelease.Measured);
+            // Verify every supported asset kind emitted by native asset-info resolves to its importer's fileID,
+            // while unreserved kinds (prefab/model/vfx/speedtree) and non-TextureImporter textures return 0.
+            Assert.Equal(2100000L, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "yaml", Path = "Assets/Data/Native.mat", MainFileId = 2100000L }));
+            Assert.Equal(AssetImporters.TextAssetFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "text", Path = "Assets/Data/A.txt" }));
+            Assert.Equal(AssetImporters.ShaderFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "shader", Path = "Assets/Data/S.shader" }));
+            Assert.Equal(AssetImporters.MonoScriptFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "script", Path = "Assets/Data/S.cs" }));
+            Assert.Equal(DefaultAsset.FileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "folder", Path = "Assets/Data" }));
+            Assert.Equal(DefaultAsset.FileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "scene", Path = "Assets/Data/S.unity" }));
+            Assert.Equal(DefaultAsset.FileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "unknown", Path = "Assets/Data/Blob.xyz" }));
+            Assert.Equal(DefaultAsset.FileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "plugin", Path = "Assets/Data/Lib.dll" }));
+            Assert.Equal(AudioClipImporter.AudioClipFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "audio", Path = "Assets/Data/Clip.wav" }));
+            Assert.Equal(FontImporter.FontFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "font", Path = "Assets/Data/Font.ttf" }));
+            Assert.Equal(AssetImporters.VideoClipFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "video", Path = "Assets/Data/Vid.mp4" }));
+            Assert.Equal(Unbound.UIElements.UxmlImporter.VisualTreeAssetFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "uxml", Path = "Assets/Data/View.uxml" }));
+            Assert.Equal(Unbound.UIElements.UiImporters.StyleSheetFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "uss", Path = "Assets/Data/Style.uss" }));
+            Assert.Equal(Unbound.UIElements.UiImporters.ThemeStyleSheetFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "tss", Path = "Assets/Data/Theme.tss" }));
+            Assert.Equal(Unbound.Runtime.ComputeShaderImporter.FileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "compute", Path = "Assets/Data/C.compute" }));
+            Assert.Equal(Compat.RayTracingShaderFileId, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "raytrace", Path = "Assets/Data/R.raytrace" }));
+            // Non-TextureImporter texture (e.g. IHV .dds/.ktx cubemap or unavailable importer) returns 0 rather than guessing Texture2DFileId.
+            Assert.Equal(0L, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "texture", Path = "Assets/Data/Sky.dds" }));
+            Assert.Equal(0L, AssetDatabaseRuntime.UnloadedMainFileId(new AssetDatabaseRuntime.AssetInfo { Kind = "prefab", Path = "Assets/Data/Prefab.prefab" }));
+
+            // End-to-end unloaded reservation via GetMainAssetInstanceID: reserves without loading,
+            // answers IsMainAsset/IsNativeAsset/LazyLoadReference, and reuses the exact same ID on load.
+            const string guidNative = "1000000000000000000000000000000a";
+            const string guidPrefab = "1000000000000000000000000000000b";
+            var prevInfo = AssetDatabaseRuntime.InfoOverride;
+            var prevExists = AssetDatabaseRuntime.AssetExistsOverride;
+            var shader = ShaderUtil.CreateShaderAsset("Shader \"Test/Reserve\" { SubShader { Pass {} } }", false);
+            var loadedMat = new Material(shader) { name = "Native", IsPersistentAsset = true };
+            AssetDatabaseRuntime.InfoOverride = g =>
+            {
+                if (string.Equals(g, guidNative, StringComparison.OrdinalIgnoreCase))
+                    return new AssetDatabaseRuntime.AssetInfo { Guid = guidNative, Path = "Assets/Data/Native.mat", Kind = "yaml", MainFileId = 2100000L };
+                if (string.Equals(g, guidPrefab, StringComparison.OrdinalIgnoreCase))
+                    return new AssetDatabaseRuntime.AssetInfo { Guid = guidPrefab, Path = "Assets/Data/Prefab.prefab", Kind = "prefab" };
+                return null;
+            };
+            AssetDatabaseRuntime.AssetExistsOverride = g =>
+                string.Equals(g, guidNative, StringComparison.OrdinalIgnoreCase);
+
+            try
+            {
+                Assert.False(AssetDatabase.IsMainAssetAtPathLoaded("Assets/Data/Native.mat"));
+                int reservedId = AssetDatabase.GetMainAssetInstanceID("Assets/Data/Native.mat");
+                Assert.NotEqual(0, reservedId);
+                Assert.Equal(reservedId, AssetDatabase.GetMainAssetInstanceID("Assets/Data/Native.mat"));
+                Assert.False(AssetDatabase.IsMainAssetAtPathLoaded("Assets/Data/Native.mat"));
+                Assert.True(AssetDatabase.IsMainAsset(reservedId));
+                Assert.False(AssetDatabase.IsSubAsset(reservedId));
+                Assert.True(AssetDatabase.IsNativeAsset(reservedId));
+                Assert.False(AssetDatabase.IsForeignAsset(reservedId));
+                Assert.True(AssetDatabase.TryGetGUIDAndLocalFileIdentifier(new LazyLoadReference<Material> { instanceID = reservedId }, out var outGuid, out var outLocal));
+                Assert.Equal(guidNative, outGuid);
+                Assert.Equal(2100000L, outLocal);
+
+                // Subsequent load reuses the exact reserved instance ID.
+                var file = new LoadedFile { Guid = guidNative, Path = "Assets/Data/Native.mat", MainObject = loadedMat };
+                file.Objects[2100000L] = loadedMat;
+                AssetDatabaseRuntime.AddLoaded(file);
+                Assert.Equal(reservedId, loadedMat.GetInstanceID());
+                Assert.True(AssetDatabase.IsMainAssetAtPathLoaded("Assets/Data/Native.mat"));
+
+                // Unreserved kind ("prefab") logs a loud Stubs.Ignored notice on fallback.
+                int ignoredBefore = StubHits("UnityEditor.AssetDatabase.GetMainAssetInstanceID(prefab)");
+                try { _ = AssetDatabase.GetMainAssetInstanceID("Assets/Data/Prefab.prefab"); }
+                catch (Exception) { } // native not running for LoadDocuments in unit test
+                Assert.Equal(ignoredBefore + 1, StubHits("UnityEditor.AssetDatabase.GetMainAssetInstanceID(prefab)"));
+            }
+            finally
+            {
+                AssetDatabaseRuntime.InfoOverride = prevInfo;
+                AssetDatabaseRuntime.AssetExistsOverride = prevExists;
+                AssetDatabaseRuntime.Invalidate(guidNative);
+                AssetDatabaseRuntime.ForgetPersistentIds(guidNative);
+                AssetDatabaseRuntime.Invalidate(guidPrefab);
+                AssetDatabaseRuntime.ForgetPersistentIds(guidPrefab);
+                Object.DestroyImmediate(loadedMat, true);
+                Object.DestroyImmediate(shader, true);
+            }
+        }
+
+        [Fact]
+        public void RenamingAnUnloadedTextAssetUpdatesNameAndSourcePathWithoutReloading()
+        {
+            using var _ = TestRelease.Pin(TestRelease.Measured);
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-rename-unloaded-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets"));
+            const string guid = "c0de1234000000000000000000000001";
+            string fileA = Path.Combine(tempDir, "Assets", "A.txt");
+            string fileB = Path.Combine(tempDir, "Assets", "B.txt");
+            File.WriteAllText(fileA, "body-content");
+            File.WriteAllText(fileB, "body-content");
+            File.WriteAllText(fileB + ".meta", $"fileFormatVersion: 2\nguid: {guid}\nTextScriptImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n");
+
+            var prevRoot = ProjectInfo.ProjectPath;
+            var textAsset = new TextAsset(fileA, "A", 12) { IsPersistentAsset = true };
+            var loaded = new LoadedFile { Guid = guid, Path = "Assets/A.txt", MainObject = textAsset };
+            loaded.Objects[AssetImporters.TextAssetFileId] = textAsset;
+            AssetDatabaseRuntime.AddLoaded(loaded);
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                Resources.UnloadAsset(textAsset);
+                Assert.True(textAsset.Unloaded);
+                Assert.False(AssetDatabaseRuntime.IsMainLoaded(guid));
+
+                // Relocate source file (as MoveAsset does) and rename main object.
+                loaded.Path = "Assets/B.txt";
+                textAsset.RelocateSourceFile(fileB);
+                File.Delete(fileA);
+                AssetDatabase.RenameMainObject("Assets/B.txt", "Assets/A.txt");
+
+                // Name updated and asset stayed unloaded; subsequent access reads relocated file.
+                Assert.Equal("B", textAsset.name);
+                Assert.True(textAsset.Unloaded);
+                Assert.False(AssetDatabaseRuntime.IsMainLoaded(guid));
+                Assert.Equal("body-content", textAsset.text);
+                Assert.False(textAsset.Unloaded);
+            }
+            finally
+            {
+                ProjectInfo.ProjectPath = prevRoot;
+                AssetDatabaseRuntime.Invalidate(guid);
+                AssetDatabaseRuntime.ForgetPersistentIds(guid);
+                Object.DestroyImmediate(textAsset, true);
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
             }
         }
     }

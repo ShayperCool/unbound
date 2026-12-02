@@ -6,7 +6,10 @@
   "engine_paths": [
     "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/AssetDatabaseCreate.cs",
+    "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
     "managed/UnityEngine/Editor/AssetDatabaseQueries.cs",
+    "managed/UnityEngine/Graphics/AssetImporters.cs",
+    "managed/UnityEngine/Graphics/TextAsset.cs",
     "managed/UnityEngine/Runtime/Compat.cs",
     "managed/UnityEngine/Runtime/Loading.cs",
     "managed/UnityEngine/Runtime/ObjectRegistry.cs",
