@@ -473,18 +473,18 @@ namespace UnityEditor.Rendering.Analytics
 {
     /// <summary>
     /// Lifetime analytics for graphics Editor windows (Unity 6000.0, measured in
-    /// tests/projects/hdrreadbacksrp). Unbound tracks open metadata in memory and forwards
+    /// tests/projects/hdrreadbacksrp). Tracks open window metadata in memory and forwards
     /// through <see cref="EditorAnalytics.SendAnalytic"/> without network transmission.
     /// </summary>
     public partial class GraphicsToolLifetimeAnalytic
     {
-        static readonly Dictionary<Type, WindowOpenedMetadata> s_OpenWindows = new Dictionary<Type, WindowOpenedMetadata>();
+        static readonly Dictionary<Type, WindowOpenedMetadata> s_WindowOpenedMetadata = new Dictionary<Type, WindowOpenedMetadata>();
 
         internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
-            if (oldContext == null || s_OpenWindows.Count == 0) return;
+            if (oldContext == null || s_WindowOpenedMetadata.Count == 0) return;
             List<Type> remove = null;
-            foreach (var key in s_OpenWindows.Keys)
+            foreach (var key in s_WindowOpenedMetadata.Keys)
             {
                 if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(key.Assembly) == oldContext)
                 {
@@ -493,7 +493,43 @@ namespace UnityEditor.Rendering.Analytics
                 }
             }
             if (remove != null)
-                foreach (var key in remove) s_OpenWindows.Remove(key);
+                foreach (var key in remove) s_WindowOpenedMetadata.Remove(key);
+        }
+
+        static bool IsInternalAssembly(Type type)
+        {
+            if (type.Assembly == typeof(EditorWindow).Assembly)
+            {
+                var ns = type.Namespace;
+                if (ns != null && (ns.StartsWith("UnityEditor", StringComparison.Ordinal) || ns.StartsWith("Unity.", StringComparison.Ordinal)))
+                    return true;
+            }
+            var assemblyName = type.Assembly.FullName;
+            return assemblyName != null && (
+                assemblyName.StartsWith("UnityEditor.", StringComparison.InvariantCultureIgnoreCase) ||
+                assemblyName.StartsWith("Unity.", StringComparison.InvariantCultureIgnoreCase));
+        }
+
+        static List<string> GatherCurrentlyOpenWindowNames(Type editorWindowType)
+        {
+            var openWindows = Resources.FindObjectsOfTypeAll(typeof(EditorWindow));
+            var openWindowNames = new List<string>(openWindows.Length);
+            foreach (var w in openWindows)
+            {
+                var currentWindowType = w.GetType();
+                if (IsInternalAssembly(currentWindowType) && currentWindowType != editorWindowType)
+                    openWindowNames.Add((w as EditorWindow).titleContent.text);
+            }
+            return openWindowNames;
+        }
+
+        static string[] UnionWithoutLinq(List<string> a, List<string> b)
+        {
+            var aAndB = new HashSet<string>(a);
+            aAndB.UnionWith(b);
+            var aAndBArray = new string[aAndB.Count];
+            aAndB.CopyTo(aAndBArray);
+            return aAndBArray;
         }
 
         public GraphicsToolLifetimeAnalytic()
@@ -501,6 +537,7 @@ namespace UnityEditor.Rendering.Analytics
             if (!Compat.HdrReadbackSrpMeasured) Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.ctor");
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static void WindowOpened<T>() where T : EditorWindow
         {
             if (!Compat.HdrReadbackSrpMeasured)
@@ -508,17 +545,19 @@ namespace UnityEditor.Rendering.Analytics
                 Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.WindowOpened");
                 return;
             }
-            if (!EditorAnalytics.enabled) return;
-            var openNames = new List<string>();
-            foreach (var kv in s_OpenWindows) openNames.Add(kv.Key.Name);
-            s_OpenWindows[typeof(T)] = new WindowOpenedMetadata
+            if (!s_WindowOpenedMetadata.TryGetValue(typeof(T), out _))
             {
-                editorWindowType = typeof(T),
-                openEditorWindows = openNames,
-                openedTime = DateTime.UtcNow,
-            };
+                var metadata = new WindowOpenedMetadata
+                {
+                    editorWindowType = typeof(T),
+                    openEditorWindows = GatherCurrentlyOpenWindowNames(typeof(T)),
+                    openedTime = DateTime.Now,
+                };
+                s_WindowOpenedMetadata.Add(typeof(T), metadata);
+            }
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static void WindowClosed<T>() where T : EditorWindow
         {
             if (!Compat.HdrReadbackSrpMeasured)
@@ -526,9 +565,11 @@ namespace UnityEditor.Rendering.Analytics
                 Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.WindowClosed");
                 return;
             }
-            if (!s_OpenWindows.Remove(typeof(T), out var meta)) return;
-            if (!EditorAnalytics.enabled) return;
-            EditorAnalytics.SendAnalytic(new Analytic(meta));
+            if (s_WindowOpenedMetadata.TryGetValue(typeof(T), out var metadata))
+            {
+                EditorAnalytics.SendAnalytic(new Analytic(metadata));
+                s_WindowOpenedMetadata.Remove(typeof(T));
+            }
         }
 
         internal partial struct WindowOpenedMetadata
@@ -542,21 +583,33 @@ namespace UnityEditor.Rendering.Analytics
         internal partial class Analytic : IAnalytic
         {
             [Serializable]
-            struct Data : IAnalytic.IData
+            class Data : IAnalytic.IData
             {
-                public string editor_window_type;
-                public string[] open_editor_windows;
-                public double duration_seconds;
+                public string window_id;
+                public int seconds_opened;
+                public string[] other_open_windows;
             }
 
-            readonly WindowOpenedMetadata m_Metadata;
+            readonly Data m_Data;
 
             public Analytic(WindowOpenedMetadata windowOpenedMetadata)
             {
-                if (!Compat.HdrReadbackSrpMeasured) Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.Analytic.ctor");
-                m_Metadata = windowOpenedMetadata;
+                if (!Compat.HdrReadbackSrpMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.Analytic.ctor");
+                    return;
+                }
+                var currentlyOpenEditorWindows = GatherCurrentlyOpenWindowNames(windowOpenedMetadata.editorWindowType);
+                var elapsed = DateTime.Now - windowOpenedMetadata.openedTime;
+                m_Data = new Data
+                {
+                    window_id = windowOpenedMetadata.editorWindowType.Name,
+                    seconds_opened = elapsed.Seconds,
+                    other_open_windows = UnionWithoutLinq(currentlyOpenEditorWindows, windowOpenedMetadata.openEditorWindows),
+                };
             }
 
+            [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
             public bool TryGatherData(out IAnalytic.IData data, out Exception error)
             {
                 if (!Compat.HdrReadbackSrpMeasured)
@@ -566,13 +619,8 @@ namespace UnityEditor.Rendering.Analytics
                     Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolLifetimeAnalytic.Analytic.TryGatherData");
                     return false;
                 }
+                data = m_Data;
                 error = null;
-                data = new Data
-                {
-                    editor_window_type = m_Metadata.editorWindowType?.Name ?? "",
-                    open_editor_windows = m_Metadata.openEditorWindows?.ToArray() ?? Array.Empty<string>(),
-                    duration_seconds = Math.Max(0.0, (DateTime.UtcNow - m_Metadata.openedTime).TotalSeconds),
-                };
                 return true;
             }
         }
@@ -590,6 +638,7 @@ namespace UnityEditor.Rendering.Analytics
             if (!Compat.HdrReadbackSrpMeasured) Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.ctor");
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         public static void ActionPerformed<T>(string action, string[] context) where T : EditorWindow
         {
             if (!Compat.HdrReadbackSrpMeasured)
@@ -597,7 +646,8 @@ namespace UnityEditor.Rendering.Analytics
                 Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.ActionPerformed");
                 return;
             }
-            if (!EditorAnalytics.enabled) return;
+            if (string.IsNullOrEmpty(action))
+                return;
             EditorAnalytics.SendAnalytic(new Analytic<T>(action, context));
         }
 
@@ -605,23 +655,31 @@ namespace UnityEditor.Rendering.Analytics
         internal partial class Analytic<T> : IAnalytic
         {
             [Serializable]
-            struct Data : IAnalytic.IData
+            class Data : IAnalytic.IData
             {
-                public string editor_window_type;
+                public string window_id;
                 public string action;
                 public string[] context;
             }
 
-            readonly string m_Action;
-            readonly string[] m_Context;
+            readonly Data m_Data;
 
             public Analytic(string action, string[] context)
             {
-                if (!Compat.HdrReadbackSrpMeasured) Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.Analytic<T>.ctor");
-                m_Action = action;
-                m_Context = context;
+                if (!Compat.HdrReadbackSrpMeasured)
+                {
+                    Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.Analytic<T>.ctor");
+                    return;
+                }
+                m_Data = new Data
+                {
+                    window_id = typeof(T).Name,
+                    action = action,
+                    context = context,
+                };
             }
 
+            [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
             public bool TryGatherData(out IAnalytic.IData data, out Exception error)
             {
                 if (!Compat.HdrReadbackSrpMeasured)
@@ -631,13 +689,8 @@ namespace UnityEditor.Rendering.Analytics
                     Stubs.NotImplemented("UnityEditor.Rendering.Analytics.GraphicsToolUsageAnalytic.Analytic<T>.TryGatherData");
                     return false;
                 }
+                data = m_Data;
                 error = null;
-                data = new Data
-                {
-                    editor_window_type = typeof(T).Name,
-                    action = m_Action,
-                    context = m_Context,
-                };
                 return true;
             }
         }

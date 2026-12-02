@@ -1,9 +1,10 @@
 {"k":"analytic.lifetime.ctor","v":"ok"}
-{"k":"analytic.lifetime.gather","v":"ok=True|dataNull=False|errNull=True|ev=uGraphicsToolLifetimeAnalytic|vk=unity.graphics|ver=2"}
+{"k":"analytic.lifetime.gather","v":"ok=True|dataNull=False|errNull=True|ev=uGraphicsToolLifetimeAnalytic|vk=unity.graphics|ver=2|winId=True|sec5=True|other=True"}
+{"k":"analytic.lifetime.nullMeta","v":"ERR:NullReferenceException"}
 {"k":"analytic.lifetime.openClose","v":"ok"}
 {"k":"analytic.usage.action","v":"ok"}
 {"k":"analytic.usage.ctor","v":"ok"}
-{"k":"analytic.usage.gather","v":"ok=True|dataNull=False|errNull=True|ev=uGraphicsToolUsageAnalytic|vk=unity.graphics|ver=1"}
+{"k":"analytic.usage.gather","v":"ok=True|dataNull=False|errNull=True|ev=uGraphicsToolUsageAnalytic|vk=unity.graphics|ver=1|json={\"window_id\":\"EditorWindow\",\"action\":\"act\",\"context\":[\"c1\"]}"}
 {"k":"gui.colorField.hdrConfig","v":"1.5,0.25,0.5,0.75"}
 {"k":"gui.colorField.nullConfig","v":"1.5,0.25,0.5,0.75"}
 {"k":"gui.layoutColorField.color","v":"1.5,0.25,0.5,0.75"}
@@ -12,6 +13,7 @@
 {"k":"gui.matHdr.r5","v":"3,48,434,20"}
 {"k":"gui.matHdr.sameSize","v":true}
 {"k":"hdrconfig.fields","v":"0.125|99|-10|10"}
+{"k":"readback.array.cancelBeforeComplete","v":"log=none|followDone=True|followErr=False"}
 {"k":"readback.array.compute","v":"done=True|err=False|data=10,20,30,40"}
 {"k":"readback.array.compute.range","v":"done=True|err=False|data=30,40"}
 {"k":"readback.array.graphics","v":"done=True|err=False|data=10,20,30,40"}
@@ -36,5 +38,6 @@
 {"k":"readback.slice.tex.regGfmt","v":"done=True|err=False|data=55,66,77,88"}
 {"k":"shader.compiler.default","v":"req=0|tier=0|plat=0|bt=0|kw=0"}
 {"k":"shader.platformKeywordSet","v":"b0=False|b1=True|b2=True|other=False|b3=False|b4=True"}
+{"k":"shader.platformKeywordSet.highDefines","v":"g30On30=True|g30On0=False|g31On31=True|g31On0=True"}
 {"k":"shader.snippet.default","v":"st=0|pt=0|pn=<null>|pass=0:0"}
 {"k":"complete","v":true}

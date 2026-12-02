@@ -89,6 +89,7 @@ namespace UnityEditor
             return DoColorField(PrefixLabel(position, id, label), id, value, showEyedropper, showAlpha, hdr);
         }
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         [Obsolete("Use EditorGUI.ColorField(Rect position, GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr)")]
         public static Color ColorField(Rect position, GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, ColorPickerHDRConfig hdrConfig)
         {
@@ -408,6 +409,7 @@ namespace UnityEditor
         public static Color ColorField(GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, params GUILayoutOption[] options) =>
             EditorGUI.ColorField(GetControlRect(true, EditorGUI.kSingleLineHeight, EditorGUI.ColorFieldStyle, options), label, value, showEyedropper, showAlpha, hdr);
 
+        [Unbound.ImplementedIn(Compat.HdrReadbackSrpFamily)]
         [Obsolete("Use EditorGUILayout.ColorField(GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, params GUILayoutOption[] options)")]
         public static Color ColorField(GUIContent label, Color value, bool showEyedropper, bool showAlpha, bool hdr, ColorPickerHDRConfig hdrConfig, params GUILayoutOption[] options)
         {

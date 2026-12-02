@@ -376,6 +376,7 @@ namespace UnityEngine
 
         internal void SetResult(T value)
         {
+            if (m_Inner.IsLogicallyCompleted) return;
             m_Result = value;
             m_Inner.Complete();
         }

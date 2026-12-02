@@ -1698,6 +1698,7 @@ namespace Unbound.Runtime
         /// <c>GraphicsToolUsageAnalytic</c> measured on Unity 6000.0.71f1
         /// (<c>tests/projects/hdrreadbacksrp</c>). Other release families keep reporting
         /// <c>Stubs.NotImplemented</c> on those members.</summary>
+        internal const string HdrReadbackSrpFamily = "6000.0";
         internal static bool HdrReadbackSrpMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary><c>GameObjectUtility</c> (duplicate and missing-script helpers),
